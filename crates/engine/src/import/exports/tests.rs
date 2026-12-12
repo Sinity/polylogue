@@ -498,11 +498,15 @@ fn stopped_array_delivery_parses_stored_bytes_again_when_the_parser_version_chan
 fn array_delivery_waits_for_the_previous_batchs_commit() {
     struct Probe(std::sync::mpsc::Sender<()>);
     impl ExportParser for Probe {
-        fn order_key(&self, _: &serde_json::value::RawValue) -> Vec<u8> {
-            Vec::new()
-        }
-        fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
-            |_| None
+        fn scan(
+            &mut self,
+            _: &str,
+            reader: &mut dyn export::Input,
+            sink: &mut dyn export::ItemSink,
+        ) -> Result<export::ScanStats, export::ScanError> {
+            export::scan(reader, |range, raw| {
+                sink.push(range, Default::default(), raw.get().as_bytes())
+            })
         }
         fn item(
             &mut self,
@@ -704,11 +708,13 @@ fn a_live_append_during_bulk_array_processing_is_served_by_the_next_pass() {
         resume: std::sync::mpsc::Receiver<()>,
     }
     impl ExportParser for Paused {
-        fn order_key(&self, raw: &serde_json::value::RawValue) -> Vec<u8> {
-            self.parser.order_key(raw)
-        }
-        fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
-            self.parser.newest_time()
+        fn scan(
+            &mut self,
+            input: &str,
+            reader: &mut dyn export::Input,
+            sink: &mut dyn export::ItemSink,
+        ) -> Result<export::ScanStats, export::ScanError> {
+            self.parser.scan(input, reader, sink)
         }
         fn item(
             &mut self,

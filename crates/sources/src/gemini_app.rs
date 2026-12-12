@@ -83,13 +83,6 @@ impl GeminiApp {
 }
 
 impl ExportParser for GeminiApp {
-    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
-        |raw| {
-            let cell = String::from_utf8_lossy(raw);
-            entry(&cell)?.at.map(crate::time::SourceTime::unix_ms)
-        }
-    }
-
     fn scan(
         &mut self,
         _input: &str,
@@ -104,7 +97,15 @@ impl ExportParser for GeminiApp {
             if let Some(at) = at {
                 order.extend(((at as u64) ^ (1 << 63)).to_be_bytes());
             }
-            items.push(range, order, None, bytes)
+            items.push(
+                range,
+                crate::export::ItemOrder {
+                    sort: order,
+                    newest_at: at,
+                    replace: None,
+                },
+                bytes,
+            )
         })
     }
     fn item(

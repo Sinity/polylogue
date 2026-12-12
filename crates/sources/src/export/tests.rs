@@ -398,6 +398,83 @@ fn keyed_maps_check_the_complete_wrapper_and_preserve_callback_failures() {
 }
 
 #[test]
+fn selected_collections_keep_duplicate_and_null_policies() {
+    use serde_json::json;
+
+    let text = r#"{"title":"café","title":"more","messages": {"x":  9,"x":1,"y": 5}}"#;
+    let mut slots = Vec::new();
+    let (metadata, stats) = scan_map(text.as_bytes(), "messages", |range, key, raw| {
+        slots.push((range, key.to_owned(), raw.get().to_owned()));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(stats.elements, 3);
+    assert_eq!(metadata, json!({"title":"more","messages":{}}));
+    assert_eq!(
+        slots,
+        [
+            (51..52, "x".to_owned(), "9".to_owned()),
+            (57..58, "x".to_owned(), "1".to_owned()),
+            (64..65, "y".to_owned(), "5".to_owned()),
+        ]
+    );
+    for (range, _, raw) in slots {
+        assert_eq!(&text[range.start as usize..range.end as usize], raw);
+    }
+    for text in [
+        r#"{"messages":null}"#,
+        r#"{"messages":[]}"#,
+        r#"{"messages":{ "x": }}"#,
+    ] {
+        assert!(matches!(
+            scan_map(text.as_bytes(), "messages", |_, _, _| Ok(())),
+            Err(ScanError::Malformed(_))
+        ));
+    }
+
+    for (text, marker, null_range) in [
+        (r#"{"docs": null}"#, Some(Json::Null), Some(9..13)),
+        (r#"{"docs":[]}"#, Some(json!([])), None),
+        (r#"{}"#, None, None),
+    ] {
+        let mut slots = Vec::new();
+        let (objects, stats) = scan_objects(
+            text.as_bytes(),
+            false,
+            &[("docs", FieldShape::Array)],
+            &[],
+            |object, field, key, range, raw| {
+                assert_eq!((object, field, key, raw.get()), (0, "docs", None, "null"));
+                slots.push(range);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(objects[0].fields.get("docs"), marker.as_ref());
+        assert_eq!(slots, null_range.into_iter().collect::<Vec<_>>());
+        assert_eq!(stats.elements, slots.len() as u64);
+    }
+
+    let mut values = Vec::new();
+    let err = scan_objects(
+        br#"{"docs":{"x":1,"x":2,"y":3}}"#.as_slice(),
+        false,
+        &[("docs", FieldShape::Map)],
+        &[],
+        |_, _, _, range, raw| {
+            values.push((range, raw.get().to_owned()));
+            Ok(())
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(err, ScanError::Malformed(error) if error.to_string().contains("duplicate export map key"))
+    );
+    assert_eq!(values, [(13..14, "1".to_owned())]);
+}
+
+#[test]
 fn a_repeated_key_is_reported_by_its_path() {
     assert_eq!(
         first_repeated_key(br#"{"a":1,"b":{"c":1,"d":[{"e":1,"e":2}],"c":3}}"#),
@@ -474,7 +551,7 @@ fn row_dump_propagates_an_io_failure_after_a_complete_line() {
 
     let mut reader = BufReader::new(Broken(b"{}\n{\"t\":"));
     let mut ranges = Vec::new();
-    let result = scan_row_dump(&mut reader, |range, _, _| {
+    let result = scan_row_dump(&mut reader, |range, _| {
         ranges.push(range);
         Ok(())
     });

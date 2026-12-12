@@ -158,17 +158,15 @@ static MESSAGE_FIELDS: Fields = Fields::new(
     }],
 );
 
-impl ExportParser for GeminiCli {
-    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
-        |raw| {
-            let message: Json = serde_json::from_slice(raw).ok()?;
-            message
-                .get("timestamp")
-                .and_then(time_of)
-                .map(crate::time::SourceTime::unix_ms)
-        }
-    }
+fn activity_at(raw: &[u8]) -> Option<i64> {
+    let message: Json = serde_json::from_slice(raw).ok()?;
+    message
+        .get("timestamp")
+        .and_then(time_of)
+        .map(crate::time::SourceTime::unix_ms)
+}
 
+impl ExportParser for GeminiCli {
     fn scan(
         &mut self,
         _input: &str,
@@ -182,7 +180,14 @@ impl ExportParser for GeminiCli {
             return Ok(stats);
         }
         let (metadata, stats) = crate::export::scan_nested(reader, &["messages"], |range, raw| {
-            item.push(range, Vec::new(), None, raw.get().as_bytes())
+            item.push(
+                range,
+                crate::export::ItemOrder {
+                    newest_at: activity_at(raw.get().as_bytes()),
+                    ..Default::default()
+                },
+                raw.get().as_bytes(),
+            )
         })?;
         self.state.metadata = Some(metadata);
         Ok(stats)

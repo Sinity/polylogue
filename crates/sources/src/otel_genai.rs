@@ -124,37 +124,34 @@ impl Span<'_> {
     }
 }
 
-impl ExportParser for OtelGenAi {
-    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
-        |raw| {
-            let value: Json = serde_json::from_slice(raw).ok()?;
-            let parsed = span(&value);
-            if !parsed.is_genai() {
-                return None;
-            }
-            // A tool span's result message is stamped with the span's end; its
-            // call, and every message of a model span, with its start.
-            let is_tool = parsed
-                .attrs
-                .get("gen_ai.operation.name")
-                .and_then(Json::as_str)
-                == Some("execute_tool");
-            let end = is_tool
-                .then(|| {
-                    value
-                        .get("endTimeUnixNano")
-                        .and_then(crate::time::epoch_nanos)
-                })
-                .flatten();
-            parsed
-                .start
-                .into_iter()
-                .chain(end)
-                .map(crate::time::SourceTime::unix_ms)
-                .max()
-        }
+fn activity_at(value: &Json) -> Option<i64> {
+    let parsed = span(value);
+    if !parsed.is_genai() {
+        return None;
     }
+    // A tool span's result message is stamped with the span's end; its
+    // call, and every message of a model span, with its start.
+    let is_tool = parsed
+        .attrs
+        .get("gen_ai.operation.name")
+        .and_then(Json::as_str)
+        == Some("execute_tool");
+    let end = is_tool
+        .then(|| {
+            value
+                .get("endTimeUnixNano")
+                .and_then(crate::time::epoch_nanos)
+        })
+        .flatten();
+    parsed
+        .start
+        .into_iter()
+        .chain(end)
+        .map(crate::time::SourceTime::unix_ms)
+        .max()
+}
 
+impl ExportParser for OtelGenAi {
     fn scan(
         &mut self,
         _input: &str,

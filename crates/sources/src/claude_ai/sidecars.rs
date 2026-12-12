@@ -182,7 +182,14 @@ impl Sidecars {
         item: SidecarItem,
     ) -> Result<(), String> {
         let order = (self.items.len() as u64).to_be_bytes().to_vec();
-        sink.push(range, order, None, raw.get().as_bytes())?;
+        sink.push(
+            range,
+            crate::export::ItemOrder {
+                sort: order,
+                ..Default::default()
+            },
+            raw.get().as_bytes(),
+        )?;
         self.items.push(item);
         Ok(())
     }
@@ -304,12 +311,6 @@ impl Sidecars {
 }
 
 impl ExportParser for Sidecars {
-    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
-        // Items are documents, not conversation turns: their times come from
-        // the enclosing object, which an item's bytes do not hold.
-        |_| None
-    }
-
     fn scan(
         &mut self,
         input: &str,

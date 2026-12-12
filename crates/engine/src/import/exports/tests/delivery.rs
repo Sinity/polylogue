@@ -25,12 +25,21 @@ impl Stored {
 }
 
 fn plan(home: &ClaudeHome, bytes: &[u8]) -> (Engine, polylogue_store::ArchiveLock, Stored) {
-    let path = home.dir.path().join("conversations.json");
+    plan_for(home, bytes, "conversations.json", "chatgpt")
+}
+
+fn plan_for(
+    home: &ClaudeHome,
+    bytes: &[u8],
+    file: &str,
+    origin: &str,
+) -> (Engine, polylogue_store::ArchiveLock, Stored) {
+    let path = home.dir.path().join(file);
     fs::write(&path, bytes).unwrap();
     let (mut engine, lock) = engine(home, 16);
     let captured =
         StagedImport::stream(&engine.archive, &mut fs::File::open(&path).unwrap()).unwrap();
-    let origin = polylogue_sources::origin::by_name("chatgpt").unwrap();
+    let origin = polylogue_sources::origin::by_name(origin).unwrap();
     let due = engine
         .import_pending(&path, origin, captured, None, &mut ImportReport::default())
         .unwrap()
@@ -182,6 +191,129 @@ fn interrupted_delivery_delivers_the_same_sealed_prefix_again_from_archived_byte
 }
 
 #[test]
+fn keyed_activity_includes_replaced_candidates_before_observation_clamping() {
+    let home = ClaudeHome::new();
+    let earlier =
+        r#"{"id":"earlier","type":"user","content":"replaced","createdAt":"2026-10-07T10:00:01Z"}"#;
+    let winner =
+        r#"{"id":"winner","type":"user","content":"winner","createdAt":"2026-10-07T09:59:58Z"}"#;
+    let final_item =
+        r#"{"id":"final","type":"user","content":"final","createdAt":"2026-10-07T09:59:59Z"}"#;
+    let raw = format!(
+        "\u{feff} {{\"title\":\"café\",\"messages\":{{\"x\": {earlier},\"x\": {winner},\"y\": {final_item}}}}}\r\n"
+    );
+    let (engine, _lock, plan) = plan_for(&home, raw.as_bytes(), "room.json", "openrouter");
+    let observed: polylogue_model::Timestamp = "2026-10-07T10:00:00Z".parse().unwrap();
+    let steps = collect(&engine, &plan);
+    assert_eq!(steps.len(), 4);
+    assert!(
+        steps
+            .iter()
+            .all(|step| step.export_newest_at == Some(observed.unix_ms() + 1_000))
+    );
+    assert_eq!(
+        steps.last().unwrap().delivery.unwrap().source,
+        ExportDeliverySource::Complete {
+            length: raw.len() as u64,
+            item_count: 2,
+            delivery_count: 3
+        }
+    );
+    for (step, expected) in steps[1..3].iter().zip([winner, final_item]) {
+        step.validate_export().unwrap();
+        let delivery = step.delivery.unwrap();
+        let start = raw.find(expected).unwrap();
+        let end = start + expected.len();
+        assert_eq!(
+            delivery.source,
+            ExportDeliverySource::Item {
+                start: start as u64,
+                end: end as u64
+            }
+        );
+        assert_eq!(
+            plan.chain
+                .read_range(&engine.blobs, start as u64, end as u64)
+                .unwrap(),
+            expected.as_bytes()
+        );
+        let mut shifted = delivery;
+        shifted.source = ExportDeliverySource::Item {
+            start: start as u64 + 1,
+            end: end as u64 + 1,
+        };
+        assert!(shifted.validate().is_err());
+    }
+    let mut export = parser(&plan);
+    fs::remove_file(plan.path()).unwrap();
+    let replayed = collect(&engine, &plan);
+    assert_eq!(
+        replayed
+            .iter()
+            .map(|step| step.delivery)
+            .collect::<Vec<_>>(),
+        steps.iter().map(|step| step.delivery).collect::<Vec<_>>()
+    );
+    let input = plan.due.input.id.clone();
+    let parsed = engine.execute_export(plan.due, &mut *export, &mut Report::default());
+    assert!(
+        matches!(parsed.end, crate::parse::End::Done),
+        "{:?}",
+        parsed.end
+    );
+    assert!(engine.writer.flush().unwrap().errors.is_empty());
+    assert_eq!(
+        home.count("SELECT stated_activity_at AS n FROM parse_state"),
+        observed.unix_ms()
+    );
+    assert_eq!(texts(&home, "openrouter:winner"), ["winner", "final"]);
+    assert!(engine.pending(&input).unwrap().is_none());
+}
+
+#[test]
+fn rolled_back_otlp_candidates_still_contribute_to_the_scan_clock() {
+    let home = ClaudeHome::new();
+    let span = |id, nanos: &str| {
+        json!({
+            "traceId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "spanId": id,
+            "startTimeUnixNano": nanos,
+            "attributes": [{"key": "gen_ai.operation.name", "value": {"stringValue": "chat"}}]
+        })
+    };
+    let wrap = |span| json!({"resourceSpans": [{"scopeSpans": [{"spans": [span]}]}]});
+    let rejected = wrap(span("aaaaaaaaaaaaaaaa", "9000000000"));
+    let accepted = span("bbbbbbbbbbbbbbbb", "5000000000");
+    let raw = format!("{rejected} false\n{}\n", wrap(accepted.clone()));
+    let (engine, _lock, plan) = plan_for(&home, raw.as_bytes(), "trace.jsonl", "otel-genai");
+    let steps = collect(&engine, &plan);
+    assert_eq!(steps.len(), 3);
+    assert!(
+        steps
+            .iter()
+            .all(|step| step.export_newest_at == Some(9_000))
+    );
+    assert_eq!(steps[0].counts.unreadable.values().sum::<u64>(), 1);
+    let exact = accepted.to_string();
+    let start = raw.find(&exact).unwrap() as u64;
+    assert_eq!(
+        steps[1].delivery.unwrap().source,
+        ExportDeliverySource::Item {
+            start,
+            end: start + exact.len() as u64
+        }
+    );
+    assert!(matches!(
+        steps[2].delivery.unwrap().source,
+        ExportDeliverySource::Complete {
+            item_count: 1,
+            delivery_count: 2,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn forced_export_reread_corrects_the_clock_with_identical_callbacks() {
     use polylogue_store::writer::{Again, Replacement};
 
@@ -261,7 +393,8 @@ fn an_element_the_parser_cannot_read_does_not_refuse_its_siblings() {
         "[".repeat(300),
         "]".repeat(300)
     );
-    let raw = format!("[{},{deep}]", serde_json::to_string(&readable).unwrap());
+    let later = conversation("later", 3, &[("later-message", "later body")]);
+    let raw = format!("[{},{deep},{}]", readable, later);
     let (engine, _lock, plan) = plan(&home, raw.as_bytes());
     let steps = collect(&engine, &plan);
     let texts: Vec<_> = steps
@@ -275,7 +408,7 @@ fn an_element_the_parser_cannot_read_does_not_refuse_its_siblings() {
                 .collect::<Vec<_>>()
         })
         .collect();
-    assert_eq!(texts, ["kept body"]);
+    assert_eq!(texts, ["kept body", "later body"]);
     let unreadable: u64 = steps
         .iter()
         .map(|step| step.counts.unreadable.values().sum::<u64>())
@@ -283,7 +416,7 @@ fn an_element_the_parser_cannot_read_does_not_refuse_its_siblings() {
     assert_eq!(unreadable, 1);
     assert!(matches!(
         steps.last().unwrap().delivery.unwrap().source,
-        ExportDeliverySource::Complete { item_count: 2, .. }
+        ExportDeliverySource::Complete { item_count: 3, .. }
     ));
 }
 
@@ -420,9 +553,6 @@ struct ShortSuccess {
     rewind: bool,
 }
 impl ExportParser for ShortSuccess {
-    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
-        |_| None
-    }
     fn scan(
         &mut self,
         _: &str,
@@ -440,7 +570,7 @@ impl ExportParser for ShortSuccess {
         std::io::Read::read_exact(reader, &mut byte)
             .map_err(|error| export::ScanError::Input(serde_json::Error::io(error)))?;
         // A successful callback and staged item cannot vouch for the unscanned suffix.
-        sink.push(0..1, Vec::new(), None, b"{}")
+        sink.push(0..1, Default::default(), b"{}")
             .map_err(export::ScanError::Callback)?;
         Ok(export::ScanStats {
             elements: 1,

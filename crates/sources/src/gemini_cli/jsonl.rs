@@ -1,6 +1,6 @@
 //! Replay the JSONL recording used by Gemini CLI's `loadConversationRecord`.
 
-use crate::export::{Input, ItemSink, ScanError, ScanStats};
+use crate::export::{Input, ItemOrder, ItemSink, ScanError, ScanStats};
 use crate::{RecordOutcome, Records};
 use polylogue_model::{Json, JsonExt};
 use serde_json::value::RawValue;
@@ -254,8 +254,18 @@ pub(super) fn scan(
         bytes.resize((row.bytes.end - row.bytes.start) as usize, 0);
         reader.read_exact(&mut bytes).map_err(input_error)?;
         offset = row.bytes.end;
-        sink.push(row.bytes, order.to_be_bytes().to_vec(), None, &bytes)
-            .map_err(ScanError::Callback)?;
+        sink.push(
+            row.bytes,
+            ItemOrder {
+                sort: order.to_be_bytes().to_vec(),
+                // Replay uses a borrowed field map. A surviving body must
+                // still pass the full value decoder to contribute its time.
+                newest_at: super::activity_at(&bytes),
+                replace: None,
+            },
+            &bytes,
+        )
+        .map_err(ScanError::Callback)?;
     }
     // The export driver validates EOF on the final traversal as well.
     io::copy(reader, &mut io::sink()).map_err(input_error)?;

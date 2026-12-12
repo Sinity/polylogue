@@ -150,11 +150,6 @@ pub(crate) fn task_shape(task: &Json) -> bool {
 }
 
 impl ExportParser for Cloud {
-    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
-        // Turns state no time, and the parser sets none on their messages.
-        |_| None
-    }
-
     fn scan(
         &mut self,
         _input: &str,
@@ -162,7 +157,7 @@ impl ExportParser for Cloud {
         items: &mut dyn crate::export::ItemSink,
     ) -> Result<crate::export::ScanStats, crate::export::ScanError> {
         crate::export::scan_array_or_object(reader, |range, raw| {
-            items.push(range, Vec::new(), None, raw.get().as_bytes())
+            items.push(range, Default::default(), raw.get().as_bytes())
         })
     }
 

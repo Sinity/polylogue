@@ -534,7 +534,7 @@ fn later_rows_replace_earlier_rows_and_keep_message_ranges() {
         .scan(
             "stored-input",
             &mut std::io::Cursor::new(raw.as_bytes()),
-            &mut |_: Range<u64>, _: Vec<u8>, _: Option<&str>, _: &[u8]| {
+            &mut |_: Range<u64>, _: ItemOrder<'_>, _: &[u8]| {
                 count += 1;
                 Ok(())
             },

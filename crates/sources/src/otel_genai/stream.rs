@@ -1,7 +1,7 @@
 //! Validate a whole OTLP document, otherwise account independent JSONL lines.
 
 use super::*;
-use crate::export::{Input, ItemSink, ScanError, ScanStats};
+use crate::export::{Input, ItemOrder, ItemSink, ScanError, ScanStats};
 use polylogue_model::JsonExt;
 use std::io::{self, Read};
 
@@ -32,8 +32,11 @@ fn document(
         let key = order_key(&value, digest);
         sink.push(
             range.start + offset..range.end + offset,
-            key,
-            None,
+            ItemOrder {
+                sort: key,
+                newest_at: activity_at(&value),
+                replace: None,
+            },
             raw.get().as_bytes(),
         )
     });

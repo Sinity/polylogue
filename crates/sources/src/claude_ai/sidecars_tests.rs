@@ -106,7 +106,7 @@ fn missing_ids_use_input_and_byte_position() {
         .scan(
             "",
             &mut std::io::Cursor::new(original),
-            &mut |_, _, _: Option<&str>, _: &[u8]| Ok(()),
+            &mut |_, _: crate::export::ItemOrder<'_>, _: &[u8]| Ok(()),
         )
         .unwrap_err()
     else {
@@ -165,7 +165,7 @@ fn project_arrays_frame_one_document_and_resolve_metadata_that_follows_them() {
         .scan(
             "input",
             &mut std::io::Cursor::new(&bytes),
-            &mut |range: std::ops::Range<u64>, _: Vec<u8>, _: Option<&str>, raw: &[u8]| {
+            &mut |range: std::ops::Range<u64>, _: crate::export::ItemOrder<'_>, raw: &[u8]| {
                 assert_eq!(&bytes[range.start as usize..range.end as usize], raw);
                 records += 1;
                 largest = largest.max(raw.len());

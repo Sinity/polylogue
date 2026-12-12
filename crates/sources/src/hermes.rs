@@ -18,8 +18,8 @@ use crate::fields::ExpectedType as T;
 
 use crate::document::{Sink, message_id, session_id};
 use crate::export::{
-    ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats, decode_row_dump_line,
-    scan_row_dump,
+    ExportParser, ExportState, Input, ItemOrder, ItemSink, ScanError, ScanStats,
+    decode_row_dump_line, scan_row_dump,
 };
 use crate::fields::{Fields, Rule};
 use crate::parse::{MessageRow, Output, Parse, ParseStep};
@@ -292,28 +292,6 @@ impl Database {
 }
 
 impl ExportParser for Database {
-    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
-        |raw| {
-            let value: Json = serde_json::from_slice(raw).ok()?;
-            let (stated, row) = match Line::of(&value).ok()? {
-                Line::Row {
-                    table: "messages",
-                    row,
-                } => (&["timestamp"][..], row),
-                Line::Row {
-                    table: "sessions",
-                    row,
-                } => (&["started_at", "ended_at"][..], row),
-                _ => return None,
-            };
-            stated
-                .iter()
-                .filter_map(|field| row.get(*field).and_then(crate::time::epoch_seconds))
-                .map(crate::time::SourceTime::unix_ms)
-                .max()
-        }
-    }
-
     fn scan(
         &mut self,
         _input: &str,
@@ -321,14 +299,14 @@ impl ExportParser for Database {
         items: &mut dyn ItemSink,
     ) -> Result<ScanStats, ScanError> {
         *self = Self::default();
-        let stats = scan_row_dump(reader, |_, value, _| {
-            let Some(value) = value else {
+        let stats = scan_row_dump(reader, |_, raw| {
+            let Ok(value) = serde_json::from_slice(raw) else {
                 return Ok(());
             };
             self.rows_seen = true;
-            let (table, row) = match Line::of(value) {
+            let (table, row) = match Line::of(&value) {
                 Ok(Line::Schema { .. }) => {
-                    self.header(value);
+                    self.header(&value);
                     return Ok(());
                 }
                 Ok(Line::Row {
@@ -337,7 +315,7 @@ impl ExportParser for Database {
                 }) => (table, row),
                 _ => return Ok(()),
             };
-            let Some(key) = key(value) else {
+            let Some(key) = key(&value) else {
                 return Ok(());
             };
             let selected = if table == "sessions" {
@@ -408,12 +386,19 @@ impl ExportParser for Database {
         reader
             .rewind()
             .map_err(|error| ScanError::Input(serde_json::Error::io(error)))?;
-        scan_row_dump(reader, |range, value, raw| {
-            let Some(value) = value else {
-                return items.push(range, vec![3], None, raw);
+        scan_row_dump(reader, |range, raw| {
+            let Ok(value) = serde_json::from_slice(raw) else {
+                return items.push(
+                    range,
+                    ItemOrder {
+                        sort: vec![3],
+                        ..Default::default()
+                    },
+                    raw,
+                );
             };
-            let row_key = key(value);
-            let line = Line::of(value);
+            let row_key = key(&value);
+            let line = Line::of(&value);
             let known = matches!(
                 line,
                 Ok(Line::Row {
@@ -422,8 +407,16 @@ impl ExportParser for Database {
                 })
             ) && row_key.is_some();
             let mut order = Vec::new();
-            match line {
-                Ok(Line::Schema { .. }) => order.push(0),
+            let time = |row: &Json, field: &str| {
+                row.get(field)
+                    .and_then(crate::time::epoch_seconds)
+                    .map(crate::time::SourceTime::unix_ms)
+            };
+            let newest_at = match line {
+                Ok(Line::Schema { .. }) => {
+                    order.push(0);
+                    None
+                }
                 Ok(Line::Row {
                     table: "sessions",
                     row,
@@ -434,6 +427,7 @@ impl ExportParser for Database {
                         &self.order.get(&id).copied().unwrap_or(0).to_be_bytes(),
                     );
                     order.extend_from_slice(id.as_bytes());
+                    time(row, "started_at").max(time(row, "ended_at"))
                 }
                 Ok(Line::Row {
                     table: "messages",
@@ -448,13 +442,20 @@ impl ExportParser for Database {
                     order.extend_from_slice(sid.as_bytes());
                     let n = row["id"].as_i64().unwrap_or(i64::MAX);
                     order.extend_from_slice(&(n as u64 ^ (1u64 << 63)).to_be_bytes());
+                    time(row, "timestamp")
                 }
-                _ => order.push(3),
-            }
+                _ => {
+                    order.push(3);
+                    None
+                }
+            };
             items.push(
                 range,
-                order,
-                if known { row_key.as_deref() } else { None },
+                ItemOrder {
+                    sort: order,
+                    replace: if known { row_key.as_deref() } else { None },
+                    newest_at,
+                },
                 raw,
             )
         })?;

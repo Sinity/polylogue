@@ -142,16 +142,15 @@ impl polylogue_sources::export::ItemSink for Items {
     fn push(
         &mut self,
         range: std::ops::Range<u64>,
-        key: Vec<u8>,
-        source_key: Option<&str>,
+        order: polylogue_sources::export::ItemOrder<'_>,
         raw: &[u8],
     ) -> Result<(), String> {
-        if let Some(source_key) = source_key
+        if let Some(source_key) = order.replace
             && let Some(previous) = self.keys.insert(source_key.to_owned(), self.rows.len())
         {
             self.rows[previous] = None;
         }
-        self.rows.push(Some((range, key, raw.to_vec())));
+        self.rows.push(Some((range, order.sort, raw.to_vec())));
         Ok(())
     }
     fn stage_metadata(&mut self, key: &str, rank: &[u8], data: &[u8]) -> Result<(), String> {
@@ -189,6 +188,7 @@ impl polylogue_sources::export::ItemSink for Items {
 #[derive(Default)]
 pub(crate) struct Counter {
     pub(crate) accepted: u64,
+    pub(crate) newest_at: Option<i64>,
     pub(crate) metadata: u64,
     pub(crate) checkpoint: Option<(u64, u64)>,
     pub(crate) fail_at: Option<u64>,
@@ -197,11 +197,11 @@ impl polylogue_sources::export::ItemSink for Counter {
     fn push(
         &mut self,
         _: std::ops::Range<u64>,
-        _: Vec<u8>,
-        _: Option<&str>,
+        order: polylogue_sources::export::ItemOrder<'_>,
         _: &[u8],
     ) -> Result<(), String> {
         self.accepted += 1;
+        self.newest_at = self.newest_at.max(order.newest_at);
         if self.fail_at == Some(self.accepted) {
             return Err("synthetic sink failure".into());
         }

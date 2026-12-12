@@ -4,7 +4,6 @@
 use super::*;
 use polylogue_model::Json;
 use serde::de::{Error as _, IgnoredAny, MapAccess};
-use std::collections::HashSet;
 
 #[derive(Clone, Copy)]
 pub(crate) enum FieldShape {
@@ -210,34 +209,31 @@ impl<'de, F: FnMut(u64, &str, Option<&str>, Range<u64>, &RawValue) -> Result<(),
         scan_state.stats.peak_element_bytes = scan_state.stats.peak_element_bytes.max(length);
         Ok(Json::Null)
     }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Json, A::Error> {
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Json, A::Error> {
         if !matches!(self.shape, FieldShape::Array) {
             return Err(A::Error::custom("expected export field map"));
         }
-        let mut emit =
-            |range, raw: &RawValue| (self.item)(self.parent, self.field, None, range, raw);
-        while seq
-            .next_element_seed(ItemSeed {
-                scan_state: self.scan_state,
-                item: &mut emit,
-            })?
-            .is_some()
-        {}
+        ArraySeed {
+            scan_state: self.scan_state,
+            item: &mut |range, raw: &RawValue| {
+                (self.item)(self.parent, self.field, None, range, raw)
+            },
+        }
+        .visit_seq(seq)?;
         Ok(Json::Array(Vec::new()))
     }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Json, A::Error> {
         if !matches!(self.shape, FieldShape::Map) {
             return Err(A::Error::custom("expected export field array"));
         }
-        let mut seen = HashSet::new();
-        while let Some(key) = map.next_key::<String>()? {
-            if !seen.insert(key.clone()) {
-                return Err(A::Error::custom("duplicate export map key"));
-            }
-            map_value(&mut map, self.scan_state, &mut |range, raw| {
-                (self.item)(self.parent, self.field, Some(&key), range, raw)
-            })?;
+        MapSeed {
+            scan_state: self.scan_state,
+            duplicates: DuplicateKeys::Refuse,
+            item: &mut |range, key: &str, raw: &RawValue| {
+                (self.item)(self.parent, self.field, Some(key), range, raw)
+            },
         }
+        .visit_map(map)?;
         Ok(Json::Object(serde_json::Map::new()))
     }
 }

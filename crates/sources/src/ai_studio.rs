@@ -289,16 +289,6 @@ static CHUNK_FIELDS: Fields = Fields::new(
 );
 
 impl ExportParser for AiStudio {
-    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
-        |raw| {
-            let chunk: Json = serde_json::from_slice(raw).ok()?;
-            chunk
-                .get("createTime")
-                .and_then(time_of)
-                .map(crate::time::SourceTime::unix_ms)
-        }
-    }
-
     fn message_range(&self, message: &Message) -> Option<std::ops::Range<u64>> {
         (message.role == Role::System).then_some(0..self.state.length)
     }
@@ -313,10 +303,23 @@ impl ExportParser for AiStudio {
         let mut first_chunk = None;
         let (metadata, stats) =
             crate::export::scan_nested(reader, &["chunkedPrompt", "chunks"], |range, raw| {
+                let chunk = serde_json::from_str::<Json>(raw.get()).ok();
+                let newest_at = chunk
+                    .as_ref()
+                    .and_then(|chunk| chunk.get("createTime"))
+                    .and_then(time_of)
+                    .map(crate::time::SourceTime::unix_ms);
                 if first_chunk.is_none() {
-                    first_chunk = serde_json::from_str::<Json>(raw.get()).ok();
+                    first_chunk = chunk;
                 }
-                item.push(range, Vec::new(), None, raw.get().as_bytes())
+                item.push(
+                    range,
+                    crate::export::ItemOrder {
+                        newest_at,
+                        ..Default::default()
+                    },
+                    raw.get().as_bytes(),
+                )
             })?;
         self.content_key = content_key(first_chunk.as_ref(), &metadata);
         self.native = match &self.drive_id {
@@ -991,12 +994,6 @@ static LISTING_FIELDS: Fields = Fields::new(
 );
 
 impl ExportParser for Listing {
-    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
-        // A listing entry states its file's creation time, not activity; it
-        // carries no messages.
-        |_| None
-    }
-
     fn scan(
         &mut self,
         _input: &str,
@@ -1004,7 +1001,7 @@ impl ExportParser for Listing {
         item: &mut dyn ItemSink,
     ) -> Result<ScanStats, ScanError> {
         let (metadata, stats) = crate::export::scan_nested(reader, &["files"], |range, raw| {
-            item.push(range, Vec::new(), None, raw.get().as_bytes())
+            item.push(range, Default::default(), raw.get().as_bytes())
         })?;
         self.files_array = metadata.get("files").is_some_and(Json::is_array);
         Ok(stats)

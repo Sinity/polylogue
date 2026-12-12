@@ -7,15 +7,9 @@ struct Records {
     checkpoint: Option<usize>,
 }
 impl ItemSink for Records {
-    fn push(
-        &mut self,
-        range: Range<u64>,
-        key: Vec<u8>,
-        _: Option<&str>,
-        raw: &[u8],
-    ) -> Result<(), String> {
+    fn push(&mut self, range: Range<u64>, order: ItemOrder<'_>, raw: &[u8]) -> Result<(), String> {
         self.items
-            .push((range, key, String::from_utf8(raw.to_vec()).unwrap()));
+            .push((range, order.sort, String::from_utf8(raw.to_vec()).unwrap()));
         Ok(())
     }
     fn begin(&mut self) -> Result<(), String> {

@@ -23,11 +23,6 @@ struct Verification {
 }
 
 impl ExportParser for Verification {
-    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
-        // The ledger holds observations, not conversation turns.
-        |_| None
-    }
-
     fn scan(
         &mut self,
         _: &str,
@@ -35,8 +30,8 @@ impl ExportParser for Verification {
         items: &mut dyn ItemSink,
     ) -> Result<ScanStats, ScanError> {
         self.version = None;
-        scan_row_dump(reader, |range, _, raw| {
-            items.push(range.clone(), range.start.to_be_bytes().to_vec(), None, raw)
+        scan_row_dump(reader, |range, raw| {
+            items.push(range, Default::default(), raw)
         })
     }
 

@@ -64,7 +64,7 @@ fn push_element(
     bytes: &[u8],
 ) -> Result<(), ScanError> {
     items
-        .push(range, Vec::new(), None, bytes)
+        .push(range, Default::default(), bytes)
         .map_err(ScanError::Callback)?;
     stats.elements += 1;
     stats.peak_element_bytes = stats.peak_element_bytes.max(bytes.len());
@@ -72,11 +72,6 @@ fn push_element(
 }
 
 impl ExportParser for History {
-    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
-        // The history states no time per message; the parser sets none.
-        |_| None
-    }
-
     fn scan(
         &mut self,
         _input: &str,

@@ -4,7 +4,7 @@ pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("inli
 
 use crate::parse::ExtractedBlob;
 use base64::Engine as _;
-use polylogue_model::{AttachmentFailure, BlobHash};
+use polylogue_model::{Attachment, AttachmentFailure, BlobHash, Json, JsonExt};
 
 pub(crate) fn decode_bytes(data: Option<&str>) -> Result<Vec<u8>, AttachmentFailure> {
     let data = data.ok_or(AttachmentFailure::InvalidBase64)?;
@@ -12,6 +12,13 @@ pub(crate) fn decode_bytes(data: Option<&str>) -> Result<Vec<u8>, AttachmentFail
         .decode(data)
         .map_err(|_| AttachmentFailure::InvalidBase64)
 }
+
+/// Anthropic image and document blocks state inline bytes in a base64 source.
+pub(crate) fn decode_anthropic(source: &Json) -> Option<Result<Vec<u8>, AttachmentFailure>> {
+    (source.str("type") == Some("base64")).then(|| decode_bytes(source.str("data")))
+}
+
+pub(crate) type InlineDescriptor = Result<(BlobHash, u64), AttachmentFailure>;
 
 /// AI Studio also writes line-wrapped, unpadded and URL-safe base64.
 pub(crate) fn decode_wrapped(data: Option<&str>) -> Result<Vec<u8>, AttachmentFailure> {
@@ -38,11 +45,15 @@ pub(crate) fn decode(
 /// blob and size, or why the bytes did not decode. The caller picks the
 /// decoder its source's spelling needs.
 pub(crate) fn attach(
-    attachment: &mut polylogue_model::Attachment,
+    attachment: &mut Attachment,
     decoded: Result<Vec<u8>, AttachmentFailure>,
     blobs: &mut Vec<ExtractedBlob>,
 ) {
-    match decoded.map(|bytes| keep(bytes, blobs)) {
+    describe(attachment, decoded.map(|bytes| keep(bytes, blobs)));
+}
+
+pub(crate) fn describe(attachment: &mut Attachment, decoded: InlineDescriptor) {
+    match decoded {
         Ok((hash, size)) => {
             attachment.blob = Some(hash);
             attachment.size = Some(size);

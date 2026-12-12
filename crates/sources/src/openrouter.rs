@@ -181,16 +181,6 @@ static MESSAGE_FIELDS: Fields = Fields::new(
 );
 
 impl ExportParser for OpenRouter {
-    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
-        |raw| {
-            let message: Json = serde_json::from_slice(raw).ok()?;
-            message
-                .get("createdAt")
-                .and_then(time_of)
-                .map(crate::time::SourceTime::unix_ms)
-        }
-    }
-
     fn scan(
         &mut self,
         _input: &str,
@@ -199,12 +189,7 @@ impl ExportParser for OpenRouter {
     ) -> Result<ScanStats, ScanError> {
         *self = Self::default();
         let (metadata, stats) = crate::export::scan_map(reader, "messages", |range, key, raw| {
-            item.push(
-                range,
-                message_order(raw, key),
-                Some(key),
-                raw.get().as_bytes(),
-            )
+            item.push(range, message_order(raw, key), raw.get().as_bytes())
         })?;
         self.metadata = Some(metadata);
         Ok(stats)
@@ -340,7 +325,31 @@ impl OpenRouter {
 
 // Match (optional integer milliseconds, optional message ID, object key).
 // The final key resolves equal message headers independently of Cargo features.
-fn message_order(raw: &serde_json::value::RawValue, key: &str) -> Vec<u8> {
+fn message_order<'a>(
+    raw: &serde_json::value::RawValue,
+    key: &'a str,
+) -> crate::export::ItemOrder<'a> {
+    let (sort, newest_at) = match serde_json::from_str::<Json>(raw.get()) {
+        Ok(value) if value.is_object() => {
+            let at = value.get("createdAt").and_then(time_of);
+            let id = value.str("id").filter(|id| !id.is_empty());
+            (
+                room_order(at.map(crate::time::SourceTime::timestamp), id, key),
+                at.map(crate::time::SourceTime::unix_ms),
+            )
+        }
+        // The shallow order still applies to records whose full body cannot
+        // be decoded. They do not contribute a clock.
+        _ => (shallow_message_order(raw, key), None),
+    };
+    crate::export::ItemOrder {
+        sort,
+        replace: Some(key),
+        newest_at,
+    }
+}
+
+fn shallow_message_order(raw: &serde_json::value::RawValue, key: &str) -> Vec<u8> {
     // Borrow unrelated fields, including the body. A map keeps last-value
     // semantics for duplicate header fields, like the full message decoder.
     let fields: std::collections::BTreeMap<String, &serde_json::value::RawValue> =

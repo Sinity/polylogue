@@ -304,22 +304,175 @@ fn a_design_chat_is_a_linear_session() {
 
 #[test]
 fn a_design_chat_delivers_the_bytes_of_its_inline_images() {
-    // "AQID" is base64 for the bytes 1, 2, 3.
     let chat = json!({"uuid": "d1", "created_at": "2026-01-01T00:00:00Z",
     "messages": [
         {"uuid": "m1", "role": "assistant", "created_at": "2026-01-01T00:00:30Z",
-         "content": {"role": "assistant", "attachments": [], "content": [
+         "hidden": {"type":"image","source":{"type":"base64","data":"Yg=="}},
+         "content": {"role": "assistant", "content": [
             {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AQID"}},
             {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "invalid!!"}}
+         ], "attachments": [
+            {"id":"doc","type":"document","file_name":"notes.pdf",
+             "source":{"type":"base64","media_type":"application/pdf","data":"AQID"}}
          ]}}
     ]});
     let step = run_document(&Design, &serde_json::to_vec(&chat).unwrap()).unwrap();
-    assert_eq!(step.output.blobs.len(), 1);
-    assert_eq!(step.output.blobs[0].bytes, vec![1, 2, 3]);
-    assert_eq!(step.output.blobs[0].hash, BlobHash::of(&[1, 2, 3]));
+    assert_eq!(step.output.blobs.len(), 2);
+    assert_eq!(step.output.blobs[0].bytes, b"b");
+    assert_eq!(step.output.blobs[1].bytes, [1, 2, 3]);
+    assert_eq!(step.output.blobs[1].hash, BlobHash::of(&[1, 2, 3]));
     let blocks = &step.output.messages[0].message.blocks;
+    assert!(
+        matches!(&blocks[0], Block::Image(a) if a.direction == AttachmentDirection::Output
+        && a.blob == Some(BlobHash::of(&[1, 2, 3])))
+    );
     assert!(matches!(&blocks[1], Block::Image(a)
         if a.failure == Some(polylogue_model::AttachmentFailure::InvalidBase64) && a.blob.is_none()));
+    assert!(
+        matches!(&blocks[2], Block::File(a) if a.direction == AttachmentDirection::Output
+        && a.blob == Some(BlobHash::of(&[1, 2, 3])) && a.source_id.as_deref() == Some("doc")
+        && a.name.as_deref() == Some("notes.pdf") && a.media_type.as_deref() == Some("application/pdf"))
+    );
+}
+
+#[test]
+fn claude_media_keeps_hidden_originals_and_skips_rejected_duplicates() {
+    use polylogue_model::AttachmentFailure::InvalidBase64;
+
+    let first = json!({
+        "extension": {"entries": [
+            {"type":"image","source":{"type":"base64","data":"Yg=="}}
+        ]},
+        "uuid":"a1", "sender":"assistant", "created_at":"2026-01-01T00:00:01Z",
+        "content":[
+            {"type":"document","title":"évidence","source":{"type":"base64","data":"YQ=="}},
+            {"type":"image","source":{"type":"base64","data":"YQ==\n"}},
+            {"type":"tool_result","tool_use_id":"t1","content":[
+                {"type":"image","source":{"type":"base64","data":"YQ=="}}
+            ]},
+            {"type":"image","source":{"type":"base64","data":""}},
+            {"type":"image","source":{"type":"base64"}},
+            {"type":"image","source":{"type":"url","url":"https://example.test/image"}}
+        ]
+    });
+    let mut duplicate = m(
+        "a1",
+        "assistant",
+        "u1",
+        "2026-01-01T00:00:02Z",
+        json!([
+            {"type":"image","source":{"type":"base64","data":"Yw=="}}
+        ]),
+    );
+    duplicate["hidden"] = json!({"type":"document","source":{"type":"base64","data":"ZA=="}});
+    duplicate["compaction_summary"] = json!([{"type":"text","text":"Independent summary."}]);
+    let step = run(vec![conv(vec![
+        m(
+            "u1",
+            "human",
+            ROOT_PARENT,
+            "2026-01-01T00:00:00Z",
+            json!([{"type":"text","text":"hello"}]),
+        ),
+        first,
+        duplicate,
+    ])]);
+    let blobs = step.output.blobs;
+    let expected: &[&[u8]] = &[b"b", b"a", b""];
+    assert_eq!(blobs.len(), expected.len());
+    for (blob, &bytes) in blobs.iter().zip(expected) {
+        assert_eq!(blob.bytes, bytes);
+        assert_eq!(blob.hash, BlobHash::of(bytes));
+        assert_eq!(blob.size, bytes.len() as u64);
+    }
+    assert_eq!(step.counts.used["assistant"], 2);
+    assert_eq!(step.output.messages.len(), 3);
+    let blocks = &step.output.messages[1].message.blocks;
+    assert!(
+        matches!(&blocks[0], Block::File(a) if a.name.as_deref() == Some("évidence")
+        && a.direction == AttachmentDirection::Output && a.blob == Some(BlobHash::of(b"a"))
+        && a.size == Some(1) && a.failure.is_none())
+    );
+    assert!(
+        matches!(&blocks[1], Block::Image(a) if a.failure == Some(InvalidBase64) && a.blob.is_none())
+    );
+    assert!(matches!(&blocks[2], Block::ToolResult { attachments, .. }
+        if attachments.len() == 1 && attachments[0].blob == Some(BlobHash::of(b"a"))
+        && attachments[0].direction == AttachmentDirection::Output));
+    assert!(matches!(&blocks[3], Block::Image(a)
+        if a.blob == Some(BlobHash::of(b"")) && a.size == Some(0) && a.failure.is_none()));
+    assert!(
+        matches!(&blocks[4], Block::Image(a) if a.failure == Some(InvalidBase64) && a.blob.is_none())
+    );
+    assert!(matches!(&blocks[5], Block::Image(a)
+        if a.url.as_deref() == Some("https://example.test/image") && a.blob.is_none()
+        && a.failure.is_none() && a.size.is_none()));
+    let summary = &step.output.messages[2].message;
+    assert_eq!(summary.text(), "Independent summary.");
+    assert_eq!(summary.parent.as_ref().unwrap().native().as_str(), "u1");
+    assert_eq!(summary.at.unwrap().unix_ms(), 1_767_225_602_000);
+    let event = step
+        .output
+        .events
+        .iter()
+        .find(|event| event.event.kind == "compaction")
+        .unwrap();
+    assert_eq!(event.event.at, summary.at);
+    assert_eq!(event.event.after, summary.parent);
+    let boundary: polylogue_model::CompactionBoundary =
+        serde_json::from_value(event.event.data.clone()).unwrap();
+    assert_eq!(boundary.summary, Some(summary.id.clone()));
+}
+
+#[test]
+fn claude_code_inline_media_keeps_input_output_and_original_multiplicity() {
+    let image = json!({"type":"image","source":{"type":"base64","data":"YQ=="}});
+    let content = json!([image.clone(), {
+        "type":"tool_result","tool_use_id":"t1","content":[image]
+    }]);
+    let mut blobs = Vec::new();
+    let blocks = crate::claude_code::blocks::blocks(&json!({}), &content, &mut blobs);
+    let hash = Some(BlobHash::of(b"a"));
+    assert!(matches!(&blocks[0], Block::Image(a)
+        if a.direction == AttachmentDirection::Input && a.blob == hash));
+    assert!(matches!(&blocks[1], Block::ToolResult { attachments, .. }
+        if attachments.len() == 1 && attachments[0].direction == AttachmentDirection::Output
+        && attachments[0].blob == hash));
+    assert_eq!(blobs.len(), 2);
+    assert!(
+        blobs
+            .iter()
+            .all(|blob| blob.bytes == b"a" && Some(blob.hash) == hash)
+    );
+}
+
+#[test]
+fn unnamed_claude_media_uses_the_retained_hash_in_its_content_name() {
+    let media = json!([{"type":"image","source":{"type":"base64","data":"YQ=="}}]);
+    let message = m("", "human", ROOT_PARENT, "2026-01-01T00:00:00Z", media);
+    let expected = vec![Block::Image(Attachment {
+        direction: AttachmentDirection::Input,
+        blob: Some(BlobHash::of(b"a")),
+        size: Some(1),
+        ..Default::default()
+    })];
+    for _ in 0..2 {
+        let step = run(vec![conv(vec![message.clone(), message.clone()])]);
+        assert_eq!(step.output.blobs.len(), 1);
+        let rows = step.output.messages;
+        let name = crate::content_ids::unnumbered_message_id(
+            &rows[0].message.session,
+            Role::User,
+            &expected,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        for (slot, row) in rows.iter().enumerate() {
+            assert_eq!(row.id_kind, IdKind::Content);
+            assert_eq!(row.message.blocks, expected);
+            assert_eq!(row.message.id.native().as_str(), format!("{name}-{slot}"));
+        }
+    }
 }
 
 #[test]

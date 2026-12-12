@@ -253,19 +253,23 @@ fn a_bundle_must_start_with_its_manifest() {
 /// without a time, and one of another kind, state none.
 #[test]
 fn a_message_record_states_its_time_as_the_newest_time() {
-    let newest = Bundle.newest_time();
     let mut record = message_record("timed", 1);
-    assert_eq!(
-        newest(&serde_json::to_vec(&Record::Message(Box::new(record.clone()))).unwrap()),
-        None
-    );
+    let untimed = Record::Message(Box::new(record.clone()));
     record.message.at = Some(polylogue_model::Timestamp::from_unix_ms(1_754_337_660_000).unwrap());
-    assert_eq!(
-        newest(&serde_json::to_vec(&Record::Message(Box::new(record))).unwrap()),
-        Some(1_754_337_660_000)
-    );
-    assert_eq!(
-        newest(&serde_json::to_vec(&Record::TextFragment(Box::new(fragment_record()))).unwrap()),
-        None
-    );
+    record.message.at_quality = polylogue_model::TimeQuality::Intrinsic;
+    record.message.at_precision = Some(polylogue_model::Precision::Second);
+    record.source_version = record.message.content_hash().unwrap();
+    record.injections[0].source_version = record.source_version;
+    for (record, expected) in [
+        (untimed, None),
+        (Record::Message(Box::new(record)), Some(1_754_337_660_000)),
+        (Record::TextFragment(Box::new(fragment_record())), None),
+    ] {
+        let bytes = serde_json::to_vec(&record).unwrap();
+        let mut sink = crate::export::fixture::Counter::default();
+        let stats = Bundle
+            .scan("synthetic", &mut std::io::Cursor::new(bytes), &mut sink)
+            .unwrap();
+        assert_eq!((stats.elements, sink.newest_at), (1, expected));
+    }
 }

@@ -91,6 +91,60 @@ pub fn open(_: &Path) -> Option<Parse> {
 /// The export's conversation array.
 pub struct Export;
 
+fn activity_at(raw: &[u8]) -> Option<i64> {
+    // The conversation's update or create time, else the newest
+    // time of a message in its mapping, as the messages read it.
+    #[derive(serde::Deserialize)]
+    struct Timed {
+        create_time: Option<Json>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Node {
+        message: Option<Timed>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Header {
+        update_time: Option<Json>,
+        create_time: Option<Json>,
+        #[serde(default)]
+        mapping: std::collections::HashMap<String, Node>,
+    }
+    let header = serde_json::from_slice::<Header>(raw).ok()?;
+    let at = header
+        .update_time
+        .as_ref()
+        .and_then(crate::time::epoch_seconds);
+    at.or_else(|| {
+        header
+            .create_time
+            .as_ref()
+            .and_then(crate::time::epoch_seconds)
+    })
+    .map(crate::time::SourceTime::unix_ms)
+    .or_else(|| {
+        header
+            .mapping
+            .values()
+            .filter_map(|node| node.message.as_ref()?.create_time.as_ref())
+            .filter_map(time_of)
+            .map(crate::time::SourceTime::unix_ms)
+            .max()
+    })
+}
+
+fn order_key(raw: &serde_json::value::RawValue) -> Vec<u8> {
+    #[derive(serde::Deserialize)]
+    struct Header {
+        create_time: Option<Json>,
+    }
+    // Unrelated fields deserialize as IgnoredAny, including the mapping.
+    let time = serde_json::from_str::<Header>(raw.get())
+        .ok()
+        .and_then(|h| h.create_time)
+        .and_then(|v| v.as_f64());
+    crate::export::number_order(time)
+}
+
 impl crate::export::ExportParser for Export {
     fn scan(
         &mut self,
@@ -99,64 +153,18 @@ impl crate::export::ExportParser for Export {
         item: &mut dyn crate::export::ItemSink,
     ) -> Result<crate::export::ScanStats, crate::export::ScanError> {
         crate::export::scan_array_or_object(reader, |range, raw| {
-            item.push(range, self.order_key(raw), None, raw.get().as_bytes())
+            item.push(
+                range,
+                crate::export::ItemOrder {
+                    sort: order_key(raw),
+                    newest_at: activity_at(raw.get().as_bytes()),
+                    replace: None,
+                },
+                raw.get().as_bytes(),
+            )
         })
     }
 
-    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
-        |raw| {
-            // The conversation's update or create time, else the newest
-            // time of a message in its mapping, as the messages read it.
-            #[derive(serde::Deserialize)]
-            struct Timed {
-                create_time: Option<Json>,
-            }
-            #[derive(serde::Deserialize)]
-            struct Node {
-                message: Option<Timed>,
-            }
-            #[derive(serde::Deserialize)]
-            struct Header {
-                update_time: Option<Json>,
-                create_time: Option<Json>,
-                #[serde(default)]
-                mapping: std::collections::HashMap<String, Node>,
-            }
-            let header = serde_json::from_slice::<Header>(raw).ok()?;
-            let at = header
-                .update_time
-                .as_ref()
-                .and_then(crate::time::epoch_seconds);
-            at.or_else(|| {
-                header
-                    .create_time
-                    .as_ref()
-                    .and_then(crate::time::epoch_seconds)
-            })
-            .map(crate::time::SourceTime::unix_ms)
-            .or_else(|| {
-                header
-                    .mapping
-                    .values()
-                    .filter_map(|node| node.message.as_ref()?.create_time.as_ref())
-                    .filter_map(time_of)
-                    .map(crate::time::SourceTime::unix_ms)
-                    .max()
-            })
-        }
-    }
-    fn order_key(&self, raw: &serde_json::value::RawValue) -> Vec<u8> {
-        #[derive(serde::Deserialize)]
-        struct Header {
-            create_time: Option<Json>,
-        }
-        // Unrelated fields deserialize as IgnoredAny, including the mapping.
-        let time = serde_json::from_str::<Header>(raw.get())
-            .ok()
-            .and_then(|h| h.create_time)
-            .and_then(|v| v.as_f64());
-        crate::export::number_order(time)
-    }
     fn item(
         &mut self,
         bytes: &[u8],

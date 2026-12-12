@@ -89,23 +89,6 @@ struct Database {
 }
 
 impl ExportParser for Database {
-    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
-        |raw| {
-            let value: Json = serde_json::from_slice(raw).ok()?;
-            match Line::of(&value).ok()? {
-                // Only a response row states a time: its assistant message's.
-                Line::Row {
-                    table: "responses",
-                    row,
-                } => row
-                    .get("datetime_utc")
-                    .and_then(time::rfc3339)
-                    .map(crate::time::SourceTime::unix_ms),
-                _ => None,
-            }
-        }
-    }
-
     fn scan(
         &mut self,
         _input: &str,
@@ -114,16 +97,23 @@ impl ExportParser for Database {
     ) -> Result<ScanStats, ScanError> {
         self.superseded.clear();
         let mut seen = HashSet::new();
-        scan_row_dump(reader, |range, value, raw| {
-            let Some(value) = value else {
-                return items.push(range, vec![3], None, raw);
+        scan_row_dump(reader, |range, raw| {
+            let Ok(value) = serde_json::from_slice(raw) else {
+                return items.push(
+                    range,
+                    crate::export::ItemOrder {
+                        sort: vec![3],
+                        ..Default::default()
+                    },
+                    raw,
+                );
             };
-            let (order, table) = match Line::of(value) {
-                Ok(Line::Schema { .. }) => (vec![0], None),
+            let (order, table, newest_at) = match Line::of(&value) {
+                Ok(Line::Schema { .. }) => (vec![0], None, None),
                 Ok(Line::Row {
                     table: "conversations",
                     ..
-                }) => (vec![1], Some("conversations")),
+                }) => (vec![1], Some("conversations"), None),
                 Ok(Line::Row {
                     table: "responses",
                     row,
@@ -131,17 +121,29 @@ impl ExportParser for Database {
                     // LLM reads a conversation's responses in native ID order.
                     let mut order = vec![2];
                     order.extend_from_slice(row.str("id").unwrap_or_default().as_bytes());
-                    (order, Some("responses"))
+                    let newest_at = row
+                        .get("datetime_utc")
+                        .and_then(time::rfc3339)
+                        .map(crate::time::SourceTime::unix_ms);
+                    (order, Some("responses"), newest_at)
                 }
-                _ => (vec![3], None),
+                _ => (vec![3], None, None),
             };
-            let key = table.and_then(|_| row_dump::key(value));
+            let key = table.and_then(|_| row_dump::key(&value));
             if let Some((key, table)) = key.as_ref().zip(table)
                 && !seen.insert(key.clone())
             {
                 *self.superseded.entry(table).or_default() += 1;
             }
-            items.push(range, order, key.as_deref(), raw)
+            items.push(
+                range,
+                crate::export::ItemOrder {
+                    sort: order,
+                    replace: key.as_deref(),
+                    newest_at,
+                },
+                raw,
+            )
         })
     }
 

@@ -1,5 +1,4 @@
-//! A named array inside a JSON object. Serde visits each element; the returned
-//! metadata keeps the surrounding fields with that array replaced by `[]`.
+//! Stream a named collection and keep the surrounding JSON metadata.
 
 use super::*;
 use polylogue_model::Json;
@@ -8,9 +7,11 @@ use serde::de::{Error as _, MapAccess};
 pub(crate) fn scan_nested(
     reader: impl Read,
     path: &[&str],
-    item: impl FnMut(Range<u64>, &RawValue) -> Result<(), String>,
+    mut item: impl FnMut(Range<u64>, &RawValue) -> Result<(), String>,
 ) -> Result<(Json, ScanStats), ScanError> {
-    scan_metadata(reader, path, false, false, item)
+    scan_metadata(reader, path, false, Selection::Array, |range, _, raw| {
+        item(range, raw)
+    })
 }
 
 /// A named array whose enclosing objects must have unique field names.
@@ -18,9 +19,15 @@ pub(crate) fn scan_nested(
 pub(crate) fn scan_nested_unique(
     reader: impl Read,
     path: &[&str],
-    item: impl FnMut(Range<u64>, &RawValue) -> Result<(), String>,
+    mut item: impl FnMut(Range<u64>, &RawValue) -> Result<(), String>,
 ) -> Result<(Json, ScanStats), ScanError> {
-    scan_metadata(reader, path, false, true, item)
+    scan_metadata(
+        reader,
+        path,
+        false,
+        Selection::UniqueArray,
+        |range, _, raw| item(range, raw),
+    )
 }
 
 /// Accepts either a bare record array or the named array in a wrapper object.
@@ -28,17 +35,34 @@ pub(crate) fn scan_nested_unique(
 pub(crate) fn scan_array_or_nested(
     reader: impl Read,
     path: &[&str],
-    item: impl FnMut(Range<u64>, &RawValue) -> Result<(), String>,
+    mut item: impl FnMut(Range<u64>, &RawValue) -> Result<(), String>,
 ) -> Result<(Json, ScanStats), ScanError> {
-    scan_metadata(reader, path, true, false, item)
+    scan_metadata(reader, path, true, Selection::Array, |range, _, raw| {
+        item(range, raw)
+    })
+}
+
+/// A named map. Repeated entry keys reach the caller in source order.
+pub(crate) fn scan_map(
+    reader: impl Read,
+    field: &str,
+    mut item: impl FnMut(Range<u64>, &str, &RawValue) -> Result<(), String>,
+) -> Result<(Json, ScanStats), ScanError> {
+    scan_metadata(
+        reader,
+        &[field],
+        false,
+        Selection::Map,
+        |range, key, raw| item(range, key.expect("a map value has a key"), raw),
+    )
 }
 
 fn scan_metadata(
     reader: impl Read,
     path: &[&str],
     root_array: bool,
-    unique_fields: bool,
-    mut item: impl FnMut(Range<u64>, &RawValue) -> Result<(), String>,
+    selection: Selection,
+    mut item: impl FnMut(Range<u64>, Option<&str>, &RawValue) -> Result<(), String>,
 ) -> Result<(Json, ScanStats), ScanError> {
     let scan_state = Rc::new(RefCell::new(ScanState::default()));
     let input = PositionReader::new(reader, &scan_state);
@@ -46,7 +70,7 @@ fn scan_metadata(
     let result = NestedExport {
         path,
         root_array,
-        unique_fields,
+        selection,
         scan_state: &scan_state,
         item: &mut item,
     }
@@ -56,47 +80,78 @@ fn scan_metadata(
     Ok((metadata, stats))
 }
 
+#[derive(Clone, Copy)]
+enum Selection {
+    Array,
+    UniqueArray,
+    Map,
+}
+
 struct NestedExport<'a, F> {
     path: &'a [&'a str],
     root_array: bool,
-    unique_fields: bool,
+    selection: Selection,
     scan_state: &'a Rc<RefCell<ScanState>>,
     item: &'a mut F,
 }
-impl<'de, F: FnMut(Range<u64>, &RawValue) -> Result<(), String>> DeserializeSeed<'de>
+impl<'de, F: FnMut(Range<u64>, Option<&str>, &RawValue) -> Result<(), String>> DeserializeSeed<'de>
     for NestedExport<'_, F>
 {
     type Value = Json;
     fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<Json, D::Error> {
-        de.deserialize_any(self)
+        if matches!(self.selection, Selection::Map) {
+            de.deserialize_map(self)
+        } else {
+            de.deserialize_any(self)
+        }
     }
 }
-impl<'de, F: FnMut(Range<u64>, &RawValue) -> Result<(), String>> Visitor<'de>
+impl<'de, F: FnMut(Range<u64>, Option<&str>, &RawValue) -> Result<(), String>> Visitor<'de>
     for NestedExport<'_, F>
 {
     type Value = Json;
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("JSON metadata or the selected array")
+        f.write_str(if matches!(self.selection, Selection::Map) {
+            "an export object"
+        } else {
+            "JSON metadata or the selected array"
+        })
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
         let mut value = serde_json::Map::new();
-        let mut selected = false;
         while let Some(key) = map.next_key::<String>()? {
-            if self.unique_fields && value.contains_key(&key) {
+            let repeated = value.contains_key(&key);
+            if repeated && matches!(self.selection, Selection::UniqueArray) {
                 return Err(A::Error::custom("duplicate export metadata field"));
             }
             let child = if self.path.first() == Some(&key.as_str()) {
-                if selected {
-                    return Err(A::Error::custom("duplicate streamed-array field"));
+                if repeated {
+                    return Err(A::Error::custom(
+                        if matches!(self.selection, Selection::Map) {
+                            "duplicate streamed-map field"
+                        } else {
+                            "duplicate streamed-array field"
+                        },
+                    ));
                 }
-                selected = true;
-                map.next_value_seed(NestedExport {
-                    path: &self.path[1..],
-                    root_array: false,
-                    unique_fields: self.unique_fields,
-                    scan_state: self.scan_state,
-                    item: self.item,
-                })?
+                if matches!(self.selection, Selection::Map) {
+                    map.next_value_seed(MapSeed {
+                        scan_state: self.scan_state,
+                        duplicates: DuplicateKeys::EmitAll,
+                        item: &mut |range, key: &str, raw: &RawValue| {
+                            (self.item)(range, Some(key), raw)
+                        },
+                    })?;
+                    Json::Object(Default::default())
+                } else {
+                    map.next_value_seed(NestedExport {
+                        path: &self.path[1..],
+                        root_array: false,
+                        selection: self.selection,
+                        scan_state: self.scan_state,
+                        item: self.item,
+                    })?
+                }
             } else {
                 map.next_value::<Json>()?
             };
@@ -108,7 +163,7 @@ impl<'de, F: FnMut(Range<u64>, &RawValue) -> Result<(), String>> Visitor<'de>
         if self.path.is_empty() || self.root_array {
             ArraySeed {
                 scan_state: self.scan_state,
-                item: self.item,
+                item: &mut |range, raw: &RawValue| (self.item)(range, None, raw),
             }
             .visit_seq(seq)?;
             return Ok(Json::Array(Vec::new()));

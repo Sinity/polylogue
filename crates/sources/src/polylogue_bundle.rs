@@ -121,34 +121,32 @@ pub fn open(_: &Path) -> Option<Parse> {
     Some(Parse::Export(Box::new(Bundle)))
 }
 struct Bundle;
-impl ExportParser for Bundle {
-    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
-        |raw| {
-            // Only the time is read; the rest of the record is skipped.
-            #[derive(serde::Deserialize)]
-            struct Timed {
-                at: Option<polylogue_model::Timestamp>,
-            }
-            #[derive(serde::Deserialize)]
-            struct Data {
-                message: Option<Timed>,
-                event: Option<Timed>,
-            }
-            #[derive(serde::Deserialize)]
-            struct Item {
-                record: String,
-                data: Data,
-            }
-            let item = serde_json::from_slice::<Item>(raw).ok()?;
-            let timed = match item.record.as_str() {
-                "message" => item.data.message,
-                "event" => item.data.event,
-                _ => None,
-            };
-            timed?.at.map(|at| at.unix_ms())
-        }
+fn activity_at(raw: &[u8]) -> Option<i64> {
+    // Only the time is read; the rest of the record is skipped.
+    #[derive(serde::Deserialize)]
+    struct Timed {
+        at: Option<polylogue_model::Timestamp>,
     }
+    #[derive(serde::Deserialize)]
+    struct Data {
+        message: Option<Timed>,
+        event: Option<Timed>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Item {
+        record: String,
+        data: Data,
+    }
+    let item = serde_json::from_slice::<Item>(raw).ok()?;
+    let timed = match item.record.as_str() {
+        "message" => item.data.message,
+        "event" => item.data.event,
+        _ => None,
+    };
+    timed?.at.map(|at| at.unix_ms())
+}
 
+impl ExportParser for Bundle {
     fn scan(
         &mut self,
         _: &str,
@@ -166,7 +164,15 @@ impl ExportParser for Bundle {
                     order.extend_from_slice(reference.as_bytes());
                 }
             }
-            item.push(range, order, None, raw)
+            item.push(
+                range,
+                crate::export::ItemOrder {
+                    sort: order,
+                    newest_at: activity_at(raw),
+                    replace: None,
+                },
+                raw,
+            )
         })
     }
     fn begin(&mut self, _: u64, _: Option<&[u8]>) -> Result<Option<ParseStep>, String> {

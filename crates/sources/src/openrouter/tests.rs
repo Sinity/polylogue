@@ -183,14 +183,16 @@ fn integer_time_id_and_object_key_order_matches_optional_tuple_comparison() {
 }
 
 #[test]
-fn ordering_reads_last_header_values_without_parsing_the_message_body() {
+fn ordering_and_activity_read_last_header_values() {
     let raw=serde_json::value::RawValue::from_string(r#"{"id":"old","createdAt":"2026-01-02T00:00:00Z","id":"new","createdAt":"1969-12-31T23:59:59.999Z","content":{"nested":[1,2,3]}}"#.into()).unwrap();
     // -1 ms is 0xffff_ffff_ffff_ffff with the sign bit flipped.
     let expected = vec![
         1, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1, b'n', b'e', b'w', 0, 0, b'k', b'e',
         b'y',
     ];
-    assert_eq!(message_order(&raw, "key"), expected);
+    let order = message_order(&raw, "key");
+    assert_eq!(order.sort, expected);
+    assert_eq!(order.newest_at, Some(-1));
 }
 
 #[cfg(target_os = "linux")]
@@ -291,13 +293,18 @@ fn listed_items_are_the_message_text_and_reasoning() {
 
 #[test]
 fn a_message_states_its_creation_time_as_the_newest_time() {
-    let newest = OpenRouter::default().newest_time();
-    let message =
-        json!({"id": "msg-1-aaa", "type": "user", "createdAt": "2025-08-04T20:01:00.000Z"});
-    assert_eq!(
-        newest(&serde_json::to_vec(&message).unwrap()),
-        Some(1_754_337_660_000)
-    );
-    let untimed = json!({"id": "msg-2-bbb", "type": "user"});
-    assert_eq!(newest(&serde_json::to_vec(&untimed).unwrap()), None);
+    for (message, expected) in [
+        (
+            json!({"id": "msg-1-aaa", "type": "user", "createdAt": "2025-08-04T20:01:00.000Z"}),
+            Some(1_754_337_660_000),
+        ),
+        (json!({"id": "msg-2-bbb", "type": "user"}), None),
+    ] {
+        let bytes = serde_json::to_vec(&json!({"messages": {"entry": message}})).unwrap();
+        let mut sink = crate::export::fixture::Counter::default();
+        let stats = OpenRouter::default()
+            .scan("synthetic", &mut std::io::Cursor::new(bytes), &mut sink)
+            .unwrap();
+        assert_eq!((stats.elements, sink.newest_at), (1, expected));
+    }
 }
