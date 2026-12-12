@@ -43,6 +43,11 @@ pub struct Start {
 #[serde(deny_unknown_fields)]
 pub struct Claim {
     pub session: SessionId,
+    /// The addressed Claude Code transcript, before any hook output.
+    pub transcript: Option<PathBuf>,
+    /// A later hook can request a visibility barrier without taking mail.
+    #[serde(default)]
+    pub observe_only: bool,
 }
 
 /// The synchronous permission hook asks for a decision given ahead.
@@ -51,7 +56,6 @@ pub struct Claim {
 pub struct Permission {
     pub session: SessionId,
     pub tool: String,
-    #[serde(default)]
     pub input: serde_json::Value,
 }
 

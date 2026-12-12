@@ -1,6 +1,22 @@
 use super::*;
 use serde_json::json;
 
+fn shown<'a>(lines: &str, ids: &'a [String]) -> Vec<&'a str> {
+    let mut found = std::collections::BTreeSet::new();
+    for line in lines
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+    {
+        if let Some((_, items)) = headers(&line) {
+            found.extend(items.into_iter().map(str::to_owned));
+        }
+    }
+    ids.iter()
+        .filter(|id| found.contains(*id))
+        .map(String::as_str)
+        .collect()
+}
+
 fn line(value: Value) -> String {
     format!("{value}\n")
 }
@@ -107,73 +123,132 @@ fn a_later_item_quoting_a_reference_shows_nothing() {
     assert_eq!(shown(&joined, &ids), ["d1"]);
 }
 
-fn note(transcript: &Path, offset: u64, ids: &[&str]) -> HandedOver {
-    HandedOver {
-        transcript: transcript.to_owned(),
-        offset,
-        deliveries: ids.iter().map(|id| (*id).to_owned()).collect(),
-    }
+fn s1() -> SessionId {
+    SessionId::parse("claude-code:s1").unwrap()
 }
 
-/// A reference written before the hand-over is no evidence: the note reads
-/// from where the transcript ended then.
-#[test]
-fn a_reference_before_the_hand_over_shows_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("s1.jsonl");
-    let before = hook_context(&message_header("operator", "d1", "annotation:a1"));
-    std::fs::write(&path, &before).unwrap();
-    let offset = before.len() as u64;
-    let mut recorded = Vec::new();
-    let kept = settle(vec![note(&path, offset, &["d1"])], transcript_after, |id| {
-        recorded.push(id.to_owned());
-        true
-    })
-    .kept;
-    assert!(recorded.is_empty());
-    assert_eq!(kept, [note(&path, offset, &["d1"])]);
+fn watches(path: &Path) -> std::collections::BTreeMap<String, Watch> {
+    let anchor = Anchor::before(&s1(), path).unwrap();
+    std::collections::BTreeMap::from([(
+        "d1".into(),
+        Watch {
+            anchor,
+            channel: Channel::Hook,
+            stopped_since: None,
+        },
+    )])
 }
 
-/// A confirmation the daemon did not take is looked for again from the same
-/// place, and recorded once it takes it; a transcript that cannot be read
-/// now (not written yet) keeps the note as it is.
+fn append(path: &Path, bytes: &[u8]) {
+    use std::io::Write as _;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(bytes)
+        .unwrap();
+}
+
 #[test]
-fn an_unrecorded_confirmation_and_a_missing_transcript_keep_the_note() {
+fn a_rotated_rewritten_or_partial_record_is_not_a_witness() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("s1.jsonl");
-    let missing = settle(vec![note(&path, 0, &["d1"])], transcript_after, |_| true);
-    assert!(!missing.complete, "a transcript not read");
-    assert_eq!(missing.kept, [note(&path, 0, &["d1"])]);
-    let shown_line = hook_context(&message_header("operator", "d1", "annotation:a1"));
-    std::fs::write(&path, &shown_line).unwrap();
-    let failed = settle(missing.kept, transcript_after, |_| false);
-    assert!(!failed.complete, "a confirmation not recorded");
-    assert_eq!(
-        failed.kept,
-        [note(&path, 0, &["d1"])],
-        "the position stays before the line"
+    let item = hook_context(&message_header("operator", "d1", "annotation:a1"));
+    append(&path, item.as_bytes());
+    append(&path, &item.as_bytes()[..5]);
+    let mut open = watches(&path);
+    let mut scans = Transcripts::default();
+    append(&path, &item.as_bytes()[5..]);
+    let never = |_: &str, _: u64| -> bool { panic!("pre-existing or substituted evidence") };
+    scans.observe(&s1(), &mut open, |_, _, _| false, never);
+    std::fs::write(&path, format!("{}\n{item}", "x".repeat(item.len() + 4))).unwrap();
+    scans.observe(&s1(), &mut open, |_, _, _| false, never);
+    std::fs::rename(&path, dir.path().join("rotated")).unwrap();
+    std::fs::write(&path, item.repeat(3)).unwrap();
+    Transcripts::default().observe(&s1(), &mut open, |_, _, _| false, never);
+}
+
+#[test]
+fn a_partial_record_cannot_be_completed_by_a_rewritten_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s1.jsonl");
+    append(&path, b"{}\n");
+    let mut open = watches(&path);
+    let mut scans = Transcripts::default();
+    let item = hook_context(&message_header("operator", "d1", "annotation:a1"));
+    append(&path, &item.as_bytes()[..12]);
+    let never = |_: &str, _: u64| -> bool { panic!("substituted evidence") };
+    scans.observe(&s1(), &mut open, |_, _, _| false, never);
+    std::fs::write(&path, format!("{{}}\nxxxxxxxxxxxx{}", &item[12..])).unwrap();
+    scans.observe(&s1(), &mut open, |_, _, _| false, never);
+}
+
+#[test]
+fn a_failed_commit_and_a_restart_replay_only_complete_addressed_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s1.jsonl");
+    let mut open = watches(&path);
+    let mut scans = Transcripts::default();
+    let message = message_header("operator", "d1", "annotation:a1");
+    let mut record = json!({"type":"attachment","sessionId":"other",
+        "attachment":{"type":"hook_additional_context","content":[message]}});
+    append(&path, line(record.clone()).as_bytes());
+    append(
+        &path,
+        line(json!({"type":"user","sessionId":"s1","origin":{
+        "kind":"peer","verifiedPeerPid":9,"body":message}}))
+        .as_bytes(),
     );
-    let mut recorded = Vec::new();
-    let settled = settle(failed.kept, transcript_after, |id| {
-        recorded.push(id.to_owned());
-        true
-    });
-    assert_eq!(recorded, ["d1"]);
-    assert!(settled.complete);
-    assert!(settled.kept.is_empty());
+    append(&path, b"{bad json}\n");
+    let start = std::fs::metadata(&path).unwrap().len();
+    record["sessionId"] = json!("s1");
+    let item = line(record);
+    append(&path, item.trim_end().as_bytes());
+    let mut pinned = None;
+    scans.observe(
+        &s1(),
+        &mut open,
+        |_, _, anchor| {
+            pinned = Some(anchor.encode().unwrap());
+            true
+        },
+        |_, _| panic!("wrong kind, identity or incomplete"),
+    );
+    append(&path, b"\n");
+    let mut hits = Vec::new();
+    scans.observe(
+        &s1(),
+        &mut open,
+        |_, _, _| false,
+        |id, offset| {
+            hits.push((id.to_owned(), offset));
+            false
+        },
+    );
+    assert_eq!(hits, [("d1".to_owned(), start)]);
+    open.get_mut("d1").unwrap().anchor = serde_json::from_str(&pinned.unwrap()).unwrap();
+    let after = Transcripts::default().observe(
+        &s1(),
+        &mut open,
+        |_, _, _| false,
+        |id, offset| id == "d1" && offset == start,
+    );
+    assert!(after["d1"] == Progress::Seen);
 }
 
-/// A subagent whose file was not there at the hand-over is found under one
-/// of its session's workflow directories once it appears.
 #[test]
-fn a_subagent_transcript_is_found_where_it_appears() {
+fn a_subagent_transcript_is_found_only_under_its_native_identity() {
     let dir = tempfile::tempdir().unwrap();
     let recorded = dir.path().join("s1/subagents/agent-a1.jsonl");
-    assert_eq!(located(&recorded), recorded);
+    let session = SessionId::parse("claude-code:agent-a1").unwrap();
     let run = dir.path().join("s1/subagents/workflows/wf1");
     std::fs::create_dir_all(&run).unwrap();
-    std::fs::write(run.join("agent-a1.jsonl"), "").unwrap();
-    assert_eq!(located(&recorded), run.join("agent-a1.jsonl"));
+    let path = run.join("agent-a1.jsonl");
+    std::fs::write(&path, line(json!({"sessionId":"s1","agentId":"a2"}))).unwrap();
+    assert_eq!(located(&recorded, &session), recorded);
+    std::fs::write(&path, line(json!({"sessionId":"s1","agentId":"a1"}))).unwrap();
+    assert_eq!(located(&recorded, &session), path);
 }
 
 /// A user item the harness wrote for the transcript only (a compaction
@@ -199,16 +274,39 @@ fn a_typed_prompt_quoting_a_reference_shows_nothing() {
     assert!(shown(&typed, &["d1".to_owned()]).is_empty());
 }
 
-/// A session's transcript not there at the hand-over is found under any
-/// project directory once it appears, the harness may name its project
-/// directory otherwise than the one derived from the session's directory.
 #[test]
-fn a_sessions_transcript_is_found_under_any_project_directory() {
+fn a_large_record_continues_across_reads_and_respects_each_floor() {
     let dir = tempfile::tempdir().unwrap();
-    let recorded = dir.path().join("projects/-home-op-work/s1.jsonl");
-    assert_eq!(located(&recorded), recorded);
-    let actual = dir.path().join("projects/-home-op-work-1a2b3c");
-    std::fs::create_dir_all(&actual).unwrap();
-    std::fs::write(actual.join("s1.jsonl"), "").unwrap();
-    assert_eq!(located(&recorded), actual.join("s1.jsonl"));
+    let path = dir.path().join("s1.jsonl");
+    append(&path, b"{}\n");
+    let mut open = watches(&path);
+    let message = format!(
+        "{}\n{}\n\n{}",
+        message_header("operator", "d1", "annotation:a1"),
+        "x".repeat(300_000),
+        message_header("operator", "d2", "annotation:a2")
+    );
+    append(&path, hook_context(&message).as_bytes());
+    open.insert(
+        "d2".into(),
+        Watch {
+            anchor: Anchor::before(&s1(), &path).unwrap(),
+            channel: Channel::Hook,
+            stopped_since: None,
+        },
+    );
+    let mut scans = Transcripts::default();
+    let mut hits = Vec::new();
+    for _ in 0..2 {
+        scans.observe(
+            &s1(),
+            &mut open,
+            |_, _, _| false,
+            |id, _| {
+                hits.push(id.to_owned());
+                true
+            },
+        );
+    }
+    assert_eq!(hits, ["d1"]);
 }

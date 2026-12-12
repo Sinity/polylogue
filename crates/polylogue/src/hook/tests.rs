@@ -1160,11 +1160,21 @@ fn an_elapsed_hook_deadline_sends_no_request_or_delivery() {
             session_start: false
         })
     );
-    assert!(claim(&startup, &SessionId::parse("codex:turn-1").unwrap(), until).is_none());
+    assert!(
+        claim(
+            &startup,
+            &SessionId::parse("codex:turn-1").unwrap(),
+            None,
+            "expired",
+            until
+        )
+        .is_none()
+    );
     permission(
         &startup,
         &SessionId::parse("claude-code:turn-1").unwrap(),
-        &json!({}),
+        &json!({"tool_name":"Read","tool_input":{}}),
+        "expired",
         until,
     );
     assert_eq!(

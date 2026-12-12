@@ -10,8 +10,11 @@
 //! subagent's report, a later message or brief that quotes the reference, a
 //! record kept for the transcript only, or anything before the hand-over)
 //! is no such evidence.
-use crate::mailbox::HandedOver;
+use polylogue_model::{SessionId, live::channel::Channel};
 use serde_json::Value;
+use std::fs::File;
+use std::io;
+use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 
 /// The first line of a message Polylogue hands to a session: who sent it,
@@ -20,11 +23,15 @@ pub(crate) fn message_header(author: &str, delivery: &str, family: &str) -> Stri
     format!("Message from {author} (delivery:{delivery}, {family}):")
 }
 
-/// Whether `line` is [`message_header`] for the delivery `id`.
-fn is_message_header(line: &str, id: &str) -> bool {
-    line.starts_with("Message from ")
-        && line.ends_with("):")
-        && line.contains(&format!(" (delivery:{id}, "))
+fn header(text: &str) -> Option<&str> {
+    let line = text
+        .lines()
+        .next()?
+        .strip_prefix("Message from ")?
+        .strip_suffix("):")?;
+    let (_, rest) = line.split_once(" (delivery:")?;
+    let (id, _) = rest.split_once(", ")?;
+    Some(id)
 }
 
 /// The texts of a message's content: a string, or its text blocks.
@@ -45,175 +52,406 @@ fn strings(value: &Value) -> Vec<&str> {
     }
 }
 
-/// Whether a Claude Code transcript line is an item the harness inserted
-/// into the session's own conversation carrying the message of delivery
-/// `id`:
-/// - a hook's additional context in which a block (the start of the
-///   context, or a part after a blank line, as the hook joins the messages
-///   it hands over) begins with the message's header;
-/// - a user turn the harness's inbox made of a message from another
-///   process (`origin.kind` `peer`, with the socket peer it verified),
-///   whose message (`origin.body`, or the content after the harness's
-///   first line) begins with the header. Polylogue writes plain messages,
-///   so its own are never another session's report or envelope.
-///
-/// A side conversation's lines, a compaction summary and a record kept for
-/// the transcript only are no turn put before the model as sent.
-fn carries(line: &Value, id: &str) -> bool {
-    if line["isSidechain"] == true
-        || line["isCompactSummary"] == true
-        || line["isVisibleInTranscriptOnly"] == true
-    {
-        return false;
+/// Extract each header once, keeping its native item kind. A queued
+/// prompt, hook stdout or a reference quoted in prose is not a witness.
+fn headers(line: &Value) -> Option<(Channel, Vec<&str>)> {
+    if [
+        "isSidechain",
+        "isCompactSummary",
+        "isVisibleInTranscriptOnly",
+    ]
+    .iter()
+    .any(|key| {
+        line.get(*key)
+            .is_some_and(|flag| flag.as_bool() != Some(false))
+    }) {
+        return None;
     }
-    let first_line_is_header = |text: &str| {
-        text.lines()
-            .next()
-            .is_some_and(|first| is_message_header(first, id))
-    };
-    match line["type"].as_str() {
-        Some("attachment") if line["attachment"]["type"] == "hook_additional_context" => {
-            strings(&line["attachment"]["content"])
+    match line["type"].as_str()? {
+        "attachment" if line["attachment"]["type"] == "hook_additional_context" => {
+            let ids = strings(&line["attachment"]["content"])
                 .into_iter()
-                .any(|text| {
-                    std::iter::once(text)
-                        .chain(text.match_indices("\n\n").map(|(at, _)| &text[at + 2..]))
-                        .any(first_line_is_header)
+                .flat_map(|text| {
+                    std::iter::once(text).chain(
+                        text.match_indices("\n\n")
+                            .map(move |(at, _)| &text[at + 2..]),
+                    )
                 })
+                .filter_map(header)
+                .collect();
+            Some((Channel::Hook, ids))
         }
-        Some("user")
-            if line["origin"]["kind"] == "peer" && line["origin"]["verifiedPeerPid"].is_u64() =>
+        "user"
+            if line["origin"]["kind"] == "peer"
+                && line["origin"]["verifiedPeerPid"]
+                    .as_u64()
+                    .is_some_and(|pid| pid > 0) =>
         {
-            match line["origin"]["body"].as_str() {
-                Some(body) => first_line_is_header(body),
+            let ids = match line["origin"].get("body") {
+                Some(body) => header(body.as_str()?).into_iter().collect(),
                 None => strings(&line["message"]["content"])
                     .into_iter()
-                    .filter_map(|text| text.split_once('\n').map(|(_, message)| message))
-                    .any(first_line_is_header),
-            }
+                    .filter_map(|text| header(text.split_once('\n')?.1))
+                    .collect(),
+            };
+            Some((Channel::Inbox, ids))
         }
-        _ => false,
+        _ => None,
     }
 }
 
-/// The deliveries among `ids` that the complete transcript lines `lines`
-/// show inserted into the conversation.
-pub(crate) fn shown<'a>(lines: &str, ids: &'a [String]) -> Vec<&'a str> {
-    let items: Vec<Value> = lines
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
-    ids.iter()
-        .filter(|id| items.iter().any(|item| carries(item, id)))
-        .map(String::as_str)
-        .collect()
+/// Pin the file and the bytes at the boundary. Path, length or wall
+/// clock alone cannot distinguish rotation and truncate/rewrite.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+struct Generation {
+    device: u64,
+    inode: u64,
+    created: Option<std::time::SystemTime>,
+}
+impl Generation {
+    fn of(file: &File) -> io::Result<Self> {
+        let m = file.metadata()?;
+        Ok(Self {
+            device: m.dev(),
+            inode: m.ino(),
+            created: m.created().ok(),
+        })
+    }
 }
 
-/// The transcript a note watches: its recorded path, or, where the file
-/// was not there at the hand-over, the same file where it appears: for a
-/// subagent under one of the session's workflow directories, for a
-/// session under any project directory (the recorded one is derived from
-/// the session's directory, and the harness may name its project
-/// directory otherwise).
-pub(crate) fn located(recorded: &Path) -> PathBuf {
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Anchor {
+    path: PathBuf,
+    generation: Option<Generation>,
+    floor: u64,
+    boundary: [u8; 32],
+    partial: bool,
+}
+
+fn open(path: &Path) -> io::Result<File> {
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(io::Error::other("not a regular transcript"));
+    }
+    File::open(path)
+}
+
+fn boundary(file: &File, end: u64) -> io::Result<([u8; 32], bool)> {
+    let mut window = [0; 4096];
+    let start = end.saturating_sub(window.len() as u64);
+    let bytes = &mut window[..(end - start) as usize];
+    file.read_exact_at(bytes, start)?;
+    Ok((
+        *blake3::hash(bytes).as_bytes(),
+        bytes.last().is_some_and(|b| *b != b'\n'),
+    ))
+}
+
+/// A subagent's native rows identify the parent and agent separately.
+/// A relocated file must provide positive native identity.
+fn addressed(line: &Value, session: &SessionId, path: &Path, required: bool) -> bool {
+    let native = session.native().as_str();
+    let parent = path
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|v| v == "subagents"))
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .and_then(|x| x.to_str());
+    let agent = native.strip_prefix("agent-").filter(|_| parent.is_some());
+    let matches = |key: &str, want: &str| {
+        line.get(key)
+            .map_or(!required, |v| v.as_str() == Some(want))
+    };
+    if let Some(agent) = agent {
+        matches("sessionId", parent.unwrap_or(native)) && matches("agentId", agent)
+    } else {
+        matches("sessionId", native) && line.get("agentId").is_none_or(Value::is_null)
+    }
+}
+
+/// The expected path comes from the hook or registry. Where Claude
+/// chooses another project or workflow directory, accept only an
+/// unambiguous file whose native records identify this recipient.
+pub(crate) fn located(recorded: &Path, session: &SessionId) -> PathBuf {
     if recorded.exists() {
         return recorded.to_owned();
     }
     let found = (|| {
         let file = recorded.file_name()?;
         let parent = recorded.parent()?;
-        let candidates = if parent.file_name()? == "subagents" {
+        let root = if parent.file_name()? == "subagents" {
             parent.join("workflows")
+        } else if parent.parent()?.file_name()? == "projects" {
+            parent.parent()?.to_owned()
         } else {
-            let projects = parent.parent()?;
-            if projects.file_name()? != "projects" {
-                return None;
-            }
-            projects.to_owned()
+            return None;
         };
-        std::fs::read_dir(candidates)
-            .ok()?
-            .filter_map(Result::ok)
-            .map(|directory| directory.path().join(file))
-            .find(|path| path.exists())
+        relocated(&root, file, session)
     })();
     found.unwrap_or_else(|| recorded.to_owned())
 }
 
-/// The transcript's complete lines from `offset`, and where they end.
-pub(crate) fn transcript_after(path: &Path, offset: u64) -> std::io::Result<(String, u64)> {
-    use std::io::{Read as _, Seek as _};
-    let mut file = std::fs::File::open(path)?;
-    file.seek(std::io::SeekFrom::Start(offset))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    let complete = bytes
-        .iter()
-        .rposition(|b| *b == b'\n')
-        .map_or(0, |at| at + 1);
-    bytes.truncate(complete);
-    let read_to = offset + u64::try_from(complete).unwrap_or(0);
-    Ok((String::from_utf8_lossy(&bytes).into_owned(), read_to))
-}
-
-/// What [`settle`] left: the notes still waiting, and whether every note's
-/// transcript was read and every delivery it showed was recorded.
-pub(crate) struct Settled {
-    pub kept: Vec<HandedOver>,
-    pub complete: bool,
-}
-
-/// Settles what the notes' transcripts now show: each delivery shown is
-/// handed to `record`, and goes from its note once `record` took it. A note
-/// whose transcript cannot be read now waits as it is. Its position moves
-/// past the lines read only when every delivery they showed was recorded,
-/// so a confirmation the daemon did not take is found again next time.
-pub(crate) fn settle(
-    entries: Vec<HandedOver>,
-    read: impl Fn(&Path, u64) -> std::io::Result<(String, u64)>,
-    mut record: impl FnMut(&str) -> bool,
-) -> Settled {
-    let mut kept = Vec::new();
-    let mut complete = true;
-    // Each transcript is looked for once per pass, and a note follows its
-    // transcript to where it was found, so the next pass finds it with one
-    // `stat`.
-    let mut found = std::collections::BTreeMap::<PathBuf, PathBuf>::new();
-    for mut entry in entries {
-        let path = found
-            .entry(entry.transcript.clone())
-            .or_insert_with(|| located(&entry.transcript))
-            .clone();
-        if path.exists() {
-            entry.transcript = path;
-        }
-        let Ok((lines, read_to)) = read(&entry.transcript, entry.offset) else {
-            complete = false;
-            kept.push(entry);
-            continue;
-        };
-        let shown: Vec<String> = shown(&lines, &entry.deliveries)
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        let mut unrecorded = false;
-        entry.deliveries.retain(|id| {
-            if !shown.contains(id) {
-                return true;
+pub(crate) fn relocated(
+    root: &Path,
+    file: &std::ffi::OsStr,
+    session: &SessionId,
+) -> Option<PathBuf> {
+    let mut matches = std::fs::read_dir(root)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|dir| dir.path().join(file))
+        .filter(|path| {
+            let Ok(file) = open(path) else {
+                return false;
+            };
+            use std::io::BufRead as _;
+            let mut reader = io::BufReader::new(file);
+            let mut bytes = Vec::new();
+            // Native metadata may precede the first session item.
+            while let Ok(n) = reader.read_until(b'\n', &mut bytes) {
+                if n == 0 || !bytes.ends_with(b"\n") {
+                    break;
+                }
+                if let Ok(line) = serde_json::from_slice::<Value>(&bytes)
+                    && line.get("sessionId").is_some()
+                {
+                    return addressed(&line, session, path, true);
+                }
+                bytes.clear();
             }
-            let recorded = record(id);
-            unrecorded |= !recorded;
-            !recorded
+            false
         });
-        complete &= !unrecorded;
-        if !unrecorded {
-            entry.offset = read_to;
+    let one = matches.next()?;
+    matches.next().is_none().then_some(one)
+}
+
+impl Anchor {
+    fn addressed_path(session: &SessionId, path: &Path) -> bool {
+        session.origin().as_str() == "claude-code"
+            && path.is_absolute()
+            && path.file_stem().and_then(|x| x.to_str()) == Some(session.native().as_str())
+            && path.extension().is_some_and(|ext| ext == "jsonl")
+    }
+
+    pub(crate) fn before(session: &SessionId, path: &Path) -> io::Result<Self> {
+        if !Self::addressed_path(session, path) {
+            return Err(io::Error::other(
+                "transcript does not identify the hook recipient",
+            ));
         }
-        if !entry.deliveries.is_empty() {
-            kept.push(entry);
+        let path = located(path, session);
+        match open(&path) {
+            Ok(file) => {
+                let floor = file.metadata()?.len();
+                let (boundary, partial) = boundary(&file, floor)?;
+                Ok(Self {
+                    path,
+                    generation: Some(Generation::of(&file)?),
+                    floor,
+                    boundary,
+                    partial,
+                })
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self {
+                path,
+                generation: None,
+                floor: 0,
+                boundary: *blake3::hash(&[]).as_bytes(),
+                partial: false,
+            }),
+            Err(error) => Err(error),
         }
     }
-    Settled { kept, complete }
+
+    pub(crate) fn encode(&self) -> io::Result<String> {
+        serde_json::to_string(self).map_err(io::Error::other)
+    }
+}
+
+pub(crate) struct Watch {
+    pub anchor: Anchor,
+    pub channel: Channel,
+    pub stopped_since: Option<i64>,
+}
+
+/// One continuation per active generation. A partial record stays here
+/// across bounded reads. Its start is the durable replay point on failure.
+#[derive(Default)]
+pub(crate) struct Transcripts {
+    cursors: std::collections::BTreeMap<Generation, Cursor>,
+}
+struct Cursor {
+    start: u64,
+    partial: Vec<u8>,
+    skip: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Progress {
+    Complete,
+    Pending,
+    Partial,
+    Unavailable,
+    Seen,
+}
+
+impl Transcripts {
+    pub(crate) fn observe(
+        &mut self,
+        session: &SessionId,
+        watches: &mut std::collections::BTreeMap<String, Watch>,
+        mut bind: impl FnMut(&str, Channel, &Anchor) -> bool,
+        mut seen: impl FnMut(&str, u64) -> bool,
+    ) -> std::collections::BTreeMap<String, Progress> {
+        use std::collections::BTreeMap;
+        let mut groups = BTreeMap::<Generation, (File, Vec<String>)>::new();
+        let mut progress = BTreeMap::new();
+        let mut located_paths = BTreeMap::<PathBuf, PathBuf>::new();
+        for (id, watch) in watches.iter_mut() {
+            progress.insert(id.clone(), Progress::Unavailable);
+            let anchor = &mut watch.anchor;
+            if !Anchor::addressed_path(session, &anchor.path)
+                || (anchor.generation.is_none() && anchor.floor != 0)
+            {
+                continue;
+            }
+            let path = if anchor.generation.is_none() {
+                located_paths
+                    .entry(anchor.path.clone())
+                    .or_insert_with(|| located(&anchor.path, session))
+                    .clone()
+            } else {
+                anchor.path.clone()
+            };
+            let Ok(file) = open(&path) else { continue };
+            let Ok(generation) = Generation::of(&file) else {
+                continue;
+            };
+            if let Some(expected) = &anchor.generation {
+                if expected != &generation {
+                    continue;
+                }
+            } else {
+                let mut pinned = anchor.clone();
+                pinned.path = path;
+                pinned.generation = Some(generation.clone());
+                if !bind(id, watch.channel, &pinned) {
+                    continue;
+                }
+                *anchor = pinned;
+            }
+            if !boundary(&file, anchor.floor).is_ok_and(|b| b == (anchor.boundary, anchor.partial))
+            {
+                continue;
+            }
+            groups
+                .entry(generation)
+                .or_insert_with(|| (file, Vec::new()))
+                .1
+                .push(id.clone());
+        }
+        for (generation, (file, ids)) in groups {
+            let first = ids
+                .iter()
+                .map(|id| &watches[id].anchor)
+                .min_by_key(|a| a.floor)
+                .expect("group has a delivery");
+            let cursor = self.cursors.entry(generation).or_insert_with(|| Cursor {
+                start: first.floor,
+                partial: Vec::new(),
+                skip: first.partial,
+            });
+            let Ok(size) = file.metadata().map(|m| m.len()) else {
+                continue;
+            };
+            let read_at = cursor.start + cursor.partial.len() as u64;
+            if size < read_at {
+                continue;
+            }
+            // Never finish a buffered record with bytes from a different
+            // tail after a same-file rewrite.
+            if !cursor.partial.is_empty() && size > read_at {
+                let tail = &cursor.partial[cursor.partial.len().saturating_sub(4096)..];
+                let mut current = [0; 4096];
+                if file
+                    .read_exact_at(&mut current[..tail.len()], read_at - tail.len() as u64)
+                    .is_err()
+                    || &current[..tail.len()] != tail
+                {
+                    continue;
+                }
+            }
+            let mut bytes = vec![0; (size - read_at).min(256 * 1024) as usize];
+            let Ok(n) = file.read_at(&mut bytes, read_at) else {
+                continue;
+            };
+            // Match only this pass's validated anchors. Another claim can
+            // share the inode but have a different, invalidated boundary.
+            let eligible: std::collections::BTreeSet<_> = ids.iter().map(String::as_str).collect();
+            let mut failed = false;
+            for chunk in bytes[..n].split_inclusive(|b| *b == b'\n') {
+                if !chunk.ends_with(b"\n") {
+                    cursor.partial.extend_from_slice(chunk);
+                    break;
+                }
+                let previous = cursor.partial.len();
+                cursor.partial.extend_from_slice(chunk);
+                if !cursor.skip
+                    && let Ok(line) = serde_json::from_slice::<Value>(&cursor.partial)
+                    && let Some((kind, headers)) = headers(&line)
+                {
+                    for id in headers {
+                        if let Some(watch) = watches.get(id)
+                            && eligible.contains(id)
+                            && watch.channel == kind
+                            && cursor.start >= watch.anchor.floor
+                            && progress.get(id) != Some(&Progress::Seen)
+                            && addressed(
+                                &line,
+                                session,
+                                &watch.anchor.path,
+                                kind == Channel::Inbox || watch.anchor.floor == 0,
+                            )
+                        {
+                            if seen(id, cursor.start) {
+                                progress.insert(id.to_owned(), Progress::Seen);
+                            } else {
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if failed {
+                    cursor.partial.truncate(previous);
+                    break;
+                }
+                cursor.skip = false;
+                cursor.start += cursor.partial.len() as u64;
+                cursor.partial.clear();
+            }
+            let status = if failed || cursor.start + (cursor.partial.len() as u64) < size {
+                Progress::Pending
+            } else if cursor.partial.is_empty() {
+                Progress::Complete
+            } else {
+                Progress::Partial
+            };
+            for id in ids {
+                if progress[&id] != Progress::Seen {
+                    progress.insert(id, status);
+                }
+            }
+        }
+        progress
+    }
+
+    pub(crate) fn retain<'a>(&mut self, watches: impl Iterator<Item = &'a Watch>) {
+        let active: std::collections::BTreeSet<_> = watches
+            .filter_map(|w| w.anchor.generation.as_ref())
+            .collect();
+        self.cursors
+            .retain(|generation, _| active.contains(generation));
+    }
 }
 
 #[cfg(test)]

@@ -1050,7 +1050,7 @@ fn append(path: &Path, line: &str) {
 
 /// A message handed to the session's hook is `delivered`; once its
 /// reference appears in the session's own transcript after the hand-over,
-/// a later hook event of the session records `in_conversation`
+/// a later hook event waits for the daemon to commit `in_conversation`
 /// (agent-context.md, Deliveries). A reference that appears only in a
 /// subagent's transcript is not the session's.
 #[test]
@@ -1094,6 +1094,23 @@ fn a_delivery_seen_in_the_recipients_own_transcript_is_in_conversation() {
         .to_string(),
     );
     hook_with_transcript(&env, root.path(), "PreToolUse", &main, Some("a1"));
+    hook_with_transcript(&env, root.path(), "PreToolUse", &main, None);
+    assert_eq!(outcome(), "delivered");
+
+    // A peer turn is the wrong route for a hook delivery. An attachment
+    // attributed to another native session is not evidence either.
+    append(
+        &main,
+        &json!({"type":"user","sessionId":"s1",
+        "origin":{"kind":"peer","verifiedPeerPid":42,"body":context}})
+        .to_string(),
+    );
+    append(
+        &main,
+        &json!({"type":"attachment","sessionId":"s2",
+        "attachment":{"type":"hook_additional_context","content":[&context]}})
+        .to_string(),
+    );
     hook_with_transcript(&env, root.path(), "PreToolUse", &main, None);
     assert_eq!(outcome(), "delivered");
 

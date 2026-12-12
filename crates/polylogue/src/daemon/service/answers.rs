@@ -368,10 +368,9 @@ pub(crate) fn context(
     })
 }
 
-/// Queues what a hook reports about a delivery and answers at once; a
-/// repeated request ID is applied once. The hook waits only for the
-/// hand-over and may have exited before the daemon reads its request; what
-/// it reports has happened, so it is recorded whether or not the caller is
+/// A claimed delivery waits for its committed receipt. Prepared context
+/// queues its full record for the existing advice and brief overlay. Both
+/// report output that already happened, whether or not the caller is
 /// still connected. A receipt that carries `record` (context the daemon
 /// prepared for the hook) writes the delivery and its `delivered` outcome
 /// together, under the delivery's own ID; a receipt without one adds an
@@ -385,6 +384,18 @@ pub(crate) fn delivery_event(
     detail: Option<String>,
     record: Option<Delivery>,
 ) -> Answer<Value> {
+    // Only the daemon observer can attribute native transcript evidence.
+    if matches!(
+        outcome,
+        polylogue_model::DeliveryOutcome::InConversation
+            | polylogue_model::DeliveryOutcome::Tracking
+            | polylogue_model::DeliveryOutcome::Closed
+            | polylogue_model::DeliveryOutcome::Routed
+    ) {
+        return Failure::bad_value("that event requires native delivery evidence").answer();
+    }
+    let receipt =
+        record.is_none() && invocation.authorship.via == polylogue_model::authorship::Channel::Hook;
     let request = match record {
         Some(record) if outcome == polylogue_model::DeliveryOutcome::Delivered => {
             invocation.request(delivery, UserWrite::Delivered(record))
@@ -397,7 +408,7 @@ pub(crate) fn delivery_event(
             .answer();
         }
         // A hand-over the session's hook reports went through the hook;
-        // what it saw in the transcript is evidence, through no channel.
+        // a separate observation establishes transcript inclusion.
         None => invocation.request(
             request_id,
             UserWrite::DeliveryEvent {
@@ -412,6 +423,25 @@ pub(crate) fn delivery_event(
         ),
     };
     let id = request.id.clone();
+    if receipt {
+        return match d
+            .acts
+            .reports
+            .while_open(|| {
+                d.writer()
+                    .archive()
+                    .accept_delivery(request)
+                    .and_then(|wait| {
+                        wait.recv()
+                            .map_err(|_| polylogue_store::StoreError::WriterGone)?
+                    })
+            })
+            .unwrap_or(Err(polylogue_store::StoreError::Stopped))
+        {
+            Ok(_) => Answer::ok(serde_json::json!({"id": id, "queued": false})),
+            Err(error) => store_error(&error),
+        };
+    }
     match d.acts.queue_delivery(d.writer().archive(), &id, request) {
         Ok(()) => Answer::ok(serde_json::json!({ "id": id, "queued": true })),
         Err(error) => store_error(&error),

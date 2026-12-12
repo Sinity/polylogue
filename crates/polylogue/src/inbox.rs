@@ -186,35 +186,37 @@ fn harness_socket(socket: &Path, pid: u32, host: &Host<'_>) -> bool {
     named && placed && owned
 }
 
-/// The session's transcript under the harness's configuration directory,
-/// `projects/<project>/<session>.jsonl`: the file where it exists, else,
-/// for a session that has not written it yet, where the harness puts it,
-/// under the project directory it names after the session's working
-/// directory `cwd` (every character but a letter or digit made `-`).
-/// Settling looks for the file under every project directory once it
-/// appears ([`crate::hook::handed_over::located`]).
+/// Derive the expected path from the addressed registry entry. Never
+/// select a transcript merely because it has the same basename.
 fn transcript(config: &Path, native: &str, cwd: Option<&str>) -> Option<PathBuf> {
-    let projects = config.join("projects");
-    let file = format!("{native}.jsonl");
-    let existing = std::fs::read_dir(&projects).ok().and_then(|entries| {
-        entries
-            .filter_map(Result::ok)
-            .map(|project| project.path().join(&file))
-            .find(|path| path.is_file())
-    });
-    existing.or_else(|| {
-        let project: String = cwd?
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect();
-        Some(projects.join(project).join(file))
-    })
+    if native.is_empty() || native.contains('/') {
+        return None;
+    }
+    let Some(cwd) = cwd.filter(|cwd| !cwd.is_empty()) else {
+        let session = SessionId::parse(&format!("claude-code:{native}")).ok()?;
+        return crate::hook::handed_over::relocated(
+            &config.join("projects"),
+            std::ffi::OsStr::new(&format!("{native}.jsonl")),
+            &session,
+        );
+    };
+    let project: String = cwd
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    Some(
+        config
+            .join("projects")
+            .join(project)
+            .join(format!("{native}.jsonl")),
+    )
 }
 
 /// Why a write to an inbox failed: before any byte was written (the
 /// message is known not to have been sent), or after.
 #[derive(Debug)]
 pub(crate) enum SendError {
+    Unclaimed(crate::daemon::Failure),
     NotSent(String),
     Unknown(String),
 }
@@ -234,6 +236,7 @@ pub(crate) fn send(
     host: &Host<'_>,
     needs_idle: bool,
     text: &str,
+    begin: impl FnOnce() -> Result<(), crate::daemon::Failure>,
 ) -> Result<(), SendError> {
     let not_sent =
         |what: &str, error: &dyn std::fmt::Display| SendError::NotSent(format!("{what}: {error}"));
@@ -247,6 +250,9 @@ pub(crate) fn send(
             peer.pid, peer.uid, inbox.process.pid, host.uid
         )));
     }
+    // The peer is authentic. Commit the attempt and its source boundary
+    // before any output, then recheck authority after the writer wait.
+    begin().map_err(SendError::Unclaimed)?;
     let Some(now) = record(registry, inbox.process.pid, host)
         .filter(|now| now.process == inbox.process && now.session == session.native().as_str())
     else {
@@ -254,6 +260,16 @@ pub(crate) fn send(
             "the session's process or its record changed while connecting".into(),
         ));
     };
+    let current = registry
+        .parent()
+        .and_then(|config| transcript(config, &now.session, now.value["cwd"].as_str()));
+    if current != inbox.transcript
+        || now.value["messagingSocketPath"].as_str().map(Path::new) != Some(inbox.socket.as_path())
+    {
+        return Err(SendError::NotSent(
+            "the inbox endpoint changed during admission".into(),
+        ));
+    }
     if needs_idle && now.value["status"] != "idle" {
         return Err(SendError::NotSent(
             "the session is no longer idle by its harness's record".into(),

@@ -1,5 +1,5 @@
 //! The daemon's state for live-session acts: the mailbox directory, the
-//! claim lock, resumed runs in progress, and hosted sessions, the
+//! resumed runs in progress, and hosted sessions, the
 //! sessions Polylogue started or attached to through a harness's control
 //! protocol and holds a connection to. The acts themselves are in
 //! `daemon::service::acts`.
@@ -14,8 +14,8 @@ use polylogue_model::live::channel::Probe;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(test)]
 mod tests;
@@ -470,6 +470,8 @@ fn act_failure(error: std::io::Error) -> SendFailure {
 /// records outcomes and runs resumes; the acts hold no reference to the
 /// daemon.
 pub(crate) enum Report {
+    /// The acts worker alone reads Claude transcripts and publishes evidence.
+    Observe(crate::daemon::service::acts::Observation),
     /// A delivered prompt the harness answered with an error.
     Failed { delivery: String, detail: String },
     /// A message that waited for a running prompt was written, or dropped.
@@ -546,29 +548,6 @@ pub(crate) struct Reattached {
     pub submitted: Option<u64>,
 }
 
-/// The set of deliveries handed out, held: one claim decides at a time.
-pub(crate) struct Claims<'a>(MutexGuard<'a, std::collections::BTreeSet<String>>);
-
-impl Claims<'_> {
-    /// Marks deliveries handed out; returns those not handed out before.
-    pub(crate) fn take<T>(&mut self, pending: Vec<(String, T)>) -> Vec<(String, T)> {
-        pending
-            .into_iter()
-            .filter(|(id, _)| self.0.insert(id.clone()))
-            .collect()
-    }
-
-    /// Gives a delivery back to the mailbox.
-    pub(crate) fn release(&mut self, id: &str) {
-        self.0.remove(id);
-    }
-
-    /// Whether a delivery was handed out.
-    pub(crate) fn handed_out(&self, id: &str) -> bool {
-        self.0.contains(id)
-    }
-}
-
 /// Holds one request ID's act while it runs: a second call with the same
 /// request ID waits, then repeats what the first accepted.
 pub(crate) struct ActLock<'a> {
@@ -593,9 +572,6 @@ pub(crate) const INBOX_SEEN_WAIT: std::time::Duration = std::time::Duration::fro
 
 pub(crate) struct LiveActs {
     mail: PathBuf,
-    /// Deliveries handed to a hook or a resumed run and not yet recorded:
-    /// never handed out again while the daemon runs ([`Claims`]).
-    claimed: Mutex<std::collections::BTreeSet<String>>,
     /// Sessions with a resumed run in progress, each with the runs queued
     /// behind it: one resumed run per session at a time, in order.
     resuming: Mutex<BTreeMap<String, VecDeque<ResumeRun>>>,
@@ -622,11 +598,8 @@ pub(crate) struct LiveActs {
     pub(crate) reports: Reports,
     pub(crate) delivery_write_failures: AtomicU64,
     pub(crate) mailbox_failures: AtomicU64,
+    pub(crate) retry_mail: AtomicBool,
     pub(crate) host_reattachment_failures: AtomicU64,
-    /// What the daemon's settle pass last saw of each session's
-    /// handed-over record ([`crate::daemon::service::acts::HandedOverSeen`]).
-    pub(crate) handed_over_seen:
-        Mutex<BTreeMap<String, crate::daemon::service::acts::HandedOverSeen>>,
 }
 
 impl LiveActs {
@@ -644,7 +617,6 @@ impl LiveActs {
             hosts,
             spool,
             mail,
-            claimed: Mutex::new(std::collections::BTreeSet::new()),
             resuming: Mutex::new(BTreeMap::new()),
             hosted: Mutex::new(BTreeMap::new()),
             acting: Mutex::new(std::collections::BTreeSet::new()),
@@ -655,8 +627,8 @@ impl LiveActs {
             reports: Reports::new(reports),
             delivery_write_failures: AtomicU64::new(0),
             mailbox_failures: AtomicU64::new(0),
+            retry_mail: AtomicBool::new(false),
             host_reattachment_failures: AtomicU64::new(0),
-            handed_over_seen: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -725,12 +697,6 @@ impl LiveActs {
         &self.mail
     }
 
-    /// The deliveries handed out, held while a claim decides what to hand
-    /// out, so concurrent claims never take the same delivery.
-    pub(crate) fn claims(&self) -> Claims<'_> {
-        Claims(self.claimed.locked())
-    }
-
     /// Waits until no act of `request` runs, then holds it.
     pub(crate) fn act_lock(&self, request: &str) -> ActLock<'_> {
         let mut acting = self.acting.locked();
@@ -744,13 +710,13 @@ impl LiveActs {
         }
     }
 
-    /// Makes a delivery claimable and tells the session's hook. It is
-    /// released first: a claim running in between then takes it, and the
-    /// flag raised after is harmless, whereas the other order lets that
-    /// claim lower the flag and leaves the delivery pending with no flag.
-    pub(crate) fn hand_to_hook(&self, id: &str, session: &SessionId) -> std::io::Result<()> {
-        self.claims().release(id);
-        crate::mailbox::raise(&self.mail, session)
+    /// The authored route already permits a claim. The flag only saves
+    /// an empty hook exchange and is rebuilt after a failed write.
+    pub(crate) fn hand_to_hook(&self, session: &SessionId) -> std::io::Result<()> {
+        crate::mailbox::raise(&self.mail, session).inspect_err(|error| {
+            self.retry_mail.store(true, Ordering::Relaxed);
+            self.mailbox_failed("raise mail flag", error);
+        })
     }
 
     /// The oldest pending occurrence. A failed view does not establish absence.
@@ -1113,26 +1079,13 @@ impl LiveActs {
                     return Ok(None);
                 }
                 let (started, wait) = std::sync::mpsc::channel();
-                if let Err(error) = sender.send(Report::Resume(run, started)) {
-                    drop(resuming);
-                    if let Report::Resume(run, _) = error.0 {
-                        self.claims().release(&run.delivery);
-                    }
+                if sender.send(Report::Resume(run, started)).is_err() {
                     return Err("the daemon's resume worker is unavailable".into());
                 }
                 resuming.insert(key, VecDeque::new());
                 Ok(Some(wait))
             })
             .unwrap_or_else(|| Err("the daemon's resume worker is unavailable".into()))
-    }
-
-    /// Whether a delivery waits behind its session's running resume.
-    pub(crate) fn resume_queued(&self, delivery: &str) -> bool {
-        self.resuming
-            .locked()
-            .values()
-            .flatten()
-            .any(|run| run.delivery == delivery)
     }
 
     /// The next run queued for a session, left in the queue; with none
