@@ -67,8 +67,8 @@ pub use status_totals::{OriginSessions, SideFiles};
 mod source_observation;
 use order::RecordOrder;
 
-pub(crate) use parents::compare_session_messages;
 pub use parents::{MessagePosition, MessageSelection, ParentIssue, Parents};
+pub(crate) use parents::{compare_session_messages, composed_keys};
 
 /// Where a visit starts and which way it walks.
 /// First, At and After walk forward; Before and Last walk backward.

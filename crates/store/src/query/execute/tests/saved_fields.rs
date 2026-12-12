@@ -7,6 +7,8 @@ use polylogue_model::{
     user::UserWrite,
 };
 
+mod parent_cost;
+
 fn all_columns_options() -> crate::query::Options {
     let mut opts = super::options();
     opts.fields.clear();

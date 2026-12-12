@@ -212,10 +212,12 @@ Hermes uses the platform or tool message ID when both the state database and the
   | Population | Contents |
   |---|---|
   | `own` (default) | each recorded response once across the archive: the shown version only (`duplicate_of` NULL), on and off the active path |
-  | `with_parents` | a session's own responses plus those of the sessions it composes from ([reading.md](transcripts.md#composed-transcripts)); per session only, never summed across sessions |
+  | `with_parents` | the responses in one session's [composed transcript](transcripts.md#composed-transcripts), each once, on and off the active path. Never sum this population across sessions |
   | `tree` | a session's own responses plus those of every session below it through `spawn` links |
   | `recorded_reports` | usage a source reports without naming its response (Codex `token_count`); its own unit and denominator: validated, unconfirmed and untimed reports |
 
+- For `with_parents`, cut at the branch point in the parent's composed order, including the copying input's order when it differs from the original. Cut before selecting responses, so a prompt or an unpriced item can end the prefix. A repeated message contributes once, at its shown revision.
+- A parent issue makes the population incomplete. Strict reads and per-session usage return `incomplete_parents`. The query field `cost_with_parents` is NULL for that session, including in filters and sorts. For a complete population it gives the known priced sum, NULL if nothing is priced. The usage breakdown reports unpriced responses and unknown boundaries separately.
 - Display filters from annotations (tags, `hidden`) never change a population; a measure states how many hidden sessions it includes.
 - A source that cannot assign usage to responses makes the response count and response-based totals of that scope unknown; its recorded reports are still summed as a known part.
 - **Codex completeness by reconciliation:** `token_count` reports are validated per request (the running total grew by exactly the last counts). A session whose validated reports cover its final running total, with no unconfirmed report, has complete usage and an API-equivalent cost at grain "usage reports"; otherwise it is partial, with the gap in tokens.
