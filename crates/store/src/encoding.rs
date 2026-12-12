@@ -2,7 +2,7 @@
 
 use crate::{Result, StoreError};
 use polylogue_model::{
-    BlobHash, Block, Document, DocumentId, Event, Message, MessageId, Timestamp,
+    BlobHash, Block, Document, DocumentId, Event, Message, MessageId, StoredField, Timestamp,
     bundle::ShownBlocks,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -479,10 +479,10 @@ fn message_parts(content: &[u8]) -> Result<Vec<std::ops::Range<usize>>> {
 }
 
 /// One event's content and value hash, prepared before its parsed payload is
-/// released ([`event_content`]).
+/// released.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PreparedEvent {
-    /// The ID a session's event is named by when its source gives none.
+    /// The event's ID before any session or message remapping.
     pub(crate) content_id: String,
     /// The hash of its data, by which composition chooses between parses.
     #[serde(with = "bytes_as_text")]
@@ -495,22 +495,28 @@ pub(crate) struct PreparedEvent {
 impl PreparedEvent {
     pub(crate) fn new(
         event: &mut Event,
-        stored: &[polylogue_model::StoredField],
+        stored: &[StoredField],
         packer: &mut crate::content::Packer,
     ) -> Result<Self> {
-        let (content_id, mut data) = event_bytes(event)?;
-        let hash = value_hash(&event.data)?;
-        if !stored.is_empty() {
+        // Identity and revision selection see the original data. The stored
+        // body keeps its input key order and can contain stored-field markers.
+        let canonical = canonical_json::canonical_json(&event.data).map_err(identity_encoding)?;
+        let content_id =
+            source_event_id(event).unwrap_or_else(|| hash_event_content(event, &canonical));
+        let hash = *blake3::hash(&canonical).as_bytes();
+        drop(canonical);
+
+        let mut piece = event_fields(event)?;
+        let fields_length = piece.len() as u64;
+        if stored.is_empty() {
+            serde_json::to_writer(&mut piece, &event.data)?;
+        } else {
             let mut value = event.data.clone();
             for field in stored {
                 crate::content::leave_stored(&mut value, field)?;
             }
-            data = serde_json::to_vec(&value)?;
+            serde_json::to_writer(&mut piece, &value)?;
         }
-        let fields = event_fields(event)?;
-        let mut piece = fields;
-        let fields_length = piece.len() as u64;
-        piece.extend_from_slice(&data);
         Ok(Self {
             content_id,
             hash,
@@ -527,7 +533,7 @@ impl PreparedEvent {
 
 /// An event's fields as stored: the encoded Event without its data. The
 /// event is given back as it was.
-pub(crate) fn event_fields(event: &mut Event) -> Result<Vec<u8>> {
+fn event_fields(event: &mut Event) -> Result<Vec<u8>> {
     let data = std::mem::take(&mut event.data);
     let fields = serde_json::to_vec(&*event);
     event.data = data;
@@ -750,19 +756,22 @@ pub(crate) fn identity_encoding(error: canonical_json::Error) -> StoreError {
     StoreError::Invalid(error.to_string())
 }
 
-/// The ID an event of a session is named by when its source gives none: its
-/// session, kind, time, data and the message it follows, so identical state
-/// recorded after different messages is distinct. Byte ranges do not change
-/// the event's identity when another input supplies it.
-pub(crate) fn event_content_id(e: &Event) -> Result<String> {
-    Ok(event_bytes(e)?.0)
+/// The ID used for an event without a separately supplied row ID.
+pub(crate) fn event_content_id(event: &Event) -> Result<String> {
+    if let Some(id) = source_event_id(event) {
+        return Ok(id);
+    }
+    let canonical = canonical_json::canonical_json(&event.data).map_err(identity_encoding)?;
+    Ok(hash_event_content(event, &canonical))
 }
 
-fn event_bytes(e: &Event) -> Result<(String, Vec<u8>)> {
-    let data = serde_json::to_vec(&e.data)?;
-    if let Some(id) = parse_row_id(e).or_else(|| hook_event_id(e)) {
-        return Ok((id, data));
-    }
+fn source_event_id(event: &Event) -> Option<String> {
+    reading_id(event).or_else(|| hook_event_id(event))
+}
+
+/// Identical state recorded after different messages is distinct. Byte
+/// ranges do not change the event's identity when another input supplies it.
+fn hash_event_content(e: &Event, canonical: &[u8]) -> String {
     let mut h = blake3::Hasher::new();
     if let Some(session) = &e.session {
         h.update(session.to_string().as_bytes());
@@ -778,29 +787,33 @@ fn event_bytes(e: &Event) -> Result<(String, Vec<u8>)> {
             .unwrap_or(i64::MIN)
             .to_le_bytes(),
     );
-    h.update(&canonical_json::canonical_json(&e.data).map_err(identity_encoding)?);
+    h.update(canonical);
     if let Some(after) = &e.after {
         h.update(b"\0after\0");
         h.update(after.to_string().as_bytes());
     }
-    Ok((h.finalize().to_hex().to_string(), data))
+    h.finalize().to_hex().to_string()
 }
+
+// Each domain's empty hasher derives its context key once per process.
+static READING_ID: LazyLock<blake3::Hasher> =
+    LazyLock::new(|| blake3::Hasher::new_derive_key("polylogue reading v1"));
+static HOOK_EVENT_ID: LazyLock<blake3::Hasher> =
+    LazyLock::new(|| blake3::Hasher::new_derive_key("polylogue hook event v1"));
 
 /// A usage or quota reading names its own identity, which every copy of
 /// it shares: it is stored once per origin under that identity.
-fn parse_row_id(e: &Event) -> Option<String> {
+fn reading_id(e: &Event) -> Option<String> {
     use polylogue_model::reports::{QUOTA_REPORT, USAGE_REPORT};
     if e.kind != USAGE_REPORT && e.kind != QUOTA_REPORT {
         return None;
     }
     let report = e.data.get("report_id")?.as_str()?;
     let origin = e.session.as_ref()?.origin();
-    let mut h = blake3::Hasher::new_derive_key("polylogue reading v1");
-    for part in [e.kind.as_str(), origin.as_str(), report] {
-        h.update(&(part.len() as u64).to_le_bytes());
-        h.update(part.as_bytes());
-    }
-    Some(h.finalize().to_hex().to_string())
+    Some(hash_source_event(
+        &READING_ID,
+        &[e.kind.as_str(), origin.as_str(), report],
+    ))
 }
 
 /// A hook event that carries its own `event_id` is named by its session and
@@ -820,12 +833,19 @@ fn hook_event_id(e: &Event) -> Option<String> {
         .as_str()
         .filter(|id| !id.is_empty())?;
     let session = e.session.as_ref()?.to_string();
-    let mut h = blake3::Hasher::new_derive_key("polylogue hook event v1");
-    for part in [session.as_str(), event] {
+    Some(hash_source_event(
+        &HOOK_EVENT_ID,
+        &[session.as_str(), event],
+    ))
+}
+
+fn hash_source_event(hasher: &blake3::Hasher, parts: &[&str]) -> String {
+    let mut h = hasher.clone();
+    for part in parts {
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part.as_bytes());
     }
-    Some(h.finalize().to_hex().to_string())
+    h.finalize().to_hex().to_string()
 }
 
 /// Reads a block back from a packed `document_block.body`.
