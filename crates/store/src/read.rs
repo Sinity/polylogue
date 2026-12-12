@@ -40,6 +40,7 @@ mod chain_state;
 mod hook_fields;
 mod import_counts;
 mod input_totals;
+mod known_inputs;
 pub use import_counts::{ImportCounts, ImportRecordOutcomes};
 mod parents;
 mod revisions;
@@ -288,23 +289,6 @@ row! {
             capture_count_item!(),
             " GROUP BY item HAVING sum(count) > 0 ORDER BY n DESC, item"
         );
-    }
-}
-
-row! {
-    /// A path's latest observation, its input's origin and latest revision.
-    struct Observation {
-        input: String,
-        origin: String,
-        class: String,
-        device: Option<i64>,
-        inode: Option<i64>,
-        size: Option<i64>,
-        mtime_ns: Option<i64>,
-        ctime_ns: Option<i64>,
-        chain: Option<i64>,
-        length: Option<i64>,
-        path_bytes: Vec<u8>,
     }
 }
 
@@ -2030,103 +2014,6 @@ impl Reader<'_> {
             ));
         }
         Ok(polylogue_model::BlobHash(*hasher.finalize().as_bytes()))
-    }
-
-    /// Source file facts come from provider observations.
-    #[cfg(any(test, feature = "fixture"))]
-    pub fn known_inputs(&self, machine: &str) -> Result<Vec<KnownInput>> {
-        self.known_inputs_at(machine, None, true)
-    }
-
-    /// Committed state of one source path after a rejected write.
-    #[cfg(any(test, feature = "fixture"))]
-    pub fn known_input_at(&self, machine: &str, path: &[u8]) -> Result<Option<KnownInput>> {
-        Ok(self.known_inputs_at(machine, Some(path), true)?.pop())
-    }
-
-    /// Source observations and stored byte positions used by discovery, excluding manual imports.
-    pub fn known_watched_inputs(&self, machine: &str) -> Result<Vec<KnownInput>> {
-        crate::fault::check("read.watched_inputs", machine)?;
-        self.known_inputs_at(machine, None, false)
-    }
-    pub fn known_watched_input_at(&self, machine: &str, path: &[u8]) -> Result<Option<KnownInput>> {
-        Ok(self.known_inputs_at(machine, Some(path), false)?.pop())
-    }
-
-    fn known_inputs_at(
-        &self,
-        machine: &str,
-        path: Option<&[u8]>,
-        include_imported: bool,
-    ) -> Result<Vec<KnownInput>> {
-        // Whether an imported input counts is decided per input, not per observation. A point
-        // lookup only visits inputs at its path; startup builds the set once.
-        let (location, imported) = if path.is_some() {
-            (
-                "x.machine = ?1 AND x.path_bytes = ?2",
-                "SELECT r.input FROM (
-                 SELECT DISTINCT input FROM inputs.observation WHERE machine = ?1 AND path_bytes = ?2
-             ) paths CROSS JOIN inputs.revision r ON r.input = paths.input
-             WHERE r.kind = 'imported'",
-            )
-        } else {
-            (
-                "x.machine = ?1",
-                "SELECT input FROM inputs.revision WHERE kind = 'imported'",
-            )
-        };
-        let sql = format!(
-            "SELECT o.input, i.origin, o.kind AS class, o.file_device AS device, o.file_inode AS inode,
-                    CASE WHEN nr.commit_number > o.commit_number AND o.kind <> 'deleted' THEN nr.length ELSE o.file_length END AS size,
-                    CASE WHEN nr.commit_number > o.commit_number AND o.kind <> 'deleted' THEN nr.file_mtime_ns ELSE o.file_mtime_ns END AS mtime_ns,
-                    CASE WHEN nr.commit_number > o.commit_number AND o.kind <> 'deleted' THEN nr.file_ctime_ns ELSE o.file_ctime_ns END AS ctime_ns,
-                    nr.chain AS chain, nr.length AS length,
-                    o.path_bytes
-             FROM (
-                 SELECT MAX(x.id) AS latest FROM inputs.observation x
-                 WHERE {location}
-                   AND (?3 OR x.input NOT IN ({imported}))
-                 GROUP BY x.path_bytes
-             ) latest
-             JOIN inputs.observation o ON o.id = latest.latest
-             JOIN inputs.input i ON i.id = o.input
-             LEFT JOIN inputs.revision nr ON nr.input = o.input
-               AND nr.number = (SELECT max(number) FROM inputs.revision WHERE input = o.input)"
-        );
-        let observed = self.conn()?.all(
-            &Statement::<Observation>::built(sql),
-            params![machine, path, include_imported],
-        )?;
-        let mut out = Vec::with_capacity(observed.len());
-        for o in observed {
-            let f = [o.device, o.inode, o.size, o.mtime_ns, o.ctime_ns];
-            let (input_id, format, chain, length, path_bytes) =
-                (o.input, o.origin, o.chain, o.length, o.path_bytes);
-            let path = String::from_utf8_lossy(&path_bytes).into_owned();
-            let gone = crate::input_rows::ObservationClass::from_name(&o.class)
-                == Some(crate::input_rows::ObservationClass::Deleted);
-            let facts = match (gone, f) {
-                (true, _) => None,
-                (_, [Some(d), Some(i), Some(s), Some(m), Some(c)]) => Some(FileFacts {
-                    device: d as u64,
-                    inode: i as u64,
-                    size: s as u64,
-                    mtime_ns: i128::from(m),
-                    ctime_ns: i128::from(c),
-                }),
-                _ => None,
-            };
-            out.push(KnownInput {
-                path,
-                path_bytes,
-                input_id,
-                format,
-                facts,
-                chain,
-                stored: length.unwrap_or(0) as u64,
-            });
-        }
-        Ok(out)
     }
 
     /// The latest committed chain, for callers comparing source bytes.
