@@ -48,13 +48,19 @@
           ];
         };
       };
-      checks.${system} = build.checks // {
+      checks.${system} = build.checks // rec {
         modules = import ./nix/checks/modules.nix {
           inherit pkgs nixpkgs;
           inherit (build.packages) polylogue-extension;
           homeManager = home-manager;
           inherit (self) homeModules nixosModules;
         };
+        quick = pkgs.linkFarm "polylogue-quick-checks" (
+          pkgs.lib.mapAttrsToList (name: path: { inherit name path; }) {
+            inherit (build.checks) nix-fmt settings;
+            inherit modules;
+          }
+        );
         services = import ./nix/checks/services.nix {
           inherit pkgs;
           homeManager = home-manager;

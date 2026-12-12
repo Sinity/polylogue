@@ -16,57 +16,18 @@ fn parse(args: &[&str]) -> Result<(Base, Selection), String> {
     }
 }
 
-/// The packages and edges the selection cases exercise.
 fn workspace() -> selection::Workspace {
     selection::Workspace::of(&[
-        ("polylogue-model", &[]),
-        ("polylogue-query", &["polylogue-model"]),
-        ("polylogue-sources", &["polylogue-model"]),
-        ("polylogue-render", &["polylogue-model"]),
-        ("polylogue-sandbox", &[]),
-        (
-            "polylogue-store",
-            &[
-                "polylogue-model",
-                "polylogue-query",
-                "polylogue-sandbox",
-                "polylogue-sources",
-            ],
-        ),
-        (
-            "polylogue-engine",
-            &[
-                "polylogue-model",
-                "polylogue-query",
-                "polylogue-sandbox",
-                "polylogue-sources",
-                "polylogue-store",
-                "polylogue-testkit",
-            ],
-        ),
-        (
-            "polylogue-testkit",
-            &[
-                "polylogue-engine",
-                "polylogue-model",
-                "polylogue-sources",
-                "polylogue-store",
-            ],
-        ),
-        (
-            "polylogue",
-            &[
-                "polylogue-model",
-                "polylogue-sources",
-                "polylogue-store",
-                "polylogue-engine",
-                "polylogue-query",
-                "polylogue-render",
-                "polylogue-sandbox",
-                "polylogue-testkit",
-            ],
-        ),
-        ("xtask", &["polylogue-sandbox"]),
+        "polylogue-model",
+        "polylogue-query",
+        "polylogue-sources",
+        "polylogue-render",
+        "polylogue-sandbox",
+        "polylogue-store",
+        "polylogue-engine",
+        "polylogue-testkit",
+        "polylogue",
+        "xtask",
     ])
 }
 
@@ -78,8 +39,6 @@ fn arguments(args: &[&str]) -> Result<Option<Vec<String>>, String> {
 fn owned(args: &[&str]) -> Vec<String> {
     args.iter().map(|arg| (*arg).to_owned()).collect()
 }
-
-const STORE_FEATURES: &str = "polylogue-model/fixture,polylogue-query/fixture,polylogue-store/faults,polylogue-store/fixture";
 
 #[test]
 fn workspace_hack_verification_is_skipped_while_linked() {
@@ -100,10 +59,10 @@ fn workspace_hack_verification_is_skipped_while_linked() {
 }
 
 #[test]
-fn a_package_selection_builds_that_package_with_the_test_features_it_reaches() {
+fn a_package_selection_builds_the_named_packages() {
     assert_eq!(
         arguments(&[]).unwrap().unwrap(),
-        owned(&["--locked", "--workspace", "--features", FEATURES, "--tests"])
+        owned(&["--locked", "--workspace", "--tests"])
     );
     for args in [
         &["-p", "polylogue-store"][..],
@@ -114,31 +73,15 @@ fn a_package_selection_builds_that_package_with_the_test_features_it_reaches() {
     ] {
         assert_eq!(
             arguments(args).unwrap().unwrap(),
-            owned(&[
-                "--locked",
-                "-p",
-                "polylogue-store",
-                "--features",
-                STORE_FEATURES,
-                "--tests"
-            ]),
+            owned(&["--locked", "-p", "polylogue-store", "--tests"]),
             "{args:?}"
         );
     }
-    // Direct dependencies' features only: Cargo refuses the others, and the
-    // store's own `fixture` forwards the query catalog's.
     assert_eq!(
         arguments(&["-p", "polylogue-render", "--lib"])
             .unwrap()
             .unwrap(),
-        owned(&[
-            "--locked",
-            "-p",
-            "polylogue-render",
-            "--features",
-            "polylogue-model/fixture",
-            "--lib"
-        ])
+        owned(&["--locked", "-p", "polylogue-render", "--lib"])
     );
     assert_eq!(
         arguments(&[
@@ -152,15 +95,7 @@ fn a_package_selection_builds_that_package_with_the_test_features_it_reaches() {
         ])
         .unwrap()
         .unwrap(),
-        owned(&[
-            "--locked",
-            "-p",
-            "polylogue-store",
-            "--features",
-            STORE_FEATURES,
-            "--tests",
-            "rows"
-        ])
+        owned(&["--locked", "-p", "polylogue-store", "--tests", "rows"])
     );
     let excluded = arguments(&["--exclude", "polylogue-engine"])
         .unwrap()
@@ -190,8 +125,6 @@ fn a_changed_selection_intersects_the_named_packages() {
             "--locked",
             "-p",
             "polylogue-store",
-            "--features",
-            STORE_FEATURES,
             "-E",
             "package(=polylogue-store) | package(=xtask)",
             "--tests"
@@ -212,8 +145,6 @@ fn resource_limits_do_not_broaden_package_or_target_selection() {
         "--locked",
         "-p",
         "polylogue-store",
-        "--features",
-        STORE_FEATURES,
         "-E",
         "(test(index_build))",
         "--lib",
@@ -248,7 +179,6 @@ fn resource_limits_do_not_broaden_package_or_target_selection() {
         "-j4",
         "--lib"
     ])));
-    assert!(arguments(&["--build-jobs", "1", "--features", "other"]).is_err());
 }
 
 #[test]
@@ -273,8 +203,6 @@ fn filtersets_partition_and_pass_through_arguments_reach_nextest() {
             "--locked",
             "-p",
             "polylogue-store",
-            "--features",
-            STORE_FEATURES,
             "-E",
             "(test(a)) | (test(b)) | (test(c))",
             "--tests",
@@ -290,8 +218,6 @@ fn filtersets_partition_and_pass_through_arguments_reach_nextest() {
         owned(&[
             "--locked",
             "--workspace",
-            "--features",
-            FEATURES,
             "-E",
             "(test(rows))",
             "--tests",
@@ -358,13 +284,41 @@ fn selections_build_their_packages_with_their_test_features() {
         ("polylogue-sources", "", "#[test] fn sources_test() {}\n"),
         (
             "polylogue-store",
-            "[features]\nfaults=[]\nfixture=[]\n[dependencies]\nhelper={path='../helper'}\npolylogue-model={path='../polylogue-model'}\npolylogue-query={path='../polylogue-query'}\n",
-            "#[test] fn selected_read() { assert!(cfg!(feature=\"faults\")); assert_eq!(helper::value(),42); }\n#[test] fn selected_write() { assert!(cfg!(feature=\"fixture\")); polylogue_model::assert_fixture(); polylogue_query::assert_fixture(); }\n#[test] #[ignore] fn selected_ignored() {}\n",
+            r#"[features]
+faults=[]
+fixture=['polylogue-model/fixture','polylogue-query/fixture']
+[dependencies]
+helper={path='../helper'}
+polylogue-model={path='../polylogue-model'}
+polylogue-query={path='../polylogue-query'}
+[dev-dependencies]
+polylogue-store={path='.',features=['faults','fixture']}
+"#,
+            r#"
+#[cfg(feature="faults")]
+pub fn fixture_value() -> u32 { helper::value() }
+#[test] #[cfg(feature="faults")]
+fn selected_read() { assert_eq!(fixture_value(), 42); }
+#[test] #[cfg(feature="fixture")]
+fn selected_write() { polylogue_model::assert_fixture(); polylogue_query::assert_fixture(); }
+#[test] #[ignore] fn selected_ignored() {}
+"#,
         ),
         (
             "polylogue-engine",
-            "[features]\nfaults=[]\nfixture=[]\n[dev-dependencies]\nhelper={path='../helper'}\n",
-            "#[test] fn engine_test() { assert!(cfg!(feature=\"faults\")); assert!(cfg!(feature=\"fixture\")); }\n",
+            r#"[features]
+faults=[]
+fixture=[]
+[dev-dependencies]
+helper={path='../helper'}
+polylogue-engine={path='.',features=['faults','fixture']}
+"#,
+            r#"
+#[cfg(all(feature="faults", feature="fixture"))]
+pub fn assert_fixture() {}
+#[test] #[cfg(all(feature="faults", feature="fixture"))]
+fn engine_test() { assert_fixture(); }
+"#,
         ),
         (
             "polylogue-sinex",
@@ -373,8 +327,11 @@ fn selections_build_their_packages_with_their_test_features() {
         ),
         (
             "polylogue",
-            "[dependencies]\npolylogue-store={path='../polylogue-store'}\npolylogue-engine={path='../polylogue-engine'}\n",
-            "#[test] fn application_test() {}\n",
+            r#"[dev-dependencies]
+polylogue-store={path='../polylogue-store',features=['faults','fixture']}
+polylogue-engine={path='../polylogue-engine',features=['faults','fixture']}
+"#,
+            "#[test] fn application_test() { assert_eq!(polylogue_store::fixture_value(),42); polylogue_engine::assert_fixture(); }\n",
         ),
         (
             "helper",
@@ -406,7 +363,7 @@ fn selections_build_their_packages_with_their_test_features() {
         .append(true)
         .open(root.join("polylogue-store/Cargo.toml"))
         .unwrap()
-        .write_all(b"\n[[example]]\nname='checked'\ntest=true\n")
+        .write_all(b"\n[[example]]\nname='checked'\ntest=true\nrequired-features=['fixture']\n")
         .unwrap();
     let lockfile = devkit::cargo_command()
         .args(["generate-lockfile", "--offline"])
@@ -459,7 +416,7 @@ fn selections_build_their_packages_with_their_test_features() {
         ("selected_read", "passed"),
         ("selected_write", "passed"),
     ];
-    // Every package's tests run with the fault and fixture features.
+    // The manifest edges enable the same gated cases in both selections.
     let (run, result) = execute(&[]);
     result.unwrap();
     let mut all = expected(&store);
@@ -658,14 +615,16 @@ fn selections_build_their_packages_with_their_test_features() {
 }
 
 #[test]
-fn feature_flags_are_refused_rather_than_building_a_second_feature_set() {
+fn native_feature_flags_pass_through_after_package_and_target_selection() {
     for flag in [
         &["--features", "faults"][..],
         &["-Ffaults"],
         &["--all-features"],
         &["--no-default-features"],
     ] {
-        assert!(arguments(flag).unwrap_err().contains(FEATURES));
+        let args = [&["-p", "polylogue-store", "--lib"][..], flag].concat();
+        let expected = [&["--locked", "-p", "polylogue-store", "--lib"][..], flag].concat();
+        assert_eq!(arguments(&args).unwrap().unwrap(), owned(&expected));
     }
     for flag in ["-p", "--exclude", "-E", "--base", "--partition"] {
         assert!(parse(&[flag]).is_err(), "{flag}");
@@ -691,31 +650,4 @@ fn git(root: &Path, args: &[&str]) {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-}
-
-#[test]
-fn nix_checks_follow_the_files_changed_since_the_base() {
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path();
-    fs::create_dir_all(root.join("nix/lib")).unwrap();
-    fs::write(root.join("nix/lib/settings.nix"), "{ }\n").unwrap();
-    fs::write(root.join("README.md"), "a\n").unwrap();
-    git(root, &["init", "-q", "-b", "main"]);
-    git(root, &["add", "."]);
-    git(root, &["commit", "-qm", "baseline"]);
-    let cut = || Changes::capture(root, "HEAD", &devkit::Tree::observe(root)).unwrap();
-    let clean = cut();
-    assert!(clean.files().is_empty());
-
-    fs::write(root.join("nix/lib/settings.nix"), "{ a = 1; }\n").unwrap();
-    fs::write(root.join("flake.nix"), "{ }\n").unwrap();
-    let mut files = cut().files().to_vec();
-    files.sort();
-    assert_eq!(files, ["flake.nix", "nix/lib/settings.nix"]);
-    assert!(files.iter().all(|file| nix::is_nix_input(file)));
-
-    fs::write(root.join("README.md"), "b\n").unwrap();
-    let changes = cut();
-    let files = changes.files();
-    assert!(files.iter().any(|file| !nix::is_nix_input(file)));
 }

@@ -6,9 +6,12 @@
 //! committed onto a newer parent can undo both while every test passes,
 //! since the evolution test only sees the snapshots that exist.
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::process::Command;
 
 const SNAPSHOTS: &str = "crates/store/src/schema/snapshots";
+// The author set by devkit's landing queue for each staged squash.
+const QUEUE_AUTHOR: &str = "landing-queue@users.noreply.github.com";
 
 /// The newest recorded snapshot of one tree: its number, the archive files'
 /// format numbers and the index groups' rule versions.
@@ -79,19 +82,26 @@ pub(crate) fn steps_back(base: &Newest, head: &Newest) -> Vec<String> {
 }
 
 /// The newest recorded snapshot in the tree of `rev`.
-fn newest_at(rev: &str) -> Result<Newest, String> {
-    let listing = git(&["ls-tree", "--name-only", &format!("{rev}:{SNAPSHOTS}")])?;
+fn newest_at(root: &Path, rev: &str) -> Result<Newest, String> {
+    let listing = git(
+        root,
+        &["ls-tree", "--name-only", &format!("{rev}:{SNAPSHOTS}")],
+    )?;
     let number = listing
         .lines()
         .filter_map(|name| name.parse::<u64>().ok())
         .max()
         .ok_or_else(|| format!("{rev} records no schema snapshot under {SNAPSHOTS}"))?;
-    let numbers = git(&["show", &format!("{rev}:{SNAPSHOTS}/{number}/numbers.json")])?;
+    let numbers = git(
+        root,
+        &["show", &format!("{rev}:{SNAPSHOTS}/{number}/numbers.json")],
+    )?;
     Newest::parse(number, &numbers)
 }
 
-fn git(args: &[&str]) -> Result<String, String> {
+fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
+        .current_dir(root)
         .args(args)
         .output()
         .map_err(|error| format!("git {}: {error}", args.join(" ")))?;
@@ -107,11 +117,33 @@ fn git(args: &[&str]) -> Result<String, String> {
 
 /// Compares the checkout's HEAD with `base`; prints each step back.
 pub(crate) fn check(base: &str) -> Result<(), String> {
-    let (before, after) = (newest_at(base)?, newest_at("HEAD")?);
+    check_transition(Path::new("."), base, "HEAD")
+}
+
+/// Each squash can become a published commit, so check each actual transition
+/// through the fixed first parent of the first staged squash.
+pub(crate) fn check_staging(root: &Path) -> Result<(), String> {
+    let mut head = git(root, &["rev-parse", "HEAD"])?.trim().to_owned();
+    let mut found = false;
+    while git(root, &["show", "-s", "--format=%ae", &head])?.trim() == QUEUE_AUTHOR {
+        let parent = git(root, &["rev-parse", "--verify", &format!("{head}^1")])?;
+        let parent = parent.trim();
+        check_transition(root, parent, &head)?;
+        found = true;
+        head = parent.to_owned();
+    }
+    if !found {
+        return Err("HEAD is not a landing queue squash commit".into());
+    }
+    Ok(())
+}
+
+fn check_transition(root: &Path, base: &str, head: &str) -> Result<(), String> {
+    let (before, after) = (newest_at(root, base)?, newest_at(root, head)?);
     let found = steps_back(&before, &after);
     if found.is_empty() {
         println!(
-            "schema history: snapshot {} on HEAD, {} on {base}; no number goes back",
+            "schema history: snapshot {} on {head}, {} on {base}; no number goes back",
             after.number, before.number
         );
         return Ok(());
@@ -120,7 +152,7 @@ pub(crate) fn check(base: &str) -> Result<(), String> {
         eprintln!("schema history: {line}");
     }
     Err(format!(
-        "HEAD's recorded schema goes back from {base}: a snapshot or a number of an earlier release was restored"
+        "recorded schema on {head} goes back from {base}: a snapshot or a number of an earlier release was restored"
     ))
 }
 

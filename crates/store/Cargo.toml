@@ -39,6 +39,7 @@ workspace-hack = { version = "0.1", path = "../workspace-hack" }
 [dev-dependencies]
 polylogue-model = { workspace = true, features = ["fixture"] }
 polylogue-query = { workspace = true, features = ["fixture"] }
+polylogue-store = { path = ".", features = ["faults", "fixture"] }
 authored-generator.workspace = true
 proptest.workspace = true
 shared-signals.workspace = true

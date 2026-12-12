@@ -68,3 +68,48 @@ fn retiring_an_old_snapshot_or_moving_forward_does_not_go_back() {
     let forward = newest(25, &[("inputs", 4)], &[("parse", 7), ("search", 1)]);
     assert!(steps_back(&base, &forward).is_empty());
 }
+
+#[test]
+fn a_staging_batch_checks_intermediate_schema_transitions() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    git(root, &["init", "-q"]).unwrap();
+    let commit = |rule, author| {
+        let snapshot = root.join(SNAPSHOTS).join("1");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(
+            snapshot.join("numbers.json"),
+            format!(r#"{{"formats": {{}}, "rules": [["parse", {rule}]]}}"#),
+        )
+        .unwrap();
+        git(root, &["add", "."]).unwrap();
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=Example",
+                "-c",
+                "user.email=example@example.invalid",
+                "commit",
+                "--no-gpg-sign",
+                "--author",
+                author,
+                "-qm",
+                "record parse rule",
+            ],
+        )
+        .unwrap();
+        git(root, &["rev-parse", "HEAD"]).unwrap().trim().to_owned()
+    };
+    let base = commit(1, "Example <example@example.invalid>");
+    let queue = format!("Landing queue <{QUEUE_AUTHOR}>");
+    let raised = commit(3, &queue);
+    check_staging(root).unwrap();
+
+    let lowered = commit(2, &queue);
+    let final_head = commit(4, &queue);
+    check_transition(root, &base, &final_head).unwrap();
+    let error = check_staging(root).unwrap_err();
+    assert!(error.contains(&lowered), "{error}");
+    assert!(error.contains(&raised), "{error}");
+}
