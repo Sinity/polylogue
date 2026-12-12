@@ -40,7 +40,16 @@ pub(super) async fn answer(
         uuid::Uuid::now_v7().to_string(),
     );
     request.deadline = deadline;
-    let structured = match run(target, request, deadline_ms, cancelled, None).await {
+    let structured = match run(
+        target,
+        request,
+        deadline_ms,
+        cancelled,
+        None,
+        &Default::default(),
+    )
+    .await
+    {
         Ok((_, answer, _)) => answer,
         Err(message) => return Err(McpError::internal_error(message, None)),
     };

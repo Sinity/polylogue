@@ -20,6 +20,7 @@ use polylogue_model::user::UserWrite;
 use polylogue_model::{Code, Reference};
 use polylogue_reading::operation::Context;
 use polylogue_store::read::limit::ReadLimit;
+use std::cell::RefCell;
 use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -137,6 +138,7 @@ impl Operation for Line {
                 Some(Stream {
                     context: &context,
                     output: &mut events,
+                    progress: call.progress,
                 }),
             )?;
             if rows.return_selection {
@@ -152,7 +154,7 @@ impl Operation for Line {
                 .enumerate()
                 .map(|(index, step)| {
                     let request_id = step_request(call.request_id, index);
-                    let step_call = call.for_step(&request_id);
+                    let step_call = call.for_step(index, &request_id);
                     let outcome = match step.would(&selection, &step_call) {
                         Ok(would) => StepOutcome::WouldDo {
                             would,
@@ -901,6 +903,7 @@ fn step_request(line: &str, index: usize) -> String {
 struct Stream<'a> {
     context: &'a Arc<Context>,
     output: &'a mut dyn Write,
+    progress: &'a RefCell<verbs::read::Progress>,
 }
 impl Stream<'_> {
     fn reports(
@@ -919,7 +922,9 @@ impl Stream<'_> {
             })),
             envelope: std::mem::take(envelope),
         };
-        crate::protocol::stream::event(self.output, "steps", &answer).map_err(Failure::io)
+        crate::protocol::stream::event(self.output, "steps", &answer).map_err(Failure::io)?;
+        self.progress.borrow_mut().reports_emitted();
+        Ok(())
     }
     fn read(
         &mut self,
@@ -973,7 +978,7 @@ fn execute_steps(
             continue;
         }
         let request_id = step_request(call.request_id, index);
-        let mut step_call = call.for_step(&request_id);
+        let mut step_call = call.for_step(index, &request_id);
         step_call.after_write = after_write;
         let work = || {
             if let Some(limit) = limit {
@@ -1231,7 +1236,7 @@ fn explain(
         .enumerate()
         .map(|(index, step)| {
             let request_id = step_request(call.request_id, index);
-            let step_call = call.for_step(&request_id);
+            let step_call = call.for_step(index, &request_id);
             let plain = || format!("would {} {}", step.verb(), selection.described());
             // A step that acts on rows one by one cannot look at a query's
             // rows here, which are not resolved.

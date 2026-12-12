@@ -515,3 +515,29 @@ fn parser_error_keeps_checkpoint_and_eof_across_reopen() {
         drop(lock);
     }
 }
+
+#[test]
+fn a_prefix_ending_inside_a_blob_needs_every_selected_byte() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    let line = polylogue_testkit::claude_user("first", "cut", &"a".repeat(150_000));
+    home.append("cut.jsonl", &line);
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 1 << 20);
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
+    let path = home.file("cut.jsonl");
+    let input = engine.capture.location_id(&path);
+    let length = line.len() as u64 - 1;
+    let prefix = engine.archive.stored_chain(&input, 1, length).unwrap();
+    let mut file = File::open(&path).unwrap();
+    let mut work = CaptureTimes::default();
+    assert!(compare_stored(&mut file, &prefix, &engine.blobs, &mut work).unwrap());
+    assert_eq!(work.prefix_stored_bytes, length);
+    let mut changed = line.into_bytes();
+    changed[130_000] = b'b';
+    std::fs::write(&path, &changed).unwrap();
+    assert!(!compare_stored(&mut file, &prefix, &engine.blobs, &mut work).unwrap());
+    changed[130_000] = b'a';
+    std::fs::write(&path, &changed).unwrap();
+    let segment = &prefix.extents().unwrap()[0].segment;
+    std::fs::rename(engine.blobs.root().join(segment), home.root.join("aside")).unwrap();
+    assert!(!compare_stored(&mut file, &prefix, &engine.blobs, &mut work).unwrap());
+}

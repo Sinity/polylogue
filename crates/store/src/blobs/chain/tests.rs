@@ -521,3 +521,30 @@ fn a_released_chain_lets_a_checkpoint_complete_and_reads_on() {
     reader.read_to_end(&mut rest).unwrap();
     assert_eq!([&first[..], &rest].concat(), b"abcdef");
 }
+
+#[test]
+fn reverse_windows_share_a_snapshot_only_until_the_scan_ends() {
+    let w = Fixture::new(6);
+    w.add(0, 3, 0, b"abc");
+    w.add(3, 3, 0, b"def");
+    let chain = w.load(6);
+    {
+        let scan = chain.ranges(&w.store);
+        assert_eq!(scan.read(4, 6).unwrap(), b"ef");
+        w.conn
+            .execute("DELETE FROM extent WHERE chain_offset=0", [])
+            .unwrap();
+        assert_eq!(scan.read(0, 4).unwrap(), b"abcd");
+    }
+    assert!(!checkpoint_blocked(&w));
+    assert!(chain.read_range(&w.store, 4, 6).is_err());
+}
+
+#[test]
+fn a_suffix_cannot_hide_an_overlap_behind_its_predecessor() {
+    let w = Fixture::new(9);
+    w.add(0, 8, 0, b"abcdefgh");
+    w.add(3, 3, 0, b"def");
+    w.add(6, 3, 0, b"ghi");
+    assert!(StoredChain::load_on(&w.conn, &w.catalog(), "input", 1, 7..9).is_err());
+}

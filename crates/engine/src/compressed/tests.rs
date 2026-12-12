@@ -515,10 +515,18 @@ fn an_append_to_a_stored_rollout_checks_its_prefix_and_parses_only_new_bytes() {
         .unwrap()
         .write_all(appended.as_bytes())
         .unwrap();
+    let before = e.blobs.bytes_read();
     let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(pass.bytes_stored, appended.len() as u64);
     assert_eq!(pass.messages_written, 2);
+    // The comparison saw the terminating newline, so the local-file
+    // scan needs no lookback. Parsing reads just the appended records.
+    assert_eq!(
+        e.blobs.bytes_read() - before,
+        (first.len() + appended.len()) as u64
+    );
+    assert_eq!(pass.file_capture.prefix_stored_bytes, first.len() as u64);
     assert_eq!(pass.file_capture.prefix_bytes, first.len() as u64);
     assert!(
         (first.len() as u64..=(first.len() + 2 * appended.len()) as u64).contains(&pass.bytes_read),

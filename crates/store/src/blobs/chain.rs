@@ -37,9 +37,39 @@ pub struct StoredChain {
 }
 
 impl crate::Archive {
-    /// Opens a committed chain for parsing. Its extents live in the archive;
-    /// this read does not need an index or its full-text files.
+    /// Load a committed chain without holding a snapshot while it waits
+    /// to be read. No index or full-text files are needed.
     pub fn stored_chain(&self, input: &str, chain: i64, length: u64) -> Result<StoredChain> {
+        let stored = self.open_chain(input, chain, length)?;
+        stored.release();
+        Ok(stored)
+    }
+
+    /// For an immediate read, use the transaction that checked the mapping.
+    /// Read to the end or release before waiting or setting the chain aside.
+    pub fn open_chain(&self, input: &str, chain: i64, length: u64) -> Result<StoredChain> {
+        self.chain_snapshot(|conn, catalog| {
+            crate::staging::require_range(&conn, input, chain, 0..length)?;
+            StoredChain::open_on(conn, catalog, input, chain, length)
+        })
+    }
+
+    /// Select the latest revision and start reading it on the same archive
+    /// snapshot, without holding an index reader during a prefix comparison.
+    pub fn open_latest_chain(
+        &self,
+        input: &str,
+    ) -> Result<Option<(crate::read::ArchivedChain, StoredChain)>> {
+        self.chain_snapshot(|conn, catalog| {
+            let Some(latest) = crate::read::ArchivedChain::latest(&conn, input)? else {
+                return Ok(None);
+            };
+            let stored = StoredChain::open_on(conn, catalog, input, latest.chain, latest.stored)?;
+            Ok(Some((latest, stored)))
+        })
+    }
+
+    fn chain_snapshot<T>(&self, read: impl FnOnce(Connection, &Path) -> Result<T>) -> Result<T> {
         let scope = self.scope_token()?;
         self.stop().check()?;
         let stop = self.stop().clone();
@@ -60,16 +90,30 @@ impl crate::Archive {
                 .map_or(Ok(()), crate::read::limit::ReadLimit::count_and_check)
         })?;
         conn.execute_batch("BEGIN")?;
-        let range = 0..length;
-        crate::staging::require_range(&conn, input, chain, range.clone())?;
-        let stored = StoredChain::load_on(&conn, &catalog, input, chain, range)?;
+        let result = read(conn, &catalog)?;
         self.stop().check()?;
         scope.check()?;
-        Ok(stored)
+        Ok(result)
     }
 }
 
 impl StoredChain {
+    fn open_on(
+        conn: Connection,
+        catalog: &Path,
+        input: &str,
+        chain: i64,
+        length: u64,
+    ) -> Result<Self> {
+        let stored = Self::load_on(&conn, catalog, input, chain, 0..length)?;
+        stored
+            .extents
+            .as_ref()
+            .expect("just loaded")
+            .begin_read(conn);
+        Ok(stored)
+    }
+
     /// Checks the mapping on the caller's snapshot when it already has one.
     /// `conn` has `inputs.db` attached as `inputs`.
     pub(crate) fn load_on(
@@ -119,10 +163,7 @@ impl StoredChain {
         let Some(list) = &self.extents else {
             return Ok(Vec::new());
         };
-        let extents = list.extents()?;
-        // The listing is one statement: nothing holds the snapshot open.
-        list.release();
-        Ok(extents)
+        list.extents()
     }
 
     /// A complete single file can use the blob store's sequential reader directly.
@@ -137,24 +178,13 @@ impl StoredChain {
     }
 
     /// Read a range-sized result; missing or corrupt selected bytes are errors.
-    pub fn read_range(&self, store: &crate::blobs::Blobs, start: u64, end: u64) -> Result<Vec<u8>> {
-        let end = end.min(self.length);
-        let length = end.checked_sub(start).or_stored("invalid stored range")?;
-        let length = usize::try_from(length).or_stored("stored range exceeds address space")?;
-        let mut out = Vec::new();
-        out.try_reserve_exact(length)
-            .map_err(|e| StoreError::internal(format!("allocate stored range: {e}")))?;
-        out.resize(length, 0);
-        let mut cursor = Cursor::range(start, end);
-        let mut at = 0;
-        while at < out.len() {
-            let n = cursor.read(&mut out[at..], self.extents.as_deref(), store)?;
-            if n == 0 {
-                return Err(StoreError::stored_data("stored byte range missing"));
-            }
-            at += n;
-        }
-        Ok(out)
+    pub fn read_range(&self, store: &Blobs, start: u64, end: u64) -> Result<Vec<u8>> {
+        self.ranges(store).read(start, end)
+    }
+
+    /// Read several windows in one operation. Drop before waiting.
+    pub fn ranges<'a>(&'a self, store: &'a Blobs) -> ChainRanges<'a> {
+        ChainRanges { chain: self, store }
     }
 
     /// Where this chain's bytes and `other`'s first differ, comparing from
@@ -186,6 +216,41 @@ impl StoredChain {
             at += want as u64;
         }
         Ok(end)
+    }
+}
+
+/// A scan that may move backwards. A window boundary need not end
+/// the checked snapshot, but leaving the scan always does.
+pub struct ChainRanges<'a> {
+    chain: &'a StoredChain,
+    store: &'a Blobs,
+}
+
+impl Drop for ChainRanges<'_> {
+    fn drop(&mut self) {
+        self.chain.release();
+    }
+}
+
+impl ChainRanges<'_> {
+    pub fn read(&self, start: u64, end: u64) -> Result<Vec<u8>> {
+        let end = end.min(self.chain.length);
+        let length = end.checked_sub(start).or_stored("invalid stored range")?;
+        let length = usize::try_from(length).or_stored("stored range exceeds address space")?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(length)
+            .map_err(|e| StoreError::internal(format!("allocate stored range: {e}")))?;
+        out.resize(length, 0);
+        let mut cursor = Cursor::range(start, end);
+        let mut at = 0;
+        while at < out.len() {
+            let n = cursor.read_open(&mut out[at..], self.chain.extents.as_deref(), self.store)?;
+            if n == 0 {
+                return Err(StoreError::stored_data("stored byte range missing"));
+            }
+            at += n;
+        }
+        Ok(out)
     }
 }
 
