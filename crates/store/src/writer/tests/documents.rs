@@ -743,11 +743,12 @@ fn superseded_search_entry(pause: &str) {
     fault::clear();
     let _release = crate::fault::ReleaseOnDrop;
     fault::arm("search.read_queue", "background", Action::Fail, 0, u32::MAX);
-    w.store_reading(
-        doc_batch("changing", document("changing", "walrus", 1)),
-        Some(&SOURCE_RECORD),
-    )
-    .unwrap();
+    let stored = w
+        .store_reading(
+            doc_batch("changing", document("changing", "walrus", 1)),
+            Some(&SOURCE_RECORD),
+        )
+        .unwrap();
     w.writer.flush_rows().unwrap();
 
     let (reply, finished) = sync_channel(1);
