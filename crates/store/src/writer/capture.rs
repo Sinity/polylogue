@@ -196,7 +196,9 @@ impl crate::archive::writer::ArchiveSender {
         }
         self.admit(CaptureJob {
             units,
-            atomic: true,
+            // Each unit keeps its own savepoint. Independent originals can
+            // share the segment sync and inputs commit.
+            atomic: false,
             replay: false,
             live,
             reply: CaptureReply::Archive(reply),

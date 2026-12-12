@@ -39,7 +39,6 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 
-mod assets;
 mod attachments;
 mod batch;
 pub(crate) mod capture;
@@ -77,10 +76,6 @@ pub use capture::{Admission, Waits};
 use search::*;
 
 enum IndexWriterMessage {
-    Assets(
-        Box<crate::export_items::ExportItems>,
-        SyncSender<Result<()>>,
-    ),
     Coverage(
         Box<polylogue_model::capture::FileWalk>,
         SyncSender<Result<()>>,
@@ -96,10 +91,8 @@ enum IndexWriterMessage {
         SyncSender<Result<u64>>,
     ),
     Stop,
-    /// The archive committed: what follows from it in the index is applied.
-    Wake,
-    /// A caller waits for the index to take in an archive commit: the open
-    /// batch commits now and the archive is followed.
+    /// A commit is available or a reader waits for it. The index can only
+    /// take it in between transactions, so close the current batch.
     Follow,
     /// The writer's senders have nothing more on the way
     /// ([`WriterSender::nothing_coming`]).
@@ -568,7 +561,7 @@ impl IndexWriter {
                 if let Ok(wake) = wake.lock()
                     && let Some(wake) = wake.as_ref()
                 {
-                    let _ = wake.try_send(IndexWriterMessage::Wake);
+                    let _ = wake.try_send(IndexWriterMessage::Follow);
                 }
             })
         };
@@ -578,7 +571,7 @@ impl IndexWriter {
             && let Some(wake) = queue.wake.locked().as_ref()
         {
             // A previously committed position will not send a new wake.
-            let _ = wake.try_send(IndexWriterMessage::Wake);
+            let _ = wake.try_send(IndexWriterMessage::Follow);
         }
         let mut inner = IndexWriterThread {
             foreground_summaries: HashSet::new(),
@@ -909,12 +902,6 @@ impl WriterSender {
     pub fn again(&self, again: Again) -> Result<u64> {
         self.index
             .ask(|reply| IndexWriterMessage::Again(again, reply))
-    }
-
-    /// Installs export associations derived from committed source observations.
-    pub fn import_assets(&self, staged: crate::export_items::ExportItems) -> Result<()> {
-        self.index
-            .ask(|reply| IndexWriterMessage::Assets(Box::new(staged), reply))
     }
 
     /// Waits until earlier batches are committed and their memory charges
@@ -1427,13 +1414,9 @@ impl IndexWriterThread {
         let mut summary_writes = Vec::new();
         let mut search_writes = Vec::new();
         let mut search_fences = Vec::new();
-        let mut assets = Vec::new();
         let mut coverage = Vec::new();
         let mut live_clock = Vec::new();
         let mut replacements = Vec::new();
-        // An archive commit woke the writer and what it handed over may not
-        // be applied yet.
-        let mut following = false;
         // The logs were truncated since the writer last had work.
         let mut idle_truncated = false;
         // Work nobody waits for, held back while the index log is copied.
@@ -1470,21 +1453,11 @@ impl IndexWriterThread {
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-            } else if following || self.archive_behind {
-                // What archive commits hand over goes into the next batch's
-                // transaction when one follows at once, as it does after a
-                // capture; otherwise it is applied in a transaction of its own.
-                // While commits are left to take in, the next step follows at
-                // once unless other work is waiting.
-                let wait = if self.archive_behind {
-                    std::time::Duration::ZERO
-                } else {
-                    FOLLOW_AFTER
-                };
-                match rx.recv_timeout(wait) {
+            } else if self.archive_behind {
+                // Catch up one interval per turn, yielding to queued work.
+                match rx.try_recv() {
                     Ok(first) => first,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        following = false;
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
                         if let Err(error) = self.follow_archive() {
                             self.report.errors.push(polylogue_model::Failure::new(
                                 "following the archive",
@@ -1493,7 +1466,7 @@ impl IndexWriterThread {
                         }
                         continue;
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
                 }
             } else if idle_truncated {
                 match rx.recv() {
@@ -1518,8 +1491,10 @@ impl IndexWriterThread {
             let _busy = crate::timing::start_stage(crate::timing::TimedStage::Writer);
             let _doing = crate::activity::doing("writing");
             let mut stopping = false;
-            // A caller waits for the archive to be followed.
-            let mut follow_now = false;
+            // The subscription remembers the commit even if the wake
+            // could not enter a full queue. Do not let bulk replay keep
+            // a newly stored input invisible until its last parse.
+            let mut follow_now = self.follow.try_recv().is_ok();
             let mut nothing_coming = false;
             let mut group = Vec::new();
             let mut rows = 0;
@@ -1578,10 +1553,6 @@ impl IndexWriterThread {
                     copied = Some((done, time));
                     false
                 }
-                IndexWriterMessage::Assets(staged, reply) => {
-                    assets.push((staged, reply));
-                    false
-                }
                 IndexWriterMessage::Coverage(fact, reply) => {
                     coverage.push((fact, reply));
                     false
@@ -1603,10 +1574,6 @@ impl IndexWriterThread {
                 }
                 IndexWriterMessage::Stop => {
                     stopping = true;
-                    false
-                }
-                IndexWriterMessage::Wake => {
-                    following = true;
                     false
                 }
                 IndexWriterMessage::Follow => {
@@ -1827,7 +1794,6 @@ impl IndexWriterThread {
                     && recomputes.is_empty()
                     && search_fences.is_empty()
                     && summarize_waits.is_empty()
-                    && assets.is_empty()
                     && coverage.is_empty()
                     && live_clock.is_empty()
                     && flushes.is_empty());
@@ -1855,7 +1821,6 @@ impl IndexWriterThread {
                 self.commit_batch(ended);
             }
             if follow_now {
-                following = false;
                 if let Err(error) = self.follow_archive() {
                     self.report.errors.push(polylogue_model::Failure::new(
                         "following the archive",
@@ -2000,17 +1965,6 @@ impl IndexWriterThread {
                 }
                 self.request_summary(summary_thread::SummaryWaiter::Summarize(reply));
             }
-            for (staged, reply) in assets.drain(..) {
-                let changes = |inner: &Self| inner.index.total_changes();
-                let before = changes(self);
-                let result = self.install_assets(*staged);
-                if result.is_ok() && changes(self) != before {
-                    self.commits
-                        .locked()
-                        .committed(crate::completion::CommittedParts::CONTENT);
-                }
-                let _ = reply.send(result);
-            }
             for (fact, reply) in coverage.drain(..) {
                 let _ = reply.send(self.write_file_walk(*fact));
             }
@@ -2018,7 +1972,6 @@ impl IndexWriterThread {
                 let _ = reply.send(self.write_live_clock(&sessions));
             }
             if !flushes.is_empty() {
-                following = false;
                 if let Err(error) = self.follow_archive_fully() {
                     self.report.errors.push(polylogue_model::Failure::new(
                         "following the archive",
@@ -2128,6 +2081,7 @@ impl IndexWriterThread {
         if through > kept.inputs {
             let after = below.saturating_sub(FOLLOW_STEP).max(kept.inputs);
             capture::take_in_inputs(&tx, after, below, through)?;
+            crate::assets::take_in_members(&tx, after, below)?;
             let moved = capture::take_in_revisions(&tx, after, below)?;
             if !moved.is_empty() {
                 let number = bump_counter(&tx)?;
@@ -2966,10 +2920,6 @@ fn caught_up_input(batch: &Batch) -> bool {
 fn cancellable_catch_up(batch: &ParsedBatch) -> bool {
     batch.parts.iter().all(|step| step.failure.is_none())
 }
-
-/// How long what archive commits handed over waits for a batch whose
-/// transaction it can join.
-const FOLLOW_AFTER: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// How many inputs.db commits one step of following the archive takes in.
 /// One under test, so every test archive is followed in several steps.
