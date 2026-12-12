@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+task=$1
+shift
+fixtures=auto
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --memory-fixtures|--disk-fixtures)
+            fixtures=$1
+            shift
+            ;;
+        --incremental)
+            export CARGO_INCREMENTAL=1
+            shift
+            ;;
+        --cached)
+            export CARGO_INCREMENTAL=0
+            shift
+            ;;
+        --target-dir)
+            if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+                echo 'focused: --target-dir requires a path' >&2
+                exit 2
+            fi
+            export CARGO_TARGET_DIR="$2"
+            shift 2
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+# Keep compiler scratch and the build target on the host filesystem.
+# The private mount charges only the space used. It vanishes with the job.
+runner=()
+if [[ $fixtures == --memory-fixtures ]] ||
+   { [[ $fixtures == auto && -n ${DEVKIT_SCRATCH:-} ]] &&
+     command -v bwrap >/dev/null && bwrap --ro-bind / / -- true 2>/dev/null; }; then
+    mount=${DEVKIT_SCRATCH:?memory fixtures need a job scratch directory}/fixtures
+    runner=(
+        bwrap --die-with-parent --bind / / --dev-bind /dev /dev
+        --size 2147483648 --perms 0700 --tmpfs "$mount"
+        --setenv DEVKIT_SCRATCH "$mount" --
+    )
+fi
+
+exec "${runner[@]}" "$(dirname -- "$0")/shell" cargo run --locked --quiet -p xtask -- "$task" "$@"

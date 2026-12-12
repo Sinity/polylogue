@@ -679,13 +679,13 @@ fn archive_override_selects_its_own_mode_configuration() {
 fn startup_sizes_the_pipeline_within_the_process_allowance() {
     let root = tempfile::tempdir().unwrap();
     // Workers follow the cores while each has 128 MiB of a third of the
-    // budget (three quarters of the allowance); no share has a fixed
-    // ceiling.
+    // budget (three quarters of the allowance) and the reader caches fit.
     for (cpus, bytes, workers, budget, readers, queued) in [
         (24, 8u64 << 30, 16, 6 << 30, 128 << 20, 384 << 20),
         (16, 1 << 30, 2, 768 << 20, 48 << 20, 48 << 20),
         (2, 4 << 30, 2, 3 << 30, 128 << 20, 192 << 20),
         (16, 32 << 30, 16, 24 << 30, 128 << 20, 512 << 20),
+        (32, 16 << 30, 30, 12 << 30, 128 << 20, 512 << 20),
     ] {
         let mut inputs = process(root.path());
         inputs.allowance.cores = Some(cpus);
@@ -694,6 +694,10 @@ fn startup_sizes_the_pipeline_within_the_process_allowance() {
         assert_eq!(startup.engine.workers, workers);
         assert_eq!(startup.engine.memory_budget.total(), budget);
         assert_eq!(startup.engine.reader_memory_bytes, readers);
+        let slot = startup.engine.reader_memory_per_connection().unwrap();
+        let chains = 2 * workers as u64 * polylogue_store::blobs::CHAIN_CACHE_KIB * 1024;
+        assert!(slot >= 3 * 1024);
+        assert!(slot * (workers as u64 + 1) + chains <= readers);
         assert_eq!(startup.engine.bytes_in_flight, queued);
         assert_eq!(startup.engine.chunk, 16 << 20);
     }

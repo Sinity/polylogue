@@ -261,17 +261,17 @@ fn matching_input_bytes(conn: &Connection, sources: &[TraceSource]) -> Result<Ve
                 entry.insert(agreement::recorded(conn, input)?)
             }
         };
-        let mut chains = BTreeSet::new();
-        for chain in &read_chains {
-            if !chains.contains(chain) {
-                chains.extend(agreements.matching_through(*chain, end));
-            }
-        }
-        chains.retain(|chain| !read_chains.contains(chain));
+        let chains: Vec<_> = agreements
+            .known_from(read_chains.iter().copied())
+            .into_iter()
+            .filter_map(|(chain, prefix)| {
+                (prefix >= end && !read_chains.contains(&chain)).then_some(chain)
+            })
+            .collect();
         if !chains.is_empty() {
             steps.push(TraceStep::MatchingInputBytes {
                 input: input.to_owned(),
-                chains: chains.into_iter().collect(),
+                chains,
                 start,
                 end,
             });
