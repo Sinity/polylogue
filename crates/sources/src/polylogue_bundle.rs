@@ -281,17 +281,9 @@ impl ExportParser for Bundle {
                 sink.out.links.push(link);
                 "link"
             }
-            Record::Authored(_)
-            | Record::Annotation(_)
-            | Record::Alternate(_)
-            | Record::AlternatePart(_) => {
-                let kind = match record {
-                    Record::Alternate(_) => "alternate",
-                    Record::AlternatePart(_) => "alternate_part",
-                    _ => "authored",
-                };
+            Record::Authored(_) | Record::Annotation(_) => {
                 sink.records.record(
-                    kind,
+                    "authored",
                     &RecordOutcome::skipped("historical state restored by import"),
                 );
                 return Ok(());

@@ -118,6 +118,11 @@ fn portable_fragment_keeps_versioned_identity() {
     record.validate().unwrap();
     assert_eq!(record.reference(), Some("span:message:codex:source#b=1-5"));
     assert_eq!(record.commit(), Some(17));
+    let mut counts = crate::bundle::Counts::default();
+    assert!(counts.count_output(&record).is_err());
+    assert!(counts.is_empty());
+    counts.count_record(&record).unwrap();
+    assert_eq!(counts.text_fragments, 1);
     let wire = serde_json::to_value(&record).unwrap();
     assert_eq!(wire["record"], "text_fragment");
     assert_eq!(

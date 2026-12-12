@@ -183,24 +183,7 @@ impl<'a> Stream<'a> {
 
     pub(super) fn record(&mut self, record: &ReadRecord) -> Result<(), Error> {
         if let Some(record) = record.record() {
-            match record {
-                Record::Session(_) => self.counts.sessions += 1,
-                Record::Message(_) => self.counts.messages += 1,
-                Record::Document(_) => self.counts.documents += 1,
-                Record::Event(_) => self.counts.events += 1,
-                Record::Link(_) => self.counts.links += 1,
-                Record::Authored(_) => self.counts.authored += 1,
-                Record::Annotation(_) => self.counts.annotations += 1,
-                Record::Alternate(_) => self.counts.alternates += 1,
-                Record::AlternatePart(_) => self.counts.alternate_parts += 1,
-                Record::TextFragment(_) => {
-                    return Err(Error::internal("text fragment records are import-only"));
-                }
-                Record::Blob(_) => self.counts.blobs += 1,
-                Record::Manifest(_) => {
-                    return Err(Error::internal("a read cannot emit an embedded manifest"));
-                }
-            }
+            self.counts.count_output(record).map_err(Error::internal)?;
         }
         self.emit("record", record)?;
         self.shown += record

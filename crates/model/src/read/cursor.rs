@@ -246,8 +246,6 @@ pub enum ReadRecordKind {
     Document,
     Authored,
     Run,
-    Alternate,
-    AlternatePart,
     Blob,
     Presentation,
 }

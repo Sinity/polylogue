@@ -646,7 +646,7 @@ fn write_read_stream(
                     Sink::Encoded { encoder, received } => {
                         if let Some(record) = record.record() {
                             record.validate().map_err(invalid)?;
-                            count_record(received, record)?;
+                            received.count_output(record).map_err(invalid)?;
                         }
                         if let Some(encoder) = encoder {
                             for part in record.parts() {
@@ -936,28 +936,4 @@ fn written(json_output: &mut dyn Write, value: serde_json::Value, code: u8) -> i
 /// A stream that does not hold what the read promised.
 fn invalid(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
-}
-
-fn count_record(counts: &mut Counts, record: &polylogue_model::bundle::Record) -> io::Result<()> {
-    use polylogue_model::bundle::Record;
-    let value = match record {
-        Record::Session(_) => &mut counts.sessions,
-        Record::Message(_) => &mut counts.messages,
-        Record::Document(_) => &mut counts.documents,
-        Record::Event(_) => &mut counts.events,
-        Record::Link(_) => &mut counts.links,
-        Record::Authored(_) => &mut counts.authored,
-        Record::Annotation(_) => &mut counts.annotations,
-        Record::Alternate(_) => &mut counts.alternates,
-        Record::AlternatePart(_) => &mut counts.alternate_parts,
-        Record::TextFragment(_) => return Err(invalid("text fragment records are import-only")),
-        Record::Blob(_) => &mut counts.blobs,
-        Record::Manifest(_) => {
-            return Err(invalid("a read cannot contain an embedded manifest"));
-        }
-    };
-    *value = value
-        .checked_add(1)
-        .ok_or_else(|| invalid("read count overflow"))?;
-    Ok(())
 }

@@ -140,12 +140,41 @@ pub struct Counts {
     #[serde(default)]
     pub runs: u64,
     pub annotations: u64,
+    /// Reserved zero counts in v3 manifests. Alternate revisions and parts
+    /// travel together in the immutable authored request.
     pub alternates: u64,
     pub alternate_parts: u64,
     pub text_fragments: u64,
     pub blobs: u64,
 }
 impl Counts {
+    /// Count one body record. The manifest describes the stream.
+    pub fn count_record(&mut self, record: &Record) -> Result<(), &'static str> {
+        let n = match record {
+            Record::Manifest(_) => return Err("manifest inside record stream"),
+            Record::Session(_) => &mut self.sessions,
+            Record::Message(_) => &mut self.messages,
+            Record::Document(_) => &mut self.documents,
+            Record::Event(_) => &mut self.events,
+            Record::Link(_) => &mut self.links,
+            Record::Authored(_) => &mut self.authored,
+            Record::Annotation(_) => &mut self.annotations,
+            Record::TextFragment(_) => &mut self.text_fragments,
+            Record::Blob(_) => &mut self.blobs,
+        };
+        *n = n.checked_add(1).ok_or("bundle count overflow")?;
+        Ok(())
+    }
+
+    /// A read can report received fragment evidence but cannot issue a
+    /// fragment as a new original.
+    pub fn count_output(&mut self, record: &Record) -> Result<(), &'static str> {
+        if matches!(record, Record::TextFragment(_)) {
+            return Err("text fragment records are import-only");
+        }
+        self.count_record(record)
+    }
+
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
@@ -294,28 +323,6 @@ pub struct BlobRecord {
     pub file: FileDescriptor,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct AlternateRecord {
-    #[serde(rename = "ref")]
-    pub reference: String,
-    pub commit: u64,
-    pub alternate: crate::Alternate,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub imports: Vec<crate::authored::ImportAttribution>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct AlternatePartRecord {
-    #[serde(rename = "ref")]
-    pub reference: String,
-    pub commit: u64,
-    pub part: crate::AlternatePart,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub imports: Vec<crate::authored::ImportAttribution>,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AuthoredRecord {
@@ -343,8 +350,6 @@ pub enum Record {
     Document(DocumentRecord),
     Authored(Box<AuthoredRecord>),
     Annotation(Box<crate::annotation::AnnotationRecord>),
-    Alternate(AlternateRecord),
-    AlternatePart(AlternatePartRecord),
     /// A received source observation retained with the original bundle.
     TextFragment(Box<TextFragmentRecord>),
     Blob(BlobRecord),
@@ -361,8 +366,6 @@ impl Record {
             Self::Document(r) => &r.reference,
             Self::Authored(r) => &r.reference,
             Self::Annotation(r) => &r.reference,
-            Self::Alternate(r) => &r.reference,
-            Self::AlternatePart(r) => &r.reference,
             Self::TextFragment(r) => &r.reference,
             Self::Blob(r) => &r.reference,
         })
@@ -377,8 +380,6 @@ impl Record {
             Self::Link(r) => r.commit,
             Self::Document(r) => r.commit,
             Self::Authored(r) => r.commit,
-            Self::Alternate(r) => r.commit,
-            Self::AlternatePart(r) => r.commit,
             Self::TextFragment(r) => r.commit,
         })
     }
@@ -404,27 +405,6 @@ impl Record {
                 r.annotation
                     .validate()
                     .map_err(|error| BundleError::Annotation(error.to_string()))?;
-                Ok(())
-            }
-            Self::Alternate(r) => {
-                let printed = crate::Reference::Alternate {
-                    revision: crate::RevisionReference::exact(
-                        r.alternate.root.clone(),
-                        r.alternate.id.clone(),
-                    ),
-                    part: None,
-                };
-                if r.reference != printed.to_string() {
-                    return Err(BundleError::ReferenceMismatch);
-                }
-                Ok(())
-            }
-            Self::AlternatePart(r) => {
-                // Matching root/revision and part ordinals is a staged package
-                // relation: a part need not follow its header in the stream.
-                if r.part.alternate.is_empty() || r.reference.is_empty() {
-                    return Err(BundleError::ReferenceMismatch);
-                }
                 Ok(())
             }
             Self::TextFragment(r) => r.validate().map_err(BundleError::from),

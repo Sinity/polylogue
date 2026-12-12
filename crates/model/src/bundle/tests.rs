@@ -36,6 +36,28 @@ fn manifest() -> Manifest {
 }
 
 #[test]
+fn stream_counts_exclude_the_manifest_and_never_wrap() {
+    let mut counts = Counts::default();
+    let header = Record::Manifest(Box::new(manifest()));
+    assert!(counts.count_record(&header).is_err());
+    assert!(counts.count_output(&header).is_err());
+    assert!(counts.is_empty());
+
+    let message = Record::Message(Box::new(message_record()));
+    counts.count_output(&message).unwrap();
+    assert_eq!(
+        counts,
+        Counts {
+            messages: 1,
+            ..Counts::default()
+        }
+    );
+    counts.messages = u64::MAX;
+    assert!(counts.count_record(&message).is_err());
+    assert_eq!(counts.messages, u64::MAX);
+}
+
+#[test]
 fn bundle_header_refuses_earlier_and_newer_formats() {
     let mut value = manifest();
     assert_eq!(value.validate(), Ok(()));

@@ -86,23 +86,6 @@ fn stage_record(
         .push(range, key.as_bytes().to_vec(), Some(&key), &raw)
         .map_err(|error| error.to_string())
 }
-fn count(counts: &mut Counts, record: &Record) {
-    match record {
-        Record::Session(_) => counts.sessions += 1,
-        Record::Message(_) => counts.messages += 1,
-        Record::Event(_) => counts.events += 1,
-        Record::Document(_) => counts.documents += 1,
-        Record::Link(_) => counts.links += 1,
-        Record::Authored(_) => counts.authored += 1,
-        Record::Annotation(_) => counts.annotations += 1,
-        Record::TextFragment(_) => counts.text_fragments += 1,
-        Record::Alternate(_) => counts.alternates += 1,
-        Record::AlternatePart(_) => counts.alternate_parts += 1,
-        Record::Blob(_) => counts.blobs += 1,
-        Record::Manifest(_) => {}
-    }
-}
-
 pub(super) fn preflight(members: &mut [PendingMember]) -> std::io::Result<()> {
     let is_bundle_member = |member: &PendingMember| {
         member
@@ -210,12 +193,6 @@ pub(super) fn preflight(members: &mut [PendingMember]) -> std::io::Result<()> {
                     }
                     return Err("bundle primary does not start with its manifest".into());
                 }
-                if matches!(record, Record::Alternate(_) | Record::AlternatePart(_)) {
-                    return Err(
-                        "bundle alternate restoration requires the historical alternate import"
-                            .into(),
-                    );
-                }
                 if let Record::Blob(blob) = &record {
                     let member = *names
                         .get(&root.join(&blob.file.path))
@@ -249,7 +226,9 @@ pub(super) fn preflight(members: &mut [PendingMember]) -> std::io::Result<()> {
         while let Some(item) = staged.next_item().map_err(std::io::Error::other)? {
             let record: Record =
                 serde_json::from_reader(item.reader).map_err(std::io::Error::other)?;
-            count(&mut actual, &record);
+            actual
+                .count_record(&record)
+                .map_err(std::io::Error::other)?;
         }
         if actual != manifest.counts {
             return Err(std::io::Error::new(
