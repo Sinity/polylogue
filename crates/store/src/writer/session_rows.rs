@@ -1229,6 +1229,14 @@ static UPDATE_MESSAGE: std::sync::LazyLock<String> =
 static UPDATE_PLACEMENT: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| message_update(&MESSAGE_COLUMNS[CONTENT_COLUMNS..]));
 
+fn message_cost(catalog: &polylogue_model::Catalog, m: &Message) -> Option<i64> {
+    catalog.cost_nusd(
+        m.model.as_deref(),
+        m.at.map(polylogue_model::Timestamp::unix_ms),
+        &m.usage,
+    )
+}
+
 /// The columns of a message row its value decides ([`VALUE_COLUMNS`]).
 /// `time` is its time with its accuracy and `words` the words of its text
 /// blocks.
@@ -1287,11 +1295,7 @@ pub(super) fn value_columns(
         int(reported_nusd(m.reported_cost_usd.as_ref())),
         // The cost derivation's value, written with the row so a first
         // build's derive does not rewrite every priced message.
-        int(catalog.cost_nusd(
-            m.model.as_deref(),
-            m.at.map(polylogue_model::Timestamp::unix_ms),
-            u,
-        )),
+        int(message_cost(catalog, m)),
         text(m.stop_reason.clone()),
         int(n(m.duration_ms)),
         Value::Integer(words),

@@ -30,6 +30,7 @@ pub(crate) struct ShownMessage {
     pub session_pk: i64,
     /// All fields and names come directly from the carrying statement.
     direct: bool,
+    cost_nusd: Option<i64>,
 }
 
 /// Where a statement is stored.
@@ -193,7 +194,7 @@ macro_rules! row_columns {
     m.content_length,m.block_shape,m.text_keys,m.source_start,m.source_length,m.response_key,
     m.content_name,m.pk,m.id,m.session_pk,NULL,m.blocks_hash,
     m.stated_id IS NULL AND m.stated_session IS NULL AND m.text_keys IS NULL
-      AND NOT EXISTS(SELECT 1 FROM message_route t WHERE t.message_pk=m.pk)")
+      AND NOT EXISTS(SELECT 1 FROM message_route t WHERE t.message_pk=m.pk),m.cost_nusd")
     };
 }
 macro_rules! row_tables {
@@ -210,7 +211,7 @@ const BESIDE: &str =
     "o.input_pk,i.id,o.chain,o.message_id,o.session_id,o.position,o.record_position,
     o.order_time,o.at,o.route,o.finish_state,o.id_kind='content',o.hash,o.content_group,
     o.content_start,o.content_length,o.block_shape,o.text_keys,o.source_start,o.source_length,
-    o.response_key,o.content_name,NULL,NULL,NULL,o.message_pk,o.blocks_hash,NULL
+    o.response_key,o.content_name,NULL,NULL,NULL,o.message_pk,o.blocks_hash,NULL,NULL
  FROM message_other_parse o JOIN input_key i ON i.pk=o.input_pk";
 
 fn statement(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageStatement> {
@@ -222,6 +223,7 @@ fn statement(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageStatement> {
             id: r.get(23)?,
             session_pk: r.get(24)?,
             direct: r.get(27)?,
+            cost_nusd: r.get(28)?,
         }),
         None => Kept::Beside(r.get(25)?),
     };
@@ -2852,8 +2854,14 @@ impl<'c> CompositionWork<'_, 'c> {
                 && chosen.id == id
                 && chosen.row().is_none_or(|row| row.id == id)
                 && standing.iter().enumerate().any(|(n, old)| {
-                    old.row().is_some_and(|row| row.direct && row.id == id)
-                        && old.session == chosen.session
+                    old.row().is_some_and(|row| {
+                        // A catalog change can precede the next summary
+                        // pass. Equal source bytes do not prove equal cost.
+                        row.direct
+                            && row.id == id
+                            && row.cost_nusd
+                                == message_cost(self.context.catalog, &composed.message)
+                    }) && old.session == chosen.session
                         && old.stored == chosen.stored
                         && old.hash == chosen.hash
                         && old.blocks_hash == chosen.blocks_hash

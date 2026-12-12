@@ -1109,6 +1109,38 @@ fn successive_corrections_and_withdrawals_keep_only_the_last_claims() {
     );
 }
 
+/// The packed message stays the same when the pricing catalog changes.
+/// Its stored cost must follow the current catalog as soon as it is shown.
+#[test]
+fn an_identical_body_is_repriced_when_shown_again_before_the_summary_pass() {
+    let w = test_archive();
+    let store = |input| {
+        let mut m = text_message("m", "s", Role::Assistant, "same", Some("end_turn"));
+        m.model = Some("fixture-meter".into());
+        m.usage.input = Some(1_000_000);
+        m.usage.output = Some(1_000_000);
+        w.store_reading(stating(input, Route::Live, vec![m]), Some(&SOURCE_RECORD))
+            .unwrap();
+        assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    };
+    let cost = || rows(&w, "SELECT cost_nusd FROM message");
+    let pause = w.writer.sender().pause_summary_for_test();
+    store("first");
+    pause.wait().unwrap();
+    assert_eq!(cost(), [json!({"cost_nusd":null})]);
+    let prior = serde_json::from_value(json!({
+        "version":"prior", "models":{"fixture-meter":{"input":2,"output":3}}
+    }))
+    .unwrap();
+    let mut index =
+        crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
+    crate::summary::run_with_catalog(&mut index, &prior).unwrap();
+    assert_eq!(cost(), [json!({"cost_nusd":5_000_000_000_i64})]);
+    store("second");
+    assert_eq!(cost(), [json!({"cost_nusd":null})]);
+    drop(pause);
+}
+
 /// The best content source and the source which orders the messages can
 /// be different even when both state exactly the same complete bodies.
 #[test]
