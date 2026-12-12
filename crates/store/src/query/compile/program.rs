@@ -893,7 +893,7 @@ impl<'a> Compiler<'a> {
                     keys,
                     rows,
                     count,
-                    members,
+                    members: Some(members),
                     search,
                     similar,
                 })

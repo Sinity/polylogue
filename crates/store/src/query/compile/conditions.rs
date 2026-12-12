@@ -335,8 +335,11 @@ impl<'a> Compiler<'a> {
         // Thinking shares the text postings and differs in eligible block kinds.
         let text_index = snippet_index.unwrap_or(polylogue_query::search::SnippetIndex::Prose);
         let start = self.ctes.len();
+        // Keep the compound FTS lookup separate from correlated predicates.
+        // Flattening it into the call-or-result block test can include calls
+        // with no matching output.
         let posting_matches = format!(
-            "{cte} AS ({})",
+            "{cte} AS MATERIALIZED ({})",
             crate::search::matching_texts(text_index, &param)
         );
         let mut matching = vec![];

@@ -230,6 +230,35 @@ fn result(rows: &[Value]) -> Vec<(String, f64)> {
 }
 
 #[test]
+fn tool_call_output_excludes_non_matching_calls() {
+    let mut fixture = WriterArchive::new();
+    let mut calls = crate::fixture::writer::bash("rank", 1, 1, "true", true, "needle");
+    calls.extend(crate::fixture::writer::bash(
+        "rank",
+        2,
+        3,
+        "false",
+        false,
+        "unrelated",
+    ));
+    fixture.write("rank", calls);
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let mut options = options_for_search();
+    options.fields = vec!["message".into()];
+    let program = crate::query::compile("tool_calls where output:needle", &options).unwrap();
+    let rows = pages(&reader, &program);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(reader.query_count(&program).unwrap(), Some((1, 0)));
+    assert_eq!(
+        reader
+            .query_keys(&program, QueryPopulation::Answer)
+            .unwrap(),
+        [rows[0]["_pk"].as_i64().unwrap()]
+    );
+}
+
+#[test]
 fn ranked_message_count_keeps_visible_messages_once_across_pages() {
     let mut repeated = said(
         "test:visible",
