@@ -68,15 +68,9 @@ fn grok_history_admission_uses_valid_records_beyond_the_first_line_and_field() {
                 assert_eq!(classification(path), Some("grok-cli"), "{path:?}");
             }
             let foreign = &paths[4];
-            if named {
-                assert_eq!(report.refused.len(), 1, "{report:?}");
-                assert_eq!(&report.refused[0].path, foreign);
-                assert!(!report.imported.contains(foreign), "{report:?}");
-            } else {
-                assert!(report.refused.is_empty(), "{report:?}");
-                assert!(report.imported.contains(foreign), "{report:?}");
-                assert_eq!(classification(foreign), Some("pi"));
-            }
+            assert_eq!(report.refused.len(), 1, "{report:?}");
+            assert_eq!(&report.refused[0].path, foreign);
+            assert!(!report.imported.contains(foreign), "{report:?}");
             assert!(report.work.errors.is_empty(), "{report:?}");
             assert_eq!(report.record_outcomes.len(), 2, "{report:?}");
             let outcome = |path: &std::path::Path| {

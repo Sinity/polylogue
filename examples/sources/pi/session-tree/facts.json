@@ -1,0 +1,30 @@
+{
+  "sessions": [
+    {
+      "id": "pi:fixture",
+      "kind": "main",
+      "messages": [
+        {"id":"pi:fixture:10000001","role":"system","at":"2026-12-01T12:00:01Z","parent":null,"text":""},
+        {"id":"pi:fixture:10000002","role":"user","at":"2026-12-01T12:00:02Z","parent":"pi:fixture:10000001","text":"Read the sample."},
+        {
+          "id":"pi:fixture:10000003","role":"assistant","at":"2026-12-01T12:00:03Z","parent":"pi:fixture:10000002","text":"",
+          "thinking":"Inspect local text.",
+          "calls":[{"name":"read","path":"sample.txt","result":{"outcome":"unknown","text":"Sample body."}}]
+        },
+        {"id":"pi:fixture:10000004","role":"system","at":"2026-12-01T12:00:04Z","parent":"pi:fixture:10000003","text":""},
+        {"id":"pi:fixture:10000007","role":"system","at":"2026-12-01T12:00:07Z","parent":"pi:fixture:10000002","text":"Moved to a second branch."},
+        {"id":"pi:fixture:10000008","role":"system","at":"2026-12-01T12:00:08Z","parent":"pi:fixture:10000007","text":"A synthetic note."},
+        {"id":"pi:fixture:10000009","role":"assistant","at":"2026-12-01T12:00:09Z","parent":"pi:fixture:10000008","text":"The note is included."}
+      ]
+    }
+  ],
+  "counts": {
+    "records": 10,
+    "used": {"branch_summary": 1, "custom_message": 1, "message": 5, "session": 1},
+    "skipped": {},
+    "unreadable": {
+      "future_entry: unknown Pi entry type future_entry": 1,
+      "message: unknown role future_role": 1
+    }
+  }
+}

@@ -41,6 +41,7 @@ pub mod openrouter;
 pub mod origin;
 pub(crate) mod otel_genai;
 pub mod parse;
+mod pi;
 pub mod polylogue_bundle;
 mod records;
 pub mod repo_lookup;

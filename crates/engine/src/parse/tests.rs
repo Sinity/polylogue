@@ -1,4 +1,5 @@
 mod appends;
+mod pi;
 
 use polylogue_testkit::{ClaudeHome, claude_user};
 
@@ -103,9 +104,9 @@ fn missing_parser_state_reads_the_chain_again_from_its_start() {
 #[test]
 fn raw_only_capture_keeps_bytes_without_inventing_a_parser_checkpoint_or_parsing_them_again() {
     let home = ClaudeHome::new();
-    let dir = home.home.join(".pi/agent/sessions");
+    let dir = home.home.join(".codex/memories");
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("native.jsonl");
+    let path = dir.join("note.md");
     let bytes = b"{\"id\":\"synthetic-native\",\"content\":\"captured raw\"}\n";
     std::fs::write(&path, bytes).unwrap();
     for attempt in 0..3 {
@@ -155,12 +156,16 @@ fn declared_registry_keeps_absent_raw_only_origins_valid_and_real_row_dump_versi
         report.counts.iter().all(|count| count.count == 0),
         "{report:?}"
     );
-    for name in ["pi", "tool-context"] {
-        assert!(matches!(
-            contracts.iter().find(|contract| contract.origin() == name),
-            Some(ParserContract::RawOnly { .. })
-        ));
-    }
+    assert!(matches!(
+        contracts
+            .iter()
+            .find(|contract| contract.origin() == "tool-context"),
+        Some(ParserContract::RawOnly { .. })
+    ));
+    assert!(matches!(
+        contracts.iter().find(|contract| contract.origin() == "pi"),
+        Some(ParserContract::Expected { .. })
+    ));
     let shared = format!(
         "record-readers={},commands={},row-dump={}",
         polylogue_sources::parse::PART.version,
