@@ -711,3 +711,121 @@ fn responses_are_the_rows_behind_usage() {
         [("codex:m5a0", true)]
     );
 }
+
+#[test]
+fn pending_measures_use_distinct_selected_sessions_before_paging() {
+    let mut archive = WriterArchive::new();
+    for id in ["codex:a", "codex:b"] {
+        archive.write_session(
+            session(id),
+            vec![msg(id, &format!("{id}-first"), Role::User, "one", Some(0))],
+        );
+    }
+    let pause = archive.writer.sender().pause_summary_for_test();
+    for id in ["codex:a", "codex:b"] {
+        archive.write_from_underived(
+            &format!("append-{}", &id[6..]),
+            session(id),
+            vec![msg(
+                id,
+                &format!("{id}-next"),
+                Role::Assistant,
+                "two three",
+                Some(60_000),
+            )],
+        );
+    }
+    pause.wait().unwrap();
+    for measure in [r#""compare:words,wall_span""#, "time"] {
+        let text = format!(
+            "sessions | fields id as label,origin as id | sort by label desc | measure {measure}"
+        );
+        for size in [1, 2] {
+            let mut cursor = None::<String>;
+            let mut seen = vec![];
+            loop {
+                let mut request = ask(&text);
+                request.page_size = Some(size);
+                request.cursor = cursor.as_deref();
+                let page = run_q(&archive, request).unwrap();
+                assert_eq!(page["count"], 2);
+                let data = &page["data"];
+                assert_eq!(data["pending"], 2);
+                for row in data["sessions"].as_array().unwrap() {
+                    seen.push(row["session"].clone());
+                    if measure == "time" {
+                        assert!(row["span"].is_null());
+                        assert_eq!(row["computed_at_read"], false);
+                    } else {
+                        assert_eq!(row["pending"], true);
+                        assert_eq!(row["values"], json!({"words":null,"wall_span":null}));
+                        assert_eq!(data["unknown"], json!({"words":2,"wall_span":2}));
+                        assert_eq!(data["varies"], json!([]));
+                    }
+                }
+                cursor = page["next"].as_str().map(str::to_owned);
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(seen, [json!("codex:b"), json!("codex:a")]);
+        }
+        let one = q(
+            &archive,
+            &format!("sessions | sort by id | first 1 | measure {measure}"),
+        );
+        let data = &one["data"];
+        assert_eq!(data["pending"], 0);
+        let row = &data["sessions"][0];
+        assert_eq!(row["session"], "codex:a");
+        if measure == "time" {
+            assert_eq!(row["span"]["wall_ms"], 60_000);
+            assert_eq!(row["computed_at_read"], true);
+        } else {
+            assert_eq!(row["values"], json!({"words":3,"wall_span":60_000}));
+            assert_eq!(data["unknown"], json!({"words":0,"wall_span":0}));
+        }
+    }
+    pause.release();
+}
+
+#[test]
+fn facet_pages_keep_the_window_and_default_population_on_one_cut() {
+    let archive = logical_work();
+    archive.writer.summarize().unwrap();
+    let text = "sessions where physical:true | fields id as label | sort by label | first 1 | measure facets:deep";
+    let all = q(&archive, text);
+    let summary = &all["data"]["summary"];
+    assert_eq!(summary["selected_sessions"], 1);
+    assert_eq!(summary["global_sessions"], 6);
+    let mut request = ask(text);
+    request.page_size = Some(1);
+    let first = run_q(&archive, request).unwrap();
+    assert_eq!(&first["data"]["summary"], summary);
+    assert_eq!(first["data"]["values"][0], all["data"]["values"][0]);
+    assert_eq!(first["count"], all["count"]);
+    let cursor = first["next"].as_str().unwrap();
+    let mut request = ask(text);
+    request.page_size = Some(1);
+    request.cursor = Some(cursor);
+    let second = run_q(&archive, request.clone()).unwrap();
+    assert_eq!(&second["data"]["summary"], summary);
+    assert_eq!(second["data"]["values"][0], all["data"]["values"][1]);
+    archive.note("tag", Some("later"), None, "session:codex:work-root");
+    assert_eq!(run_q(&archive, request).unwrap_err().code(), "stale_cursor");
+}
+
+#[test]
+fn measured_windows_include_hidden_roots_and_expand_descendants_once() {
+    let archive = logical_work();
+    archive.note("hidden", None, None, "session:codex:work-root");
+    let base = "sessions where cwd:/w/a | sort by id | first 1";
+    assert_eq!(q(&archive, base)["count"], 0);
+    let usage = q(&archive, &format!("{base} | measure usage"));
+    assert_eq!(usage["data"]["known_response_messages"], 5);
+    assert_eq!(usage["data"]["hidden_sessions"], 1);
+    let replies = q(&archive, &format!("{base} | measure responses"));
+    assert_eq!(replies["count"], 5);
+    assert_eq!(replies["data"]["responses"].as_array().unwrap().len(), 5);
+    assert!(run_q(&archive, ask("sessions | first 1 | measure quota")).is_err());
+}

@@ -3,8 +3,8 @@
 //! count leaves the completed rows available.
 
 use polylogue_store::Reader;
+use polylogue_store::measure::Page as MeasurePage;
 use polylogue_store::query::{Options, Program, RowKind, Shape};
-use query_language::time::DaySetting;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,6 +16,8 @@ pub(crate) mod feed;
 pub(super) mod history;
 mod page;
 use query_language::cursor::CursorSeal;
+#[cfg(test)]
+use query_language::time::DaySetting;
 
 /// What a request asks besides the text.
 #[derive(Clone)]
@@ -629,7 +631,9 @@ pub(super) fn accept_selection(
                 None
             } else {
                 let saved = if measure {
-                    save_measure(reader, ask, &options, plan, program)?
+                    reader.with_selection(&prepared, near, |program| {
+                        save_measure(reader, ask, program)
+                    })?
                 } else {
                     describe_saved(
                         reader,
@@ -784,84 +788,15 @@ pub(crate) fn accepted_population(
     })
 }
 
-/// Keep the actual measurement answer, following the normal authenticated
-/// cursor until its declared paging owner has returned every page.
+/// A saved measurement is a single summary row, with the complete
+/// projection from the same accepted relation as an interactive page.
 fn save_measure(
     reader: &Reader<'_>,
     ask: &QueryRequest<'_>,
-    options: &Options,
-    plan: &polylogue_query::plan::Plan,
     program: &Program,
 ) -> Result<SavedRows, Failure> {
-    use crate::protocol::query::Answer;
-    let mut program = program.clone();
-    prepare_measure(&mut program, options.page_size)?;
-    let what = program
-        .measure
-        .as_ref()
-        .expect("measurement program")
-        .what
-        .clone();
-    let (definition, _) = super::measure::find_checked(&what)?;
-    let position = reader.read_position()?;
-    let index = reader.index_identity()?;
-    let seal = CursorSeal::new(reader.cursor_key()?);
-    let context = page::context(
-        plan.query_id(),
-        &position,
-        index,
-        options,
-        &program,
-        options.random_seed.unwrap_or(0),
-        false,
-    )?;
-    let paging = page::Paging {
-        seal: &seal,
-        context,
-    };
-    let resolved = crate::protocol::query::ResolvedQuery {
-        context: ask
-            .context
-            .rerun_clock(program.clock.clone())?
-            .run_context(),
-        times: program.resolved_times.clone(),
-        run: None,
-        query: None,
-    };
-    let mut place = page::Place::default();
-    let mut data = None;
-    loop {
-        let page = reader.with_query_context(&program, ask.near, || {
-            answer(
-                reader,
-                &program,
-                &program.clock.day,
-                &place,
-                &paging,
-                resolved.clone(),
-            )
-        })?;
-        let (value, next) = match page.value {
-            Answer::Measure(value) => (value.data, None),
-            Answer::PagedMeasure(value) => (value.data, value.next),
-            Answer::Rows(_) => return Err(Failure::internal("a measurement returned entity rows")),
-        };
-        match &mut data {
-            Some(data) => super::measure::append_page(
-                definition.paging().ok_or_else(|| {
-                    Failure::internal("an unpaged measure returned a continuation")
-                })?,
-                data,
-                value,
-            )?,
-            None => data = Some(value),
-        }
-        let Some(next) = next else {
-            break;
-        };
-        let cursor = page::open(&next, &seal, plan.query_id(), &position, index, options)?;
-        place = page::check(&cursor, &program, options, false)?;
-    }
+    let what = &program.measure.as_ref().expect("measurement program").what;
+    let data = super::measure::run(reader, program, MeasurePage::default())?.data;
     let columns = vec![
         polylogue_query::Column {
             name: "measure".into(),
@@ -891,9 +826,7 @@ fn save_measure(
         unit: program.unit.name().into(),
         shape: Shape::Summary,
         columns,
-        rows: vec![
-            json!({"measure": what, "data": data.expect("a measure returns at least one page")}),
-        ],
+        rows: vec![json!({"measure": what, "data": data})],
         query: ask.text.into(),
         now: program.clock.now,
         read_position: read_position(reader)?,
@@ -1032,19 +965,12 @@ impl PreparedQuery<'_, '_> {
                         }
                     }
                 }
-                crate::protocol::query::Answer::PagedMeasure(measure) => {
-                    measure.count = Some(count)
-                }
-                crate::protocol::query::Answer::Measure(_) => {}
+                _ => unreachable!("measures supply their own population"),
             }
         } else {
             answer.count_note(format!(
                 "count deferred; run the exact count without a deadline: polylogue {} --deadline none",
-                polylogue_render::shell_quote(&if program.measure.is_some() {
-                    program.query.clone()
-                } else {
-                    format!("{} | count", program.query)
-                })
+                polylogue_render::shell_quote(&format!("{} | count", program.query))
             ));
         }
         Ok(answer)
@@ -1258,7 +1184,30 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
     opts.random_seed = Some(seed);
     let (plan, mut program, prepared_context) =
         reader.prepare_plan_selection(plan, &opts)?.into_execution();
-    prepare_measure(&mut program, ask.page_size)?;
+    if program.measure.is_some()
+        && let Some(previous) = &cursor
+    {
+        // A page also states a full-population summary. Never join pages
+        // whose supplying evidence changed under the same query.
+        if ["index", "inputs", "authored"].iter().any(|key| {
+            previous.context.read_positions.get(*key) != prepared_context.read_positions.get(*key)
+        }) {
+            return Err(cursor_failure(
+                Failure::stale_cursor("the measurement population changed"),
+                ask.text,
+            ));
+        }
+    }
+    if let Some(measure) = &program.measure {
+        let (definition, _) = super::measure::find_checked(&measure.what)?;
+        if ask.page_size.is_none() {
+            match definition.paging() {
+                Some(super::measure::Paging::Facets) => program.page_size = 100,
+                Some(super::measure::Paging::Responses) => program.page_size = 50,
+                _ => {}
+            }
+        }
+    }
     let place = cursor
         .as_ref()
         .map(|cursor| {
@@ -1277,7 +1226,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
             &mut context,
             reader,
             continuing,
-            program.cursor_depends_on_search_rank(),
+            program.measure.is_some() || program.cursor_depends_on_search_rank(),
         )
         .map_err(|failure| cursor_failure(failure, ask.text))?;
     }
@@ -1329,14 +1278,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         };
         let mut answer =
             reader.with_query_context(&program, ask.near.map(|_| &ready as &NearFn<'_>), || {
-                answer(
-                    reader,
-                    &program,
-                    &program.clock.day,
-                    &place,
-                    &paging,
-                    resolved,
-                )
+                answer(reader, &program, &place, &paging, resolved)
             })?;
         if ask.cursor.is_some() && call.is_some() {
             answer.value.restore_first_page_count(original_count);
@@ -1361,14 +1303,12 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
             }
             _ => false,
         };
-        let count_program = if (call.is_some() && ask.cursor.is_some())
-            || counted
-            || matches!(answer.value, crate::protocol::query::Answer::Measure(_))
-        {
-            None
-        } else {
-            Some(program)
-        };
+        let count_program =
+            if (call.is_some() && ask.cursor.is_some()) || counted || program.measure.is_some() {
+                None
+            } else {
+                Some(program)
+            };
         finish(PreparedQuery {
             reader,
             answer,
@@ -1391,11 +1331,9 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
 }
 
 /// Prepare the page at `place`, before its optional population count.
-/// `day` is the logical day its times resolved in.
 fn answer(
     reader: &Reader<'_>,
     program: &Program,
-    day: &DaySetting,
     place: &page::Place,
     paging: &page::Paging<'_>,
     resolved: crate::protocol::query::ResolvedQuery,
@@ -1403,45 +1341,38 @@ fn answer(
     use crate::protocol::query::{Answer, Measure, PagedMeasure, Rows};
     let read_position = read_position(reader)?;
     if let Some(measure) = &program.measure {
-        polylogue_store::read::limit::ReadLimit::set_stage("measure");
-        let (definition, _) = super::measure::find_checked(&measure.what)?;
-        let window = (measure.since, measure.until);
-        if definition.paging().is_some() {
-            // A paged measure is read forward only: its pages append.
-            let PageRows { rows, next, .. } = read_page(reader, program, place, paging)?;
-            let data = super::measure::page(reader, &measure.what, program, rows, window, day)?;
-            return Ok(QueryAnswer::measure(Answer::PagedMeasure(PagedMeasure {
-                measure: measure.what.clone(),
+        let size = program.page_size;
+        let page = MeasurePage {
+            after: place.position.as_deref(),
+            offset: place.offset,
+            size: Some(size),
+        };
+        let super::measure::Output { data, count, next } =
+            super::measure::run(reader, program, page)?;
+        let measure = measure.what.clone();
+        return Ok(QueryAnswer::measure(if let Some(count) = count {
+            let next = next
+                .map(|values| {
+                    page::beside(values, paging, false, place.offset.saturating_add(size))
+                })
+                .transpose()?;
+            Answer::PagedMeasure(PagedMeasure {
+                measure,
                 data,
                 read_position,
                 resolved,
-                count: None,
+                count: Some(count),
                 count_exact: None,
                 next,
-            })));
-        }
-        let sessions = if measure.everything {
-            None
+            })
         } else {
-            Some(reader.query_keys(
-                program,
-                polylogue_store::query::execute::QueryPopulation::Answer,
-            )?)
-        };
-        let data = super::measure::run(
-            reader,
-            &measure.what,
-            sessions,
-            window,
-            program.clock.now.as_millisecond(),
-            day,
-        )?;
-        return Ok(QueryAnswer::measure(Answer::Measure(Measure {
-            measure: measure.what.clone(),
-            data,
-            read_position,
-            resolved,
-        })));
+            Answer::Measure(Measure {
+                measure,
+                data,
+                read_position,
+                resolved,
+            })
+        }));
     }
     let PageRows {
         mut rows,
@@ -1534,20 +1465,6 @@ fn answer(
     })
 }
 
-fn prepare_measure(program: &mut Program, page_size: Option<u64>) -> Result<(), Failure> {
-    let Some(measure) = program.measure.clone() else {
-        return Ok(());
-    };
-    let (definition, options) = super::measure::find_checked(&measure.what)?;
-    polylogue_store::query::execute::prepare_measure(
-        program,
-        definition.paging(),
-        options,
-        page_size,
-    )?;
-    Ok(())
-}
-
 /// One page of rows with its place in the listing and the cursors of the
 /// pages on either side.
 struct PageRows {
@@ -1584,7 +1501,6 @@ fn short_references(
         .collect())
 }
 
-/// Row selection for queries and paged measures uses the same SQL and cursor.
 /// A page read back from a later one ends where that page began, so paging
 /// back and forth shows the same pages while the archive stands still; no
 /// caller keeps the cursors it has passed.

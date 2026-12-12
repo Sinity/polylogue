@@ -2,8 +2,10 @@
 use super::{Failure, Options, Program};
 use polylogue_model::ReadPosition;
 use polylogue_store::vectors::Similarity;
+#[cfg(test)]
+use query_language::cursor::SealedCursor;
 use query_language::cursor::{
-    AuthenticatedCursor, Continuation, CursorContext, CursorSeal, OrderPosition, SealedCursor,
+    AuthenticatedCursor, Continuation, CursorContext, CursorSeal, OrderPosition,
 };
 use query_language::identity::QueryId;
 use query_language::{Error, ErrorKind};
@@ -153,6 +155,7 @@ pub(super) struct Paging<'a> {
     pub context: CursorContext,
 }
 
+#[cfg(test)]
 pub(super) fn open(
     text: &str,
     seal: &CursorSeal,
@@ -227,6 +230,7 @@ fn definitions(program: &Program) -> Result<String, Failure> {
     context_digest("definitions", &definitions)
 }
 
+#[cfg(test)]
 pub(super) fn context(
     query_id: QueryId,
     position: &ReadPosition,
@@ -287,8 +291,15 @@ pub(super) fn check(
     options: &Options,
     why: bool,
 ) -> Result<Place, Failure> {
+    let arity = match &program.measure {
+        Some(measure) => super::super::measure::find_checked(&measure.what)?
+            .0
+            .paging()
+            .map_or(0, |p| p.arity()),
+        None => program.order.len(),
+    };
     if cursor.context.versions.get("binding") != Some(&binding(options, why)?)
-        || cursor.after.values.len() != program.order.len()
+        || cursor.after.values.len() != arity
     {
         return Err(invalid(
             "the cursor belongs to different query options or ordering",
@@ -336,6 +347,15 @@ pub(super) fn beside_row(
         .iter()
         .map(|key| row[&key.column].clone())
         .collect();
+    beside(values, paging, before, offset)
+}
+
+pub(super) fn beside(
+    values: Vec<Value>,
+    paging: &Paging<'_>,
+    before: bool,
+    offset: u64,
+) -> Result<String, Failure> {
     // The complete product key is already total, with its stable identity last.
     let row_identity =
         serde_json::to_string(&values).map_err(|_| invalid("the row key cannot be encoded"))?;

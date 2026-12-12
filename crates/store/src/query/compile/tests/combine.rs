@@ -200,20 +200,34 @@ fn measurements_share_the_scoped_combination_selection() {
     let fixture = fixture();
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
-    let program = compile("sessions where repo:east | fields id as label,input_tokens as n | sort by n | fuse (sessions | sort by input_tokens desc) | measure time", &opts(&[])).unwrap();
-    use crate::query::execute::QueryPopulation;
-    let answer = reader
-        .query_keys(&program, QueryPopulation::Answer)
-        .unwrap();
-    let selected = reader
-        .query_keys(&program, QueryPopulation::MeasureSelection)
-        .unwrap();
-    let population = reader
-        .query_keys(&program, QueryPopulation::MeasurePopulation)
-        .unwrap();
-    assert_eq!(answer.len(), 2);
-    assert_eq!(selected, answer);
-    assert_eq!(population.len(), 3);
+    use crate::measure::{Access, Grain, Page, Paging};
+    let options = opts(&[(
+        "east",
+        "sessions where repo:east | sort by input_tokens desc | first 1",
+    )]);
+    for (query, selected) in [
+        (
+            "sessions where repo:east | fields id as label,input_tokens as n | sort by n | fuse (sessions | sort by input_tokens desc) | measure facets:origins",
+            2,
+        ),
+        ("query:east | measure facets:origins", 1),
+    ] {
+        let program = compile(query, &options).unwrap();
+        let summary = reader
+            .with_measure(
+                &program,
+                Grain::Sessions,
+                Access::Page(Paging::Facets),
+                Page::default(),
+                |_| crate::measure::facets::summary(&reader),
+            )
+            .unwrap();
+        assert_eq!(
+            (summary.selected_sessions, summary.global_sessions),
+            (selected, 3),
+            "{query}"
+        );
+    }
 }
 
 #[test]

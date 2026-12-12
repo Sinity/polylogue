@@ -527,10 +527,7 @@ impl Reader<'_> {
         if fields == SESSION_RESPONSE_FIELDS {
             // Use the same reference population as individual fields,
             // including sessions that only have recorded events.
-            let keys = self.query_keys(
-                prepared.program(),
-                crate::query::execute::QueryPopulation::Answer,
-            )?;
+            let keys = self.query_keys(prepared.program())?;
             if let Some(&pk) = keys.first() {
                 row = self
                     .query(
@@ -887,9 +884,7 @@ impl Reader<'_> {
         let Some(predicate) = membership(selection.program.unit, reference, &mut params)? else {
             return Ok(false);
         };
-        let members = selection
-            .program
-            .population_sql(crate::query::execute::QueryPopulation::Answer)?;
+        let members = selection.program.population_sql();
         let sql = format!(
             "SELECT EXISTS(SELECT 1 FROM ({members}) selected WHERE selected._pk IN ({predicate})) AS present"
         );

@@ -4,10 +4,7 @@ use crate::{StoreError, measure, read::ParentIssue};
 fn usage(f: &WriterArchive, id: &str) -> crate::Result<measure::Totals> {
     let pool = f.reads()?;
     let reader = pool.reader()?;
-    let selection = measure::Selection {
-        sessions: Some(vec![f.session_pk(id)]),
-        ..Default::default()
-    };
+    let selection = measure::Selection::one(f.session_pk(id));
     let mut sessions = measure::sessions(&reader, &selection)?;
     assert_eq!(sessions.len(), 1);
     Ok(sessions.pop().unwrap().with_parents)

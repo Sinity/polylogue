@@ -181,13 +181,7 @@ fn stored_pages_keep_total_count_and_format_only_declared_values() {
         }
     }
     assert_eq!(ids, ["test:a", "test:b", "test:c"]);
-    assert_eq!(
-        reader
-            .query_keys(&program, QueryPopulation::Answer)
-            .unwrap()
-            .len(),
-        3
-    );
+    assert_eq!(reader.query_keys(&program).unwrap().len(), 3);
 }
 /// A stored instant the model cannot represent is a stored-data error, not an
 /// unknown time.

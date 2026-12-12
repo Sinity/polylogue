@@ -18,42 +18,12 @@ pub(crate) struct CountCache {
     entries: std::collections::VecDeque<(blake3::Hash, (u64, u64))>,
 }
 
-#[derive(Clone, Copy)]
-pub enum QueryPopulation {
-    Answer,
-    MeasureSelection,
-    MeasurePopulation,
-}
-
 impl Program {
     /// A composable membership subquery. Bind this program's parameters and
     /// execute in its selection context. A ranked window keeps the ranking
     /// that chose its members even if the consumer does not need their order.
-    pub fn population_sql(&self, population: QueryPopulation) -> crate::Result<String> {
-        Ok(match population {
-            QueryPopulation::Answer => self.statements.members(self.counts_near),
-            QueryPopulation::MeasureSelection => format!(
-                "SELECT _pk FROM ({})",
-                self.measure
-                    .as_ref()
-                    .ok_or_else(|| StoreError::selection(
-                        polylogue_model::Code::BadRequest,
-                        "query has no measure selection"
-                    ))?
-                    .selection_sql
-            ),
-            QueryPopulation::MeasurePopulation => self
-                .measure
-                .as_ref()
-                .ok_or_else(|| {
-                    StoreError::selection(
-                        polylogue_model::Code::BadRequest,
-                        "query has no measure population",
-                    )
-                })?
-                .population_sql
-                .clone(),
-        })
+    pub fn population_sql(&self) -> String {
+        self.statements.members(self.counts_near)
     }
 
     /// Resolve semantic ranking once, with the same notes for listings and parses.
@@ -966,13 +936,9 @@ impl Reader<'_> {
         })
     }
 
-    pub fn query_keys(
-        &self,
-        program: &Program,
-        population: QueryPopulation,
-    ) -> Result<Vec<i64>, StoreError> {
+    pub fn query_keys(&self, program: &Program) -> Result<Vec<i64>, StoreError> {
         self.validate_selection(program)?;
-        let sql = program.population_sql(population)?;
+        let sql = program.population_sql();
         let mut keys = Vec::new();
         self.with_clock(&program.clock, || {
             self.query_each(&sql, &values(&program.params), |row| {
@@ -1379,80 +1345,6 @@ pub fn options_from_snapshot(
         saved_results: Default::default(),
         conversation_session: None,
     }
-}
-
-/// Measure descriptors choose their transfer grain; Store alone changes the
-/// executable relation and its total order.
-pub fn prepare_measure(
-    program: &mut Program,
-    paging: Option<crate::measure::Paging>,
-    options: &str,
-    page_size: Option<u64>,
-) -> Result<(), StoreError> {
-    let Some(measure) = &program.measure else {
-        return Ok(());
-    };
-    // A measured selection is a derived relation: its sessions in order.
-    let super::compile::Statements::Derived(derived) = &mut program.statements else {
-        return Err(StoreError::selection(
-            polylogue_model::Code::BadRequest,
-            "a measured query reads a derived relation",
-        ));
-    };
-    match paging {
-        Some(crate::measure::Paging::Sessions) => {
-            derived.rows = crate::measure::comparison::page_query(&derived.rows)
-        }
-        Some(crate::measure::Paging::Facets) => {
-            *derived = super::compile::DerivedRows {
-                rows: crate::measure::facets::query(
-                    &measure.selection_sql,
-                    &measure.population_sql,
-                    options,
-                )?,
-                count: None,
-                members: None,
-            };
-            program.counts_near = false;
-            program.page_size = page_size.unwrap_or(100);
-            program.order = vec![
-                super::OrderKey {
-                    column: "family".into(),
-                    descending: false,
-                    ..Default::default()
-                },
-                super::OrderKey {
-                    column: "value".into(),
-                    descending: false,
-                    ..Default::default()
-                },
-            ];
-        }
-        Some(crate::measure::Paging::Responses) => {
-            *derived = super::compile::DerivedRows {
-                rows: crate::measure::responses_query(
-                    &measure.selection_sql,
-                    measure.since,
-                    measure.until,
-                    options,
-                ),
-                count: None,
-                members: None,
-            };
-            program.counts_near = false;
-            program.page_size = page_size.unwrap_or(50);
-            program.order = ["time_order", "id"]
-                .into_iter()
-                .map(|column| super::OrderKey {
-                    column: column.into(),
-                    descending: false,
-                    ..Default::default()
-                })
-                .collect();
-        }
-        None => {}
-    }
-    Ok(())
 }
 
 #[cfg(test)]

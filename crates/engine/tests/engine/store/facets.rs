@@ -3,8 +3,8 @@
 //! measured query, then the weights from the selected and global sessions.
 
 use super::{program, session_list};
-use polylogue_store::measure::{Paging, Selection, facets};
-use polylogue_store::query::execute::{QueryPopulation, prepare_measure};
+use polylogue_store::measure::{Access, Grain, Page, Paging, facets};
+
 use polylogue_testkit::{Morrow, MorrowSet};
 use serde_json::{Value, json};
 
@@ -37,28 +37,27 @@ fn facets_count_selected_and_global_sessions_and_weigh_them() {
         ["#4", "#2", "#1"]
     );
 
-    let mut measured = program(
+    let measured = program(
         &reader,
         "sessions where origin:claude-code | measure facets",
         &[],
     )
     .unwrap();
-    prepare_measure(&mut measured, Some(Paging::Facets), "", None).unwrap();
-    let mut values = reader.query_page(&measured, None).unwrap().rows;
-    let scope = Selection {
-        sessions: Some(
-            reader
-                .query_keys(&measured, QueryPopulation::MeasureSelection)
-                .unwrap(),
-        ),
-        population: Some(
-            reader
-                .query_keys(&measured, QueryPopulation::MeasurePopulation)
-                .unwrap(),
-        ),
-        ..Default::default()
-    };
-    let summary = facets::summary(&reader, &scope).unwrap();
+    let page = Page::default();
+    let (mut values, summary) = reader
+        .with_query_context(&measured, None, || {
+            reader.with_measure(
+                &measured,
+                Grain::Sessions,
+                Access::Page(Paging::Facets),
+                page,
+                |scope| {
+                    let rows = Paging::Facets.project(&reader, scope, page, "")?.rows;
+                    Ok::<_, polylogue_store::StoreError>((rows, facets::summary(&reader)?))
+                },
+            )
+        })
+        .unwrap();
     assert_eq!(
         serde_json::to_value(&summary).unwrap(),
         json!({"outcome": "ok", "selected_sessions": 3, "global_sessions": 6, "pending": 0})

@@ -175,10 +175,14 @@ pub fn span(s: &str, column: &str) -> String {
     )
 }
 
+pub fn current_count(s: &str, column: &str) -> String {
+    format!("CASE WHEN {} THEN {s}.{column} END", current(s, "counts"))
+}
+
 pub fn count(s: &str, column: &str) -> String {
     format!(
-        "CASE WHEN {} THEN {s}.{column} ELSE {} END",
-        current(s, "counts"),
+        "coalesce({}, {})",
+        current_count(s, column),
         compute_count(s, column)
     )
 }

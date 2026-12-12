@@ -258,21 +258,28 @@ fn path_under_agrees_in_every_read() {
         ["root", "nested", "nested", "nested", "root"]
             .map(|root| serde_json::json!({"repo_root":root}))
     );
-    let facets = crate::measure::facets::query(
-        "SELECT pk AS _pk FROM session",
-        "SELECT pk AS _pk FROM session",
-        "repositories",
-    )
-    .unwrap();
+    use crate::measure::{Access, Grain, Page, Paging};
+    let program =
+        crate::query::compile("sessions | measure facets:repositories", &options()).unwrap();
+    let page = Page::default();
     let counts: Vec<(String, i64)> = r
-        .conn()
+        .with_measure(
+            &program,
+            Grain::Sessions,
+            Access::Page(Paging::Facets),
+            page,
+            |scope| Paging::Facets.project(&r, scope, page, "repositories"),
+        )
         .unwrap()
-        .prepare(&facets)
-        .unwrap()
-        .query_map([], |row| Ok((row.get(1)?, row.get(2)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
+        .rows
+        .into_iter()
+        .map(|row| {
+            (
+                row["value"].as_str().unwrap().to_owned(),
+                row["selected_count"].as_i64().unwrap(),
+            )
+        })
+        .collect();
     assert_eq!(counts, [("nested".into(), 3), ("root".into(), 2)]);
 }
 

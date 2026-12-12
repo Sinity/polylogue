@@ -1,35 +1,48 @@
 //! Side-by-side recorded fields, with unknown and varying values kept visible.
 use super::Selection;
-use super::time::Party;
+use crate::query::fields::{
+    self, Aliases, Expr,
+    FieldId::{self, *},
+};
 use crate::session_sql;
 use crate::{Reader, Result};
+use rusqlite::types::Value as Sql;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::BTreeMap;
 
-pub const FIELDS: &[&str] = &[
-    "origin",
-    "messages",
-    "human_prompts",
-    "human_commands",
-    "words",
-    "human_words",
-    "model_words",
-    "thinking_messages",
-    "compactions",
-    "tool_calls",
-    "errors",
-    "wall_span",
-    "clustered_time",
-    "tool_time",
-    "tool_time_union",
-    "tool_untimed",
-    "ends_with",
-    "last_stop_reason",
-    "waiting_model",
-    "waiting_human",
-    "cost_nusd",
+const FIELDS: &[FieldId] = &[
+    SessionsOrigin,
+    SessionsMessages,
+    SessionsHumanPrompts,
+    SessionsHumanCommands,
+    SessionsWords,
+    SessionsHumanWords,
+    SessionsModelWords,
+    SessionsThinkingMessages,
+    SessionsCompactions,
+    SessionsToolCalls,
+    SessionsErrors,
+    SessionsWallSpan,
+    SessionsClusteredTime,
+    SessionsToolTime,
+    SessionsToolTimeUnion,
+    SessionsToolUntimed,
+    SessionsEndsWith,
+    SessionsLastStopReason,
+    SessionsWaitingModel,
+    SessionsWaitingHuman,
+    SessionsCost,
 ];
+
+fn name(id: FieldId) -> &'static str {
+    if id == SessionsCost {
+        "cost_nusd"
+    } else {
+        id.declaration().name
+    }
+}
+
 const DEFAULT_FIELDS: &str = "origin,messages,human_prompts,words,tool_calls,errors,wall_span,clustered_time,tool_time,tool_untimed,ends_with";
 
 #[derive(Debug, Serialize)]
@@ -48,246 +61,167 @@ pub struct Comparison {
     pub parameters: &'static [polylogue_model::derived::Parameter],
 }
 
-pub fn fields(options: &str) -> Result<Vec<&str>> {
+fn fields(options: &str) -> Result<Vec<FieldId>> {
     let names = if options.is_empty() {
         DEFAULT_FIELDS
     } else {
         options
     };
-    let fields: Vec<_> = names.split(',').map(str::trim).collect();
-    if let Some(unknown) = fields.iter().find(|f| !FIELDS.contains(f)) {
-        return Err(polylogue_model::Reason::UnknownChoice {
-            field: "compare".into(),
-            value: (*unknown).into(),
-            known: FIELDS.iter().collect(),
+    let mut fields = Vec::new();
+    for field in names.split(',').map(str::trim) {
+        let Some(id) = FIELDS.iter().copied().find(|&id| name(id) == field) else {
+            return Err(polylogue_model::Reason::UnknownChoice {
+                field: "compare".into(),
+                value: field.into(),
+                known: FIELDS.iter().copied().map(name).collect(),
+            }
+            .into());
+        };
+        if !fields.contains(&id) {
+            fields.push(id);
         }
-        .into());
     }
     Ok(fields)
 }
 
-/// Fields read from the time rows.
-const TIME_FIELDS: &[&str] = &[
-    "wall_span",
-    "clustered_time",
-    "tool_time",
-    "tool_time_union",
-    "tool_untimed",
-    "ends_with",
-    "last_stop_reason",
-    "waiting_model",
-    "waiting_human",
-];
-
-fn reads_time(fields: &[&str]) -> bool {
-    fields.iter().any(|f| TIME_FIELDS.contains(f))
-}
-
-/// Fields read from the stored count columns.
-fn reads_counts(fields: &[&str]) -> bool {
-    fields
-        .iter()
-        .any(|f| session_sql::COUNT_FIELDS.iter().any(|(n, _)| n == f))
-}
-
-/// The waiting party a `waiting_*` field measures.
-fn party(field: &str) -> Party {
-    if field == "waiting_model" {
-        Party::Model
-    } else {
-        Party::Human
-    }
-}
-
-pub fn compare(reader: &Reader<'_>, selection: &Selection, options: &str) -> Result<Comparison> {
+/// A single pending session can supply a missing fold once. Both SQL
+/// consumers see the very same scalar bindings and currentness predicates.
+pub fn compare(
+    reader: &Reader<'_>,
+    selection: &Selection<'_>,
+    options: &str,
+) -> Result<Comparison> {
     let fields = fields(options)?;
-    let (condition, params) = selection.session_condition("s.pk")?;
     let conn = reader.conn()?;
-    let keys = conn
-        .prepare(&format!(
-            "SELECT s.pk,s.id,s.origin FROM session s WHERE {condition} ORDER BY s.id"
-        ))?
-        .query_map(rusqlite::params_from_iter(params.iter()), |r| {
-            <(i64, String, String)>::try_from(r)
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let single = keys.len() == 1;
-    let (needs_time, needs_counts) = (reads_time(&fields), reads_counts(&fields));
-    let mut sessions = vec![];
-    for (pk, session, origin) in keys {
-        let time = if needs_time {
-            Some(super::time::read(conn, pk, single)?)
-        } else {
-            None
-        };
-        let counts_current = crate::summary::is_current(conn, "counts", pk)?;
-        let counts = if needs_counts && (counts_current || single) {
-            // Counts use the same function at derivation and read boundaries.
-            Some(crate::summary::counts::read(conn, pk, counts_current)?)
-        } else {
-            None
-        };
-        let pending = (needs_time && time.as_ref().is_none_or(|t| t.0.is_none()))
-            || (needs_counts && counts.is_none());
-        let count_values = counts.as_ref().map(serde_json::to_value).transpose()?;
-        let mut values = BTreeMap::new();
-        for &field in &fields {
-            let span = time.as_ref().and_then(|t| t.0.as_ref());
-            let parties = time.as_ref().map(|t| t.1.as_slice()).unwrap_or_default();
-            let value = match field {
-                "origin" => json!(origin),
-                "wall_span" => json!(span.and_then(|s| s.wall_ms)),
-                "clustered_time" => json!(span.and_then(|s| s.clustered_ms)),
-                "tool_time" => json!(span.and_then(|s| s.tool_sum_ms)),
-                "tool_time_union" => json!(span.and_then(|s| s.tool_union_ms)),
-                "tool_untimed" => json!(span.map(|s| s.tool_untimed)),
-                "ends_with" => json!(span.map(|s| s.ends_with.as_str())),
-                "last_stop_reason" => json!(span.and_then(|s| s.last_stop_reason.as_deref())),
-                "waiting_model" | "waiting_human" => {
-                    json!(
-                        parties
-                            .iter()
-                            .find(|l| l.party == party(field))
-                            .map(|l| l.ms)
-                    )
+    let (condition, mut params) = selection.session_condition("s.pk")?;
+    let (page, mut page_params) = selection.session_page()?;
+    let single = selection.single(reader)?;
+    let declared = |id| {
+        fields::rule(id)
+            .sql
+            .expect("a comparison field has an expression")
+    };
+    let projection = fields.iter().copied().map(declared).collect::<Vec<_>>();
+    let mut pending = vec![];
+    let mut behind = |group, needed| -> Result<Option<i64>> {
+        if needed {
+            if let Some(pk) = single {
+                if !crate::summary::is_current(conn, group, pk)? {
+                    return Ok(Some(pk));
                 }
-                "cost_nusd" => {
-                    let sql = cost_sql();
-                    let value = conn.query_row(
-                        &format!("SELECT {sql} FROM session s WHERE s.pk=?1"),
-                        [pk],
-                        |r| r.get::<_, Option<i64>>(0),
-                    )?;
-                    json!(value)
-                }
-                _ => count_values
-                    .as_ref()
-                    .map(|c| c[field].clone())
-                    .unwrap_or(Value::Null),
-            };
-            values.insert(field.into(), value);
+            } else {
+                pending.push(format!("NOT {}", session_sql::current("s", group)));
+            }
         }
-        sessions.push(ComparedSession {
-            session,
-            values,
-            pending,
-        });
-    }
-    let mut varies = vec![];
-    let mut unknown = BTreeMap::new();
-    for field in fields {
-        let values: std::collections::BTreeSet<_> = sessions
+        Ok(None)
+    };
+    let counts = behind(
+        "counts",
+        projection.iter().any(|e| matches!(e, Expr::Count(_))),
+    )?
+    .map(|pk| crate::summary::counts::read(conn, pk, false))
+    .transpose()?
+    .map(serde_json::to_value)
+    .transpose()?;
+    let timing = behind(
+        "session_span",
+        projection
             .iter()
-            .map(|s| s.values[field].to_string())
-            .collect();
-        if values.len() > 1 {
-            varies.push(field.into());
-        }
-        unknown.insert(
-            field.into(),
-            sessions
-                .iter()
-                .filter(|s| s.values[field].is_null())
-                .count() as u64,
-        );
+            .any(|e| matches!(e, Expr::Span(_) | Expr::Waiting(_))),
+    )?
+    .map(|pk| super::time::compute(conn, pk, polylogue_model::derived::CLUSTER_GAP_MS))
+    .transpose()?;
+    let span = timing
+        .as_ref()
+        .map(|(span, _)| serde_json::to_value(span))
+        .transpose()?;
+    let mut columns = vec![];
+    let mut aggregates = vec![];
+    for (&id, expr) in fields.iter().zip(projection) {
+        let field = name(id);
+        let live = match expr {
+            Expr::Count(_) => counts.as_ref().map(|c| c[field].clone()),
+            Expr::Span(column) => span.as_ref().map(|s| s[column].clone()),
+            Expr::Waiting(party) => timing.as_ref().map(|(_, parties)| {
+                parties
+                    .iter()
+                    .find(|p| p.party.as_str() == party && p.key.is_empty())
+                    .map_or(Value::Null, |p| Value::from(p.ms))
+            }),
+            _ => None,
+        };
+        let sql = if let Some(value) = live {
+            let value = match value {
+                Value::Null => Sql::Null,
+                Value::String(s) => Sql::Text(s),
+                n => Sql::Integer(n.as_i64().expect("numeric session summary")),
+            };
+            page_params.push(value.clone());
+            params.push(value);
+            format!("?{}", params.len())
+        } else if let Expr::Count(column) = expr {
+            session_sql::current_count("s", column)
+        } else {
+            expr.render(&Aliases::plain(), 0)
+        };
+        columns.push(format!("({sql}) COLLATE BINARY AS {field}"));
+        aggregates.push(format!(
+            "min({field}) IS NOT max({field}) OR (count({field})>0 AND count({field})<count(*)), count(*)-count({field})"
+        ));
     }
+    if pending.is_empty() {
+        pending.push("0".to_owned());
+    }
+    columns.push(format!("({}) AS pending", pending.join(" OR ")));
+    let projection = columns.join(",");
+    // Materialize once before reducing: otherwise SQLite may evaluate
+    // correlated counts and costs again for every aggregate.
+    let (varies, unknown, pending) = conn.query_row(
+        &format!(
+            "WITH compared AS MATERIALIZED (SELECT {projection} FROM session s WHERE {condition})
+            SELECT {},coalesce(sum(pending),0) FROM compared",
+            aggregates.join(",")
+        ),
+        rusqlite::params_from_iter(params),
+        |row| {
+            let mut varies = vec![];
+            let mut unknown = BTreeMap::new();
+            for (i, &id) in fields.iter().enumerate() {
+                if row.get::<_, bool>(i * 2)? {
+                    varies.push(name(id).to_owned());
+                }
+                unknown.insert(name(id).to_owned(), row.get::<_, u64>(i * 2 + 1)?);
+            }
+            Ok((varies, unknown, row.get::<_, u64>(fields.len() * 2)?))
+        },
+    )?;
+    let sessions = conn
+        .prepare(&format!("SELECT s.id,{projection} {page}"))?
+        .query_map(rusqlite::params_from_iter(page_params), |row| {
+            let mut values = BTreeMap::new();
+            for (i, &id) in fields.iter().enumerate() {
+                let value = match row.get::<_, Sql>(i + 1)? {
+                    Sql::Integer(n) => Value::from(n),
+                    Sql::Text(s) => Value::from(s),
+                    Sql::Null => Value::Null,
+                    _ => unreachable!("session comparisons return only text and integers"),
+                };
+                values.insert(name(id).to_owned(), value);
+            }
+            Ok(ComparedSession {
+                session: row.get(0)?,
+                values,
+                pending: row.get(fields.len() + 1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
     Ok(Comparison {
-        pending: sessions.iter().filter(|s| s.pending).count() as u64,
         sessions,
         varies,
         unknown,
+        pending,
         parameters: polylogue_model::derived::TIME_PARAMETERS,
     })
-}
-
-/// Preserve identity when display fields omit the session ID.
-pub fn page_query(selection_sql: &str) -> String {
-    format!("SELECT q.*,s.id AS _session_id FROM ({selection_sql}) q JOIN session s ON s.pk=q._pk")
-}
-
-/// Current stored fields used to compare the full selection without loading it.
-fn field_sql(name: &str) -> Result<String> {
-    fields(name)?;
-    Ok(match name {
-        "origin" => "s.origin".into(),
-        "wall_span" => session_sql::span("s", "wall_ms"),
-        "clustered_time" => session_sql::span("s", "clustered_ms"),
-        "tool_time" => session_sql::span("s", "tool_sum_ms"),
-        "tool_time_union" => session_sql::span("s", "tool_union_ms"),
-        "tool_untimed" => session_sql::span("s", "tool_untimed"),
-        "ends_with" | "last_stop_reason" => session_sql::span("s", name),
-        "waiting_model" | "waiting_human" => format!(
-            "(SELECT ms FROM session_party_time st WHERE st.session_pk=s.pk AND st.party='{}' AND st.key='' AND {})",
-            party(name).as_str(),
-            session_sql::current("s", "session_span")
-        ),
-        "cost_nusd" => cost_sql(),
-        _ => match session_sql::COUNT_FIELDS.iter().find(|(n, _)| *n == name) {
-            Some((_, column)) => stored_count("s", column),
-            None => unreachable!("checked field"),
-        },
-    })
-}
-
-fn stored_count(s: &str, column: &str) -> String {
-    format!(
-        "CASE WHEN {} THEN {s}.{column} END",
-        session_sql::current(s, "counts")
-    )
-}
-
-fn cost_sql() -> String {
-    super::usage::cost_of("s.pk")
-}
-
-/// Full-selection differences and unknown counts are grouped in SQL, never paged.
-pub fn summary(
-    reader: &Reader<'_>,
-    selection: &Selection,
-    options: &str,
-) -> Result<(Vec<String>, BTreeMap<String, u64>, u64)> {
-    if selection.sessions.as_ref().is_some_and(|s| s.len() == 1) {
-        let c = compare(reader, selection, options)?;
-        return Ok((c.varies, c.unknown, c.pending));
-    }
-    let fields = fields(options)?;
-    let mut columns = vec![];
-    for field in &fields {
-        let sql = field_sql(field)?;
-        columns.push(format!(
-            "count(DISTINCT {sql}) + (count(*)>count({sql})),count(*)-count({sql})"
-        ));
-    }
-    let (needs_time, needs_counts) = (reads_time(&fields), reads_counts(&fields));
-    let current = format!(
-        "({} OR {}) AND ({} OR {})",
-        !needs_time,
-        session_sql::current("s", "session_span"),
-        !needs_counts,
-        session_sql::current("s", "counts")
-    );
-    let (condition, params) = selection.session_condition("s.pk")?;
-    reader
-        .conn()?
-        .query_row(
-            &format!(
-                "SELECT {},coalesce(sum(NOT ({current})),0) FROM session s WHERE {condition}",
-                columns.join(",")
-            ),
-            rusqlite::params_from_iter(params.iter()),
-            |row| {
-                let mut varies = vec![];
-                let mut unknown = BTreeMap::new();
-                for (i, &name) in fields.iter().enumerate() {
-                    if row.get::<_, i64>(i * 2)? > 1 {
-                        varies.push(name.into());
-                    }
-                    unknown.insert(name.into(), row.get::<_, i64>(i * 2 + 1)? as u64);
-                }
-                Ok((varies, unknown, row.get::<_, i64>(fields.len() * 2)? as u64))
-            },
-        )
-        .map_err(Into::into)
 }
 
 #[cfg(test)]

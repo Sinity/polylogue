@@ -183,11 +183,8 @@ fn in_dir(id: &str, cwd: &str) -> Session {
 }
 
 /// The selection of one stored session.
-fn only(w: &WriterArchive, id: &str) -> Selection {
-    Selection {
-        sessions: Some(vec![w.session_pk(id)]),
-        ..Selection::default()
-    }
+fn only(w: &WriterArchive, id: &str) -> Selection<'static> {
+    Selection::one(w.session_pk(id))
 }
 
 /// Each response's usage counts once; archive totals equal the sum
@@ -1091,3 +1088,66 @@ fn current_windows_hold_the_newest_reading_of_each_limit() {
 }
 
 mod reports;
+
+#[test]
+fn measured_order_seeks_the_requested_ordinal_and_releases_failed_scopes() {
+    use super::{Access, Grain, Page, Paging};
+    use rusqlite::StatementStatus;
+    let mut archive = WriterArchive::new();
+    for n in 0..6 {
+        let id = format!("codex:scope-{n}");
+        archive.write_session(
+            crate::fixture::query_archives::session(&id),
+            vec![message_in(
+                &id,
+                &format!("{id}-msg"),
+                Role::User,
+                0,
+                vec![Block::Text {
+                    text: "example".into(),
+                }],
+            )],
+        );
+    }
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let opts = crate::fixture::options::query_options("2026-10-07T10:00:00Z", "UTC", 0, &["codex"]);
+    let prepared = reader
+        .prepare_query_selection("sessions | sort by id desc | measure time", &opts)
+        .unwrap();
+    let attempt = |abort: bool| {
+        reader.with_selection(&prepared, None, |program| {
+            reader.with_measure(
+                program,
+                Grain::Sessions,
+                Access::Page(Paging::Sessions),
+                Page {
+                    offset: 4,
+                    size: Some(1),
+                    after: Some(&[json!(4)]),
+                },
+                |scope| {
+                    if abort {
+                        return Err(crate::StoreError::ReadDeadlineExceeded);
+                    }
+                    let (page, params) = scope.session_page()?;
+                    let mut statement = reader.conn()?.prepare(&format!("SELECT s.id {page}"))?;
+                    let rows = statement
+                        .query_map(rusqlite::params_from_iter(params), |r| {
+                            r.get::<_, String>(0)
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    assert_eq!(rows, ["codex:scope-1"]);
+                    assert_eq!(statement.get_status(StatementStatus::FullscanStep), 0);
+                    Ok(scope.page_end())
+                },
+            )
+        })
+    };
+    assert!(matches!(
+        attempt(true),
+        Err(crate::StoreError::ReadDeadlineExceeded)
+    ));
+    assert_eq!(attempt(false).unwrap(), (5, 6));
+    assert_eq!(attempt(false).unwrap(), (5, 6));
+}

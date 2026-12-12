@@ -207,8 +207,7 @@ impl Selection {
                 .position(|stage| relational(&stage.kind))
                 .map(|at| at + stage_start)
         };
-        let measured = query.transforms
-            [stage_start..relations_from.unwrap_or(query.transforms.len())]
+        let measured = query.transforms[stage_start..]
             .iter()
             .any(crate::transform_spans::measures);
         // Conjunctions share one population, including adjacent where stages.

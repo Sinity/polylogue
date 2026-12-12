@@ -688,6 +688,37 @@ impl<'a> Compiler<'a> {
                     relation.count = None;
                     relation.members = None;
                 }
+                (
+                    _,
+                    [
+                        Transform {
+                            kind: TransformKind::Extension { name, arguments },
+                            span,
+                            ..
+                        },
+                    ],
+                ) if name == polylogue_query::catalog::MEASURE => {
+                    let TransformBinding::UnitRows(input) = &bound.stages[stage.transforms.start]
+                    else {
+                        unreachable!("a measure binds its unit rows");
+                    };
+                    let input = input.as_ref().map_err(Clone::clone)?;
+                    if !matches!(relation.row_kind, RowKind::UnitRows { .. })
+                        || !relation
+                            .sources
+                            .iter()
+                            .any(|source| source.prefix.is_empty())
+                    {
+                        return Err(not_built("this unit transform after a change of row grain"));
+                    }
+                    let selection = bound
+                        .selection
+                        .as_ref()
+                        .filter(|selection| selection.unit == input.unit)
+                        .unwrap_or(input.as_ref());
+                    relation.measure =
+                        Some(self.measure_transform_span(selection, arguments, *span, false)?);
+                }
                 (_, [transform]) => self.relation_transform_span(
                     &mut relation,
                     transform,
@@ -706,10 +737,6 @@ impl<'a> Compiler<'a> {
                 relation.rows = RowSql::Derived(scoped(&rows));
                 relation.count = relation.count.as_deref().map(scoped);
                 relation.members = relation.members.as_deref().map(scoped);
-                if let Some(measure) = &mut relation.measure {
-                    measure.selection_sql = scoped(&measure.selection_sql);
-                    measure.population_sql = scoped(&measure.population_sql);
-                }
                 self.ctes.clear();
             }
         }
@@ -1646,19 +1673,12 @@ impl Compiler<'_> {
             },
         )?;
         self.similar_text = compiler.similar_text.take();
-        if let Some(mut measure) = result.measure.take() {
-            // The preceding relation supplies membership and order.
-            measure.selection_sql = relation.sql().into_owned();
-            measure.everything = false;
-            relation.measure = Some(measure);
-        } else {
-            if matched {
-                sequences::project_match_parent(self, &mut result, relation, &input);
-            }
-            self.why = std::mem::take(&mut compiler.why);
-            self.attach = std::mem::take(&mut compiler.attach);
-            *relation = result;
+        if matched {
+            sequences::project_match_parent(self, &mut result, relation, &input);
         }
+        self.why = std::mem::take(&mut compiler.why);
+        self.attach = std::mem::take(&mut compiler.attach);
+        *relation = result;
         join(&mut self.snippet_terms, &mut compiler.snippet_terms);
         self.absorb(compiler);
         Ok(())

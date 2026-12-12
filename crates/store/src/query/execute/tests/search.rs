@@ -251,9 +251,7 @@ fn tool_call_output_excludes_non_matching_calls() {
     assert_eq!(rows.len(), 1);
     assert_eq!(reader.query_count(&program).unwrap(), Some((1, 0)));
     assert_eq!(
-        reader
-            .query_keys(&program, QueryPopulation::Answer)
-            .unwrap(),
+        reader.query_keys(&program).unwrap(),
         [rows[0]["_pk"].as_i64().unwrap()]
     );
 }
@@ -399,9 +397,7 @@ fn boolean_search_counts_inherited_sessions_and_the_non_text_branch() {
             reader.query_count(&program).unwrap(),
             Some((expected.len() as u64, 0))
         );
-        let mut members = reader
-            .query_keys(&program, QueryPopulation::Answer)
-            .unwrap();
+        let mut members = reader.query_keys(&program).unwrap();
         members.sort_unstable();
         let mut page_keys: Vec<_> = rows
             .iter()
@@ -482,7 +478,7 @@ fn fused_search_counts_and_pages_the_same_population() {
                 ["test:strong"]
             );
             assert_eq!(reader.query_count(&program)?, Some((3, 2)));
-            let mut members = reader.query_keys(&program, QueryPopulation::Answer)?;
+            let mut members = reader.query_keys(&program)?;
             members.sort_unstable();
             let mut page_keys: Vec<_> = rows
                 .iter()
@@ -501,11 +497,7 @@ fn fused_search_counts_and_pages_the_same_population() {
     reader
         .with_query_context(&limited, Some(&near), || -> Result<_, StoreError> {
             assert!(pages(&reader, &limited).is_empty());
-            assert!(
-                reader
-                    .query_keys(&limited, QueryPopulation::Answer)?
-                    .is_empty()
-            );
+            assert!(reader.query_keys(&limited)?.is_empty());
             assert_eq!(reader.query_count(&limited)?, Some((0, 0)));
             Ok(())
         })
@@ -534,10 +526,7 @@ fn fused_search_counts_and_pages_the_same_population() {
                     reader.query_count(&program)?,
                     Some((expected.len() as u64, missing))
                 );
-                assert_eq!(
-                    reader.query_keys(&program, QueryPopulation::Answer)?.len(),
-                    expected.len()
-                );
+                assert_eq!(reader.query_keys(&program)?.len(), expected.len());
                 Ok(())
             })
             .unwrap();

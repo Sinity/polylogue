@@ -41,11 +41,7 @@ fn comparisons_use_recorded_fields_and_keep_missing_values() {
     assert!(compared.varies.contains(&"words".into()));
     assert_eq!(compared.unknown["wall_span"], 1);
     assert_eq!(compared.pending, 0);
-    let (varies, unknown, pending) =
-        summary(&reader, &Selection::default(), "origin,words,wall_span").unwrap();
-    assert_eq!(varies, compared.varies);
-    assert_eq!(unknown, compared.unknown);
-    assert_eq!(pending, 0);
+    assert!(compared.varies.contains(&"wall_span".into()));
     assert!(compare(&reader, &Selection::default(), "unsupported").is_err());
 }
 
@@ -72,7 +68,6 @@ fn structural_comparison_does_not_read_bodies_usage_or_parents() {
     let compared = compare(&reader, &Selection::default(), "").unwrap();
     assert_eq!(compared.pending, 0);
     assert_eq!(compared.sessions.len(), 2);
-    assert!(summary(&reader, &Selection::default(), "").is_ok());
 }
 
 #[test]
@@ -110,10 +105,7 @@ fn pending_populations_do_not_serve_stale_values_and_single_reads_compute() {
     );
     let one = compare(
         &reader,
-        &Selection {
-            sessions: Some(vec![f.session_pk("codex:a")]),
-            ..Default::default()
-        },
+        &Selection::one(f.session_pk("codex:a")),
         "words,wall_span",
     )
     .unwrap();
@@ -130,7 +122,14 @@ fn cost_comparison_keeps_integer_nano_usd_and_unknown_totals() {
     // 250 nano-USD an input token; an odd count gives a cost above 2^54
     // that is not a multiple of four, which a 64-bit float cannot hold.
     const TOKENS: u64 = 72_057_594_037_929;
-    let mut f = WriterArchive::new();
+    let dir = tempfile::tempdir().unwrap();
+    let prices =
+        serde_json::from_value(serde_json::json!({"synthetic": {"input":0.001,"output":0}}))
+            .unwrap();
+    let mut f = WriterArchive::priced_at(
+        dir.path(),
+        std::sync::Arc::new(polylogue_model::Catalog::builtin().with_overrides(prices)),
+    );
     for (id, model, tokens) in [
         (
             "claude-code:known",
@@ -138,6 +137,11 @@ fn cost_comparison_keeps_integer_nano_usd_and_unknown_totals() {
             Some(TOKENS),
         ),
         ("claude-code:zero", Some("claude-3-haiku-20240307"), Some(0)),
+        (
+            "codex:exact",
+            Some("synthetic"),
+            Some(9_007_199_254_740_993),
+        ),
         ("chatgpt:unknown", None, None),
     ] {
         let mut response = said(id, Role::Assistant, "priced", Some(1_000));
@@ -166,4 +170,6 @@ fn cost_comparison_keeps_integer_nano_usd_and_unknown_totals() {
     assert_eq!(cost("claude-code:known"), known);
     assert_eq!(cost("claude-code:zero"), 0);
     assert!(cost("chatgpt:unknown").is_null());
+    assert_eq!(cost("codex:exact"), 9_007_199_254_740_993_i64);
+    assert_eq!(c.varies, ["cost_nusd"]);
 }

@@ -91,45 +91,35 @@ pub(crate) use crate::session_sql::{
     cost_of, own_responses, own_responses_sum, response_rows, unpriced_in,
 };
 
-/// The responses `usage` sums, one row each: the own responses of the
-/// sessions `selection_sql` selects and of their logical sessions, with
-/// times inside `since`..`until` when given. `model` narrows them to one
-/// recorded model, or with `unknown` to responses naming none; totals stay
-/// `usage`'s. Rows order by time, untimed ones last, then by ID.
-pub fn responses_query(
-    selection_sql: &str,
-    since: Option<i64>,
-    until: Option<i64>,
+/// The same bounded own responses as usage, optionally narrowed by model.
+pub(super) fn responses_query(
+    selection: &Selection<'_>,
     model: &str,
-) -> String {
-    let mut conditions = vec![own_responses()];
-    if let Some(since) = since {
-        conditions.push(format!("m.at >= {since}"));
-    }
-    if let Some(until) = until {
-        conditions.push(format!("m.at < {until}"));
-    }
+) -> (String, Vec<rusqlite::types::Value>) {
+    let (condition, mut params) = selection.condition();
+    let mut conditions = vec![own_responses(), condition];
     match model {
         "" => {}
         "unknown" => conditions.push("m.model IS NULL".into()),
-        name => conditions.push(format!("m.model = '{}'", name.replace('\'', "''"))),
+        name => {
+            params.push(name.to_owned().into());
+            conditions.push(format!("m.model = ?{}", params.len()));
+        }
     }
-    let kinds = crate::query::fields::STRUCTURAL_KINDS;
-    format!(
-        "WITH RECURSIVE selected AS MATERIALIZED (SELECT _pk FROM ({selection_sql})),
-         logical(pk) AS (SELECT _pk FROM selected UNION SELECT lc.pk FROM session_link l
-           JOIN session lp ON lp.id = l.parent_id JOIN logical ON logical.pk = lp.pk
-           JOIN session lc ON lc.id = l.child_id WHERE l.kind IN ({kinds}))
-         SELECT m.id AS id, s.id AS session, m.at AS at, m.model AS model,
+    (
+        format!(
+            "SELECT m.id AS id, s.id AS session, m.at AS at, m.model AS model,
            m.input_tokens AS input_tokens, m.cache_read_tokens AS cache_read_tokens,
            m.cache_write_tokens AS cache_write_tokens, m.output_tokens AS output_tokens,
            m.reasoning_tokens AS reasoning_tokens, m.cost_nusd AS cost_nusd,
            m.provider_cost_nusd AS provider_cost_nusd,
            coalesce(m.at, {untimed}) AS time_order
          FROM message m JOIN session s ON s.pk = m.session_pk
-         WHERE m.session_pk IN (SELECT pk FROM logical) AND {}",
-        conditions.join(" AND "),
-        untimed = i64::MAX,
+         WHERE {}",
+            conditions.join(" AND "),
+            untimed = i64::MAX,
+        ),
+        params,
     )
 }
 
@@ -390,25 +380,20 @@ pub struct Totals {
 
 /// Usage of each session in the selection (by session key), at both grains.
 pub fn sessions(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<SessionUsage>> {
-    let (cond, params) = selection.condition();
+    let (cond, params) = selection.session_condition("s.pk")?;
     let conn = reader.conn()?;
     let mut stmt = conn.prepare(&format!(
-        "SELECT s.pk, s.id, {} FROM session s
-         WHERE s.pk IN (SELECT m.session_pk FROM {SESSION_TIMES} m WHERE {cond}) ORDER BY s.started_at, s.id",
+        "SELECT s.pk, s.id, {} FROM session s WHERE {cond} ORDER BY s.started_at, s.id",
         crate::session_sql::may_inherit("s")
     ))?;
-    let sessions: Vec<(crate::row::SessionPk, polylogue_model::SessionId, bool)> = stmt
-        .query_map(rusqlite::params_from_iter(params.iter()), |r| {
-            Ok((r.get(0)?, r.id(1)?, r.get(2)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut out = Vec::with_capacity(sessions.len());
-    for (pk, sid, may_inherit) in sessions {
+    let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let pk: crate::row::SessionPk = row.get(0)?;
+        let sid: polylogue_model::SessionId = row.id(1)?;
+        let may_inherit: bool = row.get(2)?;
         let mut own = totals(reader, "m.session_pk = ?1", pk.0.into())?;
-        let own_scope = Selection {
-            sessions: Some(vec![pk.0]),
-            ..Selection::default()
-        };
+        let own_scope = Selection::one(pk.0);
         let observations = recorded(reader, &own_scope)?;
         if observations.observations > 0 || unknown_scope(reader, &own_scope)? {
             own.messages = None;

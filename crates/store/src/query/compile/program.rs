@@ -78,7 +78,9 @@ impl<'a> Compiler<'a> {
                 self.attach.push(attach);
             }
         }
-        self.measure_statements(&mut parts, &relation);
+        if let Some(measure) = &mut parts.measure {
+            (measure.since, measure.until) = self.session_window;
+        }
         relation.measure = parts.measure;
         self.program_notes(&relation.columns);
         self.ctes.clear();
@@ -256,7 +258,12 @@ impl<'a> Compiler<'a> {
                 TransformKind::Extension { name, arguments }
                     if name == polylogue_query::catalog::MEASURE =>
                 {
-                    self.measure_transform_span(selection, arguments, stage.span, parts)?;
+                    parts.measure = Some(self.measure_transform_span(
+                        selection,
+                        arguments,
+                        stage.span,
+                        selection.written.is_empty(),
+                    )?);
                 }
                 TransformKind::Matches => {
                     self.matches_transform_span(stage.span, parts)?;
@@ -268,35 +275,43 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn measure_transform_span(
-        &mut self,
+    pub(super) fn measure_transform_span(
+        &self,
         selection: &Selection,
         arguments: &[ExtensionArgument],
         span: Span,
-        parts: &mut SelectionSql<'_>,
-    ) -> Result<(), QueryError> {
-        let SelectionSql { scope, measure, .. } = parts;
+        everything: bool,
+    ) -> Result<Measure, QueryError> {
         let [ExtensionArgument::Value(what), rest @ ..] = arguments else {
             return Err(not_built("this measure declaration"));
         };
         if rest.iter().any(|argument| !matches!(argument, ExtensionArgument::Optional(values) if values.is_empty())) {
-                        return Err(not_built("measure by"));
-                    }
-        if scope.unit != Unit::Sessions {
+            return Err(not_built("measure by"));
+        }
+        if selection.unit != Unit::Sessions {
             return Err(QueryError::Invalid {
                 message: "`| measure WHAT` follows a session query and ends it".into(),
                 position: span.start,
             });
         }
-        *measure = Some(Measure {
-            what: value_text(what)?.into(),
-            population_sql: String::new(),
-            selection_sql: String::new(),
-            everything: selection.written.is_empty(),
-            since: None,
-            until: None,
+        let what = value_text(what)?.to_owned();
+        let population_sql = (what.split(':').next() == Some("facets")).then(|| {
+            let scope = RowContext::plain(Unit::Sessions);
+            let defaults = selection.defaults.get(true);
+            let mut conditions = self.defaults(&scope, defaults);
+            self.sessions_within_bounds(&scope, defaults, &mut conditions, false);
+            format!(
+                "SELECT s.pk AS _pk FROM session s WHERE {}",
+                and_all(&conditions)
+            )
         });
-        Ok(())
+        Ok(Measure {
+            what,
+            population_sql,
+            everything,
+            since: self.session_window.0,
+            until: self.session_window.1,
+        })
     }
 
     fn matches_transform_span(
@@ -353,7 +368,7 @@ impl<'a> Compiler<'a> {
         selection: &Selection,
         parts: &mut SelectionSql<'_>,
     ) -> Result<Option<Population>, QueryError> {
-        let rows_answer = parts.matched.is_none() && parts.measure.is_none();
+        let rows_answer = parts.matched.is_none();
         let population_ctes = self.ctes.len();
         let similarity = match parts.similar.take().filter(|_| rows_answer) {
             Some((mut near, unit)) => {
@@ -846,35 +861,6 @@ impl<'a> Compiler<'a> {
             })
             .collect();
         (why, why_of, why_defaults)
-    }
-
-    fn measure_statements(&self, parts: &mut SelectionSql<'_>, rows: &Relation) {
-        if let Some(measure) = &mut parts.measure {
-            (measure.since, measure.until) = self.session_window;
-            measure.selection_sql = rows.sql().into_owned();
-            let defaults: Vec<_> = parts.applied.iter().map(|(id, _)| *id).collect();
-            let population = if defaults.contains(&units::DefaultId::LogicalSessions) {
-                merged_sessions(
-                    &parts.scope,
-                    &base_from(parts.scope.unit, &parts.scope.a),
-                    &parts.defaults_only,
-                    &defaults,
-                    false,
-                )
-            } else {
-                parts.defaults_only.clone()
-            };
-            measure.population_sql = format!(
-                "SELECT {s}.pk AS _pk FROM session {s} WHERE {defaults}{parameters}",
-                s = parts.scope.a.s,
-                defaults = and_all(&population),
-                parameters = if self.parameter_count() == 0 {
-                    String::new()
-                } else {
-                    format!(" AND (?{0} IS ?{0})", self.parameter_count())
-                }
-            );
-        }
     }
 
     fn program_notes(&mut self, columns: &[RelationColumn]) {

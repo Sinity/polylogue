@@ -334,7 +334,7 @@ fn hidden_order(order: &[String], prefix: &str) -> (Vec<String>, Vec<OrderKey>) 
 }
 
 /// An ORDER BY list over order keys.
-fn order_by(keys: &[OrderKey]) -> String {
+pub(crate) fn order_by(keys: &[OrderKey]) -> String {
     order_by_in_direction(keys, false)
 }
 
@@ -352,9 +352,7 @@ fn order_by_in_direction(keys: &[OrderKey], reverse: bool) -> String {
 pub struct Measure {
     pub what: String,
     /// The same unit defaults before the query adds its conditions.
-    pub population_sql: String,
-    /// The selected sessions, before an application measure projects its rows.
-    pub selection_sql: String,
+    pub population_sql: Option<String>,
     /// The query named no conditions: the measurement covers every session.
     pub everything: bool,
     /// Top-level `since:`/`until:` on the sessions, as Unix ms (`since`

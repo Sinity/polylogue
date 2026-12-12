@@ -26,6 +26,9 @@ pub struct Rule {
 #[derive(Clone, Copy)]
 pub enum Expr {
     Template(&'static str),
+    Count(&'static str),
+    Span(&'static str),
+    Waiting(&'static str),
     Fn(fn(&Aliases) -> String),
     Clock(fn(&Aliases, i64) -> String),
     StoredTime {
@@ -39,6 +42,13 @@ impl Expr {
     pub fn render(&self, a: &Aliases, now: i64) -> String {
         match self {
             Expr::Template(t) => a.expand(t),
+            Expr::Count(column) => session_sql::count(&a.s, column),
+            Expr::Span(column) => session_sql::span(&a.s, column),
+            Expr::Waiting(party) => format!(
+                "(SELECT ms FROM session_party_time st WHERE st.session_pk={s}.pk AND st.party='{party}' AND st.key='' AND {})",
+                session_sql::current(&a.s, "session_span"),
+                s = a.s
+            ),
             Expr::Fn(f) => f(a),
             Expr::Clock(f) => f(a, now),
             Expr::StoredTime {
@@ -58,6 +68,10 @@ impl Rule {
     };
     const fn sql(mut self, t: &'static str) -> Self {
         self.sql = Some(Expr::Template(t));
+        self
+    }
+    const fn summary(mut self, expr: Expr) -> Self {
+        self.sql = Some(expr);
         self
     }
     const fn sql_fn(mut self, f: fn(&Aliases) -> String) -> Self {
