@@ -17,7 +17,7 @@ use polylogue_model::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(crate) mod entry_bytes;
 
@@ -459,26 +459,6 @@ impl Reader<'_> {
             );
         });
         Ok(())
-    }
-
-    /// Source-declared copied prefixes of this physical session, independent
-    /// of whether a provider relationship is recorded.
-    pub fn copied_prefixes(&self, id: &SessionId) -> Result<Vec<SessionId>> {
-        let conn = self.conn()?;
-        let mut parents: BTreeSet<String> = conn
-            .prepare_cached("SELECT DISTINCT parent_id FROM shared_prefix WHERE child_id=?1")?
-            .query_map([id.to_string()], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        parents.extend(
-            crate::lineage::inherited_prefixes(conn, &id.to_string())?
-                .into_iter()
-                .filter(|(_, branch_point, copies)| *copies && branch_point.is_none())
-                .map(|(parent, _, _)| parent),
-        );
-        parents
-            .iter()
-            .map(|parent| SessionId::parse(parent).map_err(StoreError::stored_data))
-            .collect()
     }
 
     /// A session's own message count, as derived, when it is stored and

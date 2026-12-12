@@ -180,7 +180,7 @@ polylogue 'repo:sinex since:30d' read --to ~/out/sinex/ --format json
 
 This writes a bundle; `read --to FILE` writes one document. Annotations are written out the same way: `polylogue annotations read --to ~/out/notes`. Pages written out as a static site or a folder of Markdown files are [page-working-copy.md](page-working-copy.md#writing-pages-out).
 
-**The bundle** is a typed record stream, `polylogue-bundle` version 2:
+**The bundle** is a typed record stream, `polylogue-bundle` version 3:
 
 - the first record is the manifest: the query text and its `query:<hash>`, `ran_at`, the archive and index positions read, whether the index was up to date, counts, the reading options as the caller wrote them (view, show and hide words and the rest), enabled alternates, and the computed author;
 - then one record per physical session (its messages, blocks, events, links and attachment descriptors inline), per document, per input event, per annotation, saved result and delivery, and per alternate, in commit order;
@@ -193,9 +193,10 @@ This writes a bundle; `read --to FILE` writes one document. Annotations are writ
 - Absent means unknown; no `null` is written for unknown. Times are RFC 3339 at the precision the source gave, each with its quality, precision and recorded upper bound; stored record times stay UTC. Encrypted reasoning is never written.
 - A JSON Schema generated from the Rust types is committed and tested current. A newer major version is refused by name, and so are Polylogue's own earlier bundle versions: Polylogue reads only its current bundle version.
 - Every object carries its reference.
-- A message's `commit` is the commit position of its shown body. The original record keeps the content statement's session and fields so that its complete value matches `source_version`. The transcript header shows the time and model selected by [field composition](sessions.md#one-conversation-through-several-routes). Copied-prefix membership names its observed parent, child, original source reading and order beside the message; a conflicting current session of the message leaves that stated parent intact.
+- A message's `commit` is the commit position of its shown body. The original record keeps the content statement's session and fields so that its complete value matches `source_version`. The transcript header shows the time and model selected by [field composition](sessions.md#one-conversation-through-several-routes).
+- Sessions carry copy declarations with the original reading and mode. A declaration can record an empty list. Messages carry the witnesses that name them, with original order and observed sessions. The modes distinguish a listed copy, a copy from the records of one chain and a restatement. Restatements carry no ownership vote. Links carry the recorded copy hint separately from the value shown after applying copy evidence. A through-point remains a link and can replay when its parent is available. A subset can omit witnesses from a declared source. When their expected count is known it travels with that declaration.
 - Sessions are written one at a time to a temporary directory renamed over the previous bundle only when complete; memory is bounded by the largest item, not the selection. Progress goes to standard error.
-- **Round trip:** importing a bundle into a fresh archive ([capture.md](capture.md#import)) gives the same session, message, document and event IDs and the same annotations and alternates; importing it again changes nothing except recording the input. Raw provider bytes are not carried: a bundle is a reading. A whole-archive selection is a plain query.
+- **Round trip:** importing a bundle into a fresh archive ([capture.md](capture.md#import)) gives the same session, message, document and event IDs and the same annotations and alternates. Importing it again changes nothing except recording the input. A bundle carries the projected reading and its copy witnesses. Recovering omitted provider claims and their field credit requires the original provider inputs. A whole-archive selection is a plain query.
 - MCP and HTTP do not write bundles, since they cannot write files on the caller's host.
 
 ## Attachments

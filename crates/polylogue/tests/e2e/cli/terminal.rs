@@ -111,7 +111,7 @@ fn archived_controls_are_data_in_pipes_and_terminals() {
             },
         })),
         Record::Session(bundle::SessionRecord {
-            copied_prefixes: Vec::new(),
+            copy_sources: Vec::new(),
             reference: "session:claude-code:hostile".into(),
             commit: 1,
             session,

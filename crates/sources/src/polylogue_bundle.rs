@@ -11,7 +11,10 @@ use crate::RecordOutcome;
 use crate::document::Sink;
 use crate::export::{ExportParser, ExportState, ItemSink, ScanError, ScanStats};
 use crate::parse::{Parse, ParseStep};
-use polylogue_model::bundle::{Manifest, Record};
+use polylogue_model::{
+    CopyObservation,
+    bundle::{Manifest, Record},
+};
 use std::ops::Range;
 use std::path::Path;
 
@@ -44,12 +47,15 @@ pub fn visit(
     Ok(stats)
 }
 
+/// Identify a primary even when its version is unsupported. Ingress checks
+/// the manifest before admitting any of the package members.
 pub fn manifest(reader: impl std::io::Read) -> Result<Manifest, String> {
     let mut stream = serde_json::Deserializer::from_reader(std::io::BufReader::new(reader))
         .into_iter::<Record>();
     match stream.next() {
-        Some(Ok(Record::Manifest(manifest))) => {
-            manifest.validate().map_err(|error| error.to_string())?;
+        Some(Ok(Record::Manifest(manifest)))
+            if manifest.format == polylogue_model::bundle::FORMAT =>
+        {
             Ok(*manifest)
         }
         Some(Ok(_)) | None => Err("a Polylogue bundle starts with its manifest".into()),
@@ -177,30 +183,24 @@ impl ExportParser for Bundle {
         let kind = match record {
             Record::Manifest(_) => "manifest",
             Record::Session(record) => {
-                sink.out
-                    .prefix_copies
-                    .extend(record.copied_prefixes.into_iter().map(|parent| {
-                        polylogue_model::PrefixCopy {
-                            explicit_members: true,
-                            parent,
-                            child: record.session.id.clone(),
-                        }
-                    }));
+                for copy in record.copy_sources {
+                    sink.out.copies.push(CopyObservation::Source {
+                        run: copy.run.map_source(Some),
+                        expected_members: copy.expected_members,
+                    });
+                }
                 sink.out.sessions.push(record.session);
                 "session"
             }
             Record::Message(record) => {
-                sink.out
-                    .prefix_members
-                    .extend(record.copied_for.into_iter().map(|copy| {
-                        polylogue_model::PrefixMember {
-                            parent: copy.parent,
-                            child: copy.child,
-                            message: record.message.id.clone(),
-                            source: Some(copy.source),
-                            position: copy.position,
-                        }
-                    }));
+                for copy in record.copied_for {
+                    sink.out.copies.push(CopyObservation::Member {
+                        run: copy.run.map_source(Some),
+                        message: record.message.id.clone(),
+                        position: copy.position,
+                        agreeing_blocks: copy.agreeing_blocks,
+                    });
+                }
                 sink.out.messages.push(polylogue_model::MessageRow {
                     response: None,
                     page_text: false,
@@ -253,7 +253,9 @@ impl ExportParser for Bundle {
                 "document"
             }
             Record::Link(record) => {
-                sink.out.links.push(record.link);
+                let mut link = record.link;
+                link.copies_prefix = record.recorded_copy;
+                sink.out.links.push(link);
                 "link"
             }
             Record::Authored(_)

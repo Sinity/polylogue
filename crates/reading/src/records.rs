@@ -191,13 +191,14 @@ pub(super) fn link_records(reader: &Reader<'_>, id: &SessionId) -> Result<Vec<Re
         .map_err(Error::from)?;
     links
         .into_iter()
-        .map(|link| {
+        .map(|(link, recorded_copy)| {
             let reference = LinkRecord::reference(&link);
             let commit = required_commit(reader.link_commit(&link)?, &reference)?;
             Ok(Record::Link(LinkRecord {
                 reference,
                 commit,
                 link,
+                recorded_copy,
             }))
         })
         .collect()
@@ -210,7 +211,7 @@ pub(super) fn session_record(reader: &Reader<'_>, id: &SessionId) -> Result<Reco
         .ok_or_else(|| Error::not_found(format!("no session {id}")))?;
     let commit = required_commit(reader.session_commit(id)?, &reference)?;
     Ok(Record::Session(SessionRecord {
-        copied_prefixes: reader.copied_prefixes(id)?,
+        copy_sources: reader.copy_sources(id)?,
         reference,
         commit,
         session,
@@ -392,7 +393,7 @@ fn session(
     let mut result = Ok(true);
     ReadLimit::set_stage("read records: links");
     reader
-        .visit_links(id, ordinal, |link| {
+        .visit_links(id, ordinal, |(link, recorded_copy)| {
             seen = true;
             ReadLimit::set_stage("read records: link commit");
             let reference = LinkRecord::reference(&link);
@@ -410,6 +411,7 @@ fn session(
                             reference,
                             commit,
                             link,
+                            recorded_copy,
                         })
                         .into(),
                         LayoutFacts::default(),
@@ -641,7 +643,7 @@ pub(super) fn backward(
                     })?;
                 } else {
                     ReadLimit::set_stage("read records: links");
-                    reader.visit_links_backward(id, skipped, |link| {
+                    reader.visit_links_backward(id, skipped, |(link, recorded_copy)| {
                         let reference = LinkRecord::reference(&link);
                         take(
                             reader
@@ -653,6 +655,7 @@ pub(super) fn backward(
                                         reference,
                                         commit,
                                         link,
+                                        recorded_copy,
                                     })
                                 }),
                         )

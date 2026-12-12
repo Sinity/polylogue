@@ -22,7 +22,7 @@ pub fn session_bundle(reader: &Reader<'_>, id: &SessionId) -> Result<Vec<Record>
     let mut records = vec![Record::Session(SessionRecord {
         reference: format!("session:{id}"),
         commit: 0,
-        copied_prefixes: Vec::new(),
+        copy_sources: Vec::new(),
         session,
     })];
     let selected = reader.select_messages(id, false)?;
@@ -65,12 +65,14 @@ pub fn session_bundle(reader: &Reader<'_>, id: &SessionId) -> Result<Vec<Record>
             event,
         }));
     }
-    for link in reader.links(id)? {
+    reader.visit_links(id, 0, |(link, recorded_copy)| {
         records.push(Record::Link(LinkRecord {
             reference: LinkRecord::reference(&link),
             commit: 0,
             link,
+            recorded_copy,
         }));
-    }
+        ControlFlow::Continue(())
+    })?;
     Ok(records)
 }

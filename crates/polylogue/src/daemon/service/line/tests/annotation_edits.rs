@@ -8,7 +8,7 @@ fn import_claim(d: &TestDaemon, value: &Value) {
     let about = json!({"role":"about","reference":"session:claude-code:claim-subject"});
     let records = [
         json!({"record":"manifest","data":{
-            "format":"polylogue-bundle","version":2,
+            "format":"polylogue-bundle","version":3,
             "query":format!("query:{}", "0".repeat(64)),"query_text":"synthetic claim",
             "ran_at":"2026-01-01T00:00:00Z",
             "read_position":{"index_instance":"synthetic","index":100,"inputs":100,"authored":100,"queries":0},

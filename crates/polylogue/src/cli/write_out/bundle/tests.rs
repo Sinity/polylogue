@@ -38,7 +38,7 @@ fn session(native_id: &str) -> ReadRecord {
     .unwrap();
     ReadRecord::Original {
         record: Box::new(Record::Session(SessionRecord {
-            copied_prefixes: Vec::new(),
+            copy_sources: Vec::new(),
             reference: format!("session:codex:{native_id}"),
             commit: 1,
             session,

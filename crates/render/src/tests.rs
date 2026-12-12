@@ -878,7 +878,7 @@ fn summary_cards_show_header_facts_without_source_instructions() {
     );
     session.instructions = Some("HARNESS_INSTRUCTIONS_NOT_SUMMARY".into());
     let record = Record::Session(polylogue_model::bundle::SessionRecord {
-        copied_prefixes: Vec::new(),
+        copy_sources: Vec::new(),
         reference: "session:test:session".into(),
         commit: 1,
         session,

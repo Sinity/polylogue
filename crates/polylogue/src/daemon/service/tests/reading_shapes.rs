@@ -1091,8 +1091,8 @@ fn composed_context_streams_keep_distinct_physical_session_headers_once() {
                 reader.session_commit(&header.session.id).unwrap()
             );
             assert_eq!(
-                header.copied_prefixes,
-                reader.copied_prefixes(&header.session.id).unwrap()
+                header.copy_sources,
+                reader.copy_sources(&header.session.id).unwrap()
             );
         }
         for record in &originals {

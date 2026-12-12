@@ -36,10 +36,7 @@ pub struct Output {
     pub aliases: Vec<Alias>,
     /// Copied-prefix evidence is independent of provider relationship markers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub prefix_copies: Vec<crate::PrefixCopy>,
-    /// Exact copied members for exports containing more than one conversation.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub prefix_members: Vec<crate::PrefixMember>,
+    pub copies: Vec<crate::event::CopyObservation>,
     /// Outcomes learned after the result was written, for tool calls that
     /// ran in the background.
     pub background: Vec<BackgroundUpdate>,

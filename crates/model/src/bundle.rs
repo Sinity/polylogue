@@ -2,6 +2,7 @@
 //! in their archive; imported stated sources never become local byte extents.
 
 use crate::{Author, BlobHash, Document, Event, Link, Message, ReadPosition, Session, Timestamp};
+use crate::{CopyMode, CopyRun, PrefixSource};
 use serde::{Deserialize, Serialize};
 
 pub mod fragments;
@@ -11,7 +12,7 @@ pub use fragments::{
 };
 
 pub const FORMAT: &str = "polylogue-bundle";
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// One reader's immutable context. Streaming batches share this snapshot;
 /// delivery computes record counts without collecting the complete selection.
@@ -139,9 +140,19 @@ pub struct SessionRecord {
     pub reference: String,
     pub commit: u64,
     pub session: Session,
-    /// Physical copied history is preserved without inventing provider links.
+    /// Sources exist independently of the selected messages and provider links.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub copied_prefixes: Vec<crate::SessionId>,
+    pub copy_sources: Vec<CopyDeclaration>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CopyDeclaration {
+    pub run: CopyRun<PrefixSource>,
+    /// Number of witnesses known in the original reading, including any the
+    /// bundle did not select. Zero can record a genuinely empty list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_members: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -179,11 +190,12 @@ pub struct MessageRecord {
 )]
 #[serde(deny_unknown_fields)]
 pub struct CopiedFor {
-    /// The observed parent claim survives conflicting canonical ownership.
-    pub parent: crate::SessionId,
-    pub child: crate::SessionId,
-    pub source: crate::PrefixSource,
+    pub run: CopyRun<PrefixSource>,
     pub position: [u64; 2],
+    /// Digest of the selected block layout for which a restatement proved
+    /// agreement. A witness is never itself a message statement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agreeing_blocks: Option<BlobHash>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -202,6 +214,9 @@ pub struct LinkRecord {
     pub reference: String,
     pub commit: u64,
     pub link: Link,
+    /// The copy hint on the recorded link, distinct from the effective value
+    /// shown in `link.copies_prefix` when other sources observe copies.
+    pub recorded_copy: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -421,6 +436,8 @@ pub enum BundleError {
     ReferenceMismatch,
     #[error("invalid session relationship: {0}")]
     InvalidLink(&'static str),
+    #[error("invalid copied history observation")]
+    InvalidCopy,
     #[error("block selection has invalid original block positions")]
     InvalidBlockSelection,
     #[error("hook injection does not match its source message or field")]
@@ -573,8 +590,22 @@ impl SessionRecord {
         self.session
             .time_accuracy()
             .validate(self.session.started)?;
+        for copy in &self.copy_sources {
+            validate_copy_run(&copy.run)?;
+            if copy.run.child != self.session.id {
+                return Err(BundleError::InvalidCopy);
+            }
+        }
         Ok(())
     }
+}
+
+fn validate_copy_run(run: &CopyRun<PrefixSource>) -> Result<(), BundleError> {
+    if run.parent == run.child || run.source.input.is_empty() || run.source.parse_version.is_empty()
+    {
+        return Err(BundleError::InvalidCopy);
+    }
+    Ok(())
 }
 
 impl MessageRecord {
@@ -584,6 +615,12 @@ impl MessageRecord {
         }
         self.message.time_accuracy().validate(self.message.at)?;
         self.block_selection().validate(self.message.blocks.len())?;
+        for copy in &self.copied_for {
+            validate_copy_run(&copy.run)?;
+            if copy.agreeing_blocks.is_some() && copy.run.mode != CopyMode::Restated {
+                return Err(BundleError::InvalidCopy);
+            }
+        }
         for injection in &self.injections {
             injection.validate_for(&self.message.id, &self.block_selection())?;
         }
@@ -702,6 +739,11 @@ impl LinkRecord {
     }
     pub fn validate(&self) -> Result<(), BundleError> {
         self.link.validate().map_err(BundleError::InvalidLink)?;
+        if self.recorded_copy && !self.link.copies_prefix {
+            return Err(BundleError::InvalidLink(
+                "the recorded copy hint must be effective",
+            ));
+        }
         if self.reference != Self::reference(&self.link) {
             return Err(BundleError::ReferenceMismatch);
         }

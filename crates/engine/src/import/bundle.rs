@@ -105,7 +105,7 @@ pub(super) fn preflight(members: &mut [package::Member]) -> std::io::Result<()> 
                 .reader()
                 .ok()
                 .and_then(|file| polylogue_sources::polylogue_bundle::manifest(file).ok())
-                .map(|_| index)
+                .map(|manifest| (index, manifest))
         })
         .collect();
     if primary.is_empty() && members.iter().any(is_bundle_member) {
@@ -120,7 +120,7 @@ pub(super) fn preflight(members: &mut [package::Member]) -> std::io::Result<()> 
         .map(|(index, member)| (member.path.clone(), index))
         .collect();
     let mut claimed = BTreeSet::new();
-    for primary in primary {
+    for (primary, manifest) in primary {
         if claimed.contains(&primary) {
             continue;
         }
@@ -129,13 +129,9 @@ pub(super) fn preflight(members: &mut [package::Member]) -> std::io::Result<()> 
             .parent()
             .unwrap_or(Path::new(""))
             .to_path_buf();
-        let manifest = polylogue_sources::polylogue_bundle::manifest(
-            members[primary]
-                .bytes
-                .reader()
-                .map_err(std::io::Error::other)?,
-        )
-        .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidData, message))?;
+        manifest
+            .validate()
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         let mut records = vec![primary];
         let mut listed = BTreeSet::from([primary]);
         if let Some(inventory) = &manifest.inventory {
