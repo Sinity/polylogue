@@ -6,6 +6,7 @@
 #[cfg(any(test, feature = "faults"))]
 pub const DECLARED_POINTS: &[&str] = &[
     "assets.install",
+    "brief.selected",
     "bytes.rows",
     "capture.after_commit",
     "capture.between_put_and_commit",

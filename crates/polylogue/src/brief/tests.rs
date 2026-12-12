@@ -523,6 +523,42 @@ fn a_brief_reports_what_recent_sessions_did_and_what_is_open() {
 }
 
 #[test]
+fn metadata_is_escaped_before_fitting_and_source_json_round_trips() {
+    let path = "/work/\u{009b}\u{202e}".repeat(8);
+    let visible = r"/work/\x9b\u{202e}".repeat(8);
+    let raw_budget = with_notices(&path).len().div_ceil(4) as u64;
+    assert!(matches!(
+        Fitter::new(raw_budget, path.clone()),
+        Err(StoreError::Refused(polylogue_model::Reason::BudgetTooSmall { part })) if part == "the required header"
+    ));
+
+    let mut fit = Fitter::new(600, path.clone()).unwrap();
+    fit.section(
+        &path,
+        vec![BriefItem {
+            expansion: None,
+            attribution: Some(path.clone()),
+            refs: vec!["session:test:s1".into()],
+            text: "a".repeat(4000),
+        }],
+        "sessions",
+        &format!("polylogue here --cwd {path}"),
+    );
+    fit.pointers.push(path.clone());
+    fit.late = Some(path.clone());
+    let (text, _, _) = fit.finish(&path, |_| Ok(None)).unwrap();
+    assert!(text.len() <= 600 * 4);
+    assert_eq!(text.matches(&visible).count(), 6);
+    assert!(!text.contains(['\u{009b}', '\u{202e}']));
+    let encoded = text
+        .lines()
+        .find_map(|line| line.strip_prefix("┃ "))
+        .unwrap();
+    let entry: serde_json::Value = serde_json::from_str(encoded).unwrap();
+    assert_eq!(entry["attribution"], path);
+}
+
+#[test]
 fn a_brief_fits_its_budget_and_names_what_it_left_out() {
     for budget in [200u64, 500, 1_000, 2_000, 8_000] {
         let mut fit = Fitter::new(budget, "Polylogue brief for /x (delivery d)\n".into()).unwrap();
@@ -917,7 +953,7 @@ fn recall_collapses_repeated_quotations_to_the_earliest() {
 fn recall_fits_its_budget_and_counts_what_it_left_out() {
     let mut f = WriterArchive::new();
     f.write_session(
-        session_of("test:s1", None, None, Some(T0)),
+        session_of("test:s1", Some("survey\u{009b}\u{202e}"), None, Some(T0)),
         (0..12)
             .map(|i| {
                 said(
@@ -939,6 +975,7 @@ fn recall_fits_its_budget_and_counts_what_it_left_out() {
         command_surface::TokenBudget::Tokens(700),
     );
     assert!(p.text.len() <= 700 * 4, "{} bytes", p.text.len());
+    assert!(p.text.contains(r"survey\x9b\u{202e}"));
     let shown = entries_of(&p.text).len();
     assert!((1..12).contains(&shown), "{shown} shown\n{}", p.text);
     assert!(
@@ -1198,6 +1235,78 @@ fn fixture_context(now: Timestamp) -> std::sync::Arc<polylogue_reading::operatio
         ),
         day,
     ))
+}
+
+#[test]
+fn takeover_keeps_prompts_without_inventing_a_count_or_an_absent_goal() {
+    use polylogue_store::{fault, read::limit::ReadLimit};
+    use std::time::Instant;
+
+    let mut f = WriterArchive::new();
+    let id = "codex:takeover";
+    f.write_session(
+        session_of(id, None, None, None),
+        vec![said(
+            id,
+            "codex:prompt",
+            Role::User,
+            Some(T0),
+            vec![text("original prompt")],
+        )],
+    );
+    let goal = f.note(
+        "goal",
+        None,
+        Some("keep the original"),
+        "session:codex:takeover",
+    );
+    let pool = f.reads().unwrap();
+    let takeover = || {
+        session_brief(
+            &pool.reader().unwrap(),
+            &SessionId::parse(id).unwrap(),
+            false,
+            10_000,
+            "takeover",
+            &fixture_context(Timestamp::from_unix_ms(T0).unwrap()),
+        )
+        .unwrap()
+    };
+    let complete = takeover();
+    assert!(complete.text.contains("Messages available: 1"));
+    assert!(complete.text.contains("keep the original"));
+
+    // Let the response reserve expire after the prompt read, while the
+    // eligibility of the known goal is still being checked.
+    fault::clear();
+    fault::arm("read.annotation_validity", &goal, fault::Action::Hold, 0, 1);
+    let limit = ReadLimit::without_deadline(Default::default());
+    let partial = std::thread::scope(|scope| {
+        let pending = scope.spawn(|| limit.scope(takeover));
+        let release = fault::ReleaseOnDrop;
+        fault::wait_held();
+        limit.stop_by(Instant::now());
+        drop(release);
+        pending.join().unwrap()
+    });
+    fault::clear();
+    assert!(partial.text.contains("original prompt"));
+    assert!(!partial.text.contains("Messages available:"));
+    assert!(!partial.text.contains("no eligible authored goal"));
+    for section in ["operator notes", "session messages"] {
+        assert!(
+            partial
+                .left_out
+                .iter()
+                .any(|item| item.item == section && item.reason == "deadline"),
+            "{partial:?}"
+        );
+        assert!(
+            partial
+                .text
+                .contains(&format!("{section}: not available (deadline)"))
+        );
+    }
 }
 
 #[test]

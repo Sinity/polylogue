@@ -1,5 +1,18 @@
+use crate::protocol::line::{Rows, Step, StepAnswer};
+use crate::protocol::steps::BriefStep;
 use crate::test_daemon::{self, Call};
+use command_surface::{RunnableRequest, TokenBudget};
+use polylogue_model::read::ReadBudget;
 use serde_json::{Value, json};
+
+fn brief_request(id: &str, selection: Option<&str>, step: BriefStep) -> RunnableRequest {
+    let rows = Rows {
+        selection: selection.map(str::to_owned),
+        steps: vec![Step::Brief(step)],
+        ..Default::default()
+    };
+    RunnableRequest::new("rows", serde_json::to_value(rows).unwrap(), id)
+}
 
 #[test]
 fn brief_routes_by_selection_form() {
@@ -53,6 +66,45 @@ fn brief_routes_by_selection_form() {
 }
 
 #[test]
+fn standalone_brief_resolves_short_ids_and_saved_names() {
+    let d = test_daemon::start("a clock discussion");
+    let short = brief_request("short", Some("session:claude-code:s"), BriefStep::default());
+    let answer = crate::test_answers::ok(Call::from_request(&short).answer(&d.daemon));
+    assert_eq!(
+        answer["reply"]["resolved"],
+        json!({"query":null, "named":true, "count":1, "first":["session:claude-code:s1"]})
+    );
+    let prepared = &answer["reply"]["steps"][0]["outcome"]["reply"]["reply"]["prepared"];
+    assert!(
+        prepared["text"]
+            .as_str()
+            .unwrap()
+            .contains("a clock discussion")
+    );
+
+    let save = Call::new(
+        "rows",
+        json!({
+            "selection":"sessions where id:claude-code:s1",
+            "steps":[{"verb":"save","name":"investigation"}]
+        }),
+    )
+    .by_operator();
+    crate::test_answers::step(save.answer(&d.daemon));
+    let request = brief_request("saved", Some("investigation"), BriefStep::default());
+    let StepAnswer::Brief(reply) =
+        crate::test_answers::step(Call::from_request(&request).answer(&d.daemon))
+    else {
+        panic!("expected a takeover from the saved selection");
+    };
+    assert_eq!(
+        reply.prepared.event,
+        polylogue_model::DeliveryEvent::SessionBrief
+    );
+    assert!(reply.prepared.text.contains("a clock discussion"));
+}
+
+#[test]
 fn pasted_mentions_share_one_brief_and_report_unresolved_prefixes() {
     let daemon = test_daemon::start("a clock discussion");
     let rows = json!({"steps": [{"verb": "brief", "mentions": [
@@ -79,28 +131,40 @@ fn pasted_mentions_share_one_brief_and_report_unresolved_prefixes() {
 
 #[test]
 fn brief_keeps_envelope_budget_until_step_overrides_it() {
-    use crate::daemon::handler::Operation;
-    use command_surface::TokenBudget;
     let d = test_daemon::start("a clock discussion");
     let authorship = polylogue_reading::operation::Context::worker_authorship("brief-test");
-    let parts = test_daemon::CallParts::new(&d.daemon, authorship, "budget-brief")
-        .cwd(d.home.clone())
-        .budget(TokenBudget::Tokens(0));
-    let call = parts.call(&d.daemon);
-    let brief = |step: Value| {
-        let rows = serde_json::from_value(json!({"steps": [step]})).unwrap();
-        let answer = crate::daemon::service::line::Line::run(rows, &call).unwrap();
-        serde_json::to_value(answer.value().unwrap()).unwrap()
+    let brief = |id, budget| {
+        let mut request = brief_request(
+            id,
+            None,
+            BriefStep {
+                budget,
+                ..Default::default()
+            },
+        );
+        request.budget_tokens = TokenBudget::Tokens(0);
+        Call::from_request(&request)
+            .authorship(authorship.clone())
+            .cwd(d.home.clone())
+            .answer(&d.daemon)
     };
-    let too_small = brief(json!({"verb": "brief"}));
+    let inherited = brief("inherited-budget", ReadBudget::Default);
+    let reports = inherited.value().expect("the line was accepted");
+    assert_eq!(reports["reply"]["steps"][0]["outcome"]["status"], "failed");
+    let failure = crate::test_answers::refusal(inherited);
     assert_eq!(
-        too_small["reply"]["steps"][0]["outcome"]["status"], "failed",
-        "{too_small}"
+        failure.code.as_deref(),
+        Some("budget_too_small"),
+        "{failure:?}"
     );
-    let overridden = brief(json!({"verb": "brief", "budget": 10000}));
+    let StepAnswer::Brief(reply) =
+        crate::test_answers::step(brief("overridden-budget", ReadBudget::Tokens(10_000)))
+    else {
+        panic!("expected a directory brief")
+    };
     assert_eq!(
-        overridden["reply"]["steps"][0]["outcome"]["status"], "done",
-        "{overridden}"
+        reply.prepared.event,
+        polylogue_model::DeliveryEvent::SessionStart
     );
 }
 
@@ -122,22 +186,31 @@ fn session_query_keeps_its_next_page_and_order() {
         2,
     );
     let page = |cursor: Option<String>| {
-        let mut step = json!({"verb":"brief","budget":10000});
-        if let Some(cursor) = cursor {
-            step["cursor"] = cursor.into();
-        }
-        let request = Call::new(
-            "rows",
-            json!({"selection":"sessions | sort by id","steps":[step]}),
+        let request = brief_request(
+            if cursor.is_some() {
+                "next-page"
+            } else {
+                "first-page"
+            },
+            Some("sessions | sort by id"),
+            BriefStep {
+                budget: ReadBudget::Tokens(10_000),
+                cursor,
+                ..Default::default()
+            },
         );
-        let crate::protocol::line::StepAnswer::Brief(reply) =
-            crate::test_answers::step(request.answer(&d.daemon))
+        let StepAnswer::Brief(reply) =
+            crate::test_answers::step(Call::from_request(&request).answer(&d.daemon))
         else {
             panic!("expected index")
         };
         assert!(reply.record.is_none());
         reply.prepared
     };
+    let ambiguous = brief_request("short", Some("session:claude-code:s"), BriefStep::default());
+    let refusal = crate::test_answers::refusal(Call::from_request(&ambiguous).answer(&d.daemon));
+    assert_eq!(refusal.code.as_deref(), Some("ambiguous"));
+    assert_eq!(refusal.candidates().len(), 5);
     let first = page(None);
     assert_eq!(first.refs.len(), 20);
     let next = first.next.expect("more session rows");
@@ -173,39 +246,73 @@ fn a_brief_after_a_note_reads_its_own_line_write() {
 
 #[test]
 fn selection_and_hook_record_keep_the_read_before_a_new_note() {
-    use crate::daemon::service::handlers::selected_context;
     use polylogue_model::{
-        Author,
-        authorship::{Authorship, Channel},
+        ReadPosition, Reference,
+        annotation::{AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink},
+        user::UserWrite,
     };
-    let d = test_daemon::start("synthetic task");
-    let parts = test_daemon::CallParts::new(
-        &d.daemon,
-        Authorship {
-            author: Author::Agent(None),
-            via: Channel::Hook,
-        },
-        "pinned-context",
-    );
-    let call = parts.call(&d.daemon);
-    let mut selected = None;
-    let answer = selected_context(&call, None, |reader, context| {
-        let sessions = super::session_words(reader, "sessions", context)?;
-        selected = Some(reader.read_position()?);
-        let request = Call::new(
-            "rows",
-            json!({"selection":"session:claude-code:s1",
-            "steps":[{"verb":"note","as":"lesson","text":"written after selection"}]}),
-        )
-        .authorship(test_daemon::operator());
-        crate::test_answers::step(request.answer(&d.daemon));
-        super::session_request(reader, context, sessions, None, Vec::new(), None)
-    })
-    .unwrap();
-    let reply = crate::test_answers::ok(answer);
+    use polylogue_store::fault::{self, Action};
+
+    let d = test_daemon::start_with_workers("synthetic task", 1);
+    // Leave one ordinary reader available to the entire brief.
+    let busy = d.daemon.reads.reader().unwrap();
+    let hook = |id| {
+        let request = brief_request(id, Some("sessions"), BriefStep::default());
+        let answer = Call::from_request(&request)
+            .channel(command_surface::Via::Hook)
+            .answer(&d.daemon);
+        let StepAnswer::Brief(reply) = crate::test_answers::step(answer) else {
+            panic!("expected a session brief")
+        };
+        reply
+    };
+    fault::clear();
+    fault::arm("brief.selected", "", Action::Hold, 0, 1);
+    let (reply, committed) = std::thread::scope(|scope| {
+        let pending = scope.spawn(|| hook("pinned-context"));
+        let release = fault::ReleaseOnDrop;
+        fault::wait_held();
+        // Another line would need the reader held by the paused hook.
+        // The independent authored writer needs no request reader.
+        let note = NewAnnotation {
+            kind: AnnotationKind::Lesson,
+            key: None,
+            value: Some(json!("written after selection")),
+            valid_until: None,
+            links: vec![NewAnnotationLink {
+                role: LinkRole::About,
+                reference: Reference::parse("session:claude-code:s1").unwrap(),
+            }],
+        };
+        let request = polylogue_store::fixture::authored::operator_request(
+            "after-selection".into(),
+            UserWrite::Assert {
+                annotations: vec![note],
+            },
+        );
+        let committed = d
+            .daemon
+            .writer()
+            .archive()
+            .submit(request, None)
+            .unwrap()
+            .position
+            .authored;
+        drop(release);
+        (pending.join().unwrap(), i64::try_from(committed).unwrap())
+    });
+    drop(busy);
+    let selected = ReadPosition::parse(&fault::recorded("brief.selected")[0].0).unwrap();
+    fault::clear();
+    assert!(reply.prepared.text.contains("synthetic task"));
     assert!(!reply.prepared.text.contains("written after selection"));
-    let position = reply.record.unwrap().read_position.unwrap();
-    assert_eq!(Some(&position), selected.as_ref());
-    let fresh = d.daemon.reads.reader().unwrap();
-    assert!(fresh.read_position().unwrap().authored > position.authored);
+    let record = reply.record.unwrap();
+    assert_eq!(record.text, reply.prepared.text);
+    assert_eq!(record.read_position.as_ref(), Some(&selected));
+    assert!(selected.authored < committed);
+    d.assert_reads_released();
+
+    let fresh = hook("fresh-context");
+    assert!(fresh.prepared.text.contains("written after selection"));
+    assert!(fresh.record.unwrap().read_position.unwrap().authored >= committed);
 }

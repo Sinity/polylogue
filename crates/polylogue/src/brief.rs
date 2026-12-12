@@ -33,6 +33,7 @@ use polylogue_model::{
     Reference, SessionId, Timestamp,
     annotation::{Annotation, AnnotationKind},
 };
+use polylogue_render::terminal::escape;
 use polylogue_store::search;
 use polylogue_store::{Reader, ScopeSession, SessionSummary, StoreError};
 use serde::{Deserialize, Serialize};
@@ -325,10 +326,10 @@ pub fn prepare(
             let more = continuation
                 .as_ref()
                 .map(|(command, cursor)| {
-                    format!(
+                    escape(&format!(
                         "\nMore sessions: `{command} --cursor {cursor} --budget {}`\n",
                         budget_arg(budget)
-                    )
+                    ))
                 })
                 .unwrap_or_default();
             let budget = budget
@@ -394,7 +395,7 @@ pub fn prepare(
                 prepared.left_out.extend(unresolved.iter().cloned());
                 if prepared.empty {
                     prepared.text = match unresolved.as_slice() {
-                        [only] => only.reason.clone(),
+                        [only] => escape(&only.reason),
                         _ => "The pasted references did not name unique sessions in the archive."
                             .into(),
                     };
@@ -495,13 +496,19 @@ fn operator_notes(
     after_seq: Option<i64>,
     context: &std::sync::Arc<polylogue_reading::operation::Context>,
 ) -> Result<Vec<Annotation>, StoreError> {
-    let mut notes = Vec::new();
-    for reference in operator_note_ids(reader, targets, after_seq, context)? {
-        if let Some(note) = reader.annotation(&reference)? {
-            notes.push(note);
-        }
-    }
-    Ok(notes)
+    operator_note_ids(reader, targets, after_seq, context)?
+        .into_iter()
+        .map(|reference| selected_note(reader, &reference))
+        .collect()
+}
+
+fn selected_note(
+    reader: &Reader<'_>,
+    reference: &polylogue_model::RevisionReference,
+) -> Result<Annotation, StoreError> {
+    reader
+        .annotation(reference)?
+        .ok_or_else(|| StoreError::NotFound(format!("selected annotation {reference}")))
 }
 
 /// Agent-written notes here the operator has not judged yet.
@@ -708,10 +715,10 @@ impl EntryCounts {
     }
 
     fn line(&self, what: &str, pull: &str, status: &str) -> String {
-        format!(
+        escape(&format!(
             "- {what}: {} whole / {} shortened / {} omitted{status}; expand: `{pull}`\n",
             self.whole, self.shortened, self.omitted
-        )
+        ))
     }
 
     fn report(&self, left_out: &mut Vec<LeftOut>, what: &str, budget: u64, pull: &str) {
@@ -840,8 +847,8 @@ fn first_lines(sections: &[Section], shown: &mut [Vec<Option<usize>>], available
 }
 
 impl Fitter {
-    fn new(budget: u64, mut header: String) -> Result<Self, StoreError> {
-        header = with_notices(&header);
+    fn new(budget: u64, header: String) -> Result<Self, StoreError> {
+        let header = escape(&with_notices(&header));
         let bytes = usize::try_from(budget.saturating_mul(4)).unwrap_or(usize::MAX);
         if header.len() > bytes {
             return Err(polylogue_model::Reason::BudgetTooSmall {
@@ -864,7 +871,7 @@ impl Fitter {
     fn section(&mut self, heading: &str, items: Vec<BriefItem>, what: &str, pull: &str) {
         if !items.is_empty() {
             self.sections.push(Section {
-                heading: format!("\n{heading}\n"),
+                heading: escape(&format!("\n{heading}\n")),
                 items,
                 what: what.into(),
                 pull: pull.into(),
@@ -894,10 +901,7 @@ impl Fitter {
                 )
             })
             .collect();
-        let mut tail = String::from(MAP_HEADING);
-        for map in &maps {
-            tail.push_str(map);
-        }
+        let mut tail = String::new();
         for pointer in &self.pointers {
             let _ = writeln!(tail, "- {pointer}");
         }
@@ -905,7 +909,9 @@ impl Fitter {
             let _ = writeln!(tail, "{late}");
         }
         let _ = writeln!(tail, "{closing}");
-        let Some(mut available) = ByteBudget::new(self.room, tail.len()) else {
+        let tail = escape(&tail);
+        let reserved = MAP_HEADING.len() + maps.iter().map(String::len).sum::<usize>() + tail.len();
+        let Some(mut available) = ByteBudget::new(self.room, reserved) else {
             return Err(polylogue_model::Reason::BudgetTooSmall {
                 part: "the required entry map".into(),
             }
@@ -1053,13 +1059,7 @@ impl Fitter {
         for map in maps {
             self.text.push_str(&map);
         }
-        for pointer in self.pointers {
-            let _ = writeln!(self.text, "- {pointer}");
-        }
-        if let Some(late) = self.late {
-            let _ = writeln!(self.text, "{late}");
-        }
-        let _ = writeln!(self.text, "{closing}");
+        self.text.push_str(&tail);
         Ok((self.text, self.refs, self.left_out))
     }
 }
@@ -1589,12 +1589,11 @@ fn session_start(
         .collect();
     fit.section("Signal notices:", notices, "notices", "polylogue notices");
 
-    let other_annotations = deadline
-        .section(reader, "annotations by other authors", || {
+    if let Some(other_annotations @ 1..) =
+        deadline.section(reader, "annotations by other authors", || {
             unjudged_other_annotations(reader, &targets, context)
         })
-        .unwrap_or(0);
-    if other_annotations > 0 {
+    {
         fit.left_out.push(LeftOut {
             item: format!("{other_annotations} annotations by other authors"),
             reason: "an annotation by another author needs an eligible operator judgment before injection".into(),
@@ -1628,7 +1627,7 @@ fn session_start(
     };
     let (text, refs, left_out) = fit.finish(closing, |item| {
         if let Some(Expansion::Annotation(reference)) = &item.expansion {
-            let note = reader.annotation(reference)?.ok_or_else(|| StoreError::internal("annotation eligibility changed before expansion"))?;
+            let note = selected_note(reader, reference)?;
             return annotation_item(reader, &note, context).map(Some);
         }
 
@@ -1969,7 +1968,7 @@ fn session_brief(
     let Some((s, title)) = reader.session_header(session)? else {
         return Ok(PreparedBrief {
             event: DeliveryEvent::SessionBrief,
-            text: missing_session(session),
+            text: escape(&missing_session(session)),
             refs: vec![format!("session:{session}")],
             left_out: Vec::new(),
             search_summary: None,
@@ -1981,35 +1980,51 @@ fn session_brief(
     let prompts = deadline
         .section(reader, "operator prompts", || reader.prompts(&id))
         .unwrap_or_default();
-    let (message_count, parent_issues) = deadline
-        .section(reader, "session messages", || {
-            let selected = reader.select_messages(session, true)?;
-            Ok((selected.len()?, selected.parents().issues.clone()))
+    let ancestors = deadline.section(reader, "recorded ancestry", || {
+        reader.session_ancestors(session)
+    });
+    let ancestry_known = ancestors.is_some();
+    let mut note_targets: Vec<_> = ancestors
+        .into_iter()
+        .flatten()
+        .map(Reference::Session)
+        .collect();
+    note_targets.push(Reference::Session(session.clone()));
+    let notes = deadline.section(reader, "operator notes", || {
+        operator_notes(reader, note_targets, None, context)
+    });
+    // Finish the operator's notes before discretionary counts and summaries.
+    // A partial ancestry or an unread note cannot establish a missing goal.
+    let rendered = notes.and_then(|notes| {
+        deadline.section(reader, "operator note text", || {
+            let mut goals = Vec::new();
+            let mut others = Vec::new();
+            for note in notes {
+                let item = annotation_item(reader, &note, context)?;
+                if note.fact.kind == AnnotationKind::Goal {
+                    goals.push(item);
+                } else {
+                    others.push(item);
+                }
+            }
+            Ok((goals, others))
         })
-        .unwrap_or_default();
+    });
+    let no_goal = ancestry_known && rendered.as_ref().is_some_and(|(goals, _)| goals.is_empty());
+    let (goals, note_items) = rendered.unwrap_or_default();
+    let messages = deadline.section(reader, "session messages", || {
+        let selected = reader.select_messages(session, true)?;
+        Ok((selected.len()?, selected.parents().issues.clone()))
+    });
     let summary = deadline
         .section(reader, "last exchange and files", || {
             reader.session_summary(session)
         })
         .flatten();
-    let ancestors = deadline
-        .section(reader, "recorded ancestry", || {
-            reader.session_ancestors(session)
-        })
-        .unwrap_or_default();
-    let mut note_targets: Vec<_> = ancestors.into_iter().map(Reference::Session).collect();
-    note_targets.push(Reference::Session(session.clone()));
-    let notes = deadline
-        .section(reader, "operator notes", || {
-            operator_notes(reader, note_targets, None, context)
-        })
-        .unwrap_or_default();
     let session_reference = Reference::Session(session.clone());
-    let other_annotations = deadline
-        .section(reader, "annotations by other authors", || {
-            unjudged_other_annotations(reader, std::slice::from_ref(&session_reference), context)
-        })
-        .unwrap_or_default();
+    let other_annotations = deadline.section(reader, "annotations by other authors", || {
+        unjudged_other_annotations(reader, std::slice::from_ref(&session_reference), context)
+    });
     let open_items = deadline
         .section(reader, "open items", || reader.open_items(&id))
         .flatten()
@@ -2043,9 +2058,11 @@ fn session_brief(
     if let Some(url) = polylogue_sources::origin::conversation_url(session) {
         let _ = writeln!(text, "Provider conversation: {url}");
     }
-    let _ = writeln!(text, "Messages available: {message_count}");
+    if let Some((count, _)) = &messages {
+        let _ = writeln!(text, "Messages available: {count}");
+    }
     let mut left_out = Vec::new();
-    if other_annotations > 0 {
+    if let Some(other_annotations @ 1..) = other_annotations {
         let _ = writeln!(
             text,
             "Annotations by other authors, not yet accepted: {other_annotations}; list them with `polylogue {}`.",
@@ -2060,7 +2077,7 @@ fn session_brief(
             reason: "an annotation by another author needs an eligible operator judgment before injection".into(),
         });
     }
-    for issue in &parent_issues {
+    for issue in messages.iter().flat_map(|(_, issues)| issues) {
         let _ = writeln!(text, "Parents incomplete: {issue}");
         left_out.push(LeftOut {
             item: "inherited session content".into(),
@@ -2070,25 +2087,6 @@ fn session_brief(
     if open_items.any() {
         let _ = writeln!(text, "Left open: {}.", open_items.phrases().join("; "));
     }
-    let (goals, note_items) = deadline
-        .section(reader, "operator note text", || {
-            notes
-                .iter()
-                .map(|note| {
-                    annotation_item(reader, note, context)
-                        .map(|item| (note.fact.kind == AnnotationKind::Goal, item))
-                })
-                .collect::<Result<Vec<_>, StoreError>>()
-                .map(|items| {
-                    let (goals, notes): (Vec<_>, Vec<_>) =
-                        items.into_iter().partition(|(goal, _)| *goal);
-                    (
-                        goals.into_iter().map(|(_, item)| item).collect::<Vec<_>>(),
-                        notes.into_iter().map(|(_, item)| item).collect::<Vec<_>>(),
-                    )
-                })
-        })
-        .unwrap_or_default();
     let mut fit = Fitter::new(budget, text)?;
     deadline.show_failures(&mut fit);
     for what in deadline.late {
@@ -2102,7 +2100,7 @@ fn session_brief(
     fit.refs.append(&mut refs);
     fit.left_out.append(&mut left_out);
     let pull = format!("polylogue {id} read");
-    if goals.is_empty() {
+    if no_goal {
         fit.pointers
             .push("Goal: no eligible authored goal is recorded".into());
     }
@@ -2623,6 +2621,8 @@ fn search_brief(
         );
     }
     let bytes = usize::try_from(budget.saturating_mul(4)).unwrap_or(usize::MAX);
+    let mut out = escape(&out);
+    let mut closing = escape(&closing);
     let Some(room) = bytes.checked_sub(out.len() + closing.len()) else {
         return Err(polylogue_model::Reason::BudgetTooSmall {
             part: "the required header".into(),
@@ -2683,6 +2683,7 @@ fn search_brief(
                 Some(author) => format!("({author})\n{}", recall::datamarked(&note.text, "")),
                 None => format!("{}\n", note.text.trim_end()),
             };
+            let text = escape(&text);
             if notes.len() + text.len() > room / 3 {
                 notes_left_out += 1;
                 continue;

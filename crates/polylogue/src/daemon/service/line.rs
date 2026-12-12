@@ -77,7 +77,14 @@ impl Operation for Line {
         if let Some(text) = query_selection(&rows, None) {
             call.runs_query(text);
         }
-        let saved = saved_word(&rows, call)?;
+        // A standalone brief must decide whether a word names a saved
+        // query on the same read that selects and presents its rows.
+        let saved = match (&rows.selection, rows.references.is_empty()) {
+            (Some(text), true) if !standalone_brief(&rows) => {
+                saved_word(text, |word| Ok(call.reader()?.saved_query_named(word)?))?
+            }
+            _ => None,
+        };
         if let Some(text) = query_selection(&rows, saved.as_deref()) {
             call.runs_query(text);
         }
@@ -151,8 +158,8 @@ impl Operation for Line {
             }
             return Ok(answer.map(LineAnswer::Steps));
         }
-        let resolved = summary(&selection);
         if rows.dry_run {
+            let resolved = summary(&selection);
             let steps = rows
                 .steps
                 .iter()
@@ -190,22 +197,63 @@ impl Operation for Line {
     }
 }
 
+fn standalone_brief(rows: &Rows) -> bool {
+    !rows.explain
+        && !rows.dry_run
+        && !rows.return_selection
+        && matches!(rows.steps.as_slice(), [Step::Brief(_)])
+}
+
 fn expand_sessions(
     given: LineSubject,
     exact: bool,
     call: &Call<'_>,
 ) -> Result<LineSubject, Failure> {
-    if exact {
+    let has_session = match &given {
+        LineSubject::Reference(Reference::Session(_)) => true,
+        LineSubject::References(refs) => refs.iter().any(|r| matches!(r, Reference::Session(_))),
+        _ => false,
+    };
+    if exact || !has_session {
         return Ok(given);
     }
+    expand_named(given, &call.reader()?)
+}
+
+/// Resolve a standalone brief's subject and the line's description of
+/// named rows together, before presentation excludes the recipient or
+/// collapses repeated references.
+pub(crate) fn brief_subject(
+    given: &LineSubject,
+    reader: &polylogue_store::Reader<'_>,
+) -> Result<(LineSubject, Option<ResolvedRows>), Failure> {
+    let subject = match given {
+        LineSubject::Query(text) => {
+            let saved = saved_word(text, |word| Ok(reader.saved_query_named(word)?))?;
+            LineSubject::Query(saved.unwrap_or_else(|| text.clone()))
+        }
+        other => expand_named(other.clone(), reader)?,
+    };
+    let named = match &subject {
+        LineSubject::Reference(reference) => Some(named_rows(std::slice::from_ref(reference))),
+        LineSubject::References(references) => Some(named_rows(references)),
+        _ => None,
+    };
+    Ok((subject, named))
+}
+
+fn expand_named(
+    given: LineSubject,
+    reader: &polylogue_store::Reader<'_>,
+) -> Result<LineSubject, Failure> {
     Ok(match given {
         LineSubject::Reference(reference) => {
-            LineSubject::Reference(whole_session(reference, call)?)
+            LineSubject::Reference(whole_session(reference, reader)?)
         }
         LineSubject::References(references) => LineSubject::References(
             references
                 .into_iter()
-                .map(|reference| whole_session(reference, call))
+                .map(|reference| whole_session(reference, reader))
                 .collect::<Result<_, _>>()?,
         ),
         other => other,
@@ -228,10 +276,10 @@ pub(crate) fn streams(rows: &Rows) -> bool {
 /// query of the archive comes before a shipped one of the same name, which
 /// `query:WORD` itself decides. No saved name is a unit, a reserved word or
 /// a reference shape, so no other reading of the word competes with this.
-fn saved_word(rows: &Rows, call: &Call<'_>) -> Result<Option<String>, Failure> {
-    let (Some(text), true) = (&rows.selection, rows.references.is_empty()) else {
-        return Ok(None);
-    };
+fn saved_word(
+    text: &str,
+    recorded: impl FnOnce(&str) -> Result<bool, Failure>,
+) -> Result<Option<String>, Failure> {
     let word = text.trim();
     if !polylogue_model::annotation::policy::valid_saved_name(word) {
         return Ok(None);
@@ -239,7 +287,7 @@ fn saved_word(rows: &Rows, call: &Call<'_>) -> Result<Option<String>, Failure> {
     let saved = polylogue_model::saved_queries::SHIPPED_QUERIES
         .iter()
         .any(|query| query.name == word)
-        || call.reader()?.saved_query_named(word)?;
+        || recorded(word)?;
     Ok(saved.then(|| format!("query:{word}")))
 }
 
@@ -301,12 +349,15 @@ fn named(text: &str) -> Option<Reference> {
 /// whatever reads it to report (a web chat the archive does not hold yet is
 /// still a session to send to). Read here, so a short reference a reply
 /// printed resolves the same way on every surface.
-fn whole_session(reference: Reference, call: &Call<'_>) -> Result<Reference, Failure> {
+fn whole_session(
+    reference: Reference,
+    reader: &polylogue_store::Reader<'_>,
+) -> Result<Reference, Failure> {
     let Reference::Session(id) = &reference else {
         return Ok(reference);
     };
     // A sixth candidate only says that there are more than five.
-    let candidates = call.reader()?.session_ids_starting(&id.to_string(), 6)?;
+    let candidates = reader.session_ids_starting(&id.to_string(), 6)?;
     match candidates.as_slice() {
         [] => Ok(reference),
         [first, ..] if first == id => Ok(reference),
@@ -582,6 +633,25 @@ fn prepare<'a>(
     exact_send: bool,
     call: &Call<'a>,
 ) -> Result<(Selection, Option<AcceptedLine<'a>>), Failure> {
+    if standalone_brief(rows) {
+        // Preserve the original spelling until the brief has its reader.
+        // Explicit expressions can warm their ranking before checkout, but
+        // a bare word could still denote a different saved query.
+        if let LineSubject::Query(text) = &given
+            && !polylogue_model::annotation::policy::valid_saved_name(text.trim())
+        {
+            crate::daemon::query::prefetch_ranking(call, text);
+        }
+        return Ok((
+            Selection {
+                given,
+                query: None,
+                resolved: None,
+                retained: None,
+            },
+            None,
+        ));
+    }
     let durable = !rows.dry_run && rows.access() > ToolAccess::Read;
     let intended = UserWrite::ResolveLine {
         request: serde_json::to_value(repeated(rows, call)?).map_err(Failure::internal)?,
@@ -836,13 +906,20 @@ fn resolve(
 /// The resolved rows as the answer states them.
 fn summary(selection: &Selection) -> Option<ResolvedRows> {
     let resolved = selection.resolved.as_ref()?;
-    Some(ResolvedRows {
-        query: selection.query.clone(),
+    let mut result = named_rows(resolved);
+    result.query = selection.query.clone();
+    result.named = !matches!(selection.given, LineSubject::Query(_));
+    Some(result)
+}
+
+fn named_rows(resolved: &[Reference]) -> ResolvedRows {
+    ResolvedRows {
+        query: None,
         count: resolved.len() as u64,
-        named: !matches!(selection.given, LineSubject::Query(_)),
+        named: true,
         first: resolved.iter().take(20).map(ToString::to_string).collect(),
         population: None,
-    })
+    }
 }
 
 /// A requested full population is auxiliary data on the same line response.
@@ -946,6 +1023,7 @@ fn execute_steps(
     let mut envelope = Envelope::default();
     let mut outcome = Outcome::Empty(());
 
+    let mut resolved = summary(selection);
     let mut after_write = None;
     for (index, step) in steps.into_iter().enumerate() {
         let verb = step.verb();
@@ -995,7 +1073,11 @@ fn execute_steps(
                     answer,
                     undo,
                     position,
+                    named,
                 } = done;
+                if let Some(named) = named {
+                    resolved = Some(named);
+                }
                 after_write = match (after_write, position) {
                     (Some(before), Some(now)) => Some(before.latest(now)),
                     (before, now) => before.or(now),
@@ -1052,7 +1134,7 @@ fn execute_steps(
     }
     Ok(Answer {
         outcome: outcome.map(|()| StepsAnswer {
-            resolved: summary(selection),
+            resolved,
             steps: reports,
         }),
         envelope,

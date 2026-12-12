@@ -187,28 +187,92 @@ fn live_sessions_and_open_beads_come_from_the_held_facts() {
 
 #[test]
 fn titles_and_membership_use_the_same_pinned_read() {
+    use polylogue_model::annotation::{AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink};
+
     let mut f = WriterArchive::new();
     session(&mut f, "test:first", "/work/proj", None, NOW - 2_000);
-    let pool = f.reads().unwrap();
+    // Isolate the authored commit. The normal index follower also advances
+    // the index counter when it records an authored watermark.
+    f.writer.stop();
+    let writer =
+        crate::archive::writer::ArchiveWriter::start(&f.archive, Default::default()).unwrap();
+    let pool = crate::ReadPool::with_budget(&f.archive, 1, 128 << 20).unwrap();
     let held = pool.reader().unwrap();
     let dirs = vec!["/work/proj".to_owned()];
     let before = held.sessions_under(&dirs, None, None).unwrap();
-    f.note("title", None, Some("New title"), "session:test:first");
+    let position = held.read_position().unwrap();
+    assert_eq!(ids(before.clone()), ["test:first"]);
+    assert_ne!(before[0].session.title.as_deref(), Some("New title"));
+    writer
+        .user(crate::fixture::authored::operator_request(
+            "retitle".into(),
+            polylogue_model::user::UserWrite::Assert {
+                annotations: vec![NewAnnotation {
+                    kind: AnnotationKind::Title,
+                    key: None,
+                    value: Some(serde_json::json!("New title")),
+                    valid_until: None,
+                    links: vec![NewAnnotationLink {
+                        role: LinkRole::About,
+                        reference: polylogue_model::Reference::Session(
+                            before[0].session.id.clone(),
+                        ),
+                    }],
+                }],
+            },
+        ))
+        .unwrap();
     assert_eq!(held.sessions_under(&dirs, None, None).unwrap(), before);
-    let pool2 = f.reads().unwrap();
-    let reader = pool2.reader().unwrap();
-    assert_eq!(
-        reader.sessions_under(&dirs, None, None).unwrap()[0]
+    assert_eq!(held.read_position().unwrap(), position);
+    held.restart().unwrap();
+    let current = held.read_position().unwrap();
+    assert_eq!(current.index_instance, position.index_instance);
+    assert_eq!(current.index, position.index);
+    assert!(current.authored > position.authored);
+    let mut expected = before;
+    expected[0].session.title = Some("New title".into());
+    assert_eq!(held.sessions_under(&dirs, None, None).unwrap(), expected);
+}
+
+#[test]
+fn directory_counts_are_unknown_until_the_pinned_summary_is_current() {
+    let mut f = WriterArchive::new();
+    let id = "test:first";
+    session(&mut f, id, "/work", None, NOW);
+    let pool = crate::ReadPool::with_budget(&f.archive, 1, 128 << 20).unwrap();
+    let reader = pool.reader().unwrap();
+    let messages = || {
+        reader
+            .sessions_under(&["/work".into()], None, None)
+            .unwrap()[0]
             .session
-            .title
-            .as_deref(),
-        Some("New title")
+            .messages
+    };
+    assert_eq!(messages(), Some(1));
+    let pause = f.writer.sender().pause_summary_for_test();
+    let mut updated = Session::new(SessionId::parse(id).unwrap(), SessionKind::Main);
+    updated.offer_cwd("/work");
+    f.write_from_underived(
+        "input-first",
+        updated,
+        vec![message_in(
+            id,
+            "test:first:second",
+            Role::Assistant,
+            NOW + 1,
+            vec![Block::Text {
+                text: "reply".into(),
+            }],
+        )],
     );
-    assert_eq!(
-        held.read_position().unwrap().index,
-        reader.read_position().unwrap().index
-    );
-    assert!(held.read_position().unwrap().authored < reader.read_position().unwrap().authored);
+    assert_eq!(messages(), Some(1));
+    reader.restart().unwrap();
+    assert_eq!(messages(), None);
+    pause.release();
+    f.writer.summarize().unwrap();
+    assert_eq!(messages(), None);
+    reader.restart().unwrap();
+    assert_eq!(messages(), Some(2));
 }
 
 #[test]

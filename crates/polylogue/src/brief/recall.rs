@@ -445,7 +445,7 @@ fn render(entry: &Entry, shown: Shown, words: usize, zone: &jiff::tz::TimeZone) 
         );
     }
     out.push('\n');
-    (out, whole)
+    (polylogue_render::terminal::escape(&out), whole)
 }
 
 /// The fitted text of a recall brief's entries, the references it shows in

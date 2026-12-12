@@ -8,6 +8,7 @@ use crate::commands::ToolAccess;
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
 use crate::daemon::service::handlers::{prepare_context, selected_context};
+use crate::daemon::service::line;
 use crate::protocol::line::StepAnswer;
 use crate::protocol::steps::BriefStep;
 use command_surface::TokenBudget;
@@ -74,8 +75,8 @@ impl Verb for Brief {
                 "brief mentions and a separate selection cannot be combined",
             ));
         }
-        let form = form(selection);
-        let answer = if matches!(form, Form::Directory) && step.mentions.is_empty() {
+        let mut resolved = None;
+        let answer = if matches!(selection.given, LineSubject::None) && step.mentions.is_empty() {
             let cwd = call.directory(step.cwd.as_deref())?;
             prepare_context(
                 &call,
@@ -111,6 +112,13 @@ impl Verb for Brief {
                         mentioned_sessions(step.mentions, reader, context)?;
                     return named(sessions, unresolved, None);
                 }
+                let form = if selection.resolved.is_some() || selection.query.is_some() {
+                    form(selection)
+                } else {
+                    let (subject, rows) = line::brief_subject(&selection.given, reader)?;
+                    resolved = rows;
+                    subject_form(&subject)
+                };
                 match form {
                     Form::Session(session) => named(vec![session], Vec::new(), None),
                     Form::SessionWord(text) => {
@@ -168,9 +176,9 @@ impl Verb for Brief {
                 }
             })?
         };
-        Ok(answer
-            .map(|reply| StepAnswer::Brief(Box::new(reply)))
-            .into())
+        let mut done = StepDone::from(answer.map(|reply| StepAnswer::Brief(Box::new(reply))));
+        done.named = resolved;
+        Ok(done)
     }
     fn would(_: &BriefStep, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
         Ok(match form(selection) {
@@ -279,6 +287,8 @@ fn session_request(
     }
     let mut seen = std::collections::HashSet::new();
     sessions.retain(|session| seen.insert(session.clone()));
+    #[cfg(test)]
+    polylogue_store::fault::check("brief.selected", &reader.read_position()?.to_string())?;
     Ok(BriefRequest::Sessions {
         sessions,
         for_session,
@@ -347,7 +357,11 @@ fn form(selection: &Selection) -> Form {
     if let (LineSubject::Query(_), Some(references)) = (&selection.given, &selection.resolved) {
         return reference_form(references);
     }
-    match &selection.given {
+    subject_form(&selection.given)
+}
+
+fn subject_form(subject: &LineSubject) -> Form {
+    match subject {
         LineSubject::None => Form::Directory,
         LineSubject::Reference(Reference::Session(session)) => Form::Session(session.clone()),
         LineSubject::Query(text) => {

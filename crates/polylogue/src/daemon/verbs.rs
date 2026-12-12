@@ -163,6 +163,8 @@ pub(crate) enum RowRule {
 /// how complete it is) and the lines that take its writes back.
 pub(crate) struct StepDone {
     pub answer: Answer<StepAnswer>,
+    /// A standalone step may resolve named references on its own pinned read.
+    pub named: Option<crate::protocol::line::ResolvedRows>,
     pub undo: Vec<String>,
     pub position: Option<polylogue_store::archive::writer::Position>,
 }
@@ -196,6 +198,7 @@ impl From<Answer<StepAnswer>> for StepDone {
     fn from(answer: Answer<StepAnswer>) -> Self {
         Self {
             answer,
+            named: None,
             undo: Vec::new(),
             position: None,
         }

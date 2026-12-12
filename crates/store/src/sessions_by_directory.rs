@@ -18,8 +18,7 @@ pub struct NearbySession {
     pub title: Option<String>,
     pub started: Option<Timestamp>,
     pub last_activity: Option<Timestamp>,
-    /// Its shown messages as the derive step last counted them; unknown
-    /// until the derive step has counted them.
+    /// Its shown messages, unknown while the count is pending or obsolete.
     pub messages: Option<u64>,
     pub cwd: Option<String>,
 }
@@ -120,8 +119,9 @@ const ORDER: &str = "last_active_at DESC, origin, id";
 
 fn columns() -> String {
     format!(
-        "s.id, {}, s.started_at, s.last_active_at, s.message_count, s.cwd, s.live_facts",
-        crate::session_sql::display_title("s")
+        "s.id, {}, s.started_at, s.last_active_at, {}, s.cwd, s.live_facts",
+        crate::session_sql::display_title("s"),
+        crate::session_sql::current_count("s", "message_count")
     )
 }
 
