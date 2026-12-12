@@ -249,8 +249,7 @@ impl Paths {
     }
     /// Pending inputs remain under the same path key even while the daemon is stopped.
     fn archive_state_home(&self, archive: &Path) -> PathBuf {
-        let archive = polylogue_store::Archive::resolved_root(archive);
-        let key = blake3::hash(archive.as_os_str().as_encoded_bytes());
+        let key = crate::runtime_dir::archive_key(archive);
         self.state
             .join("polylogue-archives/by-path")
             .join(key.to_hex().as_str())
@@ -568,7 +567,7 @@ impl Client {
             .as_ref()
             .map(|path| absolute(path.clone(), &cwd))
             .or_else(|| {
-                let resolved = polylogue_store::Archive::resolved_root;
+                let resolved = polylogue_store::paths::HomePaths::resolved_root;
                 // A deployment's capture state follows the archive it names.
                 if archive != deployed_archive && resolved(&archive) != resolved(&deployed_archive)
                 {
