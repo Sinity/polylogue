@@ -44,12 +44,12 @@ fn read_to_bundle_import_round_trip_preserves_structured_values_and_unknown_tool
             assert_eq!(messages.len(), 1);
             let encoded = serde_json::to_value(&messages[0]).unwrap();
             assert_eq!(encoded["blocks"][0]["input"], input);
+            let restore = directory.join("restore");
             let restored = crate::Fixture::new(
-                &directory.join("restored"),
-                &directory.join("empty-home"),
-                &directory.join("restore-config"),
-            )
-            .with_own_state();
+                &restore.join("archive"),
+                &restore.join("home"),
+                &restore.join("config"),
+            );
             let _restored = start_daemon(&restored);
             let imported = cli(
                 &restored,

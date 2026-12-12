@@ -271,6 +271,7 @@ fn paths(root: &Path) -> Paths {
         home: root.into(),
         config: root.join("config"),
         data: root.join("data"),
+        state: root.join("state"),
         cache: root.join("cache"),
         runtime: root.join("runtime"),
     }

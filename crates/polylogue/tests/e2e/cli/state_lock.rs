@@ -1,15 +1,22 @@
 //! The state directory's lock between daemons of different archives
 //! (docs/installing.md, several archives on one machine).
 use super::{serving, start_daemon};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Two archives in one sandbox: one home, one configuration, one state
 /// directory.
 fn two_archives(dir: &Path) -> (crate::Fixture, crate::Fixture) {
     let (home, config) = (dir.join("home"), dir.join("config"));
+    let default = crate::Fixture::new(&dir.join("live"), &home, &config);
+    default
+        .sandbox()
+        .write_deployment(default.archive())
+        .unwrap();
     (
-        crate::Fixture::new(&dir.join("live"), &home, &config),
+        default,
         crate::Fixture::new(&dir.join("scratch"), &home, &config),
     )
 }
@@ -47,6 +54,80 @@ fn spool_files(root: &Path) -> Vec<PathBuf> {
     found
 }
 
+fn hook(mut command: Command, session: &str) {
+    let mut child = command
+        .args([
+            "internal",
+            "hook",
+            "UserPromptSubmit",
+            "--harness",
+            "claude-code",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let payload = serde_json::json!({"session_id": session, "prompt": "Record a neutral fixture."});
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+fn capture(mut command: Command) -> u64 {
+    let output = command
+        .args(["--json", "daemon", "--until-idle"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    report["work"]["inputs_changed"].as_u64().unwrap()
+}
+
+#[test]
+fn alternate_archive_leaves_the_stopped_default_archives_pending_hook_for_its_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let (default, alternate) = two_archives(dir.path());
+    let mut bare = Command::new(crate::BIN);
+    default.environment(&mut bare);
+    hook(bare, "pending-default-hook");
+
+    // The default daemon has never run. Its spool is real and still pending.
+    let files = spool_files(&state(&default).join("polylogue/hooks"));
+    let [file] = files.as_slice() else {
+        panic!("expected one pending hook file: {files:?}");
+    };
+    let bytes = std::fs::read(file).unwrap();
+    assert!(!default.archive().exists());
+    assert_eq!(
+        capture(alternate.command()),
+        0,
+        "admitted the default archive's pending hook"
+    );
+    assert_eq!(std::fs::read(file).unwrap(), bytes);
+    assert!(!default.archive().exists());
+
+    hook(alternate.command(), "pending-alternate-hook");
+    assert_eq!(
+        capture(alternate.command()),
+        1,
+        "alternate hook did not reach its archive"
+    );
+    let mut bare = Command::new(crate::BIN);
+    default.environment(&mut bare);
+    assert_eq!(
+        capture(bare),
+        1,
+        "the default archive did not capture its own pending hook"
+    );
+}
+
 #[test]
 fn another_archives_daemon_is_refused_the_held_state_directory_and_starts_with_its_own_state_home()
 {
@@ -55,7 +136,13 @@ fn another_archives_daemon_is_refused_the_held_state_directory_and_starts_with_i
     let _live = start_daemon(&live);
     assert_eq!(holder(&state(&live)), live.archive().display().to_string());
 
-    let refused = scratch.command().arg("daemon").output().unwrap();
+    let refused = scratch
+        .command()
+        .arg("--state-home")
+        .arg(state(&live))
+        .arg("daemon")
+        .output()
+        .unwrap();
     assert_eq!(refused.status.code(), Some(1), "{refused:?}");
     let message = format!(
         "{}: the daemon of {} reads its sources from this state directory; start this daemon with --state-home set to a directory of its own, or with --no-sources",
@@ -88,7 +175,9 @@ fn a_killed_holder_leaves_the_state_directory_free() {
     killed.0.wait().unwrap();
     // The lock file stays, naming the dead holder; its lock went with it.
     assert_eq!(holder(&state(&live)), live.archive().display().to_string());
-    let _scratch = serving(scratch.command(), &[]);
+    let mut command = scratch.command();
+    command.arg("--state-home").arg(state(&live));
+    let _scratch = serving(command, &[]);
     assert_eq!(
         holder(&state(&live)),
         scratch.archive().display().to_string()
@@ -113,7 +202,9 @@ fn a_daemon_without_sources_takes_no_lock_and_writes_nothing_into_the_spool() {
     )
     .unwrap();
 
-    let _scratch = serving(scratch.command(), &["--no-sources"]);
+    let mut command = scratch.command();
+    command.arg("--state-home").arg(state(&live));
+    let _scratch = serving(command, &["--no-sources"]);
     // The writers sample every second; three seconds see several passes.
     let until = Instant::now() + Duration::from_secs(3);
     while Instant::now() < until {

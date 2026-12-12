@@ -106,7 +106,6 @@ fn environment(base: &Path, root: &Path) -> process::Fixture {
         &base.join(format!("home-{name}")),
         &base.join("config"),
     )
-    .with_own_state()
 }
 
 /// Keeps the rows of a query through the daemon, as `QUERY save` does,

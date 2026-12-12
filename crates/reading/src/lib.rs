@@ -7,7 +7,7 @@ pub use error::Error;
 use operation::Context;
 use polylogue_model::Reason;
 use polylogue_model::bundle::ReadSnapshot;
-use polylogue_model::{MessageId, missing::Missing, read::*};
+use polylogue_model::{MessageId, Reference, missing::Missing, read::*};
 use polylogue_render::pager::{PageBuilder, PageError, PagerPush};
 use polylogue_store::{Reader, WriterSender, selection::NearFn};
 use polylogue_store::{selection::PreparedSelection, writer::HistorySlot};
@@ -66,6 +66,30 @@ pub struct ReadRequest {
     pub alternates: Vec<String>,
 }
 impl ReadRequest {
+    /// A result address selects its stored rows. Only the name can move,
+    /// and the plan already resolved it on the reader that visits those rows.
+    fn pinned_result(&self, selected: &rows::Rows<'_>) -> Option<ReadRequest> {
+        let [Reference::Result { id, row }] = self.references.as_deref()? else {
+            return None;
+        };
+        let rows::Rows::Selection(selection) = selected else {
+            return None;
+        };
+        let id = selection.plan().bindings().saved_result_names.get(id)?;
+        let reference = Reference::Result {
+            id: id.clone(),
+            row: *row,
+        };
+        let mut pinned = self.clone();
+        pinned.target = reference.to_string();
+        pinned.references = Some(vec![reference]);
+        Some(pinned)
+    }
+
+    fn row_digest(&self) -> String {
+        options_digest(&(&self.options, self.format, &self.references))
+    }
+
     /// The first page of `target` read with `options`, as JSON; `--from
     /// seen` starts where this reader stopped.
     pub fn new(target: impl Into<String>, options: ReadOptions) -> Self {
@@ -292,7 +316,6 @@ struct ResolvedRead {
     budget: Option<PageBudget>,
     target: String,
     references: Option<Vec<polylogue_model::Reference>>,
-    digest: String,
 }
 
 fn reading(request: &ReadRequest) -> Result<(ResolvedRead, Option<&str>), Error> {
@@ -317,7 +340,6 @@ fn reading(request: &ReadRequest) -> Result<(ResolvedRead, Option<&str>), Error>
     }
     Ok((
         ResolvedRead {
-            digest: options_digest(&(options, format, &request.references)),
             references: request.references.clone(),
             options: options.clone(),
             alternates: request.alternates.clone(),
@@ -338,6 +360,21 @@ struct CompiledTarget<'a> {
     history: Option<&'a saved_query::SavedQuery>,
 }
 
+impl CompiledTarget<'_> {
+    fn page_version(&self) -> Result<polylogue_model::BlobHash, Error> {
+        // History already includes the bound query ID. Other queries over
+        // kept rows must witness their result bindings even if the new
+        // population has exactly the same row keys as the old one.
+        if let Some(history) = self.history {
+            return history.version();
+        }
+        if self.selection.plan().bindings().saved_results.is_empty() {
+            return Ok(PageCursor::version(&[]));
+        }
+        Ok(polylogue_model::BlobHash(self.selection.query_id().0))
+    }
+}
+
 fn prepared<T>(
     reader: &Reader<'_>,
     services: &impl ReadServices,
@@ -352,7 +389,10 @@ fn prepared<T>(
 ) -> Result<T, Error> {
     services.compiled(reader, operation, &reading.target, |compile| {
         polylogue_store::read::limit::ReadLimit::set_stage("read preparation");
-        let mut selection = match &reading.references {
+        let mut selection = match reading.references.as_deref() {
+            Some([reference @ Reference::Result { .. }]) => {
+                reader.prepare_query_selection(&reference.selection_text(), &compile.options)?
+            }
             Some(references) => {
                 reader.prepare_fixed_selection(&reading.target, references, &compile.options)?
             }
@@ -938,10 +978,7 @@ pub fn page(
                             ReadFraming::Query {
                                 query_id: compiled.selection.query_id(),
                             },
-                            compiled.history.map_or_else(
-                                || Ok(PageCursor::version(&[])),
-                                |history| history.version(),
-                            )?,
+                            compiled.page_version()?,
                             near,
                             None,
                             ReadFooter::default(),
@@ -996,19 +1033,18 @@ fn rows_page(
     mut footer: ReadFooter,
 ) -> Result<ReadPage, Error> {
     let key = cursor_seal(reader)?;
+    let digest = request.row_digest();
     let opened = request
         .cursor
         .as_deref()
         .map(|text| {
             let opened = PageCursor::open(text, &key).map_err(cursor_failure)?;
             opened
-                .check(&reading.target, &reading.digest)
+                .check(&reading.target, &digest)
                 .map_err(cursor_failure)?;
-            if (matches!(selected, rows::Rows::Object(..)) || selected.history().is_some())
-                && opened.rewritten(&versions)
-            {
+            if opened.rewritten(&versions) {
                 return Err(Error::stale_cursor(
-                    "the stored record changed since this page was issued",
+                    "the stored record or result binding changed since this page was issued",
                 ));
             }
             if opened.direction == ReadDirection::Past {
@@ -1127,14 +1163,19 @@ fn rows_page(
     let first_row = backwards
         .then(|| pager.first_position().map(|place| place.selection.row))
         .flatten();
+    let pinned = request.pinned_result(selected);
+    let (request, target, digest) = match &pinned {
+        Some(exact) => (exact, &exact.target, exact.row_digest()),
+        None => (request, &reading.target, digest),
+    };
     let continue_at = |place: &ItemPlace, direction| -> Result<ReadyCall, PageError> {
         let row = keys.keys.get(&place.selection.row).cloned();
         let mut place = *place;
         place.selection.row = 0;
         let cursor = PageCursor {
             session_read: None,
-            target: reading.target.clone(),
-            digest: reading.digest.clone(),
+            target: target.clone(),
+            digest: digest.clone(),
             alternates: reading.alternates.clone(),
             versions,
             position: PagePosition::Record {

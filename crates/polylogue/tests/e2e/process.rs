@@ -5,8 +5,6 @@ pub(crate) struct Fixture {
     archive: std::path::PathBuf,
     /// `XDG_RUNTIME_DIR` for every process, in place of the sandbox's.
     runtime: Option<std::path::PathBuf>,
-    /// `XDG_STATE_HOME` for every process, in place of the sandbox's.
-    state: Option<std::path::PathBuf>,
 }
 /// The programs a fixture's processes may run by name: what the daemon runs
 /// for itself, and what the tests' own shell lines and stand-in harness
@@ -65,7 +63,6 @@ impl Fixture {
             sandbox: polylogue_sandbox::Sandbox::with_home(root, home, config).unwrap(),
             archive: archive.into(),
             runtime: None,
-            state: None,
         }
     }
     /// Every process of this fixture, the daemon and its clients alike,
@@ -73,17 +70,6 @@ impl Fixture {
     pub(crate) fn with_runtime(mut self, runtime: std::path::PathBuf) -> Self {
         std::fs::create_dir_all(&runtime).unwrap();
         self.runtime = Some(runtime);
-        self
-    }
-    /// A state directory beside the archive, for a second archive's daemon
-    /// in a sandbox whose state directory another daemon reads
-    /// (docs/installing.md, several archives on one machine).
-    pub(crate) fn with_own_state(mut self) -> Self {
-        let mut name = self.archive.file_name().unwrap_or_default().to_os_string();
-        name.push(".state");
-        let state = self.archive.with_file_name(name);
-        std::fs::create_dir_all(&state).unwrap();
-        self.state = Some(state);
         self
     }
     fn runtime(&self) -> std::path::PathBuf {
@@ -119,9 +105,6 @@ impl Fixture {
             // A terminal read pages through $PAGER; no one reads these pages.
             .env("PAGER", "cat")
             .env("XDG_RUNTIME_DIR", self.runtime());
-        if let Some(state) = &self.state {
-            command.env("XDG_STATE_HOME", state);
-        }
     }
     pub(crate) fn command(&self) -> std::process::Command {
         let mut command = std::process::Command::new(crate::BIN);

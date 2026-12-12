@@ -104,7 +104,7 @@ pub struct Host {
     pub socket: Option<String>,
     /// The agent's working directory
     pub cwd: Option<String>,
-    /// The hook spool its status lines go to
+    /// The daemon's hook spool, when it captures sources
     pub spool: Option<String>,
     /// The session ID to start the agent with, where the harness takes one
     pub session_id: Option<String>,

@@ -1,6 +1,6 @@
 //! The state directory's lock (docs/installing.md, several archives on one
 //! machine). A daemon that reads sources takes the spools under its state
-//! directory (`$XDG_STATE_HOME/polylogue`) into its archive, and its
+//! directory into its archive, and its
 //! collectors keep their tokens and progress there, so one daemon reads
 //! them at a time. The lock file records the holder's pid and archive, so a
 //! refused start names the archive that holds the directory.

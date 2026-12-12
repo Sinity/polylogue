@@ -1013,13 +1013,12 @@ pub fn host(
             .map(str::to_owned)
             .map(std::path::PathBuf::from)
     };
-    let (Some(socket), Some(cwd), Some(spool)) = (path("socket"), path("cwd"), path("spool"))
-    else {
+    let (Some(socket), Some(cwd)) = (path("socket"), path("cwd")) else {
         return fail(
             output,
             json,
             polylogue_model::Code::BadRequest,
-            "host takes --socket, --cwd and --spool",
+            "host requires --socket and --cwd",
         );
     };
     let config = crate::hosting::HostConfig {
@@ -1028,7 +1027,7 @@ pub fn host(
         argv,
         cwd,
         socket,
-        spool,
+        spool: path("spool"),
         session_id,
     };
     match crate::hosting::serve(&config) {
