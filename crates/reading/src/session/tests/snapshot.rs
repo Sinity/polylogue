@@ -104,7 +104,7 @@ fn snapshot_read_bounds_repeatedly_invalidated_composition() {
         .unwrap();
     let result = read(&pool, "session:claude-code:child", None);
     assert_eq!(
-        result.err().expect("churn ends the read").code(),
+        result.expect_err("churn ends the read").code(),
         Code::NotYetAvailable
     );
     assert!(asked.load(std::sync::atomic::Ordering::Relaxed) < count);
@@ -255,8 +255,7 @@ fn snapshot_read_refuses_an_incoming_cursor_after_handoff() {
     assert!(cursor.is_some());
     assert_eq!(
         swap.read_during_swap(&pool, cursor, Ok(true))
-            .err()
-            .expect("the cursor belongs to the retired index")
+            .expect_err("the cursor belongs to the retired index")
             .code(),
         Code::StaleCursor
     );
