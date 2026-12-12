@@ -328,7 +328,7 @@ fn summaries(w: &WriterArchive) -> Json {
             "SELECT id, title, prompt_title, kind, started_at, last_active_at, message_count,
                     human_prompt_count, human_command_count, word_count, human_word_count,
                     model_word_count, thinking_count, compaction_count, tool_call_count,
-                    error_count, live_facts, live_last_at, has_transcript
+                    error_count, tool_error_counts, live_facts, live_last_at, has_transcript
              FROM session ORDER BY id",
         ),
         (
@@ -348,13 +348,7 @@ fn summaries(w: &WriterArchive) -> Json {
         (
             "values",
             "SELECT s.id, field, value, count FROM session_field_count v JOIN session s ON s.pk = v.session_pk
-             WHERE count > 0 ORDER BY s.id, field, value",
-        ),
-        (
-            "first_prompt",
-            "SELECT s.id, m.id AS message FROM session_first_prompt f
-             JOIN session s ON s.pk = f.session_pk LEFT JOIN message m ON m.pk = f.message_pk
-             ORDER BY s.id",
+             ORDER BY s.id, field, value",
         ),
         (
             "calls",

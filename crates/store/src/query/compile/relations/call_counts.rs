@@ -150,7 +150,7 @@ impl Compiler<'_> {
                  JOIN block b ON b.pk = t.call_block_pk JOIN message m ON m.pk = b.message_pk
                  WHERE NOT h.ready AND {failed}
                  GROUP BY h._session, t.tool",
-                current = crate::session_sql::current(s, "tool_failures"),
+                current = crate::session_sql::current(s, "counts"),
                 where_shown = and_all(&conditions),
                 failed = crate::session_sql::failed_calls("t", "m"),
             )

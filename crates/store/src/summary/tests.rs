@@ -20,15 +20,6 @@ fn a_shell_call_s_command_is_normalized_by_the_derive_step() {
 
 #[test]
 fn a_reopened_fold_reaches_a_renamed_command_in_its_saved_prefix() {
-    rename_command_and_fold(true);
-}
-
-#[test]
-fn changing_tool_failure_rules_does_not_hide_a_renamed_command() {
-    rename_command_and_fold(false);
-}
-
-fn rename_command_and_fold(interrupt: bool) {
     let mut w = WriterArchive::new();
     w.write("a", bash("a", 1, 1_000, "cargo test -p x", true, "ok"));
     w.writer.stop();
@@ -50,17 +41,6 @@ fn rename_command_and_fold(interrupt: bool) {
         )
         .unwrap();
     let versions = super::builtin_versions();
-    if !interrupt {
-        index
-            .execute_batch(
-                "UPDATE summary_state SET version='0' WHERE name='tool_failures';
-                 UPDATE meta SET value=json_set(value,'$.tool_failures','0') WHERE key='summary_versions';",
-            )
-            .unwrap();
-        assert_eq!(super::run(&mut index).unwrap(), 1);
-        assert_eq!(one(&w, tool_time), json!({"key": "cargo test", "ms": 1}));
-        return;
-    }
     super::mark_moved_versions(&mut index, &versions).unwrap();
     let interrupted = super::Pass::new(polylogue_model::Catalog::builtin(), &versions).run(
         &index,
@@ -366,23 +346,23 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
 }
 
 #[test]
-fn backfilling_tool_failures_leaves_the_ordered_summaries_current() {
+fn changing_the_counts_rule_republishes_total_and_per_tool_errors() {
     let mut w = WriterArchive::new();
     w.write("a", bash("a", 1, 1_000, "exit 1", false, "failed"));
-    let counts = one(&w, "SELECT tool_error_counts FROM session");
-    assert_ne!(counts, json!({"tool_error_counts": null}));
+    let query = "SELECT error_count, tool_error_counts FROM session";
+    let expected = json!({"error_count": 1, "tool_error_counts": "[[\"Bash\",1]]"});
+    assert_eq!(one(&w, query), expected);
     w.writer.stop();
     let mut index = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
-    index.execute_batch(
-        "UPDATE meta SET value=json_remove(value,'$.tool_failures') WHERE key='summary_versions';
-         DELETE FROM summary_state WHERE name='tool_failures';
-         UPDATE session SET tool_error_counts=NULL;
-         CREATE TRIGGER leave_ordered_states BEFORE UPDATE ON summary_state
-         WHEN old.name IN ('counts','transcript_lines')
-         BEGIN SELECT RAISE(ABORT, 'the ordered summaries must already be current'); END;",
-    ).unwrap();
+    index
+        .execute_batch(
+            "UPDATE meta SET value=json_set(value,'$.counts','2') WHERE key='summary_versions';
+         UPDATE summary_state SET version='2' WHERE name='counts';
+         UPDATE session SET error_count=0, tool_error_counts=NULL;",
+        )
+        .unwrap();
     assert_eq!(super::run(&mut index).unwrap(), 1);
-    assert_eq!(one(&w, "SELECT tool_error_counts FROM session"), counts);
+    assert_eq!(one(&w, query), expected);
 }
 
 #[test]

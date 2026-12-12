@@ -764,7 +764,7 @@ pub(crate) fn session_responses() -> String {
          ), leaders AS MATERIALIZED (
              SELECT value, count FROM session_field_count
              WHERE session_pk=?1
-               AND field='model' AND count>0 ORDER BY count DESC LIMIT 2
+               AND field='model' ORDER BY count DESC LIMIT 2
          )
          SELECT CASE WHEN {current} AND totals.empty_names=0
                           AND NOT (SELECT count(*)=2 AND min(count)=max(count) FROM leaders)

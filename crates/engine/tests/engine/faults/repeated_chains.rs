@@ -203,7 +203,6 @@ const WRITE_COUNTER_VALUES: &[(&str, &str)] = &[
     ("*", "commit_number"),
     ("session", "changed"),
     ("session", "summary_changed"),
-    ("session_first_prompt", "changed"),
 ];
 /// Values that follow the order of writes: local row keys whose references
 /// are resolved by [`natural_key`], and the state of a

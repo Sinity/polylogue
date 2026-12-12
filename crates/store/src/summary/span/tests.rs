@@ -86,7 +86,6 @@ fn rows(generated: &[Generated]) -> Vec<MessageRow> {
             let mut blocks = vec![BlockRow {
                 pk: (i as i64) * 10,
                 kind: "text".into(),
-                has_text: true,
                 layout: None,
             }];
             let calls = g
@@ -98,7 +97,6 @@ fn rows(generated: &[Generated]) -> Vec<MessageRow> {
                     blocks.push(BlockRow {
                         pk: block_pk,
                         kind: "tool_call".into(),
-                        has_text: false,
                         layout: None,
                     });
                     let result = c

@@ -50,7 +50,6 @@ pub(crate) mod session;
 pub(crate) mod span;
 mod title;
 mod tool_calls;
-mod tool_failures;
 pub(crate) mod values;
 
 pub(crate) use active_path::{is_marker as is_path_marker, read_elsewhere as path_read_elsewhere};
@@ -85,8 +84,6 @@ enum Kind {
     },
     /// An ordered summary ([`ordered`]), resumed from saved state.
     Ordered,
-    /// Reads the rows the unordered summaries marked, in no order.
-    AfterUnordered(fn(&Connection, i64, &mut Output) -> Result<()>),
     /// Computed from the ordered summaries and the session's records, every
     /// time the ordered summaries run.
     AfterOrdered(fn(&Connection, i64, &mut Output) -> Result<()>),
@@ -130,11 +127,6 @@ fn declared() -> impl Iterator<Item = (&'static str, Version)> {
         .chain(ROW_VALUES.iter().map(|row| (row.name, row.version)))
 }
 
-fn after_unordered(place: usize) -> bool {
-    ALL.get(place)
-        .is_some_and(|summary| matches!(summary.kind, Kind::AfterUnordered(_)))
-}
-
 fn name_of(place: usize) -> &'static str {
     declared().nth(place).expect("a declared place").0
 }
@@ -167,24 +159,19 @@ static ALL: std::sync::LazyLock<Vec<Summary>> = std::sync::LazyLock::new(|| {
         version: Version::Rules(version),
         kind: Kind::Ordered,
     });
-    [
-        lineage::SUMMARY,
-        duplicates::SUMMARY,
-        active_path::SUMMARY,
-        tool_failures::SUMMARY,
-    ]
-    .into_iter()
-    .chain(ordered)
-    .chain([
-        session::SUMMARY,
-        repository::SUMMARY,
-        Summary {
-            name: lines::NAME,
-            version: Version::Rules(lines::VERSION),
-            kind: Kind::Lines,
-        },
-    ])
-    .collect()
+    [lineage::SUMMARY, duplicates::SUMMARY, active_path::SUMMARY]
+        .into_iter()
+        .chain(ordered)
+        .chain([
+            session::SUMMARY,
+            repository::SUMMARY,
+            Summary {
+                name: lines::NAME,
+                version: Version::Rules(lines::VERSION),
+                kind: Kind::Lines,
+            },
+        ])
+        .collect()
 });
 
 /// What one session's summaries computed in one step: the rows the writer
@@ -201,8 +188,7 @@ pub(crate) struct Output {
     pub active_path_elsewhere: Option<Vec<active_path::ReadElsewhere>>,
     pub command_norm: Vec<(i64, Option<String>)>,
     pub cost: Vec<(i64, Option<i64>)>,
-    pub counts: Option<counts::Value>,
-    pub tool_failures: Option<Option<String>>,
+    pub counts: Option<counts::Projection>,
     pub inputs: Option<session::Spans>,
     pub span: Option<
         Box<(
@@ -748,12 +734,7 @@ impl<'a> Pass<'a> {
                         &mut output,
                     )?,
                     Some(Kind::Unordered { compute, .. }) => compute(snapshot, pk, &mut output)?,
-                    Some(
-                        Kind::Ordered
-                        | Kind::AfterUnordered(_)
-                        | Kind::AfterOrdered(_)
-                        | Kind::Lines,
-                    ) => continue,
+                    Some(Kind::Ordered | Kind::AfterOrdered(_) | Kind::Lines) => continue,
                 }
                 computed.push(i);
             }
@@ -921,17 +902,6 @@ impl<'a> Pass<'a> {
         let moved = |i: usize| stored.get(name_of(i)) != self.versions.get(name_of(i));
         let folds_moved = (0..ALL.len()).any(|i| matches!(ALL[i].kind, Kind::Ordered) && moved(i));
         let lines_moved = (0..ALL.len()).any(|i| matches!(ALL[i].kind, Kind::Lines) && moved(i));
-        // Row values participate too. A changed normalized command can
-        // invalidate an ordered checkpoint in the same upgrade as a
-        // change to the per-tool failure counts.
-        let mut changed = (0..ALL.len() + ROW_VALUES.len())
-            .filter(|&i| moved(i))
-            .peekable();
-        let after_unordered_only = pending.from == Key::past_every_row()
-            && !pending.lineage
-            && !pending.repo_lookup
-            && changed.peek().is_some()
-            && changed.all(after_unordered);
         let stale = (0..ALL.len() + ROW_VALUES.len())
             .filter(|&i| {
                 moved(i)
@@ -945,10 +915,7 @@ impl<'a> Pass<'a> {
                             cause: Cause::Lineage,
                             ..
                         }) => pending.lineage,
-                        Some(Kind::AfterUnordered(_)) => true,
-                        Some(Kind::Ordered | Kind::AfterOrdered(_) | Kind::Lines) => {
-                            !after_unordered_only
-                        }
+                        Some(Kind::Ordered | Kind::AfterOrdered(_) | Kind::Lines) => true,
                     }
             })
             .collect();
@@ -1029,21 +996,6 @@ impl Fold {
             return Ok(None);
         }
         let id = session_id(snapshot, pk)?;
-        if stale.iter().copied().all(after_unordered) {
-            let mut output = Output::default();
-            compute_after_unordered(snapshot, pk, &stale, &mut output)?;
-            return Ok(Some((
-                SessionWrite {
-                    pk,
-                    token,
-                    computed: stale,
-                    output,
-                    restart: None,
-                    folded: None,
-                },
-                0,
-            )));
-        }
         let doing =
             crate::activity::doing_on("folding session summaries and transcript", id.clone());
         let run = ordered::OrderedSummaryDriver {
@@ -1056,7 +1008,6 @@ impl Fold {
         let from_start = if run.after.is_start() { run.read } else { 0 };
         let mut output = run.output;
         output.lineage = lineage;
-        compute_after_unordered(snapshot, pk, &stale, &mut output)?;
         for summary in ALL.iter() {
             if let Kind::AfterOrdered(compute) = summary.kind {
                 compute(snapshot, pk, &mut output)?;
@@ -1095,20 +1046,6 @@ impl Fold {
             from_start,
         )))
     }
-}
-
-fn compute_after_unordered(
-    conn: &Connection,
-    pk: i64,
-    stale: &[usize],
-    output: &mut Output,
-) -> Result<()> {
-    for &i in stale {
-        if let Some(Kind::AfterUnordered(compute)) = ALL.get(i).map(|summary| summary.kind) {
-            compute(conn, pk, output)?;
-        }
-    }
-    Ok(())
 }
 
 fn finish_fold(
@@ -1171,7 +1108,6 @@ struct Progress {
 struct SummaryPending {
     from: Key,
     lineage: bool,
-    repo_lookup: bool,
 }
 
 /// What a session's summaries were computed from: the change counter of
@@ -1192,7 +1128,7 @@ impl Token {
     fn read(conn: &Connection, pk: i64) -> Result<Option<(Self, SummaryPending)>> {
         let pending = conn
             .prepare_cached(
-                "SELECT marked, from_order, lineage, repo_lookup FROM summary_pending WHERE session_pk = ?1",
+                "SELECT marked, from_order, lineage FROM summary_pending WHERE session_pk = ?1",
             )?
             .query_row([pk], |r| {
                 Ok((
@@ -1200,7 +1136,6 @@ impl Token {
                     SummaryPending {
                         from: Key(r.get(1)?),
                         lineage: r.get(2)?,
-                        repo_lookup: r.get(3)?,
                     },
                 ))
             })
@@ -1337,7 +1272,7 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
             Some(counter) => counter,
             None => *commit.insert(crate::archive::bump_counter(tx)?),
         };
-        apply_output(tx, session.pk, &session.output, counter)?;
+        apply_output(tx, session.pk, &session.output)?;
         if let Some(restart) = &session.restart {
             // A retry still has to reach these rows once their marks are stored.
             tx.prepare_cached(
@@ -1374,7 +1309,7 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
 }
 
 /// Writes one session's outputs.
-fn apply_output(tx: &Connection, pk: i64, output: &Output, counter: i64) -> Result<()> {
+fn apply_output(tx: &Connection, pk: i64, output: &Output) -> Result<()> {
     if let Some(value) = &output.lineage {
         lineage::apply(tx, pk, value)?;
     }
@@ -1390,14 +1325,11 @@ fn apply_output(tx: &Connection, pk: i64, output: &Output, counter: i64) -> Resu
     if let Some(value) = &output.counts {
         counts::apply(tx, pk, value)?;
     }
-    if let Some(value) = &output.tool_failures {
-        tool_failures::apply(tx, pk, value.as_deref())?;
-    }
     if let Some(span) = &output.span {
         crate::measure::time::write(tx, pk, &span.0, &span.1)?;
     }
     if let Some(value) = &output.values {
-        values::apply(tx, pk, value, counter)?;
+        values::apply(tx, pk, value)?;
     }
     if let Some(title) = &output.title {
         title::apply(tx, pk, title.as_deref())?;

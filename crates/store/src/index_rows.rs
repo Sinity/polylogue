@@ -151,9 +151,6 @@ fn table_query(conn: &Connection, table: &str) -> Result<String> {
         })
         .collect();
     let rows = match table {
-        // A value a session no longer has keeps a row with count 0 so Tab
-        // completion sees the removal; whether it ever showed follows arrival.
-        "session_field_count" => " WHERE t.count > 0",
         // Shapes an earlier parse of the chain counted, which one build of the
         // final parses does not have.
         "field_shape_parse" => " WHERE t.active = 1",

@@ -73,13 +73,13 @@ pub(crate) fn mark_sessions_under(tx: &Connection, path: &str) -> Result<()> {
     // moved as well, so a summary computed before this lookup was stored
     // is refused and computed again.
     tx.prepare_cached(
-        "INSERT INTO summary_pending(session_pk, from_order, repo_lookup)
-         SELECT pk, X'FF', 1 FROM session
+        "INSERT INTO summary_pending(session_pk, from_order)
+         SELECT pk, X'FF' FROM session
          WHERE cwd = ?1 OR (cwd >= ?1 || '/' AND cwd < ?1 || '0')
          UNION
-         SELECT s.pk, X'FF', 1 FROM summary_pending d JOIN session s ON s.pk = d.session_pk
+         SELECT s.pk, X'FF' FROM summary_pending d JOIN session s ON s.pk = d.session_pk
          WHERE s.cwd IS NULL
-         ON CONFLICT(session_pk) DO UPDATE SET repo_lookup = 1, marked = marked + 1",
+         ON CONFLICT(session_pk) DO UPDATE SET marked = marked + 1",
     )?
     .execute([path])?;
     Ok(())

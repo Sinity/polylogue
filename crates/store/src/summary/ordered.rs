@@ -236,7 +236,7 @@ pub(crate) struct MessageRow {
     /// Shown in the session's own population: not a duplicate, and not off
     /// the active path.
     pub own: bool,
-    /// Its blocks in order: key, kind and whether a text row holds its text.
+    /// Its blocks in order.
     pub blocks: Vec<BlockRow>,
     pub calls: Vec<CallRow>,
     /// The inputs whose parses state the message.
@@ -247,7 +247,6 @@ pub(crate) struct MessageRow {
 pub(crate) struct BlockRow {
     pub pk: i64,
     pub kind: String,
-    pub has_text: bool,
     pub(super) layout: Option<BlockFields>,
 }
 
@@ -299,6 +298,7 @@ pub(crate) struct EventRow {
 /// connection.
 pub(crate) struct Context<'c> {
     pub conn: &'c Connection,
+    pub session_pk: i64,
     reader: RefCell<crate::content::Reader>,
 }
 
@@ -593,6 +593,7 @@ impl OrderedSummaryDriver<'_> {
         };
         let cx = Context {
             conn: self.conn,
+            session_pk,
             reader: RefCell::default(),
         };
         let mut output = super::Output::default();
@@ -977,7 +978,7 @@ impl Rows {
     fn blocks(conn: &Connection, m: &mut MessageRow, layout: bool) -> Result<()> {
         static WITH_LAYOUT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
             format!(
-                "SELECT b.pk, b.kind, b.text_id IS NOT NULL, b.position, b.source_position, {}
+                "SELECT b.pk, b.kind, b.position, b.source_position, {}
              FROM block b {} WHERE b.message_pk = ?1 ORDER BY b.position",
                 crate::ordered_blocks::COLUMNS,
                 crate::ordered_blocks::TEXT_JOIN,
@@ -986,7 +987,7 @@ impl Rows {
         let sql = if layout {
             WITH_LAYOUT.as_str()
         } else {
-            "SELECT pk, kind, text_id IS NOT NULL FROM block WHERE message_pk = ?1 ORDER BY position"
+            "SELECT pk, kind FROM block WHERE message_pk = ?1 ORDER BY position"
         };
         m.blocks = conn
             .prepare_cached(sql)?
@@ -994,9 +995,8 @@ impl Rows {
                 Ok(BlockRow {
                     pk: r.get(0)?,
                     kind: r.get(1)?,
-                    has_text: r.get(2)?,
                     layout: if layout {
-                        Some(BlockFields::read(r, 3)?)
+                        Some(BlockFields::read(r, 2)?)
                     } else {
                         None
                     },

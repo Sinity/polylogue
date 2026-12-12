@@ -9,7 +9,7 @@
 use super::Output;
 use super::ordered::{Context, OrderedSummary, ResumeCheck, SessionRow};
 use crate::Result;
-use crate::session_sql::{counts_as_action, own_messages};
+use crate::session_sql::{counts_as_action, failed_calls, own_messages};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +30,12 @@ pub(crate) struct Value {
     pub errors: i64,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Projection {
+    value: Value,
+    tool_errors: Option<String>,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct State {
     value: Value,
@@ -44,8 +50,7 @@ pub(crate) struct State {
 impl OrderedSummary for Counts {
     type State = State;
     const NAME: &'static str = "counts";
-    // Older counts could be folded before the marks they read committed.
-    const VERSION: i64 = 2;
+    const VERSION: i64 = 3;
 
     fn step(
         state: &mut State,
@@ -88,7 +93,7 @@ impl OrderedSummary for Counts {
         Ok(ResumeCheck::Continue)
     }
 
-    fn end(state: &State, _: &Context<'_>, out: &mut Output) -> Result<()> {
+    fn end(state: &State, cx: &Context<'_>, out: &mut Output) -> Result<()> {
         let mut value = state.value.clone();
         let (calls, errors) = if state.script {
             state.calls
@@ -100,9 +105,30 @@ impl OrderedSummary for Counts {
         };
         value.tool_calls = calls;
         value.errors = errors;
-        out.counts = Some(value);
+        let tool_errors = if errors == 0 {
+            None
+        } else {
+            Some(tool_errors(cx.conn, cx.session_pk)?)
+        };
+        out.counts = Some(Projection { value, tool_errors });
         Ok(())
     }
+}
+
+/// Group errors in the supplying snapshot so per-tool counts do not enlarge
+/// the ordered checkpoints.
+fn tool_errors(conn: &Connection, pk: i64) -> Result<String> {
+    let population = failed_calls("t", "m");
+    let counts: Vec<(Option<String>, i64)> = conn
+        .prepare_cached(&format!(
+            "SELECT t.tool,count(*) FROM tool_call t
+             CROSS JOIN block b ON b.pk=t.call_block_pk
+             CROSS JOIN message m ON m.pk=b.message_pk
+             WHERE t.session_pk=?1 AND {population} GROUP BY t.tool ORDER BY t.tool"
+        ))?
+        .query_map([pk], |row| <(_, _)>::try_from(row))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(serde_json::to_string(&counts)?)
 }
 
 /// The counts computed from all the session's rows in SQL: what a read of a
@@ -172,11 +198,13 @@ pub(crate) fn read(conn: &Connection, pk: i64, current: bool) -> Result<Value> {
     )?)
 }
 
-pub(crate) fn apply(tx: &Connection, pk: i64, c: &Value) -> Result<()> {
+pub(super) fn apply(tx: &Connection, pk: i64, projection: &Projection) -> Result<()> {
+    let c = &projection.value;
     tx.prepare_cached(
         "UPDATE session SET message_count=?2,human_prompt_count=?3,human_command_count=?4,
              word_count=?5,human_word_count=?6,model_word_count=?7,thinking_count=?8,
-             compaction_count=?9,tool_call_count=?10,error_count=?11 WHERE pk=?1",
+             compaction_count=?9,tool_call_count=?10,error_count=?11,tool_error_counts=?12
+         WHERE pk=?1",
     )?
     .execute(params![
         pk,
@@ -189,7 +217,8 @@ pub(crate) fn apply(tx: &Connection, pk: i64, c: &Value) -> Result<()> {
         c.thinking_messages,
         c.compactions,
         c.tool_calls,
-        c.errors
+        c.errors,
+        projection.tool_errors.as_deref()
     ])?;
     Ok(())
 }

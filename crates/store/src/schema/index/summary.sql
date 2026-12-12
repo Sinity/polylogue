@@ -38,31 +38,20 @@ CREATE TABLE summary_pending (
   observed_at       INTEGER,                 -- max over the marking chains' catch_up_order.observed_at
   waiting_since     INTEGER,                 -- Unix ms; NULL when no chain of it is mid-parse
   from_order        BLOB NOT NULL,
-  repo_lookup       INTEGER NOT NULL DEFAULT 0,
   lineage           INTEGER NOT NULL DEFAULT 0,
   marked            INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE INDEX summary_pending_by_activity ON summary_pending(observed_at DESC, session_pk);
 
 -- How many of one session's rows have one value of one field (`model` of its
--- messages, `tool` of its calls); 0 keeps a removal visible to Tab completion.
+-- messages, `tool` of its calls).
 CREATE TABLE session_field_count (
   session_pk        INTEGER NOT NULL REFERENCES session(pk),
   field             TEXT NOT NULL,           -- model | tool
   value             TEXT NOT NULL,
-  count             INTEGER NOT NULL CHECK (count >= 0),
-  commit_number     INTEGER NOT NULL,        -- index commit that last changed count
+  count             INTEGER NOT NULL CHECK (count > 0),
   PRIMARY KEY (session_pk, field, value)
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX session_field_count_commit_number ON session_field_count(commit_number);
-
--- One session's first typed prompt with text.
-CREATE TABLE session_first_prompt (
-  session_pk        INTEGER PRIMARY KEY REFERENCES session(pk),
-  message_pk        INTEGER,
-  commit_number     INTEGER NOT NULL
-) STRICT;
-CREATE INDEX session_first_prompt_commit_number ON session_first_prompt(commit_number);
 
 -- One session's timing figures: clocks, tool time, gaps, how it ended.
 CREATE TABLE session_timing (

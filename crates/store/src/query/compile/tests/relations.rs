@@ -657,6 +657,150 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
     for (text, answer) in spellings.iter().zip(&expected) {
         assert_eq!(&rows(&fixture, text), answer, "{text}");
     }
+    // A settled session with an obsolete counts stamp also reads its calls.
+    writer
+        .execute_batch(
+            "DELETE FROM summary_pending;
+             UPDATE summary_state SET version='0' WHERE name='counts'
+             AND session_pk=(SELECT pk FROM session WHERE id='claude-code:named');",
+        )
+        .unwrap();
+    for (text, answer) in spellings.iter().zip(&expected) {
+        assert_eq!(&rows(&fixture, text), answer, "{text}");
+    }
+}
+
+#[test]
+fn failed_call_counts_follow_late_script_evidence_and_results() {
+    use crate::fixture::writer::event;
+    use polylogue_model::{MessageId, ToolAction, ToolOutcome};
+
+    let id = "claude-code:late";
+    let make_message = |name: &str, role, at, parent: Option<&str>, blocks| {
+        let mut message = message_in(id, name, role, at, blocks);
+        message.parent = parent.map(|id| MessageId::parse(id).unwrap());
+        message
+    };
+    let call = |id, name: Option<&str>, kind, script| {
+        let mut call = shell_block(id, "exit 1");
+        let Block::ToolCall {
+            tool,
+            action,
+            run_by_script,
+            ..
+        } = &mut call
+        else {
+            unreachable!()
+        };
+        *tool = name.map(str::to_owned);
+        *action = kind;
+        *run_by_script = script;
+        call
+    };
+    let failed = |id| result_block(id, ToolOutcome::Error { reason: None }, "failed");
+    let before = vec![
+        make_message(
+            "claude-code:calling",
+            Role::Assistant,
+            1,
+            None,
+            vec![
+                call("bash", Some("Bash"), ToolAction::Shell, false),
+                call("code", Some("Bash"), ToolAction::Code, false),
+                call("edit", Some("Edit"), ToolAction::Other, false),
+                call("unnamed", None, ToolAction::Other, false),
+                call("delayed", Some("Read"), ToolAction::Other, false),
+            ],
+        ),
+        make_message(
+            "claude-code:results",
+            Role::User,
+            2,
+            Some("claude-code:calling"),
+            ["bash", "code", "edit", "unnamed"].map(failed).to_vec(),
+        ),
+    ];
+    let off_path = make_message(
+        "claude-code:script",
+        Role::Assistant,
+        3,
+        Some("claude-code:calling"),
+        vec![call("script", Some("Bash"), ToolAction::Shell, true)],
+    );
+    let result = make_message(
+        "claude-code:delayed-result",
+        Role::User,
+        4,
+        Some("claude-code:results"),
+        vec![failed("delayed")],
+    );
+    let active = |time, leaf| event(id, "active_leaf", time, Some(leaf));
+    let assert_groups = |fixture: &WriterArchive, expected: Value| {
+        for query in [
+            "tool_calls where outcome:error | group by tool | count",
+            "tool_calls where outcome:error | group by tool | agg count()",
+        ] {
+            let actual = rows(fixture, query);
+            assert_eq!(actual.len(), expected.as_array().unwrap().len(), "{query}");
+            for group in expected.as_array().unwrap() {
+                assert!(actual.contains(group), "{query}: {actual:?}");
+            }
+        }
+    };
+    let projected = |fixture: &WriterArchive| {
+        fixture.rows("SELECT error_count, tool_error_counts FROM session")
+    };
+    let mut fixture = WriterArchive::new();
+    fixture.events = vec![active(2, "claude-code:results")];
+    fixture.write("late", before.clone());
+    assert_groups(
+        &fixture,
+        json!([{"tool":"Bash","count":2}, {"tool":"Edit","count":1}, {"tool":null,"count":1}]),
+    );
+    assert_eq!(
+        projected(&fixture),
+        [json!({"error_count":4,"tool_error_counts":"[[null,1],[\"Bash\",2],[\"Edit\",1]]"})]
+    );
+    fixture.write("late", vec![off_path.clone()]);
+    assert_eq!(
+        fixture.rows("SELECT on_active_path FROM message WHERE id='claude-code:script'"),
+        [json!({"on_active_path":0})]
+    );
+    assert_groups(
+        &fixture,
+        json!([{"tool":"Bash","count":1}, {"tool":"Edit","count":1}, {"tool":null,"count":1}]),
+    );
+    assert_eq!(
+        projected(&fixture),
+        [json!({"error_count":3,"tool_error_counts":"[[null,1],[\"Bash\",1],[\"Edit\",1]]"})]
+    );
+    assert_eq!(
+        rows(&fixture, "tool_calls where outcome:error | limit 2 | count"),
+        [json!({"count":2})]
+    );
+
+    fixture.restart();
+    fixture.events = vec![active(4, "claude-code:delayed-result")];
+    fixture.write("late", vec![result.clone()]);
+    let expected = json!([{"tool":"Bash","count":1},{"tool":"Edit","count":1},{"tool":"Read","count":1},{"tool":null,"count":1}]);
+    assert_groups(&fixture, expected.clone());
+    assert_eq!(
+        projected(&fixture),
+        [
+            json!({"error_count":4,"tool_error_counts":"[[null,1],[\"Bash\",1],[\"Edit\",1],[\"Read\",1]]"})
+        ]
+    );
+    let mut fresh = WriterArchive::new();
+    fresh.events = vec![
+        active(2, "claude-code:results"),
+        active(4, "claude-code:delayed-result"),
+    ];
+    fresh.write(
+        "late",
+        before.into_iter().chain([off_path, result]).collect(),
+    );
+    assert_groups(&fresh, expected);
+    assert_eq!(projected(&fresh), projected(&fixture));
 }
 
 #[test]
