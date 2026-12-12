@@ -457,15 +457,11 @@ fn a_codex_import_retry_reads_only_after_its_committed_checkpoint() {
 }
 
 #[test]
-fn file_of_declared_origin_without_parser_is_stored_by_import() {
+fn pi_session_import_recognizes_a_native_header_and_preserves_bytes() {
     let w = polylogue_testkit::ClaudeHome::new();
-    // Pi's own layout below its root; Pi has no parser yet.
-    let path = w
-        .dir
-        .path()
-        .join("staged/.pi/agent/sessions/2026/11/run.jsonl");
+    let path = w.dir.path().join("staged/run.jsonl");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let bytes = b"{\"type\":\"session\",\"id\":\"run\"}\n";
+    let bytes = b"\xEF\xBB\xBF\n{\"type\":\"session\",\"version\":3,\"id\":\"run\",\"timestamp\":\"2026-11-01T00:00:00Z\",\"cwd\":\"/example\"}";
     std::fs::write(&path, bytes).unwrap();
     let (mut engine, _lock) = engine(&w, 64);
     let report = engine.import(std::slice::from_ref(&path)).unwrap();
@@ -479,7 +475,7 @@ fn file_of_declared_origin_without_parser_is_stored_by_import() {
     };
     assert_eq!(
         (member.origin.as_deref(), member.class.as_str()),
-        (Some("pi"), "no parser yet")
+        (Some("pi"), "parsed")
     );
     assert_eq!(report.packages[0].assets, 0);
     let input = blake3::hash(bytes).to_hex();
@@ -497,6 +493,8 @@ fn file_of_declared_origin_without_parser_is_stored_by_import() {
             .unwrap(),
         bytes
     );
+    let id = polylogue_model::SessionId::parse("pi:run").unwrap();
+    assert_eq!(reader.session(&id).unwrap().unwrap().cwd, ["/example"]);
     drop(reader);
     assert_eq!(
         w.count("SELECT COUNT(*) AS n FROM inputs.input WHERE origin = 'pi'"),
@@ -517,6 +515,41 @@ fn file_of_declared_origin_without_parser_is_stored_by_import() {
 }
 
 #[test]
+fn pi_catch_up_parses_already_stored_bytes_without_the_original_path() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    let path = home.dir.path().join("absent.jsonl");
+    let bytes = br#"{"type":"session","version":3,"id":"pending","timestamp":"2026-11-01T00:00:00Z","cwd":"/example"}"#;
+    let input = blake3::hash(bytes).to_hex();
+    let id = polylogue_model::SessionId::parse("pi:pending").unwrap();
+    {
+        let (mut engine, _lock) = engine(&home, 1024);
+        let origin = polylogue_sources::origin::by_name("pi").unwrap();
+        let captured = StagedImport::stream(&engine.archive, bytes.as_slice()).unwrap();
+        let mut report = ImportReport::default();
+        assert!(
+            engine
+                .import_pending(&path, origin, captured, None, &mut report)
+                .unwrap()
+                .is_some()
+        );
+        let reader = engine.reads.reader().unwrap();
+        let stored = reader.latest_chain(input.as_ref()).unwrap().unwrap();
+        assert_eq!(stored.state, polylogue_model::chain::ChainState::Unparsed);
+        assert_eq!(stored.stored, bytes.len() as u64);
+        assert!(reader.session(&id).unwrap().is_none());
+    }
+    let (mut engine, _lock) = engine(&home, 1024);
+    let pass = engine.run_until_idle().unwrap();
+    assert!(pass.errors.is_empty(), "{pass:?}");
+    assert_eq!(pass.bytes_stored, 0);
+    assert!(!path.exists());
+    let reader = engine.reads.reader().unwrap();
+    assert_eq!(reader.session(&id).unwrap().unwrap().cwd, ["/example"]);
+    let stored = reader.latest_chain(input.as_ref()).unwrap().unwrap();
+    assert_eq!(stored.state.parsed_to(), bytes.len() as u64);
+}
+
+#[test]
 fn dry_run_classifies_members_and_stores_nothing() {
     let w = polylogue_testkit::ClaudeHome::new();
     let path = w
@@ -524,7 +557,7 @@ fn dry_run_classifies_members_and_stores_nothing() {
         .path()
         .join("staged/.pi/agent/sessions/2026/11/run.jsonl");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, b"{\"type\":\"session\"}\n").unwrap();
+    std::fs::write(&path, br#"{"type":"session","version":3,"id":"run","timestamp":"2026-11-01T00:00:00Z","cwd":"/example"}"#).unwrap();
     let unknown = w.dir.path().join("staged/notes.txt");
     std::fs::write(&unknown, b"plain text").unwrap();
     let (mut engine, _lock) = engine(&w, 64);
@@ -542,10 +575,7 @@ fn dry_run_classifies_members_and_stores_nothing() {
         .iter()
         .map(|member| (member.path.clone(), member.class.as_str()))
         .collect();
-    assert_eq!(
-        classes,
-        [(path, "no parser yet"), (unknown.clone(), "refused")]
-    );
+    assert_eq!(classes, [(path, "parsed"), (unknown.clone(), "refused")]);
     assert_eq!(report.refused.len(), 1);
     assert_eq!(report.refused[0].path, unknown);
     assert!(report.imported.is_empty() && report.already_stored.is_empty());

@@ -584,6 +584,25 @@ pub static COMMANDS: &[Command] = &[
         ..CLI
     },
     Command {
+        name: "assistant-event",
+        help: "Admit one versioned shell assistant event from standard input",
+        reason: "Give the first-party shell assistant a durable archive receipt",
+        run: client_local::<local::arguments::AssistantEvent>(local::assistant_event),
+        writes: true,
+        ..CLI
+    },
+    Command {
+        name: "internal assistant-event",
+        reason: "The first-party shell assistant records a model attempt event",
+        help: "Admit a local shell assistant event",
+        run: CommandRunner::Daemon(daemon::<H::AssistantEvent>()),
+        cli: Cli::Hidden,
+        writes: true,
+        tool: None,
+        latency: command_surface::LatencyClass::Write,
+        ..CLI
+    },
+    Command {
         name: "rebuild-index",
         help: "Build an index from stored inputs while the existing one serves, then install the replacement",
         reason: "Replace the installed index from the archive's originals while capture and reads continue",

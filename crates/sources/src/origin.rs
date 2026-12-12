@@ -28,6 +28,8 @@ pub enum Arrival {
     /// A spool Polylogue's own hook, process watcher or browser extension
     /// writes.
     Spool,
+    /// An in-process receiver admits original records directly to the archive.
+    Receiver,
 }
 
 /// What names an input, which decides whether a move, a recompression or a
@@ -462,9 +464,6 @@ pub struct OriginSpec {
     /// line by line or whole; `None` when the path is not one this origin
     /// parses.
     pub open: fn(&Path) -> Option<Parse>,
-    /// Whether a bare UUID the operator pastes can name one of this
-    /// origin's sessions.
-    pub bare_uuid_ids: bool,
     /// When the tool runs under a subscription quota: the limits it always
     /// has, whether or not a response reported them (others come with the
     /// parses its parser stores).
@@ -580,10 +579,11 @@ impl OriginSpec {
     /// parser, or it keeps plain bytes until it has one. Row dumps are made
     /// from a live database, never imported.
     pub fn importable(&self) -> bool {
-        self.support == Support::Parsed
-            || (self.support == Support::NoParser && !self.capture.is_row_dump())
-            || (self.support == Support::Kept
-                && matches!(self.import.alone, StandaloneRule::Structure(_)))
+        self.arrival != Arrival::Receiver
+            && (self.support == Support::Parsed
+                || (self.support == Support::NoParser && !self.capture.is_row_dump())
+                || (self.support == Support::Kept
+                    && matches!(self.import.alone, StandaloneRule::Structure(_))))
     }
 
     /// Whether this origin claims a file found at one of its locations: a
@@ -720,7 +720,6 @@ const LIVE: OriginSpec = OriginSpec {
     recognize_lines: None,
     recognize_shape: false,
     open: opens_nothing,
-    bare_uuid_ids: false,
     quota: None,
     web: None,
     assets: None,
@@ -748,13 +747,21 @@ const CLAUDE_CODE: OriginSpec = OriginSpec {
     locations: crate::claude_code::LOCATIONS,
     recognize: crate::claude_code::recognize,
     open: crate::claude_code::open,
-    bare_uuid_ids: true,
     quota: Some(crate::claude_code::QUOTA_LIMITS),
     ..LIVE
 };
 
 pub static ORIGINS: &[OriginSpec] = &[
     CLAUDE_CODE,
+    OriginSpec {
+        name: crate::assistant::ORIGIN,
+        parts: parts!(crate::assistant::PART),
+        arrival: Arrival::Receiver,
+        route: Route::Recorded,
+        import: Import::NOT_IMPORTED,
+        open: crate::assistant::open,
+        ..LIVE
+    },
     OriginSpec {
         name: "claude-code-side",
         parts: parts!(
@@ -807,7 +814,6 @@ pub static ORIGINS: &[OriginSpec] = &[
         locations: crate::codex::LOCATIONS,
         recognize: crate::codex::recognize,
         open: crate::codex::open,
-        bare_uuid_ids: true,
         quota: Some(&[]),
         ..LIVE
     },
@@ -952,14 +958,19 @@ pub static ORIGINS: &[OriginSpec] = &[
         ..LIVE
     },
     OriginSpec {
-        name: "pi",
-        support: Support::NoParser,
+        name: crate::pi::ORIGIN,
+        parts: parts!(crate::pi::PART, crate::inline_bytes::PART),
         root: Root {
             env: None,
             default: ".pi/agent",
         },
         locations: &["sessions/**/*.jsonl"],
-        recognize: recognizes_all,
+        recognize_lines: Some(crate::pi::recognize_lines),
+        open: crate::pi::open,
+        import: Import {
+            alone: StandaloneRule::Structure("Pi native session"),
+            ..Import::LAYOUT
+        },
         ..LIVE
     },
     OriginSpec {

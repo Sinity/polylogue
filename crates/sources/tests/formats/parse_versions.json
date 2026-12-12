@@ -111,6 +111,10 @@
     "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,otel-genai=1",
     "955815b5903bc8cd05d056fc537d5b7826d2ec18ee6cc7de93a2498111711807"
   ],
+  "pi": [
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,pi=1,inline-bytes=1",
+    "d669de07b6da8cb7e0d2b69f213fc6cb40140f4181cba20bbba1d57e99192955"
+  ],
   "polylogue-bundle": [
     "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,polylogue-bundle=1,bundle-format=2",
     "be1cb351b7ca4034b8280a9519b447d154d51c2e73e066c74921b09433c239ac"
@@ -118,5 +122,9 @@
   "polylogue-repo-lookup": [
     "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,repo-lookup=1",
     "8448c4cabe1dac0d91f9d82d170e3e996fb7b87968bb77b6fd9fcf64a9c2c632"
+  ],
+  "shell-assistant": [
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,shell-assistant=1",
+    "c231a6abd0b091839be41f7a51cf2a88abee9ea38dcbd8d998d2a099e179bf81"
   ]
 }

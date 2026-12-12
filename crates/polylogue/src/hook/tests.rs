@@ -1307,6 +1307,56 @@ fn a_hook_that_cannot_reach_the_daemon_names_the_cause() {
 }
 
 #[test]
+fn capture_only_records_start_and_prompt_without_preparing_context() {
+    let archive = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);
+    let mut startup = Startup::for_test(archive.config(), &archive.root);
+    startup.hook.capture_only = true;
+    let spool = startup
+        .engine
+        .spool_dir(polylogue_sources::hook_spool::ORIGIN);
+    let previous = spool_files(&spool);
+    let session = polylogue_testkit::session(1);
+    for (event, payload) in [
+        (
+            "SessionStart",
+            json!({"session_id":session.native(), "cwd":"/home/op/morrow", "source":"startup"}),
+        ),
+        (
+            "UserPromptSubmit",
+            json!({"session_id":session.native(), "cwd":"/home/op/morrow", "prompt":session.to_string()}),
+        ),
+    ] {
+        assert_eq!(
+            run_event(
+                Harness::ClaudeCode,
+                event,
+                payload,
+                &startup,
+                Instant::now() + CONTEXT_BUDGET,
+                |_, _, _| panic!("capture-only hook emitted context")
+            ),
+            ExitCode::SUCCESS
+        );
+    }
+    let captured: Vec<Value> = spool_files(&spool)
+        .into_iter()
+        .filter(|path| !previous.contains(path))
+        .flat_map(|path| {
+            std::fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect::<Vec<Value>>()
+        })
+        .collect();
+    let events: Vec<_> = captured
+        .iter()
+        .map(|record| record["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(events, ["SessionStart", "UserPromptSubmit"]);
+}
+
+#[test]
 fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_start() {
     use crate::daemon::server::Server;
     let archive = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);

@@ -491,6 +491,13 @@ fn text_sequence(tx: &Connection, held: &MessageStatement) -> Result<Vec<i64>> {
     Ok(ordered.into_iter().map(|(_, text)| text).collect())
 }
 
+/// Whether a statement is part of the accepted cut. A departed claim
+/// can still occupy its shown row until placement; a replacement beside
+/// that row is already part of the cut, even with the same source key.
+fn supports_composition(held: &MessageStatement, withdrawn: &BTreeSet<(String, i64, i64)>) -> bool {
+    held.row().is_none() || !withdrawn.contains(&held.key())
+}
+
 /// The parents the statements of the stated ID `id` in the shown session
 /// `session` state, each once: what composition walks to tell which of two
 /// stated parents is nearer. They are read from the statements, not from
@@ -502,10 +509,14 @@ fn stated_parents(
     ids: &mut Identities<'_>,
     session: &str,
     id: &str,
+    withdrawn: &BTreeSet<(String, i64, i64)>,
 ) -> Result<Vec<String>> {
     let mut parents = Vec::new();
     let mut read = BTreeSet::new();
     for held in stated(tx, id)?.statements {
+        if !supports_composition(&held, withdrawn) {
+            continue;
+        }
         // Statements of one version state the same parent.
         if !read.insert(held.hash.clone()) || ids.session(&held.session)? != session {
             continue;
@@ -1693,6 +1704,7 @@ impl<'c> CompositionWork<'_, 'c> {
         let mut rows = BTreeMap::<i64, ShownMessage>::new();
         let mut carrying = BTreeSet::<i64>::new();
         let mut standing = Vec::new();
+        let mut departed = Vec::new();
         for stated_id in self.ids.stated_messages(shown)? {
             let found = stated(tx, &stated_id)?;
             if stated_id == shown
@@ -1713,7 +1725,10 @@ impl<'c> CompositionWork<'_, 'c> {
                         // A withdrawn statement is seen on its row once:
                         // what the row carries after this composition is
                         // a statement that stands.
-                        if !withdrawn.remove(&held.key()) {
+                        let key = held.key();
+                        if withdrawn.contains(&key) {
+                            departed.push(key);
+                        } else {
                             standing.push(held);
                         }
                     }
@@ -1730,11 +1745,15 @@ impl<'c> CompositionWork<'_, 'c> {
             // later stands.
             if !carrying.contains(&row.pk)
                 && let Some(other) = on_row_of(tx, &row.id)?
-                && !withdrawn.remove(&other.key())
             {
-                put_beside(tx, &other, &other.texts(tx)?, None)?;
-                let message = self.shown_message(&other)?;
-                self.displaced.push(message);
+                let key = other.key();
+                if withdrawn.contains(&key) {
+                    departed.push(key);
+                } else {
+                    put_beside(tx, &other, &other.texts(tx)?, None)?;
+                    let message = self.shown_message(&other)?;
+                    self.displaced.push(message);
+                }
             }
         }
         // A statement that stood beside the row of another message (the
@@ -1789,7 +1808,7 @@ impl<'c> CompositionWork<'_, 'c> {
         if !candidates.is_empty() {
             let row = rows.values().find(|row| row.id == shown).cloned();
             let (pk, from, session) =
-                self.show_message(shown, &standing, &keys, &candidates, row)?;
+                self.show_message(shown, &standing, &keys, &candidates, row, withdrawn)?;
             shown_row = Some(pk);
             main = Some(from);
             sessions.push(session);
@@ -1813,6 +1832,11 @@ impl<'c> CompositionWork<'_, 'c> {
                 self.written += 1;
             }
         }
+        // Supporting reads may stop excluding these keys only when the
+        // old rows have been replaced or removed.
+        for key in departed {
+            withdrawn.remove(&key);
+        }
         Ok(sessions)
     }
 
@@ -1825,6 +1849,7 @@ impl<'c> CompositionWork<'_, 'c> {
         keys: &[String],
         members: &[usize],
         row: Option<ShownMessage>,
+        withdrawn: &BTreeSet<(String, i64, i64)>,
     ) -> Result<(i64, usize, String)> {
         let tx = self.context.tx;
         let (main, groups, mut value) = if let [only] = members {
@@ -1897,7 +1922,9 @@ impl<'c> CompositionWork<'_, 'c> {
                             return Ok(false);
                         };
                         for held in &stated(tx, &parent.to_string())?.statements {
-                            if ids.borrow_mut().session(&held.session)? == sessions[n] {
+                            if supports_composition(held, withdrawn)
+                                && ids.borrow_mut().session(&held.session)? == sessions[n]
+                            {
                                 return Ok(true);
                             }
                         }
@@ -1914,8 +1941,14 @@ impl<'c> CompositionWork<'_, 'c> {
                         if let Some(parents) = known.get(&key) {
                             return Ok(parents.clone());
                         }
-                        let parents =
-                            stated_parents(tx, reader, &mut ids.borrow_mut(), session, id)?;
+                        let parents = stated_parents(
+                            tx,
+                            reader,
+                            &mut ids.borrow_mut(),
+                            session,
+                            id,
+                            withdrawn,
+                        )?;
                         known.insert(key, parents.clone());
                         Ok(parents)
                     },

@@ -10,7 +10,7 @@
 //! costs only itself.
 use super::*;
 use crate::archive::writer::agreement::Agreement;
-use crate::archive::writer::{ArchiveSender, Group, Outcome};
+use crate::archive::writer::{ArchiveSender, Committed as ArchiveCommit, Group, Outcome, Position};
 use crate::staging::{PreparedBatch, PreparedBytes, StoredInput};
 use std::collections::BTreeMap;
 use std::io::Read as _;
@@ -191,6 +191,35 @@ impl WriterSender {
             .map_err(|_| StoreError::WriterGone)
     }
 
+    /// Commits original bytes and their observations without waiting for
+    /// the index to follow. Only groups without derived rows can use this.
+    pub fn admit_group(
+        &self,
+        group: Vec<PreparedBatch>,
+    ) -> Result<ArchiveCommit<Vec<Result<StoredInput>>>> {
+        if group.iter().any(|item| !item.batch.parse.is_empty()) {
+            return Err(StoreError::internal(
+                "archive admission cannot carry parsed rows",
+            ));
+        }
+        if group.is_empty() {
+            return Ok(ArchiveCommit {
+                position: Position::default(),
+                outcome: Vec::new(),
+            });
+        }
+        let (reply, wait) = sync_channel(1);
+        self.capture.hand(CaptureJob {
+            index: self.index.clone(),
+            atomic: is_atomic_capture_group(&group),
+            group,
+            replay: false,
+            live: true,
+            reply: CaptureReply::Archive(reply),
+        })?;
+        wait.recv().map_err(|_| StoreError::WriterGone)
+    }
+
     /// Puts the group's files and commits its archive rows, then hands its
     /// parsed rows to the index writer; the receiver answers once they are
     /// committed, with where each batch is stored. ParsedGroup rows of independent
@@ -249,8 +278,7 @@ impl WriterSender {
             atomic,
             replay,
             live,
-            waits,
-            reply,
+            reply: CaptureReply::Index { waits, reply },
         })?;
         Ok(wait)
     }
@@ -264,8 +292,15 @@ pub(super) struct CaptureJob {
     replay: bool,
     /// A live input's group: it closes the commit being formed.
     live: bool,
-    waits: Waits,
-    reply: SyncSender<Vec<Result<Committed>>>,
+    reply: CaptureReply,
+}
+
+enum CaptureReply {
+    Archive(SyncSender<ArchiveCommit<Vec<Result<StoredInput>>>>),
+    Index {
+        waits: Waits,
+        reply: SyncSender<Vec<Result<Committed>>>,
+    },
 }
 
 /// Who waits for a group's rows to commit in the index.
@@ -488,11 +523,11 @@ impl CaptureWriter {
             })
             .collect();
         match self.store_rows(&mut merged, false, archive_reads) {
-            Ok(stored) => {
-                let mut stored = stored.into_iter();
+            Ok(committed) => {
+                let mut stored = committed.outcome.into_iter();
                 for job in jobs {
                     let stored: Vec<StoredInput> = stored.by_ref().take(job.group.len()).collect();
-                    self.hand_on(job, stored);
+                    self.hand_on(job, committed.position, stored);
                 }
             }
             Err(_) => {
@@ -505,26 +540,42 @@ impl CaptureWriter {
 
     fn store_job(&self, mut job: CaptureJob, archive_reads: &mut Option<Connection>) {
         match self.store_rows(&mut job.group, job.atomic, archive_reads) {
-            Ok(stored) => self.hand_on(job, stored),
+            Ok(committed) => self.hand_on(job, committed.position, committed.outcome),
             // A writer that is gone drops the reply: the caller is told the
             // writer is gone, not that its group failed.
             Err(StoreError::WriterGone) => {}
-            Err(error) => {
-                let _ = job.reply.send(errors(job.group.len(), error));
-            }
+            Err(error) => match job.reply {
+                CaptureReply::Archive(reply) => {
+                    let _ = reply.send(ArchiveCommit {
+                        position: Position::default(),
+                        outcome: errors(job.group.len(), error),
+                    });
+                }
+                CaptureReply::Index { reply, .. } => {
+                    let _ = reply.send(errors(job.group.len(), error));
+                }
+            },
         }
     }
 
     /// Hands a stored group's parsed rows to the index writer.
-    fn hand_on(&self, job: CaptureJob, stored: Vec<StoredInput>) {
+    fn hand_on(&self, job: CaptureJob, position: Position, stored: Vec<StoredInput>) {
+        let (waits, reply) = match job.reply {
+            CaptureReply::Archive(reply) => {
+                let _ = reply.send(ArchiveCommit {
+                    position,
+                    outcome: stored.into_iter().map(Ok).collect(),
+                });
+                return;
+            }
+            CaptureReply::Index { waits, reply } => (waits, reply),
+        };
         let CaptureJob {
             index,
             group,
             atomic,
             replay,
-            live: _,
-            waits,
-            reply,
+            ..
         } = job;
         let mut parsed = Vec::new();
         let mut positions = Vec::new();
@@ -562,7 +613,7 @@ impl CaptureWriter {
         group: &mut [PreparedBatch],
         atomic: bool,
         archive_reads: &mut Option<Connection>,
-    ) -> Result<Vec<StoredInput>> {
+    ) -> Result<ArchiveCommit<Vec<StoredInput>>> {
         if group
             .iter()
             .all(|item| item.files.is_empty() && item.batch.replays_stored_bytes())
@@ -570,11 +621,11 @@ impl CaptureWriter {
             if archive_reads.is_none() {
                 *archive_reads = super::open_archive_reads(&self.location).ok();
             }
-            let through = self.archive.committed_position().inputs;
+            let position = self.archive.committed_position();
             if let Some(reads) = archive_reads
-                && let Ok(Some(stored)) = read_replay_receipts(reads, through, group)
+                && let Ok(Some(outcome)) = read_replay_receipts(reads, position.inputs, group)
             {
-                return self.stored_group(group, stored);
+                return self.stored_group(group, ArchiveCommit { position, outcome });
             }
         }
         for item in group.iter() {
@@ -614,21 +665,27 @@ impl CaptureWriter {
         let Outcome::Stored(stored) = committed.outcome else {
             return Err(StoreError::internal("a captured group restored a record"));
         };
-        self.stored_group(group, stored)
+        self.stored_group(
+            group,
+            ArchiveCommit {
+                position: committed.position,
+                outcome: stored,
+            },
+        )
     }
 
     /// The source is durable and its parsed rows are about to be handed on.
     fn stored_group(
         &self,
         group: &[PreparedBatch],
-        stored: Vec<StoredInput>,
-    ) -> Result<Vec<StoredInput>> {
+        committed: ArchiveCommit<Vec<StoredInput>>,
+    ) -> Result<ArchiveCommit<Vec<StoredInput>>> {
         crate::fault::check("capture.after_commit", "")?;
         self.archive.report().locked().batches += group
             .iter()
             .filter(|item| item.batch.parse.is_empty())
             .count() as u64;
-        Ok(stored)
+        Ok(committed)
     }
 
     /// For each batch that starts a chain of an input with earlier chains,
@@ -1075,7 +1132,7 @@ fn check_files(item: &PreparedBatch, root: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-fn errors(count: usize, error: StoreError) -> Vec<Result<Committed>> {
+fn errors<T>(count: usize, error: StoreError) -> Vec<Result<T>> {
     if count == 1 {
         return vec![Err(error)];
     }

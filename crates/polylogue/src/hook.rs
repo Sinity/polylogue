@@ -8,8 +8,9 @@
 //! update uses as its session's root process. Some events also ask for context:
 //!
 //! - the session's start (`SessionStart`; Hermes: `pre_llm_call` on its
-//!   first turn): the session-start brief. Removing the hooks is the only
-//!   off switch. After compaction it carries every prompt the operator
+//!   first turn): the session-start brief. `POLYLOGUE_HOOK_CONTEXT=off`
+//!   keeps capture and permission handling, without delivering context.
+//!   After compaction the brief carries every prompt the operator
 //!   typed in the session.
 //! - a prompt (`UserPromptSubmit`; Hermes: `pre_llm_call`): a session ID
 //!   or supported web link pasted into it brings that session's brief.
@@ -92,6 +93,7 @@ impl Harness {
 /// Terminal adapter facts resolved from the binary's captured environment.
 #[derive(Debug, Clone)]
 pub struct Inputs {
+    pub capture_only: bool,
     pub kitty_pid: Option<u32>,
     pub kitty_window: Option<String>,
 }
@@ -1070,6 +1072,12 @@ fn run_event(
         return ExitCode::SUCCESS;
     }
     let addressee = event_session(EventUse::Context, harness, &payload, startup);
+    if let Some(addressee) = &addressee {
+        in_conversation(startup, addressee);
+    }
+    if startup.hook.capture_only {
+        return ExitCode::SUCCESS;
+    }
     let recorder = EmissionRecorder {
         dir: &spool,
         harness,
@@ -1080,9 +1088,6 @@ fn run_event(
         startup,
     };
     let transcript = addressee_transcript(harness, &payload);
-    if let Some(addressee) = &addressee {
-        in_conversation(startup, addressee);
-    }
     let transcript_end = transcript
         .as_deref()
         .map(|path| std::fs::metadata(path).map_or(0, |m| m.len()));

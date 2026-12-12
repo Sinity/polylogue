@@ -57,7 +57,9 @@ pub(crate) fn requires_scan(event: &notify::Event) -> bool {
 
 /// Collection is independent of parser availability.
 fn collected() -> impl Iterator<Item = &'static OriginSpec> {
-    ORIGINS.iter().filter(|o| o.arrival != Arrival::Import)
+    ORIGINS
+        .iter()
+        .filter(|o| matches!(o.arrival, Arrival::Live | Arrival::Spool))
 }
 
 pub use polylogue_model::capture::Classification as Class;

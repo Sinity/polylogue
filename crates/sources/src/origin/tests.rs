@@ -54,13 +54,12 @@ fn every_spool_lies_in_polylogue_s_state_directory() {
 }
 
 #[test]
-fn only_session_tools_take_bare_ids() {
-    let bare: Vec<&str> = ORIGINS
-        .iter()
-        .filter(|o| o.bare_uuid_ids)
-        .map(|o| o.name)
-        .collect();
-    assert_eq!(bare, ["claude-code", "codex"]);
+fn the_shell_assistant_receiver_owns_admission() {
+    let origin = by_name(crate::assistant::ORIGIN).unwrap();
+    assert_eq!(origin.arrival, Arrival::Receiver);
+    assert!(origin.locations.is_empty());
+    assert!(origin.spool_dir().is_none());
+    assert!(!origin.importable());
 }
 
 #[test]
