@@ -133,17 +133,26 @@ sample on the reference host and the existing landing hold while the result
 is pending. Reuse a sufficient exact-source measurement if the relevant
 code, invalidation and workload are unchanged.
 
-Use the predecessor's settled cut for `bench reparse --upgrade`. Compare
-with `bench reindex` of the same stored record under the same conditions
-and with the ordinary reader against the expected current interpretation.
-Include the major affected origins and long, overlapping chains. Record the
-affected logical bytes, physical I/O, CPU and limiting stage through search
-and summary settlement. Check a pinned read, an ordinary incoming capture and
-restart at the changed boundary when it can affect them. Link the private
-native measurement from the release evidence. Keep the [published budgets](architecture.md#targets)
-visible in the result and continue changing the limiting path if it misses.
-Scaling claims use several sample sizes. Reserve a full-size run for
-qualifying a structural change against the full-population target.
+Time `bench cold` from source discovery and acquisition into an empty
+archive. Use the retained originals of that same sample for `bench reindex`
+with discovery off. Time ordinary catch-up from an empty derived index. An
+upgrade from the predecessor's settled index (`bench reparse --upgrade`)
+measures replacement separately. Identify the actual invalidation and
+compare with the ordinary reader against the expected interpretation.
+
+Report elapsed time through publication, search and summary settlement,
+affected logical bytes, physical I/O, CPU, peak memory and limiting stage.
+Include major affected origins and long, overlapping chains. Check source
+ranges, credited statements, foreground latency and recent-session reads.
+Exercise ordinary arrivals during the run and confirm they settle without
+loss or duplication. Check a pinned read and restart at the changed boundary
+when it can affect them. Report the cut and the live tail separately.
+
+Link the private native measurement from the release evidence. Apply the
+[current targets](architecture.md#targets) to the corresponding workload.
+A stopped run establishes only the work completed by that time. Use several
+sizes for scaling claims and reserve a full run for a structural change
+whose qualification needs it.
 
 ## Row dictionary
 
