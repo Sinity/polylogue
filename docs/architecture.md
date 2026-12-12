@@ -816,17 +816,30 @@ numbered again from the start.
 
 ### Targets
 
-Fresh ingestion targets at least 40 MB/s of logical source bytes from files
-to a searchable index. Measure it on eight cores using a few GB of memory
-and a corpus whose finished index is several times larger than that budget. Recent sessions are readable within the
-first minutes.
+Measure elapsed wall time on the reference workstation. Use a fixed
+population and identify the inputs, revision, memory and CPU limits, and
+cache state. Two different starting points matter.
 
-For a rebuild from stored originals, use a ten-minute full-convergence
-budget on the reference workstation. Report the frozen population and its
-required rate. For example, 150 GB in ten minutes requires 250 MB/s.
-Time the daemon from an empty index until the expected messages are visible
-and search and session summaries have drained. Recent sessions and incoming
-live work stay readable during the rebuild.
+* **Reconstruction from retained blobs** should take about one hour,
+  ideally 45 minutes. Start with the stored originals and an empty derived
+  index. Exclude acquisition. Time ordinary catch-up through publication.
+* **Cold ingestion from sources** can take 90 minutes end to end. Start
+  before discovering and reading the actual files, session logs and other
+  source material into an empty archive. Include acquisition into the
+  blobstore, interpretation and publication. Report acquisition separately
+  where it overlaps other work.
+
+Stop both clocks when the expected messages are visible, search covers the
+population and session summaries have settled. Identify any failures or
+exclusions. Make recent sessions readable within the first minutes,
+measure foreground latency and verify that new arrivals remain
+safe and catch up. Report the live tail separately from the frozen population.
+
+Compare matched representative inputs before a costly full run. Report
+absolute times and coverage for each sample. A sample or a rate projection
+cannot establish a full-population time. Use throughput, including the
+40 MB/s fresh-file benchmark, to diagnose stages. Release decisions use the
+end-to-end measurements above alongside correctness, custody and latency.
 
 For parser changes that invalidate a substantial population, compare ordinary
 replacement from a complete predecessor index against fresh construction
