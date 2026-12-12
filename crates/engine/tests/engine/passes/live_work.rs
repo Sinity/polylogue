@@ -75,10 +75,7 @@ fn running_as(w: &ClaudeHome, config: polylogue_engine::Config) -> Running {
 fn running_with_importer(
     w: &ClaudeHome,
     config: polylogue_engine::Config,
-) -> (
-    Running,
-    polylogue_engine::FileImport<impl Fn() -> polylogue_store::WriterSender + use<>>,
-) {
+) -> (Running, polylogue_engine::FileImport) {
     let (archive, lock) = Archive::open_or_create(&w.root).unwrap();
     let stop = archive.stop().clone();
     let mut engine = Engine::new(config, archive).unwrap();
@@ -108,6 +105,9 @@ fn running_with_importer(
 impl Drop for Running {
     fn drop(&mut self) {
         self.stop.cancel();
+        // An assertion can unwind while a worker is held. Cancellation
+        // alone cannot wake it, and the loop joins all its workers.
+        fault::release();
         if let Some(looping) = self.looping.take() {
             let _ = looping.join();
         }
@@ -409,7 +409,15 @@ fn a_parse_that_fails_while_its_file_is_being_stored_keeps_what_it_parsed() {
     let mut config = w.config(part);
     config.workers = 2;
     fault::arm("read.source_range", "failing.jsonl", Action::Hold, 2, 1);
-    fault::arm("parse", "failing.jsonl", Action::Panic, 1, 1);
+    // A new extent can invalidate an attempt at byte zero before its
+    // admission. Fail the suffix even if the prefix had to be read twice.
+    fault::arm(
+        "parse",
+        &format!("byte {part} of {}", w.file("failing.jsonl").display()),
+        Action::Panic,
+        0,
+        1,
+    );
     let run = running_as(&w, config);
     assert!(
         fault::wait_held_within(Duration::from_secs(60)),
@@ -420,7 +428,12 @@ fn a_parse_that_fails_while_its_file_is_being_stored_keeps_what_it_parsed() {
     });
     let (failed, stored) = state().unwrap();
     assert_eq!(stored, 2 * part, "the file is still being stored");
+    assert_eq!(failed.seen_to(), stored);
     assert_eq!(failed.parsed_to(), part, "the valid prefix keeps its parse");
+    assert!(
+        matches!(&failed, ChainState::Failed { failure, .. } if failure.detail.contains("injected panic")),
+        "{failed:?}"
+    );
     assert_eq!(w.texts("failing"), ["valid prefix"]);
     fault::release();
     until("the rest of the file", || w.texts("failing").len() == 2);

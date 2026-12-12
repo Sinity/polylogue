@@ -24,9 +24,7 @@ use polylogue_store::blobs::StoredChain;
 use polylogue_store::read::PendingChain;
 use polylogue_store::staging::PreparedBytes;
 use polylogue_store::timing::{TimedStage, add, time};
-use polylogue_store::writer::{
-    ParseCheckpoint, PublicationOutcome, Replacement, Waits, WriterSender,
-};
+use polylogue_store::writer::{ParseCheckpoint, Replacement, Waits, WriterSender};
 use polylogue_store::{Batch, Change, InFlight, InputKey, ParsePart};
 use std::borrow::Cow;
 use std::path::PathBuf;
@@ -61,8 +59,6 @@ pub(crate) struct Pending {
     pub active_at: Option<i64>,
     /// Its parser scans an export.
     export: bool,
-    /// Where the index's state of the chain stands, whatever is read.
-    state_at: u64,
     checkpoint: Option<ParseCheckpoint>,
     /// What the parser carried at `from`, when the parse goes on there.
     resume: Option<Json>,
@@ -106,7 +102,6 @@ impl Pending {
                 left.min(chunk)
             },
             export,
-            state_at: pending.state.parsed_to(),
             checkpoint: None,
             resume: None,
             path: pending.path,
@@ -324,10 +319,8 @@ pub(crate) struct Parsed {
     pub messages: u64,
     /// The writer's answer to the last hand-over, taken off the worker.
     answer: Option<Answer>,
-    /// Where the last hand-over's parts began, and the writer they went
-    /// to: a refusal of them for their content is recorded there.
-    last_from: Option<u64>,
-    writer: WriterSender,
+    /// A diagnosis may be submitted once, after the last answer settles.
+    diagnosis: Option<WriterSender>,
 }
 
 type Parts = Receiver<polylogue_store::Result<ParseCheckpoint>>;
@@ -380,7 +373,7 @@ impl Parsed {
                     {
                         // A refusal of the diagnosis itself leaves the
                         // chain due. Never try to record it recursively.
-                        self.last_from = None;
+                        self.diagnosis = None;
                         self.end = End::Content {
                             failure: failure.clone(),
                             recorded: false,
@@ -397,25 +390,24 @@ impl Parsed {
             else {
                 return true;
             };
-            let Some(at) = self.last_from.take() else {
+            let Some(writer) = self.diagnosis.take() else {
                 return true;
             };
             if self.chain.stored == 0 {
                 return true;
             }
-            // A refused group changed nothing. Any diagnosis needs the
-            // same checkpoint, including its speculative predecessor.
+            // The parser can run a part ahead. Only the answer above
+            // advances the checkpoint, so a refused group leaves the
+            // previous prefix and its publication receipt together.
             let queued = if self.chain.reparse {
-                replace_with_failure(&self.writer, &self.chain, failure.clone())
-                    .map(Answer::Reparsed)
+                replace_with_failure(&writer, &self.chain, failure.clone()).map(Answer::Reparsed)
             } else {
                 let waits = if self.chain.walked {
                     Waits::Nobody
                 } else {
                     Waits::Reader
                 };
-                record_failure(&self.writer, &self.chain, at, failure.clone(), waits)
-                    .map(Answer::Parts)
+                record_failure(&writer, &self.chain, failure.clone(), waits).map(Answer::Parts)
             };
             match queued {
                 Ok(answer) => {
@@ -550,12 +542,11 @@ impl Write {
                 } else {
                     Waits::Reader
                 };
-                *last = Some(writer.enqueue_parse(
-                    batch,
-                    rows.files,
-                    waits,
-                    chain.checkpoint().clone(),
-                )?);
+                *last = Some(
+                    writer
+                        .enqueue_parse(batch, rows.files, waits, chain.checkpoint().clone())
+                        .map_err(Refusal)?,
+                );
             }
             Self::Reparse { staged, .. } => {
                 // These are independent attachments. Only the replacement
@@ -579,8 +570,6 @@ struct Reached {
     /// Where the next part begins: the index's state ends here once what
     /// was handed over is written.
     at: u64,
-    /// Where the last hand-over's parts began.
-    last_from: u64,
 }
 
 /// The parse of one pending chain, done part by part: between two parts
@@ -608,10 +597,8 @@ enum Reading {
 struct Records {
     stored: StoredChain,
     state: Option<Json>,
-    /// The rows settled so far, which later records name. A parse set
-    /// aside may let go of them; its next part opens them again over the
-    /// chain's committed rows.
-    names: Option<Names>,
+    /// The rows settled in this run, over the committed starting prefix.
+    names: Names,
     /// The open reader, kept from part to part while the parse runs on:
     /// read forward, a chain decodes each blob once.
     source: Option<read::ImportedBlobReader>,
@@ -672,6 +659,9 @@ impl<'p> ChainParse<'p> {
     /// follows; false when the chain is read to its stored length or to a
     /// last record still being written, or the parse ended early.
     pub(crate) fn part(&mut self, context: &Context, hand: &Hand<'_>) -> bool {
+        if self.ended.is_some() {
+            return false;
+        }
         match polylogue_model::caught(|| self.next_part(context, hand)) {
             Ok(Ok(more)) => more,
             Ok(Err(Ended(end))) => {
@@ -694,21 +684,24 @@ impl<'p> ChainParse<'p> {
     pub(crate) fn kept_aside(&self) -> u64 {
         match &self.reading {
             Some(Reading::Records(records)) if matches!(self.write, Some(Write::Extend { .. })) => {
-                records.names.as_ref().map_or(0, Names::held_bytes)
+                records.names.held_bytes()
             }
             _ => 0,
         }
     }
 
     /// Closes the reader it keeps between parts: a parse that waits holds
-    /// no decoded blob. Unless `keep`, it lets go of the rows it settled
-    /// too, and its next part reads them from the chain's committed rows.
+    /// no decoded blob. Evicting settled names ends the run. Only the
+    /// scheduler, after publication, can plan a new run over those rows.
     pub(crate) fn set_aside(&mut self, keep: bool) {
         if let Some(Reading::Records(records)) = &mut self.reading {
             records.source = None;
             records.read_to = self.reached.at;
-            if !keep && matches!(self.write, Some(Write::Extend { .. })) {
-                records.names = None;
+            if !keep && matches!(self.write, Some(Write::Extend { last: Some(_), .. })) {
+                // Before the first hand-over there are no settled names
+                // to evict. Keep the growing span of an incomplete record.
+                self.reading = None;
+                self.ended = Some(End::Yielded);
             }
         }
     }
@@ -746,7 +739,7 @@ impl<'p> ChainParse<'p> {
     /// and parser state at the offset the parse starts from, and the
     /// stored chain.
     fn begin(&mut self, context: &Context) -> Result<(), Ended> {
-        let chain = &self.chain;
+        let chain = &mut self.chain;
         let writer = &self.writer;
         self.write = Some(Write::Extend {
             writer: writer.clone(),
@@ -767,29 +760,11 @@ impl<'p> ChainParse<'p> {
                     committed,
                 });
                 self.reached.at = 0;
-            } else {
-                self.reached.at = chain.state_at;
             }
             return Err(Ended(End::Content {
                 failure: ChainFailure::refused(reason),
                 recorded: false,
             }));
-        }
-        let state = chain.resume.clone();
-        let mut names = None;
-        if self.reached.at > 0 {
-            // The parser goes on from what the chain's parse committed,
-            // and its names from the rows that parse holds.
-            names = chain_names::open(
-                writer,
-                &chain.input.id,
-                chain.chain,
-                &chain.version,
-                self.reached.at,
-            )?;
-            if state.is_none() || names.is_none() {
-                return Err(Ended(End::Refused));
-            }
         }
         if chain.reparse {
             let (staged, committed) =
@@ -825,11 +800,18 @@ impl<'p> ChainParse<'p> {
             })));
             return Ok(());
         }
-        let names = match names {
-            Some(names) => names,
-            None => chain_names::open(writer, &chain.input.id, chain.chain, "", 0)?
-                .expect("a parse from the first byte has no earlier rows"),
-        };
+        let state = chain.resume.take();
+        if self.reached.at > 0 && state.is_none() {
+            return Err(Ended(End::Refused));
+        }
+        let names = chain_names::open(
+            writer,
+            &chain.input.id,
+            chain.chain,
+            &chain.version,
+            self.reached.at,
+        )?
+        .ok_or(Ended(End::Refused))?;
         let whole = chain.parser().as_ref().is_some_and(Parse::is_document);
         let chunk = if whole { u64::MAX } else { context.chunk };
         let stored = context
@@ -844,7 +826,7 @@ impl<'p> ChainParse<'p> {
         self.reading = Some(Reading::Records(Box::new(Records {
             stored,
             state,
-            names: Some(names),
+            names,
             source: None,
             chunk,
             span: chunk,
@@ -861,7 +843,7 @@ impl<'p> ChainParse<'p> {
         let Self {
             mut chain,
             writer,
-            mut reached,
+            reached,
             write,
             ended,
             ..
@@ -881,9 +863,6 @@ impl<'p> ChainParse<'p> {
                 // Record a parser failure only after its predecessor has
                 // been admitted. Neither a worker nor the reply thread
                 // waits for this last hand-over.
-                if matches!(end, End::Content { .. }) {
-                    reached.last_from = reached.at;
-                }
                 answer = last.map(Answer::Parts);
             }
             // A re-parse ends with its last part or with the failure of
@@ -921,47 +900,12 @@ impl<'p> ChainParse<'p> {
             bytes_read: reached.bytes_read,
             messages: 0,
             answer,
-            last_from: Some(reached.last_from),
-            writer,
+            diagnosis: Some(writer),
         }
     }
 }
 
 impl Records {
-    /// Opens the rows the chain's parse settled where it stands, after it
-    /// let go of them: over the rows its hand-overs committed. Where the
-    /// index's state of the chain does not stand there yet, the parse ends
-    /// as refused and the chain is judged again from that state.
-    fn names_at(
-        &mut self,
-        chain: &mut Pending,
-        reached: &Reached,
-        write: &mut Write,
-    ) -> Result<(), Ended> {
-        if self.names.is_some() {
-            return Ok(());
-        }
-        let Write::Extend { writer, last } = write else {
-            unreachable!("only a parse that extends lets go of its names");
-        };
-        if last.is_some()
-            || chain.receipt().is_some_and(|receipt| {
-                !matches!(receipt.outcome(), Some(PublicationOutcome::Visible))
-            })
-        {
-            return Err(Ended(End::Yielded));
-        }
-        let names = chain_names::open(
-            writer,
-            &chain.input.id,
-            chain.chain,
-            &chain.version,
-            reached.at,
-        )?;
-        self.names = Some(names.ok_or(Ended(End::Refused))?);
-        Ok(())
-    }
-
     /// One part of the chain's records. A range that ends at the stored
     /// length is the last: what is left after its last complete record is
     /// a record still being written, which the same part finds out.
@@ -975,7 +919,6 @@ impl Records {
     ) -> Result<bool, Ended> {
         let stop = context.archive.stop();
         let parser = chain.parser();
-        self.names_at(chain, reached, write)?;
         while reached.at < chain.stored {
             stop.check()?;
             let from = reached.at;
@@ -1014,12 +957,11 @@ impl Records {
                 bytes,
                 &range,
                 &mut self.state,
-                self.names.as_mut().expect("opened above"),
+                &mut self.names,
             )?;
             source.consume(parsed_to);
             if !rows.parts.is_empty() {
                 write.hand(chain, rows, held)?;
-                reached.last_from = from;
             }
             if parsed_to > from {
                 reached.at = parsed_to;
@@ -1178,7 +1120,10 @@ fn read_part(
         out.parts.push(part);
         return Ok((out, range.end));
     };
-    polylogue_store::fault::check("parse", &chain.subject())?;
+    let subject = chain.subject();
+    #[cfg(feature = "faults")]
+    let subject = format!("byte {} of {subject}", range.from);
+    polylogue_store::fault::check("parse", &subject)?;
     let started = std::time::Instant::now();
     let steps = parser.steps(state.as_ref(), bytes, range.from, finished);
     add(TimedStage::Parse, started.elapsed());
@@ -1293,18 +1238,22 @@ fn has_rows<Resume>(state: &polylogue_model::chain::ChainState<Resume>, expected
     }
 }
 
-/// Records `failure` as the state of `chain`, at `at`, where its parse
-/// ends: these bytes under this parser version fail until either changes.
+/// A failure changes the chain's state at its accepted prefix without
+/// claiming any bytes of the failed unit.
 fn record_failure(
     writer: &WriterSender,
     chain: &Pending,
-    at: u64,
     failure: ChainFailure,
     waits: Waits,
 ) -> polylogue_store::Result<Parts> {
     let mut batch = batch(chain);
-    batch.parse = vec![failed(chain.version.clone(), at, failure)];
-    writer.enqueue_parse(batch, Vec::new(), waits, chain.checkpoint().clone())
+    let checkpoint = chain.checkpoint();
+    batch.parse = vec![failed(
+        chain.version.clone(),
+        checkpoint.parsed_to(),
+        failure,
+    )];
+    writer.enqueue_parse(batch, Vec::new(), waits, checkpoint.clone())
 }
 
 /// Records `failure` as the state of a chain that is parsed again, in
@@ -1320,12 +1269,6 @@ fn replace_with_failure(
     staged.push(failed(chain.version.clone(), 0, failure))?;
     staged.end()?;
     Ok(committed)
-}
-
-/// The record of a parse that failed at `at`: no rows, and the chain's
-/// parse stays where it was.
-pub(crate) fn failed_part(origin: &OriginSpec, at: u64, failure: ChainFailure) -> ParsePart {
-    failed(origin.parse_version(), at, failure)
 }
 
 /// A failure without advancing the observed byte cursor.

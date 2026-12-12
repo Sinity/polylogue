@@ -884,11 +884,13 @@ fn evicted_names(force: bool) {
     let release = Release;
     assert!(parse.part(&context, &hand));
     parse.set_aside(false);
+    assert_eq!(parse.kept_aside(), 0);
     assert!(!parse.part(&context, &hand));
     let mut result = parse.finish(None);
     assert!(fault::wait_held_within(Duration::from_secs(30)));
     result.answered();
     assert!(matches!(result.end, End::Yielded), "{:?}", result.end);
+    assert_eq!(result.chain.checkpoint().parsed_to(), prefix.len() as u64);
     let receipt = result.chain.receipt().unwrap();
     assert!(receipt.outcome().is_none());
     assert_eq!(
@@ -931,4 +933,76 @@ fn evicted_names(force: bool) {
         .finish_catch_up(&mut crate::Report::default())
         .unwrap();
     assert_eq!(home.texts("evicted"), ["first", "second"]);
+}
+
+#[test]
+fn publication_refused_callback_group_keeps_only_the_accepted_prefix() {
+    use super::{ChainParse, End, Ended, Hand, ParsePart, Rows};
+    use polylogue_model::chain::ChainState;
+
+    let home = ClaudeHome::new();
+    let first = claude_user("first", "group", "valid prefix");
+    let prefix = first.len() as u64;
+    home.append("group.jsonl", &first);
+    let (mut engine, _lock) = crate::import::tests::engine_with_workers(&home, prefix, 1);
+    engine.capture_line(&home, "group", "tail", 1);
+    let input = engine.capture.locations[&home.file("group.jsonl")]
+        .input_id
+        .clone();
+    let mut pending = engine.pending(&input).unwrap().unwrap();
+    assert!(pending.go_on_from(&engine.reads).unwrap());
+    let stored = pending.stored;
+    let mut parse = ChainParse::new(pending, engine.writer.sender(), None);
+    let hand = Hand::new(engine.pool.shared(), 0);
+    assert!(parse.part(&engine.worker_context(), &hand));
+
+    // The writer takes both callbacks together. The second one's counts
+    // cannot describe its output, so neither callback may advance the cursor.
+    let callback = |range| {
+        let mut part = ParsePart::new(Default::default(), Default::default(), range, false);
+        part.parse_version = parse.chain.version.clone();
+        part
+    };
+    let mut bad = callback(prefix + 1..stored);
+    bad.counts.records = 1;
+    let rows = Rows {
+        parts: vec![callback(prefix..prefix + 1), bad],
+        ..Rows::default()
+    };
+    let Err(Ended(end)) =
+        parse
+            .write
+            .as_mut()
+            .unwrap()
+            .hand(&mut parse.chain, rows, Default::default())
+    else {
+        panic!("inconsistent counts must refuse the group");
+    };
+    assert!(
+        matches!(
+            end,
+            End::Content {
+                recorded: false,
+                ..
+            }
+        ),
+        "{end:?}"
+    );
+    parse.ended = Some(end);
+    let mut result = parse.finish(None);
+    result.answered();
+    assert!(
+        matches!(result.end, End::Content { recorded: true, .. }),
+        "{:?}",
+        result.end
+    );
+    assert!(engine.writer.flush_rows().unwrap().errors.is_empty());
+    let reader = engine.reads.reader().unwrap();
+    let failed = reader.chain_state(&input, 1).unwrap();
+    assert!(matches!(failed, ChainState::Failed { .. }), "{failed:?}");
+    assert_eq!((failed.parsed_to(), failed.seen_to()), (prefix, stored));
+    assert_eq!(failed.counts().records(), 1);
+    assert!(result.chain.checkpoint().current(&reader).unwrap());
+    drop(reader);
+    assert_eq!(home.texts("group"), ["valid prefix"]);
 }

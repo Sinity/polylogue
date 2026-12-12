@@ -425,8 +425,14 @@ pub struct ParseCheckpoint {
     length: u64,
     version: String,
     through: u64,
-    pub(super) state: Option<(i64, bool)>,
+    pub(super) state: Option<CheckpointState>,
     receipt: Option<Receipt>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CheckpointState {
+    stamp: (i64, bool),
+    parsed_to: u64,
 }
 
 impl ParseCheckpoint {
@@ -434,13 +440,24 @@ impl ParseCheckpoint {
         self.receipt.as_ref()
     }
 
-    fn state(conn: &Connection, input: &str, chain: i64) -> Result<Option<(i64, bool)>> {
+    /// End of the accepted prefix. Until publication this cursor is valid
+    /// only for a continuation carrying this checkpoint's receipt.
+    pub fn parsed_to(&self) -> u64 {
+        self.state.map_or(0, |state| state.parsed_to)
+    }
+
+    fn state(conn: &Connection, input: &str, chain: i64) -> Result<Option<CheckpointState>> {
         let mut statement = conn.prepare_cached(
-            "SELECT p.incarnation, p.force_reparse FROM input_key k
+            "SELECT p.incarnation, p.force_reparse, p.parsed_length FROM input_key k
              JOIN parse_state p ON p.input_pk=k.pk WHERE k.id=?1 AND p.chain=?2",
         )?;
         Ok(statement
-            .query_row(params![input, chain], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_row(params![input, chain], |row| {
+                Ok(CheckpointState {
+                    stamp: (row.get(0)?, row.get(1)?),
+                    parsed_to: row.get(2)?,
+                })
+            })
             .optional()?)
     }
 
@@ -450,9 +467,12 @@ impl ParseCheckpoint {
         receipt: Option<Receipt>,
     ) -> Self {
         if let Some(parse) = parse
-            && self.state != parse.incarnation
+            && self.state.map(|state| state.stamp) != parse.incarnation
         {
-            self.state = parse.incarnation;
+            self.state = parse.incarnation.map(|stamp| CheckpointState {
+                stamp,
+                parsed_to: parse.parsed_length,
+            });
             self.receipt = receipt;
         }
         // A duplicate export delivery proves only the predecessor. It
@@ -469,11 +489,11 @@ impl ParseCheckpoint {
     }
 
     pub(super) fn stamp(&self, conn: &Connection) -> Result<Option<(i64, bool)>> {
-        Self::state(conn, &self.input.id, self.chain)
+        Ok(Self::state(conn, &self.input.id, self.chain)?.map(|state| state.stamp))
     }
 
     pub(super) fn check_state(&self, conn: &Connection) -> Result<()> {
-        if self.stamp(conn)? != self.state {
+        if Self::state(conn, &self.input.id, self.chain)? != self.state {
             return Err(StoreError::SourceChanged("the chain was parsed again"));
         }
         Ok(())

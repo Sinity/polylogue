@@ -223,10 +223,12 @@ fn publication_rollback_rejects_suffix_when_counter_and_offset_repeat() {
     suffix.parse[0].reset = false;
     suffix.parse[0].start = 50;
     let base = checkpoint(&w, &prefix);
+    assert_eq!(base.parsed_to(), 0);
     let (signal, cue) = crossbeam_channel::bounded(1);
     w.writer.wake_catch_up(signal);
     fault::arm("write.batch_commit", "", Action::Fail, 0, 1);
     let lost = admit(&w, prefix.clone(), base.clone()).unwrap();
+    assert_eq!(lost.parsed_to(), 50);
     assert!(!w.writer.flush_rows().unwrap().errors.is_empty());
     fault::clear();
     cue.recv_timeout(std::time::Duration::from_secs(10))
@@ -235,6 +237,7 @@ fn publication_rollback_rejects_suffix_when_counter_and_offset_repeat() {
         lost.receipt().unwrap().outcome(),
         Some(PublicationOutcome::RolledBack(_))
     ));
+    assert_eq!(checkpoint(&w, &prefix).parsed_to(), 0);
     let actual = admit(&w, prefix, base).unwrap();
     assert!(lost.state.is_some());
     assert_eq!(lost.state, actual.state);
@@ -243,6 +246,7 @@ fn publication_rollback_rejects_suffix_when_counter_and_offset_repeat() {
         Err(StoreError::SourceChanged(_))
     ));
     let last = admit(&w, suffix, actual).unwrap();
+    assert_eq!(last.parsed_to(), 100);
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
     assert!(matches!(
         last.receipt().unwrap().outcome(),
@@ -300,33 +304,56 @@ fn publication_duplicate_export_inherits_tentative_receipt() {
 #[test]
 fn publication_lost_reply_and_equal_cursor_replacement_cannot_reapply_old_work() {
     let w = test_archive();
-    let reading = w
-        .commit_source(batch("reply", Route::Live, 0, vec![], &[]), &SOURCE_RECORD)
-        .unwrap();
-    let initial = checkpoint(&w, &reading);
-    let send = |base| {
-        w.writer
-            .enqueue_parse(reading.clone(), vec![], Waits::Reader, base)
-            .unwrap()
+    let reading = |text| {
+        batch(
+            "reply",
+            Route::Live,
+            0,
+            vec![row(10, text_message("m", "reply", Role::User, text, None))],
+            &["reply"],
+        )
     };
-    drop(send(initial.clone()));
-    assert_eq!(w.writer.flush_rows().unwrap().batches, 1);
+    let mut replacement = Replacement::new().unwrap();
+    replacement
+        .push(reading("replacement").parse.remove(0))
+        .unwrap();
+    let reading = w
+        .commit_source(reading("original"), &SOURCE_RECORD)
+        .unwrap();
+    // Source admission has its own write in the report. Isolate the
+    // index unit whose acknowledgement the caller loses.
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let initial = checkpoint(&w, &reading);
+    drop(
+        w.writer
+            .enqueue_parse(reading.clone(), vec![], Waits::Reader, initial.clone())
+            .unwrap(),
+    );
+    let written = w.writer.flush_rows().unwrap();
+    assert!(written.errors.is_empty(), "{written:?}");
+    assert_eq!((written.batches, written.messages), (1, 1));
+    let pool = w.writer.read_pool(1, 8 << 20).unwrap();
+    let original = pool.reader().unwrap().chain_state("reply", 1).unwrap();
+    assert_eq!(original.parsed_to(), 100);
+    assert_eq!(texts(&w, "reply"), ["original"]);
+    let old = checkpoint(&w, &reading);
+    assert_eq!(old.parsed_to(), 100);
     assert!(matches!(
         admit(&w, reading.clone(), initial),
         Err(StoreError::SourceChanged(_))
     ));
-    let old = checkpoint(&w, &reading);
-    let mut replacement = Replacement::new().unwrap();
-    replacement.push(reading.parse[0].clone()).unwrap();
+    assert!(old.current(&pool.reader().unwrap()).unwrap());
+    assert_eq!(w.writer.flush_rows().unwrap().batches, 0);
     w.writer
         .replace_chain(reading.input.clone(), 1, 100, replacement)
         .unwrap();
-    let pool = w.writer.read_pool(1, 8 << 20).unwrap();
     let reader = pool.reader().unwrap();
-    assert_eq!(reader.chain_state("reply", 1).unwrap().parsed_to(), 100);
+    assert_eq!(reader.chain_state("reply", 1).unwrap(), original);
     assert!(!old.current(&reader).unwrap());
+    drop(reader);
     assert!(matches!(
         admit(&w, reading, old),
         Err(StoreError::SourceChanged(_))
     ));
+    assert_eq!(texts(&w, "reply"), ["replacement"]);
 }
