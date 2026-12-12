@@ -1,5 +1,5 @@
 //! Where a chat action or an import job stands at the query's instant, from
-//! its events in order, by the model's one rule ([`chat_status`],
+//! its events in order, by the model's one rule ([`ChatState`],
 //! [`import_job_status`]):
 //!
 //! - `pl_chat_action(part, now, needs_approval, kind, phase, by, at ORDER BY n)`
@@ -8,9 +8,7 @@
 //! `part` is `state` (the status name) or `claimed_by` (the extension
 //! instance holding an unexpired claim, NULL when none).
 use super::{Connection, Context, FLAGS};
-use polylogue_model::user::{
-    ChatEvent, ImportJobCounts, ImportJobEvent, chat_status, import_job_status,
-};
+use polylogue_model::user::{ChatState, ImportJobCounts, ImportJobEvent, import_job_status};
 use rusqlite::functions::Aggregate;
 
 fn function_error(message: String) -> rusqlite::Error {
@@ -47,43 +45,36 @@ impl OrderedSummaryQuery {
 }
 
 struct ChatAction;
-impl Aggregate<(OrderedSummaryQuery, bool, Vec<ChatEvent>), Option<String>> for ChatAction {
-    fn init(
-        &self,
-        _: &mut Context<'_>,
-    ) -> rusqlite::Result<(OrderedSummaryQuery, bool, Vec<ChatEvent>)> {
-        Ok((OrderedSummaryQuery::default(), false, Vec::new()))
+type ChatFold = (OrderedSummaryQuery, Option<ChatState<String>>);
+impl Aggregate<ChatFold, Option<String>> for ChatAction {
+    fn init(&self, _: &mut Context<'_>) -> rusqlite::Result<ChatFold> {
+        Ok((OrderedSummaryQuery::default(), None))
     }
 
-    fn step(
-        &self,
-        ctx: &mut Context<'_>,
-        (asked, needs_approval, events): &mut (OrderedSummaryQuery, bool, Vec<ChatEvent>),
-    ) -> rusqlite::Result<()> {
+    fn step(&self, ctx: &mut Context<'_>, (asked, state): &mut ChatFold) -> rusqlite::Result<()> {
         asked.read(ctx)?;
-        *needs_approval = ctx.get(2)?;
-        events.push(ChatEvent {
-            request: String::new(),
-            kind: ctx.get(3)?,
-            phase: ctx.get(4)?,
-            by: ctx.get(5)?,
-            at: ctx.get(6)?,
-            detail: None,
-            receipt: None,
-        });
+        let needs_approval = ctx.get(2)?;
+        state
+            .get_or_insert_with(|| ChatState::new(needs_approval))
+            .observe(
+                &ctx.get::<String>(3)?,
+                &ctx.get::<String>(4)?,
+                ctx.get(5)?,
+                ctx.get(6)?,
+            );
         Ok(())
     }
 
     fn finalize(
         &self,
         _: &mut Context<'_>,
-        folded: Option<(OrderedSummaryQuery, bool, Vec<ChatEvent>)>,
+        folded: Option<ChatFold>,
     ) -> rusqlite::Result<Option<String>> {
-        let Some((asked, needs_approval, events)) = folded else {
+        let Some((asked, Some(state))) = folded else {
             return Ok(None);
         };
-        let (status, holder) = chat_status(needs_approval, &events, asked.now);
-        asked.answer(status.as_str(), holder)
+        let (status, holder) = state.status(asked.now);
+        asked.answer(status.as_str(), holder.as_deref())
     }
 }
 

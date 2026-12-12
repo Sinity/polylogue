@@ -60,7 +60,7 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
   const importJob = new ImportJob({ chrome, host, capturer, instance, indexedDB, log });
   const chatActions = new ChatActions({
     chrome, host, instance, log, scheduler: capturer.scheduler,
-    baseline: (tabId, id) => capturer.baseline(tabId, id),
+    baseline: (tabId, id, scope) => capturer.baseline(tabId, id, scope),
     capture: (tabId, confirm) => capturer.confirm(tabId, confirm),
   });
 

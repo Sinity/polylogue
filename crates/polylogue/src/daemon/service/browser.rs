@@ -14,7 +14,9 @@ use crate::protocol::browser as protocol;
 use base64::Engine as _;
 use command_surface::{Answer, TextStyle};
 use polylogue_model::authored::RunsHere;
-use polylogue_model::user::{ImportJobStatus, UserOutcome, UserWrite};
+use polylogue_model::user::{
+    ChatClaim as Claim, ChatUpdate, ImportJobStatus, UserOutcome, UserWrite,
+};
 use polylogue_model::{MessageId, Reference};
 use polylogue_reading::operation::Invocation;
 use polylogue_store::{Reader, StoreError, user_writes};
@@ -81,11 +83,28 @@ pub(super) fn chat_then_view(
     write: UserWrite,
     request_id: Option<&str>,
 ) -> Answer<protocol::ChatAnswer> {
+    let grant = match &write {
+        UserWrite::ChatClaim { by } => request_id.map(|generation| protocol::ChatGrant::Prepare {
+            claim: Claim {
+                by: by.clone(),
+                generation: generation.into(),
+            },
+        }),
+        UserWrite::ChatUpdate { claim, update, .. } => match update.as_ref() {
+            ChatUpdate::BeginSubmit { binding } => Some(protocol::ChatGrant::Submit {
+                claim: claim.clone(),
+                binding: binding.clone(),
+            }),
+            _ => None,
+        },
+        _ => None,
+    };
     let outcome = match apply(d, invocation, write, request_id) {
         Ok(Some(outcome)) => outcome,
         Ok(None) => {
             return Answer::ok(protocol::ChatAnswer::Current(protocol::ChatCurrent {
                 enabled: None,
+                grant: None,
                 action: None,
             }));
         }
@@ -100,6 +119,7 @@ pub(super) fn chat_then_view(
             Ok(action) => {
                 let answer = Answer::ok(protocol::ChatAnswer::Current(protocol::ChatCurrent {
                     enabled: None,
+                    grant: if outcome.repeat { None } else { grant },
                     action: Some(Box::new(action)),
                 }));
                 if outcome.repeat && request_id.is_some() {
@@ -368,13 +388,13 @@ browser!(
         let on = enabled(call.invocation, &reader)?;
         drop(reader);
         if !on {
-            return Ok(Answer::ok(protocol::ChatAnswer::Current(protocol::ChatCurrent {enabled: Some(false), action: None})));
+            return Ok(Answer::ok(protocol::ChatAnswer::Current(protocol::ChatCurrent {enabled: Some(false), grant: None, action: None})));
         }
         chat_then_view(
             call.daemon,
             call.invocation,
             UserWrite::ChatClaim { by: a.by },
-            None,
+            Some(call.request_id),
         )
     }
 );
@@ -386,19 +406,15 @@ browser!(
     print::json,
     Policy::WRITE,
     |a, call| {
-        let update = a.update;
         chat_then_view(
             call.daemon,
             call.invocation,
-            UserWrite::ChatReport {
+            UserWrite::ChatUpdate {
                 action: a.id,
-                by: update.by,
-                outcome: update.outcome,
-                phase: update.phase,
-                detail: update.detail,
-                receipt: update.receipt,
+                claim: a.claim,
+                update: Box::new(a.update),
             },
-            None,
+            Some(call.request_id),
         )
     }
 );
@@ -422,7 +438,14 @@ browser!(
     Policy::READ,
     |a, call| {
         let reader = call.reader()?;
-        match reader.chat_attachment(&a.id, &a.attachment) {
+        match reader.chat_attachment(
+            &a.id,
+            &a.attachment,
+            &a.claim,
+            &call.invocation.authorship,
+            &call.invocation.machine,
+            call.invocation.at.unix_ms(),
+        ) {
             Ok((attachment, bytes)) => Answer::ok(protocol::ChatAttachmentBytes {
                 media_type: attachment.media_type,
                 bytes: base64::engine::general_purpose::STANDARD.encode(bytes),

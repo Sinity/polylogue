@@ -69,6 +69,8 @@
 
   async function answer(request) {
     switch (request.type) {
+      case "action_scope":
+        return provider.actionScope(request);
       case "conversation":
         return provider.fetchConversation(request.id || null, request.scope);
       case "list":

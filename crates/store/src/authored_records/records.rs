@@ -384,7 +384,12 @@ fn insert_chat(
     historical: bool,
 ) -> Result<()> {
     if let Some(old) = crate::chat_actions::read(conn, &value.id)? {
-        if old.request_key != value.request_key
+        // Transferred history cannot grant a local action permission, revoke
+        // its lease, or supply a confirmation for a different execution.
+        if (historical
+            && old.execution == RunsHere::Live
+            && value.events.iter().any(|event| !old.events.contains(event)))
+            || old.request_key != value.request_key
             || old.request_hash != value.request_hash
             || old.request != value.request
             || old.stage_only != value.stage_only

@@ -651,31 +651,18 @@ pub(crate) fn apply_resolving(
             })
         }
         UserWrite::ChatClaim { by } => Ok(UserOutcome {
-            id: crate::chat_actions::claim(tx, by, at, seq, &r.id)?,
+            id: crate::chat_actions::claim(tx, by, seq, r)?,
             repeat: false,
         }),
-        UserWrite::ChatReport {
+        UserWrite::HistoricalChatReport { .. } => {
+            return Err(StoreError::ChatAction("unknown_report"));
+        }
+        UserWrite::ChatUpdate {
             action,
-            by,
-            outcome,
-            phase,
-            detail,
-            receipt,
+            claim,
+            update,
         } => {
-            crate::chat_actions::report(
-                tx,
-                crate::chat_actions::ChatEventReport {
-                    id: action,
-                    by: Some(by),
-                    kind: outcome,
-                    phase,
-                    detail: detail.as_deref(),
-                    receipt: receipt.as_ref(),
-                    at,
-                    seq,
-                    request: &r.id,
-                },
-            )?;
+            crate::chat_actions::report(tx, r, action, claim, update, seq)?;
             Ok(UserOutcome {
                 id: action.clone(),
                 repeat: false,

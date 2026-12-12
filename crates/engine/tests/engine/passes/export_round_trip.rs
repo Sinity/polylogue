@@ -375,13 +375,19 @@ fn an_export_imported_into_a_fresh_archive_gives_the_same_sessions_ids_and_user_
     let action = write(UserWrite::ChatClaim {
         by: "extension-1".into(),
     });
-    write(UserWrite::ChatReport {
+    write(UserWrite::ChatUpdate {
         action,
-        by: "extension-1".into(),
-        outcome: "drafted".into(),
-        phase: "composer".into(),
-        detail: None,
-        receipt: None,
+        claim: polylogue_model::user::ChatClaim {
+            by: "extension-1".into(),
+            generation: format!("0199d8a0-0000-7000-8000-{:012}", n.get()),
+        },
+        update: Box::new(polylogue_model::user::ChatUpdate::Drafted {
+            url: "https://chatgpt.com/".into(),
+            model: None,
+            effort: None,
+            project: None,
+            attachment_count: 0,
+        }),
     });
     write(UserWrite::ImportJobStart(NewImportJob {
         id: "0199d8a0-0000-7000-8000-00000000b001".into(),

@@ -114,57 +114,69 @@ fn history_boundaries(
     Ok((relevant, times))
 }
 
+/// Resolve the same annotation heads on the caller's transaction, including
+/// when the authored writer is deciding whether to permit an action.
+pub(crate) fn current(
+    conn: &Connection,
+    key: &str,
+    machine: &str,
+) -> Result<settings::SettingValue> {
+    let spec = settings::declaration(key).map_err(polylogue_model::Reason::from)?;
+
+    let target =
+        settings::target_machine(key, None, machine).map_err(polylogue_model::Reason::from)?;
+    let (mut candidates, conflicts) =
+        candidates(conn, key, target.as_deref(), roots(conn, key)?, |root| {
+            heads(
+                conn,
+                &Reference::Annotation(RevisionReference {
+                    root,
+                    revision: None,
+                }),
+            )
+        })?;
+    let default = spec
+        .default
+        .map(|text| settings::parse(key, text, settings::SettingMode::Standalone))
+        .transpose()
+        .map_err(|error| {
+            crate::StoreError::internal(format!("a declared setting default: {error}"))
+        })?;
+    let (value, authored) = if conflicts.is_empty() {
+        if let Some((reference, fact, value)) = candidates.pop() {
+            (
+                Some(value),
+                Some(settings::SettingAuthorship {
+                    reference,
+                    machine: fact.machine,
+                    author: fact.author,
+                    via: fact.via,
+                    at: fact.created_at,
+                }),
+            )
+        } else {
+            (default.clone(), None)
+        }
+    } else {
+        (None, None)
+    };
+
+    Ok(settings::SettingValue {
+        key: key.into(),
+        kind: spec.kind,
+        scope: spec.scope,
+        default,
+        value,
+        authored,
+        conflicts: conflicts.into_iter().collect(),
+    })
+}
+
 impl crate::Reader<'_> {
     pub fn setting_current(&self, key: &str, machine: &str) -> Result<settings::SettingValue> {
-        let spec = settings::declaration(key).map_err(polylogue_model::Reason::from)?;
-        let conn = self.conn()?;
-        let target =
-            settings::target_machine(key, None, machine).map_err(polylogue_model::Reason::from)?;
-        let (mut candidates, conflicts) =
-            candidates(conn, key, target.as_deref(), roots(conn, key)?, |root| {
-                Ok(self
-                    .annotation_family_state(&RevisionReference {
-                        root,
-                        revision: None,
-                    })?
-                    .map(|state| state.heads)
-                    .unwrap_or_default())
-            })?;
-        let default = spec
-            .default
-            .map(|text| settings::parse(key, text, settings::SettingMode::Standalone))
-            .transpose()
-            .map_err(|error| {
-                crate::StoreError::internal(format!("a declared setting default: {error}"))
-            })?;
-        let (value, authored) = if conflicts.is_empty() {
-            if let Some((reference, fact, value)) = candidates.pop() {
-                (
-                    Some(value),
-                    Some(settings::SettingAuthorship {
-                        reference,
-                        machine: fact.machine,
-                        author: fact.author,
-                        via: fact.via,
-                        at: fact.created_at,
-                    }),
-                )
-            } else {
-                (default.clone(), None)
-            }
-        } else {
-            (None, None)
-        };
+        let value = current(self.conn()?, key, machine)?;
         self.check()?;
-        Ok(settings::SettingValue {
-            key: key.into(),
-            kind: spec.kind,
-            scope: spec.scope,
-            default,
-            value,
-            authored,
-            conflicts: conflicts.into_iter().collect(),
-        })
+        Ok(value)
     }
 
     /// Setting history is a display order; only revision links choose the current value.

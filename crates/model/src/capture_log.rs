@@ -7,7 +7,9 @@
 pub const FILE_MAGIC: &[u8] = b"POLYLOGUE-FILE/1\n";
 
 /// The half-open payload interval under the browser spool, before archive admission.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
 #[serde(deny_unknown_fields)]
 pub struct Receipt {
     pub provider: String,

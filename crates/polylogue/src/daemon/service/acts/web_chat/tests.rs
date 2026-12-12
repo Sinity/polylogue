@@ -341,21 +341,25 @@ fn start_in_chatgpt_leaves_draft() {
     assert_eq!(draft["conversation"], Value::Null);
     assert_eq!(draft["project"], "g-p-morrow");
     let id = draft["id"].as_str().unwrap().to_owned();
-    assert_eq!(claim(&d, "ext-1")["id"], id.as_str());
-    let report = |outcome: &str| {
+    let claimed = crate::test_answers::ok(
+        Call::new("internal chat claim", json!({"by":"ext-1"})).answer(&d.daemon),
+    );
+    assert_eq!(claimed["action"]["id"], id.as_str());
+    let report = |update: Value| {
         Call::new(
             "internal chat report",
-            json!({"id": id, "update": {"by": "ext-1", "outcome": outcome, "phase": outcome}}),
+            json!({"id": id, "claim": claimed["grant"]["claim"], "update": update}),
         )
         .answer(&d.daemon)
     };
-    // A draft cannot be submitted; it is left in the composer.
     assert!(matches!(
-        report("submitted").outcome,
+        report(json!({"outcome":"begin_submit", "binding":{"tab":1,"document":"doc","scope":"account"}})).outcome,
         command_surface::Outcome::Error(_)
     ));
     assert_eq!(
-        crate::test_answers::ok(report("drafted"))["action"]["status"],
+        crate::test_answers::ok(report(
+            json!({"outcome":"drafted","model":"GPT X","url":"https://chatgpt.com/","attachment_count":0})
+        ))["action"]["status"],
         "drafted"
     );
 }

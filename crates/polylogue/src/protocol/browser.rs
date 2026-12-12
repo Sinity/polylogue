@@ -1,7 +1,8 @@
 //! Chat actions and import jobs the browser extension runs, and what the
 //! extension asks the archive about the conversations it sees.
-use crate::browser::actions::{ActionSummary, Update};
+use crate::browser::actions::ActionSummary;
 use crate::browser::import_job::JobSummary;
+use polylogue_model::user::{ChatBinding, ChatClaim as Claim, ChatUpdate};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -19,8 +20,8 @@ pub struct ChatClaim {
 pub struct ChatReport {
     /// The chat action
     pub id: String,
-    /// Its progress or outcome
-    pub update: Update,
+    pub claim: Claim,
+    pub update: ChatUpdate,
 }
 
 /// The operator's answer to a held turn from the extension's popup: the
@@ -44,6 +45,7 @@ pub struct ChatAttachment {
     pub id: String,
     /// The attachment's ID within the action
     pub attachment: String,
+    pub claim: Claim,
 }
 
 /// The extension asks for the running reader's authenticated address.
@@ -123,11 +125,21 @@ pub struct SelectionNote {
     pub selected_at: String,
 }
 
+/// Returned only with a fresh commit. Replayed observations carry no grant.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ChatGrant {
+    Prepare { claim: Claim },
+    Submit { claim: Claim, binding: ChatBinding },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChatCurrent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grant: Option<ChatGrant>,
     pub action: Option<Box<ActionSummary>>,
 }
 

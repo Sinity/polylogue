@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ProviderScheduler } from "../src/background/provider.js";
 import { start } from "../src/background/main.js";
-import { chatActionInPage } from "../src/actions/chatgpt.js";
+import { attachmentInPage, chatActionInPage, submitInPage } from "../src/actions/chatgpt.js";
 import { PROVIDERS } from "../src/background/tabs.js";
 import { JSDOM } from "jsdom";
 import { event, fakeChrome, json, portPair, until } from "./support/fake_chrome.js";
@@ -607,10 +607,43 @@ it.each(["message IDs", "search wrappers"])("identifies a new ChatGPT turn throu
   });
   try {
     const execute = window.eval(`(${chatActionInPage.toString()})`);
-    const result = await execute({ provider: "chatgpt", conversation: "c1", text: "Same text", submit: true }, "run");
-    expect(result).toMatchObject({ ok: true, outcome: "clicked", provider_turn_id: "new" });
+    const begin = window.eval(`(${attachmentInPage.toString()})`);
+    const commit = window.eval(`(${submitInPage.toString()})`);
+    begin("a", "run", "begin");
+    const result = await execute({ id: "a", provider: "chatgpt", conversation: "c1", text: "Same text", submit: true }, "run");
+    expect(result.outcome).toBe("prepared");
+    expect(sends).toBe(0);
+    expect(() => commit("a", "other")).toThrow("chat_run_unavailable");
+    const clicked = commit("a", "run");
+    expect(() => commit("a", "run")).toThrow("chat_run_unavailable");
+    expect(await clicked).toMatchObject({ conversation: "c1", turn: "new", previous: ["old"] });
     expect(sends).toBe(1);
     expect(fetched).toHaveLength(0);
+  } finally { window.close(); }
+});
+
+it("rejects a replaced document or changed composer before and after granting", async () => {
+  const { window } = page("https://chatgpt.com/", ["content/chatgpt.js"], {
+    routes: Object.fromEntries([chatgptSession]),
+    html: '<main><div contenteditable="true" id="prompt-textarea"></div><button class="composer-submit-button-color">Send</button></main>',
+  });
+  const scope = () => window.polylogueProvider.actionScope({ action: "a", generation: "run", prepared: true });
+  const composer = window.document.querySelector("#prompt-textarea");
+  window.document.execCommand = (_method, _show, value) => { composer.textContent = value; return true; };
+  let sends = 0;
+  window.document.querySelector("button").addEventListener("click", () => sends++);
+  try {
+    expect((await scope()).error).toBe("chat_document_changed");
+    window.eval(`(${attachmentInPage.toString()})`)("a", "run", "begin");
+    const execute = window.eval(`(${chatActionInPage.toString()})`);
+    await execute({ id: "a", provider: "chatgpt", text: "hello", submit: true }, "run");
+    expect((await scope()).info.scope).toBe("acct");
+    composer.textContent = "another turn";
+    await expect(scope()).rejects.toThrow("prepared_composer_changed");
+    const commit = window.eval(`(${submitInPage.toString()})`);
+    await expect(commit("a", "run")).rejects.toThrow("prepared_composer_changed");
+    expect(() => commit("a", "run")).toThrow("chat_run_unavailable");
+    expect(sends).toBe(0);
   } finally { window.close(); }
 });
 
@@ -620,7 +653,7 @@ it("refuses a requested effort on an account whose model switcher has no effort 
   });
   const execute = window.eval(`(${chatActionInPage.toString()})`);
   const result = await execute({ provider: "chatgpt", conversation: null, text: "hello", model: "X", effort: "Extended", submit: false }, "run");
-  expect(result).toMatchObject({ ok: false, submission_may_have_occurred: false });
+  expect(result.ok).toBe(false);
   expect(result.detail).toContain("unsupported effort");
   window.close();
 });

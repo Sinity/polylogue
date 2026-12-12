@@ -272,11 +272,11 @@ fn send(
     }
 }
 
-fn report(host: &Arc<BrowserHost>, id: &str, by: &str, outcome: &str) -> Answer {
+fn report(host: &Arc<BrowserHost>, id: &str, claim: &Value, update: Value) -> Answer {
     call(
         host,
         "internal chat report",
-        json!({"id":id,"update":json!({"by": by, "outcome": outcome, "phase": outcome})}),
+        json!({"id":id,"claim":claim,"update":update}),
     )
 }
 
@@ -328,11 +328,27 @@ fn the_extension_claims_and_reports_actions_the_operator_queued() {
     assert_eq!(got["action"]["status"], "claimed");
     assert_eq!(got["action"]["model"], "GPT X");
     let attachment = &got["action"]["attachments"][0];
-    let bytes = call(
-        &host,
-        "internal chat attachment",
-        json!({"id":a_id,"attachment":attachment["id"]}),
+    let owner = &got["grant"]["claim"];
+    let mut wrong = owner.clone();
+    wrong["by"] = json!("tab-b");
+    let attachment_request =
+        |claim: &Value| json!({"id":a_id,"attachment":attachment["id"],"claim":claim});
+    assert_eq!(
+        call(
+            &host,
+            "internal chat attachment",
+            attachment_request(&wrong)
+        )
+        .status,
+        409
     );
+    w.set("browser.actions", "off");
+    assert_eq!(
+        call(&host, "internal chat attachment", attachment_request(owner)).json()["error"],
+        "browser_actions_off"
+    );
+    w.set("browser.actions", "on");
+    let bytes = call(&host, "internal chat attachment", attachment_request(owner));
     assert_eq!(
         B64.decode(bytes.json()["bytes"].as_str().unwrap()).unwrap(),
         b"attached bytes"
@@ -344,12 +360,23 @@ fn the_extension_claims_and_reports_actions_the_operator_queued() {
     assert_eq!(claim("tab-b")["action"], Value::Null);
 
     // Only the holder reports; a draft-only action cannot submit.
-    assert_eq!(report(&host, &a_id, "tab-b", "drafted").status, 409);
-    assert_eq!(report(&host, &a_id, "tab-a", "submitted").status, 409);
-    let done = report(&host, &a_id, "tab-a", "drafted");
+    let draft = json!({"outcome":"drafted", "model":"GPT X", "url":"https://chatgpt.com/", "attachment_count":1});
+    assert_eq!(report(&host, &a_id, &wrong, draft.clone()).status, 409);
+    assert_eq!(
+        report(
+            &host,
+            &a_id,
+            owner,
+            json!({"outcome":"begin_submit","binding":{"tab":1,"document":"doc","scope":"account"}})
+        )
+        .status,
+        409
+    );
+    let done = report(&host, &a_id, owner, draft);
     assert_eq!(done.status, 200);
     assert_eq!(done.json()["action"]["status"], "drafted");
-    assert_eq!(claim("tab-b")["action"]["id"], b_id.as_str());
+    let second = claim("tab-b");
+    assert_eq!(second["action"]["id"], b_id.as_str());
 
     // A submit into an existing conversation waits for the operator.
     let held = send(&w, "k3", chat_request(Some("conv-9"), true), vec![]).unwrap();
@@ -370,30 +397,38 @@ fn the_extension_claims_and_reports_actions_the_operator_queued() {
     assert_eq!(listed["reply"]["rows"][0]["id"], held_id.as_str());
     assert_eq!(listed["reply"]["rows"][0]["state"], "awaiting_approval");
     assert_eq!(listed["reply"]["rows"][0]["conversation"], "conv-9");
-    assert_eq!(report(&host, &b_id, "tab-b", "failed").status, 200);
+    assert_eq!(
+        report(
+            &host,
+            &b_id,
+            &second["grant"]["claim"],
+            json!({"outcome":"failed_before_transfer","reason":"network_error","detail":"offline"})
+        )
+        .status,
+        200
+    );
     assert_eq!(claim("tab-a")["action"], Value::Null);
-    let approve = call(
-        &host,
-        "internal chat answer",
-        json!({"id":held_id,"value":"allow"}),
-    );
-    assert_eq!(approve.status, 200);
-    assert_eq!(approve.json()["action"]["status"], "queued");
-    // The first answer wins; a late one is refused with what won.
-    let late = call(
-        &host,
-        "internal chat answer",
-        json!({"id":held_id,"value":"deny"}),
-    );
-    assert_eq!(late.status, 409, "{:?}", late.json());
-    assert!(
-        late.json()["message"]
-            .as_str()
-            .unwrap()
-            .starts_with(&format!(
-                "already_answered: the held turn {held_id} was allowed by "
-            ))
-    );
+    // In-process framing has the test process as its socket peer. Exercise
+    // the popup's authenticated channel explicitly here. The native-host
+    // integration test covers the actual peer classification.
+    let decide = |value: &str, author| {
+        crate::test_daemon::Call::new("internal chat answer", json!({"id":held_id,"value":value}))
+            .authorship(polylogue_model::authorship::Authorship {
+                author,
+                via: polylogue_model::authorship::Channel::Extension,
+            })
+            .answer(&w.daemon)
+    };
+    let refused =
+        crate::test_answers::refusal(decide("allow", polylogue_model::Author::Agent(None)));
+    assert_eq!(refused.code.as_deref(), Some("refused"));
+    let approve = crate::test_answers::ok(decide("allow", polylogue_model::Author::Operator));
+    assert_eq!(approve["action"]["status"], "queued");
+    let late = crate::test_answers::refusal(decide("deny", polylogue_model::Author::Operator));
+    assert_eq!(late.code.as_deref(), Some("conflict"));
+    assert!(late.message.starts_with(&format!(
+        "already_answered: the held turn {held_id} was allowed by "
+    )));
 
     // The switch: nothing is handed out once the setting is off.
     w.set("browser.actions", "off");
@@ -757,52 +792,69 @@ fn expired_sending_action_accepts_only_its_holders_late_confirmation() {
     let host = host(&w);
     let queued = send(&w, "late-capture", chat_request(None, true), vec![]).unwrap();
     let id = queued["id"].as_str().unwrap();
-    assert_eq!(
-        call(&host, "internal chat claim", json!({"by":"tab-a"})).json()["action"]["id"],
-        id
-    );
-    for phase in ["sending", "claimed"] {
-        let response = call(
+    let by = "extension-01800000-0000-7000-8000-000000000000";
+    let generation = uuid::Uuid::now_v7().to_string();
+    let take = || {
+        exchange(
             &host,
-            "internal chat report",
-            json!({"id":id,"update":json!({
-                "by":"tab-a", "outcome":"progress", "phase":phase,
-            })}),
-        );
-        assert_eq!(response.status, 200, "{}", response.json());
-    }
+            json!({"version":2, "type":"call","operation":"internal chat claim","arguments":{"by":by},"request_id":generation}),
+        )
+    };
+    let first = take().json();
+    assert_eq!(first["action"]["id"], id);
+    let claim = &first["grant"]["claim"];
+    assert_eq!(claim["generation"], generation);
+    assert_eq!(take().json()["grant"], Value::Null);
+    let binding = json!({"tab":7,"document":"doc","scope":"workspace"});
+    let update = json!({"outcome":"begin_submit", "binding":binding});
+    let grant_request = uuid::Uuid::now_v7().to_string();
+    let begin = || {
+        exchange(
+            &host,
+            json!({"version":2,"type":"call","operation":"internal chat report",
+        "arguments":{"id":id,"claim":claim,"update":update},"request_id":grant_request}),
+        )
+    };
+    assert_eq!(
+        begin().json()["grant"],
+        json!({"kind":"submit","claim":claim,"binding":binding})
+    );
+    assert_eq!(begin().json()["grant"], Value::Null);
+    assert_eq!(report(&host, id, claim, update.clone()).status, 409);
     now.fetch_add(polylogue_model::user::CHAT_CLAIM_MS + 1, Ordering::SeqCst);
     let listed = crate::test_daemon::Call::new("rows", json!({"selection": "chat_actions"}))
         .answer(&w.daemon);
     let action = &listed.value().expect("chat actions")["reply"]["rows"][0];
     assert_eq!(action["state"], "outcome_unknown");
-    assert_eq!(action["phase"], "claimed");
+    assert_eq!(action["phase"], "sending");
     assert_eq!(action["claimed_by"], Value::Null);
     assert_eq!(
         call(&host, "internal chat claim", json!({"by":"tab-b"})).json()["action"],
         Value::Null
     );
-    assert_eq!(report(&host, id, "tab-a", "progress").status, 409);
-    let missing_receipt = report(&host, id, "tab-a", "submitted");
-    assert_eq!(missing_receipt.status, 400);
     assert_eq!(
-        missing_receipt.json()["error"],
-        "submission_receipt_required"
+        report(&host, id, claim, json!({"outcome":"renew"})).status,
+        409
     );
-    let confirmation = |by| {
-        call(
-            &host,
-            "internal chat report",
-            json!({"id":id,"update":json!({
-                "by":by, "outcome":"submitted", "phase":"submitted",
-                "receipt":{"conversation":"conversation-1", "turn":"captured-turn"},
-            })}),
-        )
-    };
-    assert_eq!(confirmation("tab-b").status, 409);
-    let response = confirmation("tab-a");
+    let observation = format!("{by}:{generation}");
+    let bytes = json!({
+        "capture_id":observation, "polylogue_capture_kind":"browser_llm_session","schema_version":2,
+        "provenance":{"scope":"workspace", "captured_at":"2026-03-01T10:00:00Z"},
+        "session":{"provider":"chatgpt","provider_session_id":"conversation-1"},
+        "raw_provider_payload":{"conversation_id":"conversation-1","current_node":"m",
+            "mapping":{"m":{"message":{"id":"captured-turn","author":{"role":"user"},"content":{"parts":["summarize this"]}}}}}
+    }).to_string();
+    let capture = &store_capture(&host, bytes.as_bytes()).json()["receipt"];
+    assert_eq!(capture["observation_id"], observation);
+    let confirmation = json!({"outcome":"submitted", "binding":binding,
+        "conversation":"conversation-1", "turn":"captured-turn","capture":capture,"evidence":{"current_node":"m"}});
+    let mut stale = claim.clone();
+    stale["generation"] = json!("other");
+    assert_eq!(report(&host, id, &stale, confirmation.clone()).status, 409);
+    let response = report(&host, id, claim, confirmation);
     assert_eq!(response.status, 200, "{}", response.json());
     assert_eq!(response.json()["action"]["status"], "submitted");
+    assert_eq!(response.json()["action"]["receipt"]["capture"], *capture);
     assert_eq!(
         response.json()["action"]["receipt"]["turn"],
         "captured-turn"

@@ -72,19 +72,25 @@ async function sha256(text) {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function coversPage(snapshot, shown) {
-  if (!Array.isArray(shown?.proof) || shown.proof.length === 0) return false;
+function activeBranch(snapshot) {
   const seen = new Set();
   const messages = new Map();
   let key = snapshot?.current_node;
-  if (typeof key !== "string") return false;
+  if (typeof key !== "string") return null;
   while (key) {
     const node = snapshot.mapping?.[key];
-    if (!node || seen.has(key)) return false;
+    if (!node || seen.has(key)) return null;
     seen.add(key);
     if (node.message?.id) messages.set(node.message.id, node.message);
     key = node.parent;
   }
+  return messages;
+}
+
+async function coversPage(snapshot, shown) {
+  if (!Array.isArray(shown?.proof) || shown.proof.length === 0) return false;
+  const messages = activeBranch(snapshot);
+  if (!messages) return false;
   for (const [id, digest] of shown.proof) {
     const parts = messages.get(id)?.content?.parts;
     if (!Array.isArray(parts)) return false;
@@ -159,8 +165,8 @@ export class Capturer {
       { background, owner: tabId, before });
   }
 
-  async baseline(tabId, id) {
-    const page = await this.conversation(tabId, "chatgpt", id);
+  async baseline(tabId, id, scope) {
+    const page = await this.conversation(tabId, "chatgpt", id, scope);
     if ([401, 403, 404].includes(page.status)) return null;
     if (page.status !== 200 || !page.body) throw refused(page);
     const snapshot = JSON.parse(await page.body.text());
@@ -172,7 +178,7 @@ export class Capturer {
     const deadline = Date.now() + 30_000;
     do {
       const captured = await this.capture(tabId, "chatgpt", { id: confirm.conversation, reason: "chat action",
-        force: true, confirm, scope: confirm.baseline?.scope });
+        force: true, confirm, scope: confirm.binding.scope });
       if (captured.outcome !== "pending") return captured;
       await new Promise((resolve) => setTimeout(resolve, 500));
     } while (Date.now() < deadline);
@@ -200,16 +206,22 @@ export class Capturer {
     }
     let confirmedTurn = null, evidence;
     if (confirm) {
+      if (!account || account !== confirm.binding.scope || confirm.claim.by !== await this.instance()) {
+        throw new CaptureError("provider_scope_changed");
+      }
       if (provider !== "chatgpt" || !raw || snapshot.conversation_id !== conversation
+        || (confirm.baseline && (snapshot.gizmo_id ?? null) !== confirm.baseline.project)
         || (confirm.project && snapshot.gizmo_id !== confirm.project)) throw new CaptureError("wrong_provider_conversation");
       const normalize = (text) => String(text || "").replace(/\s+/g, " ").trim();
-      const previous = new Set(confirm.baseline?.ids || []);
+      const previous = new Set([...(confirm.baseline?.ids || []), ...(confirm.previous || [])]);
       const matches = userTurns(snapshot).filter((message) => !previous.has(message.id)
         && (!confirm.turn || message.id === confirm.turn)
         && normalize((message.content?.parts || []).filter((part) => typeof part === "string").join("\n")) === normalize(confirm.text));
-      if (matches.length !== 1) return { outcome: "pending", provider, conversation, confirmedTurn: null };
+      if (matches.length !== 1 || (snapshot.current_node && activeBranch(snapshot)?.get(matches[0].id) !== matches[0])) {
+        return { outcome: "pending", provider, conversation, confirmedTurn: null };
+      }
       confirmedTurn = matches[0].id;
-      evidence = { current_node: snapshot.current_node ?? null, conversation_update_time: snapshot.update_time ?? null,
+      evidence = { ...confirm.evidence, current_node: snapshot.current_node ?? null, conversation_update_time: snapshot.update_time ?? null,
         user_turn_status: matches[0].status ?? null, project: snapshot.gizmo_id ?? null };
     }
     const fingerprint = await sha256(JSON.stringify([account, content(snapshot ?? info.session)]));
@@ -236,10 +248,14 @@ export class Capturer {
         }
       }
       const { version, version_name: revision } = this.chrome.runtime.getManifest();
-      const observation = `${await this.instance()}:${crypto.randomUUID()}`;
+      const observation = confirm ? `${confirm.claim.by}:${confirm.claim.generation}` : `${await this.instance()}:${crypto.randomUUID()}`;
+      const confirmation = confirm && {
+        request: crypto.randomUUID(), id: confirm.id, claim: confirm.claim,
+        update: { outcome: "submitted", binding: confirm.binding, conversation, turn: confirmedTurn, evidence },
+      };
       const body = captureBody({ id: observation, provider, conversation, url: info.url, raw, session: info.session,
         scope: account, temporary: info.temporary, reason, version, revision, now: capturedAt });
-      await this.outbox.add({ provider, conversation, id: observation, body, fingerprint, scope: account });
+      await this.outbox.add({ provider, conversation, id: observation, body, fingerprint, scope: account, confirmation });
       const results = await this.deliver();
       const result = results.get(observation) ?? (await this.outbox.pending(provider, conversation))
         .find((row) => row.id === observation);
@@ -250,7 +266,7 @@ export class Capturer {
       outcome = "stored";
     }
     const files = this.retrieve(item, work);
-    return { outcome, provider, conversation, confirmedTurn, evidence, observed, receipt: item.receipt,
+    return { outcome, provider, conversation, confirmedTurn, evidence, observed, receipt: item.receipt, reported: item.reported,
       ...(work.background && { files }) };
   }
 
@@ -340,6 +356,27 @@ export class Capturer {
     return { stored, failed: Boolean(item.failed) };
   }
 
+  // Retry only the immutable evidence report, including after a worker
+  // restart or lost reply. It has no path back into page execution.
+  async reportCapture({ id, receipt, confirmation }) {
+    const { request, claim, update } = confirmation;
+    try {
+      const answer = await this.host.call("internal chat report", {
+        id: confirmation.id, claim, update: { ...update, capture: receipt },
+      }, request);
+      if (answer.action?.id !== confirmation.id || answer.action.status !== "submitted"
+        || answer.action.receipt?.turn !== update.turn
+        || Object.entries(receipt).some(([key, value]) => answer.action.receipt.capture?.[key] !== value)) {
+        throw new CaptureError("submission_not_confirmed");
+      }
+      await this.outbox.reported(id);
+      return true;
+    } catch (error) {
+      this.log(`Could not report a captured turn: ${error.message}`);
+      return false;
+    }
+  }
+
   /** Each foreground caller selects its own result even when it joins
    * a drain that encounters a later refusal or loses its connection. */
   deliver() {
@@ -348,10 +385,11 @@ export class Capturer {
       this.delivering = (async () => {
         const results = new Map();
         try {
+          for (const item of await this.outbox.confirmations()) await this.reportCapture(item);
           while (this.again) {
             this.again = false;
             for (let item; (item = await this.outbox.oldest());) {
-              const { bytes, key, ...metadata } = item;
+              const { bytes, key, confirmation, ...metadata } = item;
               try {
                 const { receipt } = await this.host.storeCapture(new Blob([bytes]));
                 if (receipt?.observation_id !== item.id || receipt.provider !== item.provider
@@ -361,6 +399,7 @@ export class Capturer {
                 const accepted = { ...metadata, key, receipt };
                 results.set(item.id, accepted);
                 await this.seen.set({ [`capture receipt ${item.provider}:${item.conversation}`]: accepted });
+                if (confirmation) accepted.reported = await this.reportCapture({ id: item.id, receipt, confirmation });
               } catch (error) {
                 if (!REFUSED_FOR_GOOD.has(error.reason?.name)) {
                   this.log(`Could not store a ${item.provider} capture: ${error.message}`);

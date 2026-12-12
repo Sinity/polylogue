@@ -26,16 +26,19 @@ export class Outbox {
 
   database() {
     if (!this.opening) {
-      const request = this.indexedDB.open(DATABASE, 3);
+      const request = this.indexedDB.open(DATABASE, 4);
       request.onupgradeneeded = (event) => {
         const db = request.result;
         for (const name of [STORE, REFUSED]) {
           if (!db.objectStoreNames.contains(name)) db.createObjectStore(name, { keyPath: "key", autoIncrement: true });
         }
-        db.createObjectStore(ACCEPTED, { keyPath: "id" }).createIndex("conversation", ["provider", "conversation"]);
+        if (event.oldVersion < 3) {
+          db.createObjectStore(ACCEPTED, { keyPath: "id" }).createIndex("conversation", ["provider", "conversation"]);
+        }
+        request.transaction.objectStore(ACCEPTED).createIndex("confirmation", "confirmation.request");
         // A pre-receipt item may already have been acknowledged. Retain its
         // exact bytes for export rather than inventing a new observation.
-        if (event.oldVersion) {
+        if (event.oldVersion && event.oldVersion < 3) {
           const refused = request.transaction.objectStore(REFUSED);
           const cursor = request.transaction.objectStore(STORE).openCursor();
           cursor.onsuccess = () => {
@@ -66,9 +69,9 @@ export class Outbox {
     });
   }
 
-  async add({ provider, conversation, body, id, fingerprint, scope }) {
+  async add({ provider, conversation, body, id, fingerprint, scope, confirmation }) {
     const bytes = await body.arrayBuffer();
-    await this.run("readwrite", (store) => store.add({ provider, conversation, bytes, id, fingerprint, scope }));
+    await this.run("readwrite", (store) => store.add({ provider, conversation, bytes, id, fingerprint, scope, confirmation }));
   }
 
   async oldest() {
@@ -81,10 +84,10 @@ export class Outbox {
   }
 
   // Replace the payload with its own durable receipt in one transaction.
-  // Keep only receipts with outstanding discovery or file delivery.
-  async accept({ key, id, provider, conversation, scope, fingerprint }, receipt) {
+  // File delivery and an optional turn confirmation finish independently.
+  async accept({ key, id, provider, conversation, scope, fingerprint, confirmation }, receipt) {
     await this.run("readwrite", (store, accepted) => {
-      accepted.add({ key, id, provider, conversation, scope, fingerprint, receipt });
+      accepted.add({ key, id, provider, conversation, scope, fingerprint, receipt, confirmation });
       store.delete(key);
     }, [STORE, ACCEPTED]);
   }
@@ -95,15 +98,43 @@ export class Outbox {
       const request = store.index("conversation").getAll([provider, conversation]);
       request.onsuccess = () => { rows = request.result; };
     }, [ACCEPTED]);
+    return rows.filter((row) => !row.filesDone);
+  }
+
+  async confirmations() {
+    let rows;
+    await this.run("readonly", (store) => {
+      const request = store.index("confirmation").getAll();
+      request.onsuccess = () => { rows = request.result; };
+    }, [ACCEPTED]);
     return rows;
   }
 
-  async attempts(item) {
-    await this.run("readwrite", (store) => store.put(item), [ACCEPTED]);
+  // Update just this consumer's fields. A stale file callback must never
+  // resurrect a reported confirmation (or discard an unreported one).
+  async update(id, change) {
+    await this.run("readwrite", (store) => {
+      const request = store.get(id);
+      request.onsuccess = () => {
+        const item = request.result;
+        if (!item) return;
+        change(item);
+        if (item.filesDone && !item.confirmation) store.delete(id);
+        else store.put(item);
+      };
+    }, [ACCEPTED]);
   }
 
-  async complete(id) {
-    await this.run("readwrite", (store) => store.delete(id), [ACCEPTED]);
+  attempts({ id, files, failed }) {
+    return this.update(id, (item) => Object.assign(item, { files, failed }));
+  }
+
+  complete(id) {
+    return this.update(id, (item) => { item.filesDone = true; delete item.files; });
+  }
+
+  reported(id) {
+    return this.update(id, (item) => { delete item.confirmation; });
   }
 
   async count() {

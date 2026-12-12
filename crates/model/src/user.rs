@@ -172,8 +172,15 @@ pub enum UserWrite {
     ChatClaim {
         by: String,
     },
-    /// What the instance holding a chat action's claim reports.
-    ChatReport {
+    ChatUpdate {
+        action: String,
+        claim: ChatClaim,
+        update: Box<ChatUpdate>,
+    },
+    /// Immutable inputs of earlier authored requests. Their canonical hashes
+    /// include the supplied phase. Never admitted as new reports.
+    #[serde(rename = "chat_report")]
+    HistoricalChatReport {
         action: String,
         by: String,
         outcome: String,
@@ -487,6 +494,69 @@ pub struct ImportJobReport {
     pub detail: Option<String>,
 }
 
+/// The originating claim request distinguishes successive runs by one profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChatClaim {
+    pub by: String,
+    pub generation: String,
+}
+
+/// The document and provider account checked at the end of preparation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChatBinding {
+    pub tab: u64,
+    pub document: String,
+    pub scope: String,
+}
+
+crate::stored_names! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ChatFailure {
+        ProviderWarning => "provider_warning",
+        RateLimited => "rate_limited",
+        SafetyLocked => "safety_locked",
+        AuthChallenge => "auth_challenge",
+        CapabilityMismatch => "capability_mismatch",
+        ProviderDrift => "provider_drift",
+        NetworkError => "network_error",
+        Failed => "failed",
+    }
+}
+
+/// Only BeginSubmit spends permission. A confirmation carries the actual
+/// capture coordinate, even if it arrives after the worker lost its reply.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ChatUpdate {
+    Renew {},
+    BeginSubmit {
+        binding: ChatBinding,
+    },
+    Drafted {
+        url: String,
+        model: Option<String>,
+        effort: Option<String>,
+        project: Option<String>,
+        attachment_count: u64,
+    },
+    FailedBeforeTransfer {
+        reason: ChatFailure,
+        detail: String,
+    },
+    OutcomeUnknown {
+        detail: String,
+    },
+    Submitted {
+        binding: ChatBinding,
+        conversation: String,
+        turn: String,
+        capture: crate::capture_log::Receipt,
+        evidence: serde_json::Value,
+    },
+}
+
 /// How long an extension's chat claim lasts, in milliseconds.
 pub const CHAT_CLAIM_MS: i64 = 180_000;
 /// One thing that happened to a chat action.
@@ -529,21 +599,22 @@ impl ChatStatus {
     }
 }
 
-/// What an extension instance may report about the action it holds, and
-/// the state each outcome leaves; `progress` renews the claim.
-pub fn chat_outcome(kind: &str) -> Option<Option<ChatStatus>> {
+/// Terminal and uncertain outcomes in the retained event history.
+pub fn chat_outcome(kind: &str) -> Option<ChatStatus> {
     Some(match kind {
-        "progress" => None,
-        "drafted" => Some(ChatStatus::Drafted),
-        "submitted" => Some(ChatStatus::Submitted),
-        "outcome_unknown" => Some(ChatStatus::OutcomeUnknown),
-        "rate_limited" | "auth_challenge" | "safety_locked" | "provider_warning" => {
-            Some(ChatStatus::Blocked)
-        }
-        "failed" | "network_error" | "capability_mismatch" | "provider_drift" => {
-            Some(ChatStatus::Failed)
-        }
-        _ => return None,
+        "drafted" => ChatStatus::Drafted,
+        "submitted" => ChatStatus::Submitted,
+        "outcome_unknown" => ChatStatus::OutcomeUnknown,
+        _ => match ChatFailure::from_name(kind)? {
+            ChatFailure::RateLimited
+            | ChatFailure::AuthChallenge
+            | ChatFailure::SafetyLocked
+            | ChatFailure::ProviderWarning => ChatStatus::Blocked,
+            ChatFailure::Failed
+            | ChatFailure::NetworkError
+            | ChatFailure::CapabilityMismatch
+            | ChatFailure::ProviderDrift => ChatStatus::Failed,
+        },
     })
 }
 
@@ -584,7 +655,7 @@ impl ChatAction {
 
     /// The state at `now`, and the instance holding an unexpired claim.
     pub fn status(&self, now: i64) -> (ChatStatus, Option<&str>) {
-        chat_status(self.needs_approval, &self.events, now)
+        chat_state(self.needs_approval, &self.events).status(now)
     }
 
     /// The instance that started sending may still confirm the outcome, without
@@ -597,75 +668,66 @@ impl ChatAction {
     }
 }
 
-/// The state a chat action's events leave, before the clock decides
-/// whether a claim has expired.
-fn chat_state(needs_approval: bool, events: &[ChatEvent]) -> ChatState<'_> {
-    let mut status = if needs_approval {
-        ChatStatus::AwaitingApproval
-    } else {
-        ChatStatus::Queued
-    };
-    let mut claim: Option<(&str, i64)> = None;
-    // A later display phase or claim renewal cannot undo a possible send.
-    let mut sending_by = None;
-    for e in events {
-        match e.kind.as_str() {
-            "approved" => status = ChatStatus::Queued,
-            "declined" => status = ChatStatus::Cancelled,
+/// The same constant-space fold serves history and ordered SQL aggregates.
+/// The writer checks generations before appending live facts. A historical
+/// sending phase also spends permission, even if later progress changed it.
+pub struct ChatState<S> {
+    status: ChatStatus,
+    claim: Option<(S, i64)>,
+    sending_by: Option<S>,
+}
+
+impl<S: Clone + Eq> ChatState<S> {
+    pub fn new(needs_approval: bool) -> Self {
+        Self {
+            status: if needs_approval {
+                ChatStatus::AwaitingApproval
+            } else {
+                ChatStatus::Queued
+            },
+            claim: None,
+            sending_by: None,
+        }
+    }
+
+    pub fn observe(&mut self, kind: &str, phase: &str, by: Option<S>, at: i64) {
+        let expires = at.saturating_add(CHAT_CLAIM_MS);
+        match kind {
+            "approved" => self.status = ChatStatus::Queued,
+            "declined" => self.status = ChatStatus::Cancelled,
             "claimed"
-                if sending_by.is_none()
-                    && matches!(status, ChatStatus::Queued | ChatStatus::Claimed) =>
+                if self.sending_by.is_none()
+                    && matches!(self.status, ChatStatus::Queued | ChatStatus::Claimed) =>
             {
-                status = ChatStatus::Claimed;
-                claim = e.by.as_deref().map(|by| (by, e.at + CHAT_CLAIM_MS));
+                self.status = ChatStatus::Claimed;
+                self.claim = by.map(|by| (by, expires));
             }
-            "progress" => {
-                if status == ChatStatus::Claimed
-                    && let Some((by, until)) = claim
-                    && e.by.as_deref() == Some(by)
-                    && e.at <= until
+            "progress" | "renew" | "begin_submit" => {
+                if self.status == ChatStatus::Claimed
+                    && let Some((holder, until)) = &mut self.claim
+                    && by.as_ref() == Some(&*holder)
+                    && at <= *until
                 {
-                    if e.phase == "sending" {
-                        sending_by.get_or_insert(by);
+                    if kind == "begin_submit" || (kind == "progress" && phase == "sending") {
+                        self.sending_by.get_or_insert_with(|| holder.clone());
                     }
-                    claim = Some((by, e.at + CHAT_CLAIM_MS));
+                    *until = expires;
                 }
             }
-            kind => {
-                if let Some(Some(next)) = chat_outcome(kind) {
-                    status = next;
-                    claim = None;
+            _ => {
+                if let Some(next) = chat_outcome(kind) {
+                    self.status = next;
+                    self.claim = None;
                 }
             }
         }
     }
-    ChatState {
-        status,
-        claim,
-        sending_by,
-    }
-}
 
-/// The state at `now` that `events` leave a chat action in, and the
-/// instance holding an unexpired claim.
-pub fn chat_status(
-    needs_approval: bool,
-    events: &[ChatEvent],
-    now: i64,
-) -> (ChatStatus, Option<&str>) {
-    chat_state(needs_approval, events).status(now)
-}
-
-struct ChatState<'a> {
-    status: ChatStatus,
-    claim: Option<(&'a str, i64)>,
-    sending_by: Option<&'a str>,
-}
-
-impl<'a> ChatState<'a> {
-    fn status(&self, now: i64) -> (ChatStatus, Option<&'a str>) {
-        match (self.status, self.claim) {
-            (ChatStatus::Claimed, Some((by, until))) if until >= now => (self.status, Some(by)),
+    pub fn status(&self, now: i64) -> (ChatStatus, Option<S>) {
+        match (self.status, &self.claim) {
+            (ChatStatus::Claimed, Some((by, until))) if *until >= now => {
+                (self.status, Some(by.clone()))
+            }
             (ChatStatus::Claimed, _) if self.sending_by.is_some() => {
                 (ChatStatus::OutcomeUnknown, None)
             }
@@ -673,6 +735,14 @@ impl<'a> ChatState<'a> {
             _ => (self.status, None),
         }
     }
+}
+
+fn chat_state(needs_approval: bool, events: &[ChatEvent]) -> ChatState<&str> {
+    let mut state = ChatState::new(needs_approval);
+    for e in events {
+        state.observe(&e.kind, &e.phase, e.by.as_deref(), e.at);
+    }
+    state
 }
 
 /// How long an extension's import job claim lasts, in milliseconds.

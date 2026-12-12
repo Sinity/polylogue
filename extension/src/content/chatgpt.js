@@ -82,6 +82,18 @@
     return { headers: found, scope };
   }
 
+  async function actionScope({ action, generation, prepared }) {
+    const { failed, scope } = await signIn();
+    // Both scripts run in this extension's isolated world. Navigation
+    // replaces the document and loses the prepared run, even on the same URL.
+    const run = globalThis.__polylogueChatAttachments;
+    if (!run || run.actionId !== action || run.runId !== generation || (prepared && !run.verify)) {
+      return { status: 409, error: "chat_document_changed" };
+    }
+    if (prepared) run.verify();
+    return failed || (scope ? { status: 200, info: { scope } } : { status: 409, error: "provider_scope_unknown" });
+  }
+
   async function checkScope(scope) {
     const { failed, scope: observed } = await signIn();
     if (failed || observed !== (scope ?? null)) {
@@ -254,7 +266,7 @@
   }
 
   globalThis.polylogueProvider = {
-    name: "chatgpt", conversationId, temporary, currentConversation, fetchConversation, list, fetchFile, checkScope, generating,
+    name: "chatgpt", conversationId, temporary, currentConversation, fetchConversation, list, fetchFile, checkScope, actionScope, generating,
     shownMessages, messageAt, messageChanged, messageAttributes: MESSAGE_ATTRIBUTES, chipPlace,
   };
 })();
