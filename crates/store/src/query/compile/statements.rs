@@ -27,6 +27,9 @@ pub struct KeyedRows {
     pub rows: String,
     /// The count of selected rows and of those without a similarity.
     pub count: String,
+    /// Unordered membership is sufficient until a window cuts the keys.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub members: Option<String>,
     /// Text-selection alternatives before row hydration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search: Option<TextSearch>,
@@ -149,12 +152,16 @@ impl Statements {
     pub fn members(&self, counts_near: bool) -> String {
         let near = if counts_near { "_near" } else { "1" };
         match self {
-            Statements::Keyed(keyed) => format!("SELECT _pk, _near FROM ({})", keyed.keys),
-            Statements::Derived(DerivedRows {
+            Statements::Keyed(KeyedRows {
+                members: Some(members),
+                ..
+            })
+            | Statements::Derived(DerivedRows {
                 members: Some(members),
                 ..
             }) => members.clone(),
-            Statements::Derived(DerivedRows { rows, .. }) => {
+            Statements::Keyed(KeyedRows { keys: rows, .. })
+            | Statements::Derived(DerivedRows { rows, .. }) => {
                 format!("SELECT _pk, {near} AS _near FROM ({rows})")
             }
         }
@@ -264,6 +271,7 @@ impl super::Program {
         match &mut self.statements {
             Statements::Keyed(keyed) => {
                 keyed.keys = cut(&keyed.keys, &self.order);
+                keyed.members = None;
                 // The cut holds the selection's rows from its offset on, so
                 // its count follows from the selection's, which ranks
                 // nothing; rows without a similarity, ordered after every

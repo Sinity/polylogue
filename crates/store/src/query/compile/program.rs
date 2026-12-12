@@ -20,9 +20,9 @@ struct SelectionSql<'s> {
     /// A `| measure` stage reads this selection: its population keeps the
     /// sessions a default would hide.
     measured: bool,
-    /// The `similar:` text to rank by and the rows whose texts it scores,
+    /// The `similar:` text to rank by and the unit whose texts it scores,
     /// built once the rows are complete.
-    similar: Option<(SemanticMatch, RowContext)>,
+    similar: Option<(SemanticMatch, Unit)>,
     ranking: Option<Ranking>,
     /// The scope that can drive the ranked text search.
     search_scope: Option<super::search::SearchScope>,
@@ -45,6 +45,7 @@ struct Population {
     ctes: String,
     from: String,
     condition: String,
+    similarity: Option<String>,
 }
 
 impl RowStatements {
@@ -157,10 +158,7 @@ impl<'a> Compiler<'a> {
                     text: semantic.text.clone(),
                     text_ranked: false,
                 },
-                RowContext {
-                    unit: semantic.unit,
-                    a: scope.a.clone(),
-                },
+                semantic.unit,
             )),
             None => None,
         };
@@ -383,29 +381,31 @@ impl<'a> Compiler<'a> {
         parts: &mut SelectionSql<'_>,
     ) -> Result<Option<Population>, QueryError> {
         let rows_answer = parts.matched.is_none() && parts.measure.is_none();
+        let population_ctes = self.ctes.len();
         let similarity = match parts.similar.take().filter(|_| rows_answer) {
-            Some((mut near, rows)) => {
+            Some((mut near, unit)) => {
                 near.text_ranked = parts.ranking.is_some();
-                Some(self.similarity(&near, &rows, &parts.scope, &parts.where_sql))
+                Some(self.similarity(&near, unit, &parts.scope, &parts.where_sql))
             }
             None => None,
         };
         let scope = &parts.scope;
-        let unfused = similarity.clone().map(Ranking::Similar);
         let count_relation = rows_answer.then(|| {
+            let ctes = &self.ctes[..population_ctes];
             let ctes = match &parts.ranking {
                 Some(Ranking::Text(text)) => {
                     let leg = &text.leg;
-                    let mut ctes = self.ctes.clone();
+                    let mut ctes = ctes.to_vec();
                     ctes.splice(leg.ctes.clone(), leg.matching.iter().cloned());
                     super::search::with(&ctes)
                 }
-                _ => super::search::with(&self.ctes),
+                _ => super::search::with(ctes),
             };
             Population {
                 ctes,
-                from: self.from(scope, unfused.as_ref().or(parts.ranking.as_ref())),
+                from: self.from(scope, None),
                 condition: and_all(&parts.where_sql),
+                similarity: similarity.as_ref().map(|near| near.member_score.clone()),
             }
         });
         parts.ranking = match (parts.ranking.take(), similarity) {
@@ -478,8 +478,7 @@ impl<'a> Compiler<'a> {
         // whether any of their texts has one, so it scores nothing.
         let count = Some(match ranking.and_then(Ranking::has_vector) {
             Some(has_vector) if count_relation.is_some() => format!(
-                "{count_ctes}SELECT count(*), count(*) FILTER (WHERE NOT {has_vector}) FROM {} WHERE {count_where}",
-                self.from(scope, None)
+                "{count_ctes}SELECT count(*), count(*) FILTER (WHERE NOT {has_vector}) FROM {count_from} WHERE {count_where}"
             ),
             _ => format!(
                 "{count_ctes}SELECT count(*), {} FROM {count_from} WHERE {count_where}",
@@ -489,9 +488,13 @@ impl<'a> Compiler<'a> {
                 )
             ),
         });
+        let member_score = count_relation
+            .as_ref()
+            .and_then(|population| population.similarity.as_deref())
+            .or(similarity)
+            .unwrap_or("1");
         let members = Some(format!(
-            "{count_ctes}SELECT {pk} AS _pk,{} AS _near FROM {count_from} WHERE {count_where}",
-            similarity.unwrap_or("1")
+            "{count_ctes}SELECT {pk} AS _pk,{member_score} AS _near FROM {count_from} WHERE {count_where}"
         ));
         let (hidden, mut keys) = self.selection_order(&order, ranking);
         // A unit whose rows are computed (an aggregate, a relation over
@@ -884,18 +887,21 @@ impl<'a> Compiler<'a> {
         self.program_notes(&columns);
         // Only the answer's own rows are read key first; a stage or a
         // combination over them reads them whole.
-        let statements = match (keyed, row_count) {
-            (Some((keys, rows)), Some(count)) if purpose.answer => Statements::Keyed(KeyedRows {
-                keys,
-                rows,
-                count,
-                search,
-                similar,
-            }),
-            (_, count) => Statements::Derived(DerivedRows {
+        let statements = match (keyed, row_count, row_membership) {
+            (Some((keys, rows)), Some(count), Some(members)) if purpose.answer => {
+                Statements::Keyed(KeyedRows {
+                    keys,
+                    rows,
+                    count,
+                    members: Some(members),
+                    search,
+                    similar,
+                })
+            }
+            (_, count, members) => Statements::Derived(DerivedRows {
                 rows: sql,
                 count,
-                members: row_membership,
+                members,
             }),
         };
         Program {

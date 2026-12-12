@@ -85,9 +85,16 @@ pub enum Search {
 pub struct Hits<'a> {
     pub cte: &'a str,
     pub index: Index,
-    pub source: bool,
+    pub rank: HitRank,
     /// The scope's candidate blocks, when the scope drives the search.
     pub scope: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HitRank {
+    None,
+    Score,
+    Source,
 }
 
 impl Hits<'_> {
@@ -146,7 +153,7 @@ pub struct HitRelation {
     /// same name as the ranked relation tested by `condition`.
     pub matching: Option<String>,
     pub condition: String,
-    pub rank: String,
+    pub rank: Option<String>,
     pub source: Option<HitSource>,
 }
 
@@ -168,7 +175,7 @@ fn documents_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
         ctes: vec![],
         matching: None,
         condition: format!("EXISTS(SELECT 1 {from})"),
-        rank: format!("(SELECT min(h.rank) {from})"),
+        rank: (h.rank != HitRank::None).then(|| format!("(SELECT min(h.rank) {from})")),
         source: None,
     })
 }
@@ -177,7 +184,7 @@ fn sessions_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
     let sessions = format!("{}_sessions", h.cte);
     let (mut ctes, blocks) = h.blocks();
     let eligible = format!(
-        "{}{} AND {}",
+        "{blocks} CROSS JOIN message xm ON xm.pk=xb.message_pk WHERE {}{} AND {}",
         h.block_kind("xb"),
         h.writer("xm"),
         fields::own_messages("xm", None),
@@ -187,18 +194,26 @@ fn sessions_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
          CROSS JOIN session_link l ON l.child_id=cs.id AND l.kind IN ({STRUCTURAL_KINDS}) \
          CROSS JOIN session parent ON parent.id=l.parent_id"
     );
+    let matching = || {
+        format!(
+            "{sessions} AS (WITH RECURSIVE ancestors(hit_session) AS (\
+             SELECT xm.session_pk {eligible} UNION \
+             SELECT parent.pk FROM ancestors child {parents}) \
+             SELECT hit_session AS session_pk FROM ancestors)"
+        )
+    };
     // Find the owning sessions from the hits, then their subagent ancestors.
     // A session's best own source suffices for every ancestor. UNION over
     // the session and kept score/source bounds cycles and shared descendants.
     // Recursive expansion stays driven by those hits even after ANALYZE.
-    let rows = if h.source {
+    let source = h.rank == HitRank::Source;
+    let rows = if source {
         let own = crate::search::best_source("candidates", "hit_session");
         let inherited = crate::search::best_source("ancestors", "hit_session");
         format!(
             "{sessions} AS MATERIALIZED (WITH RECURSIVE \
              candidates AS MATERIALIZED (SELECT xm.session_pk AS hit_session,xb.pk AS block,xm.at,xm.id AS message,h.rank \
-               {blocks} \
-               CROSS JOIN message xm ON xm.pk=xb.message_pk WHERE {eligible}), \
+               {eligible}), \
              owned AS MATERIALIZED ({own}), \
              ancestors(hit_session,block,at,message,rank) AS (\
                SELECT hit_session,block,at,message,rank FROM owned UNION \
@@ -206,42 +221,24 @@ fn sessions_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
              SELECT hit_session AS session_pk,block,at,rank FROM ({inherited}))"
         )
     } else {
-        format!(
-            "{sessions} AS MATERIALIZED (WITH RECURSIVE \
-         matched(session_pk, rank) AS MATERIALIZED (\
-           SELECT xm.session_pk, min(h.rank) FROM {texts} h \
-           CROSS JOIN block xb ON xb.text_id=h.text_id \
-           CROSS JOIN message xm ON xm.pk=xb.message_pk \
-           WHERE {eligible} GROUP BY xm.session_pk), \
-         ancestors(hit_session, rank) AS (\
-           SELECT session_pk, rank FROM matched UNION \
-           SELECT parent.pk, child.rank FROM ancestors child {parents}) \
-         SELECT hit_session AS session_pk, min(rank) AS rank FROM ancestors GROUP BY hit_session)",
-            texts = h.cte
-        )
+        matching()
     };
     ctes.push(rows);
     Some(HitRelation {
         ctes,
-        matching: h.source.then(|| {
-            format!(
-                "{sessions} AS (WITH RECURSIVE ancestors(hit_session) AS (\
-                 SELECT xm.session_pk {blocks} \
-                 CROSS JOIN message xm ON xm.pk=xb.message_pk WHERE {eligible} UNION \
-                 SELECT parent.pk FROM ancestors child {parents}) \
-                 SELECT hit_session AS session_pk FROM ancestors)"
-            )
-        }),
+        matching: source.then(matching),
         // A missing related session has no hits, including under NOT.
         condition: format!(
             "({s}.pk IS NOT NULL AND {s}.pk IN (SELECT session_pk FROM {sessions}))",
             s = a.s
         ),
-        rank: format!(
-            "(SELECT rank FROM {sessions} h WHERE h.session_pk={}.pk)",
-            a.s
-        ),
-        source: h.source.then(|| HitSource {
+        rank: source.then(|| {
+            format!(
+                "(SELECT rank FROM {sessions} h WHERE h.session_pk={}.pk)",
+                a.s
+            )
+        }),
+        source: source.then(|| HitSource {
             block: format!(
                 "(SELECT block FROM {sessions} h WHERE h.session_pk={}.pk)",
                 a.s
@@ -255,7 +252,7 @@ fn sessions_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
 }
 
 fn messages_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
-    if h.source {
+    if h.rank == HitRank::Source {
         let (mut ctes, blocks) = h.blocks();
         let found = format!("{}_messages", h.cte);
         let sources = format!("{found}_sources");
@@ -279,10 +276,10 @@ fn messages_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
                 "{found} AS (SELECT xm.pk AS hit_message {eligible})"
             )),
             condition: format!("{}.pk IN (SELECT hit_message FROM {found})", a.m),
-            rank: format!(
+            rank: Some(format!(
                 "(SELECT rank FROM {sources} h WHERE h.hit_message={}.pk)",
                 a.m
-            ),
+            )),
             source: Some(HitSource {
                 block: format!(
                     "(SELECT block FROM {sources} h WHERE h.hit_message={}.pk)",
@@ -295,25 +292,26 @@ fn messages_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
             }),
         });
     }
-    let from = format!(
-        "FROM {cte} h JOIN block xb ON xb.text_id = h.text_id \
-         WHERE xb.message_pk = {m}.pk AND {}",
-        h.block_kind("xb"),
-        cte = h.cte,
-        m = a.m
-    );
+    let kind = h.block_kind("xb");
+    let writer = h.writer(&a.m);
     let holding = format!(
         "{m}.pk IN (SELECT xb.message_pk FROM {cte} h JOIN block xb ON xb.text_id = h.text_id \
-         WHERE {})",
-        h.block_kind("xb"),
+         WHERE {kind})",
         cte = h.cte,
         m = a.m
     );
     Some(HitRelation {
         ctes: vec![],
         matching: None,
-        condition: format!("({holding}{})", h.writer(&a.m)),
-        rank: format!("(SELECT min(h.rank) {from})"),
+        condition: format!("({holding}{writer})"),
+        rank: (h.rank == HitRank::Score).then(|| {
+            format!(
+                "(SELECT min(h.rank) FROM {cte} h JOIN block xb ON xb.text_id=h.text_id \
+                 WHERE xb.message_pk={m}.pk AND {kind}{writer})",
+                cte = h.cte,
+                m = a.m,
+            )
+        }),
         source: None,
     })
 }
@@ -328,11 +326,12 @@ fn blocks_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
             b = a.b,
             cte = h.cte
         ),
-        rank: format!(
-            "(SELECT h.rank FROM {cte} h WHERE h.text_id={b}.text_id)",
-            b = a.b,
-            cte = h.cte
-        ),
+        rank: (h.rank != HitRank::None).then(|| {
+            format!(
+                "(SELECT h.rank FROM {} h WHERE h.text_id={}.text_id)",
+                h.cte, a.b
+            )
+        }),
         source: None,
     })
 }
@@ -350,7 +349,7 @@ fn tool_call_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
         ctes: vec![],
         matching: None,
         condition: format!("EXISTS (SELECT 1 {from})"),
-        rank: format!("(SELECT min(h.rank) {from})"),
+        rank: (h.rank != HitRank::None).then(|| format!("(SELECT min(h.rank) {from})")),
         source: None,
     })
 }

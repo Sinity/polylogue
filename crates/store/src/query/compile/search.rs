@@ -189,7 +189,7 @@ impl Compiler<'_> {
                 polylogue_query::search::SnippetIndex::Prose => Index::Prose,
                 polylogue_query::search::SnippetIndex::Output => Index::Output,
             },
-            source: false,
+            rank: units::HitRank::None,
             scope: None,
         };
         let kind = hits.block_kind("b");

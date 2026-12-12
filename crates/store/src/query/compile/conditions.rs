@@ -303,8 +303,12 @@ impl<'a> Compiler<'a> {
         let alternate_languages = (scope.unit == Unit::Messages && index == Index::Prose)
             .then_some(cx.alternates)
             .flatten();
-        let source = alternate_languages.is_none() && top.is_some();
-        let plans = source && top.is_some_and(|top| top.plans);
+        let rank = match (top, alternate_languages) {
+            (None, _) => units::HitRank::None,
+            (Some(_), Some(_)) => units::HitRank::Score,
+            (Some(_), None) => units::HitRank::Source,
+        };
+        let plans = rank == units::HitRank::Source && top.is_some_and(|top| top.plans);
         let scoped = plans && matches!(scope.unit, Unit::Sessions | Unit::Messages);
         let parameter_start = self.params.len();
         let param = self.text_param(&match_text);
@@ -316,7 +320,7 @@ impl<'a> Compiler<'a> {
                 &units::Hits {
                     cte: &cte,
                     index,
-                    source,
+                    rank,
                     scope,
                 },
             )
@@ -328,39 +332,42 @@ impl<'a> Compiler<'a> {
         let scoped_ctes = scoped
             .then(|| hits(Some(candidates.as_str())).map(|scoped| scoped.ctes))
             .flatten();
+        // Thinking shares the text postings and differs in eligible block kinds.
+        let text_index = snippet_index.unwrap_or(polylogue_query::search::SnippetIndex::Prose);
         let start = self.ctes.len();
-        let mut leg = ranking::FullTextPart {
-            index: snippet_index.unwrap_or(polylogue_query::search::SnippetIndex::Prose),
-            expression: match_text,
-            parameter: param,
-            name: cte,
-            ctes: start..start,
-            matching: vec![],
-            scoped: scoped_ctes,
-        };
-        self.ctes.push(leg.indexed(None));
-        self.ctes.extend(hits_relation.ctes);
+        // Keep the compound FTS lookup separate from correlated predicates.
+        // Flattening it into the call-or-result block test can include calls
+        // with no matching output.
+        let posting_matches = format!(
+            "{cte} AS MATERIALIZED ({})",
+            crate::search::matching_texts(text_index, &param)
+        );
+        let mut matching = vec![];
         if top.is_some() {
-            leg.matching.push(format!(
-                "{} AS ({})",
-                leg.name,
-                crate::search::matching_texts(leg.index, &leg.parameter),
+            matching.push(posting_matches);
+            matching.extend(hits_relation.matching);
+            self.ctes.push(format!(
+                "{cte} AS MATERIALIZED ({})",
+                crate::search::ranked_texts(text_index, &param, None, None)
             ));
-            leg.matching.extend(hits_relation.matching);
+        } else {
+            self.ctes.push(posting_matches);
         }
+        self.ctes.extend(hits_relation.ctes);
         let alternate = if let Some(languages) = alternate_languages {
-            let alternates = format!("{}_alternates", leg.name);
+            let alternates = format!("{cte}_alternates");
             let hits = |rank| {
                 format!(
                     "{alternates} AS MATERIALIZED (SELECT vt.alternate,vt.position{rank} \
                  FROM alternate_fts JOIN alternate_text vt ON vt.rowid=alternate_fts.rowid \
-                 WHERE alternate_fts MATCH {})",
-                    leg.parameter
+                 WHERE alternate_fts MATCH {param})"
                 )
             };
-            self.ctes.push(hits(",bm25(alternate_fts) AS rank"));
             if top.is_some() {
-                leg.matching.push(hits(""));
+                matching.push(hits(""));
+                self.ctes.push(hits(",bm25(alternate_fts) AS rank"));
+            } else {
+                self.ctes.push(hits(""));
             }
             let mut language = Vec::new();
             for lang in languages {
@@ -384,17 +391,24 @@ impl<'a> Compiler<'a> {
             None
         };
         if let Some(top) = top {
-            leg.ctes.end = self.ctes.len();
+            let rank = hits_relation.rank.expect("a top-level text rank");
             *top.ranking.borrow_mut() = Some(ranking::TextRank {
                 expression: match &alternate {
-                    Some((_, rank)) => format!(
-                        "min(coalesce({},1e30),coalesce({rank},1e30))",
-                        hits_relation.rank
-                    ),
-                    None => hits_relation.rank,
+                    Some((_, alternate_rank)) => {
+                        format!("min(coalesce({rank},1e30),coalesce({alternate_rank},1e30))")
+                    }
+                    None => rank,
                 },
                 source: hits_relation.source,
-                leg,
+                leg: ranking::FullTextPart {
+                    index: text_index,
+                    expression: match_text,
+                    parameter: param,
+                    name: cte,
+                    ctes: start..self.ctes.len(),
+                    matching,
+                    scoped: scoped_ctes,
+                },
                 plans,
             });
         }
