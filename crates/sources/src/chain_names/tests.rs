@@ -286,6 +286,44 @@ fn ranged_rows(step: &ParseStep, end: u64) -> Vec<Json> {
     rows
 }
 
+/// Some sources write a name as several fields. Form the allowed references
+/// from the original records independently of the parser's rows.
+fn scoped_names(origin: &str, text: &str) -> Option<std::collections::BTreeSet<String>> {
+    let mut records = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<Json>(line).unwrap());
+    let mut names = std::collections::BTreeSet::new();
+    match origin {
+        "shell-assistant" => {
+            for record in records {
+                let frame = &record["frame"];
+                // Each frame refers to the request of this exact attempt.
+                names.insert(format!(
+                    "{}:{}:{}:{}:0",
+                    record["scope"].as_str().unwrap(),
+                    frame["session"].as_str().unwrap(),
+                    frame["turn"].as_str().unwrap(),
+                    frame["attempt"].as_str().unwrap(),
+                ));
+            }
+        }
+        "pi" => {
+            let header = records.next().unwrap();
+            let session = header["id"].as_str().unwrap();
+            for entry in records {
+                for key in ["id", "parentId"] {
+                    if let Some(id) = entry[key].as_str() {
+                        names.insert(format!("{session}:{id}"));
+                    }
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(names)
+}
+
 /// docs/architecture.md, Parsers: a parent, a placement, a link's branch
 /// point and an alias's target are written by the name the source used, or
 /// for a content-named message by its content and position: never by
@@ -297,6 +335,7 @@ fn rows_carry_names_as_the_source_writes_them() {
         let (step, _) = parser.step(None, &bytes, 0).unwrap();
         let out = &step.output;
         let text = String::from_utf8_lossy(&bytes);
+        let scoped = scoped_names(&origin, &text);
         let named = out.aliases.iter().map(|alias| &alias.name);
         let written = out
             .messages
@@ -312,8 +351,12 @@ fn rows_carry_names_as_the_source_writes_them() {
             .chain(named);
         for id in written {
             let native = id.native().as_str();
+            let written = match &scoped {
+                Some(names) => id.origin().as_str() == origin && names.contains(native),
+                None => content_ids::as_written(id).is_some() || text.contains(native),
+            };
             assert!(
-                content_ids::as_written(id).is_some() || text.contains(native),
+                written,
                 "{origin} {}: {id} is not a name the input writes",
                 path.display()
             );
