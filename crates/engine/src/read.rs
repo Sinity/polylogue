@@ -111,6 +111,7 @@ fn compare_stored(
     work: &mut CaptureTimes,
 ) -> io::Result<bool> {
     let extents = chain.extents().map_err(io::Error::other)?;
+    let ranges = chain.ranges(blobs);
     file.rewind()?;
     let mut bytes = vec![0; 1 << 16];
     let mut at = 0;
@@ -147,7 +148,7 @@ fn compare_stored(
                 None => {
                     work.prefix_stored_bytes += size as u64;
                     let from = extent.offset + extent.length - left;
-                    let stored = chain.read_range(blobs, from, from + size as u64);
+                    let stored = ranges.read(from, from + size as u64);
                     if !stored.is_ok_and(|stored| stored == bytes[..size]) {
                         return Ok(false);
                     }

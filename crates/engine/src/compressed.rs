@@ -224,8 +224,7 @@ impl RolloutCapture {
     /// hands them to the writer as one group. Runs on a parse worker, which
     /// goes on to other work while the writer stores them.
     pub(crate) fn run(self, context: &crate::pool::Context) -> CapturedRollout {
-        let (archive, blobs) = (&context.archive, &context.blobs);
-        let (writer, read_memory) = (context, context.read_memory);
+        let archive = &context.archive;
         let (path, input, facts) = (self.path.clone(), self.input.clone(), self.facts);
         let found_origin = self.found_origin;
         let mut capture = crate::CaptureTimes::default();
@@ -241,28 +240,14 @@ impl RolloutCapture {
                 } else {
                     read::FrozenFile::sample(&self.path, self.facts, &archive.staging_dir())?
                 };
-                let first = self.store(
-                    archive,
-                    blobs,
-                    writer,
-                    read_memory,
-                    sample.as_ref(),
-                    &mut capture,
-                )?;
+                let first = self.store(context, sample.as_ref(), &mut capture)?;
                 if first.is_some() || compressed || sample.is_some() {
                     return Ok(first);
                 }
                 let frozen =
                     read::freeze_after_growth(&self.path, self.facts, &archive.staging_dir())?;
                 match frozen {
-                    Some(frozen) => self.store(
-                        archive,
-                        blobs,
-                        writer,
-                        read_memory,
-                        Some(&frozen),
-                        &mut capture,
-                    ),
+                    Some(frozen) => self.store(context, Some(&frozen), &mut capture),
                     None => Ok(None),
                 }
             });
@@ -285,10 +270,7 @@ impl RolloutCapture {
 
     fn store(
         &self,
-        archive: &polylogue_store::Archive,
-        blobs: &Arc<polylogue_store::blobs::Blobs>,
         serving: &crate::pool::Context,
-        read_memory: u64,
         frozen: Option<&read::FrozenFile>,
         work: &mut crate::CaptureTimes,
     ) -> Result<Option<(RolloutCaptureState, RolloutReply)>, EngineError> {
@@ -300,7 +282,7 @@ impl RolloutCapture {
         let mut observation = self.observation.clone();
         let origin = read_as(found_origin);
         let compressed = found_origin.compressed_form_of.is_some();
-        let reads = serving.writer().read_pool(1, read_memory)?;
+        let (archive, blobs) = (&serving.archive, &serving.blobs);
         let (mut source, observed) = match frozen {
             Some(frozen) => {
                 let source = frozen.open()?;
@@ -334,17 +316,7 @@ impl RolloutCapture {
         } else {
             None
         };
-        // A read holds the index file against the writer's commits, so each
-        // read ends before the file's bytes are compared or prepared.
-        let (previous, chain) = {
-            let reader = reads.reader()?;
-            let previous = reader.latest_stored_chain(id)?;
-            let chain = match &previous {
-                Some(previous) => Some(reader.stored_chain(id, previous.chain, previous.stored)?),
-                _ => None,
-            };
-            (previous, chain)
-        };
+        let (previous, chain) = archive.open_latest_chain(id)?.unzip();
         let mut stream = decoded(&source, compressed)?;
         let mut same = false;
         let mut appended = false;
@@ -352,10 +324,13 @@ impl RolloutCapture {
         // The copy ends inside the stored chain and every byte it holds is
         // the chain's byte at its place: how many bytes it holds.
         let mut shorter = None;
-        if let Some(chain) = chain {
+        let mut record_start = 0;
+        if let Some(chain) = &chain {
             let compared =
                 compare_rollout_prefix(chain.reader(Arc::clone(blobs)), &mut stream, path, work)?;
-            if compared == RolloutPrefix::Matches {
+            chain.release();
+            if let RolloutPrefix::Matches { after_newline } = compared {
+                record_start = after_newline;
                 same = stream.fill_buf()?.is_empty();
                 appended = !same;
             } else {
@@ -365,6 +340,7 @@ impl RolloutCapture {
                 // A copy ending where a stored revision ends is that
                 // revision seen again; one ending between revisions is the
                 // chain seen back holding a prefix.
+                let reads = serving.writer().read_pool(1, serving.read_memory)?;
                 historical = matching_revision(&reads.reader()?, blobs, id, &source, compressed)?;
                 if historical.is_some() {
                     shorter = None;
@@ -412,16 +388,17 @@ impl RolloutCapture {
         if let Some(references) = &self.references
             && added > 0
         {
-            let from = match (&previous, appended) {
-                (Some(previous), true) => previous.stored,
-                _ => 0,
-            };
-            references.collect(
+            // The comparison already saw the last record boundary. Only
+            // a record split by the append needs any stored bytes again.
+            let prefix = chain.filter(|_| appended).unwrap_or_default();
+            let carry = prefix.reader_from(Arc::clone(blobs), record_start)?;
+            let new = prepared.as_ref().expect("new bytes").reader()?;
+            references.collect_from(
                 serving,
                 id,
-                previous.as_ref().map(|previous| previous.chain),
-                from,
-                prepared.as_ref().expect("new bytes").reader()?,
+                Some(&prefix),
+                record_start,
+                carry.chain(new),
                 &mut collected,
             )?;
         }
@@ -519,9 +496,8 @@ impl RolloutCapture {
     }
 }
 
-#[derive(PartialEq, Eq)]
 enum RolloutPrefix {
-    Matches,
+    Matches { after_newline: u64 },
     Shorter(u64),
     Different,
 }
@@ -541,16 +517,21 @@ fn compare_rollout_prefix(
     let mut left = [0; 65536];
     let mut right = [0; 65536];
     let mut compared = 0;
+    let mut after_newline = 0;
     let result = (|| {
         loop {
             let n = stored.read(&mut left)?;
             if n == 0 {
-                return Ok(RolloutPrefix::Matches);
+                return Ok(RolloutPrefix::Matches { after_newline });
             }
             let held = read_up_to(source, &mut right[..n])?;
             work.prefix_bytes += held as u64;
+            work.prefix_stored_bytes += held as u64;
             if left[..held] != right[..held] {
                 return Ok(RolloutPrefix::Different);
+            }
+            if let Some(last) = left[..held].iter().rposition(|&byte| byte == b'\n') {
+                after_newline = compared + last as u64 + 1;
             }
             compared += held as u64;
             if held < n {

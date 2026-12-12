@@ -14,7 +14,8 @@ pub const CHAIN_CACHE_KIB: u64 = 256;
 
 /// A chain's extent list, read where it is stored through the chain's own
 /// read-only handle. The handle holds a read transaction only while the
-/// chain's bytes are being read: it opens at the first extent lookup and
+/// chain's bytes are being read: it starts at load for an immediate read
+/// or at the first extent lookup for a detached chain, and
 /// closes when a read reaches its end or the reader is about to wait
 /// ([`ExtentList::release`]), so a loaded chain that is not being read never
 /// pins the write-ahead log. Every transaction first checks that the extents
@@ -92,7 +93,7 @@ impl ExtentList {
     ) -> Result<(Self, Option<BlobHash>)> {
         let _timing = crate::timing::start_stage(crate::timing::TimedStage::BlobCatalog);
         let Range { start, end: length } = range;
-        let checked = check(conn, input, chain, start, length)?;
+        let checked = check(conn, input, chain, start, length, None)?;
         Ok((
             Self {
                 conn: Mutex::new(None),
@@ -105,6 +106,11 @@ impl ExtentList {
             },
             checked.single,
         ))
+    }
+
+    /// Keep the very snapshot used for capture through the first read.
+    pub(super) fn begin_read(&self, conn: Connection) {
+        *self.conn.locked() = Some(conn);
     }
 
     #[cfg(test)]
@@ -125,38 +131,18 @@ impl ExtentList {
     /// range's end.
     pub fn extents(&self) -> Result<Vec<super::ChainExtent>> {
         let _timing = crate::timing::start_stage(crate::timing::TimedStage::BlobCatalog);
-        let mut conn = self
+        let mut extents = Vec::new();
+        // A listing needs the descriptors as well as the fingerprint.
+        // Collect both from the same rows before exposing the list.
+        let mut handle = self
             .conn
             .lock()
             .map_err(|_| crate::StoreError::internal("stored extents lock poisoned"))?;
-        if conn.is_none() {
-            *conn = Some(self.reopen()?);
-        }
-        let conn = conn.as_ref().expect("opened above");
-        let mut extents = Vec::new();
-        let _ = conn.each(
-            &ExtentRow::STORED,
-            params![
-                self.input,
-                self.chain,
-                self.length as i64,
-                self.start as i64
-            ],
-            |row: ExtentRow| {
-                let storage = hashed_blobs::Extent::decode(
-                    &row.storage.or_stored("missing blob storage descriptor")?,
-                )?;
-                let within = row.length.min(self.length.saturating_sub(row.offset));
-                extents.push(super::ChainExtent {
-                    offset: row.offset,
-                    length: within,
-                    blob: (row.blob_offset == 0 && row.length == row.size && within == row.length)
-                        .then_some(BlobHash(row.blob)),
-                    segment: storage.segment,
-                });
-                Ok(std::ops::ControlFlow::<()>::Continue(()))
-            },
-        )?;
+        let conn = match handle.take() {
+            Some(conn) => conn,
+            None => open(&self.catalog)?,
+        };
+        self.recheck(&conn, Some(&mut extents))?;
         Ok(extents)
     }
 
@@ -199,13 +185,25 @@ impl ExtentList {
     fn reopen(&self) -> Result<Connection> {
         let conn = open(&self.catalog)?;
         conn.execute_batch("BEGIN")?;
-        let checked = check(&conn, &self.input, self.chain, self.start, self.length)?;
+        self.recheck(&conn, None)?;
+        Ok(conn)
+    }
+
+    fn recheck(&self, conn: &Connection, listing: Option<&mut Vec<ChainExtent>>) -> Result<()> {
+        let checked = check(
+            conn,
+            &self.input,
+            self.chain,
+            self.start,
+            self.length,
+            listing,
+        )?;
         if checked.rows != self.loaded {
             return Err(crate::StoreError::internal(
                 "stored extents changed since the chain was loaded",
             ));
         }
-        Ok(conn)
+        Ok(())
     }
 }
 
@@ -234,8 +232,13 @@ fn check(
     chain: i64,
     start: u64,
     length: u64,
+    mut listing: Option<&mut Vec<ChainExtent>>,
 ) -> Result<ExtentCheck> {
-    let statement = &ExtentRow::RANGE;
+    let statement = if listing.is_some() {
+        &ExtentRow::STORED
+    } else {
+        &ExtentRow::RANGE
+    };
     let mut digest = blake3::Hasher::new();
     let mut single = None;
     let mut count = 0u64;
@@ -249,7 +252,7 @@ fn check(
              blob,
              blob_offset,
              size,
-             storage: _,
+             storage,
          }| {
             if len == 0
                 || offset.checked_add(len).is_none()
@@ -259,6 +262,19 @@ fn check(
                 return Err(crate::StoreError::stored_data(
                     "invalid stored extent bounds",
                 ));
+            }
+            if let Some(extents) = &mut listing {
+                let storage = hashed_blobs::Extent::decode(
+                    &storage.or_stored("missing blob storage descriptor")?,
+                )?;
+                let within = len.min(length - offset);
+                extents.push(ChainExtent {
+                    offset,
+                    length: within,
+                    blob: (blob_offset == 0 && len == size && within == len)
+                        .then_some(BlobHash(blob)),
+                    segment: storage.segment,
+                });
             }
             previous_end = Some(offset + len);
             for value in [offset, len, blob_offset, size] {

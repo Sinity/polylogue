@@ -15,7 +15,7 @@ pub use reader::BlobReader;
 mod chain;
 #[cfg(test)]
 pub(crate) use chain::declared_rows;
-pub use chain::{CHAIN_CACHE_KIB, ChainExtent, ChainReader, StoredChain};
+pub use chain::{CHAIN_CACHE_KIB, ChainExtent, ChainRanges, ChainReader, StoredChain};
 
 mod segments;
 pub use segments::Blobs;

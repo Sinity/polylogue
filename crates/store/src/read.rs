@@ -449,6 +449,27 @@ pub struct ArchivedChain {
     pub stored: u64,
 }
 
+impl ArchivedChain {
+    pub(crate) fn latest(conn: &Connection, id: &str) -> Result<Option<Self>> {
+        let Some(LatestRevisionOf {
+            length,
+            produced,
+            chain,
+        }) = conn.maybe(&LatestRevisionOf::OF_INPUT, [id])?
+        else {
+            return Ok(None);
+        };
+        let imported = crate::input_rows::RevisionKind::from_name(&produced)
+            .ok_or_else(|| StoreError::stored(1, format!("unknown revision source: {produced}")))?
+            == crate::input_rows::RevisionKind::Imported;
+        Ok(Some(ArchivedChain {
+            chain,
+            imported,
+            stored: length,
+        }))
+    }
+}
+
 /// An input's latest chain: how much of it is stored, whether its bytes
 /// came in through `polylogue import`, and its state in the index.
 #[derive(Debug, Clone, PartialEq)]
@@ -2056,22 +2077,7 @@ impl Reader<'_> {
 
     /// The latest committed chain, for callers comparing source bytes.
     pub fn latest_stored_chain(&self, id: &str) -> Result<Option<ArchivedChain>> {
-        let Some(LatestRevisionOf {
-            length,
-            produced,
-            chain,
-        }) = self.conn()?.maybe(&LatestRevisionOf::OF_INPUT, [id])?
-        else {
-            return Ok(None);
-        };
-        let imported = crate::input_rows::RevisionKind::from_name(&produced)
-            .ok_or_else(|| StoreError::stored(1, format!("unknown revision source: {produced}")))?
-            == crate::input_rows::RevisionKind::Imported;
-        Ok(Some(ArchivedChain {
-            chain,
-            imported,
-            stored: length,
-        }))
+        ArchivedChain::latest(self.conn()?, id)
     }
 
     /// The input's latest chain and its state in this index.
