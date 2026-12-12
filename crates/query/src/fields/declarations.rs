@@ -94,7 +94,7 @@ macro_rules! polylogue_field_declarations {
             QueriesSavedResult = f(Queries,"saved_result",Match,"")
                 => Rule::NONE.sql("(SELECT 'result:'||k.id FROM authored.saved_result k WHERE k.name={r}.name ORDER BY k.id DESC LIMIT 1)"),
             QueriesWatched = f(Queries,"watched",Bool,"")
-                => Rule::NONE.sql("EXISTS(SELECT 1 FROM authored.annotation w JOIN authored.annotation_current ws ON ws.id=w.id AND ws.state='current' WHERE w.kind='notice_rule' AND w.key={r}.name)"),
+                => Rule::NONE.sql("EXISTS(SELECT 1 FROM authored.annotation w JOIN authored.revision_standing ws ON ws.kind='annotation' AND ws.id=w.id AND ws.state='current' WHERE w.kind='notice_rule' AND w.key={r}.name)"),
             QueriesSince = sp(Queries,"since","Time of this row") => Rule::NONE.custom(custom::since),
             QueriesUntil = sp(Queries,"until","Time of this row") => Rule::NONE.custom(custom::until),
             RunsId = f(Runs,"id",Prefix,"") => Rule::NONE.sql("'run:'||{r}.id"),
