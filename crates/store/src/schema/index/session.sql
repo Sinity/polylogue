@@ -108,28 +108,25 @@ CREATE TRIGGER session_totals_removed AFTER DELETE ON session BEGIN
   DELETE FROM session_totals WHERE origin = OLD.origin AND sessions = 0;
 END;
 
-CREATE TRIGGER session_totals_changed
-AFTER UPDATE OF origin, has_transcript, message_count, tool_call_count ON session
-WHEN (OLD.origin, OLD.has_transcript, coalesce(OLD.message_count,0), coalesce(OLD.tool_call_count,0))
-  IS NOT (NEW.origin, NEW.has_transcript, coalesce(NEW.message_count,0), coalesce(NEW.tool_call_count,0))
+-- A session's native identity stays with its row and everything that
+-- references its primary key. Another identity needs its own row.
+CREATE TRIGGER session_identity BEFORE UPDATE OF id, origin, native_id ON session
+WHEN (OLD.id, OLD.origin, OLD.native_id) IS NOT (NEW.id, NEW.origin, NEW.native_id)
 BEGIN
-  -- The common case updates just one origin, by the net change.
+  SELECT raise(ABORT, 'a session row cannot change identity');
+END;
+
+CREATE TRIGGER session_totals_changed
+AFTER UPDATE OF has_transcript, message_count, tool_call_count ON session
+WHEN (OLD.has_transcript, coalesce(OLD.message_count,0), coalesce(OLD.tool_call_count,0))
+  IS NOT (NEW.has_transcript, coalesce(NEW.message_count,0), coalesce(NEW.tool_call_count,0))
+BEGIN
   UPDATE session_totals SET
-    sessions = sessions - (OLD.origin <> NEW.origin),
-    transcripts = transcripts - OLD.has_transcript + (OLD.origin = NEW.origin) * NEW.has_transcript,
-    messages = messages - coalesce(OLD.message_count,0) + (OLD.origin = NEW.origin) * coalesce(NEW.message_count,0),
-    tool_calls = tool_calls - coalesce(OLD.tool_call_count,0) + (OLD.origin = NEW.origin) * coalesce(NEW.tool_call_count,0)
+    transcripts = transcripts - OLD.has_transcript + NEW.has_transcript,
+    messages = messages - coalesce(OLD.message_count,0) + coalesce(NEW.message_count,0),
+    tool_calls = tool_calls - coalesce(OLD.tool_call_count,0) + coalesce(NEW.tool_call_count,0)
   WHERE origin = OLD.origin;
   SELECT raise(ABORT, 'missing session totals') WHERE changes() <> 1;
-  DELETE FROM session_totals WHERE OLD.origin <> NEW.origin AND origin = OLD.origin AND sessions = 0;
-  INSERT INTO session_totals
-    SELECT NEW.origin, 1, NEW.has_transcript, coalesce(NEW.message_count,0), coalesce(NEW.tool_call_count,0)
-    WHERE OLD.origin <> NEW.origin
-  ON CONFLICT(origin) DO UPDATE SET
-    sessions = sessions + 1,
-    transcripts = transcripts + excluded.transcripts,
-    messages = messages + excluded.messages,
-    tool_calls = tool_calls + excluded.tool_calls;
 END;
 
 -- One working directory a session recorded, kept equal to the session row

@@ -359,7 +359,9 @@ pub enum ConnectionClass {
 
 #[derive(Default)]
 struct PoolState {
-    idle: Vec<IndexConnection>,
+    // Calendar functions are installed once on a physical connection.
+    // Keep their scope with it so a checkout can reuse compiled statements.
+    idle: Vec<(IndexConnection, crate::sql_functions::CalendarContext)>,
     closed: bool,
     /// Includes idle, checked-out and still-opening connections.
     live: usize,
@@ -749,6 +751,9 @@ impl ReadPool {
 
     fn connect(&self, path: &Path) -> Result<Connection> {
         let conn = self.archive.open_index_connection(path)?;
+        // A complete status refresh crosses the default 16-statement
+        // capacity. Retain its queries together on the pooled reader.
+        conn.set_prepared_statement_cache_capacity(32);
         // Set temp storage before creating views: changing it drops TEMP objects.
         conn.pragma_update(None, "temp_store", "file")?;
         conn.pragma_update(Some("temp"), "cache_size", -1024)?;
@@ -933,6 +938,10 @@ impl ReadPool {
                 }
             }
         };
+        let (idle, calendar) = match idle {
+            Some((connection, calendar)) => (Some(connection), calendar),
+            None => (None, crate::sql_functions::CalendarContext::new()),
+        };
         // Hold the slot before the open and BEGIN, which can fail. Every
         // failure releases the slot and wakes a waiter, including a racing close.
         let reader = Reader {
@@ -947,7 +956,7 @@ impl ReadPool {
             scope,
             thread_bound: std::marker::PhantomData,
             vectors: std::cell::RefCell::new(None),
-            calendar: crate::sql_functions::CalendarContext::new(),
+            calendar,
             annotation_history_ready: std::cell::RefCell::new(Default::default()),
             resident_seen: Default::default(),
             transcript: Default::default(),
@@ -974,7 +983,7 @@ impl ReadPool {
         let idle_before = state.idle.len();
         state
             .idle
-            .retain(|(_, idle)| idle.identity == files.identity);
+            .retain(|((_, idle), _)| idle.identity == files.identity);
         state.live -= idle_before - state.idle.len();
         *reader.opened.borrow_mut() = Some((conn, files));
         drop(state);
@@ -1048,7 +1057,7 @@ impl Drop for Reader<'_> {
                         .index_identity()
                         .is_ok_and(|now| now == files.identity) =>
             {
-                state.idle.push((conn, files));
+                state.idle.push(((conn, files), self.calendar.clone()));
             }
             _ => state.live -= 1,
         }
@@ -1237,7 +1246,9 @@ impl Reader<'_> {
             None => connect(&files.path),
         };
         if self.pool.index_identity()? == files.identity {
-            Ok(Some((conn?, files)))
+            let conn = conn?;
+            crate::sql_functions::register_calendar(&conn, &self.calendar)?;
+            Ok(Some((conn, files)))
         } else {
             Ok(None)
         }
@@ -1263,7 +1274,6 @@ impl Reader<'_> {
                 .map_or(Ok(()), limit::ReadLimit::count_and_check)
         })?;
         self.check()?;
-        crate::sql_functions::register_calendar(conn, &self.calendar)?;
         conn.execute_batch("BEGIN")?;
         Ok(())
     }

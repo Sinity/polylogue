@@ -135,22 +135,25 @@ fn calendar_sql_daily_series_and_pooled_reads_agree_at_fractional_dst_boundaries
         });
     }
     let reader = pool.reader().unwrap();
+    // An idle connection retains the SQL function, never a prior user's
+    // clock, including when the previous operation unwound.
+    let instant = "2026-03-08T13:00:01.000Z"
+        .parse::<Timestamp>()
+        .unwrap()
+        .as_millisecond();
+    let read_day = || reader.query("SELECT pl_day(?1) AS day", &[crate::SqlValue::Int(instant)]);
+    assert!(read_day().is_err());
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        reader.with_clock(&clock, || {
+            assert_eq!(read_day().unwrap()[0]["day"], "2026-03-07");
+            panic!("synthetic cancellation");
+        })
+    }));
+    assert!(panic.is_err());
+    assert!(read_day().is_err());
     let utc = query_language::time::Clock::new(clock.now, day("UTC", "00:00:00"));
     reader.with_clock(&utc, || {
-        assert_eq!(
-            reader
-                .query(
-                    "SELECT pl_day(?1) AS day",
-                    &[crate::SqlValue::Int(
-                        "2026-03-08T13:00:01.000Z"
-                            .parse::<Timestamp>()
-                            .unwrap()
-                            .as_millisecond()
-                    )]
-                )
-                .unwrap()[0]["day"],
-            "2026-03-08"
-        )
+        assert_eq!(read_day().unwrap()[0]["day"], "2026-03-08");
     });
 }
 

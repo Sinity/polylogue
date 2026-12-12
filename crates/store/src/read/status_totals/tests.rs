@@ -106,7 +106,7 @@ fn hot_status_totals_and_recent_activity_follow_changed_sessions() {
 }
 
 #[test]
-fn status_totals_track_origin_moves_stubs_rollbacks_and_pinned_reads() {
+fn status_totals_track_replacement_stubs_rollbacks_and_pinned_reads() {
     let mut archive = WriterArchive::new();
     archive.writer.stop();
     let mut db = crate::archive::open_write(&archive.archive.index_db(), 1).unwrap();
@@ -140,9 +140,19 @@ fn status_totals_track_origin_moves_stubs_rollbacks_and_pinned_reads() {
     assert_eq!(current(), [("codex".to_owned(), 3, Some(20))]);
     commit(&mut db, "DELETE FROM session WHERE id='codex:c'");
     assert_eq!(current(), [("codex".to_owned(), 2, Some(10))]);
+    let rejected = db
+        .execute(
+            "UPDATE session SET id='test:a', origin='test' WHERE id='codex:a'",
+            [],
+        )
+        .unwrap_err();
+    assert!(rejected.to_string().contains("cannot change identity"));
+    assert_eq!(current(), [("codex".to_owned(), 2, Some(10))]);
     commit(
         &mut db,
-        "UPDATE session SET id='test:a', origin='test', last_active_at=40 WHERE id='codex:a';
+        "DELETE FROM session WHERE id='codex:a';
+         INSERT INTO session(id,origin,native_id,kind,commit_number,has_transcript,message_count,tool_call_count,last_active_at,last_active_precision)
+            VALUES ('test:a','test','a','main',4,1,2,1,40,'ms');
          SAVEPOINT unit;
          DELETE FROM session;
          ROLLBACK TO unit;
@@ -233,7 +243,7 @@ fn status_totals_live_queries_seek_by_time_and_scan_only_open_roots() {
 #[test]
 fn side_file_status_follows_classification_and_reuses_unchanged_totals() {
     let mut archive = WriterArchive::new();
-    let index = Connection::open(archive.archive.paths().index_db()).unwrap();
+    let index = rusqlite::Connection::open(archive.archive.paths().index_db()).unwrap();
     index
         .execute_batch(
             "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1000)
@@ -257,13 +267,6 @@ fn side_file_status_follows_classification_and_reuses_unchanged_totals() {
     );
     archive.write("unrelated", prose("unrelated", 0, 1000, "hello"));
     let same = pool.reader().unwrap();
-    let recount = conn
-        .query_row(
-            "SELECT sum(message_count), sum(tool_call_count), sum(has_transcript) FROM session",
-            [],
-            |row| <(u64, u64, u64)>::try_from(row),
-        )
-        .unwrap();
     let ticks = Arc::new(AtomicUsize::new(0));
     let noted = Arc::clone(&ticks);
     let conn = same.conn().unwrap();
