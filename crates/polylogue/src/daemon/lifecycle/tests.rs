@@ -135,7 +135,7 @@ fn spawn(mode: &str, root: &Path, notify: Option<&Path>, watchdog: bool) -> Proc
     if watchdog {
         command.env("WATCHDOG_USEC", "2000000");
     }
-    Process(polylogue_testkit::spawn_daemon(&mut command).unwrap())
+    Process(polylogue_sandbox::spawn_daemon(&mut command).unwrap())
 }
 fn send(process: &Process, signal: rustix::process::Signal) {
     let pid = rustix::process::Pid::from_raw(process.0.id().try_into().unwrap()).unwrap();

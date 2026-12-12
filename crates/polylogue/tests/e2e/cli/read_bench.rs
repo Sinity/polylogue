@@ -293,7 +293,7 @@ fn cancelled_client(env: &crate::Fixture) {
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = Daemon(polylogue_testkit::spawn_daemon(&mut command).unwrap());
+    let mut child = Daemon(polylogue_sandbox::spawn_daemon(&mut command).unwrap());
     let mut first = [0];
     child
         .0

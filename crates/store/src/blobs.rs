@@ -5,11 +5,11 @@ use polylogue_model::BlobHash;
 use std::fs::Metadata;
 use std::os::unix::fs::MetadataExt;
 
-#[cfg(feature = "fixture")]
+#[cfg(any(test, feature = "fixture"))]
 mod reader;
-#[cfg(not(feature = "fixture"))]
+#[cfg(not(any(test, feature = "fixture")))]
 pub use hashed_blobs::BlobReader;
-#[cfg(feature = "fixture")]
+#[cfg(any(test, feature = "fixture"))]
 pub use reader::BlobReader;
 
 mod chain;

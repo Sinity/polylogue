@@ -113,7 +113,7 @@ fn authored_crash_child() {
 #[cfg(feature = "faults")]
 #[allow(unsafe_code)]
 fn interrupt_authored_import(w: &ClaudeHome, point: &str) {
-    let mut child = polylogue_testkit::die_with_parent(
+    let mut child = polylogue_sandbox::die_with_parent(
         std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",

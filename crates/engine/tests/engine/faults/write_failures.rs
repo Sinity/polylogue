@@ -53,7 +53,7 @@ fn failed_write_child() {
 
 #[allow(unsafe_code)]
 fn interrupt_write(w: &ClaudeHome, point: &str, fail: bool) {
-    let mut child = polylogue_testkit::die_with_parent(
+    let mut child = polylogue_sandbox::die_with_parent(
         std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -299,7 +299,7 @@ fn a_kill_at_any_declared_point_leaves_a_state_the_next_start_continues_from() {
     for &point in fault::DECLARED_POINTS {
         let w = ClaudeHome::new();
         let export = kill_scenario(&w);
-        let mut child = polylogue_testkit::die_with_parent(
+        let mut child = polylogue_sandbox::die_with_parent(
             std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",

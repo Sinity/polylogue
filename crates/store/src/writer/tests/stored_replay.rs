@@ -43,7 +43,6 @@ fn queued_stored_reading_changes_only_the_index() {
     );
 }
 
-#[cfg(feature = "faults")]
 #[test]
 fn stored_reading_index_failure_keeps_source_and_can_retry() {
     crate::fault::clear();

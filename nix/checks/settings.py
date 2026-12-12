@@ -32,7 +32,6 @@ assert files(sys.argv[1]) == {
     },
 }
 assert files(sys.argv[2]) == {
-    "polylogue": {"archive": "/srv/primary", "http": {}},
-    "notices": {"notifications": {}, "value_targets": {}, "action_commands": {}},
+    "polylogue": {"archive": "/srv/primary"},
     "sinex": {"mode": "primary"},
 }

@@ -1,6 +1,7 @@
 //! Compiler tests: the SQL a query produces, checked by its shape here and by running it in the daemon tests.
 
 use super::*;
+use crate::fixture::query_archives::written;
 use crate::fixture::writer::{WriterArchive, message_in, result_block, shell_block};
 use polylogue_model::{Block, Message, Role, Session, SessionId, SessionKind, ToolOutcome};
 
@@ -46,15 +47,6 @@ fn prompt_in(session: &str, id: &str, at: i64) -> Message {
             text: "a prompt".into(),
         }],
     )
-}
-
-/// An archive of `sessions`, each written through the real writer.
-fn written(sessions: Vec<(Session, Vec<Message>)>) -> WriterArchive {
-    let mut archive = WriterArchive::new();
-    for (session, messages) in sessions {
-        archive.write_session(session, messages);
-    }
-    archive
 }
 
 /// A hook event of `session` (full ID): `kind` without its `hook_` prefix.

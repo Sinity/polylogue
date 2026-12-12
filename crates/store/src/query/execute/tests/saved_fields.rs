@@ -358,6 +358,21 @@ fn judged_unknown_includes_an_unjudged_revision() {
     );
 }
 
+/// Distinct inputs whose native IDs have predictable, unique prefixes.
+fn indexed_sessions(count: usize) -> WriterArchive {
+    let mut archive = WriterArchive::new();
+    archive.write_many(
+        (0..count)
+            .map(|n| {
+                let id = format!("test:{n:08x}-0000-4000-8000-000000000000");
+                let message = said(&id, &format!("{id}-m"), Role::User, 1_000, "recorded");
+                (session_of(&id), vec![message])
+            })
+            .collect(),
+    );
+    archive
+}
+
 /// A native ID, a prefix of one and an `origin:prefix` each name their
 /// session through the index on session IDs: resolving one costs the same
 /// however many sessions there are.
@@ -365,14 +380,7 @@ fn judged_unknown_includes_an_unjudged_revision() {
 fn an_id_prefix_names_its_session_without_reading_the_others() {
     let mut work = Vec::new();
     for sessions in [48, 384] {
-        let mut f = WriterArchive::new();
-        for n in 0..sessions {
-            let id = format!("test:{n:08x}-0000-4000-8000-000000000000");
-            f.write_session(
-                session_of(&id),
-                vec![said(&id, &format!("{id}-m"), Role::User, 1_000, "recorded")],
-            );
-        }
+        let f = indexed_sessions(sessions);
         let mut opts = all_columns_options();
         opts.fields = vec!["id".into()];
         opts.page_size = Some(100);
@@ -1919,14 +1927,7 @@ fn tree_cost_follows_spawn_links_only() {
 fn short_references_name_their_sessions_and_cost_the_same_at_any_size() {
     let mut work = Vec::new();
     for sessions in [48, 384] {
-        let mut f = WriterArchive::new();
-        for n in 0..sessions {
-            let id = format!("test:{n:08x}-0000-4000-8000-000000000000");
-            f.write_session(
-                session_of(&id),
-                vec![said(&id, &format!("{id}-m"), Role::User, 1_000, "recorded")],
-            );
-        }
+        let mut f = indexed_sessions(sessions);
         // Two sessions alike past the eighth character of their native IDs,
         // and one whose native ID is shorter than eight.
         for id in ["test:ffffffff-aaaa-1", "test:ffffffff-aaaa-2", "test:zz"] {

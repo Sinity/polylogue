@@ -138,22 +138,20 @@ fn a_reused_pid_never_applies_another_harnesses_hook_identity() {
 }
 
 #[test]
-fn upgrade_across_activation_and_torn_last_line_preserve_open_call_attribution() {
+fn a_torn_last_line_preserves_open_call_attribution() {
     let directory = tempfile::tempdir().unwrap();
-    let legacy_seg = spool::legacy_segment_path(directory.path(), 17, 0);
     let key = spool::ProcessKey::Identified {
-        boot: "boot-upgrade".into(),
+        boot: "boot-test".into(),
         pid: 17,
         start: 100,
     };
     let registry = OpenCalls::new(directory.path().into());
     let caller = caller_details(Some("call"));
 
-    // Pre-upgrade hook wrote to a legacy 20-digit segment with matching start time.
     let mut start = event("PreToolUse", "old", Some("call"), Some("old-worker"));
     start["at_ns"] = json!("100");
     start["harness_start"] = json!(100);
-    append(&legacy_seg, start);
+    spool::append(directory.path(), &key, format!("{start}\n").as_bytes()).unwrap();
     assert_eq!(
         registry
             .identity_for_key(&key, &caller)
@@ -164,8 +162,7 @@ fn upgrade_across_activation_and_torn_last_line_preserve_open_call_attribution()
         "agent-old-worker"
     );
 
-    // New hook writes to the per-process-lifetime file, including a large event
-    // (> 64 KiB) without creating a second file.
+    // A large (> 64 KiB) event continues the same file.
     let mut large = event("Notification", "old", None, None);
     large["at_ns"] = json!("200");
     large["harness_start"] = json!(100);
@@ -231,20 +228,14 @@ fn pid_reuse_with_different_start_time_never_inherits_prior_open_calls() {
     let registry = OpenCalls::new(directory.path().into());
     let caller = caller_details(Some("call"));
 
-    // Prior process lifetime wrote to both a legacy segment and its own spool.
-    let mut old_legacy = event("PreToolUse", "old-sess", Some("call"), Some("old-agent"));
-    old_legacy["at_ns"] = json!("100");
-    old_legacy["harness_start"] = json!(100);
+    let mut old = event("PreToolUse", "old-sess", Some("call"), Some("old-agent"));
+    old["at_ns"] = json!("100");
+    old["harness_start"] = json!(100);
     append(
-        &spool::legacy_segment_path(directory.path(), 17, 0),
-        old_legacy.clone(),
+        &spool::path(directory.path(), &spool::ProcessKey::Fallback(17)),
+        old.clone(),
     );
-    spool::append(
-        directory.path(),
-        &old_key,
-        format!("{old_legacy}\n").as_bytes(),
-    )
-    .unwrap();
+    spool::append(directory.path(), &old_key, format!("{old}\n").as_bytes()).unwrap();
 
     assert_eq!(
         registry

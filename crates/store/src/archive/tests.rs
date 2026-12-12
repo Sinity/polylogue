@@ -405,7 +405,7 @@ fn a_stopped_process_resumes_its_committed_parse_positions() {
         std::process::exit(0);
     }
     let dir = tempfile::tempdir().unwrap();
-    let status = polylogue_testkit::die_with_parent(&mut std::process::Command::new(
+    let status = polylogue_sandbox::die_with_parent(&mut std::process::Command::new(
         std::env::current_exe().unwrap(),
     ))
     .args([

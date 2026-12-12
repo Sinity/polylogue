@@ -328,7 +328,7 @@ fn a_local_fifo_without_a_writer_is_reported_unreadable() {
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
     let scratch = home.dir.path().join("child");
     std::fs::create_dir(&scratch).unwrap();
-    let mut child = polylogue_testkit::die_with_parent(
+    let mut child = polylogue_sandbox::die_with_parent(
         Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",

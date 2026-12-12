@@ -22,7 +22,7 @@ const SOCKET_PATH_MAX: usize = 107;
 /// under the run.
 pub fn environment(run: &Path, home: &Path) -> Result<Vec<(String, OsString)>, String> {
     let root = run.join("env");
-    let sandbox = polylogue_testkit::Sandbox::with_home(&root, home, &root.join("config"))
+    let sandbox = polylogue_sandbox::Sandbox::with_home(&root, home, &root.join("config"))
         .map_err(|e| format!("{}: {e}", root.display()))?;
     sandbox
         .create_directories()

@@ -1,10 +1,11 @@
 """The installed aliases, archive command and MCP reach the owned user unit,
 a second declared archive's unit serves beside it from its own state
-directory, and an installed hook records a repository's identity without the
-user's git."""
+directory, and an installed hook records a repository's identity using the
+caller's git."""
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import subprocess
 import sys
@@ -19,25 +20,23 @@ environment = dict(
     entry.split(b"=", 1)
     for entry in (process / "environ").read_bytes().split(b"\0") if entry
 )
-# The wrapper leaves XDG_STATE_HOME to its caller; each archive's
-# polylogue.toml names its own state home under it.
 for name, path in expected.items():
-    if name not in ("archive", "second", "XDG_STATE_HOME"):
+    if name not in ("archive", "second"):
         assert environment[name.encode()].decode() == path, (name, environment)
 argv = (process / "cmdline").read_bytes().split(b"\0")
-assert argv[argv.index(b"--archive") + 1].decode() == expected["archive"], argv
+assert argv[1:-1] == [b"daemon"], argv
 # The open installs an empty index at index/index.db (docs/archive.md); it
 # can appear after the unit reports ready.
 deadline = time.monotonic() + 30
 while not Path(expected["archive"], "index", "index.db").is_file():
     assert time.monotonic() < deadline, sorted(os.listdir(expected["archive"]))
     time.sleep(0.1)
-config = Path(os.fsdecode(argv[argv.index(b"--config") + 1]))
+config = Path(expected["XDG_CONFIG_HOME"], "polylogue/polylogue.toml")
 deployment = tomllib.loads(config.read_text())
 assert deployment["archive"] == expected["archive"], deployment
 # The default archive keeps the state home it has always used.
 main_state = Path(expected["XDG_STATE_HOME"])
-assert deployment["state_home"] == str(main_state), deployment
+assert "state_home" not in deployment, deployment
 
 
 def holder(state_home):
@@ -96,25 +95,67 @@ for name in ("polylogue", "plg", "plog", "polylogue-main"):
     ).stdout.decode()
     targets = [line for line in registration.splitlines() if line.lstrip().startswith("complete ")]
     assert targets and all(line.endswith(" " + name) for line in targets), registration
-request = {
+initialize = {
     "jsonrpc": "2.0", "id": 1, "method": "initialize",
     "params": {
         "protocolVersion": "2024-11-05", "capabilities": {},
         "clientInfo": {"name": "user-service-smoke", "version": "1"},
     },
 }
-response = subprocess.run(
-    [str(profile / "polylogue"), "mcp"],
-    input=(json.dumps(request) + "\n").encode(),
-    check=True, capture_output=True, timeout=30,
-)
-answer = json.loads(response.stdout.splitlines()[0])
-assert answer["id"] == 1 and answer["result"]["serverInfo"]["name"] == "polylogue", answer
+status_call = {
+    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+    "params": {"name": "polylogue_read", "arguments": {"operation": "status", "arguments": {}}},
+}
 
 
-def session_start_records_git_without_git_on_path():
-    """The wrapper's fallback git answers when the user's PATH has none."""
-    assert shutil.which("git") is None, shutil.which("git")
+def mcp_status(env, *flags):
+    process = subprocess.Popen(
+        [str(profile / "polylogue"), *flags, "mcp"],
+        env=env, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    )
+    def send(request):
+        process.stdin.write(json.dumps(request) + "\n")
+        process.stdin.flush()
+
+    def response(request_id):
+        assert select.select([process.stdout], [], [], 30)[0], request_id
+        reply = json.loads(process.stdout.readline())
+        assert reply["id"] == request_id and "error" not in reply, reply
+        return reply["result"]
+
+    try:
+        send(initialize)
+        initialized = response(1)
+        assert initialized["serverInfo"]["name"] == "polylogue", initialized
+        send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        send(status_call)
+        answer = response(2)["structuredContent"]
+        assert answer["outcome"] == "ok", answer
+        process.stdin.close()
+        assert process.wait(timeout=30) == 0
+        return answer
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
+endpoint = Path(expected["XDG_RUNTIME_DIR"], "polylogue-mcp.sock")
+assert endpoint.is_socket(), endpoint
+mcp_env = dict(os.environ, POLYLOGUE_MCP_SOCKET=str(endpoint))
+# Change the client's runtime root so only the installed MCP link can answer.
+managed = mcp_status(dict(mcp_env, XDG_RUNTIME_DIR=str(main_state / "other-runtime")))
+assert managed["value"]["pid"] == expected_pid, managed
+secondary = Path(expected["XDG_CONFIG_HOME"], "polylogue/archives/polylogue-second/polylogue.toml")
+for args in (("--archive", expected["second"]), ("--config", str(secondary))):
+    named = mcp_status(mcp_env, *args)
+    assert named["value"]["pid"] == second_pid, named
+
+
+def session_start_records_repo():
+    """An unbound client sees the user's git while a hook records identity."""
+    hook_env = dict(os.environ, PATH=f"{profile}:{os.environ['PATH']}")
+    assert shutil.which("git", path=hook_env["PATH"]) == str(profile / "git")
     repo = Path(expected["HOME"], "work", "morrow")
     repo.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(["cp", "-r", "--no-preserve=mode", str(git_fixture / "repo"), str(repo)], check=True)
@@ -122,7 +163,7 @@ def session_start_records_git_without_git_on_path():
     payload = {"session_id": session, "hook_event_name": "SessionStart", "source": "startup", "cwd": str(repo)}
     subprocess.run(
         [str(profile / "polylogue"), "internal", "hook", "SessionStart", "--harness", "claude-code"],
-        input=json.dumps(payload).encode(), cwd=repo, check=True, capture_output=True, timeout=30,
+        input=json.dumps(payload).encode(), env=hook_env, cwd=repo, check=True, capture_output=True, timeout=30,
     )
     lines = [
         json.loads(line)
@@ -138,4 +179,4 @@ def session_start_records_git_without_git_on_path():
     assert start["repository"] == "https://example.invalid/morrow.git", start
 
 
-session_start_records_git_without_git_on_path()
+session_start_records_repo()

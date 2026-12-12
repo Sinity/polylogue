@@ -24,7 +24,7 @@ impl Mcp {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut process = Daemon(polylogue_testkit::spawn_daemon(&mut command).unwrap());
+        let mut process = Daemon(polylogue_sandbox::spawn_daemon(&mut command).unwrap());
         let input = process.0.stdin.take().unwrap();
         let output = BufReader::new(process.0.stdout.take().unwrap());
         let mut mcp = Self {

@@ -20,7 +20,6 @@ pool = "compile"
 environment = { CARGO_INCREMENTAL = "0" }
 result = "exit"
 timeout_seconds = 1800
-scratch = "nvme"
 
 [operations.compile]
 description = "Type-check while writing: selected packages and targets, e.g. -p <package> --tests; pass further Cargo check arguments"
@@ -29,7 +28,6 @@ arguments = "required"
 pool = "compile"
 result = "exit"
 timeout_seconds = 1800
-scratch = "nvme"
 
 [operations.check]
 description = "Formatting, Clippy and all tests in one batch build: to reproduce a failure the hosted check reported, or to verify a batch of changes"
@@ -38,7 +36,6 @@ pool = "bulk"
 environment = { CARGO_INCREMENTAL = "0" }
 result = "exit"
 timeout_seconds = 7200
-scratch = "tmpfs"
 cache = "none"
 
 [operations.scenarios]
@@ -48,7 +45,6 @@ pool = "bulk"
 environment = { CARGO_INCREMENTAL = "0" }
 result = "exit"
 timeout_seconds = 1800
-scratch = "tmpfs"
 cache = "none"
 
 [operations.focused]
@@ -59,7 +55,6 @@ pool = "normal"
 environment = { CARGO_INCREMENTAL = "1" }
 result = "exit"
 timeout_seconds = 3600
-scratch = "tmpfs"
 
 [operations.land_queue]
 description = "The landing queue: test ready pull requests in batches on master's tip and merge green batches (cargo xtask land --queue)"
@@ -78,7 +73,6 @@ pool = "bulk"
 environment = { CARGO_INCREMENTAL = "0" }
 result = "exit"
 timeout_seconds = 1800
-scratch = "nvme"
 cache = "none"
 
 [operations.exec]
@@ -89,7 +83,6 @@ pool = "bulk"
 environment = { CARGO_INCREMENTAL = "0" }
 result = "exit"
 timeout_seconds = 1800
-scratch = "nvme"
 cache = "none"
 
 [operations.measure]
@@ -101,7 +94,6 @@ pool = "measure"
 environment = { CARGO_INCREMENTAL = "0" }
 result = "exit"
 timeout_seconds = 10800
-scratch = "nvme"
 cache = "none"
 
 [operations.fmt]
@@ -110,7 +102,6 @@ exec = ["env", "CARGO_TARGET_DIR=target", "nix", "develop", ".#format", "--comma
 pool = "interactive"
 result = "exit"
 timeout_seconds = 300
-scratch = "nvme"
 cache = "none"
 
 [operations.lock]
@@ -120,7 +111,6 @@ arguments = "required"
 pool = "interactive"
 result = "exit"
 timeout_seconds = 300
-scratch = "nvme"
 cache = "none"
 
 [operations.extension]
@@ -140,7 +130,6 @@ environment = { CARGO_TARGET_DIR = "target" }
 pool = "normal"
 result = "exit"
 timeout_seconds = 900
-scratch = "nvme"
 cache = "none"
 
 [operations.codex]

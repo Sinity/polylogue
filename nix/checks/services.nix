@@ -8,15 +8,16 @@ let
   # Home Manager's activation uses an unquoted HOME.
   # Keep the account path simple and exercise literal paths in Polylogue.
   home = "/home/alice";
-  special = "${home}/workspace $USER %x";
+  special = "${home}/workspace %x";
   expected = {
     HOME = home;
     XDG_CONFIG_HOME = "${home}/.config";
     XDG_DATA_HOME = "${special}/data";
     XDG_STATE_HOME = "${special}/state";
     XDG_CACHE_HOME = "${special}/cache";
-    archive = "${special}/archive";
-    second = "${special}/second archive";
+    XDG_RUNTIME_DIR = "/run/user/1000";
+    archive = "${special}/archive $USER";
+    second = "${special}/second archive $USER";
   };
   # The default archive keeps the state directory an installation has always
   # used; an upgrade must read the token, collector progress and unread spool
@@ -35,6 +36,16 @@ let
     test -n "$(find "$state/hooks" -name '*.ndjson')"
   '';
   expectedFile = pkgs.writeText "polylogue-service-paths.json" (builtins.toJSON expected);
+  withXdg =
+    "runuser -u alice -- env "
+    + pkgs.lib.escapeShellArgs (
+      pkgs.lib.mapAttrsToList (name: value: "${name}=${value}") (
+        removeAttrs expected [
+          "archive"
+          "second"
+        ]
+      )
+    );
   # A one-commit repository with an origin remote, made at build time: the
   # guest has no git of its own. `root` holds the commit the hook must report.
   gitFixture =
@@ -77,7 +88,9 @@ pkgs.testers.runNixOSTest {
       users.alice = {
         imports = [ homeModule ];
         home.stateVersion = "26.05";
+        home.packages = [ pkgs.gitMinimal ];
         xdg = {
+          enable = true;
           dataHome = expected.XDG_DATA_HOME;
           stateHome = expected.XDG_STATE_HOME;
           cacheHome = expected.XDG_CACHE_HOME;
@@ -109,6 +122,8 @@ pkgs.testers.runNixOSTest {
     machine.wait_for_unit("user@1000.service")
     machine.wait_for_unit("home-manager-alice.service")
     systemctl = "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 systemctl --user"
+    # A lingering manager can have started before activation wrote environment.d.
+    machine.succeed(systemctl + " daemon-reload")
     machine.succeed("runuser -u alice -- ${existingState}")
     machine.succeed(systemctl + " start polylogue-main.service polylogue-second.service")
     machine.wait_until_succeeds(systemctl + " is-active polylogue-main.service")
@@ -116,7 +131,7 @@ pkgs.testers.runNixOSTest {
     pid = int(machine.succeed(systemctl + " show --value --property=MainPID polylogue-main.service"))
     second = int(machine.succeed(systemctl + " show --value --property=MainPID polylogue-second.service"))
     try:
-        machine.succeed("runuser -u alice -- ${pkgs.python3}/bin/python3 ${./services.py} ${pkgs.lib.escapeShellArg "${home}/.nix-profile/bin"} " + str(pid) + " " + str(second) + " ${expectedFile} ${gitFixture}")
+        machine.succeed(${builtins.toJSON withXdg} + " ${pkgs.python3}/bin/python3 ${./services.py} ${pkgs.lib.escapeShellArg "${home}/.nix-profile/bin"} " + str(pid) + " " + str(second) + " ${expectedFile} ${gitFixture}")
         # Neither unit was restarted: both still run their first process.
         for unit, main in (("polylogue-main", pid), ("polylogue-second", second)):
             machine.succeed("test $(" + systemctl + " show --value --property=NRestarts " + unit + ".service) = 0")
@@ -125,7 +140,7 @@ pkgs.testers.runNixOSTest {
         # unit is down holds its state directory; the unit's start is
         # refused, and it recovers by itself once the scratch daemon stops.
         machine.succeed(systemctl + " stop polylogue-main.service")
-        machine.succeed("runuser -u alice -- sh -c '${home}/.nix-profile/bin/polylogue-main --archive ${home}/scratch daemon > ${home}/scratch.log 2>&1 & echo $! > ${home}/scratch.pid'")
+        machine.succeed(${builtins.toJSON withXdg} + " sh -c '${home}/.nix-profile/bin/polylogue --archive ${home}/scratch daemon > ${home}/scratch.log 2>&1 & echo $! > ${home}/scratch.pid'")
         machine.wait_until_succeeds("sed -n 2p ${pkgs.lib.escapeShellArg mainLock} | grep -qx ${home}/scratch")
         machine.succeed(systemctl + " start --no-block polylogue-main.service")
         machine.wait_until_succeeds("test $(" + systemctl + " show --value --property=NRestarts polylogue-main.service) -ge 1")

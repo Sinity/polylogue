@@ -63,7 +63,6 @@ fn opening_keeps_a_healthy_flat_index() {
     crate::search::files::verify_identity(&index).unwrap();
 }
 
-#[cfg(feature = "faults")]
 #[test]
 fn generation_selection_recovers_at_both_sides_of_the_rename() {
     for selected in [false, true] {

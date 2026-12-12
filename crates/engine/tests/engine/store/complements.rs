@@ -4,7 +4,7 @@
 //! list, which no directory condition matches, so its negation does. Over
 //! physical sessions a condition and its negation list every session once.
 
-use crate::session_list;
+use super::session_list;
 use polylogue_testkit::{ClaudeHome, Morrow, MorrowSet};
 use serde_json::json;
 

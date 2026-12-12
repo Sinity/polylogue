@@ -1,9 +1,6 @@
 use super::*;
-use crate::staging::PreparedBatch;
-#[cfg(feature = "faults")]
-use crate::staging::StoredInput;
+use crate::staging::{PreparedBatch, StoredInput};
 
-#[cfg(feature = "faults")]
 fn append(archive: &Archive, writer: &Writer, input: &str, bytes: &[u8]) -> Result<StoredInput> {
     let (new_blob, file) = archive.prepare_blob(bytes)?;
     let batch = Batch {
@@ -106,7 +103,6 @@ fn group_commits_one_sync_and_one_blob_for_equal_bytes() {
     assert_eq!(bytes, b"the exact source bytes\n");
 }
 
-#[cfg(feature = "faults")]
 #[test]
 fn segment_crash_child() {
     let Some(root) = std::env::var_os("POLYLOGUE_SEGMENT_CRASH_ROOT") else {
@@ -121,7 +117,6 @@ fn segment_crash_child() {
 }
 
 /// The rows an uninterrupted run leaves, apart from observation identities.
-#[cfg(feature = "faults")]
 fn record(archive: &Archive) -> Vec<String> {
     let conn = crate::archive::open_read(&archive.paths.inputs_db()).unwrap();
     let mut rows = Vec::new();
@@ -155,7 +150,6 @@ fn record(archive: &Archive) -> Vec<String> {
 /// uninterrupted run: an uncommitted tail is cut. A capture's blob rows
 /// commit with its capture rows, so before that commit the synced bytes are
 /// an uncommitted tail too, and the resumed write stores them again.
-#[cfg(feature = "faults")]
 #[test]
 fn crash_leaves_only_a_tail_at_each_product_commit_boundary() {
     let first = b"first immutable source\n";
@@ -186,7 +180,7 @@ fn crash_leaves_only_a_tail_at_each_product_commit_boundary() {
                 .extent(&hashed_blobs::Hash::of(first))
                 .unwrap()
         };
-        let mut child = polylogue_testkit::die_with_parent(&mut std::process::Command::new(
+        let mut child = polylogue_sandbox::die_with_parent(&mut std::process::Command::new(
             std::env::current_exe().unwrap(),
         ))
         .args([
@@ -261,7 +255,6 @@ fn crash_leaves_only_a_tail_at_each_product_commit_boundary() {
     }
 }
 
-#[cfg(feature = "faults")]
 #[allow(unsafe_code)]
 fn wait_stopped(pid: libc::pid_t) -> i32 {
     let mut status = 0;
