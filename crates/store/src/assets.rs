@@ -427,7 +427,7 @@ impl ParsedSidecar {
             params![input,revision,role,chain,length],
         )?;
         if !admitted {
-            return Err(StoreError::SourceChanged("sidecar receipt changed".into()));
+            return Err(StoreError::SourceChanged("sidecar receipt changed"));
         }
         // Immutable bytes and version give one outcome even if discovery
         // raced another receipt in the same import.

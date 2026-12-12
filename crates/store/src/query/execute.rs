@@ -820,7 +820,7 @@ impl Reader<'_> {
             params.extend(after.iter().map(sql_value));
         }
         params.push(SqlValue::Int(limit));
-        Ok(self.query(&page, &params)?)
+        self.query(&page, &params)
     }
 
     /// The rows of `keys`, in their order, each with its key's order

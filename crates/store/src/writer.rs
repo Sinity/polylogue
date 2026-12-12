@@ -1194,12 +1194,7 @@ impl IndexWriterThread {
                 // of its own: inside a batch nothing reads the attached
                 // archive files, whose state the batch would then keep for
                 // its whole length.
-                if let Err(error) = self.follow_archive() {
-                    self.report.errors.push(polylogue_model::Failure::new(
-                        "following the archive",
-                        &error,
-                    ));
-                }
+                self.follow_and_report();
                 self.committed(batch.after);
                 for owed in batch.owed {
                     owed(None);
@@ -1455,12 +1450,7 @@ impl IndexWriterThread {
                 match rx.try_recv() {
                     Ok(first) => first,
                     Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        if let Err(error) = self.follow_archive() {
-                            self.report.errors.push(polylogue_model::Failure::new(
-                                "following the archive",
-                                &error,
-                            ));
-                        }
+                        self.follow_and_report();
                         continue;
                     }
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
@@ -1817,12 +1807,7 @@ impl IndexWriterThread {
                 self.commit_batch(ended);
             }
             if follow_now {
-                if let Err(error) = self.follow_archive() {
-                    self.report.errors.push(polylogue_model::Failure::new(
-                        "following the archive",
-                        &error,
-                    ));
-                }
+                self.follow_and_report();
             }
             if !replacements.is_empty() && !stopping && self.copying.is_none() {
                 let mut rows: usize = replacements.iter().map(|(_, _, _, r, _)| r.weight()).sum();
@@ -1967,13 +1952,13 @@ impl IndexWriterThread {
             for (sessions, reply) in live_clock.drain(..) {
                 let _ = reply.send(self.write_live_clock(&sessions));
             }
-            if !flushes.is_empty() {
-                if let Err(error) = self.follow_archive_fully() {
-                    self.report.errors.push(polylogue_model::Failure::new(
-                        "following the archive",
-                        &error,
-                    ));
-                }
+            if !flushes.is_empty()
+                && let Err(error) = self.follow_archive_fully()
+            {
+                self.report.errors.push(polylogue_model::Failure::new(
+                    "following the archive",
+                    &error,
+                ));
             }
             for (reply, search, archive_report) in flushes.drain(..) {
                 let mut report = std::mem::take(&mut self.report);
@@ -2025,6 +2010,25 @@ impl IndexWriterThread {
         Ok(head)
     }
 
+    fn follow_and_report(&mut self) {
+        if let Err(error) = self.follow_archive() {
+            self.report.errors.push(polylogue_model::Failure::new(
+                "following the archive",
+                &error,
+            ));
+        }
+    }
+
+    /// Apply all previously sent archive commits before answering a flush.
+    fn follow_archive_fully(&mut self) -> Result<()> {
+        self.follow_archive()?;
+        while self.archive_behind {
+            self.stop.check()?;
+            self.follow_archive()?;
+        }
+        Ok(())
+    }
+
     /// Takes in, in index transactions of their own, what follows in the
     /// index from archive commits alone: inputs.db commits after the index's
     /// `inputs_commit` (the catch-up order and side files,
@@ -2038,17 +2042,6 @@ impl IndexWriterThread {
     /// older commits are still being taken in. This returns after one step;
     /// the writer comes back while `archive_behind` says commits are left,
     /// and publishes the position once every commit up to it is in.
-    /// Follows the archive until every commit it had is in: a flush
-    /// answers with everything sent before it applied.
-    fn follow_archive_fully(&mut self) -> Result<()> {
-        self.follow_archive()?;
-        while self.archive_behind {
-            self.stop.check()?;
-            self.follow_archive()?;
-        }
-        Ok(())
-    }
-
     fn follow_archive(&mut self) -> Result<()> {
         // Drained before reading the position, so a commit after this point
         // wakes the writer again.

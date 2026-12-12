@@ -122,7 +122,7 @@ pub struct FixedSelection<'read> {
     pinned: std::marker::PhantomData<&'read ()>,
     scope: ReadScopeToken,
     query_id: QueryId,
-    saved_definition: Option<ResolvedDefinition>,
+    saved_definition: Option<Box<ResolvedDefinition>>,
     clock: query_language::time::Clock,
     targets: Vec<ReadTarget>,
 }
@@ -150,7 +150,7 @@ impl FixedSelection<'_> {
     }
 
     pub fn saved_definition(&self) -> Option<&ResolvedDefinition> {
-        self.saved_definition.as_ref()
+        self.saved_definition.as_deref()
     }
 
     pub fn clock(&self) -> &query_language::time::Clock {
@@ -318,9 +318,10 @@ impl Reader<'_> {
                 .query(&format!("SELECT 1 FROM ({members}) LIMIT 1"), &params)?
                 .is_empty()
         {
+            let single = std::slice::from_ref(&reference);
             return self.fixed_selection(
-                &[reference.clone()],
-                FixedReadPopulation::identity(&[reference])?,
+                single,
+                FixedReadPopulation::identity(single)?,
                 None,
                 clock,
             );
@@ -410,7 +411,7 @@ impl Reader<'_> {
             pinned: std::marker::PhantomData,
             scope,
             query_id,
-            saved_definition,
+            saved_definition: saved_definition.map(Box::new),
             clock: clock.clone(),
             targets,
         })
