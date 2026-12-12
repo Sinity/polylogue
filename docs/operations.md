@@ -157,7 +157,7 @@ Because one daemon assembly answers every transport, the same line gives identic
 
 ### The daemon's cache
 
-The daemon keeps derived state in memory so the classes hold. Each item is keyed by what it depends on, so no reply from before a write is served after it; none is a second archive, and each is rebuilt from the archive after a restart: until the status snapshot is read, `status` answers that its figures are not read yet, and status says whether the map of sessions by directory is built ([status](#status)). An LRU may evict items; it never limits replies. These are all the caches that serve replies; the index writer's working state while it parses and composes is not one.
+The daemon keeps derived state in memory so the classes hold. Each item is keyed by what it depends on, so no reply from before a write is served after it; none is a second archive, and each is rebuilt from the archive after a restart: until the status snapshot is read, `status` answers that its figures are not read yet ([status](#status)). An LRU may evict items; it never limits replies. These are all the caches that serve replies; the index writer's working state while it parses and composes is not one.
 
 | Cached item | Held by | Serves | Keyed by | Refreshed |
 |---|---|---|---|---|
@@ -167,7 +167,6 @@ The daemon keeps derived state in memory so the classes hold. Each item is keyed
 | exact counts | the read pool | footers, count previews, `--dry-run` | compiled count and its inputs, logical day, index instance and revisions of the index and archive files | a query-history write only affects counts that read query history |
 | loaded vectors (a compact form in memory and in a file beside the index, f32 in `vectors.db`) | the daemon's vector cache | `similar:` | embedding space and its revision | at start from the file, after each turn of the embedding fill, and when a request needs that revision |
 | query vectors | the daemon's vector cache | `similar:TEXT` | embedding key and NFC text | on first use |
-| the map of sessions by working directory, and session summaries | the daemon's scope map | `brief` | index instance and changes to sessions or authored titles | batch delta and each hook event |
 | resident sessions: the decoded transcript lines of likely reads, and the decoded content groups of their latest 64 messages | the resident set | reading a session: its pages, page turns, its context and its messages | lines: the set of index files and the session's line state (the counters cursors bind and the line count); groups: the set of index files and the group | between requests, in the order below |
 
 **Resident sessions.** The daemon keeps the sessions most likely to be read next prepared in memory, so reading one answers from memory rather than from the index. A session's lines are used only when the line state the request's own read sees equals the state they were read at; otherwise the request reads the index, so a late or missed refresh costs time and never changes an answer. Content groups never change, so a held group is always the group's bytes. Everything held belongs to one set of index files and goes with them.
@@ -296,7 +295,7 @@ Sinex's own notices are Sinex's and reach the operator through Sinex's deliverer
 
 ## The change feed
 
-`polylogue dev feed --after POSITION` is the position-based stream of changes programs read to stay current with an archive: the web's live views, the daemon's map of sessions by directory, outside mirrors. It sits under `dev` because no person types it as an everyday act ([interfaces.md#discipline](interfaces.md#discipline)).
+`polylogue dev feed --after POSITION` is the position-based stream of changes programs read to stay current with an archive: the web's live views and outside mirrors. It sits under `dev` because no person types it as an everyday act ([interfaces.md#discipline](interfaces.md#discipline)).
 
 - **One call is one finite batch** in the shared server-sent-event framing ([interfaces.md#operation-table](interfaces.md#operation-table)): a begin line, a record line per change, and a completion line with the new position and the count; the command line prints each as one JSON line.
 - **A change is a reference and its commit number**, never content: on the authored side, annotations written or revised; on the index side, sessions whose rows or session summaries changed and sessions no longer shown. The two sides are separate components, each in its own commit order, never one chronology.
