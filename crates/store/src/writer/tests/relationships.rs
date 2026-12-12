@@ -118,7 +118,7 @@ fn replacing_a_non_copy_link_updates_both_ends_and_preserves_the_other_origin() 
         }
         assert_eq!(
             reader.messages(&sid("other"), false).unwrap(),
-            [unrelated.clone()]
+            std::slice::from_ref(&unrelated)
         );
     };
     let replace = |batch: &Batch, chain, links| {
