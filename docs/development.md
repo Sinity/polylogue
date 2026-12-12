@@ -179,3 +179,11 @@ resources and site-specific notifications.
 [AgentCTL operations](../.agentctl/project.toml) clear the inherited `CARGO_TARGET_DIR` so the shell can select and seed the checkout's target. `fast` and `compile` share the compile queue, `focused` uses the normal queue, and `check` and `package` use the bulk queue. `package` runs the full flake checks. `fmt` uses the formatting shell, and `lock` updates selected lock entries. Use `extension` for npm commands, `extension_package` for the extension build and Nix formatting, and `land_queue` for the landing queue. For a separate build target use `exec` with `env CARGO_TARGET_DIR=DIR` before the command, and use that directory exclusively for this checkout.
 
 Use `focused` for a package's test suite as well as for specific tests. Where AgentCTL's environment helper is installed, focused jobs reuse the Nix shell across source edits and still run the shell hook for each job. The test runner puts fixtures under the job's `DEVKIT_SCRATCH` when set. Standalone runs prefer `/dev/shm` where available. Durability tests use the build target's `tmp` directory.
+
+On Linux hosts with Bubblewrap, `focused --memory-fixtures` puts disposable
+test archives on a private 256 MiB tmpfs inside the job. This helps tests
+that construct many small archives, such as the arrival-order properties
+and the engine's store queries. The limit is shared across test threads.
+Use ordinary disk scratch for larger fixtures or filesystem behaviour.
+Compiler scratch, the Cargo target and crash tests stay on disk. When
+the last process exits, the private mount disappears even after a kill.

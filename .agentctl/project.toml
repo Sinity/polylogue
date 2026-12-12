@@ -48,7 +48,7 @@ timeout_seconds = 1800
 cache = "none"
 
 [operations.focused]
-description = "Run selected tests with the checkout's incremental target. Use --cached for a compiler-cache build or --target-dir PATH to override the target, then pass -p, a test target and -E"
+description = "Run selected tests incrementally. Optional --cached, --target-dir PATH or --memory-fixtures (Linux, 256 MiB of disposable fixtures), then -p, a test target and -E"
 exec = ["dev/focused"]
 arguments = "required"
 pool = "normal"
