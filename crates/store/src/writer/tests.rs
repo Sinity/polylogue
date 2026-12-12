@@ -54,6 +54,7 @@ mod tool_durations;
 mod unreported_derive_failures;
 mod usage_range;
 mod whole_session_memory;
+mod writer_measurement;
 mod written_text;
 
 fn write_test_rows(
@@ -97,18 +98,23 @@ fn write_test_rows_as_a_unit(
         },
         &mut touched,
     )?;
-    let (written, _, whole) = rows::finish(
+    let mut work = record::MessageWork {
+        inserted_messages: touched.inserted,
+        ..Default::default()
+    };
+    let whole = rows::finish(
         tx,
         touched,
         &changes,
         counter,
         batch_whole.as_deref(),
         &prices.catalog,
+        &mut work,
     )?;
     if let Some(batch_whole) = batch_whole {
         batch_whole.extend(whole);
     }
-    Ok(written)
+    Ok(work.processed_messages())
 }
 
 /// Attachment references in a test step name only bytes the index's

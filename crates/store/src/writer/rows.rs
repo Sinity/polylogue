@@ -251,8 +251,7 @@ fn recompose_shared_chatgpt(
 
 /// Ends a unit that wrote parses: computes the session rows of what they
 /// state and marks the sessions it touched pending their summaries.
-/// Returns the messages stated, the message rows written and the names
-/// this unit adds to the batch's whole composition after it commits.
+/// Returns the session names to compose at the end of the batch.
 ///
 /// The sessions the unit names for whole composition are composed here
 /// when it is a transaction of its own. Inside the writer's open batch
@@ -260,14 +259,15 @@ fn recompose_shared_chatgpt(
 /// batch ends ([`compose_whole`]), however many units of the batch named
 /// them; the unit composes what its own statements changed, and leaves
 /// those sessions' own rows to the batch's end.
-pub(crate) fn finish(
+pub(super) fn finish(
     tx: &Connection,
     mut touched: ChangedNames,
     changes: &ChangeSummary,
     counter: i64,
     batch_whole: Option<&std::collections::BTreeSet<String>>,
     catalog: &polylogue_model::Catalog,
-) -> Result<(u64, u64, std::collections::BTreeSet<String>)> {
+    work: &mut record::MessageWork,
+) -> Result<std::collections::BTreeSet<String>> {
     // A chain replaced in this transaction has made its new statements:
     // what it stated before and not again leaves.
     for ((input_pk, chain), restated) in std::mem::take(&mut touched.replaced) {
@@ -297,12 +297,10 @@ pub(crate) fn finish(
     if touched.capture_counts_changed {
         crate::meta_set(tx, crate::read::CAPTURE_COUNTS_POSITION, counter)?;
     }
-    let inserted = touched.inserted;
-    super::record::inserted(inserted);
     let whole = match batch_whole {
         Some(_) => std::mem::take(&mut touched.whole),
         None => {
-            super::record::composed_whole(touched.whole.len());
+            work.sessions_composed_whole = touched.whole.len() as u64;
             std::collections::BTreeSet::new()
         }
     };
@@ -318,22 +316,25 @@ pub(crate) fn finish(
             whole.contains(session) || batch_whole.is_some_and(|pending| pending.contains(session))
         },
     )?;
+    work.composed_messages = composed;
+    work.written_messages = written;
     finish_summaries(tx, changes, counter)?;
     crate::meta_set(tx, "parsing_position", counter)?;
-    Ok((inserted + composed, written, whole))
+    Ok(whole)
 }
 
 /// Composes whole the sessions the units of a batch named
 /// ([`ChangedNames::compose_whole`]), once, before the batch commits.
-/// Returns the messages composed.
-pub(crate) fn compose_whole(
+pub(super) fn compose_whole(
     tx: &Connection,
     whole: std::collections::BTreeSet<String>,
     counter: i64,
     catalog: &polylogue_model::Catalog,
-) -> Result<u64> {
+    work: &mut record::MessageWork,
+) -> Result<()> {
     let changes = ChangeSummary::start(tx)?;
-    let (composed, _) = super::session_rows::compose(
+    work.sessions_composed_whole = whole.len() as u64;
+    let (composed, written) = super::session_rows::compose(
         &super::session_rows::Context {
             tx,
             counter,
@@ -347,8 +348,9 @@ pub(crate) fn compose_whole(
         },
         |_| false,
     )?;
-    finish_summaries(tx, &changes, counter)?;
-    Ok(composed)
+    work.composed_messages = composed;
+    work.written_messages = written;
+    finish_summaries(tx, &changes, counter)
 }
 
 /// Marks the sessions a transaction's session rows changed due for their

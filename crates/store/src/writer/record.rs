@@ -24,21 +24,20 @@ pub struct WriterRecord {
     pub commits_by: [u64; 5],
     /// Batches by what ended them ([`Ended`]).
     pub batches_ended: [u64; 7],
-    /// Groups of parsed rows written, each a unit inside a transaction.
+    /// Parse units attempted, including units that rolled back.
     pub units: u64,
-    /// Messages the transactions stated.
+    /// Messages inserted as stated or composed, including work later rolled back.
     pub messages: u64,
     /// Messages composed from every statement of them on the writer
     /// thread: those something else also states, or whose own statement
     /// changed.
     pub composed_messages: u64,
-    /// Sessions composed whole as a batch ended, once for each batch that
-    /// named them.
+    /// Session names taken up for whole composition in a unit or at batch end.
     pub sessions_composed_whole: u64,
-    /// Rows inserted, updated or deleted.
+    /// SQLite row changes during parse and composition work, including rollback work.
     pub rows: u64,
-    /// SQL statements the writer thread finished, and their virtual machine
-    /// steps.
+    /// SQL statements finished during parse and composition work, and their
+    /// virtual machine steps.
     pub statements: u64,
     pub vm_steps: u64,
     /// Of those, the statements and steps writing the chains' parse rows
@@ -53,8 +52,7 @@ pub struct WriterRecord {
     pub compose: Duration,
     /// Time committing.
     pub commit: Duration,
-    /// Of the messages stated, those that went straight onto a new row as
-    /// their own statement shows them: inserted with nothing read back.
+    /// Messages inserted directly from their statements, with nothing read back.
     pub inserted_messages: u64,
     /// Content groups decompressed on the writer thread and on the summary
     /// workers: mostly reading back content a transaction just wrote, which
@@ -236,67 +234,103 @@ impl WriterRecord {
     }
 }
 
-/// Measures one parse transaction on the writer's connection, from before
-/// its first statement to after its commit.
-pub(super) struct TransactionMeter {
-    changes: u64,
-    statements: crate::activity::WriterStatements,
-    parse_statements: crate::activity::WriterStatements,
-    phase_start: Instant,
-    parse_rows: Duration,
-    compose: Duration,
+/// Work done on message rows during a parse unit or deferred composition.
+#[derive(Default)]
+pub(super) struct MessageWork {
+    pub(super) inserted_messages: u64,
+    pub(super) composed_messages: u64,
+    /// Shown message rows changed, including direct inserts and removals.
+    /// This contributes to published totals only if the enclosing transaction commits.
+    pub(super) written_messages: u64,
+    pub(super) sessions_composed_whole: u64,
 }
 
-impl TransactionMeter {
-    /// Starts measuring; the connection's page commit number starts again.
-    pub(super) fn start(conn: &Connection) -> Self {
-        INSERTED.with(|inserted| inserted.set(0));
+impl MessageWork {
+    pub(super) fn processed_messages(&self) -> u64 {
+        self.inserted_messages + self.composed_messages
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Sample {
+    at: Instant,
+    sql: crate::activity::WriterStatements,
+}
+
+impl Sample {
+    fn now() -> Self {
         Self {
+            at: Instant::now(),
+            sql: crate::activity::writer_statements(),
+        }
+    }
+}
+
+/// Measures the work of a parse unit or deferred composition, even if its
+/// writes roll back. Publication counts are kept by the batch separately.
+pub(super) struct WorkMeter<'c> {
+    conn: &'c Connection,
+    changes: u64,
+    started: Sample,
+    parsing: bool,
+    composition: Option<Sample>,
+    compose_time: Option<Duration>,
+    pub(super) messages: MessageWork,
+}
+
+impl<'c> WorkMeter<'c> {
+    pub(super) fn parse(conn: &'c Connection) -> Self {
+        Self::start(conn, true)
+    }
+
+    pub(super) fn compose(conn: &'c Connection) -> Self {
+        Self::start(conn, false)
+    }
+
+    fn start(conn: &'c Connection, parsing: bool) -> Self {
+        let started = Sample::now();
+        Self {
+            conn,
             changes: conn.total_changes(),
-            statements: crate::activity::writer_statements(),
-            parse_statements: crate::activity::WriterStatements::default(),
-            phase_start: Instant::now(),
-            parse_rows: Duration::ZERO,
-            compose: Duration::ZERO,
+            started,
+            parsing,
+            composition: (!parsing).then_some(started),
+            compose_time: None,
+            messages: MessageWork::default(),
         }
     }
 
-    /// The parse rows are written; composition starts.
-    pub(super) fn parse_rows_written(&mut self) {
-        self.parse_rows = self.phase_start.elapsed();
-        let now = crate::activity::writer_statements();
-        self.parse_statements = crate::activity::WriterStatements {
-            statements: now.statements - self.statements.statements,
-            vm_steps: now.vm_steps - self.statements.vm_steps,
-        };
-        self.phase_start = Instant::now();
+    pub(super) fn composing(&mut self) {
+        self.composition = Some(Sample::now());
     }
 
-    /// Composition is done; the commit starts.
+    /// Stop the composition clock before releasing the unit or committing.
     pub(super) fn composed(&mut self) {
-        self.compose = self.phase_start.elapsed();
-        self.phase_start = Instant::now();
+        self.compose_time = self.composition.map(|start| start.at.elapsed());
     }
+}
 
-    /// The transaction committed with `messages` stated and `composed`
-    /// composed: its figures join the record.
-    /// The unit's rows are written; its pages are counted when the
-    /// transaction holding it commits ([`committed`]).
-    pub(super) fn written(self, conn: &Connection, messages: u64, composed: u64) {
-        let statements = crate::activity::writer_statements();
+impl Drop for WorkMeter<'_> {
+    fn drop(&mut self) {
+        let end = Sample::now();
         let mut record = RECORD.locked();
-        let inserted = INSERTED.with(|inserted| inserted.take());
-        record.units += 1;
-        record.messages += messages;
-        record.composed_messages += composed.saturating_sub(inserted);
-        record.inserted_messages += inserted;
-        record.rows += conn.total_changes().saturating_sub(self.changes);
-        record.statements += statements.statements - self.statements.statements;
-        record.vm_steps += statements.vm_steps - self.statements.vm_steps;
-        record.parse_statements += self.parse_statements.statements;
-        record.parse_vm_steps += self.parse_statements.vm_steps;
-        record.parse_rows += self.parse_rows;
-        record.compose += self.compose;
+        record.messages += self.messages.processed_messages();
+        record.composed_messages += self.messages.composed_messages;
+        record.inserted_messages += self.messages.inserted_messages;
+        record.sessions_composed_whole += self.messages.sessions_composed_whole;
+        record.rows += self.conn.total_changes() - self.changes;
+        record.statements += end.sql.statements - self.started.sql.statements;
+        record.vm_steps += end.sql.vm_steps - self.started.sql.vm_steps;
+        if self.parsing {
+            let parse_end = self.composition.unwrap_or(end);
+            record.units += 1;
+            record.parse_rows += parse_end.at - self.started.at;
+            record.parse_statements += parse_end.sql.statements - self.started.sql.statements;
+            record.parse_vm_steps += parse_end.sql.vm_steps - self.started.sql.vm_steps;
+        }
+        if let Some(start) = self.composition {
+            record.compose += self.compose_time.unwrap_or(end.at - start.at);
+        }
     }
 }
 
@@ -351,28 +385,6 @@ pub(super) enum Ended {
     Idle = 6,
 }
 
-/// A parse transaction composed `sessions` whole.
-pub(super) fn composed_whole(sessions: usize) {
-    RECORD.locked().sessions_composed_whole += sessions as u64;
-}
-
-/// Work deferred until the outer batch commits.
-pub(super) fn batch_composed(
-    time: Duration,
-    messages: u64,
-    rows: u64,
-    before: crate::activity::WriterStatements,
-) {
-    let after = crate::activity::writer_statements();
-    let mut record = RECORD.locked();
-    record.compose += time;
-    record.messages += messages;
-    record.composed_messages += messages;
-    record.rows += rows;
-    record.statements += after.statements - before.statements;
-    record.vm_steps += after.vm_steps - before.vm_steps;
-}
-
 pub(super) fn batch_ended(by: Ended) {
     RECORD.locked().batches_ended[by as usize] += 1;
 }
@@ -397,9 +409,6 @@ pub(crate) fn content_decoded() {
 thread_local! {
     /// Count a fold's decodes locally so workers need not share a lock per block.
     static FOLD_DECODES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-    /// Messages inserted as their own statements show them in the
-    /// transaction being formed.
-    static INSERTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) fn records_summary<T>(work: impl FnOnce() -> T) -> T {
@@ -409,12 +418,6 @@ pub(crate) fn records_summary<T>(work: impl FnOnce() -> T) -> T {
         RECORD.locked().summary_decodes += count.replace(None).expect("fold decode count");
         output
     })
-}
-
-/// Records messages inserted as their own statements show them in the
-/// transaction being formed.
-pub(crate) fn inserted(messages: u64) {
-    INSERTED.with(|inserted| inserted.set(inserted.get() + messages));
 }
 
 /// Records one summary run that read `rows` session rows.

@@ -1001,6 +1001,10 @@ struct AfterCommit {
     followed: Option<Position>,
     /// Index transactions of their own this stands for.
     units: u64,
+    /// Append batches and message row changes to include in the next flush.
+    /// Replacement units report their own changes in their replies.
+    parse_batches: u64,
+    messages: u64,
     /// What a transaction of its own held.
     wrote: record::Wrote,
     /// The time the standalone transaction spent committing.
@@ -1013,6 +1017,8 @@ impl AfterCommit {
         self.derived_from |= other.derived_from;
         self.followed = other.followed.or(self.followed);
         self.units += other.units;
+        self.parse_batches += other.parse_batches;
+        self.messages += other.messages;
         if self.wrote == record::Wrote::Other {
             self.wrote = other.wrote;
         }
@@ -1116,21 +1122,18 @@ impl IndexWriterThread {
             // Composition stays in the open transaction. The census locks
             // protect its publication, which starts only at the outer commit.
             let compose = |writer: &mut Self| {
-                record::composed_whole(whole.len());
-                let started = std::time::Instant::now();
-                let before = crate::activity::writer_statements();
-                let changes = writer.index.total_changes();
+                let mut meter = record::WorkMeter::compose(&writer.index);
                 let unit = crate::unit::Unit::begin(&writer.index)?;
-                let composed =
-                    rows::compose_whole(&unit, whole, whole_at, writer.location.price_catalog())?;
+                rows::compose_whole(
+                    &unit,
+                    whole,
+                    whole_at,
+                    writer.location.price_catalog(),
+                    &mut meter.messages,
+                )?;
+                meter.composed();
                 unit.commit()?;
-                record::batch_composed(
-                    started.elapsed(),
-                    composed,
-                    writer.index.total_changes() - changes,
-                    before,
-                );
-                Ok(())
+                Ok(meter.messages.written_messages)
             };
             let composed = if replacement_batch {
                 self.until_stopped(compose)
@@ -1138,9 +1141,13 @@ impl IndexWriterThread {
             } else {
                 compose(self)
             };
-            if let Err(error) = composed {
-                self.lose_batch(batch, &error);
-                return;
+            match composed {
+                // These writes belong to the batch, which can still roll back.
+                Ok(messages) => batch.after.messages += messages,
+                Err(error) => {
+                    self.lose_batch(batch, &error);
+                    return;
+                }
             }
         }
         let started = std::time::Instant::now();
@@ -1257,6 +1264,8 @@ impl IndexWriterThread {
                 .request(summary_thread::SummaryWaiter::Nobody);
         }
         self.report.transactions += after.units;
+        self.report.batches += after.parse_batches;
+        self.report.messages += after.messages;
     }
 
     /// One step of merging the rows found by their hashes into their key
@@ -2535,8 +2544,13 @@ impl IndexWriterThread {
                 Ok(())
             },
         )?;
-        self.report.batches += indexed.len() as u64;
-        self.report.messages += messages;
+        if let Some(batch) = &mut self.batch {
+            batch.after.parse_batches += indexed.len() as u64;
+            batch.after.messages += messages;
+        } else {
+            self.report.batches += indexed.len() as u64;
+            self.report.messages += messages;
+        }
         Ok(reports)
     }
 
@@ -2557,8 +2571,8 @@ impl IndexWriterThread {
     /// Writes parse rows in one index transaction: `write` puts the steps'
     /// rows into their chains' parse rows (given the attached archive and the
     /// transaction's change record); then the session rows of what they state
-    /// are composed and their sessions marked pending. Returns the messages
-    /// composed. `reparsed` names the input of a chain replacement.
+    /// are composed and their sessions marked pending. Returns this unit's
+    /// message row changes. `reparsed` names the input of a chain replacement.
     fn commit_parse_rows(
         &mut self,
         inputs: &[&str],
@@ -2607,7 +2621,7 @@ impl IndexWriterThread {
         }
     }
 
-    /// Writes one unit and returns the number of messages composed.
+    /// Writes one unit and returns its message row changes and commit time.
     fn write_parse_rows(
         &mut self,
         first: bool,
@@ -2624,13 +2638,13 @@ impl IndexWriterThread {
     ) -> Result<(u64, std::time::Duration)> {
         let scope = self.location.scope_token().ok();
         let archive = &self.archive_reads;
+        let mut meter = record::WorkMeter::parse(&self.index);
         let tx = if first {
             crate::unit::Unit::in_empty_batch(&self.index)
         } else {
             crate::unit::Unit::begin(&self.index)?
         };
         crate::fault::check("write.catch_up_rows", "")?;
-        let mut meter = record::TransactionMeter::start(&tx);
         let previous = crate::read::completeness::parsing_commit(&tx)?;
         let counter = bump_counter(&tx)?;
         let changes = crate::change_summary::ChangeSummary::start(&tx)?;
@@ -2638,21 +2652,24 @@ impl IndexWriterThread {
             counter,
             ..Default::default()
         };
-        write(
+        let parsed_rows = write(
             &tx,
             archive,
             &changes,
             &self.location.state.prices,
             &mut touched,
-        )?;
-        meter.parse_rows_written();
-        let (stated, messages, whole) = rows::finish(
+        );
+        meter.messages.inserted_messages = touched.inserted;
+        parsed_rows?;
+        meter.composing();
+        let whole = rows::finish(
             &tx,
             touched,
             &changes,
             counter,
             self.batch.as_ref().map(|batch| &batch.whole),
             self.location.price_catalog(),
+            &mut meter.messages,
         )?;
         let foreground = crate::summary::settle(
             &tx,
@@ -2686,8 +2703,7 @@ impl IndexWriterThread {
             started.elapsed()
         };
         self.foreground_summaries.extend(foreground);
-        meter.written(&self.index, stated, messages);
-        Ok((messages, commit_time))
+        Ok((meter.messages.written_messages, commit_time))
     }
 }
 
