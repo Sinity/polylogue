@@ -19,6 +19,76 @@ fn a_shell_call_s_command_is_normalized_by_the_derive_step() {
 }
 
 #[test]
+fn a_reopened_fold_reaches_a_renamed_command_in_its_saved_prefix() {
+    rename_command_and_fold(true);
+}
+
+#[test]
+fn changing_tool_failure_rules_does_not_hide_a_renamed_command() {
+    rename_command_and_fold(false);
+}
+
+fn rename_command_and_fold(interrupt: bool) {
+    let mut w = WriterArchive::new();
+    w.write("a", bash("a", 1, 1_000, "cargo test -p x", true, "ok"));
+    w.writer.stop();
+    let mut index =
+        crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
+    // Establish a settled index and an end checkpoint under the old name.
+    index
+        .execute("UPDATE tool_call SET command_norm = 'legacy name'", [])
+        .unwrap();
+    super::mark_every_session(&index).unwrap();
+    assert_eq!(super::run(&mut index).unwrap(), 1);
+    let tool_time = "SELECT key, ms FROM session_party_time WHERE party = 'tool'";
+    assert_eq!(one(&w, tool_time), json!({"key": "legacy name", "ms": 1}));
+
+    index
+        .execute_batch(
+            "UPDATE summary_state SET version='1' WHERE name='command_norm';
+             UPDATE meta SET value=json_set(value,'$.command_norm','1') WHERE key='summary_versions';",
+        )
+        .unwrap();
+    let versions = super::builtin_versions();
+    if !interrupt {
+        index
+            .execute_batch(
+                "UPDATE summary_state SET version='0' WHERE name='tool_failures';
+                 UPDATE meta SET value=json_set(value,'$.tool_failures','0') WHERE key='summary_versions';",
+            )
+            .unwrap();
+        assert_eq!(super::run(&mut index).unwrap(), 1);
+        assert_eq!(one(&w, tool_time), json!({"key": "cargo test", "ms": 1}));
+        return;
+    }
+    super::mark_moved_versions(&mut index, &versions).unwrap();
+    let interrupted = super::Pass::new(polylogue_model::Catalog::builtin(), &versions).run(
+        &index,
+        &mut |write| {
+            if write.precedes_folds() {
+                super::apply(&index, &write, &versions)
+            } else {
+                Err(crate::StoreError::WriterGone)
+            }
+        },
+        &|| false,
+        &Vec::new,
+        true,
+    );
+    assert!(matches!(interrupted, Err(crate::StoreError::WriterGone)));
+    assert_eq!(
+        one(&w, "SELECT command_norm FROM tool_call"),
+        json!({"command_norm": "cargo test"})
+    );
+    assert_eq!(one(&w, tool_time), json!({"key": "legacy name", "ms": 1}));
+    drop(index);
+
+    w.restart();
+    w.writer.summarize().unwrap();
+    assert_eq!(one(&w, tool_time), json!({"key": "cargo test", "ms": 1}));
+}
+
+#[test]
 fn a_call_left_behind_has_passed_without_result() {
     let mut w = WriterArchive::new();
     let mut msgs = call(

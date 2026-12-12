@@ -1,10 +1,70 @@
 use super::*;
-use crate::fixture::writer::{WriterArchive, message, sid};
+use crate::fixture::writer::{WriterArchive, bash, event, message, sid};
 use crate::summary::{Pass, Write, ask, parallel::FoldWorkers};
 use polylogue_model::{Block, Role};
 use std::cell::RefCell;
 use std::sync::mpsc::{channel, sync_channel};
 use std::time::Duration;
+
+#[test]
+fn only_changed_fold_inputs_publish_before_the_fold() {
+    let mut fixture = WriterArchive::new();
+    let sender = fixture.writer.sender();
+    let pause = sender.pause_summary_for_test();
+    let ordinary_sessions = 24;
+    for n in 0..ordinary_sessions {
+        let session = format!("ordinary-{n}");
+        fixture.write_underived(
+            &session,
+            bash(&session, 1, 1_000, "cargo test -p fixture", true, "ok"),
+        );
+        if n == 0 {
+            pause.wait().unwrap();
+        }
+    }
+    let active = message("active", "branch", Role::User, 2_000, vec![]);
+    let abandoned = message("abandoned", "branch", Role::User, 3_000, vec![]);
+    fixture.events.push(event(
+        "claude-code:branch",
+        "active_leaf",
+        4_000,
+        Some(&active.id.to_string()),
+    ));
+    fixture.write_underived("branch", vec![active, abandoned]);
+    let branch = fixture.session_pk("claude-code:branch");
+    let read = fixture.archive.open_index_read().unwrap();
+    let mut writes = 0;
+    let done = Pass::for_archive(&fixture.archive)
+        .run(
+            &read,
+            &mut |write| {
+                writes += 1;
+                if write.precedes_folds() {
+                    assert_eq!(write.session_rows().collect::<Vec<_>>(), [branch]);
+                } else {
+                    assert_eq!(write.session_rows().count(), ordinary_sessions + 1);
+                }
+                send_step(&sender, write)
+            },
+            &|| false,
+            &Vec::new,
+            true,
+        )
+        .unwrap();
+    assert_eq!(writes, 2);
+    assert_eq!(done, (ordinary_sessions + 1) as u64);
+    let counts: (i64, i64, i64) = read
+        .query_row(
+            "SELECT (SELECT message_count FROM session WHERE pk = ?1),
+                    (SELECT count(*) FROM tool_call WHERE command_norm = 'cargo test'),
+                    (SELECT count(*) FROM session_lineage)",
+            [branch],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (1, ordinary_sessions as i64, done as i64));
+    pause.release();
+}
 
 #[test]
 fn independent_folds_leave_the_coordinator_free_for_a_reader() {
