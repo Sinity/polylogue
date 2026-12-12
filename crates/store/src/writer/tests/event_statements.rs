@@ -1,7 +1,5 @@
-//! An event is stored once (docs/architecture.md, stores): its row carries
-//! the statement it is shown from, a further statement of it has a row
-//! beside it, and `event_parse` reads every statement whichever of the two
-//! holds it.
+//! Every event claim retains its source independently of which claim the
+//! displayed event selects.
 use super::*;
 use serde_json::json;
 
@@ -35,12 +33,15 @@ fn rows(w: &TestArchive, sql: &str) -> Vec<Json> {
 const STATEMENTS: &str = "SELECT p.event_id AS event, i.id AS input, p.chain, p.kind, p.at
      FROM event_parse p JOIN input_key i ON i.pk=p.input_pk ORDER BY p.at, i.id";
 const SHOWN: &str = "SELECT e.kind, i.id AS input, s.id AS session FROM event e
-     JOIN input_key i ON i.pk=e.input_pk JOIN session s ON s.pk=e.session_pk ORDER BY e.at";
-const BESIDE: &str = "SELECT p.kind, i.id AS input FROM event_other_parse p
-     JOIN input_key i ON i.pk=p.input_pk ORDER BY p.at, i.id";
+     JOIN event_parse p ON p.pk=e.statement_pk JOIN input_key i ON i.pk=p.input_pk
+     JOIN session s ON s.pk=e.session_pk ORDER BY e.at";
+const UNSELECTED: &str = "SELECT p.kind, i.id AS input FROM event_parse p
+     JOIN input_key i ON i.pk=p.input_pk
+     WHERE NOT EXISTS(SELECT 1 FROM event e WHERE e.statement_pk=p.pk)
+     ORDER BY p.at, i.id";
 
 #[test]
-fn an_event_one_chain_states_is_one_row() {
+fn an_event_one_chain_states_selects_its_only_statement() {
     let w = test_archive();
     w.store_reading(
         stating(
@@ -61,7 +62,7 @@ fn an_event_one_chain_states_is_one_row() {
             json!({"kind": "second", "input": "only", "session": "claude-code:s"}),
         ]
     );
-    assert_eq!(rows(&w, BESIDE), Vec::<Json>::new());
+    assert_eq!(rows(&w, UNSELECTED), Vec::<Json>::new());
     let statements = rows(&w, STATEMENTS);
     assert_eq!(
         statements
@@ -91,7 +92,7 @@ fn an_event_one_chain_states_is_one_row() {
 }
 
 #[test]
-fn a_second_statement_of_an_event_is_beside_its_row_whichever_came_first() {
+fn an_event_selects_one_of_two_retained_statements_in_either_arrival_order() {
     let event = || vec![stated("shared", 1_000, (0, 10))];
     let found = |order: [(&str, Route); 2]| {
         let w = test_archive();
@@ -99,17 +100,15 @@ fn a_second_statement_of_an_event_is_beside_its_row_whichever_came_first() {
             w.store_reading(stating(input, route, event()), Some(&SOURCE_RECORD))
                 .unwrap();
         }
-        (rows(&w, SHOWN), rows(&w, BESIDE), rows(&w, STATEMENTS))
+        (rows(&w, SHOWN), rows(&w, UNSELECTED), rows(&w, STATEMENTS))
     };
     let live_first = found([("live", Route::Live), ("capture", Route::Capture)]);
     let capture_first = found([("capture", Route::Capture), ("live", Route::Live)]);
     assert_eq!(live_first, capture_first);
-    let (shown, beside, statements) = live_first;
-    // One event, shown from one of its two statements; the other is beside
-    // it, and both are read as its statements.
+    let (shown, unselected, statements) = live_first;
     assert_eq!(shown.len(), 1);
-    assert_eq!(beside.len(), 1);
-    assert_ne!(shown[0]["input"], beside[0]["input"]);
+    assert_eq!(unselected.len(), 1);
+    assert_ne!(shown[0]["input"], unselected[0]["input"]);
     assert_eq!(
         statements
             .iter()
@@ -122,8 +121,7 @@ fn a_second_statement_of_an_event_is_beside_its_row_whichever_came_first() {
     );
 }
 
-/// Records every write to the event rows and the statements beside them in
-/// `event_write`, from now on.
+/// Records every write to projections and statements in `event_write`.
 fn record_event_writes(w: &TestArchive) {
     assert!(w.writer.flush().unwrap().errors.is_empty());
     let conn = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
@@ -135,12 +133,12 @@ fn record_event_writes(w: &TestArchive) {
            INSERT INTO event_write VALUES ('update ' || new.kind); END;
          CREATE TRIGGER event_write_deleted AFTER DELETE ON event BEGIN
            INSERT INTO event_write VALUES ('delete ' || old.kind); END;
-         CREATE TRIGGER event_write_beside_inserted AFTER INSERT ON event_other_parse BEGIN
-           INSERT INTO event_write VALUES ('insert beside ' || new.kind); END;
-         CREATE TRIGGER event_write_beside_updated AFTER UPDATE ON event_other_parse BEGIN
-           INSERT INTO event_write VALUES ('update beside ' || new.kind); END;
-         CREATE TRIGGER event_write_beside_deleted AFTER DELETE ON event_other_parse BEGIN
-           INSERT INTO event_write VALUES ('delete beside ' || old.kind); END;",
+         CREATE TRIGGER event_write_statement_inserted AFTER INSERT ON event_parse BEGIN
+           INSERT INTO event_write VALUES ('insert statement ' || new.kind); END;
+         CREATE TRIGGER event_write_statement_updated AFTER UPDATE ON event_parse BEGIN
+           INSERT INTO event_write VALUES ('update statement ' || new.kind); END;
+         CREATE TRIGGER event_write_statement_deleted AFTER DELETE ON event_parse BEGIN
+           INSERT INTO event_write VALUES ('delete statement ' || old.kind); END;",
     )
     .unwrap();
 }
@@ -185,14 +183,14 @@ fn a_parse_replaced_by_the_same_statements_writes_no_event_row() {
         Some(&SOURCE_RECORD),
     )
     .unwrap();
-    let before = (rows(&w, SHOWN), rows(&w, BESIDE), rows(&w, STATEMENTS));
+    let before = (rows(&w, SHOWN), rows(&w, UNSELECTED), rows(&w, STATEMENTS));
     let groups = rows(&w, "SELECT count(*) AS n FROM content_group");
     record_event_writes(&w);
 
     replace(&w, stating("chain", Route::Live, events()));
     assert_eq!(event_writes(&w), Vec::<String>::new());
     assert_eq!(
-        (rows(&w, SHOWN), rows(&w, BESIDE), rows(&w, STATEMENTS)),
+        (rows(&w, SHOWN), rows(&w, UNSELECTED), rows(&w, STATEMENTS)),
         before
     );
     // The replacement's content was stored already: nothing is stored twice.
@@ -220,6 +218,23 @@ fn a_replaced_chain_keeps_only_the_events_its_new_parse_states() {
         Some(&SOURCE_RECORD),
     )
     .unwrap();
+    let before = rows(
+        &w,
+        "SELECT e.pk AS shown, p.pk AS survivor
+        FROM event e JOIN event_parse p ON p.event_id=e.id JOIN input_key i ON i.pk=p.input_pk
+        WHERE e.kind='shared' AND i.id='other'",
+    );
+    assert_eq!(before.len(), 1);
+    assert_eq!(
+        rows(
+            &w,
+            "SELECT 1 AS selected FROM event e
+        JOIN event_parse p ON p.pk=e.statement_pk JOIN input_key i ON i.pk=p.input_pk
+        WHERE e.kind='shared' AND i.id='chain'"
+        )
+        .len(),
+        1
+    );
     record_event_writes(&w);
 
     // The new parse states `kept` as before, no longer states `dropped` or
@@ -258,20 +273,64 @@ fn a_replaced_chain_keeps_only_the_events_its_new_parse_states() {
             (json!("added"), json!("chain")),
         ]
     );
-    assert_eq!(rows(&w, BESIDE), Vec::<Json>::new());
+    assert_eq!(rows(&w, UNSELECTED), Vec::<Json>::new());
     let writes = event_writes(&w);
-    assert!(
-        !writes.iter().any(|write| write.ends_with("kept")),
-        "{writes:?}"
+    assert_eq!(
+        writes,
+        [
+            "delete dropped",
+            "delete statement dropped",
+            "delete statement shared",
+            "insert added",
+            "insert statement added",
+            "update shared",
+        ]
     );
-    assert!(writes.contains(&"delete dropped".to_owned()), "{writes:?}");
-    assert!(writes.contains(&"insert added".to_owned()), "{writes:?}");
+    assert_eq!(
+        rows(
+            &w,
+            "SELECT pk AS shown,statement_pk AS survivor FROM event WHERE kind='shared'"
+        ),
+        before
+    );
+}
+
+#[test]
+fn restating_a_selected_event_updates_it_under_the_same_source_key() {
+    let w = test_archive();
+    let read = |kind, at| {
+        let mut batch = stating("chain", Route::Live, vec![stated(kind, at, (0, 10))]);
+        batch.parse[0].output.events[0].id = Some("1".repeat(64));
+        batch
+    };
+    w.store_reading(read("before", 1_000), Some(&SOURCE_RECORD))
+        .unwrap();
+    let keys = "SELECT e.pk,p.pk AS statement_pk FROM event e
+                JOIN event_parse p ON p.pk=e.statement_pk";
+    let before = rows(&w, keys);
+    assert_eq!(before.len(), 1);
+    record_event_writes(&w);
+
+    replace(&w, read("after", 2_000));
+    assert_eq!(rows(&w, keys), before);
+    assert_eq!(
+        rows(&w, "SELECT kind,at FROM event"),
+        [json!({"kind": "after", "at": 2_000})]
+    );
+    assert_eq!(
+        rows(
+            &w,
+            "SELECT kind,at,source_start,source_length FROM event_parse"
+        ),
+        [json!({"kind": "after", "at": 2_000, "source_start": 0, "source_length": 10})]
+    );
+    assert_eq!(event_writes(&w), ["update after", "update statement after"]);
 }
 
 /// One step states an event twice: once following a copy's message and
 /// once following the session's own. The session records the copy, so the
-/// two are one event: it has one row, with the other statement beside it,
-/// whether the message they follow arrived before or after them.
+/// two statements select one displayed event, whether the message they
+/// follow arrived before or after them.
 #[test]
 fn one_step_stating_an_event_under_a_copy_and_the_session_writes_one_row() {
     let follows = |session: &str| Event {
@@ -306,14 +365,28 @@ fn one_step_stating_an_event_under_a_copy_and_the_session_writes_one_row() {
             w.store_reading(read, Some(&SOURCE_RECORD)).unwrap();
             assert!(w.writer.flush().unwrap().errors.is_empty());
         }
+        let pool = ReadPool::open(&w.archive).unwrap();
+        let reader = pool.reader().unwrap();
+        let conn = reader.conn().unwrap();
+        let (event_pk, selected): (i64, i64) = conn
+            .query_row("SELECT pk,statement_pk FROM event", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        let evidence = crate::writer::session_rows::event_parses(conn, event_pk).unwrap();
+        assert_eq!(evidence.len(), 2);
+        assert!(evidence.iter().any(|source| source.pk == selected));
+        assert!(evidence.iter().all(|source| source.input == "events"));
         (
             rows(
                 &w,
-                "SELECT e.position, e.after_message_id AS after, e.stated_after FROM event e",
+                "SELECT e.position,e.after_message_id AS after,p.after_message_id AS stated_after
+                 FROM event e JOIN event_parse p ON p.pk=e.statement_pk",
             ),
             rows(
                 &w,
-                "SELECT after_message_id AS after FROM event_other_parse",
+                "SELECT p.after_message_id AS after FROM event_parse p
+                 WHERE NOT EXISTS(SELECT 1 FROM event e WHERE e.statement_pk=p.pk)",
             ),
         )
     };
@@ -322,7 +395,9 @@ fn one_step_stating_an_event_under_a_copy_and_the_session_writes_one_row() {
     assert_eq!(
         message_first,
         (
-            vec![json!({"position": 10, "after": "claude-code:s~m", "stated_after": null})],
+            vec![
+                json!({"position": 10, "after": "claude-code:s~m", "stated_after": "claude-code:s~m"})
+            ],
             vec![json!({"after": "claude-code:c~m"})],
         )
     );
