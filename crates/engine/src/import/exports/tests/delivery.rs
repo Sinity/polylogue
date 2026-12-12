@@ -195,7 +195,7 @@ fn keyed_activity_includes_replaced_candidates_before_observation_clamping() {
         "\u{feff} {{\"title\":\"café\",\"messages\":{{\"x\": {earlier},\"x\": {winner},\"y\": {final_item}}}}}\r\n"
     );
     let (engine, _lock, plan) = plan_for(&home, raw.as_bytes(), "room.json", "openrouter");
-    let observed: polylogue_model::Timestamp = "2026-10-07T10:00:00Z".parse().unwrap();
+    let observed = polylogue_model::Timestamp::parse_rfc3339("2026-10-07T10:00:00Z").unwrap();
     let steps = collect(&engine, &plan);
     assert_eq!(steps.len(), 4);
     assert!(
