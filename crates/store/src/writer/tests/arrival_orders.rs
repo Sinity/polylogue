@@ -678,7 +678,7 @@ struct Build<'a> {
     world: &'a World,
     w: TestArchive,
     /// Each input's parts as they were last parsed.
-    parsed: BTreeMap<usize, Vec<Batch>>,
+    parsed: BTreeMap<usize, Batch>,
     /// The rewritten file's contents by chain: stored, and parsed.
     contents: BTreeMap<usize, (Batch, bool)>,
 }
@@ -735,51 +735,47 @@ impl Build<'_> {
                         }
                     }
                 }
-                let name = of.name;
-                self.w
-                    .store_reading(read.clone(), Some(&bytes(name, 100 * part as u64)))
-                    .unwrap();
-                self.parsed.entry(input).or_default().push(read);
+                let body = bytes(of.name, 100 * part as u64);
+                let read = self.w.commit_source(read, &body).unwrap();
+                self.w.store_reading(read.clone(), None).unwrap();
+                if let Some(whole) = self.parsed.get_mut(&input) {
+                    assert_eq!(whole.change, read.change);
+                    whole.length = read.length;
+                    whole.parse.extend(read.parse);
+                } else {
+                    self.parsed.insert(input, read);
+                }
             }
             Op::Replace { input } => {
                 let of = &self.world.inputs[input];
+                let mut whole = self.parsed.remove(&input).unwrap();
+                let Change::Reparse { chain } = whole.change else {
+                    unreachable!()
+                };
                 if of.fails || of.delivered {
                     // The chain is read again from its start, as catch-up
                     // does: the parser fails there, or the export's
                     // deliveries arrive again.
-                    let mut again = if of.fails {
-                        self.failure(input)
+                    whole.parse = if of.fails {
+                        self.failure(input).parse
                     } else {
-                        let mut read = self.part(input, 0, false);
-                        read.parse = delivered(read.parse.remove(0));
-                        read
+                        delivered(self.part(input, 0, false).parse.remove(0))
                     };
-                    again.change = Change::Reparse { chain: 1 };
-                    again.observation = None;
-                    let results = self
-                        .w
+                    self.w.store_reading(whole.clone(), None).unwrap();
+                } else {
+                    whole.parse = (0..of.parts.len())
+                        .flat_map(|part| self.part(input, part, false).parse)
+                        .collect();
+                    let mut parse = Replacement::new().unwrap();
+                    for step in &whole.parse {
+                        parse.push(step.clone()).unwrap();
+                    }
+                    self.w
                         .writer
-                        .store_group(vec![crate::staging::PreparedBatch::new(
-                            again.clone(),
-                            Vec::new(),
-                        )])
+                        .replace_chain(whole.input.clone(), chain, whole.length, parse)
                         .unwrap();
-                    assert!(results.iter().all(Result::is_ok), "{results:?}");
-                    self.parsed.insert(input, vec![again]);
-                    return;
                 }
-                let parts: Vec<Batch> = (0..of.parts.len())
-                    .map(|part| self.part(input, part, false))
-                    .collect();
-                let mut parse = Replacement::new().unwrap();
-                for step in parts.iter().flat_map(|part| &part.parse) {
-                    parse.push(step.clone()).unwrap();
-                }
-                self.w
-                    .writer
-                    .replace_chain(parts[0].input.clone(), 1, 100 * parts.len() as u64, parse)
-                    .unwrap();
-                self.parsed.insert(input, parts);
+                self.parsed.insert(input, whole);
             }
             Op::Revision(n) => {
                 let file = self.world.rewritten.as_ref().unwrap();
@@ -792,7 +788,8 @@ impl Build<'_> {
                     // after a later revision.
                     let mut back = batch("r", Route::Live, 0, Vec::new(), &[]);
                     back.change = Change::Rewritten;
-                    self.w.commit_source(back, &stored).unwrap();
+                    back.parse.clear();
+                    self.w.store_reading(back, Some(&stored)).unwrap();
                 } else {
                     let mut read = reading(
                         "r",
@@ -830,14 +827,7 @@ impl Build<'_> {
             for (read, _) in self.contents.values().filter(|(_, parsed)| *parsed) {
                 again.push(read.clone());
             }
-            for parts in self.parsed.values() {
-                let mut whole = parts[0].clone();
-                whole.parse = parts.iter().flat_map(|part| part.parse.clone()).collect();
-                whole.length = 100 * parts.len() as u64;
-                whole.change = Change::Reparse { chain: 1 };
-                whole.observation = None;
-                again.push(whole);
-            }
+            again.extend(self.parsed.values().cloned());
             let group = again
                 .into_iter()
                 .rev()

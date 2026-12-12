@@ -40,17 +40,10 @@ fn projected_batch(input: &str, message: Message, block_selection: ShownBlocks) 
 fn write(w: &TestArchive, mut batch: Batch) {
     if matches!(batch.change, Change::First) {
         let bytes = vec![b' '; batch.length as usize];
-        let prepared = w.archive.prepare_bytes(bytes.as_slice()).unwrap();
         if batch.input.route.is_imported() {
-            batch.input.id = prepared.hash().to_string();
+            batch.input.id = polylogue_model::BlobHash::of(&bytes).to_string();
         }
-        let mut captured = batch.clone();
-        captured.parse.clear();
-        let stored = w.writer.store_bytes(prepared, captured).unwrap();
-        batch.input.id = stored.input;
-        batch.change = Change::Reparse {
-            chain: stored.chain,
-        };
+        batch = w.commit_source(batch, &bytes).unwrap();
     }
     batch.observation = None;
     w.writer.send(batch).unwrap();
@@ -86,15 +79,12 @@ fn sparse_original_positions_survive_reopen_and_streaming_reads() {
         "s",
         &[(None, Header), (Some(1), Call), (Some(3), Other)],
     );
-    let TestArchive {
-        writer,
-        _lock,
-        _dir,
-        ..
-    } = w;
+    let (writer, archive, _lock, _dir) = w.into_parts();
     drop(writer);
+    let root = archive.root.clone();
+    drop(archive);
     drop(_lock);
-    let (archive, _lock) = Archive::open_or_create(&_dir.path().join("archive")).unwrap();
+    let (archive, _lock) = Archive::open_or_create(&root).unwrap();
     let pool = ReadPool::open(&archive).unwrap();
     let reader = pool.reader().unwrap();
     assert_eq!(
@@ -179,7 +169,9 @@ fn compatible_partials_union_without_downgrading_full_or_pinned_readings() {
     assert_eq!(current(&w, &message.id), full);
     super::items::assert_entry_kinds(&w, "s", &all);
     let mut replay = projected_batch("second", second.0, second.1);
-    replay.change = Change::Reparse { chain: 1 };
+    replay.change = Change::Reparse {
+        chain: w.head(&replay.input.id).unwrap().chain,
+    };
     write(&w, replay);
     assert_eq!(current(&w, &message.id), full);
     super::items::assert_entry_kinds(&w, "s", &all);
@@ -389,34 +381,26 @@ fn complete_repeated_readings_do_not_reload_historical_message_bodies() {
             &["s"],
         ),
     );
-    let mut index = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
-    crate::source::attach(
-        &index,
-        &w.archive.paths,
-        &[crate::source::ArchiveSchema::Inputs],
-    )
-    .unwrap();
-    // Immediate: the writer may still be applying search entries, and a
-    // deferred transaction that read before its commit could not write.
-    let tx = index
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .unwrap();
-    tx.authorizer(Some(|context: AuthContext<'_>| match context.action {
-        AuthAction::Read {
-            table_name: "message_parse",
-            column_name: "body",
-        } => Authorization::Deny,
-        _ => Authorization::Allow,
-    }))
-    .unwrap();
-    let mut replay = batch("native", Route::Live, 0, vec![row(0, message)], &["s"]);
-    replay.change = Change::Reparse { chain: 1 };
-    assert_eq!(
-        write_test_rows(&tx, &replay, &replay.parse[0], 1, 2).unwrap(),
-        0
+    let mut replay = batch(
+        "native",
+        Route::Live,
+        0,
+        vec![row(0, message.clone())],
+        &["s"],
     );
-    tx.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
-        .unwrap();
+    replay.change = Change::Reparse {
+        chain: w.head("native").unwrap().chain,
+    };
+    let before = record();
+    w.store_reading(replay, None).unwrap();
+    let after = record();
+    assert_eq!(after.messages, before.messages);
+    assert_eq!(after.writer_decodes, before.writer_decodes);
+    assert_eq!(
+        after.message_reads.full_values,
+        before.message_reads.full_values
+    );
+    assert_eq!(current(&w, &message.id).0, message);
 }
 
 #[test]
@@ -568,7 +552,7 @@ fn a_retired_complete_witness_does_not_certify_reused_bytes() {
     let commit = |part| w.commit_source(part, &SOURCE_RECORD).unwrap();
     let witness = commit(complete("b", Route::Live, message.clone()));
     let mut withdrawn = batch("b", Route::Live, 0, Vec::new(), &[]);
-    withdrawn.change = Change::Reparse { chain: 1 };
+    withdrawn.change = witness.change.clone();
     withdrawn.observation = None;
     withdrawn.parse[0].parse_version = "synthetic=2".into();
     let (mut partial, selection) = selected(&message, &[0]);

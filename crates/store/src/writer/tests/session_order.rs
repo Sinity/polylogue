@@ -36,21 +36,22 @@ fn step(input: &str, route: Route, start: u64, turns: &[(&str, Option<i64>)]) ->
     batch
 }
 
+/// The name and offset seed the generated body, including for a content-named import.
+fn body(batch: &Batch) -> Vec<u8> {
+    let name = batch
+        .observation
+        .as_ref()
+        .unwrap()
+        .path
+        .trim_start_matches("/p/");
+    bytes(name, batch.parse[0].start)
+}
+
 fn store(steps: &[&Batch]) -> TestArchive {
     let w = test_archive();
     for batch in steps {
-        let start = match batch.change {
-            Change::Appended { from } => from,
-            _ => 0,
-        };
-        let input = batch
-            .observation
-            .as_ref()
-            .unwrap()
-            .path
-            .trim_start_matches("/p/");
-        w.store_reading((*batch).clone(), Some(&bytes(input, start)))
-            .unwrap();
+        let parse = w.commit_source((*batch).clone(), &body(batch)).unwrap();
+        w.writer.send(parse).unwrap();
         let report = w.writer.flush().unwrap();
         assert!(report.errors.is_empty(), "{:?}", report.errors);
     }
@@ -205,19 +206,22 @@ fn read_again(first_time: i64, again: i64, expected: [&str; 4]) {
     }
     // The same steps resolved together, without a flush between them.
     let w = test_archive();
-    for batch in [&other, &first, &resent] {
-        let start = match batch.change {
-            Change::Appended { from } => from,
-            _ => 0,
-        };
-        let input = batch
-            .observation
-            .as_ref()
-            .unwrap()
-            .path
-            .trim_start_matches("/p/");
-        w.store_reading(batch.clone(), Some(&bytes(input, start)))
-            .unwrap();
+    let readings = [&other, &first, &resent].into_iter().map(|batch| {
+        (
+            batch.clone(),
+            w.archive.prepare_bytes(body(batch).as_slice()).unwrap(),
+        )
+    });
+    let group = w
+        .admit_readings(readings)
+        .unwrap()
+        .into_iter()
+        .map(|(_, batch)| PreparedBatch::new(batch, vec![]))
+        .collect();
+    let results = w.writer.store_group(group).unwrap();
+    assert_eq!(results.len(), 3);
+    for result in results {
+        result.unwrap();
     }
     assert!(w.writer.flush().unwrap().errors.is_empty());
     w.store_reading(third.clone(), Some(&bytes("c", 0)))

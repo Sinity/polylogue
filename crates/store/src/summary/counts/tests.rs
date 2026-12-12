@@ -301,7 +301,7 @@ fn append_update_equals_full_recompute() {
             Json::Null
         },
     };
-    let offset = w.offset();
+    let start = w.next_byte("input-s");
     w.write_output(
         "input-s",
         "claude-code",
@@ -319,7 +319,7 @@ fn append_update_equals_full_recompute() {
         },
         2,
     );
-    assert!(w.offset() > offset);
+    assert_eq!(w.next_byte("input-s"), start + 3);
     w.writer.summarize().unwrap();
     check(&w, "compaction and new marker");
     // A rewrite: a snapshot replaces the answer's text.

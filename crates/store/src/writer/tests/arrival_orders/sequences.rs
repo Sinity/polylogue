@@ -832,8 +832,10 @@ fn two_revisions_followed_together_reorder_the_chains_below_the_newest() {
     let results = build
         .w
         .writer
-        .store_group(vec![saved_back(0), saved_back(2)])
-        .unwrap();
+        .archive()
+        .admit_group(vec![saved_back(0), saved_back(2)])
+        .unwrap()
+        .outcome;
     assert!(results.iter().all(Result::is_ok), "{results:?}");
     super::super::recompute::settled(&build.w);
     assert_eq!(differences(&reference, &build.w), "");
@@ -1746,7 +1748,7 @@ fn replacing_an_export_scan_with_a_copy_restores_file_activity() {
         step.parse_version = "synthetic=2".into();
         replacement.push(step).unwrap();
         w.writer
-            .replace_chain(input, stored.chain, 100, replacement)
+            .replace_chain(input, stored.chain, stored.length, replacement)
             .unwrap();
         flushed(&w);
         assert_eq!(activity(), [json!({"stated": null, "ordered": 1_000})]);
@@ -1812,111 +1814,128 @@ fn four_messages(input: &str, text: &str) -> Batch {
 }
 
 /// A session of two hundred messages stated by fifty chains.
-fn fifty_chains(w: &TestArchive) -> Vec<String> {
-    let names: Vec<String> = (0..50).map(|n| format!("i{n:02}")).collect();
-    for input in &names {
-        w.store_reading(
-            four_messages(input, "as first parsed"),
-            Some(&bytes(input, 0)),
-        )
-        .unwrap();
+fn fifty_chains(w: &TestArchive) -> Vec<Batch> {
+    let readings = (0..50).map(|n| {
+        let input = format!("i{n:02}");
+        let file = w
+            .archive
+            .prepare_bytes(bytes(&input, 0).as_slice())
+            .unwrap();
+        (four_messages(&input, "first reading"), file)
+    });
+    let mut replacements = Vec::new();
+    for (stored, original) in w.admit_readings(readings).unwrap() {
+        w.writer.send(original).unwrap();
+        replacements.push(four_messages(&stored.input, "as parsed again").into_parsed(&stored));
     }
-    flushed(w);
-    w.writer.summarize().unwrap();
-    names
+    super::super::recompute::settled(w);
+    replacements
 }
 
 /// Sharing a session alone creates no dependency between disjoint claims.
 #[test]
 fn fifty_disjoint_replacements_reduce_only_the_changed_messages() {
+    use crate::fault::{self, Action};
     let w = test_archive();
-    let names = fifty_chains(&w);
-    let mut index = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
-    crate::source::attach(
-        &index,
-        &w.archive.paths,
-        &[crate::source::ArchiveSchema::Inputs],
-    )
-    .unwrap();
-    let tx = index
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .unwrap();
-    let mut pending_rows = crate::writer::rows::Pending::default();
-    let mut in_units = 0;
-    for (n, input) in names.iter().enumerate() {
-        let mut again = four_messages(input, "as parsed again");
-        again.change = Change::Reparse { chain: 1 };
-        in_units += super::super::write_test_rows_as_a_unit(
-            &tx,
-            &again,
-            &again.parse[0],
-            1,
-            1_000 + n as i64,
-            Some(&mut pending_rows),
-        )
-        .unwrap();
-    }
-    assert!(pending_rows.names.whole.is_empty());
-    let mut at_the_end = crate::writer::record::MessageWork::default();
-    pending_rows
-        .finish(
-            &tx,
-            polylogue_model::Catalog::builtin(),
-            &mut at_the_end,
-            &Default::default(),
-        )
-        .unwrap();
-    assert_eq!(
-        (in_units, at_the_end.composed_messages),
-        (0, 200),
-        "each of the 200 disjoint messages is composed once at the commit"
-    );
-    assert_eq!(
-        tx.query_row("SELECT count(*) FROM message WHERE words = 3", [], |row| {
-            row.get::<_, i64>(0)
-        })
-        .unwrap(),
-        200,
-        "every message shows its new statement"
-    );
-    let pending = |tx: &rusqlite::Transaction<'_>| {
-        let from: Vec<u8> = tx
+    let replacements = fifty_chains(&w);
+    let mut edit = replacements[0].clone();
+    let pause = w.writer.pause_summary_for_test();
+    let read = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    let pending = || {
+        let from: Vec<u8> = read
             .query_row("SELECT from_order FROM summary_pending", [], |row| {
                 row.get(0)
             })
             .unwrap();
         crate::summary::Key(from).message_id().unwrap().to_owned()
     };
-    let first: String = tx
+    let first: String = read
         .query_row(
             "SELECT id FROM message ORDER BY session_order,id LIMIT 1",
             [],
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(pending(&tx), first);
-    tx.commit().unwrap();
+
+    // Keep the queue closed to the consumer until all fifty replacements
+    // are adjacent. The last unit stops after admission, before publication.
+    let mut gate = w
+        .commit_source(batch("gate", Route::Live, 0, vec![], &[]), &SOURCE_RECORD)
+        .unwrap();
+    let (entered, inside) = sync_channel(1);
+    let (open, wait) = sync_channel::<()>(1);
+    gate.release = InFlight::new(move || {
+        let _ = entered.send(());
+        let _ = wait.recv();
+    });
+    w.writer.send(gate).unwrap();
+    inside.recv().unwrap();
+    let before = record();
+    fault::arm("reparse.commit", "i49", Action::Hold, 0, 1);
+    let release = fault::ReleaseOnDrop;
+    let mut replies = Vec::new();
+    for mut batch in replacements {
+        let Change::Reparse { chain } = batch.change else {
+            unreachable!()
+        };
+        let mut parse = Replacement::new().unwrap();
+        parse.push(batch.parse.remove(0)).unwrap();
+        let (reply, ready) = sync_channel(1);
+        w.writer
+            .send_chain(batch.input, chain, batch.length, parse, reply)
+            .unwrap();
+        replies.push(ready);
+    }
+    open.send(()).unwrap();
+    fault::wait_held();
+    let admitted = record();
+    assert_eq!(admitted.messages - before.messages, 0);
+    assert_eq!(admitted.composed_messages, before.composed_messages);
+    assert!(
+        replies
+            .iter()
+            .all(|reply| matches!(reply.try_recv(), Err(TryRecvError::Empty)))
+    );
+    assert_eq!(
+        query(&w, "SELECT count(*) AS n FROM message WHERE words=3"),
+        [json!({"n":0})]
+    );
+    drop(release);
+    for reply in replies {
+        reply.recv().unwrap().unwrap();
+    }
+    fault::clear();
+    let published = record();
+    assert_eq!(published.batches - admitted.batches, 1);
+    assert_eq!(
+        published.sessions_composed_whole,
+        before.sessions_composed_whole
+    );
+    assert_eq!(published.messages - before.messages, 200);
+    assert_eq!(published.composed_messages - before.composed_messages, 200);
+    assert_eq!(
+        query(&w, "SELECT count(*) AS n FROM message WHERE words=3"),
+        [json!({"n":200})]
+    );
+    assert_eq!(pending(), first);
+    pause.release();
     w.writer.summarize().unwrap();
 
-    let tx = index
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .unwrap();
-    let mut edit = four_messages(&names[0], "as parsed again");
-    edit.change = Change::Reparse { chain: 1 };
+    let pause = w.writer.pause_summary_for_test();
     edit.parse[0].output.messages[2].message.blocks = vec![Block::Text {
         text: "corrected".into(),
     }];
+    let before = record();
+    w.store_reading(edit, None).unwrap();
+    let after = record();
+    assert_eq!(after.messages - before.messages, 1);
+    assert_eq!(after.composed_messages - before.composed_messages, 1);
+    assert_eq!(pending(), "claude-code:s~i00-2");
     assert_eq!(
-        super::super::write_test_rows(&tx, &edit, &edit.parse[0], 1, 1_051,).unwrap(),
-        1
+        query(&w, "SELECT id FROM message WHERE words=1"),
+        [json!({"id":"claude-code:s~i00-2"})]
     );
-    assert_eq!(pending(&tx), "claude-code:s~i00-2");
-    let corrected: i64 = tx
-        .query_row("SELECT count(*) FROM message WHERE words=1", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(corrected, 1);
+    pause.release();
 }
 
 #[cfg(feature = "faults")]
@@ -1931,6 +1950,7 @@ fn adjacent_replacements_publish_together_and_compose_the_shared_session_once() 
     flushed(&w);
     w.writer.summarize().unwrap();
     let send = |input, content| {
+        let head = w.head(input).unwrap();
         let mut batch = four_messages(input, content);
         // A change of session kind affects the precedence of every
         // claim from this chain. Exercise genuine deferred work, even
@@ -1943,7 +1963,7 @@ fn adjacent_replacements_publish_together_and_compose_the_shared_session_once() 
         let (reply, ready) = std::sync::mpsc::sync_channel(1);
         w.writer
             .sender()
-            .send_chain(batch.input, 1, batch.length, parse, reply)
+            .send_chain(batch.input, head.chain, head.stored, parse, reply)
             .unwrap();
         ready
     };

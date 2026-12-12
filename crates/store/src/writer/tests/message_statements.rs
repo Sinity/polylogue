@@ -180,12 +180,13 @@ fn row_writes(w: &TestArchive) -> Vec<String> {
         .collect()
 }
 
-/// Replaces the first chain of `read`'s input with its parse.
+/// Replace the parse of the current chain, including all its appends.
 fn replace(w: &TestArchive, mut read: Batch) {
+    let head = w.head(&read.input.id).unwrap();
     let mut parse = Replacement::new().unwrap();
     parse.push(read.parse.remove(0)).unwrap();
     w.writer
-        .replace_chain(read.input, 1, read.length, parse)
+        .replace_chain(read.input, head.chain, head.stored, parse)
         .unwrap();
 }
 
@@ -1310,7 +1311,8 @@ fn restating_records() -> Batch {
 #[test]
 fn a_restating_chain_replaced_by_the_same_records_composes_only_what_it_states() {
     let w = test_archive();
-    w.store_reading(restating_records(), Some(&SOURCE_RECORD))
+    let receipt = w
+        .store_reading(restating_records(), Some(&SOURCE_RECORD))
         .unwrap();
     // Another input states one more message of the session.
     w.store_reading(
@@ -1335,7 +1337,7 @@ fn a_restating_chain_replaced_by_the_same_records_composes_only_what_it_states()
     let composed = || crate::writer::record::record().messages;
     let before_composed = composed();
     w.writer
-        .replace_chain(again.input, 1, again.length, parse)
+        .replace_chain(again.input, receipt.chain, receipt.length, parse)
         .unwrap();
     assert_eq!(composed() - before_composed, 2);
     assert_eq!((rows(&w, SHOWN), rows(&w, STATEMENTS)), before);
@@ -1488,7 +1490,8 @@ fn successive_corrections_and_withdrawals_keep_only_the_last_claims() {
         }
         read
     };
-    w.store_reading(make("owner", Some("original"), 1), Some(&SOURCE_RECORD))
+    let owner = w
+        .store_reading(make("owner", Some("original"), 1), Some(&SOURCE_RECORD))
         .unwrap();
     let second = w
         .commit_source(make("second", Some("different"), 15), &SOURCE_RECORD)
@@ -1501,13 +1504,10 @@ fn successive_corrections_and_withdrawals_keep_only_the_last_claims() {
     for step in [
         second,
         third,
-        make("owner", Some("temporary"), 35),
-        make("owner", None, 0),
-        make("owner", Some("final"), 45),
+        make("owner", Some("temporary"), 35).into_parsed(&owner),
+        make("owner", None, 0).into_parsed(&owner),
+        make("owner", Some("final"), 45).into_parsed(&owner),
     ] {
-        let mut step = step;
-        step.change = Change::Reparse { chain: 1 };
-        step.observation = None;
         admit_unit(&w.writer, step).unwrap();
     }
     let report = w.writer.flush_rows().unwrap();
@@ -1603,8 +1603,6 @@ fn joined_resets_withdraw_the_same_alternates_as_separate_batches() {
         let mut first = alternate(vec![statement("a", "restated"), statement("b", "new")]);
         let mut last = alternate(Vec::new());
         for (batch, version) in [(&mut first, "synthetic=2"), (&mut last, "synthetic=3")] {
-            batch.change = Change::Reparse { chain: 1 };
-            batch.observation = None;
             batch.parse[0].parse_version = version.into();
         }
         (first, last)
@@ -1629,12 +1627,18 @@ fn joined_resets_withdraw_the_same_alternates_as_separate_batches() {
         w
     };
     let write = |w: &TestArchive, batches: &[Batch]| {
+        let head = w.head("capture").unwrap();
         w.writer
             .store_group(
                 batches
                     .iter()
                     .cloned()
-                    .map(|batch| PreparedBatch::new(batch, Vec::new()))
+                    .map(|mut batch| {
+                        batch.change = Change::Reparse { chain: head.chain };
+                        batch.observation = None;
+                        batch.length = head.stored;
+                        PreparedBatch::new(batch, Vec::new())
+                    })
                     .collect(),
             )
             .unwrap()
@@ -1740,14 +1744,13 @@ fn statement_holds_follow_successful_units_and_live_appends() {
         message.blocks.push(message.blocks[0].clone());
         stating(input, Route::Capture, vec![message])
     };
-    w.store_reading(alternate("rejected", "kept"), Some(&SOURCE_RECORD))
+    let receipt = w
+        .store_reading(alternate("rejected", "kept"), Some(&SOURCE_RECORD))
         .unwrap();
     let first = w
         .commit_source(alternate("first", "shared"), &SOURCE_RECORD)
         .unwrap();
-    let mut rejected = alternate("rejected", "rolled back");
-    rejected.change = Change::Reparse { chain: 1 };
-    rejected.observation = None;
+    let mut rejected = alternate("rejected", "rolled back").into_parsed(&receipt);
     rejected.parse[0].parse_version = "synthetic=2".into();
     let last = w
         .commit_source(alternate("last", "shared"), &SOURCE_RECORD)
@@ -1944,11 +1947,20 @@ fn a_failed_publication_preserves_statement_selection_and_text_holds() {
         .unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
     let before = rows(&w, SHOWN);
+    let claims = rows(&w, MEMBERSHIP);
+    let head = w.head("a").unwrap();
     fault::arm("write.batch_commit", "", Action::Fail, 0, 1);
     w.writer.send(next.clone()).unwrap();
     let report = w.writer.flush_rows().unwrap();
+    assert_eq!(fault::recorded("write.batch_commit").len(), 1);
     fault::clear();
     assert_eq!(report.errors.len(), 1);
+    assert!(
+        report.errors[0].message.contains("write.batch_commit"),
+        "{report:?}"
+    );
+    assert_eq!(rows(&w, MEMBERSHIP), claims);
+    assert_eq!(retained_bytes(&w, "a"), SOURCE_RECORD);
     assert_eq!(rows(&w, SHOWN), before);
     assert_eq!(unselected(&w), 0);
     assert_eq!(
@@ -1957,6 +1969,7 @@ fn a_failed_publication_preserves_statement_selection_and_text_holds() {
     );
     w.writer.send(next).unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    assert_eq!(w.head("a").unwrap().revision, head.revision);
     assert_eq!(unselected(&w), before.len());
     assert!(rows(&w, SHOWN).iter().all(|row| row["input"] == "a"));
     assert_eq!(
@@ -1965,42 +1978,44 @@ fn a_failed_publication_preserves_statement_selection_and_text_holds() {
     );
 }
 
-/// Publish a cut with the same admission and composition as a writer batch.
-fn publish_statements(w: &TestArchive, whole: bool, counter: i64, parts: Vec<Batch>) {
-    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
-    let mut index = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
-    crate::source::attach(
-        &index,
-        &w.archive.paths,
-        &[crate::source::ArchiveSchema::Inputs],
-    )
-    .unwrap();
-    let tx = index
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .unwrap();
-    let mut pending = crate::writer::rows::Pending::default();
-    pending.names.counter = counter;
-    if whole {
-        pending.names.compose_whole(&tx, "claude-code:s").unwrap();
-    }
-    for part in parts {
-        write_test_rows_as_a_unit(&tx, &part, &part.parse[0], 1, counter, Some(&mut pending))
-            .unwrap();
-    }
-    pending
-        .finish(
-            &tx,
-            polylogue_model::Catalog::builtin(),
-            &mut Default::default(),
-            &Default::default(),
+/// Publish one group of synthetic statements over the acknowledged originals.
+fn publish(w: &TestArchive, sources: &[Batch], bytes: impl Fn(&str) -> Vec<u8>) {
+    let originals = sources.iter().map(|source| {
+        let body = bytes(&source.input.id);
+        (
+            source.clone(),
+            w.archive.prepare_bytes(body.as_slice()).unwrap(),
         )
-        .unwrap();
-    tx.commit().unwrap();
+    });
+    let group = w
+        .admit_readings(originals)
+        .unwrap()
+        .into_iter()
+        .map(|(_, parse)| PreparedBatch::new(parse, vec![]))
+        .collect();
+    let replies = w.writer.store_group(group).unwrap();
+    assert_eq!(replies.len(), sources.len());
+    for reply in replies {
+        reply.unwrap();
+    }
 }
 
-/// Force the ordinary whole-session reducer on the reference index even
-/// when only exact copies were added. Compare normalized rows, including
-/// claim coordinates, text custody, event placement, calls and summaries.
+/// Rebuild from the actual retained bytes and the final statements, all at
+/// once. No earlier claim or incremental summary survives into this index.
+fn fresh_index(w: &TestArchive, sources: &[Batch]) -> TestArchive {
+    let fresh = test_archive();
+    publish(&fresh, sources, |input| retained_bytes(w, input));
+    for archive in [w, &fresh] {
+        super::recompute::settled(archive);
+        assert_eq!(
+            super::reparse::text_custody(archive),
+            json!([{"texts":0,"wrong_owner_counts":0}])
+        );
+    }
+    assert_eq!(super::arrival_orders::differences(w, &fresh), "");
+    fresh
+}
+
 #[test]
 fn repeated_inputs_across_commits_match_whole_composition_after_withdrawal_and_reopen() {
     let earliest = ["a", "b", "c", "d", "e", "f"]
@@ -2038,16 +2053,7 @@ fn repeated_inputs_across_commits_match_whole_composition_after_withdrawal_and_r
         read
     };
     let mut incremental = test_archive();
-    let reference = test_archive();
-    let check = |w: &TestArchive| {
-        super::recompute::settled(w);
-        super::recompute::settled(&reference);
-        assert_eq!(super::arrival_orders::differences(w, &reference), "");
-        assert_eq!(
-            super::reparse::text_custody(w),
-            json!([{"texts":0,"wrong_owner_counts":0}])
-        );
-    };
+    let mut final_reads = Vec::new();
     for (n, inputs) in [
         vec!["f"],
         vec!["e", "d"],
@@ -2057,29 +2063,27 @@ fn repeated_inputs_across_commits_match_whole_composition_after_withdrawal_and_r
     .into_iter()
     .enumerate()
     {
-        for (w, whole) in [(&incremental, false), (&reference, true)] {
-            let parts: Vec<_> = inputs
-                .iter()
-                .enumerate()
-                .map(|(i, input)| {
-                    w.commit_source(source(input, (2 * n + i) as u64), &SOURCE_RECORD)
-                        .unwrap()
-                })
-                .collect();
-            publish_statements(w, whole, 100 + n as i64, parts);
-        }
-        check(&incremental);
+        let parts: Vec<_> = inputs
+            .iter()
+            .enumerate()
+            .map(|(i, input)| source(input, (2 * n + i) as u64))
+            .collect();
+        publish(&incremental, &parts, |_| SOURCE_RECORD.to_vec());
+        final_reads.extend(parts);
+        fresh_index(&incremental, &final_reads);
         if n == 1 {
-            incremental.writer.stop();
-            incremental.writer = Writer::start(&incremental.archive).unwrap();
+            incremental.restart();
         }
     }
     assert_eq!(&texts(&incremental)[..2], ["second", "first"]);
     for (remove, winner) in [("a", "b"), (&earlier, "b"), ("b", "c")] {
-        for w in [&incremental, &reference] {
-            replace(w, stating(remove, Route::Live, Vec::new()));
-        }
-        check(&incremental);
+        let empty = stating(remove, Route::Live, vec![]);
+        replace(&incremental, empty.clone());
+        *final_reads
+            .iter_mut()
+            .find(|part| part.input.id == remove)
+            .unwrap() = empty;
+        fresh_index(&incremental, &final_reads);
         assert_eq!(
             rows(
                 &incremental,
@@ -2114,16 +2118,7 @@ fn a_promoted_repeat_and_changed_ancestry_match_whole_composition() {
     let mut edge = q.clone();
     edge.parent = Some(id("p"));
     let incremental = test_archive();
-    let reference = test_archive();
-    let publish = |counter, sources: Vec<Batch>| {
-        for (w, whole) in [(&incremental, false), (&reference, true)] {
-            let parts = sources
-                .iter()
-                .map(|source| w.commit_source(source.clone(), &SOURCE_RECORD).unwrap())
-                .collect();
-            publish_statements(w, whole, counter, parts);
-        }
-    };
+    let mut final_reads = Vec::new();
     let record = |input: &str, start, route, shown, field_groups| TraceStep::InputRecord {
         input: input.into(),
         chain: 1,
@@ -2150,9 +2145,9 @@ fn a_promoted_repeat_and_changed_ancestry_match_whole_composition() {
             },
         )
     };
-    let check = |order: [&str; 4], parent, records: Vec<TraceStep>| {
+    let check = |sources: &[Batch], order: [&str; 4], parent, records: Vec<TraceStep>| {
+        let reference = fresh_index(&incremental, sources);
         for w in [&incremental, &reference] {
-            super::recompute::settled(w);
             let pool = ReadPool::open(&w.archive).unwrap();
             let reader = pool.reader().unwrap();
             assert_eq!(
@@ -2181,28 +2176,24 @@ fn a_promoted_repeat_and_changed_ancestry_match_whole_composition() {
                 records
             );
         }
-        assert_eq!(
-            super::arrival_orders::differences(&incremental, &reference),
-            ""
-        );
     };
 
-    publish(
-        100,
-        vec![
-            reading(
-                "z-original",
-                Route::Live,
-                vec![
-                    said("marker", "marker", 2_000),
-                    said("p", "first parent", 3_000),
-                    claim("p"),
-                ],
-            ),
-            reading("competing", Route::Capture, vec![q, claim("q")]),
-        ],
-    );
+    let initial = [
+        reading(
+            "z-original",
+            Route::Live,
+            vec![
+                said("marker", "marker", 2_000),
+                said("p", "first parent", 3_000),
+                claim("p"),
+            ],
+        ),
+        reading("competing", Route::Capture, vec![q, claim("q")]),
+    ];
+    publish(&incremental, &initial, |_| SOURCE_RECORD.to_vec());
+    final_reads.extend(initial);
     check(
+        &final_reads,
         ["marker", "p", "reply", "q"],
         "p",
         vec![original(true), alternate(false)],
@@ -2210,24 +2201,23 @@ fn a_promoted_repeat_and_changed_ancestry_match_whole_composition() {
 
     // The repeat changes the selected source and its order vote before the edge
     // arrives. The edge alone makes q the nearer parent at publication.
-    publish(
-        101,
-        vec![
-            reading("a-repeat", Route::Live, vec![claim("p")]),
-            reading("ancestry", Route::Recorded, vec![edge]),
-        ],
-    );
+    let additions = [
+        reading("a-repeat", Route::Live, vec![claim("p")]),
+        reading("ancestry", Route::Recorded, vec![edge]),
+    ];
+    publish(&incremental, &additions, |_| SOURCE_RECORD.to_vec());
+    final_reads.extend(additions);
     check(
+        &final_reads,
         ["reply", "marker", "p", "q"],
         "q",
         vec![repeat(), alternate(true), original(false)],
     );
 
-    for w in [&incremental, &reference] {
-        replace(w, reading("a-repeat", Route::Live, vec![]));
-    }
-    publish_statements(&reference, true, 102, vec![]);
+    final_reads[2] = reading("a-repeat", Route::Live, vec![]);
+    replace(&incremental, final_reads[2].clone());
     check(
+        &final_reads,
         ["marker", "p", "reply", "q"],
         "q",
         vec![original(true), alternate(true)],
@@ -2235,11 +2225,10 @@ fn a_promoted_repeat_and_changed_ancestry_match_whole_composition() {
 
     // Removing just the ancestor edge must also remove the alternate's
     // parent credit, although neither remaining reply claim changes.
-    for w in [&incremental, &reference] {
-        replace(w, reading("ancestry", Route::Recorded, vec![]));
-    }
-    publish_statements(&reference, true, 103, vec![]);
+    final_reads[3] = reading("ancestry", Route::Recorded, vec![]);
+    replace(&incremental, final_reads[3].clone());
     check(
+        &final_reads,
         ["marker", "p", "reply", "q"],
         "p",
         vec![original(true), alternate(false)],
@@ -2342,7 +2331,8 @@ fn grouped_replacement_withdraws_maximum_and_repairs_both_sides_of_a_move() {
         ],
         &["s", "other"],
     );
-    w.store_reading(before, Some(&SOURCE_RECORD)).unwrap();
+    let input = before.input.clone();
+    let stored = w.store_reading(before, Some(&SOURCE_RECORD)).unwrap();
     let clocks = || {
         rows(
             &w,
@@ -2372,8 +2362,9 @@ fn grouped_replacement_withdraws_maximum_and_repairs_both_sides_of_a_move() {
         step.parse_version = "synthetic=2".into();
         replacement.push(step).unwrap();
     }
-    let input = batch("source", Route::Live, 0, vec![], &[]).input;
-    w.writer.replace_chain(input, 1, 100, replacement).unwrap();
+    w.writer
+        .replace_chain(input, stored.chain, stored.length, replacement)
+        .unwrap();
     assert_eq!(
         clocks(),
         [
@@ -2496,7 +2487,15 @@ fn withdrawn_before_publication_never_creates_display_rows_or_text_holds() {
     empty.parse[0].counts = counts(0);
     empty.parse[0].parse_version = "synthetic=2".into();
     record_row_writes(&w);
-    publish_statements(&w, false, 100, vec![first, empty]);
+    let group = [first, empty]
+        .into_iter()
+        .map(|part| PreparedBatch::new(part, vec![]))
+        .collect();
+    let results = w.writer.store_group(group).unwrap();
+    assert_eq!(results.len(), 2);
+    for result in results {
+        result.unwrap();
+    }
     let writes = row_writes(&w);
     assert!(
         writes

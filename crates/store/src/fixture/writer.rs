@@ -3,6 +3,7 @@
 //! parser's output and reads back the rows. Its synthetic record bytes use
 //! the production source store; no provider file or parser is involved.
 
+use crate::staging::{PreparedBatch, PreparedBytes, StoredInput};
 use crate::writer::{Batch, InputKey, Observation, ParsePart};
 use crate::{Archive, ReadPool, Writer};
 use polylogue_model::{
@@ -16,10 +17,8 @@ pub struct WriterArchive {
     pub writer: Writer,
     pub archive: Archive,
     _lock: crate::ArchiveLock,
-    offset: u64,
-    positions: std::collections::BTreeMap<String, u64>,
-    /// Each written input's chain, format and path, for a re-parse.
-    chains: std::collections::BTreeMap<String, (i64, String, String)>,
+    // Reuse the reader connection, never a snapshot or a remembered head.
+    source: std::sync::OnceLock<ReadPool>,
     /// Links sent with the next write.
     pub links: Vec<polylogue_model::Link>,
     /// Events sent with the next write.
@@ -27,7 +26,7 @@ pub struct WriterArchive {
     /// Repository lookups sent with the next write.
     pub repo_lookups: Vec<polylogue_model::RepoLookup>,
     /// The last request time [`WriterArchive::user`] gave, in ms.
-    requests: std::cell::Cell<i64>,
+    requests: std::sync::atomic::AtomicI64,
     /// The next write's parse stops short of its input's stored end, as a
     /// chain still being parsed does: its session waits for its summary.
     pub mid_parse: bool,
@@ -402,22 +401,49 @@ impl WriterArchive {
             .expect("open the archive");
         // The archive's open created its empty index; the writer catches up
         // into it as the daemon's does.
-        let archive = archive.with_memory_budget(budget);
+        Self::start(dir, archive.with_memory_budget(budget), lock)
+    }
+
+    pub(crate) fn start(
+        dir: tempfile::TempDir,
+        archive: Archive,
+        lock: crate::ArchiveLock,
+    ) -> Self {
         let writer = Writer::start(&archive).expect("start the writer");
         Self {
             _dir: dir,
             archive,
             _lock: lock,
             writer,
-            offset: 0,
-            positions: Default::default(),
-            chains: Default::default(),
+            source: Default::default(),
             links: vec![],
             events: vec![],
             mid_parse: false,
             repo_lookups: vec![],
-            requests: std::cell::Cell::new(0),
+            requests: Default::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_parts(self) -> (Writer, Archive, crate::ArchiveLock, tempfile::TempDir) {
+        (self.writer, self.archive, self._lock, self._dir)
+    }
+
+    fn source_reader(&self) -> crate::read::Reader<'_> {
+        self.source
+            .get_or_init(|| self.reads().unwrap())
+            .reader()
+            .unwrap()
+    }
+
+    /// The archive's current head, including bytes admitted without a parse.
+    pub fn head(&self, input: &str) -> Option<crate::read::ArchivedChain> {
+        self.source_reader().latest_stored_chain(input).unwrap()
+    }
+
+    /// First byte of the next synthetic record of this input.
+    pub fn next_byte(&self, input: &str) -> u64 {
+        self.head(input).map_or(0, |head| head.stored)
     }
 
     /// Stops the writer and starts a new one on the same archive.
@@ -508,21 +534,14 @@ impl WriterArchive {
         derive: bool,
     ) {
         let path = format!("/p/{}", s.id.native().as_str());
-        let start = self.positions.get(input).copied().unwrap_or(0);
+        let start = self.next_byte(input);
         let records = messages.len() as u64;
         let mut output = session_output(s, messages, start);
         output.links = std::mem::take(&mut self.links);
         output.events = self.events.drain(..).map(Into::into).collect();
         output.repo_lookups = std::mem::take(&mut self.repo_lookups);
-        self.write_output_mode(
-            input,
-            "claude-code",
-            &path,
-            output,
-            records,
-            snapshot_from,
-            derive,
-        );
+        let batch = step(input, "claude-code", &path, output, start, records);
+        self.write_step(batch, snapshot_from, derive);
     }
 
     /// Writes each session as the first step of its own new input, every
@@ -561,11 +580,6 @@ impl WriterArchive {
         self.commit_inputs(batches, true);
     }
 
-    /// The last written input's next byte offset.
-    pub fn offset(&self) -> u64 {
-        self.offset
-    }
-
     /// Writes `output` as one appended step of `input` (in `format`, found
     /// at `path`) holding `records` records, each one byte at the input's
     /// next offsets, and waits until it is committed.
@@ -577,22 +591,27 @@ impl WriterArchive {
         output: Output,
         records: u64,
     ) {
-        self.write_output_mode(input, format, path, output, records, None, true);
+        self.append_output(input, format, path, records, |_| output);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn write_output_mode(
+    /// Build record ranges at the same committed end used for the append.
+    pub fn append_output(
         &mut self,
         input: &str,
         format: &str,
         path: &str,
-        output: Output,
         records: u64,
-        snapshot_from: Option<u64>,
-        derive: bool,
+        output: impl FnOnce(u64) -> Output,
     ) {
-        let start = self.positions.get(input).copied().unwrap_or(0);
-        let mut batch = step(input, format, path, output, start, records);
+        let start = self.next_byte(input);
+        self.write_step(
+            step(input, format, path, output(start), start, records),
+            None,
+            true,
+        );
+    }
+
+    fn write_step(&mut self, mut batch: Batch, snapshot_from: Option<u64>, derive: bool) {
         let mid_parse = std::mem::take(&mut self.mid_parse);
         for parsed in &mut batch.parse {
             parsed.repeats_whole_conversations = snapshot_from.is_some();
@@ -602,57 +621,54 @@ impl WriterArchive {
         self.commit_inputs([batch], derive);
     }
 
-    /// Commit the source group before sending any of its parses. Each input
-    /// keeps its own chain and can be appended to or reparsed afterwards.
-    fn commit_inputs(&mut self, batches: impl IntoIterator<Item = Batch>, derive: bool) {
-        let mut stores = Vec::new();
+    /// Admit independent originals together. The source writer receives no
+    /// parse parts. Every returned parse names its own acknowledged bytes.
+    pub(crate) fn admit_readings(
+        &self,
+        readings: impl IntoIterator<Item = (Batch, PreparedBytes)>,
+    ) -> crate::Result<Vec<(StoredInput, Batch)>> {
         let mut parses = Vec::new();
-        let mut source_bytes = std::collections::BTreeMap::new();
-        for mut batch in batches {
-            if matches!(batch.change, crate::Change::First) {
-                assert!(
-                    self.positions.insert(batch.input.id.clone(), 0).is_none(),
-                    "expected a new input"
-                );
-            }
-            let records = batch.parse[0].counts.records;
-            let file = source_bytes
-                .entry(records)
-                .or_insert_with(|| {
-                    let count = usize::try_from(records).expect("synthetic record count");
-                    let mut bytes = vec![b'r'; count];
-                    bytes.push(b'\n');
-                    self.archive
-                        .prepare_bytes(bytes.as_slice())
-                        .expect("prepare source bytes")
-                })
-                .clone();
-            let parse = std::mem::take(&mut batch.parse);
-            let raw = batch.clone();
-            batch.parse = parse;
-            stores.push(crate::staging::PreparedBatch::new(raw, vec![file]));
+        let mut units = Vec::new();
+        for (mut batch, file) in readings {
+            // Clone only the source metadata. The admission callback stays
+            // with the parsed payload until the index accepts or refuses it.
+            let parts = std::mem::take(&mut batch.parse);
+            units.push(vec![PreparedBatch::new(batch.clone(), vec![file])]);
+            batch.parse = parts;
             parses.push(batch);
         }
-        let stored = self
-            .writer
-            .store_group(stores)
-            .expect("commit source bytes");
-        assert_eq!(stored.len(), parses.len());
-        for (result, mut batch) in stored.into_iter().zip(parses) {
-            let stored = result.expect("store one input").stored;
-            assert_eq!(stored.length, batch.length);
-            let path = batch.observation.take().expect("source observation").path;
-            self.offset = stored.length;
-            self.positions.insert(batch.input.id.clone(), stored.length);
-            self.chains.insert(
-                batch.input.id.clone(),
-                (stored.chain, batch.input.format.clone(), path),
-            );
-            batch.change = crate::Change::Reparse {
-                chain: stored.chain,
-            };
-            self.writer.send(batch).expect("send the parse");
+        let receipts = self.writer.archive().admit_groups(units)?.outcome;
+        assert_eq!(receipts.len(), parses.len());
+        receipts
+            .into_iter()
+            .zip(parses)
+            .map(|(receipt, parse)| {
+                let stored = receipt?;
+                assert_eq!(stored.length, parse.length);
+                let parse = parse.into_parsed(&stored);
+                Ok((stored, parse))
+            })
+            .collect()
+    }
+
+    fn commit_inputs(&self, batches: impl IntoIterator<Item = Batch>, derive: bool) {
+        let readings = batches.into_iter().map(|batch| {
+            let records = batch.parse[0].counts.records;
+            let mut bytes = vec![b'r'; usize::try_from(records).unwrap()];
+            bytes.push(b'\n');
+            let file = self
+                .archive
+                .prepare_bytes(bytes.as_slice())
+                .expect("prepare source bytes");
+            (batch, file)
+        });
+        for (_, parse) in self.admit_readings(readings).expect("commit source bytes") {
+            self.writer.send(parse).expect("send the parse");
         }
+        self.flush_parses(derive);
+    }
+
+    fn flush_parses(&self, derive: bool) {
         let report = if derive {
             self.writer.flush()
         } else {
@@ -692,24 +708,32 @@ impl WriterArchive {
 
     /// Parses the whole stored chain of `input` again into `output`.
     pub fn reparse_output(&mut self, input: &str, output: Output, derive: bool) {
-        let length = self.positions[input];
-        let (chain, format, path) = self.chains[input].clone();
+        let reader = self.source_reader();
+        let head = reader
+            .latest_stored_chain(input)
+            .unwrap()
+            .expect("stored input");
+        let format: String = reader
+            .conn()
+            .unwrap()
+            .query_row(
+                "SELECT origin FROM inputs.input WHERE id=?1",
+                [input],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(reader);
+        let length = head.stored;
         assert!(
             output.messages.iter().all(|row| row.end < length),
             "a re-parse reads only the stored bytes"
         );
-        let mut batch = step(input, &format, &path, output, 0, length - 1);
+        let mut batch = step(input, &format, "", output, 0, length - 1);
         assert_eq!(batch.length, length);
-        batch.change = crate::Change::Reparse { chain };
+        batch.change = crate::Change::Reparse { chain: head.chain };
         batch.observation = None;
         self.writer.send(batch).expect("send the parse");
-        let report = if derive {
-            self.writer.flush()
-        } else {
-            self.writer.flush_rows()
-        }
-        .expect("flush");
-        assert!(report.errors.is_empty(), "{report:?}");
+        self.flush_parses(derive);
     }
 
     pub fn corrupt_document_block(&self, ordinal: u64) {
@@ -725,12 +749,17 @@ impl WriterArchive {
         );
     }
 
+    fn next_request_time(&self) -> i64 {
+        self.requests
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1
+    }
+
     /// The operator's write `write`, through the authored writer, at the
     /// next of this archive's request times (1, 2, ... ms); the outcome's
     /// ID (the request's, for annotations).
     pub fn user(&self, write: polylogue_model::user::UserWrite) -> crate::Result<String> {
-        let at = self.requests.get() + 1;
-        self.requests.set(at);
+        let at = self.next_request_time();
         self.user_at(write, Timestamp::from_unix_ms(at).expect("a request time"))
     }
 
@@ -781,8 +810,7 @@ impl WriterArchive {
         use polylogue_model::annotation::{
             AnnotationFact, AnnotationKind, AnnotationLink, LinkRole,
         };
-        let at = self.requests.get() + 1;
-        self.requests.set(at);
+        let at = self.next_request_time();
         let id = crate::user_writes::new_request_id();
         let fact = AnnotationFact {
             id: id.clone(),
@@ -815,8 +843,7 @@ impl WriterArchive {
     /// revision; its ID.
     pub fn restore_saved_query(&self, name: &str, plan: &polylogue_query::plan::Plan) -> String {
         use polylogue_model::annotation::{AnnotationFact, AnnotationKind, values::SavedQuery};
-        let at = self.requests.get() + 1;
-        self.requests.set(at);
+        let at = self.next_request_time();
         let id = crate::user_writes::new_request_id();
         let fact = AnnotationFact {
             id: id.clone(),
@@ -931,8 +958,7 @@ impl WriterArchive {
     /// The operator's write `write` at the next request time, with the
     /// daemon's catalog of origins for the queries it names; its ID.
     fn prepared_user(&self, write: polylogue_model::user::UserWrite) -> String {
-        let at = self.requests.get() + 1;
-        self.requests.set(at);
+        let at = self.next_request_time();
         let mut request =
             crate::fixture::authored::operator_request(crate::user_writes::new_request_id(), write);
         request.at = Timestamp::from_unix_ms(at).expect("a request time");
@@ -956,8 +982,7 @@ impl WriterArchive {
     /// A kept result `id` of `query` holding `rows_json`, as the operator's
     /// unnamed save through the writer.
     pub fn keep_result(&self, id: &str, query: &str, rows_json: &str) {
-        let at = self.requests.get() + 1;
-        self.requests.set(at);
+        let at = self.next_request_time();
         let mut request = crate::fixture::authored::operator_request(
             id.into(),
             polylogue_model::user::UserWrite::Save(Box::new(polylogue_model::user::Save {
@@ -1031,10 +1056,12 @@ impl WriterArchive {
             })
             .collect();
         self.writer
-            .store_group(group)
+            .archive()
+            .admit_group(group)
             .expect("commit source bytes")
+            .outcome
             .into_iter()
-            .map(|stored| stored.expect("store the step").stored)
+            .map(|stored| stored.expect("store the step"))
             .collect()
     }
 }
@@ -1068,17 +1095,7 @@ pub fn step(
         } else {
             crate::Change::Appended { from: start }
         },
-        observation: Some(Observation {
-            machine: "m".into(),
-            host: "h".into(),
-            path: path.into(),
-            path_bytes: path.as_bytes().to_vec(),
-            facts: None,
-            seen_at_ms: 1,
-            import: None,
-            container: None,
-            database: None,
-        }),
+        observation: Some(seen("m", path, 1)),
         continues: false,
         new_blob: None,
         blobs: vec![],

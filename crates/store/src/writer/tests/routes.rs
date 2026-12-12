@@ -57,8 +57,10 @@ fn route_input(input: &str, route: Route, message: Message, page_text: bool) -> 
 fn store(inputs: &[RouteInput], order: &[usize]) -> TestArchive {
     let w = test_archive();
     for &n in order {
-        w.store_reading(inputs[n].batch.clone(), Some(&inputs[n].bytes))
+        let parse = w
+            .commit_source(inputs[n].batch.clone(), &inputs[n].bytes)
             .unwrap();
+        w.writer.send(parse).unwrap();
         let report = w.writer.flush().unwrap();
         assert!(report.errors.is_empty(), "{:?}", report.errors);
     }

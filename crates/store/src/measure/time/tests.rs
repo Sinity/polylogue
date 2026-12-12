@@ -608,7 +608,7 @@ fn span_after_append_equals_full_recompute() {
     w.write("s", vec![answer(2, 8_000)]);
     check(&w, "append after the out-of-order message");
     // The failed call's outcome is reported again outside its messages.
-    let offset = w.offset();
+    let start = w.next_byte("input-s");
     w.write_output(
         "input-s",
         "claude-code",
@@ -629,7 +629,7 @@ fn span_after_append_equals_full_recompute() {
         },
         1,
     );
-    assert!(w.offset() > offset);
+    assert_eq!(w.next_byte("input-s"), start + 2);
     w.writer.summarize().unwrap();
     check(&w, "an outcome reported outside the call's messages");
     // A rewrite: a snapshot states the first answer again, later.

@@ -285,33 +285,22 @@ fn an_event_only_live_chain_keeps_its_first_wait_until_its_last_part() {
     first.parse[0].parsed_upto = 50;
     first.parse[0].at_end = false;
     let first = commit_hooks(&w, first);
-    for result in w
-        .writer
-        .store_group(vec![PreparedBatch::new(first, Vec::new())])
-        .unwrap()
-    {
-        result.unwrap();
-    }
+    let change = first.change.clone();
+    w.store_reading(first, None).unwrap();
     assert!(waiting_since(&w).is_some());
     set_waiting_since(&w, -1);
 
     for (from, through, at_end, event) in [(50, 75, false, 1), (75, 100, true, 2)] {
         let mut next = hooks("growing-hook", [event]);
         next.input.route = Route::Recorded;
-        next.change = Change::Reparse { chain: 1 };
+        next.change = change.clone();
         next.observation = None;
         next.parse[0].start = from;
         next.parse[0].parsed_upto = through;
         next.parse[0].at_end = at_end;
         next.parse[0].reset = false;
         next.parse[0].output.events[0].event.range = Some((from, from + 1));
-        for result in w
-            .writer
-            .store_group(vec![PreparedBatch::new(next, Vec::new())])
-            .unwrap()
-        {
-            result.unwrap();
-        }
+        w.store_reading(next, None).unwrap();
         assert_eq!(
             waiting_since(&w),
             if at_end { None } else { Some(-1) },
@@ -357,8 +346,6 @@ fn combined_live_and_background_groups_keep_each_sessions_summary_timing() {
     live.input.route = Route::Recorded;
     live.parse[0].output.events[0].event.session = Some(sid("other"));
     let live = commit_hooks(&w, live);
-    let background = ParsedBatch::prepare(&sender, background, &[]).unwrap();
-    let live = ParsedBatch::prepare(&sender, live, &[]).unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
 
     // Put both groups next to each other before the writer can take
@@ -367,21 +354,12 @@ fn combined_live_and_background_groups_keep_each_sessions_summary_timing() {
     let release = fault::ReleaseOnDrop;
     sender.send(blocker).unwrap();
     assert!(fault::wait_held_within(Duration::from_secs(30)));
-    for (batch, held) in [(background, true), (live, false)] {
-        sender
-            .index
-            .send(IndexWriterMessage::Batch(capture::ParsedGroup {
-                batches: vec![batch],
-                atomic: false,
-                replay: true,
-                held,
-                sender_waits: false,
-                reply: capture::Reply::Nobody,
-                from_capture: None,
-            }))
-            .unwrap();
-    }
+    sender.send(background).unwrap();
+    let answer = sender
+        .enqueue_group(vec![PreparedBatch::new(live, vec![])], Waits::Reader)
+        .unwrap();
     drop(release);
+    answer.recv().unwrap().pop().unwrap().unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
     fault::clear();
 
@@ -410,16 +388,6 @@ fn combined_live_and_background_groups_keep_each_sessions_summary_timing() {
     pause.release();
 }
 
-fn foreground_rows(w: &TestArchive, input: Batch) {
-    for result in w
-        .writer
-        .store_group(vec![PreparedBatch::new(input, Vec::new())])
-        .unwrap()
-    {
-        result.unwrap();
-    }
-}
-
 #[test]
 fn background_hooks_do_not_restart_an_unfinished_live_sessions_wait() {
     let w = test_archive();
@@ -432,7 +400,7 @@ fn background_hooks_do_not_restart_an_unfinished_live_sessions_wait() {
     first.input.route = Route::Recorded;
     first.parse[0].parsed_upto = 50;
     first.parse[0].at_end = false;
-    foreground_rows(&w, w.commit_source(first, &SOURCE_RECORD).unwrap());
+    let stored = w.store_reading(first, Some(&SOURCE_RECORD)).unwrap();
     assert!(waiting_since(&w).is_some());
     set_waiting_since(&w, -1);
 
@@ -445,14 +413,16 @@ fn background_hooks_do_not_restart_an_unfinished_live_sessions_wait() {
 
     let mut next = hooks("growing-live", [2]);
     next.input.route = Route::Recorded;
-    next.change = Change::Reparse { chain: 1 };
+    next.change = Change::Reparse {
+        chain: stored.chain,
+    };
     next.observation = None;
     next.parse[0].start = 50;
     next.parse[0].parsed_upto = 75;
     next.parse[0].at_end = false;
     next.parse[0].reset = false;
     next.parse[0].output.events[0].event.range = Some((50, 51));
-    foreground_rows(&w, next);
+    w.store_reading(next, None).unwrap();
     assert_eq!(
         waiting_since(&w),
         Some(-1),
@@ -488,7 +458,7 @@ fn a_completed_live_change_stays_ready_through_later_background_and_live_parts()
     growing.input.route = Route::Recorded;
     growing.parse[0].parsed_upto = 50;
     growing.parse[0].at_end = false;
-    foreground_rows(&w, w.commit_source(growing, &SOURCE_RECORD).unwrap());
+    w.store_reading(growing, Some(&SOURCE_RECORD)).unwrap();
     assert_eq!(
         waiting_since(&w),
         None,

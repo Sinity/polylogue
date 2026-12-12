@@ -1,6 +1,7 @@
 use super::*;
 use crate::ReadPool;
-use parses::ChangedNames;
+use crate::fixture::writer::WriterArchive as TestArchive;
+use crate::staging::{PreparedBatch, StoredInput};
 use polylogue_model::{
     Json, LinkKind, MessageId, MessageRow, PromptKind, RecordOutcome, Role, Route, SessionKind,
     TitleSource, Usage,
@@ -58,69 +59,6 @@ mod whole_session_memory;
 mod writer_measurement;
 mod written_text;
 
-fn write_test_rows(
-    tx: &Connection,
-    batch: &Batch,
-    step: &ParsePart,
-    chain: i64,
-    counter: i64,
-) -> Result<u64> {
-    write_test_rows_as_a_unit(tx, batch, step, chain, counter, None)
-}
-
-/// Admit one step in isolation, either adding it to the transaction or
-/// finishing the change immediately like a standalone parse.
-fn write_test_rows_as_a_unit(
-    tx: &Connection,
-    batch: &Batch,
-    step: &ParsePart,
-    chain: i64,
-    counter: i64,
-    pending: Option<&mut rows::Pending>,
-) -> Result<u64> {
-    let prepared = step.clone().prepare(|hash| {
-        if let Some(blob) = batch
-            .new_blob
-            .iter()
-            .chain(&batch.blobs)
-            .find(|b| b.hash == hash)
-        {
-            Ok(Some(blob.size))
-        } else {
-            super::attachments::size(tx, hash)
-        }
-    })?;
-    let mut unit = rows::Pending {
-        names: ChangedNames {
-            counter,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let prices = crate::archive::Prices::builtin();
-    rows::write_append(
-        tx,
-        batch,
-        &prepared,
-        rows::AppendWrite {
-            chain,
-            source_commit: &fixture_commit(),
-            inputs: tx,
-            mode: rows::AppendMode::Step,
-            changes: &unit.changes,
-        },
-        &mut unit.names,
-    )?;
-    let mut work = record::MessageWork::default();
-    unit.admit(tx)?;
-    if let Some(batch) = pending {
-        batch.merge(unit);
-    } else {
-        unit.finish(tx, &prices.catalog, &mut work, &HashSet::new())?;
-    }
-    Ok(work.processed_messages())
-}
-
 /// Wait for admission without forcing the outer transaction to commit.
 fn admit_unit(writer: &Writer, batch: Batch) -> Result<()> {
     let item = crate::staging::PreparedBatch::new(batch, Vec::new());
@@ -131,84 +69,81 @@ fn admit_unit(writer: &Writer, batch: Batch) -> Result<()> {
     answers.into_iter().next().unwrap().map(|_| ())
 }
 
-fn fixture_commit() -> crate::wire_shapes::ParseCommit {
-    crate::wire_shapes::ParseCommit {
-        sequence: 1,
-        id: Some("fixture-confirmation".into()),
-        observation: None,
-        observed_at_ms: None,
-    }
-}
-
-struct TestArchive {
-    writer: Writer,
-    _lock: crate::ArchiveLock,
-    archive: Archive,
-    _dir: tempfile::TempDir,
-}
-
 impl TestArchive {
-    /// The archive opened again without its index file, so it starts with
-    /// an empty index that the ordinary writer fills.
-    fn reopened_without_index(self) -> Self {
-        let Self {
-            mut writer,
-            _lock,
-            archive,
-            _dir,
-        } = self;
+    /// Close every handle before changing the index, then take a fresh lock.
+    fn reopen_after(self, change: impl FnOnce(&std::path::Path)) -> Self {
+        let (mut writer, archive, lock, dir) = self.into_parts();
         writer.stop();
         drop(writer);
         let root = archive.root.clone();
         let index = archive.paths.index_db();
+        let budget = archive.memory_budget();
+        let log = archive.index_log_limit();
+        let catalog = archive.state.prices.catalog.clone();
         drop(archive);
-        drop(_lock);
-        for suffix in ["", "-wal", "-shm"] {
-            let mut name = index.clone().into_os_string();
-            name.push(suffix);
-            let _ = std::fs::remove_file(name);
-        }
-        let (archive, lock) = Archive::open_or_create(&root).unwrap();
-        let writer = Writer::start(&archive).unwrap();
-        Self {
-            writer,
-            _lock: lock,
-            archive,
-            _dir,
-        }
-    }
-
-    /// Capture explicit bytes and their parsed reading through the production group path.
-    fn store_reading(
-        &self,
-        batch: Batch,
-        bytes: Option<&[u8]>,
-    ) -> Result<crate::staging::StoredInput> {
-        let files = bytes
-            .map(|b| self.archive.prepare_bytes(b))
-            .transpose()?
-            .into_iter()
-            .collect();
-        self.writer
-            .store_group(vec![crate::staging::PreparedBatch::new(batch, files)])?
-            .into_iter()
-            .next()
-            .expect("one source parse")
-            .map(|committed| committed.stored)
-    }
-
-    /// Separate storing the bytes from queued parsing when a test observes asynchronous work.
-    fn commit_source(&self, mut parse: Batch, bytes: &[u8]) -> Result<Batch> {
-        let mut bytes_only = parse.clone();
-        bytes_only.parse.clear();
-        let prepared = self.archive.prepare_bytes(bytes)?;
-        let stored = self.writer.store_bytes(prepared, bytes_only)?;
-        parse.change = Change::Reparse {
-            chain: stored.chain,
+        drop(lock);
+        change(&index);
+        // Another test spawning a process can briefly inherit the lock
+        // until exec closes the descriptor.
+        let (archive, lock, _) = loop {
+            match Archive::open_with_prepared_index(&root, None, catalog.clone(), |_| {}) {
+                Err(StoreError::Locked { .. }) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                opened => break opened.unwrap(),
+            }
         };
-        parse.observation = None;
-        parse.continues = false;
-        Ok(parse)
+        Self::start(
+            dir,
+            archive.with_memory_budget(budget).with_index_log_limit(log),
+            lock,
+        )
+    }
+
+    fn reopened_without_index(self) -> Self {
+        self.reopen_after(|index| {
+            std::fs::remove_file(index).unwrap();
+            for suffix in ["-wal", "-shm"] {
+                let mut name = index.as_os_str().to_owned();
+                name.push(suffix);
+                if let Err(error) = std::fs::remove_file(name) {
+                    assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+                }
+            }
+        })
+    }
+
+    fn admit_reading(&self, batch: Batch, bytes: &[u8]) -> Result<(StoredInput, Batch)> {
+        self.admit_readings([(batch, self.archive.prepare_bytes(bytes)?)])?
+            .pop()
+            .ok_or_else(|| StoreError::internal("no source receipt"))
+    }
+
+    /// Wait for this reading's own result. No implicit summary or search flush.
+    fn store_reading(&self, mut batch: Batch, bytes: Option<&[u8]>) -> Result<StoredInput> {
+        let original = if let Some(bytes) = bytes {
+            let (stored, parse) = self.admit_reading(batch, bytes)?;
+            if parse.parse.is_empty() {
+                return Ok(stored);
+            }
+            batch = parse;
+            Some(stored)
+        } else {
+            assert!(matches!(batch.change, Change::Reparse { .. }));
+            batch.observation = None;
+            None
+        };
+        let committed = self
+            .writer
+            .store_group(vec![PreparedBatch::new(batch, vec![])])?
+            .pop()
+            .expect("one reading")?;
+        Ok(original.unwrap_or(committed.stored))
+    }
+
+    /// Return the parse at the raw acknowledgment boundary, before queueing it.
+    fn commit_source(&self, batch: Batch, bytes: &[u8]) -> Result<Batch> {
+        self.admit_reading(batch, bytes).map(|(_, parse)| parse)
     }
 }
 
@@ -219,15 +154,14 @@ const SOURCE_RECORD: [u8; 100] = [b'r'; 100];
 /// where a reader keeps its snapshot while the writer commits
 /// (docs/architecture.md, Durability).
 fn test_archive() -> TestArchive {
-    let dir = tempfile::tempdir().unwrap();
-    let (archive, lock) = Archive::open_or_create(&dir.path().join("archive")).unwrap();
-    let writer = Writer::start(&archive).unwrap();
-    TestArchive {
-        _dir: dir,
-        archive,
-        _lock: lock,
-        writer,
-    }
+    TestArchive::new()
+}
+
+fn retained_bytes(w: &TestArchive, input: &str) -> Vec<u8> {
+    let (head, chain) = w.archive.open_latest_chain(input).unwrap().unwrap();
+    chain
+        .read_range(&w.archive.blobs().unwrap(), 0, head.stored)
+        .unwrap()
 }
 
 fn sid(n: &str) -> SessionId {
@@ -865,6 +799,88 @@ fn a_step_whose_counts_do_not_add_up_is_refused_alone() {
 }
 
 #[test]
+fn acknowledged_ranges_survive_reopen_and_reparse_without_another_revision() {
+    let w = test_archive();
+    for (start, end, bytes, text) in [(0, 4, b"abc\n", "abc"), (4, 8, b"def\n", "def")] {
+        assert_eq!(w.next_byte("input-s"), start);
+        let mut message = row(start, text_message(text, "s", Role::User, text, None));
+        message.end = end;
+        let mut part = batch("input-s", Route::Live, start, vec![message], &["s"]);
+        part.length = end;
+        part.parse[0].parsed_upto = end;
+        let receipt = w.store_reading(part, Some(bytes)).unwrap();
+        assert_eq!(receipt.length, end);
+        let reader = w.reads().unwrap();
+        let state = reader
+            .reader()
+            .unwrap()
+            .chain_state(&receipt.input, receipt.chain)
+            .unwrap();
+        assert_eq!(state.parsed_to(), end);
+    }
+    assert_eq!(texts(&w, "s"), ["abc", "def"]);
+    let mut w = w.reopen_after(|_| {});
+    assert_eq!(retained_bytes(&w, "input-s"), b"abc\ndef\n");
+    assert_eq!(
+        w.rows(
+            "SELECT chain_offset AS start, chain_offset+length AS end
+                FROM inputs.extent ORDER BY chain_offset"
+        ),
+        [
+            serde_json::json!({"start":0,"end":4}),
+            serde_json::json!({"start":4,"end":8})
+        ]
+    );
+    let before = w.head("input-s").unwrap();
+    assert_eq!((before.revision, before.stored), (2, 8));
+    w.reparse_session(
+        "input-s",
+        Session::new(sid("s"), SessionKind::Main),
+        vec![text_message(
+            "replacement",
+            "s",
+            Role::User,
+            "revised",
+            None,
+        )],
+    );
+    assert_eq!(texts(&w, "s"), ["revised"]);
+    let after = w.head("input-s").unwrap();
+    assert_eq!(
+        (after.revision, after.chain, after.stored),
+        (2, before.chain, 8)
+    );
+    assert_eq!(retained_bytes(&w, "input-s"), b"abc\ndef\n");
+}
+
+#[test]
+fn reparse_and_append_follow_a_rewrite_admitted_without_a_parse() {
+    use crate::fixture::writer::{SourceStep, prose, seen};
+    let mut w = test_archive();
+    w.write("s", prose("s", 1, 1000, "first"));
+    let first = w.head("input-s").unwrap();
+    let rewritten = w.store_step(SourceStep {
+        input: "input-s",
+        format: "claude-code",
+        change: Change::Rewritten,
+        observation: Some(seen("m", "/p/s", 2)),
+        bytes: b"other\n",
+        length: 6,
+    });
+    assert_ne!(rewritten.chain, first.chain);
+    w.reparse_session(
+        "input-s",
+        Session::new(sid("s"), SessionKind::Main),
+        prose("s", 1, 1000, "revised"),
+    );
+    w.write("s", prose("s", 2, 2000, "appended"));
+    let head = w.head("input-s").unwrap();
+    assert_eq!((head.chain, head.stored), (rewritten.chain, 8));
+    assert_eq!(retained_bytes(&w, "input-s"), b"other\nr\n");
+    assert_eq!(texts(&w, "s"), ["revised", "appended"]);
+}
+
+#[test]
 fn revisions_extents_and_parse_state_follow_appends() {
     let w = test_archive();
     let mut b1 = batch("i", Route::Live, 0, vec![], &[]);
@@ -879,15 +895,11 @@ fn revisions_extents_and_parse_state_follow_appends() {
     b2.length = 25;
     b2.parse.first_mut().unwrap().parsed_upto = 18;
     b2.parse.first_mut().unwrap().at_end = false;
-    let results = w
-        .writer
-        .store_group(vec![
-            crate::staging::PreparedBatch::new(b1, vec![file1]),
-            crate::staging::PreparedBatch::new(b2, vec![file2]),
-        ])
-        .unwrap();
-    assert!(results.iter().all(Result::is_ok), "{results:?}");
-    w.writer.flush().unwrap();
+    let group = w.admit_readings([(b1, file1), (b2, file2)]).unwrap();
+    for (_, parse) in group {
+        w.writer.send(parse).unwrap();
+    }
+    assert!(w.writer.flush().unwrap().errors.is_empty());
     let pool = ReadPool::open(&w.archive).unwrap();
     let r = pool.reader().unwrap();
     let revs = r
@@ -931,23 +943,12 @@ fn revisions_extents_and_parse_state_follow_appends() {
 fn waiting_at_eof_does_not_hide_a_stored_append_without_parse_progress() {
     let w = test_archive();
     let mut first = batch("i", Route::Live, 0, vec![], &[]);
-    let first_file = w
-        .archive
-        .prepare_bytes(b"line\npartial".as_slice())
-        .unwrap();
     first.length = 12;
     let parse = first.parse.first_mut().unwrap();
     parse.parsed_upto = 5;
     parse.at_end = true;
-    let results = w
-        .writer
-        .store_group(vec![crate::staging::PreparedBatch::new(
-            first,
-            vec![first_file],
-        )])
-        .unwrap();
-    assert!(results.iter().all(Result::is_ok), "{results:?}");
-    w.writer.flush().unwrap();
+    let first = w.store_reading(first, Some(b"line\npartial")).unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
     let pool = ReadPool::open(&w.archive).unwrap();
     {
         let reader = pool.reader().unwrap();
@@ -958,19 +959,15 @@ fn waiting_at_eof_does_not_hide_a_stored_append_without_parse_progress() {
         assert_eq!((state.parsed_to(), state.seen_to()), (5, 12));
     }
 
-    let mut append = batch("i", Route::Live, 12, vec![], &[]);
-    let append_file = w.archive.prepare_bytes(b"rest".as_slice()).unwrap();
-    append.length = 16;
-    append.parse.clear();
-    let results = w
-        .writer
-        .store_group(vec![crate::staging::PreparedBatch::new(
-            append,
-            vec![append_file],
-        )])
-        .unwrap();
-    assert!(results.iter().all(Result::is_ok), "{results:?}");
-    w.writer.flush().unwrap();
+    w.store_step(crate::fixture::writer::SourceStep {
+        input: &first.input,
+        format: "claude-code",
+        change: Change::Appended { from: first.length },
+        observation: Some(crate::fixture::writer::seen("m", "/p/i", 1)),
+        bytes: b"rest",
+        length: first.length + 4,
+    });
+    assert!(w.writer.flush().unwrap().errors.is_empty());
     let reader = pool.reader().unwrap();
     let known = reader.known_inputs("m").unwrap();
     assert_eq!(known[0].stored, 16);
@@ -1377,11 +1374,12 @@ fn a_replaced_reading_leaves_an_unanswered_calls_row_and_reason_as_they_were() {
             ),
         ]
     };
-    w.store_reading(
-        batch("i1", Route::Live, 0, rows("first words"), &["s"]),
-        Some(&SOURCE_RECORD),
-    )
-    .unwrap();
+    let receipt = w
+        .store_reading(
+            batch("i1", Route::Live, 0, rows("first words"), &["s"]),
+            Some(&SOURCE_RECORD),
+        )
+        .unwrap();
     w.writer.flush().unwrap();
     let stored = |w: &TestArchive| {
         ReadPool::open(&w.archive)
@@ -1404,7 +1402,7 @@ fn a_replaced_reading_leaves_an_unanswered_calls_row_and_reason_as_they_were() {
     let mut parse = Replacement::new().unwrap();
     parse.push(replacement.parse.remove(0)).unwrap();
     w.writer
-        .replace_chain(replacement.input, 1, replacement.length, parse)
+        .replace_chain(replacement.input, receipt.chain, receipt.length, parse)
         .unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
     assert_eq!(stored(&w), before);
@@ -1432,12 +1430,7 @@ fn dropping_the_writer_drains_accepted_work_with_sender_clones_alive() {
             &SOURCE_RECORD,
         )
         .unwrap();
-    let TestArchive {
-        _dir,
-        archive,
-        _lock,
-        writer,
-    } = w;
+    let (writer, archive, _lock, _dir) = w.into_parts();
     let sender = writer.sender();
     sender.send(queued).unwrap();
     let crate::writer::SubmitOutcome::Committing(received) = sender
@@ -1791,8 +1784,14 @@ fn a_refused_reading_in_a_group_of_independent_inputs_costs_only_itself() {
             &[session],
         );
         let file = w.archive.prepare_bytes([byte; 100].as_slice()).unwrap();
-        group.push(crate::staging::PreparedBatch::new(parse, vec![file]));
+        group.push((parse, file));
     }
+    let group = w
+        .admit_readings(group)
+        .unwrap()
+        .into_iter()
+        .map(|(_, parse)| PreparedBatch::new(parse, vec![]))
+        .collect();
     crate::fault::arm(
         "write.input",
         "refused-group-input",

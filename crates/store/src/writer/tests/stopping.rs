@@ -13,20 +13,21 @@ fn stopping_stored_byte_replay_rolls_back_the_index() {
     ] {
         crate::fault::clear();
         let w = test_archive();
-        w.store_reading(
-            batch(
-                "replay-stop",
-                Route::Live,
-                0,
-                vec![row(
+        let receipt = w
+            .store_reading(
+                batch(
+                    "replay-stop",
+                    Route::Live,
                     0,
-                    text_message("old", "s", Role::User, "committed body", None),
-                )],
-                &["s"],
-            ),
-            Some(&SOURCE_RECORD),
-        )
-        .unwrap();
+                    vec![row(
+                        0,
+                        text_message("old", "s", Role::User, "committed body", None),
+                    )],
+                    &["s"],
+                ),
+                Some(&SOURCE_RECORD),
+            )
+            .unwrap();
         assert!(w.writer.flush_rows().unwrap().errors.is_empty());
         let replacement = || {
             let mut b = batch(
@@ -50,9 +51,7 @@ fn stopping_stored_byte_replay_rolls_back_the_index() {
                 &["s"],
             );
             b.parse[0].parse_version = "synthetic=2".into();
-            b.change = Change::Reparse { chain: 1 };
-            b.observation = None;
-            b
+            b.into_parsed(&receipt)
         };
         let b = replacement();
         let mut files = Vec::new();
@@ -101,23 +100,17 @@ fn stopping_stored_byte_replay_rolls_back_the_index() {
                     let mut replacement = Replacement::new().unwrap();
                     replacement.push(b.parse.remove(0)).unwrap();
                     matches!(
-                        sender.replace_chain(b.input, 1, b.length, replacement),
+                        sender.replace_chain(b.input, receipt.chain, b.length, replacement),
                         Err(StoreError::Stopped)
                     )
                 }
             };
             done.send(stopped).unwrap();
         });
-        let started = std::time::Instant::now();
-        while !crate::fault::held() {
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(30),
-                "replay did not reach index transaction"
-            );
-            std::thread::yield_now();
-        }
+        let release = crate::fault::ReleaseOnDrop;
+        crate::fault::wait_held();
         stop.cancel();
-        crate::fault::release();
+        drop(release);
         assert_eq!(
             finished.recv_timeout(std::time::Duration::from_secs(5)),
             Ok(true),
@@ -160,12 +153,7 @@ fn stopping_stored_byte_replay_rolls_back_the_index() {
         drop(r);
         drop(reads);
         let b = replacement();
-        let TestArchive {
-            writer,
-            archive,
-            _lock,
-            _dir,
-        } = w;
+        let (writer, archive, _lock, _dir) = w.into_parts();
         drop(writer);
         // The next start is a new process, with its own stop request.
         let archive = archive.reopened();
@@ -221,20 +209,21 @@ fn a_diagnosed_member_does_not_keep_other_replays_running_during_stop() {
     for staged in [false, true] {
         crate::fault::clear();
         let w = test_archive();
-        w.store_reading(
-            batch(
-                "normal",
-                Route::Live,
-                0,
-                vec![row(
+        let receipt = w
+            .store_reading(
+                batch(
+                    "normal",
+                    Route::Live,
                     0,
-                    text_message("old", "s", Role::User, "before stop", None),
-                )],
-                &["s"],
-            ),
-            Some(&SOURCE_RECORD),
-        )
-        .unwrap();
+                    vec![row(
+                        0,
+                        text_message("old", "s", Role::User, "before stop", None),
+                    )],
+                    &["s"],
+                ),
+                Some(&SOURCE_RECORD),
+            )
+            .unwrap();
         let mut diagnosis = w
             .commit_source(
                 batch("diagnosis", Route::Live, 0, Vec::new(), &[]),
@@ -262,9 +251,8 @@ fn a_diagnosed_member_does_not_keep_other_replays_running_during_stop() {
                 .collect(),
             &["s"],
         );
-        normal.change = Change::Reparse { chain: 1 };
-        normal.observation = None;
         normal.parse[0].parse_version = "synthetic=2".into();
+        let normal = normal.into_parsed(&receipt);
         assert!(w.writer.flush_rows().unwrap().errors.is_empty());
         // The queued route holds the preceding committed group's memory release
         // until both members and their flush are queued. They enter one group.
@@ -318,16 +306,10 @@ fn a_diagnosed_member_does_not_keep_other_replays_running_during_stop() {
             };
             done.send(clean).unwrap();
         });
-        let started = std::time::Instant::now();
-        while !crate::fault::held() {
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(30),
-                "mixed replay group did not reach index write"
-            );
-            std::thread::yield_now();
-        }
+        let release = crate::fault::ReleaseOnDrop;
+        crate::fault::wait_held();
         w.archive.stop().cancel();
-        crate::fault::release();
+        drop(release);
         assert_eq!(
             finished.recv_timeout(std::time::Duration::from_secs(5)),
             Ok(true),

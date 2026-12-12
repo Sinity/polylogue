@@ -226,12 +226,13 @@ fn stale_reveal_cannot_restore_an_old_version_or_retracted_message() {
         let (mut world, conn, session, message) = hidden();
         let reveal = duplicate_write(&conn, session, message, None);
         if retract {
+            let head = world.head("input-session").unwrap();
             let mut replacement = Replacement::new().unwrap();
             replacement
                 .push(ParsePart::new(
                     polylogue_model::Output::default(),
                     polylogue_model::RecordCounts::default(),
-                    0..world.offset(),
+                    0..head.stored,
                     true,
                 ))
                 .unwrap();
@@ -243,8 +244,8 @@ fn stale_reveal_cannot_restore_an_old_version_or_retracted_message() {
                         format: "claude-code".into(),
                         route: polylogue_model::Route::Live,
                     },
-                    1,
-                    world.offset(),
+                    head.chain,
+                    head.stored,
                     replacement,
                 )
                 .unwrap();

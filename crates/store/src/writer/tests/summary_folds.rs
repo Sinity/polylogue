@@ -275,24 +275,21 @@ fn write(
     range: std::ops::Range<usize>,
     stored: &mut Vec<(usize, u64)>,
 ) {
-    let start = w.offset();
-    let at: Vec<(usize, u64)> = range
-        .clone()
-        .map(|i| (i, start + (i - range.start) as u64))
-        .collect();
-    w.write_output(
-        INPUT,
-        "claude-code",
-        PATH,
-        output(records, &at),
-        range.len() as u64,
-    );
-    stored.extend(at);
+    w.append_output(INPUT, "claude-code", PATH, range.len() as u64, |start| {
+        let at: Vec<_> = range
+            .enumerate()
+            .map(|(n, i)| (i, start + n as u64))
+            .collect();
+        let part = output(records, &at);
+        stored.extend(at);
+        part
+    });
 }
 
 /// Parses the stored input again, whole, into the same records.
 fn reparse(w: &WriterArchive, records: &[Record], stored: &[(usize, u64)]) {
-    let length = w.offset();
+    let head = w.head(INPUT).unwrap();
+    let length = head.stored;
     let mut counts = RecordCounts {
         records: records.len() as u64,
         ..RecordCounts::default()
@@ -311,7 +308,7 @@ fn reparse(w: &WriterArchive, records: &[Record], stored: &[(usize, u64)]) {
                 format: "claude-code".into(),
                 route: polylogue_model::Route::Live,
             },
-            1,
+            head.chain,
             length,
             replacement,
         )

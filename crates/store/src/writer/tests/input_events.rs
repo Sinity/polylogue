@@ -21,23 +21,15 @@ fn unbound(input: &str, from: u64, events: Vec<Event>) -> Batch {
     b
 }
 
-fn send(archive: &Archive, writer: &Writer, b: Batch) {
-    let files = if matches!(b.change, Change::Reparse { .. }) {
-        Vec::new()
-    } else {
-        // A rewrite stores other bytes: equal bytes continue the stored chain.
-        let body = if matches!(b.change, Change::Rewritten) {
-            [b'w'; 100]
-        } else {
-            SOURCE_RECORD
-        };
-        vec![archive.prepare_bytes(body.as_slice()).unwrap()]
+fn send(w: &TestArchive, b: Batch) -> StoredInput {
+    let bytes = match b.change {
+        Change::Reparse { .. } => None,
+        Change::Rewritten => Some(&[b'w'; 100][..]),
+        _ => Some(&SOURCE_RECORD[..]),
     };
-    let mut stored = writer
-        .store_group(vec![crate::staging::PreparedBatch::new(b, files)])
-        .unwrap();
-    stored.pop().expect("one source parse").unwrap();
-    assert!(writer.flush().unwrap().errors.is_empty());
+    let stored = w.store_reading(b, bytes).unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    stored
 }
 
 fn rows(archive: &Archive) -> Vec<Json> {
@@ -56,19 +48,13 @@ fn rows(archive: &Archive) -> Vec<Json> {
 
 #[test]
 fn input_event_occurrences_survive_preparation_replay_restart_and_input_separation() {
-    let TestArchive {
-        archive,
-        writer,
-        _dir,
-        _lock,
-    } = test_archive();
+    let mut w = test_archive();
     let observed = event((0, 100), "same observation");
-    send(
-        &archive,
-        &writer,
+    let stored = send(
+        &w,
         unbound("a", 0, vec![observed.clone(), observed.clone()]),
     );
-    let first = rows(&archive);
+    let first = rows(&w.archive);
     assert_eq!(
         first.len(),
         2,
@@ -77,43 +63,41 @@ fn input_event_occurrences_survive_preparation_replay_restart_and_input_separati
     assert_ne!(first[0]["id"], first[1]["id"]);
     assert!(first.iter().all(|r| r["session"].is_null()));
     let mut replay = unbound("a", 0, vec![observed.clone(), observed.clone()]);
-    replay.change = Change::Reparse { chain: 1 };
-    send(&archive, &writer, replay);
-    assert_eq!(rows(&archive), first);
-    drop(writer);
-    let writer = Writer::start(&archive).unwrap();
+    replay.change = Change::Reparse {
+        chain: stored.chain,
+    };
+    send(&w, replay);
+    assert_eq!(rows(&w.archive), first);
+    w.restart();
     let mut replay = unbound("a", 0, vec![observed.clone(), observed.clone()]);
-    replay.change = Change::Reparse { chain: 1 };
-    send(&archive, &writer, replay);
-    assert_eq!(rows(&archive), first);
-    send(
-        &archive,
-        &writer,
-        unbound("b", 0, vec![observed.clone(), observed]),
-    );
+    replay.change = Change::Reparse {
+        chain: stored.chain,
+    };
+    send(&w, replay);
+    assert_eq!(rows(&w.archive), first);
+    send(&w, unbound("b", 0, vec![observed.clone(), observed]));
     assert_eq!(
-        rows(&archive).len(),
+        rows(&w.archive).len(),
         4,
         "unrelated inputs cannot coalesce observer facts"
     );
     send(
-        &archive,
-        &writer,
+        &w,
         unbound("a", 100, vec![event((100, 200), "same observation")]),
     );
     assert_eq!(
-        rows(&archive).len(),
+        rows(&w.archive).len(),
         5,
         "a later record is another occurrence"
     );
-    let pool = ReadPool::open(&archive).unwrap();
+    let pool = ReadPool::open(&w.archive).unwrap();
     let r = pool.reader().unwrap();
     assert_eq!(
         r.query("SELECT count(*) AS n FROM session", &[]).unwrap()[0]["n"],
         0
     );
     assert!(r.events(&sid("missing")).unwrap().is_empty());
-    for row in rows(&archive) {
+    for row in rows(&w.archive) {
         let body: Json = serde_json::from_str(row["data"].as_str().unwrap()).unwrap();
         assert_eq!(
             body,
@@ -138,7 +122,14 @@ fn input_events_require_record_coordinates_and_cannot_claim_after_message_associ
         } else {
             "invalid"
         };
-        assert!(w.writer.send(unbound(input, 0, vec![invalid])).is_err());
+        let mut reading = w
+            .commit_source(unbound("invalid", 0, vec![invalid]), &SOURCE_RECORD)
+            .unwrap();
+        reading.input.id = input.into();
+        assert!(matches!(
+            w.writer.send(reading),
+            Err(StoreError::Invalid(_))
+        ));
         assert!(w.writer.flush().unwrap().errors.is_empty());
         assert!(rows(&w.archive).is_empty());
         let pool = ReadPool::open(&w.archive).unwrap();
@@ -154,15 +145,11 @@ fn input_events_require_record_coordinates_and_cannot_claim_after_message_associ
 fn input_event_identity_includes_the_stored_revision_chain() {
     let w = test_archive();
     let observed = event((0, 100), "same recorded bytes");
-    send(
-        &w.archive,
-        &w.writer,
-        unbound("rewritten", 0, vec![observed.clone()]),
-    );
+    send(&w, unbound("rewritten", 0, vec![observed.clone()]));
     let original = rows(&w.archive);
     let mut rewritten = unbound("rewritten", 0, vec![observed]);
     rewritten.change = Change::Rewritten;
-    send(&w.archive, &w.writer, rewritten);
+    send(&w, rewritten);
     let after = rows(&w.archive);
     assert_eq!(
         after.len(),

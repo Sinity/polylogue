@@ -1,30 +1,13 @@
 use super::*;
 
-fn connection() -> Connection {
-    let c = Connection::open_in_memory().unwrap();
-    crate::schema::create_index(&c).unwrap();
-    // The writer's connection has inputs.db attached: a chain's state
-    // records its latest revision from it.
-    crate::authored_records::test_db::attach(&c, "inputs", crate::schema::INPUTS.base);
-    crate::sql_functions::register(&c).unwrap();
-    c.pragma_update(None, "foreign_keys", true).unwrap();
-    c
-}
-/// Writes `b`'s rows in one transaction, then computes the summaries of
-/// the sessions it marked pending; each session's stored counts then equal
-/// those computed from all its rows.
-fn apply(c: &mut Connection, b: Batch) {
-    let step = b.parse[0].clone();
-    {
-        let tx = c.transaction().unwrap();
-        write_test_rows(&tx, &b, &step, 1, 1).unwrap();
-        tx.commit().unwrap();
-    }
-    summarize(c);
+/// Compare the published summary against a full count from the same rows.
+fn apply(w: &TestArchive, c: &Connection, b: Batch) {
+    w.store_reading(b, Some(&SOURCE_RECORD)).unwrap();
+    summarize(w, c);
 }
 
-fn summarize(c: &mut Connection) {
-    crate::summary::run(c).unwrap();
+fn summarize(w: &TestArchive, c: &Connection) {
+    w.writer.summarize().unwrap();
     let pks = c
         .prepare("SELECT pk FROM session")
         .unwrap()
@@ -43,7 +26,8 @@ fn summarize(c: &mut Connection) {
 #[test]
 fn counts_follow_script_calls_and_late_results() {
     use polylogue_model::{ErrorReason, ToolAction, ToolOutcome};
-    let mut c = connection();
+    let w = test_archive();
+    let c = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
     let mut code = text_message("code", "s", Role::Assistant, "", None);
     code.blocks = vec![Block::ToolCall {
         call_id: Some("code".into()),
@@ -56,7 +40,8 @@ fn counts_follow_script_calls_and_late_results() {
         run_by_script: false,
     }];
     apply(
-        &mut c,
+        &w,
+        &c,
         batch("code-input", Route::Live, 0, vec![row(0, code)], &["s"]),
     );
     let calls = |c: &Connection| -> (i64, i64) {
@@ -79,7 +64,8 @@ fn counts_follow_script_calls_and_late_results() {
         run_by_script: true,
     }];
     apply(
-        &mut c,
+        &w,
+        &c,
         batch("script-input", Route::Live, 0, vec![row(0, script)], &["s"]),
     );
     assert_eq!(calls(&c), (1, 0));
@@ -95,7 +81,8 @@ fn counts_follow_script_calls_and_late_results() {
         attachments: vec![],
     }];
     apply(
-        &mut c,
+        &w,
+        &c,
         batch("late-input", Route::Live, 0, vec![row(0, result)], &["s"]),
     );
     assert_eq!(calls(&c), (1, 1));
@@ -106,7 +93,7 @@ fn counts_follow_script_calls_and_late_results() {
     c.execute("UPDATE tool_call SET run_by_script=0", [])
         .unwrap();
     crate::summary::mark(&c, pk, &crate::summary::Key::start(), None).unwrap();
-    summarize(&mut c);
+    summarize(&w, &c);
     assert_eq!(calls(&c), (2, 1));
 }
 
@@ -116,7 +103,8 @@ fn counts_follow_script_calls_and_late_results() {
 #[test]
 fn a_moved_or_removed_compaction_is_counted_where_it_is() {
     for remove in [false, true] {
-        let mut c = connection();
+        let w = test_archive();
+        let mut c = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
         let mut b = batch("events", Route::Live, 0, vec![], &["s", "to"]);
         b.parse[0].output.push_event(Event {
             session: Some(sid("s")),
@@ -129,7 +117,7 @@ fn a_moved_or_removed_compaction_is_counted_where_it_is() {
             range: None,
             data: serde_json::to_value(polylogue_model::CompactionBoundary::default()).unwrap(),
         });
-        apply(&mut c, b);
+        apply(&w, &c, b);
         let count = |c: &Connection, id: &str| -> i64 {
             c.query_row(
                 "SELECT compaction_count FROM session WHERE id=?1",
@@ -160,7 +148,7 @@ fn a_moved_or_removed_compaction_is_counted_where_it_is() {
             changes.mark_pending(&tx, 2).unwrap();
             tx.commit().unwrap();
         }
-        summarize(&mut c);
+        summarize(&w, &c);
         assert_eq!(
             (count(&c, "s"), count(&c, "to")),
             (0, i64::from(!remove)),
@@ -172,7 +160,8 @@ fn a_moved_or_removed_compaction_is_counted_where_it_is() {
 
 #[test]
 fn fresh_contributions_match_the_full_recompute() {
-    let mut c = connection();
+    let w = test_archive();
+    let c = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
     let mut messages = Vec::new();
     for (n, role, kind) in [
         (0, Role::User, Some(PromptKind::Prose)),
@@ -188,14 +177,15 @@ fn fresh_contributions_match_the_full_recompute() {
         m.prompt_kind = kind;
         messages.push(row(n, m));
     }
-    apply(&mut c, batch("authors", Route::Live, 0, messages, &["s"]));
+    apply(&w, &c, batch("authors", Route::Live, 0, messages, &["s"]));
     let got=c.query_row("SELECT human_prompt_count,human_command_count,human_word_count,model_word_count,word_count FROM session",[],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?))).unwrap();
     assert_eq!(got, (1, 1, 6, 6, 12));
 }
 
 #[test]
 fn background_outcome_positions_continue_after_replacing_the_latest_call() {
-    let mut c = connection();
+    let w = test_archive();
+    let c = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
     for (part, calls) in [
         vec![None, Some("a"), Some("b")],
         vec![Some("b"), None, Some("a")],
@@ -219,7 +209,7 @@ fn background_outcome_positions_continue_after_replacing_the_latest_call() {
                     output_file: None,
                 });
         }
-        apply(&mut c, b);
+        apply(&w, &c, b);
     }
     let mut rows = c
         .prepare("SELECT call_id,position FROM background_outcome ORDER BY position")
@@ -237,7 +227,8 @@ fn background_outcome_positions_continue_after_replacing_the_latest_call() {
 #[test]
 fn background_outcomes_change_counts_only_for_the_named_call() {
     use polylogue_model::{ErrorReason, ToolAction, ToolOutcome};
-    let mut c = connection();
+    let w = test_archive();
+    let c = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
     let mut call = text_message("call", "s", Role::Assistant, "", None);
     call.blocks = vec![Block::ToolCall {
         call_id: Some("named".into()),
@@ -250,7 +241,8 @@ fn background_outcomes_change_counts_only_for_the_named_call() {
         run_by_script: false,
     }];
     apply(
-        &mut c,
+        &w,
+        &c,
         batch("call", Route::Live, 0, vec![row(0, call)], &["s"]),
     );
     for (n, call_id, errors) in [(0, None, 0), (1, Some("missing"), 0), (2, Some("named"), 1)] {
@@ -270,7 +262,7 @@ fn background_outcomes_change_counts_only_for_the_named_call() {
                 },
                 output_file: None,
             });
-        apply(&mut c, b);
+        apply(&w, &c, b);
         assert_eq!(
             c.query_row("SELECT error_count FROM session", [], |r| r
                 .get::<_, i64>(0))

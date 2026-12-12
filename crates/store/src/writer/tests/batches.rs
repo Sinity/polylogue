@@ -7,22 +7,23 @@ use crate::staging::PreparedBatch;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-fn group(w: &TestArchive, inputs: &[&str]) -> Vec<PreparedBatch> {
-    inputs
-        .iter()
-        .map(|input| {
-            let batch = batch(
-                input,
-                Route::Live,
-                0,
-                vec![row(0, text_message(input, input, Role::User, input, None))],
-                &[input],
-            );
-            let bytes: Vec<u8> = input.bytes().cycle().take(100).collect();
-            let file = w.archive.prepare_bytes(bytes.as_slice()).unwrap();
+fn reading(w: &TestArchive, input: &str) -> (Batch, crate::staging::PreparedBytes) {
+    let parse = batch(
+        input,
+        Route::Live,
+        0,
+        vec![row(0, text_message(input, input, Role::User, input, None))],
+        &[input],
+    );
+    let bytes: Vec<u8> = input.bytes().cycle().take(100).collect();
+    (parse, w.archive.prepare_bytes(bytes.as_slice()).unwrap())
+}
 
-            PreparedBatch::new(batch, vec![file])
-        })
+fn group(w: &TestArchive, inputs: &[&str]) -> Vec<PreparedBatch> {
+    w.admit_readings(inputs.iter().map(|input| reading(w, input)))
+        .unwrap()
+        .into_iter()
+        .map(|(_, parse)| PreparedBatch::new(parse, vec![]))
         .collect()
 }
 
@@ -70,11 +71,13 @@ fn positions(w: &TestArchive) -> (BTreeMap<String, i64>, BTreeMap<String, i64>) 
 fn archive_admission_returns_while_the_index_commit_is_held() {
     let w = test_archive();
     let sender = w.writer.sender();
-    let mut original = group(&w, &["accepted-input"]);
-    original[0].batch_mut().parse.clear();
+    let (mut original, bytes) = reading(&w, "accepted-input");
+    original.parse.clear();
+    let original = vec![PreparedBatch::new(original, vec![bytes])];
 
     // In the same writer, hold the transaction of a different input.
     fault::arm("write.index_commit", "", Action::Hold, 0, 1);
+    let release = fault::ReleaseOnDrop;
     let unrelated = sender
         .enqueue_group(group(&w, &["unrelated"]), Waits::Nobody)
         .unwrap();
@@ -84,7 +87,7 @@ fn archive_admission_returns_while_the_index_commit_is_held() {
         std::thread::spawn(move || sent.send(sender.archive().admit_group(original)).unwrap());
     let result = received.recv_timeout(Duration::from_secs(5));
     let index_was_held = fault::held();
-    fault::release();
+    drop(release);
     ready.join().unwrap();
 
     let result = result
@@ -109,8 +112,9 @@ fn a_group_with_a_waiting_reader_commits_the_catch_up_batch_it_arrives_in() {
     let w = test_archive();
     let sender = w.writer.sender();
     // Hold the writer after the catch-up rows have been written into its
-    // open transaction. The capture thread can combine separate groups.
+    // open transaction.
     fault::arm("write.index_commit", "", Action::Hold, 0, 1);
+    let release = fault::ReleaseOnDrop;
     let catch_up = sender
         .enqueue_group(group(&w, &["old-1", "old-2"]), Waits::Nobody)
         .unwrap();
@@ -127,7 +131,6 @@ fn a_group_with_a_waiting_reader_commits_the_catch_up_batch_it_arrives_in() {
     let live = sender
         .enqueue_group(group(&w, &["live"]), Waits::Reader)
         .unwrap();
-    sender.archive.flush().unwrap();
     let stop = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
         scope.spawn(|| {
@@ -140,7 +143,7 @@ fn a_group_with_a_waiting_reader_commits_the_catch_up_batch_it_arrives_in() {
                 std::thread::sleep(Duration::from_millis(5));
             }
         });
-        fault::release();
+        drop(release);
         let answered = live.recv_timeout(Duration::from_secs(10));
         stop.store(true, std::sync::atomic::Ordering::Release);
         for result in answered.expect("answered while catch-up groups still arrive") {
@@ -303,10 +306,10 @@ fn a_batch_that_does_not_commit_leaves_the_index_at_the_commit_before_it() {
 
     // Two more inputs are stored and their rows written into one batch,
     // whose commit fails.
+    let pending = group(&w, &["c", "d"]);
+    let retry: Vec<_> = pending.iter().map(|item| item.batch().clone()).collect();
     fault::arm("write.batch_commit", "", Action::Fail, 0, 1);
-    let answer = sender
-        .enqueue_group(group(&w, &["c", "d"]), Waits::Nobody)
-        .unwrap();
+    let answer = sender.enqueue_group(pending, Waits::Nobody).unwrap();
     let report = w.writer.flush_rows().unwrap();
     fault::clear();
     // The group was answered when its rows were written; the flush, which
@@ -322,11 +325,7 @@ fn a_batch_that_does_not_commit_leaves_the_index_at_the_commit_before_it() {
     // Their bytes are stored and their chains have no parse position, so
     // they are parsed again from stored bytes; what was committed is not
     // written again.
-    for input in ["c", "d"] {
-        let mut again = group(&w, &[input]).remove(0).into_batch();
-        again.change = Change::Reparse { chain: 1 };
-        again.observation = None;
-        again.new_blob = None;
+    for again in retry {
         sender.send(again).unwrap();
     }
     let report = w.writer.flush_rows().unwrap();
@@ -353,13 +352,7 @@ fn archive_with_log_limit(bytes: u64, hold: Duration) -> TestArchive {
         bytes,
         hold,
     });
-    let writer = Writer::start(&archive).unwrap();
-    TestArchive {
-        _dir: dir,
-        archive,
-        _lock: lock,
-        writer,
-    }
+    TestArchive::start(dir, archive, lock)
 }
 
 fn log_size(w: &TestArchive) -> u64 {
