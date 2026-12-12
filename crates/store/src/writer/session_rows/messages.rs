@@ -1941,8 +1941,14 @@ impl<'c> CompositionWork<'_, 'c> {
                         if let Some(parents) = known.get(&key) {
                             return Ok(parents.clone());
                         }
-                        let parents =
-                            stated_parents(tx, reader, &mut ids.borrow_mut(), session, id, withdrawn)?;
+                        let parents = stated_parents(
+                            tx,
+                            reader,
+                            &mut ids.borrow_mut(),
+                            session,
+                            id,
+                            withdrawn,
+                        )?;
                         known.insert(key, parents.clone());
                         Ok(parents)
                     },
