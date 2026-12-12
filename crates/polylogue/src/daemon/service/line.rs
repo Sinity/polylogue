@@ -152,7 +152,7 @@ impl Operation for Line {
                 .enumerate()
                 .map(|(index, step)| {
                     let request_id = step_request(call.request_id, index);
-                    let step_call = call.for_step(&request_id);
+                    let step_call = call.for_step(index, &request_id);
                     let outcome = match step.would(&selection, &step_call) {
                         Ok(would) => StepOutcome::WouldDo {
                             would,
@@ -973,7 +973,7 @@ fn execute_steps(
             continue;
         }
         let request_id = step_request(call.request_id, index);
-        let mut step_call = call.for_step(&request_id);
+        let mut step_call = call.for_step(index, &request_id);
         step_call.after_write = after_write;
         let work = || {
             if let Some(limit) = limit {
@@ -1231,7 +1231,7 @@ fn explain(
         .enumerate()
         .map(|(index, step)| {
             let request_id = step_request(call.request_id, index);
-            let step_call = call.for_step(&request_id);
+            let step_call = call.for_step(index, &request_id);
             let plain = || format!("would {} {}", step.verb(), selection.described());
             // A step that acts on rows one by one cannot look at a query's
             // rows here, which are not resolved.

@@ -124,6 +124,10 @@ pub(crate) struct Call<'a> {
     pub invocation: &'a Invocation,
     /// The caller's retry identity for writes.
     pub request_id: &'a str,
+    /// Position in the line, independent of the request ID a retry may reuse.
+    pub step_index: usize,
+    /// Display candidates for this reply only.
+    pub progress: &'a RefCell<super::verbs::read::Progress>,
     /// The page a continuing request resumes from.
     pub cursor: Option<&'a str>,
     pub budget: TokenBudget,
@@ -205,9 +209,10 @@ impl Call<'_> {
 impl<'a> Call<'a> {
     /// A line step's call, with a request ID of its own. The line's cursor
     /// belongs to its listing, so a step starts without it.
-    pub(crate) fn for_step(&self, request_id: &'a str) -> Self {
+    pub(crate) fn for_step(&self, index: usize, request_id: &'a str) -> Self {
         Self {
             request_id,
+            step_index: index,
             cursor: None,
             ..*self
         }
@@ -401,6 +406,7 @@ pub(crate) struct AcceptedRequest<'a> {
     row: &'static Command,
     request: &'a RunnableRequest,
     caller: &'a Caller,
+    progress: &'a RefCell<super::verbs::read::Progress>,
 }
 
 /// Answers one request on the calling thread: its events and then its
@@ -432,7 +438,8 @@ pub(crate) fn answer(
     request: &RunnableRequest,
     caller: &Caller,
     output: &mut dyn Output,
-) {
+) -> super::verbs::read::Progress {
+    let progress = RefCell::default();
     let qualified = qualified(request, caller);
     let request = qualified.as_ref().unwrap_or(request);
     let (answer, inside) = match accept(daemon, request) {
@@ -446,14 +453,20 @@ pub(crate) fn answer(
                 row,
                 request,
                 caller,
+                progress: &progress,
             };
             operation.respond(&accepted, &events)
         }
         Err(failure) => (failure.answer(), None),
     };
+    // A deadline or a revoked scope can replace a prepared page with a refusal.
+    let delivered = answer.value().is_some();
     if let Err(error) = output.answer(answer, inside) {
         log_unsent(request, &error);
+    } else if delivered {
+        return progress.into_inner();
     }
+    Default::default()
 }
 
 fn log_unsent(request: &RunnableRequest, error: &std::io::Error) {
@@ -563,6 +576,7 @@ fn respond<O: Operation>(
         row,
         request,
         caller,
+        progress,
     } = *accepted;
     let policy = match O::policy(&arguments, caller.channel()) {
         Ok(policy) => policy,
@@ -597,6 +611,8 @@ fn respond<O: Operation>(
         caller,
         invocation: &invocation,
         request_id: &request.request_id,
+        step_index: 0,
+        progress,
         cursor: request.cursor.as_deref(),
         budget: request.budget_tokens,
         limit: &limit,

@@ -10,10 +10,11 @@
 mod completion;
 pub(crate) mod relaunch;
 
-use crate::client::Target;
+use crate::client::{Connection, Target};
 use crate::commands::{COMMANDS, Command, Tool};
 use crate::protocol::line::{LineAnswer, StepAnswer, StepOutcome};
 use command_surface::Answer;
+use polylogue_model::LockExt as _;
 #[cfg(test)]
 use polylogue_store::Archive;
 use rmcp::model::{
@@ -28,6 +29,7 @@ use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, ServiceExt};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::io;
+use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
 /// The commands offered as tool operations.
@@ -236,6 +238,7 @@ async fn answer_call(
     deadline_ms: Option<i64>,
     cancelled: &CancellationToken,
     tool_call_id: Option<String>,
+    connection: &Arc<Connection>,
 ) -> Result<(String, Value, bool), String> {
     // A call without its own request ID gets one derived from what it asks;
     // the daemon qualifies it with the author it computes for the call
@@ -292,7 +295,15 @@ async fn answer_call(
     ) {
         return Ok(refusal(failure.error, None));
     }
-    run(target, request, deadline_ms, cancelled, tool_call_id).await
+    run(
+        target,
+        request,
+        deadline_ms,
+        cancelled,
+        tool_call_id,
+        connection,
+    )
+    .await
 }
 
 /// Runs one operation as the typed request the call names.
@@ -302,6 +313,7 @@ async fn run(
     deadline_ms: Option<i64>,
     cancelled: &CancellationToken,
     tool_call_id: Option<String>,
+    connection: &Arc<Connection>,
 ) -> Result<(String, Value, bool), String> {
     let command = crate::commands::command(&request.operation)
         .ok_or_else(|| bad_request(&format!("unknown operation {}", request.operation)))?;
@@ -334,8 +346,15 @@ async fn run(
     if tool_call_id.is_some() {
         caller.tool_call_id = tool_call_id;
     }
-    let mut answer =
-        crate::client::call_as_bounded(target, &request, cancelled, caller, deadline_ms).await;
+    let mut answer = crate::client::call_as_bounded(
+        target,
+        &request,
+        cancelled,
+        caller,
+        deadline_ms,
+        connection,
+    )
+    .await;
     // The daemon's refusal carries the same line with `all` set; MCP offers
     // it as the next call.
     let all = answer
@@ -419,7 +438,15 @@ fn deadline_ms(context: &RequestContext<RoleServer>) -> Option<i64> {
     context.meta.get("deadline_ms").and_then(Value::as_i64)
 }
 
+/// rmcp hands the completed result to the transport separately. Bind its
+/// socket to that exact result, even if the peer reuses a JSON-RPC id.
+/// The transport removes the private tag before serialization.
+type Displays =
+    Arc<Mutex<std::collections::HashMap<rmcp::model::RequestId, (String, Arc<Connection>)>>>;
+const DISPLAY_TAG: &str = "polylogue/display";
+
 struct Server {
+    displays: Displays,
     target: Target,
     /// This process relaunched as the installed program: a daemon that
     /// still speaks another protocol is not the installed build.
@@ -464,6 +491,7 @@ impl ServerHandler for Server {
             .get("claudecode/toolUseId")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let connection = Arc::default();
         let answer = answer_call(
             &self.target,
             &request.name,
@@ -471,6 +499,7 @@ impl ServerHandler for Server {
             deadline_ms(&context),
             &context.ct,
             tool_call_id,
+            &connection,
         )
         .await;
         let answer = match answer {
@@ -496,7 +525,33 @@ impl ServerHandler for Server {
             }
             answer => answer,
         };
-        Ok(tool_result(answer).into())
+        let mut result = tool_result(answer);
+        if result
+            .structured_content
+            .as_ref()
+            .is_some_and(|body| body["value"]["kind"] == "steps")
+        {
+            let mut displays = self.displays.locked();
+            if !context.ct.is_cancelled() {
+                let tag = uuid::Uuid::now_v7().to_string();
+                result
+                    .meta
+                    .get_or_insert_default()
+                    .insert(DISPLAY_TAG.into(), json!(tag));
+                displays.insert(context.id, (tag, connection));
+            }
+        }
+        Ok(result.into())
+    }
+
+    async fn on_cancelled(
+        &self,
+        notification: rmcp::model::CancelledNotificationParam,
+        _: rmcp::service::NotificationContext<RoleServer>,
+    ) {
+        if let Some(id) = notification.request_id {
+            self.displays.locked().remove(&id);
+        }
     }
 
     async fn complete(
@@ -541,6 +596,7 @@ impl ServerHandler for Server {
 /// ends a session whose opening message is not a request, and a request
 /// with a malformed id reaches it as a notification.
 struct EndsWithInput<T> {
+    displays: Displays,
     inner: T,
     ended: CancellationToken,
     started: bool,
@@ -562,9 +618,25 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for EndsWithInput<T> {
 
     fn send(
         &mut self,
-        item: rmcp::service::TxJsonRpcMessage<RoleServer>,
+        mut item: rmcp::service::TxJsonRpcMessage<RoleServer>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
         let relaunching = self.relaunch.clone();
+        let display = if let JsonRpcMessage::Response(reply) = &mut item
+            && let ServerResult::CallToolResult(call) = &mut reply.result
+            && let Some(meta) = &mut call.meta
+            && let Some(tag) = meta.remove(DISPLAY_TAG)
+        {
+            if meta.is_empty() {
+                call.meta = None;
+            }
+            self.displays
+                .locked()
+                .remove(&reply.id)
+                .filter(|(expected, _)| tag == *expected)
+                .map(|(_, connection)| connection)
+        } else {
+            None
+        };
         // Inspect the typed reply without constructing a second copy of its
         // text, structured readings and embedded data. Client ids are opaque.
         let (id, result) = match &item {
@@ -613,6 +685,11 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for EndsWithInput<T> {
                 None => None,
             };
             let written = write.await;
+            if written.is_ok()
+                && let Some(connection) = display
+            {
+                connection.displayed(crate::protocol::wire::Displayed::Answer);
+            }
             if let (Some(relaunching), Some(id), true) = (&relaunching, &id, written.is_ok()) {
                 relaunch::answered(&relaunching.session, id);
             }
@@ -660,12 +737,14 @@ where
 {
     let ended = CancellationToken::new();
     let transport = EndsWithInput {
+        displays: Default::default(),
         inner: rmcp::transport::async_rw::AsyncRwTransport::new_server(input, output),
         ended: ended.clone(),
         started: false,
         relaunch,
     };
     let server = Server {
+        displays: transport.displays.clone(),
         target,
         relaunched: transport
             .relaunch

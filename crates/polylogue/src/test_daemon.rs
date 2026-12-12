@@ -551,6 +551,7 @@ pub(crate) struct CallParts {
     limit: polylogue_store::read::limit::ReadLimit,
     query: std::cell::RefCell<Option<String>>,
     events: SavedEvents,
+    progress: std::cell::RefCell<crate::daemon::verbs::read::Progress>,
     request_id: String,
     budget: command_surface::TokenBudget,
 }
@@ -585,6 +586,7 @@ impl CallParts {
             caller,
             query: Default::default(),
             events: SavedEvents::default(),
+            progress: Default::default(),
             request_id: request_id.into(),
             budget: Default::default(),
         }
@@ -613,6 +615,8 @@ impl CallParts {
             after_write: None,
             accepted_line: None,
             output: &self.events,
+            step_index: 0,
+            progress: &self.progress,
             query: &self.query,
         }
     }

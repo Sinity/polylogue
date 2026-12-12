@@ -121,7 +121,15 @@ fn an_async_caller_that_cancels_hangs_up_its_connection() {
     let answer = runtime
         .block_on(async {
             let target = Target::Daemon(address);
-            let call = call_as_bounded(&target, &request, &cancelled, this_process(), None);
+            let connection = Default::default();
+            let call = call_as_bounded(
+                &target,
+                &request,
+                &cancelled,
+                this_process(),
+                None,
+                &connection,
+            );
             let cancel = async {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 cancelled.cancel();
@@ -164,7 +172,15 @@ fn a_call_cancelled_before_the_daemon_listens_ends_and_never_reaches_it() {
     let answer = runtime
         .block_on(async {
             let target = Target::Daemon(address.clone());
-            let call = call_as_bounded(&target, &request, &cancelled, this_process(), None);
+            let connection = Default::default();
+            let call = call_as_bounded(
+                &target,
+                &request,
+                &cancelled,
+                this_process(),
+                None,
+                &connection,
+            );
             let cancel = async {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 cancelled.cancel();

@@ -460,3 +460,32 @@ fn logical_read_reuses_physical_progress_through_cli_and_actual_mcp() {
         "MCP cannot consume the CLI reader's root progress"
     );
 }
+
+#[test]
+fn failed_pager_leaves_the_displayed_candidate_unread() {
+    let dir = tempfile::tempdir().unwrap();
+    let (env, _daemon) = super::read_pages::three_prompts(dir.path());
+    let target = "session:claude-code:pager";
+    // Even a small page can fit entirely into a pipe before its reader fails.
+    let failed = env
+        .command()
+        .env("PAGER", "cat >/dev/null; exit 1")
+        .args([target, "read", "--from", "seen", "--to", "pager"])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success(), "{failed:?}");
+    assert_eq!(count(&env), 0);
+    let retry = env
+        .command()
+        .env("PAGER", "cat")
+        .args([target, "read", "--from", "seen", "--to", "pager"])
+        .output()
+        .unwrap();
+    assert!(retry.status.success(), "{retry:?}");
+    let text = String::from_utf8(retry.stdout).unwrap();
+    assert!(
+        text.contains("opening question") && text.contains("third marker gamma"),
+        "{text}"
+    );
+    assert_eq!(count(&env), 1);
+}

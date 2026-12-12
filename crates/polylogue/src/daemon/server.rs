@@ -390,6 +390,7 @@ fn serve_client(stream: UnixStream, shared: &ServerShared) {
     };
     let mut out = stream;
     let mut requests = BufReader::new(read_half);
+    let mut progress = super::verbs::read::Progress::default();
     let mut buffer = Vec::new();
     loop {
         buffer.clear();
@@ -397,6 +398,16 @@ fn serve_client(stream: UnixStream, shared: &ServerShared) {
             Ok(0) | Err(_) => return,
             Ok(_) => {}
         }
+        // Only a complete acknowledgement on this same connection refers
+        // to the preceding reply. Any new request replaces that reply.
+        if buffer.ends_with(b"\n")
+            && let Ok(displayed) =
+                serde_json::from_slice::<crate::protocol::wire::Displayed>(&buffer)
+        {
+            progress.acknowledge(d, displayed);
+            continue;
+        }
+        progress = Default::default();
         // An undecodable line is a bad request; the connection stays open.
         let Ok(line) = std::str::from_utf8(&buffer) else {
             let answer = command_surface::Answer::error(crate::protocol::failure(
@@ -450,7 +461,7 @@ fn serve_client(stream: UnixStream, shared: &ServerShared) {
         caller.outer_deadline = parent_deadline_ms
             .and_then(|deadline| Instant::now().checked_add(super::execution::remaining(deadline)));
         let mut reply = Reply::new(&mut out, d.archive.staging_dir());
-        super::handler::answer(d, &request, &caller, &mut reply);
+        progress = super::handler::answer(d, &request, &caller, &mut reply);
         if !reply.sent {
             return;
         }

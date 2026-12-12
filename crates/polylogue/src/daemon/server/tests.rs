@@ -1097,7 +1097,9 @@ fn a_darwin_socket_reads_and_refuses_unattributed_writes() {
             parent_deadline_ms: None,
         };
         writeln!(stream, "{}", serde_json::to_string(&claimed).unwrap()).unwrap();
-        next_answer(&mut input)
+        let answer = next_answer(&mut input);
+        stream.write_all(b"\"displayed_answer\"\n").unwrap();
+        answer
     };
     let status = call("status", json!({}));
     assert!(status.value().is_some(), "{status:?}");
@@ -1112,7 +1114,7 @@ fn a_darwin_socket_reads_and_refuses_unattributed_writes() {
     let target = "session:claude-code:s1";
     let read = call(
         "rows",
-        json!({"selection": target, "steps": [{"verb": "read", "displayed": true}]}),
+        json!({"selection": target, "steps": [{"verb": "read"}]}),
     );
     assert!(
         read.value()
@@ -1174,4 +1176,59 @@ fn a_local_read_without_process_evidence_cannot_request_model_calls() {
     let calls = provider.requests();
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert!(calls[0]["input"].to_string().contains("verified ranking"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn display_belongs_only_to_the_last_reply_on_its_connection() {
+    use serde_json::json;
+    let d = crate::test_daemon::start("socket display witness");
+    let connect = || crate::socket::connect(&d.daemon.address().socket).unwrap();
+    let read = request_line(
+        "rows",
+        json!({
+            "selection":"session:claude-code:s1", "steps":[{"verb":"read", "from":"seen"}]
+        }),
+        "same-request",
+    );
+    let ping = request_line(PING, json!({}), "sync");
+    let count = || {
+        d.set("browser.actions", "on");
+        let answer = crate::test_daemon::call(
+            &d.daemon,
+            "rows",
+            json!({"selection":"annotations where kind:seen"}),
+        );
+        answer.value().unwrap()["reply"]["count"].as_u64().unwrap()
+    };
+    let mut first = connect();
+    let mut other = connect();
+    let unread = |socket: &mut UnixStream| {
+        // The title can repeat the opening prompt even on an empty page.
+        let page = crate::test_answers::read(answer_of(socket, &read));
+        page.document.items.iter().any(|item| {
+            matches!(
+                &item.kind, polylogue_model::read::ItemKind::Text { text }
+                    if text == "socket display witness"
+            )
+        })
+    };
+    assert!(unread(&mut first));
+    d.assert_reads_released();
+    // A different client, or a delayed acknowledgement after the next
+    // request, cannot consume the unread page.
+    let ack = b"\"displayed_answer\"\n";
+    other.write_all(ack).unwrap();
+    assert!(answer_of(&mut other, &ping).value().is_some());
+    assert!(answer_of(&mut first, &ping).value().is_some());
+    first.write_all(ack).unwrap();
+    assert!(answer_of(&mut first, &ping).value().is_some());
+    assert_eq!(count(), 0);
+
+    assert!(unread(&mut other));
+    other.write_all(ack).unwrap();
+    other.write_all(ack).unwrap();
+    assert!(answer_of(&mut other, &ping).value().is_some());
+    assert_eq!(count(), 1);
+    assert!(!unread(&mut first));
 }
