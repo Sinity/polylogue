@@ -224,8 +224,12 @@ fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
     let reads = record::MESSAGE_READS.load(Relaxed);
     let events = record::EVENT_READS.load(Relaxed);
     let settled = record::SETTLED.load(Relaxed);
-    for batch in parts {
+    for (i, batch) in parts.into_iter().enumerate() {
         admit_unit(writer, batch).unwrap();
+        // Exercise successful publication boundaries even on a fast host.
+        if private && (i + 1).is_multiple_of(4) {
+            assert!(writer.flush_rows().unwrap().errors.is_empty());
+        }
     }
     let report = writer.flush_rows().unwrap();
     assert!(report.errors.is_empty(), "{report:?}");
@@ -247,11 +251,10 @@ fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
     assert_eq!(settled, batches);
     if shared && inputs > 1 {
         assert!((WIDTH..=WIDTH * batches).contains(&composed));
-        // One carrier probe on admission and one final reduction
-        // per key. A real early commit can revisit earlier claims.
-        // Different versions may also need one parent membership
-        // lookup per message, shared among the competing versions.
-        let passes = if distinct { 2 } else { 1 };
+        // Exact repeats need at most one carrier per addition, even
+        // across commits. Different versions need another reduction
+        // and may require one parent membership lookup per message.
+        let passes = if distinct { 2 } else { 0 };
         assert!(reads <= WIDTH * (inputs - 1 + passes * batches * inputs));
         assert!(events <= inputs * (1 + 2 * batches) + batches);
     } else {
@@ -291,8 +294,9 @@ fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
     );
 }
 
-/// Exercise ordinary admission and reduction on repeated paths. Vary the
-/// fraction of messages for which every input gives a different version.
+/// Replay the same population with one input per publication and with
+/// several. Include opposite arrival orders, unrelated versions of every
+/// key, and entirely disjoint keys (no reduction).
 #[test]
 #[ignore = "writer cost measurement"]
 fn overlapping_writer_cost() {
@@ -300,11 +304,16 @@ fn overlapping_writer_cost() {
     const WIDTH: u64 = 1024;
     const INPUTS: u64 = 12;
     crate::timing::set_workers_enabled(true);
-    for (stride, reverse, changed) in [
-        (0, false, 0),
-        (8, false, 128),
-        (8, true, 128),
-        (1, false, WIDTH),
+    for (stride, reverse, window) in [
+        (Some(0), false, 1),
+        (Some(0), true, 1),
+        (Some(8), false, 1),
+        (Some(8), true, 1),
+        (Some(1), false, 1),
+        (None, false, 1),
+        (Some(0), false, 4),
+        (Some(8), true, 4),
+        (Some(1), false, 4),
     ] {
         let w = test_archive();
         let mut parts = Vec::new();
@@ -313,17 +322,19 @@ fn overlapping_writer_cost() {
             let mut bytes = Vec::new();
             let mut rows = Vec::new();
             for i in 0..WIDTH {
-                let variant = if stride != 0 && i.is_multiple_of(stride) {
+                let variant = if stride.is_some_and(|s| s != 0 && i.is_multiple_of(s)) {
                     n
                 } else {
                     0
                 };
-                let id = format!("node-{i:04}");
+                let name = if stride.is_none() { &input } else { "node" };
+                let id = format!("{name}-{i:04}");
                 let text = format!("{id} version {variant:02} {}", "word ".repeat(96));
                 let mut message = text_message(&id, "shared", Role::User, &text, None);
                 if i > 0 {
-                    message.parent =
-                        Some(MessageId::parse(&format!("claude-code:node-{:04}", i - 1)).unwrap());
+                    message.parent = Some(
+                        MessageId::parse(&format!("claude-code:{name}-{:04}", i - 1)).unwrap(),
+                    );
                 }
                 let mut record = row(bytes.len() as u64, message);
                 bytes.extend_from_slice(text.as_bytes());
@@ -341,18 +352,22 @@ fn overlapping_writer_cost() {
         if reverse {
             parts.reverse();
         }
-        let writer = &w.writer;
+        let building = w.writer.start_replacement().unwrap();
+        let writer = &building;
         assert!(writer.flush_rows().unwrap().errors.is_empty());
         let before = record();
         let reads = record::MESSAGE_READS.load(Relaxed);
-        for part in parts {
-            admit_unit(writer, part).unwrap();
-        }
-        let report = writer.flush_rows().unwrap();
-        assert!(report.errors.is_empty(), "{report:?}");
+        let peak = super::whole_session_memory::peak_growth(|| {
+            for (i, part) in parts.into_iter().enumerate() {
+                admit_unit(writer, part).unwrap();
+                if (i + 1) % window == 0 {
+                    assert!(writer.flush_rows().unwrap().errors.is_empty());
+                }
+            }
+        });
         let after = record();
         eprintln!(
-            "stride={stride} reverse={reverse} batches={} composed={} full_records={} statements={} steps={} parse_steps={} pages={} parse={:?} compose={:?} full={}",
+            "stride={stride:?} reverse={reverse} window={window} peak_bytes={peak} batches={} composed={} full_records={} statements={} steps={} parse_steps={} pages={} parse={:?} compose={:?} full={}",
             after.batches - before.batches,
             after.composed_messages - before.composed_messages,
             record::MESSAGE_READS.load(Relaxed) - reads,
@@ -364,13 +379,22 @@ fn overlapping_writer_cost() {
             after.compose - before.compose,
             after.message_reads.full_values - before.message_reads.full_values,
         );
+        let shown = if stride.is_none() {
+            WIDTH * INPUTS
+        } else {
+            WIDTH
+        };
+        let changed = match stride {
+            None | Some(0) => 0,
+            Some(n) => WIDTH.div_ceil(n),
+        };
         let pool = writer.read_pool(1, 8 << 20).unwrap();
         let reader = pool.reader().unwrap();
         let conn = reader.conn().unwrap();
         assert_eq!(
             conn.scalar::<u64>("SELECT count(*) FROM message", [])
                 .unwrap(),
-            WIDTH
+            shown
         );
         assert_eq!(
             conn.scalar::<u64>(
@@ -378,7 +402,7 @@ fn overlapping_writer_cost() {
                 []
             )
             .unwrap(),
-            WIDTH * (INPUTS - 1)
+            WIDTH * INPUTS - shown
         );
         assert_eq!(
             conn.scalar::<u64>(
@@ -386,16 +410,20 @@ fn overlapping_writer_cost() {
                 []
             )
             .unwrap(),
-            WIDTH + changed * (INPUTS - 1)
+            shown + changed * (INPUTS - 1)
         );
         drop(reader);
         drop(pool);
-        drop(w);
+        drop(building);
         let worker = crate::timing::workers()
             .into_iter()
             .rfind(|worker| worker.name == WRITER_THREAD)
             .unwrap();
-        eprintln!("writer lifetime CPU seconds {:?}", worker.cpu_seconds);
+        eprintln!(
+            "private writer lifetime CPU seconds {:?}",
+            worker.cpu_seconds
+        );
+        drop(w);
     }
     crate::timing::set_workers_enabled(false);
 }

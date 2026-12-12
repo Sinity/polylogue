@@ -28,6 +28,9 @@ pub(crate) struct ChangedNames {
     pub newly_stated: BTreeSet<String>,
     /// Messages whose statements changed, by stated message ID.
     pub messages: BTreeMap<String, super::session_rows::ChangedMessage>,
+    /// Additions of the displayed version by independent inputs. A change
+    /// in `messages` or any wider dependency always takes precedence.
+    pub(super) repeats: BTreeMap<String, (i64, i64)>,
     /// Sessions whose stated message membership or ancestry has changed.
     pub message_facts: BTreeMap<String, super::session_rows::MessageScope>,
     /// Events whose statements changed, by stated event ID.
@@ -69,6 +72,7 @@ impl ChangedNames {
         for (id, change) in unit.messages {
             self.messages.entry(id).or_default().merge(change);
         }
+        self.repeats.extend(unit.repeats);
         for (id, scope) in unit.message_facts {
             let held = self.message_facts.entry(id).or_insert(scope);
             *held = (*held).max(scope);
