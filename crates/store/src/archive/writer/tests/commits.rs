@@ -609,6 +609,105 @@ fn a_rewrite_to_an_earlier_chains_bytes_continues_that_chain() {
     assert_ne!(prefix.chain, first.chain);
 }
 
+#[test]
+fn captured_agreement_matches_chain_bytes_after_growth_and_a_return() {
+    use crate::archive::writer::agreement::{Agreement, recorded};
+
+    let w = crate::fixture::writer::WriterArchive::new();
+    let archive = &w.archive;
+    let input = "file";
+    let capture = |change, bytes: &[u8], length| {
+        step(
+            archive,
+            &w.writer,
+            input,
+            "/home/op/a",
+            change,
+            bytes,
+            length,
+        )
+        .chain
+    };
+    let first: &[u8] = b"header|alpha|xyz";
+    let prefix: &[u8] = b"header|";
+    let grown: &[u8] = b"header|alpha|abc";
+    let longer_match: &[u8] = b"header|alpha|xy-new";
+    let tied: &[u8] = b"header|alpha|z";
+    let first_chain = capture(crate::Change::First, first, first.len() as u64);
+    let grown_chain = capture(crate::Change::Rewritten, prefix, prefix.len() as u64);
+    assert_ne!(grown_chain, first_chain);
+    assert_eq!(
+        capture(
+            crate::Change::Appended {
+                from: prefix.len() as u64
+            },
+            &grown[prefix.len()..],
+            grown.len() as u64,
+        ),
+        grown_chain
+    );
+    let conn = inputs(archive);
+    assert_eq!(
+        recorded(&conn, input).unwrap().0[&grown_chain],
+        Agreement {
+            begins_like: Some(first_chain),
+            agrees_to: prefix.len() as u64
+        },
+    );
+
+    let blobs = archive.blobs().unwrap();
+    let read = |chain, expected: &[u8]| {
+        let length = expected.len() as u64;
+        let actual = archive
+            .stored_chain(input, chain, length)
+            .unwrap()
+            .read_range(&blobs, 0, length)
+            .unwrap();
+        assert_eq!(actual, expected);
+        actual
+    };
+    let check = |chain, bytes: &[u8], earlier: &[(i64, Vec<u8>)]| {
+        let actual = read(chain, bytes);
+        let (prefix, parent) = earlier
+            .iter()
+            .map(|(parent, stored)| {
+                let prefix = actual
+                    .iter()
+                    .zip(stored)
+                    .take_while(|(a, b)| a == b)
+                    .count() as u64;
+                (prefix, *parent)
+            })
+            .max()
+            .unwrap();
+        assert_eq!(
+            recorded(&conn, input).unwrap().0[&chain],
+            Agreement {
+                begins_like: Some(parent),
+                agrees_to: prefix
+            },
+        );
+        actual
+    };
+
+    let mut earlier = vec![
+        (first_chain, read(first_chain, first)),
+        (grown_chain, read(grown_chain, grown)),
+    ];
+    let third_chain = capture(
+        crate::Change::Rewritten,
+        longer_match,
+        longer_match.len() as u64,
+    );
+    earlier.push((third_chain, check(third_chain, longer_match, &earlier)));
+    assert_eq!(
+        capture(crate::Change::Rewritten, first, first.len() as u64),
+        first_chain
+    );
+    let fourth_chain = capture(crate::Change::Rewritten, tied, tied.len() as u64);
+    check(fourth_chain, tied, &earlier);
+}
+
 /// The observation's length is the length of the revision when it was
 /// observed: a file stored in two steps of one read keeps the first step's.
 #[test]
