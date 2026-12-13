@@ -472,11 +472,8 @@ pub fn document(parses: &[DocumentClaim<'_>]) -> Option<usize> {
 
 /// The shown reading of an event or link value: route precedence, then the
 /// value's hash; between equal values, the first input ID.
-pub fn value(parses: &[(Route, &[u8], &str)]) -> Option<usize> {
-    (0..parses.len()).min_by_key(|&n| {
-        let (route, hash, input) = parses[n];
-        (FieldGroup::Content.rank(route), hash, input)
-    })
+pub fn value_order<'a>(route: Route, hash: &'a [u8], input: &'a str) -> (u8, &'a [u8], &'a str) {
+    (FieldGroup::Content.rank(route), hash, input)
 }
 
 #[cfg(test)]
