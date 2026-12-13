@@ -128,8 +128,6 @@ const STATEMENTS: &str =
      FROM message_parse p JOIN input_key i ON i.pk=p.input_pk";
 
 fn statement(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageStatement> {
-    #[cfg(test)]
-    crate::writer::record::MESSAGE_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(MessageStatement {
         pk: r.get(22)?,
         message_pk: r.get(23)?,
@@ -273,8 +271,6 @@ fn admission(
     let mut query = conn.prepare_cached(WITNESSES)?;
     let mut rows = query.query(params![list, input, chain])?;
     while let Some(row) = rows.next()? {
-        #[cfg(test)]
-        crate::writer::record::WITNESS_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         found.entry(row.get(0)?).or_default().witness = Some(Witness {
             session: row.get(1)?,
             hash: row.get(2)?,

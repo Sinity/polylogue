@@ -132,8 +132,6 @@ fn each(
     let mut query = conn.prepare_cached(&format!("{STATEMENT} WHERE {filter}"))?;
     let mut rows = query.query(params)?;
     while let Some(r) = rows.next()? {
-        #[cfg(test)]
-        crate::writer::record::EVENT_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         visit(StoredEvent {
             pk: r.get(0)?,
             source: EventStatement {
@@ -784,8 +782,6 @@ impl CompositionWork<'_, '_> {
         let mut query = tx.prepare_cached(CANDIDATES)?;
         let mut rows = query.query([serde_json::to_string(page)?])?;
         while let Some(r) = rows.next()? {
-            #[cfg(test)]
-            crate::writer::record::EVENT_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let pk = r.get(0)?;
             let id: String = r.get(1)?;
             let alias: Option<String> = r.get(17)?;

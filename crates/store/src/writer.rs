@@ -1167,14 +1167,12 @@ impl IndexWriterThread {
             // protect its publication, which starts only at the outer commit.
             let compose = |writer: &mut Self| {
                 let mut meter = record::WorkMeter::compose(&writer.index);
-                let foreground = crate::timing::time(crate::timing::TimedStage::Rows, || {
-                    pending.finish(
-                        &writer.index,
-                        writer.location.price_catalog(),
-                        &mut meter.messages,
-                        &writer.foreground_summaries,
-                    )
-                })?;
+                let foreground = pending.finish(
+                    &writer.index,
+                    writer.location.price_catalog(),
+                    &mut meter.messages,
+                    &writer.foreground_summaries,
+                )?;
                 meter.composed();
                 writer.foreground_summaries.extend(foreground);
                 Ok(meter.messages.written_messages)
@@ -1201,9 +1199,7 @@ impl IndexWriterThread {
         let started = std::time::Instant::now();
         let committed = self.files.census.commit_parsing(&batch.parsed, || {
             crate::fault::check("write.batch_commit", "")?;
-            crate::timing::time(crate::timing::TimedStage::Commit, || {
-                Ok(self.index.execute_batch("COMMIT")?)
-            })
+            Ok(self.index.execute_batch("COMMIT")?)
         });
         match committed {
             Ok(()) => {
@@ -1688,7 +1684,7 @@ impl IndexWriterThread {
                 self.after_log_copy(done);
             }
             if !group.is_empty() {
-                crate::timing::time(crate::timing::TimedStage::Rows, || self.write_group(group));
+                self.write_group(group);
             }
             // A fold reads the unordered step's marks on another connection.
             // Its acknowledgement, like a reader's, needs the outer commit.
@@ -1900,9 +1896,7 @@ impl IndexWriterThread {
             for (input, chain, length, replacement, reply) in replacements.drain(..) {
                 let _doing = crate::activity::doing("replacing a chain's parse");
                 let weight = replacement.weight();
-                let result = crate::timing::time(crate::timing::TimedStage::Rows, || {
-                    self.replace_chain(input, chain, length, replacement)
-                });
+                let result = self.replace_chain(input, chain, length, replacement);
                 if result.is_ok()
                     && let Some(batch) = &mut self.batch
                     && batch.pending.is_some()
@@ -2709,9 +2703,9 @@ impl IndexWriterThread {
             )?;
             meter.composed();
             let started = std::time::Instant::now();
-            self.files.census.commit_parsing(parsed.as_slice(), || {
-                crate::timing::time(crate::timing::TimedStage::Commit, || tx.commit())
-            })?;
+            self.files
+                .census
+                .commit_parsing(parsed.as_slice(), || tx.commit())?;
             self.foreground_summaries.extend(foreground);
             started.elapsed()
         };

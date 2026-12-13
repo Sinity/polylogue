@@ -2,9 +2,9 @@
 //! a run can say where its time goes instead of only how long it took.
 //!
 //! Pool stages (read, store, parse) run on many threads at once: their sums
-//! are thread-seconds and can exceed the wall time. Writer stages run on the
-//! writer thread. The writer total includes its specific stages, and the
-//! commit timer is part of rows; these timers must not be added together.
+//! are thread-seconds and can exceed the wall time. `writer` is the writers'
+//! busy time; how the index writer divides it (parse rows, composition,
+//! commit) is in its own record, logged when it stops.
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -23,16 +23,8 @@ polylogue_model::stored_names! {
         Store => "store",
         /// Running the parser (pool).
         Parse => "parse",
-        /// Composing a part's messages with the other inputs' parses (pool).
-        Compose => "compose",
-        /// Writing a group of batches' rows (writer thread).
-        Rows => "rows",
         /// All writer work between receiving a message and returning to its queue.
         Writer => "writer",
-        /// Committing a replacement transaction, including its SQLite sync wait.
-        Commit => "commit",
-        /// Syncing stored segments and the index.
-        Sync => "sync",
         /// Computing session summaries from written rows.
         Summarize => "summarize",
     }
@@ -50,7 +42,6 @@ impl TimedStage {
                 | TimedStage::BlobCatalog
                 | TimedStage::Store
                 | TimedStage::Parse
-                | TimedStage::Compose
                 | TimedStage::Database
         )
     }
@@ -92,14 +83,6 @@ impl Drop for TimedStageTimer {
     }
 }
 
-/// The writer thread's busy seconds so far, the message it is working on
-/// included: one message can run for minutes, so its busy time is read
-/// while it runs, from the writer's activity.
-pub fn writer_seconds() -> f64 {
-    NANOS[TimedStage::Writer.index()].load(Ordering::Relaxed) as f64 / 1e9
-        + crate::activity::busy_seconds(crate::writer::WRITER_THREAD)
-}
-
 /// Completed worker lifetimes include threads shorter than the sampler period.
 #[derive(Clone, serde::Serialize)]
 pub struct WorkerTime {
@@ -115,11 +98,6 @@ static CLOCK: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 pub fn clock_seconds() -> f64 {
     CLOCK.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
-/// Nanoseconds the calling thread has spent on a CPU.
-pub fn thread_cpu_nanos() -> Option<u64> {
-    scheduled().map(|(on_cpu, _)| on_cpu)
-}
-
 fn scheduled() -> Option<(u64, u64)> {
     let text = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
     let mut fields = text.split_whitespace();

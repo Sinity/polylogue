@@ -228,18 +228,6 @@ fn pack(value: &impl serde::Serialize) -> Result<Vec<u8>> {
     Ok(crate::encoding::pack_bytes(&serde_json::to_vec(value)?)?)
 }
 
-/// The first run of a query: the least start time among its begin
-/// records, then the least run ID. Both are carried in each run's record, so
-/// every host picks the same run whatever order the records arrived in;
-/// queries.db's commit numbers order only the local change feed.
-pub(crate) fn first_run(conn: &Connection, query_id: &str) -> Result<Option<String>> {
-    conn.scalar_optional(
-        "SELECT id FROM queries.query_run WHERE query=?1 AND started_at IS NOT NULL
-         ORDER BY started_at, id LIMIT 1",
-        [query_id],
-    )
-}
-
 /// Stores a query and its dependencies in the caller's queries.db transaction.
 /// Return a different winning body so the authored writer can check its own view.
 pub(crate) fn apply_object(
@@ -572,13 +560,6 @@ impl Reader<'_> {
             RunBinding::FixedRead { population } => Ok(population),
             _ => Err(unavailable()),
         }
-    }
-
-    /// The ID of a query's first run, if it has run.
-    pub fn query_first_run(&self, query_id: &str) -> Result<Option<String>> {
-        let found = first_run(self.conn()?, query_id)?;
-        self.check()?;
-        Ok(found)
     }
 
     pub fn query_run_outcome(

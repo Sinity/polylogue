@@ -11,22 +11,6 @@ use rusqlite::Connection;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-#[cfg(test)]
-use std::sync::atomic::AtomicU64;
-
-#[cfg(test)]
-pub(super) static MESSAGE_READS: AtomicU64 = AtomicU64::new(0);
-#[cfg(test)]
-pub(super) static WITNESS_READS: AtomicU64 = AtomicU64::new(0);
-#[cfg(test)]
-pub(super) static EVENT_READS: AtomicU64 = AtomicU64::new(0);
-/// Sum of the parse-unit counters at publication. The construction
-/// fixture submits one input per unit, including across idle commits.
-#[cfg(test)]
-pub(super) static PUBLISHED_PREFIXES: AtomicU64 = AtomicU64::new(0);
-#[cfg(test)]
-pub(super) static SETTLED: AtomicU64 = AtomicU64::new(0);
-
 /// The index writer's work since the process started.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct WriterRecord {
@@ -342,10 +326,6 @@ impl Drop for WorkMeter<'_> {
             record.parse_rows += parse_end.at - self.started.at;
             record.parse_statements += parse_end.sql.statements - self.started.sql.statements;
             record.parse_vm_steps += parse_end.sql.vm_steps - self.started.sql.vm_steps;
-        }
-        #[cfg(test)]
-        if self.composition.is_some() {
-            PUBLISHED_PREFIXES.fetch_add(record.units, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(start) = self.composition {
             record.compose += self.compose_time.unwrap_or(end.at - start.at);

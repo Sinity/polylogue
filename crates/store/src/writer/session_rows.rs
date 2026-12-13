@@ -646,8 +646,6 @@ impl<'c> CompositionWork<'_, 'c> {
     /// are computed from its parses' facts by its session summary
     /// (`summary/session.rs`).
     fn settle_session(&mut self, session: &str) -> Result<()> {
-        #[cfg(test)]
-        crate::writer::record::SETTLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let stated = self.ids.stated(session)?;
         // A session is a stub while only events name it: no parse states
         // its facts or a message of it.

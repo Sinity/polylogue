@@ -169,6 +169,7 @@ impl CatchUp {
     }
 
     /// Reads now the chains that wait to be tried again.
+    #[cfg(any(test, feature = "fixture"))]
     pub(crate) fn retry_now(&mut self) {
         for (input, ..) in self.retries.due(Instant::now() + RETRY_AFTER) {
             self.read_later(input, false);

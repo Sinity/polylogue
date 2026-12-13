@@ -917,6 +917,7 @@ impl Engine {
 
     /// Hands captures a test compared itself to the workers and waits for
     /// them and for the parses they lead to.
+    #[cfg(test)]
     pub(crate) fn execute_captures(
         &mut self,
         files: Vec<file_capture::FileCapture>,

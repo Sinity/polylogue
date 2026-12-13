@@ -259,6 +259,7 @@ impl Engine {
     }
 
     /// Steps until `ended` holds or `deadline` comes, with no inbox.
+    #[cfg(any(test, feature = "fixture"))]
     pub(crate) fn drive(
         &mut self,
         report: &mut Report,
@@ -350,6 +351,7 @@ impl Engine {
     /// and waits for summaries and search: the loop run until it is idle,
     /// for a caller with no loop running (tests, tools). Returns what was
     /// done.
+    #[cfg(any(test, feature = "fixture"))]
     pub fn run_until_idle(&mut self) -> Result<Report, EngineError> {
         let watching = self.config.captures && self.capture.watcher.is_none();
         if watching {
