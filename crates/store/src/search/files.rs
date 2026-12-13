@@ -128,12 +128,8 @@ pub(crate) fn create(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Gives the index `conn` has open (writable, with no transaction open) a
-/// new empty full-text set in place of one that is missing or does not
-/// match it, and queues the `search` group's recompute, which fills the new
-/// set (layout/OPEN.md step 6): the index's other groups keep serving. The
-/// old set is removed by the next [`sweep`]. Attaches the new files.
-pub(crate) fn replace(conn: &Connection) -> Result<()> {
+/// Release any files opened with the old index before selecting a new set.
+pub(crate) fn detach(conn: &Connection) -> Result<()> {
     for n in 0..FILES {
         let name = schema(n);
         if conn.exists(
@@ -143,6 +139,16 @@ pub(crate) fn replace(conn: &Connection) -> Result<()> {
             conn.execute("DETACH DATABASE ?1", [&name])?;
         }
     }
+    Ok(())
+}
+
+/// Gives the index `conn` has open (writable, with no transaction open) a
+/// new empty full-text set in place of one that is missing or does not
+/// match it, and queues the `search` group's recompute, which fills the new
+/// set (layout/OPEN.md step 6): the index's other groups keep serving. The
+/// old set is removed by the next [`sweep`]. Attaches the new files.
+pub(crate) fn replace(conn: &Connection) -> Result<()> {
+    detach(conn)?;
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     create(&tx)?;
     crate::writer::queue_recompute(&tx, "search")?;
@@ -236,13 +242,9 @@ fn in_schema(sql: &str, schema: &str) -> String {
     .replace("INSERT INTO ", &format!("INSERT INTO {schema}."))
 }
 
-/// The search group's refill (layout GROUPS.md): after the group's tables
-/// are recreated, every text a block or document block holds is a member
-/// of the indexes its blocks' kinds name and waits for its entry, the
-/// trigram index on tool calls is rebuilt, and the alternates' search text
-/// is taken again from authored.db. The search thread then writes the
-/// entries through the ordinary queue. Returns how many entries wait. The
-/// caller holds the index writer's transaction.
+/// Restore text membership and queue the full-text entries for ordinary
+/// search workers. Refresh authored search text in the same writer
+/// transaction. Return the number of entries waiting.
 pub(crate) fn refill(conn: &Connection) -> Result<u64> {
     conn.execute(
         "UPDATE text SET indexed = b.bits
@@ -265,10 +267,6 @@ pub(crate) fn refill(conn: &Connection) -> Result<u64> {
         "INSERT OR IGNORE INTO search_pending(text_id, fts_table)
          SELECT t.id, b.bit FROM text t JOIN (SELECT 1 AS bit UNION ALL SELECT 2) b
          ON t.indexed & b.bit <> 0",
-        [],
-    )?;
-    conn.execute(
-        "INSERT INTO tool_call_trigram(tool_call_trigram) VALUES ('rebuild')",
         [],
     )?;
     crate::alternates::project(conn)?;
