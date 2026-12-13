@@ -378,15 +378,15 @@ store's module documentation, not of this page.
   parse commits only where the stored state ends; one planned from an earlier
   state is refused and changes nothing, so no plan's memory of a position can
   disagree with the index. The state is the only record of parsing progress.
-- **A repeated chain has no parse.** A chain whose bytes a newer chain of its
-  input begins with has no parse of its own, and a chain that begins like a
-  newer one holds rows only for the records the newer one lacks
-  ([parses](archive.md#parses)).
-- **Readers see a parse appear whole.** The first parse of a chain and the
-  replacement of a parse under a new parser version each commit in one
-  transaction; a chain that grows commits record by record, each record whole
-  and together with the length it advances. A session is never shown half
-  through one parse and half through its replacement.
+- **Repeating bytes alone does not retire a parse.** A newer chain of
+  the same input must cover the earlier chain's contributions and source
+  evidence before its parse can be omitted. A record can end differently
+  at the end of an input. Later records can amend earlier messages.
+  See [parses](archive.md#parses).
+- **Readers see committed prefixes.** A first parse can publish in parts.
+  Each part commits whole records together with its checkpoint. A replacement
+  publishes all its parts in one transaction. Readers cannot see claims
+  from a partially replaced parse.
 - **Appends and replacements follow the same dependencies.** A replacement
   compares messages and events against the chain's own saved statements
   and withdraws keys missing after its last part. A changed claim reaches
@@ -664,23 +664,19 @@ smallest CPU quota in that group or its ancestors.
 
 ### Index commits
 
-The index writer keeps one transaction of `index.db` open across the work it
-takes: a batch. Each group of parsed rows, each summary write and each
-settled search entry is a unit inside it, undone alone when it fails, so one
-refused input costs only itself. The first parse can roll back its whole
-empty transaction. Later units use savepoints to preserve earlier writes.
-A single live append can be a batch of one group. Catch-up and construction
-of a private replacement use the same bounded batches.
+A batch shares one `index.db` transaction across independent units.
+Each atomic group of parsed rows, summary write or search settlement owns
+its admission. The first unit can roll back the empty transaction. Later
+units use savepoints to preserve earlier writes. A refusal belongs to its
+unit. Queue neighbours never need to run again to identify the refusal.
 
-Each unit writes its statements, checks overlapping sparse views and
-withdraws missing claims inside its savepoint. A sparse view must agree
-with the other statements of its version even after their blocks form a
-complete message. Every message or event statement has one row with the
-names, coordinates and content its chain supplied. The writer can display
-an uncontested message immediately. It can also replace or withdraw a
-statement while a projection still names it inside the transaction. Later
-units read the current statements directly. They need no record of previous
-withdrawals.
+Each parse unit writes its statements, checks overlapping sparse views
+and withdraws missing claims before admission. Sparse views of a version
+must agree even when their union already covers every block. Later units
+read the current statements directly. A projection can still name a
+withdrawn statement inside the transaction. At publication, even a source
+that has never won an event election must resolve its displayed ID against
+the final aliases. Both old and new destinations participate in election.
 
 Only successful units contribute changed names and the earliest affected
 positions to the batch. Before commit the writer resolves the final aliases,
@@ -695,15 +691,15 @@ of it at once. A reader never sees part of a group, and never rows without
 the session rows composed from them. Summaries and search entries are
 computed from committed rows, so they follow a batch by one commit.
 
-**When a batch commits.** At once, when somebody waits to read what it
-holds: a live capture, a write a caller waits on, a flush, a read that waits
-for the index to follow the archive or for a session's summary, a stop. As
-soon as the writer has taken everything that was waiting, when a sender
-waits for the commit before sending more (an export hands over a delivery
-after the one before it committed, a database capture its next batch, a
-parser its next part after releasing the names it kept between parts), or
-when a group brought no rows and is answered once the index has followed the
-archive commit that stored it. Otherwise, during catch-up, when the last parse
+**When a batch commits.** A live capture, foreground completion or failure
+of an import, flush, waiting reader or stop requests immediate publication.
+An intermediate part of an immutable import can proceed on its admission
+receipt in the open batch. Export deliveries require a durable cursor before
+the next delivery. When a sender needs a commit to proceed, the writer
+finishes the work already waiting and publishes. An empty group still waits
+for the index to follow its archive commit.
+
+During catch-up the writer also commits when the last parse
 for this index returns and dispatch has no more ready work, when no group
 has come for 250 ms, or when the batch covers 200,000 rows, 512 MB of
 input, 20 seconds, or the rows that
