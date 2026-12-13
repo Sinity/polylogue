@@ -145,7 +145,7 @@ pub(crate) fn detach(conn: &Connection) -> Result<()> {
 /// Gives the index `conn` has open (writable, with no transaction open) a
 /// new empty full-text set in place of one that is missing or does not
 /// match it, and queues the `search` group's recompute, which fills the new
-/// set (layout/OPEN.md step 6): the index's other groups keep serving. The
+/// set (docs/architecture.md, The index file): the index's other groups keep serving. The
 /// old set is removed by the next [`sweep`]. Attaches the new files.
 pub(crate) fn replace(conn: &Connection) -> Result<()> {
     detach(conn)?;

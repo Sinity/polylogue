@@ -1,4 +1,4 @@
-//! The search threads (layout/WRITE-PATH.md step 3): one per full-text file
+//! The search threads (docs/search.md, Index maintenance): one per full-text file
 //! ([`crate::search::files::FILES`]). Shortly after rows commit, each reads
 //! the queued changes to its file's entries (`search_pending`) on its own
 //! read connection of the index, folds their text, and writes them into its

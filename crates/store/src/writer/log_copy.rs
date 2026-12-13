@@ -21,6 +21,14 @@
 //! once the log holds [`crate::archive::LOG_LIMIT_BYTES`], and then at most
 //! [`crate::archive::LOG_RESTART_WAIT`] per copy: a reader that lasts longer
 //! leaves the log growing until it ends.
+//! The copy starts after a commit leaves the log at 64 MiB or more. From
+//! 1 GiB the writer keeps holding back unwaited work and copies again until
+//! the log is truncated, so it stays under 1 GiB plus one batch; after a
+//! minute it goes on and logs why. The writer counts copies a reader cut
+//! short, truncations a reader refused, the largest log a batch left and the
+//! time it held work back. Each full-text file's thread copies and
+//! truncates its own log with the same wait, holding back only its own
+//! work.
 
 use super::{IndexWriterMessage, WriterQueue};
 use crate::Result;

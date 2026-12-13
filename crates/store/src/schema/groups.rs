@@ -173,7 +173,7 @@ pub(crate) fn prepared(conn: &Connection) -> Result<bool> {
 }
 
 /// Brings an existing index's groups to this build's, in one transaction
-/// (layout/OPEN.md step 7). Never changes the base group.
+/// (docs/architecture.md, The index file). Never changes the base group.
 ///
 /// A recreated group's tables are dropped with foreign keys as the
 /// connection has them: no table outside `parse` is named by a foreign key,

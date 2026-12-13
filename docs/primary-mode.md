@@ -16,7 +16,7 @@ Sinex's words used on this page, each with its meaning in Sinex's docs:
 
 ## The rule
 
-**In both modes the archive is the durable account of what this Polylogue captured and what its users authored, and the index follows the archive** ([architecture.md](architecture.md#pipeline)). In primary mode the archive converges with Sinex: everything in it is shipped to Sinex, everything Sinex decides is applied to it, and it can be rebuilt from Sinex.
+**In both modes the archive is the lasting record of what this Polylogue captured and what its users authored, and the index follows the archive** ([architecture.md](architecture.md#pipeline)). In primary mode the archive converges with Sinex: everything in it is shipped to Sinex, everything Sinex decides is applied to it, and it can be rebuilt from Sinex.
 
 Primary mode adds three parts beside the archive. Each moves data one way, and none of them is on the path between a captured byte and a row a reader sees.
 
@@ -31,7 +31,7 @@ Primary mode adds three parts beside the archive. Each moves data one way, and n
 
 ## Bytes
 
-- **Captured bytes are durable on this host before capture goes on.** They are written and synced to a holding directory, and the archive rows that cite them commit as in standalone. Capture never waits for Sinex: a tool may delete its file while Sinex is down.
+- **Captured bytes are synced to disk on this host before capture goes on.** They are written and synced to a holding directory, and the archive rows that cite them commit as in standalone. Capture never waits for Sinex: a tool may delete its file while Sinex is down.
 - **Then they are handed over.** Each input revision is sent to Sinex as one material, its blobs as the material's ordered chunks. Once Sinex has acknowledged it, the archive names Sinex as the place of that blob and the held file is removed. From then on the bytes exist once, in Sinex's store.
 - **Bytes are opened wherever they are**: from the holding directory until they are handed over, from Sinex afterwards, by material ID and byte range, in pages, under Polylogue's own grant. Another host's bytes, and the bytes of an export staged in Sinex and handed to Polylogue by reference, are read the same way. Nothing above the two byte operations knows which place answered.
 - **The same bytes, cut the same way.** Blobs and their hashes are those of standalone ([archive.md](archive.md#stored-inputs)), so an input is the same input in both modes and material digests remove repeated bytes.

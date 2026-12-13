@@ -16,6 +16,41 @@
 //! archive commits alone (chain progress of stored chains, alternate text)
 //! is applied here from what the archive writer hands over with each commit,
 //! up to the position kept in the index's `meta` as `archive_position`.
+//!
+//! **Batches.** One `index.db` transaction holds a batch of independent
+//! units: each group of parsed rows, summary write or search update. The
+//! first unit can roll back the empty transaction; later units run inside
+//! savepoints, so a refused unit rolls back alone and its neighbours in the
+//! queue never run again to find out which one failed. Each parse unit
+//! writes its statements, checks that the partial parses of one version
+//! agree, and withdraws statements missing from its last part before it is
+//! accepted. Only accepted units contribute changed names and earliest
+//! affected positions. Before commit the writer resolves the final aliases,
+//! adds dependent keys and whole sessions, composes each affected message
+//! once from the current statements, finishes each affected session once
+//! and marks its summaries pending. Nothing crosses the commit on behalf of
+//! a later batch.
+//!
+//! **When a batch commits.** At once for a live capture, the foreground
+//! completion or failure of an import, a flush, a waiting reader or a stop.
+//! During catch-up also when the last parse for this index returns with no
+//! ready work left, after 250 ms with no new group, or when the batch
+//! covers 200,000 rows, 512 MB of input, 20 seconds, or the rows that at the
+//! previous batch's pages per row would write 256 MiB of log: a commit
+//! writes every page the batch changed, so without that bound a batch's log
+//! grows to the writer's page cache. A part waiting for memory ends no
+//! batch. Export deliveries commit before the next delivery starts.
+//!
+//! **Attached archive files.** The connection has `inputs.db` and
+//! `authored.db` attached, and a transaction that reads an attached file
+//! keeps the state it first saw. So nothing reads them inside a batch: what
+//! a group needs from `inputs.db` is read on a separate connection, and the
+//! index takes in archive commits between batches.
+//!
+//! **Failure.** A batch that fails to commit is rolled back whole; its
+//! waiting callers are told and nothing it wrote is remembered. Its inputs
+//! stay pending by their chains' parse positions, which commit with the
+//! rows they describe.
 
 use crate::ConnExt as _;
 use crate::OptionExt as _;
