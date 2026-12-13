@@ -1391,6 +1391,7 @@ fn answer(
             })
         }));
     }
+    let mut moved_note = None;
     let (
         PageRows {
             mut rows,
@@ -1449,6 +1450,7 @@ fn answer(
         )
     } else {
         let mut page = read_page(reader, program, place, paging)?;
+        moved_note = moved_before(reader, program, place, paging, read_position.index)?;
         polylogue_store::read::limit::ReadLimit::set_stage("attached rows");
         let hits = enrich(reader, program, &mut page.rows)?;
         let references = if matches!(program.row_kind, RowKind::UnitRows { .. }) {
@@ -1497,7 +1499,8 @@ fn answer(
             )),
         })
         .collect::<Result<_, _>>()?;
-    let notes = program.notes.clone();
+    let mut notes = program.notes.clone();
+    notes.extend(moved_note);
     let unknown = std::collections::BTreeMap::new();
     let outcome = if !program.incomplete.is_empty() {
         Outcome::Incomplete
@@ -1543,6 +1546,60 @@ fn answer(
         outcome,
         notes: answer_notes,
     })
+}
+
+/// A page read on from a cursor after the archive changed says so. Keys
+/// continue the listing, so no row whose order values stayed is skipped or
+/// repeated; a row whose values changed may have moved before the cursor,
+/// where reading on cannot show it. A session listing names those rows:
+/// the sessions that changed since the first page and now sort before it.
+fn moved_before(
+    reader: &Reader<'_>,
+    program: &Program,
+    place: &page::Place,
+    paging: &page::Paging<'_>,
+    index: u64,
+) -> Result<Option<String>, Failure> {
+    let Some(position) = place.position.as_deref().filter(|_| !place.before) else {
+        return Ok(None);
+    };
+    let first = paging
+        .context
+        .read_positions
+        .get("index")
+        .and_then(|index| index.parse::<i64>().ok())
+        .ok_or_else(|| Failure::internal("a cursor names no index position"))?;
+    if u64::try_from(first).is_ok_and(|first| first >= index) {
+        return Ok(None);
+    }
+    let changed = "the archive changed since the first page";
+    Ok(Some(
+        match reader.moved_before(program, position, first)? {
+            None => format!(
+                "{changed}; a row whose order values changed since may have moved before this page, \
+             where reading on does not show it"
+            ),
+            Some(moved) if moved.is_empty() => return Ok(None),
+            Some(moved) => {
+                let ids: Vec<&str> = moved
+                    .iter()
+                    .filter_map(|row| row.get("id").and_then(Value::as_str))
+                    .collect();
+                format!(
+                    "{changed}; {} {} changed since and now sort before this page, \
+                 where reading on does not show {}: {}",
+                    ids.len(),
+                    if ids.len() == 1 {
+                        "session"
+                    } else {
+                        "sessions"
+                    },
+                    if ids.len() == 1 { "it" } else { "them" },
+                    ids.join(", ")
+                )
+            }
+        },
+    ))
 }
 
 /// One page of rows with its place in the listing and the cursors of the

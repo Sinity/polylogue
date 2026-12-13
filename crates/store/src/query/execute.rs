@@ -230,6 +230,63 @@ impl Reader<'_> {
         })
     }
 
+    /// The rows of a session listing that sort before `before` and whose
+    /// sessions changed after index commit `since`: a continuation read on
+    /// from `before` cannot show them, because their order values may have
+    /// moved them there after the first page. A logical row counts when any
+    /// of its member sessions changed. `None` when the rows are not sessions
+    /// of the listing's own unit, whose change is not recorded per row.
+    pub fn moved_before(
+        &self,
+        program: &Program,
+        before: &[Value],
+        since: i64,
+    ) -> Result<Option<Vec<Value>>, StoreError> {
+        if program.unit != polylogue_query::ast::Unit::Sessions
+            || !matches!(program.row_kind, super::RowKind::UnitRows { .. })
+        {
+            return Ok(None);
+        }
+        self.validate_selection(program)?;
+        self.with_clock(&program.clock, || {
+            crate::read::limit::ReadLimit::set_stage("moved rows");
+            let changed: std::collections::BTreeSet<String> = {
+                let conn = self.conn()?;
+                let mut statement = conn.prepare_cached(&format!(
+                    "SELECT s.id, {root} FROM session s \
+                     WHERE s.commit_number > ?1 OR s.live_commit_number > ?1 \
+                     OR s.summary_commit_number > ?1",
+                    root = super::fields::logical_root_id("s"),
+                ))?;
+                let rows = statement.query_map([since], |row| {
+                    Ok([row.get::<_, String>(0)?, row.get::<_, String>(1)?])
+                })?;
+                let mut changed = std::collections::BTreeSet::new();
+                for row in rows {
+                    changed.extend(row?);
+                }
+                changed
+            };
+            let mut moved = Vec::new();
+            if changed.is_empty() {
+                return Ok(Some(moved));
+            }
+            self.visit_page(program, Some(before), None, true, -1, |row| {
+                if row
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| changed.contains(id))
+                {
+                    moved.push(row);
+                }
+                Ok::<_, StoreError>(std::ops::ControlFlow::Continue(()))
+            })?;
+            // Read nearest first; list them in the listing's order.
+            moved.reverse();
+            Ok(Some(moved))
+        })
+    }
+
     /// Reuse the exact count for the same query and source revisions.
     /// Called after all page presentation, under the request's original bound.
     pub fn query_count(&self, program: &Program) -> Result<Option<(u64, u64)>, StoreError> {

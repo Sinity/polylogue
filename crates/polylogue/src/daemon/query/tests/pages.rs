@@ -621,6 +621,65 @@ fn rows_written_between_pages_continue_after_the_last_row_shown() {
     }
 }
 
+/// A session that sorts after the last row shown and changes between pages
+/// moves before the cursor: reading on cannot show it, so the next page
+/// says the archive changed and names it. Every session whose order
+/// values stayed is still shown exactly once, and a page read on while
+/// nothing changed carries no such note.
+#[test]
+fn a_session_moved_before_the_cursor_is_named_on_the_next_page() {
+    let text = "sessions where kind:*";
+    let note = |page: &Value| -> Option<String> {
+        page["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|note| note.starts_with("the archive changed since the first page"))
+            .map(str::to_owned)
+    };
+    let mut w = morrow();
+    let before = row_ids(&q(&w, text));
+    assert!(before.len() > 3, "{before:?}");
+    let first = next_page(&w, text, 1, None);
+    let cursor = first["next"].as_str().unwrap().to_owned();
+    assert_eq!(note(&next_page(&w, text, 1, Some(&cursor))), None);
+    // The oldest session gains the newest message.
+    let moved = before.last().unwrap().clone();
+    w.write_session(
+        session_with(&moved, SessionKind::Main, None, None, at(-30, 9)),
+        vec![msg(
+            &moved,
+            &format!("{moved}-late"),
+            Role::User,
+            "late",
+            at(30, 9),
+        )],
+    );
+    assert_eq!(row_ids(&q(&w, text)).first(), Some(&moved));
+    let mut shown = row_ids(&first);
+    let mut cursor = Some(cursor);
+    let mut notes = vec![];
+    while let Some(after) = cursor {
+        let page = next_page(&w, text, 1, Some(&after));
+        shown.extend(row_ids(&page));
+        notes.extend(note(&page));
+        cursor = page["next"].as_str().map(str::to_owned);
+    }
+    assert!(!shown.contains(&moved), "{shown:?}");
+    for id in before.iter().filter(|id| **id != moved) {
+        assert_eq!(
+            shown.iter().filter(|s| *s == id).count(),
+            1,
+            "{id}: {shown:?}"
+        );
+    }
+    assert!(!notes.is_empty());
+    for note in &notes {
+        assert!(note.ends_with(&format!(": {moved}")), "{note}");
+    }
+}
+
 /// Pages of a query with relative times, each requested a little later
 /// and across midnight, concatenate to the answer at the first page's
 /// time: the cursor carries the time the first page resolved.
