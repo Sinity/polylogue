@@ -503,7 +503,7 @@ fn unavailable_dependencies_keep_the_annotation_pending() {
                 },
                 reference: "session:synthetic".into(),
                 observed: now,
-                start: now,
+                start: Some(now),
                 end: None,
                 origin: Origin::Source,
                 evidence: json!({"observed":now}),
