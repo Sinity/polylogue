@@ -206,7 +206,7 @@ impl<'a> Compiler<'a> {
             .min();
         let empty_window = latest_since
             .zip(earliest_until)
-            .is_some_and(|(since, until)| time::ceil_ms(since) >= time::ceil_ms(until));
+            .filter(|(since, until)| time::ceil_ms(*since) >= time::ceil_ms(*until));
         let mut since = None;
         let mut until = None;
         let mut parts = vec![];
@@ -237,8 +237,18 @@ impl<'a> Compiler<'a> {
                 parts.push(self.lower(x, scope, cx)?);
             }
         }
-        if empty_window {
-            parts.push("0".into());
+        // False for a known time, unknown for a row without one.
+        if let Some((since, until)) = empty_window
+            && let Some(stored) = fields::time_window(scope.unit, true, &scope.a)
+        {
+            parts.push(self.time_test(
+                &stored,
+                time::TimePredicate::Overlap {
+                    since: Some(since),
+                    until: Some(until),
+                },
+                cx.requires_match(),
+            ));
         }
         if let Some(stored) = time_bounds.filter(|_| combine_bounds) {
             parts.push(self.time_test(
