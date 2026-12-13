@@ -149,28 +149,26 @@ impl CompositionWork<'_, '_> {
         for mut found in by_coordinates.into_values() {
             self.facts
                 .keep_newest_chains(self.context.tx, &mut found, |r| (r.input_pk, r.chain))?;
-            found.sort_by(|a, b| (&a.input, a.chain).cmp(&(&b.input, b.chain)));
-            let Some(winner) = compose::value(
-                &found
-                    .iter()
-                    .map(|r| (r.route, r.hash.as_slice(), r.input.as_str()))
-                    .collect::<Vec<_>>(),
-            ) else {
+            let Some((winner, _)) = found
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, r)| (compose::value_order(r.route, &r.hash, &r.input), r.chain))
+            else {
                 continue;
             };
-            let mut link = found[winner].link.clone();
-            for other in &found {
-                link = parses::merge_link(link, other.link.clone());
-            }
+            let source = found.swap_remove(winner);
+            let link = found.into_iter().fold(source.link, |link, other| {
+                parses::merge_link(link, other.link)
+            });
             statements.push((
-                (found[winner].input.clone(), found[winner].chain),
+                (source.input, source.chain),
                 crate::lineage::LinkStatement {
                     branch_point: link.branch_point.as_ref().map(ToString::to_string),
                     spawning_call: link.call_id.clone(),
                     copies_prefix: link.copies_prefix,
                     evidence: link.evidence.clone(),
-                    source_chain: found[winner].chain,
-                    input_pk: found[winner].input_pk,
+                    source_chain: source.chain,
+                    input_pk: source.input_pk,
                 },
             ));
         }

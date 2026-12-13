@@ -66,7 +66,7 @@ fn writer_measurement_counts_deferred_writes_at_the_outer_commit() {
 #[test]
 fn writer_measurement_counts_rolled_back_units_as_work() {
     let w = test_archive();
-    let group = ["first", "second"]
+    let group = ["first", "refused", "second"]
         .into_iter()
         .map(|input| {
             let batch = reading(input);
@@ -76,18 +76,29 @@ fn writer_measurement_counts_rolled_back_units_as_work() {
         .collect();
     let before = record();
 
-    // The failed unit wrote claims inside its savepoint. Only the
-    // successful retries can reach projection at the outer commit.
-    crate::fault::arm("write.index_commit", "", crate::fault::Action::Fail, 0, 1);
+    // The middle unit wrote claims before its savepoint rolled back.
+    // Both neighbours reach projection together at the outer commit.
+    crate::fault::arm("write.index_commit", "", crate::fault::Action::Fail, 1, 1);
     let answers = w.writer.store_group(group).unwrap();
     let report = w.writer.flush_rows().unwrap();
     crate::fault::clear();
 
-    assert!(answers.into_iter().all(|answer| answer.is_ok()));
+    assert!(
+        matches!(answers.as_slice(), [Ok(_), Err(_), Ok(_)]),
+        "{answers:?}"
+    );
+    assert!(
+        answers[1]
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("write.index_commit")
+    );
     assert!(report.errors.is_empty(), "{report:?}");
     assert_eq!(report.messages, 2);
     let after = record();
     assert_eq!(after.units - before.units, 3);
+    assert_eq!(after.batches - before.batches, 1);
     assert_eq!(after.inserted_messages - before.inserted_messages, 2);
     assert_eq!(after.composed_messages - before.composed_messages, 0);
     assert_eq!(after.messages - before.messages, 2);
@@ -264,12 +275,19 @@ fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
     }
     assert_eq!(after.messages - before.messages, WIDTH * decisions);
     assert_eq!(composed, WIDTH * decisions - shown);
-    assert_eq!(
-        after.message_reads.full_values - before.message_reads.full_values,
-        WIDTH * decisions
-    );
-    // Event discovery and election each traverse the affected claims.
-    assert_eq!(events, 2 * candidates);
+    let decoded = after.message_reads.full_values - before.message_reads.full_values;
+    let prepared = after.message_reads.prepared_values - before.message_reads.prepared_values;
+    assert_eq!(decoded + prepared, WIDTH * decisions);
+    // A distinct later version may lose to an earlier publication. Equal
+    // statements share the exact stored piece, whichever input wins credit.
+    if distinct {
+        assert!(prepared >= WIDTH);
+    } else {
+        assert_eq!(decoded, 0);
+    }
+    assert!((1..=32 * 1024 * 1024).contains(&after.message_reads.peak_prepared_charge));
+    // Only election needs the statements. Discovery needs session names.
+    assert_eq!(events, candidates);
     let pool = writer.read_pool(1, 8 << 20).unwrap();
     let reader = pool.reader().unwrap();
     let conn = reader.conn().unwrap();
@@ -376,7 +394,7 @@ fn overlapping_writer_cost() {
         });
         let after = record();
         eprintln!(
-            "stride={stride:?} reverse={reverse} window={window} peak_bytes={peak} batches={} composed={} statement_reads={} sql_statements={} steps={} parse_steps={} pages={} parse={:?} compose={:?} full_values={}",
+            "stride={stride:?} reverse={reverse} window={window} peak_bytes={peak} batches={} composed={} statement_reads={} sql_statements={} steps={} parse_steps={} pages={} parse={:?} compose={:?} full_values={} prepared_values={} peak_prepared_charge={}",
             after.batches - before.batches,
             after.composed_messages - before.composed_messages,
             record::MESSAGE_READS.load(Relaxed) - reads,
@@ -387,6 +405,8 @@ fn overlapping_writer_cost() {
             after.parse_rows - before.parse_rows,
             after.compose - before.compose,
             after.message_reads.full_values - before.message_reads.full_values,
+            after.message_reads.prepared_values - before.message_reads.prepared_values,
+            after.message_reads.peak_prepared_charge,
         );
         let shown = if stride.is_none() {
             WIDTH * INPUTS

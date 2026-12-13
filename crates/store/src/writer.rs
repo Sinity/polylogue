@@ -276,10 +276,8 @@ const ROWS_PER_TRANSACTION: usize = 50_000;
 /// it touched.
 const QUEUE: usize = 256;
 
-/// Input bytes a transaction covers before committing. A batch's bytes
-/// stay counted against the parse pool's limit until its transaction
-/// commits ([`InFlight`]); committing well before that limit lets the pool
-/// keep parsing while the writer commits, instead of the two alternating.
+/// Input bytes taken from the queue per turn. The writer releases each
+/// unit's payload charge ([`InFlight`]) as it goes.
 const BYTES_PER_TRANSACTION: u64 = 128 << 20;
 
 /// What the writer's open batch covers before it commits: rows of parsed
@@ -586,7 +584,6 @@ impl IndexWriter {
             log_hold_spent: false,
             copies_short: None,
             copies_short_logged: None,
-            lost: (0, None),
             follow,
             archive_behind: false,
             published: Arc::clone(&queue.published),
@@ -1000,8 +997,6 @@ struct IndexWriterThread {
     /// that was last logged.
     copies_short: Option<std::time::Instant>,
     copies_short_logged: Option<std::time::Instant>,
-    /// Batches lost without a commit, and why the last one was.
-    lost: (u64, Option<polylogue_model::Failure>),
 }
 
 /// What becomes true for others once the index commits, done at once after
@@ -1049,13 +1044,12 @@ type Owed = Box<dyn FnOnce(Option<&StoreError>) + Send>;
 /// each as a unit of its own inside it ([`crate::unit::Unit`]).
 struct OpenBatch {
     publisher: batch::Publisher,
-    /// Successful units contribute keys, never prepared parts or decoded values.
+    /// Present once the first parse hands over its transaction. Successful
+    /// units contribute keys, never prepared parts or decoded values.
     pending: Option<rows::Pending>,
     /// Replay can be interrupted unless the batch also carries a live write
     /// or a diagnosis which must survive cancellation.
     cancellable: bool,
-    /// Only the first parse in the group that opened this transaction can undo it whole.
-    first_parse: bool,
     /// Inputs whose parse positions become visible at the outer commit.
     parsed: Vec<crate::read::completeness::ParsedInputs>,
     /// Priority before this transaction, restored if its units roll back.
@@ -1077,6 +1071,32 @@ struct OpenBatch {
 }
 
 impl OpenBatch {
+    fn new(
+        progress: Arc<WriterPublication>,
+        foreground_before: HashSet<i64>,
+        started: std::time::Instant,
+    ) -> Self {
+        Self {
+            publisher: batch::Publisher {
+                receipt: Receipt::default(),
+                progress,
+            },
+            pending: None,
+            cancellable: true,
+            parsed: Vec::new(),
+            foreground_before,
+            started,
+            written: started,
+            rows: 0,
+            bytes: 0,
+            held: false,
+            waited_for: false,
+            continues: false,
+            after: AfterCommit::default(),
+            owed: Vec::new(),
+        }
+    }
+
     /// Whether it covers enough to commit, with each of its rows expected
     /// to write `log_per_row` bytes of log.
     fn full(&self, log_per_row: f64) -> bool {
@@ -1101,34 +1121,6 @@ impl OpenBatch {
 }
 
 impl IndexWriterThread {
-    /// Opens the batch when none is open.
-    fn begin_batch(&mut self) -> Result<&mut OpenBatch> {
-        if self.batch.is_none() {
-            crate::unit::begin_on_main(&self.index)?;
-            self.batch = Some(OpenBatch {
-                publisher: batch::Publisher {
-                    receipt: Receipt::default(),
-                    progress: self.published.clone(),
-                },
-                pending: None,
-                cancellable: true,
-                first_parse: true,
-                parsed: Vec::new(),
-                foreground_before: self.foreground_summaries.clone(),
-                started: std::time::Instant::now(),
-                written: std::time::Instant::now(),
-                rows: 0,
-                bytes: 0,
-                held: false,
-                waited_for: false,
-                continues: false,
-                after: AfterCommit::default(),
-                owed: Vec::new(),
-            });
-        }
-        Ok(self.batch.as_mut().expect("opened above"))
-    }
-
     /// Commits the open batch, tells those who wait for it, and starts the
     /// index log over when it has grown.
     fn commit_batch(&mut self, ended: record::Ended) {
@@ -1166,6 +1158,10 @@ impl IndexWriterThread {
                     return;
                 }
             }
+        } else {
+            // Every scheduled replacement was refused or already applied.
+            debug_assert!(batch.owed.is_empty() && self.index.is_autocommit());
+            return;
         }
         let started = std::time::Instant::now();
         let committed = self.files.census.commit_parsing(&batch.parsed, || {
@@ -1234,8 +1230,7 @@ impl IndexWriterThread {
         }
         batch
             .publisher
-            .resolve(PublicationOutcome::RolledBack(failure.clone()));
-        self.lost = (self.lost.0 + 1, Some(failure));
+            .resolve(PublicationOutcome::RolledBack(failure));
         for owed in batch.owed {
             owed(Some(error));
         }
@@ -1246,7 +1241,7 @@ impl IndexWriterThread {
     /// the batch is then lost with it.
     fn after_failed_unit(&mut self, error: &StoreError) {
         if self.index.is_autocommit()
-            && let Some(batch) = self.batch.take()
+            && let Some(batch) = self.batch.take_if(|batch| batch.pending.is_some())
         {
             self.lose_batch(batch, error);
         }
@@ -1857,10 +1852,14 @@ impl IndexWriterThread {
                     }
                 }
             }
-            if replacements.len() > 1
-                && let Err(error) = self.begin_batch()
-            {
-                crate::log!(error, "writer: opening a replacement batch: {error}");
+            if replacements.len() > 1 {
+                // Plan one publication. The first replacement with actual
+                // writes starts its transaction, just like an append.
+                self.batch = Some(OpenBatch::new(
+                    self.published.clone(),
+                    self.foreground_summaries.clone(),
+                    std::time::Instant::now(),
+                ));
             }
             let replaced = !replacements.is_empty();
             for (input, chain, length, replacement, reply) in replacements.drain(..) {
@@ -1871,6 +1870,7 @@ impl IndexWriterThread {
                 });
                 if result.is_ok()
                     && let Some(batch) = &mut self.batch
+                    && batch.pending.is_some()
                 {
                     batch.rows += weight;
                     batch.bytes += length;
@@ -2293,101 +2293,12 @@ impl IndexWriterThread {
         }
     }
 
-    /// Writes a group in one transaction per database. If it fails, each
-    /// batch is retried alone, so one bad batch costs only itself.
+    /// Queue neighbours share publication, never admission. Release each
+    /// payload before answering its sender or taking the next unit.
     fn write_group(&mut self, group: Vec<capture::ParsedGroup>) {
         let _doing = crate::activity::doing("writing parsed rows");
-        if let Err(error) = self.begin_batch() {
-            // Every write below then fails on its own and is answered so.
-            crate::log!(error, "writer: opening an index batch: {error}");
-        }
-        let batches = || {
-            group.iter().flat_map(|parsed| {
-                parsed
-                    .batches
-                    .iter()
-                    .map(move |batch| (batch, parsed.waits != Waits::Reader, parsed.checkpoint()))
-            })
-        };
-        let replay = group.iter().all(|parsed| parsed.replay)
-            && batches().any(|(batch, _, _)| cancellable_catch_up(batch));
-        let mut together = if batches().count() > 1 {
-            self.write(batches(), replay).ok().map(Vec::into_iter)
-        } else {
-            None
-        };
-        let mut answers: Vec<Vec<Result<Option<ParseCommitted>>>> = Vec::with_capacity(group.len());
-        // The batches lost by the time each group was written.
-        let mut lost_at = Vec::with_capacity(group.len());
-        for parsed in &group {
-            if let Some(reports) = &mut together {
-                answers.push(
-                    parsed
-                        .batches
-                        .iter()
-                        .map(|_| Ok(reports.next().flatten()))
-                        .collect(),
-                );
-            } else if parsed.atomic || parsed.batches.len() == 1 {
-                let replay = parsed.replay && parsed.batches.iter().all(cancellable_catch_up);
-                let answer = self.write(
-                    parsed
-                        .batches
-                        .iter()
-                        .map(|batch| (batch, parsed.waits != Waits::Reader, parsed.checkpoint())),
-                    replay,
-                );
-                answers.push(match answer {
-                    Ok(reports) => reports.into_iter().map(Ok).collect(),
-                    Err(error) => {
-                        let mut answer: Vec<Result<Option<ParseCommitted>>> =
-                            (1..parsed.batches.len())
-                                .map(|_| Err(error.for_group_member()))
-                                .collect();
-                        answer.insert(0, Err(error));
-                        answer
-                    }
-                });
-            } else {
-                let answer = parsed
-                    .batches
-                    .iter()
-                    .map(|b| {
-                        self.write(
-                            std::iter::once((
-                                b,
-                                parsed.waits != Waits::Reader,
-                                parsed.checkpoint(),
-                            )),
-                            parsed.replay && cancellable_catch_up(b),
-                        )
-                        .map(|mut reports| reports.pop().flatten())
-                    })
-                    .collect();
-                answers.push(answer);
-            }
-            lost_at.push(self.lost.0);
-        }
-        if let Some(open) = &mut self.batch {
-            // An empty or already-applied group can return without writing.
-            // Other kinds of unit may enter the transaction after this group.
-            open.first_parse = false;
-        }
-        // A batch lost while these were written took the rows of those
-        // written before the loss with it, whatever their own answer was;
-        // those written after it committed on their own.
-        let lost_after = self.lost.0;
-        for ((parsed, mut answer), lost_then) in group.into_iter().zip(answers).zip(lost_at) {
-            if lost_then != lost_after
-                && let Some(lost) = &self.lost.1
-            {
-                for answer in &mut answer {
-                    if answer.is_ok() {
-                        *answer = Err(StoreError::Failed(lost.clone()));
-                    }
-                }
-            }
-            let batches = parsed.batches;
+        for mut parsed in group {
+            let batches = std::mem::take(&mut parsed.batches);
             let held = parsed.waits != Waits::Reader;
             let continues = parsed.waits == Waits::Sender;
             #[cfg(any(test, feature = "fixture"))]
@@ -2398,15 +2309,16 @@ impl IndexWriterThread {
             } else {
                 Vec::new()
             };
-            let (rows, bytes) = batches.iter().fold((0, 0), |(rows, bytes), b| {
-                (rows + weight(b), bytes + input_bytes(b))
-            });
-            // The rows are in the index transaction: the batches' memory
-            // charges are released here, and a reply observes that too.
-            drop(batches);
+            let mut answer = Vec::with_capacity(batches.len());
+            if parsed.atomic || batches.len() == 1 {
+                self.write(&batches, &parsed, &mut answer);
+                drop(batches);
+            } else {
+                for batch in batches {
+                    self.write(std::slice::from_ref(&batch), &parsed, &mut answer);
+                }
+            }
             if let Some(open) = &mut self.batch {
-                open.rows += rows;
-                open.bytes += bytes;
                 open.held |= held;
                 open.waited_for |= !held;
                 open.continues |= continues;
@@ -2483,35 +2395,60 @@ impl IndexWriterThread {
         }
     }
 
-    /// Writes batches in one transaction; returns, per batch, the parse it
-    /// committed (none for a batch whose steps were all applied before).
-    fn write<'a>(
+    /// Admit one atomic unit. Earlier groups already have their receipt
+    /// or an answer waiting on the publisher. Only independent members of
+    /// this same reply can still need a rollback reported here.
+    fn write(
         &mut self,
-        batches: impl Iterator<Item = (&'a ParsedBatch, bool, Option<&'a ParseCheckpoint>)> + Clone,
-        replay: bool,
-    ) -> Result<Vec<Option<ParseCommitted>>> {
-        let cancellable = replay && batches.clone().all(|(b, _, _)| cancellable_catch_up(b));
-        let result = if replay {
-            self.until_stopped(|inner| inner.write_uninterrupted(batches))?
-                .ok_or(StoreError::Stopped)
-        } else {
-            self.write_uninterrupted(batches)
+        batches: &[ParsedBatch],
+        parsed: &capture::ParsedGroup,
+        answers: &mut Vec<Result<Option<ParseCommitted>>>,
+    ) {
+        let start = answers.len();
+        let had_batch = self.batch.is_some();
+        let replay = parsed.replay && batches.iter().all(cancellable_catch_up);
+        let mut write = |writer: &mut Self| {
+            writer.write_uninterrupted(
+                batches,
+                parsed.waits != Waits::Reader,
+                parsed.checkpoint(),
+                answers,
+            )
         };
-        if result.is_ok()
-            && let Some(open) = &mut self.batch
-        {
-            open.cancellable &= cancellable;
+        let result = if replay {
+            self.until_stopped(write)
+                .and_then(|done| done.ok_or(StoreError::Stopped))
+        } else {
+            write(self)
+        };
+        match result {
+            Ok(()) => {
+                if let Some(open) = &mut self.batch {
+                    open.cancellable &= replay;
+                }
+            }
+            Err(error) => {
+                answers.truncate(start);
+                if had_batch && self.batch.is_none() {
+                    for answer in answers.iter_mut().filter(|answer| answer.is_ok()) {
+                        *answer = Err(error.for_group_member());
+                    }
+                }
+                answers.extend((1..batches.len()).map(|_| Err(error.for_group_member())));
+                answers.insert(start, Err(error));
+            }
         }
-        result
     }
 
-    fn write_uninterrupted<'a>(
+    fn write_uninterrupted(
         &mut self,
-        batches: impl Iterator<Item = (&'a ParsedBatch, bool, Option<&'a ParseCheckpoint>)> + Clone,
-    ) -> Result<Vec<Option<ParseCommitted>>> {
-        let settling = Settling::of(batches.clone().map(|(b, held, _)| (b, held)));
-        let mut chains = Vec::new();
-        for (b, _, checkpoint) in batches.clone() {
+        batches: &[ParsedBatch],
+        held: bool,
+        checkpoint: Option<&ParseCheckpoint>,
+        answers: &mut Vec<Result<Option<ParseCommitted>>>,
+    ) -> Result<()> {
+        let mut chains = Vec::with_capacity(batches.len());
+        for b in batches {
             if crate::container_members::container_of(&b.source).is_some() {
                 return Err(StoreError::Invalid(
                     "a container member is stored with its container's group".into(),
@@ -2539,11 +2476,7 @@ impl IndexWriterThread {
             }
             chains.push(stored_parse_chain(&self.archive_reads, &b.source)?);
         }
-        let indexed = batches
-            .clone()
-            .map(|(batch, _, _)| batch)
-            .collect::<Vec<_>>();
-        let steps = indexed
+        let steps = batches
             .iter()
             .zip(&chains)
             .flat_map(|(b, chain)| b.parts.iter().map(move |step| (b, *chain, step)));
@@ -2557,19 +2490,18 @@ impl IndexWriterThread {
             }
         }
         if has_step && all_applied {
-            for (_, _, checkpoint) in batches {
-                if let Some(checkpoint) = checkpoint {
-                    checkpoint.check_state(&self.index)?;
-                    checkpoint.check_source(&self.archive_reads)?;
-                }
+            if let Some(checkpoint) = checkpoint {
+                checkpoint.check_state(&self.index)?;
+                checkpoint.check_source(&self.archive_reads)?;
             }
-            return Ok(indexed.iter().map(|_| None).collect());
+            answers.extend(batches.iter().map(|_| Ok(None)));
+            return Ok(());
         }
-        let inputs: Vec<&str> = indexed.iter().map(|b| b.source.input.id.as_str()).collect();
-        let mut reports = Vec::with_capacity(indexed.len());
+        let inputs: Vec<&str> = batches.iter().map(|b| b.source.input.id.as_str()).collect();
+        let settling = Settling::of(batches.iter().map(|b| (b, held)));
         let messages =
             self.commit_parse_rows(&inputs, None, settling, |tx, archive, changes, touched| {
-                for ((b, _, checkpoint), chain) in batches.zip(&chains) {
+                for (b, chain) in batches.iter().zip(&chains) {
                     if let Some(checkpoint) = checkpoint {
                         checkpoint.check_source(archive)?;
                         // An earlier member of this same savepoint can
@@ -2607,23 +2539,25 @@ impl IndexWriterThread {
                     if let (Some(checkpoint), Some(report)) = (checkpoint, &mut report) {
                         report.incarnation = checkpoint.stamp(tx)?;
                     }
-                    reports.push(report);
+                    answers.push(Ok(report));
                 }
                 Ok(())
             })?;
-        if let Some(batch) = &mut self.batch {
-            batch.after.parse_batches += indexed.len() as u64;
-            batch.after.messages += messages;
-        } else {
-            self.report.batches += indexed.len() as u64;
-            self.report.messages += messages;
+        let batch = self
+            .batch
+            .as_mut()
+            .expect("admitted parse has an open batch");
+        for admitted in batches {
+            batch.rows += weight(admitted);
+            batch.bytes += input_bytes(admitted);
         }
-        Ok(reports)
+        batch.after.parse_batches += batches.len() as u64;
+        batch.after.messages += messages;
+        Ok(())
     }
 
     /// Whether `step` is an export delivery the index has already applied
-    /// ([`crate::wire_shapes::admit`]): a group of such steps changes
-    /// nothing and opens no transaction.
+    /// ([`crate::wire_shapes::admit`]). A unit of such steps needs no write.
     fn export_applied(
         &self,
         input: &str,
@@ -2651,12 +2585,7 @@ impl IndexWriterThread {
             &mut parses::ChangedNames,
         ) -> Result<()>,
     ) -> Result<u64> {
-        let first = self
-            .batch
-            .as_mut()
-            .is_some_and(|open| std::mem::take(&mut open.first_parse));
-        let written = self.write_parse_rows(first, inputs, reparsed, settling, write);
-        match written {
+        match self.write_parse_rows(inputs, reparsed, settling, write) {
             Ok((messages, commit_time)) => {
                 self.after_commit(AfterCommit {
                     content: true,
@@ -2668,19 +2597,7 @@ impl IndexWriterThread {
                 Ok(messages)
             }
             Err(error) => {
-                if first {
-                    // The first unit rolled back the whole empty batch. Restore its
-                    // transaction so the normal per-input retry can use it.
-                    if self.index.is_autocommit() {
-                        if let Err(reopen) = crate::unit::begin_on_main(&self.index) {
-                            self.after_failed_unit(&reopen);
-                        }
-                    } else if let Some(batch) = self.batch.take() {
-                        self.lose_batch(batch, &error);
-                    }
-                } else {
-                    self.after_failed_unit(&error);
-                }
+                self.after_failed_unit(&error);
                 Err(error)
             }
         }
@@ -2689,7 +2606,6 @@ impl IndexWriterThread {
     /// Writes one unit and returns its message row changes and commit time.
     fn write_parse_rows(
         &mut self,
-        first: bool,
         inputs: &[&str],
         reparsed: Option<&str>,
         settling: Settling,
@@ -2702,11 +2618,8 @@ impl IndexWriterThread {
     ) -> Result<(u64, std::time::Duration)> {
         let scope = self.location.scope_token().ok();
         let mut meter = record::WorkMeter::parse(&self.index);
-        let tx = if first {
-            crate::unit::Unit::in_empty_batch(&self.index)
-        } else {
-            crate::unit::Unit::begin(&self.index)?
-        };
+        let started = std::time::Instant::now();
+        let tx = crate::unit::Unit::begin(&self.index)?;
         crate::fault::check("write.catch_up_rows", "")?;
         // The next unit in this batch may already depend on a newer commit.
         // Keep the source pinned only for this unit, even on rollback.
@@ -2735,8 +2648,15 @@ impl IndexWriterThread {
             through: counter,
             inputs: inputs.iter().map(|&input| input.to_owned()).collect(),
         });
-        let commit_time = if let Some(batch) = &mut self.batch {
-            tx.commit()?;
+        let commit_time = if reparsed.is_none() || self.batch.is_some() {
+            tx.admit()?;
+            let batch = self.batch.get_or_insert_with(|| {
+                OpenBatch::new(
+                    self.published.clone(),
+                    self.foreground_summaries.clone(),
+                    started,
+                )
+            });
             if let Some(pending) = &mut batch.pending {
                 pending.merge(unit);
             } else {

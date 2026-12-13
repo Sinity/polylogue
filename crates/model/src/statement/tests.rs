@@ -40,7 +40,7 @@ fn message_in(session: &str, id: &str, role: Role, at: i64, blocks: Vec<Block>) 
 }
 
 #[test]
-fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_groups() {
+fn explicit_content_preference_keeps_other_groups() {
     let mut capture = source_message(
         "shared",
         "session",
@@ -62,11 +62,11 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
         }],
     );
     let empty = source_message("shared", "session", Role::Assistant, 20, vec![]);
-    let parses = [
+    let mut parses = [
         MessageClaim {
             input: "capture",
             route: Route::Capture,
-            main: true,
+            kind: None,
             session: "claude-code:session",
             observed: None,
             completion: FinishState::Finished,
@@ -78,7 +78,7 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
         MessageClaim {
             input: "live",
             route: Route::Live,
-            main: true,
+            kind: None,
             session: "claude-code:session",
             observed: None,
             completion: FinishState::Finished,
@@ -90,7 +90,7 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
         MessageClaim {
             input: "sparse",
             route: Route::Live,
-            main: false,
+            kind: Some(SessionKind::Compaction),
             session: "claude-code:session",
             observed: None,
             completion: FinishState::InProgress,
@@ -105,10 +105,6 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
         header.blocks.clear();
         header
     });
-    let headers: [_; 3] = std::array::from_fn(|n| MessageClaim {
-        message: &fields[n],
-        ..parses[n]
-    });
     // Explicit content outranks even an empty content group. Without any
     // explicit source, populated/main/live wins. The other groups come only
     // from a parse of the same blocks or of none: the capture's model is
@@ -116,14 +112,21 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
     // goes with any content that has none of its own.
     let winners = [1, 0, 1, 1, 2, 0, 1, 1];
     for (mask, expected) in winners.into_iter().enumerate() {
-        let mut inspected = Vec::new();
+        for (n, claim) in parses.iter_mut().enumerate() {
+            claim.kind = match (n, mask & (1 << n) != 0) {
+                (2, true) => Some(SessionKind::Sidechain),
+                (2, false) => Some(SessionKind::Compaction),
+                (_, true) => Some(SessionKind::Main),
+                (_, false) => None,
+            };
+        }
+        let headers: [_; 3] = std::array::from_fn(|n| MessageClaim {
+            message: &fields[n],
+            ..parses[n]
+        });
         let result = message::<&str>(
             &parses,
             None,
-            |n| {
-                inspected.push(n);
-                Ok(mask & (1 << n) != 0)
-            },
             |_, _| Ok(false),
             |_| unreachable!("every parse states the shown session"),
             |_, _| Ok(false),
@@ -144,7 +147,6 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
         let from_headers = message::<&str>(
             &headers,
             None,
-            |n| Ok(mask & (1 << n) != 0),
             |_, _| Ok(false),
             |_| unreachable!(),
             |_, _| Ok(false),
@@ -154,19 +156,11 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
         .unwrap();
         assert_eq!(from_headers.main, result.main);
         assert_eq!(from_headers.groups, result.groups);
-        let expected_reads = if mask & 2 != 0 {
-            vec![1]
-        } else if mask & 1 != 0 {
-            vec![1, 0]
-        } else {
-            vec![1, 0, 2]
-        };
-        assert_eq!(inspected, expected_reads);
     }
 }
 
 #[test]
-fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
+fn empty_single_and_tied_claims_keep_source_order() {
     let body = source_message(
         "same",
         "session",
@@ -180,7 +174,7 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
         MessageClaim {
             input: "first",
             route: Route::Live,
-            main: true,
+            kind: None,
             session: "claude-code:session",
             observed: None,
             completion: FinishState::Finished,
@@ -192,7 +186,7 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
         MessageClaim {
             input: "second",
             route: Route::Live,
-            main: true,
+            kind: None,
             session: "claude-code:session",
             observed: None,
             completion: FinishState::Finished,
@@ -205,13 +199,6 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
     let result = message::<&str>(
         &parses,
         None,
-        |n| {
-            if n == 0 {
-                Ok(true)
-            } else {
-                Err("unneeded fact")
-            }
-        },
         |_, _| Ok(false),
         |_| unreachable!(),
         |_, _| Ok(false),
@@ -220,23 +207,10 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
     .unwrap()
     .unwrap();
     assert_eq!(result.main, 0);
-    assert!(matches!(
-        message::<&str>(
-            &parses,
-            None,
-            |_| Err("needed fact"),
-            |_, _| Ok(false),
-            |_| unreachable!(),
-            |_, _| Ok(false),
-            |_, _| unreachable!()
-        ),
-        Err("needed fact")
-    ));
     assert!(
         message::<&str>(
             &[],
             None,
-            |_| unreachable!(),
             |_, _| Ok(false),
             |_| unreachable!(),
             |_, _| Ok(false),
@@ -249,7 +223,6 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
         message::<&str>(
             std::slice::from_ref(&parses[0]),
             None,
-            |_| unreachable!(),
             |_, _| Ok(false),
             |_| unreachable!(),
             |_, _| Ok(false),
@@ -274,7 +247,7 @@ fn parse<'a>(
     MessageClaim {
         input,
         route,
-        main: true,
+        kind: None,
         session,
         observed,
         completion,
@@ -322,7 +295,6 @@ fn a_parent_comes_from_the_shown_session_or_from_another_that_shares_it() {
     let composed = message::<&str>(
         &same_session,
         None,
-        |_| Ok(false),
         |_, _| Ok(false),
         |_| unreachable!(),
         |_, _| Ok(false),
@@ -361,7 +333,6 @@ fn a_parent_comes_from_the_shown_session_or_from_another_that_shares_it() {
         let composed = message::<&str>(
             &parses,
             None,
-            |_| Ok(false),
             |_, _| Ok(false),
             |n| {
                 assert_eq!(n, 1);
@@ -412,7 +383,6 @@ fn unknown_ranks_with_finished_and_the_later_observed_parse_breaks_a_tie() {
     let by_route = message::<&str>(
         &parses,
         None,
-        |_| Ok(false),
         |_, _| Ok(false),
         |_| unreachable!(),
         |_, _| Ok(false),
@@ -447,7 +417,6 @@ fn unknown_ranks_with_finished_and_the_later_observed_parse_breaks_a_tie() {
     let newer = message::<&str>(
         &exports,
         None,
-        |_| Ok(false),
         |_, _| Ok(false),
         |_| unreachable!(),
         |_, _| Ok(false),
@@ -492,7 +461,6 @@ fn an_export_shows_the_model_and_stop_reason_its_capture_recorded() {
     let composed = message::<&str>(
         &parses,
         None,
-        |_| Ok(false),
         |_, _| Ok(false),
         |_| unreachable!(),
         |_, _| Ok(true),
@@ -540,11 +508,10 @@ fn streaming_content_takes_no_stop_reason_from_a_finished_statement_of_other_blo
     ];
     // The streaming record is the main session's, the finished one a
     // sidechain's copy: the main session's content is shown.
-    parses[1].main = false;
+    parses[1].kind = Some(SessionKind::Compaction);
     let composed = message::<&str>(
         &parses,
         None,
-        |_| Ok(false),
         |_, _| Ok(false),
         |_| unreachable!(),
         |_, _| Ok(false),
@@ -601,7 +568,6 @@ fn the_shown_sessions_statement_gives_the_parent_before_a_copys() {
     let composed = message::<&str>(
         &parses,
         None,
-        |_| Ok(false),
         |_, _| Ok(false),
         |_| Ok(true),
         |_, _| Ok(false),
@@ -719,7 +685,6 @@ fn the_nearest_stated_parent_is_shown_whichever_export_is_newer() {
             let composed = message::<&str>(
                 &parses,
                 None,
-                |_| Ok(false),
                 |_, _| Ok(false),
                 |_| unreachable!(),
                 |_, _| Ok(false),
@@ -776,7 +741,6 @@ fn the_nearest_stated_parent_is_shown_whichever_export_is_newer() {
     let composed = message::<&str>(
         &parses,
         None,
-        |_| Ok(false),
         |_, _| Ok(false),
         |_| unreachable!(),
         |_, _| Ok(false),
@@ -800,7 +764,7 @@ fn equally_deep_parents_keep_the_same_order_when_export_dates_trade_places() {
         ("chatgpt:right", "chatgpt:root"),
     ];
     for (older_hash_date, newer_hash_date, credited) in [(1, 3, 2), (3, 1, 0)] {
-        let claims = [
+        let mut claims = [
             ("a", older_hash_date, &left),
             ("b", 2, &right),
             ("c", newer_hash_date, &left),
@@ -816,10 +780,10 @@ fn equally_deep_parents_keep_the_same_order_when_export_dates_trade_places() {
                 message,
             )
         });
+        claims[1].kind = Some(SessionKind::Main);
         let composed = message::<&str>(
             &claims,
             None,
-            |n| Ok(n == 1),
             |_, _| Ok(false),
             |_| unreachable!("all claims are in the shown session"),
             |_, _| Ok(false),

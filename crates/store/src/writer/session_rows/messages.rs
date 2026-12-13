@@ -7,7 +7,7 @@ use crate::content::ContentRange;
 use crate::encoding::ParseLayout;
 use polylogue_model::IdKind;
 use polylogue_model::bundle::BlockUnion;
-use polylogue_model::read::{MessagePlace, message_entries};
+use polylogue_model::read::{MessagePlace, measured_message_entries};
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -527,7 +527,7 @@ fn set_membership(tx: &Connection, statement_pk: i64, message_pk: Option<i64>) -
 }
 
 /// What a transaction changed under one stated message ID.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct ChangedMessage {
     /// A stored piece to visit in content order when the change wrote one.
     pub place: Option<(i64, i64)>,
@@ -879,14 +879,21 @@ fn step_texts(
     Ok(resolved)
 }
 
-fn text_keys(texts: &[Option<[u8; 32]>], resolved: &HashMap<[u8; 32], i64>) -> Result<String> {
+fn text_keys(
+    texts: &[Option<[u8; 32]>],
+    resolved: &HashMap<[u8; 32], i64>,
+    mut ids: Option<&mut [Option<i64>]>,
+) -> Result<String> {
     let mut keys = BTreeMap::new();
     for (idx, hash) in texts.iter().enumerate() {
         if let Some(hash) = hash {
-            let key = resolved
+            let key = *resolved
                 .get(hash)
                 .ok_or_else(|| StoreError::internal("a message's text is not among its step's"))?;
-            keys.insert(idx, *key);
+            keys.insert(idx, key);
+            if let Some(ids) = &mut ids {
+                ids[idx] = Some(key);
+            }
         }
     }
     Ok(serde_json::to_string(&keys)?)
@@ -1232,6 +1239,7 @@ pub(in crate::writer) fn write(
             &row.id.to_string(),
             replace_fields && own.is_some(),
         )?;
+        let mut resolved = None;
         let (layout, hash, blocks_hash, content, keys) = match body {
             Body::Union { prior, fragments } => {
                 let mut union = if prior {
@@ -1302,12 +1310,17 @@ pub(in crate::writer) fn write(
                 } else {
                     groups.place(tx, prepared.content)?
                 };
+                resolved = row
+                    .projection
+                    .as_ref()
+                    .map(|_| vec![None; prepared.texts.len()]);
+                let keys = text_keys(&prepared.texts, &texts, resolved.as_deref_mut())?;
                 (
                     prepared.layout(),
                     prepared.hash,
                     prepared.blocks_hash,
                     content,
-                    text_keys(&prepared.texts, &texts)?,
+                    keys,
                 )
             }
         };
@@ -1384,6 +1397,9 @@ pub(in crate::writer) fn write(
         }
         store_claim(tx, &held, own.map(|old| old.pk))?;
         touch(&held, touched);
+        if let (Some(measured), Some(text_ids)) = (&row.projection, resolved) {
+            touched.prepared.admit(held, prepared, measured, text_ids);
+        }
     }
     Ok(())
 }
@@ -1395,6 +1411,88 @@ struct MessageHeader {
 }
 
 type HeaderKey = (i64, i64, i64);
+
+/// A packed piece omits dictionary text. Equal ranges alone are therefore
+/// insufficient, even in one transaction. A winner must name the exact
+/// version, complete layout and text mapping. Placement and provenance
+/// always come from the elected statement.
+type PreparedKey = (HeaderKey, [u8; 32]);
+
+#[derive(Default, Debug)]
+pub(in crate::writer) struct PreparedValues {
+    values: HashMap<PreparedKey, (String, Box<ProjectedBlocks>)>,
+    pub(super) charge: usize,
+}
+
+impl PreparedValues {
+    const LIMIT: usize = 32 * 1024 * 1024;
+
+    fn admit(
+        &mut self,
+        held: MessageStatement,
+        packed: &PreparedMessage,
+        measured: &MeasuredBlocks,
+        text_ids: Vec<Option<i64>>,
+    ) {
+        let range = held.stored;
+        let key = ((range.group, range.start, range.length), packed.hash);
+        // The callback owns its facts until admission succeeds or retries.
+        // Also charge the table, placed offsets, ordinals and resolved keys.
+        let charge = measured.charge
+            + 3 * size_of::<(PreparedKey, String, Box<ProjectedBlocks>)>()
+            + size_of::<ProjectedBlocks>()
+            - size_of::<MeasuredBlocks>()
+            + held.text_keys.capacity()
+            + text_ids.capacity() * size_of::<Option<i64>>()
+            + text_ids.len() * (size_of::<u64>() + size_of::<crate::content::ContentPiece>());
+        self.insert(key, charge, || {
+            let mut measured = measured.clone();
+            measured.charge = charge;
+            (
+                held.text_keys,
+                Box::new(ProjectedBlocks {
+                    measured,
+                    selection: packed.selection(),
+                    pieces: parses::placed(range, &packed.pieces),
+                    text_ids,
+                }),
+            )
+        });
+    }
+
+    fn insert(
+        &mut self,
+        key: PreparedKey,
+        charge: usize,
+        value: impl FnOnce() -> (String, Box<ProjectedBlocks>),
+    ) {
+        if self.charge + charge <= Self::LIMIT
+            && let std::collections::hash_map::Entry::Vacant(slot) = self.values.entry(key)
+        {
+            self.charge += charge;
+            slot.insert(value());
+        }
+    }
+
+    pub(in crate::writer) fn merge(&mut self, unit: Self) {
+        for (key, entry) in unit.values {
+            self.insert(key, entry.1.measured.charge, || entry);
+        }
+    }
+
+    fn take(&mut self, held: &MessageStatement) -> Option<ProjectedBlocks> {
+        let range = held.stored;
+        let key: PreparedKey = (
+            (range.group, range.start, range.length),
+            held.hash.as_slice().try_into().ok()?,
+        );
+        let (keys, value) = self.values.get(&key)?;
+        if held.layout != ParseLayout::Complete(value.pieces.len()) || held.text_keys != *keys {
+            return None;
+        }
+        self.values.remove(&key).map(|(_, value)| *value)
+    }
+}
 
 /// Content ranges are immutable during one composition pass on one index
 /// transaction. Carrying rows may move, and another transaction or index
@@ -1614,7 +1712,7 @@ impl Candidate<'_> {
         compose::MessageClaim {
             input: &self.statement.input,
             route: self.statement.route,
-            main: self.kind.is_none_or(|kind| kind == SessionKind::Main),
+            kind: self.kind,
             session: &self.session,
             observed: self.observed,
             completion: self.statement.completion,
@@ -1629,10 +1727,19 @@ impl Candidate<'_> {
     }
 }
 
+#[derive(Debug)]
+struct ProjectedBlocks {
+    measured: MeasuredBlocks,
+    selection: polylogue_model::bundle::ShownBlocks,
+    pieces: Vec<crate::content::ContentPiece>,
+    text_ids: Vec<Option<i64>>,
+}
+
 struct ReducedMessage<'a> {
     content: &'a MessageStatement,
     groups: Vec<(FieldGroup, &'a MessageStatement)>,
-    value: ParsedMessage,
+    header: Message,
+    value: ProjectedBlocks,
     session: String,
     order: Vec<u8>,
     in_progress: bool,
@@ -1751,13 +1858,8 @@ impl<'c> CompositionWork<'_, 'c> {
     ) -> Result<ReducedMessage<'a>> {
         let tx = self.context.tx;
         let versions = sparse_versions(standing);
-        let (main, owner, groups, mut value) = if let [only] = members {
-            (
-                *only,
-                None,
-                Vec::new(),
-                ParsedMessage::of(self.body(&standing[*only], &versions)?)?,
-            )
+        let (main, owner, groups, header) = if let [only] = members {
+            (*only, None, Vec::new(), None)
         } else {
             let mut summaries = HashMap::new();
             for &i in members {
@@ -1811,7 +1913,7 @@ impl<'c> CompositionWork<'_, 'c> {
             } else {
                 None
             };
-            let mut composed = {
+            let composed = {
                 let inputs: Vec<_> = candidates.iter().map(Candidate::parse).collect();
                 let ids = std::cell::RefCell::new(&mut self.ids);
                 let reader = std::cell::RefCell::new(&mut self.reader);
@@ -1823,11 +1925,6 @@ impl<'c> CompositionWork<'_, 'c> {
                 compose::message::<StoreError>(
                     &inputs,
                     owner.as_deref(),
-                    |n| {
-                        Ok(candidates[n]
-                            .kind
-                            .is_some_and(|kind| kind != SessionKind::Compaction))
-                    },
                     |partial, copy| {
                         candidates[copy].completes(
                             &candidates[partial],
@@ -1897,23 +1994,44 @@ impl<'c> CompositionWork<'_, 'c> {
             let main = members[composed.main];
             let session =
                 owner.unwrap_or_else(|| candidates.swap_remove(composed.placement).session);
-            drop(candidates);
-            drop(summaries);
-            let mut value = ParsedMessage::of(self.body(&standing[main], &versions)?)?;
-            composed.message.blocks = std::mem::take(&mut value.message.blocks);
-            value.message = composed.message;
-            (main, Some(session), groups, value)
+            (main, Some(session), groups, Some(composed.message))
         };
         let content = &standing[main];
+        // Election already composed a header for multiple voters. A
+        // singleton only needs its packed fields if its blocks are ready.
+        let (mut message, value) = if let Some(value) = self.prepared.take(content) {
+            self.headers.work.prepared_values += 1;
+            let message = match header {
+                Some(message) => message,
+                None => {
+                    self.headers.work.header_decodes += 1;
+                    let (message, count) = crate::encoding::read_message_fields(
+                        self.reader.bytes(tx, content.stored)?,
+                    )?;
+                    content.layout.check_count(count)?;
+                    message
+                }
+            };
+            (message, value)
+        } else {
+            let mut stored = self.body(content, &versions)?;
+            let value = ProjectedBlocks {
+                measured: MeasuredBlocks::of(std::mem::take(&mut stored.message.blocks)),
+                selection: stored.selection,
+                pieces: stored.pieces,
+                text_ids: stored.text_ids,
+            };
+            (header.unwrap_or(stored.message), value)
+        };
         let session = match owner {
             Some(owner) => owner,
             None => self.ids.session(&content.session)?,
         };
-        value.message.id = MessageId::parse(id).map_err(StoreError::invalid)?;
-        value.message.session = SessionId::parse(&session).map_err(StoreError::invalid)?;
-        if let Some(parent) = &value.message.parent {
+        message.id = MessageId::parse(id).map_err(StoreError::invalid)?;
+        message.session = SessionId::parse(&session).map_err(StoreError::invalid)?;
+        if let Some(parent) = &message.parent {
             let renamed = self.ids.named_in(&session, &parent.to_string())?;
-            value.message.parent = Some(MessageId::parse(&renamed).map_err(StoreError::invalid)?);
+            message.parent = Some(MessageId::parse(&renamed).map_err(StoreError::invalid)?);
         }
         // Another statement can establish that this response finished
         // without contributing a stop reason to the shown content.
@@ -1930,6 +2048,7 @@ impl<'c> CompositionWork<'_, 'c> {
         Ok(ReducedMessage {
             content,
             groups,
+            header: message,
             value,
             session,
             order,
@@ -1958,6 +2077,7 @@ impl<'c> CompositionWork<'_, 'c> {
     fn bind_message(&mut self, id: &str, reduced: &mut ReducedMessage<'_>) -> Result<NewMessage> {
         let ReducedMessage {
             content,
+            header: message,
             value,
             session,
             order,
@@ -1973,9 +2093,10 @@ impl<'c> CompositionWork<'_, 'c> {
                 .then_some(value.selection.block_count),
             statement_pk: content.pk,
         };
-        let message = &mut value.message;
+        message.blocks = std::mem::take(&mut value.measured.blocks);
         if value.pieces.len() != message.blocks.len()
             || value.text_ids.len() != message.blocks.len()
+            || value.measured.metrics.len() != message.blocks.len()
         {
             return Err(StoreError::Invalid(
                 "prepared message differs from its parsed blocks".into(),
@@ -1986,7 +2107,7 @@ impl<'c> CompositionWork<'_, 'c> {
             value_columns(
                 message,
                 crate::encoding::time_bytes(message.at, message.time_accuracy())?,
-                value.words,
+                value.measured.words,
                 self.context.catalog,
             ),
             &place,
@@ -2023,10 +2144,11 @@ impl<'c> CompositionWork<'_, 'c> {
         }
         self.context.changes.projected_message(
             id,
-            message_entries(
+            measured_message_entries(
                 message,
                 &value.selection.block_ordinals,
                 MessagePlace::default(),
+                std::mem::take(&mut value.measured.metrics),
             ),
         );
         let at = message.at.map(Timestamp::unix_ms);

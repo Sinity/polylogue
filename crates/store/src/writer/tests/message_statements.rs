@@ -796,9 +796,16 @@ fn joint_export_lends_fields_without_changing_the_source_record() {
         joint_export(claims)
     };
     let w = test_archive();
+    let before = record().message_reads;
     w.store_reading(reading(Some(1_000), "first"), Some(&SOURCE_RECORD))
         .unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
+    let after = record().message_reads;
+    // Election read each candidate's header. Binding the winning blocks
+    // must use the composed fields without reading either header again.
+    assert_eq!(after.header_decodes - before.header_decodes, 2);
+    assert_eq!(after.prepared_values - before.prepared_values, 1);
+    assert_eq!(after.full_values, before.full_values);
     let pool = ReadPool::open(&w.archive).unwrap();
     let check = |reader: &crate::Reader<'_>, time: Option<i64>, model: Option<&str>| {
         let mut expected = body.message.clone();
@@ -1687,13 +1694,19 @@ fn joined_resets_withdraw_the_same_alternates_as_separate_batches() {
 
     let joined = setup();
     let replacements = [first, last];
-    fault::arm("write.index_commit", "", Action::Record, 0, 2);
+    fault::arm("write.index_commit", "", Action::Record, 0, 3);
+    let before = record().batches;
     let answers = write(&joined, &replacements);
     let units = fault::recorded("write.index_commit").len();
     fault::clear();
     assert_eq!(answers.len(), 2);
     assert!(answers.into_iter().all(|answer| answer.is_ok()));
-    assert_eq!(units, 1, "both resets were admitted in one unit");
+    assert_eq!(units, 2, "each reset was admitted once");
+    assert_eq!(
+        record().batches - before,
+        1,
+        "both resets published together"
+    );
     check(&joined, "synthetic=3", 0);
     assert_eq!(rows(&joined, STATEMENTS), rows(&separate, STATEMENTS));
 
@@ -1711,9 +1724,8 @@ fn joined_resets_withdraw_the_same_alternates_as_separate_batches() {
     check(&rolled_back, "synthetic=1", 1);
 
     let retried = setup();
-    // Refuse the joined unit, then the second reset after it withdrew its
-    // alternates. Rolling back that savepoint must keep the first reset.
-    fault::arm("write.index_commit", "", Action::Fail, 0, 1);
+    // Refuse the second reset after it withdrew its alternates.
+    // Rolling back that savepoint must keep the first reset.
     fault::arm("write.index_commit", "", Action::Fail, 1, 1);
     let mut answers = write(&retried, &replacements).into_iter();
     fault::clear();
@@ -1761,9 +1773,7 @@ fn statement_holds_follow_successful_units_and_live_appends() {
         .into_iter()
         .map(|batch| crate::staging::PreparedBatch::new(batch, Vec::new()))
         .collect();
-    // The joined write rolls back. The writer retries each file inside
-    // one transaction, with the middle savepoint failing after its writes.
-    fault::arm("write.index_commit", "", Action::Fail, 0, 1);
+    // Only the middle savepoint fails after writing its claims.
     fault::arm("write.index_commit", "", Action::Fail, 1, 1);
     let before = record().batches;
     let mut answers = w.writer.store_group(group).unwrap().into_iter();
@@ -2513,4 +2523,134 @@ fn withdrawn_before_publication_never_creates_display_rows_or_text_holds() {
     );
     assert!(rows(&w, STATEMENTS).is_empty());
     assert!(rows(&w, "SELECT id FROM text").is_empty());
+}
+
+#[test]
+fn prepared_projection_follows_omissions_and_spooled_replacement() {
+    let w = test_archive();
+    for replacement in [false, true] {
+        let mut messages = with_call();
+        let version = if replacement {
+            "second version"
+        } else {
+            "first"
+        };
+        messages[0] = said("a", version, 1_000);
+        messages[0].blocks.push(Block::Thinking {
+            text: Some("two words".into()),
+            signature: Some("synthetic".into()),
+            redacted: false,
+        });
+        // A large decoded header must neither fill the block budget nor
+        // lose nested fields when its measurements come from the queue.
+        messages[2]
+            .attrs
+            .insert("detail".into(), json!(vec![0; 6_000]));
+        messages[2].production.permission =
+            Some(json!({"decision": [version, vec![false; 2_000]]}));
+        if let Block::ToolCall { command, input, .. } = &mut messages[1].blocks[0] {
+            *command = None;
+            *input = json!({"target":version});
+        }
+        if let Block::ToolResult {
+            output,
+            data,
+            reported_duration_ms,
+            ..
+        } = &mut messages[2].blocks[0]
+        {
+            *output = Some(format!("{version}\n{}", "large output\n".repeat(8192)));
+            *data = Some(json!({"nested":[version, 123]}));
+            *reported_duration_ms = Some(23);
+        }
+        // A discarded occurrence precedes the call and result in their
+        // prepared frame. Their block addresses must move with the pieces.
+        let mut input = messages.clone();
+        input.insert(1, said("a", "discard this longer duplicate", 1_500));
+        let mut read = stating("original", Route::Live, input);
+        let before = record().message_reads;
+        if replacement {
+            read.parse[0].parse_version = "synthetic=2".into();
+            replace(&w, read);
+        } else {
+            w.store_reading(read, Some(&SOURCE_RECORD)).unwrap();
+        }
+        assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+        let after = record().message_reads;
+        let queued = if replacement { 0 } else { 3 };
+        assert_eq!(after.prepared_values - before.prepared_values, queued);
+        assert_eq!(after.header_decodes - before.header_decodes, queued);
+        assert_eq!(after.full_values - before.full_values, 3 - queued);
+        let pool = ReadPool::open(&w.archive).unwrap();
+        let reader = pool.reader().unwrap();
+        assert_eq!(reader.messages(&sid("s"), false).unwrap(), messages);
+        assert_eq!(
+            reader.query(
+                "SELECT count(b.text_id) AS texts, count(DISTINCT b.text_id) AS distinct_texts,
+                        sum(b.text_id IS NOT json_extract(p.text_keys,'$.' || b.position)) AS mismatches
+                 FROM block b JOIN message m ON m.pk=b.message_pk
+                 JOIN message_parse p ON p.pk=m.statement_pk",
+                &[]
+            ).unwrap(),
+            [json!({"texts":3,"distinct_texts":3,"mismatches":0})]
+        );
+        assert_eq!(
+            reader
+                .query("SELECT words FROM message WHERE id='claude-code:a'", &[])
+                .unwrap(),
+            [json!({"words": if replacement { 4 } else { 3 }})]
+        );
+        assert_eq!(
+            reader
+                .query(
+                    "SELECT written_by FROM message WHERE id='claude-code:result'",
+                    &[]
+                )
+                .unwrap(),
+            [json!({"written_by":"tool"})]
+        );
+        assert_eq!(
+            reader
+                .query(
+                    "SELECT call_id,reported_duration_ms,result_message_id FROM tool_call",
+                    &[]
+                )
+                .unwrap(),
+            [
+                json!({"call_id":"c1","reported_duration_ms":23,"result_message_id":"claude-code:result"})
+            ]
+        );
+        super::items::assert_matches_rows(&w, "s");
+    }
+}
+
+#[test]
+fn oversized_projection_uses_the_stored_value_without_excluding_neighbours() {
+    let w = test_archive();
+    let mut wide = said("wide", "one two", 1_000);
+    wide.attrs
+        .insert("detail".into(), json!("x".repeat(80_000)));
+    // The block's type name is needed for binding even after its payload
+    // is dropped. Its size alone exceeds the per-message allowance.
+    wide.blocks.push(Block::Other {
+        type_name: "x".repeat(80_000),
+        data: json!({"nested": [null, true]}),
+    });
+    let messages = vec![wide, said("small", "three", 2_000)];
+    let before = record().message_reads;
+    w.store_reading(
+        stating("source", Route::Live, messages.clone()),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let after = record().message_reads;
+    assert_eq!(after.prepared_values - before.prepared_values, 1);
+    assert_eq!(after.full_values - before.full_values, 1);
+    let pool = ReadPool::open(&w.archive).unwrap();
+    assert_eq!(
+        pool.reader().unwrap().messages(&sid("s"), false).unwrap(),
+        messages
+    );
+    super::items::assert_matches_rows(&w, "s");
 }

@@ -70,10 +70,10 @@ pub fn run(
     let mut figures = Figures::default();
     let mut detail = serde_json::Map::new();
     for phase in ["cold", "warm"] {
-        let mark = daemon::log_length(&run.log);
         let segment = run.segments;
         let started = Instant::now();
         let unit = run.launch(&["--no-sources"])?;
+        let mark = unit.log_start;
         let (status, first_status) = run.wait_ready(&unit, started, Duration::from_secs(600))?;
         let first_read = loop {
             if run

@@ -420,6 +420,16 @@ impl Engine {
         }
     }
 
+    /// Reconstruct derived state on a copy. No command producers, acquisition
+    /// or interrupted authored imports may advance its recorded histories.
+    pub fn prepare_index(mut self) -> Result<RunSummary, EngineError> {
+        self.config.captures = false;
+        self.bundles_to_restore = false;
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let status = Arc::new(SharedLoopStatus::new(LoopStatus::default()));
+        self.run(tx, rx, &status, Lifetime::UntilIdle, || {})
+    }
+
     /// Runs the loop until stopped or, for [`Lifetime::UntilIdle`], until
     /// it is idle with nothing queued. Without capture nothing is watched:
     /// the loop parses what the archive stores and takes imports.

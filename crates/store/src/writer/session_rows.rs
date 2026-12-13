@@ -18,6 +18,7 @@ use super::statements::{StatementKind, replacement_reads};
 use super::*;
 use crate::change_summary::ChangeSummary;
 use crate::row::Columns as _;
+use polylogue_model::read::BlockMetrics;
 use polylogue_model::statement as compose;
 use polylogue_model::{FieldGroup, FinishState, MessageId, Route, SessionKind};
 use rusqlite::types::Value;
@@ -38,8 +39,8 @@ pub(in crate::writer) use insert::{Dependents, NewBlock, NewMessage, write_messa
 pub(crate) use messages::statements_of as message_statements;
 pub(crate) use messages::{ChangedMessage, MessageStatement};
 pub(in crate::writer) use messages::{
-    OrderChanges, fold_order, validate_sparse, withdraw_unrestated as withdraw_unrestated_messages,
-    write as write_messages_of_step,
+    OrderChanges, PreparedValues, fold_order, validate_sparse,
+    withdraw_unrestated as withdraw_unrestated_messages, write as write_messages_of_step,
 };
 #[cfg(test)]
 pub(crate) use {
@@ -74,47 +75,119 @@ pub(crate) struct Context<'a> {
     pub catalog: &'a polylogue_model::Catalog,
 }
 
-/// What composition takes from a parse's value: its message and where its
-/// blocks' pieces are stored.
-#[derive(Debug)]
-pub(crate) struct ParsedMessage {
-    pub message: Message,
-    pub words: i64,
-    pub selection: polylogue_model::bundle::ShownBlocks,
-    /// Each block's piece, in the content of a parse that holds it.
-    pub pieces: Vec<crate::content::ContentPiece>,
-    /// Each block's text row, as the parse already names it.
-    pub text_ids: Vec<Option<i64>>,
+/// Only block facts survive preparation. The elected header supplies
+/// authorship and pricing and may contain arbitrary nested provider data.
+#[derive(Debug, Clone)]
+pub(in crate::writer) struct MeasuredBlocks {
+    blocks: Vec<Block>,
+    words: i64,
+    metrics: Vec<BlockMetrics>,
+    charge: usize,
 }
 
-impl ParsedMessage {
-    /// The value of a message as its parses hold it, with its texts.
-    pub(crate) fn of(stored: parses::StoredParse) -> Result<Self> {
-        let parses::StoredParse {
-            message,
-            selection,
-            pieces,
-            text_ids,
-        } = stored;
-        selection.validate(message.blocks.len())?;
-        Ok(Self {
-            words: text_words(&message),
-            text_ids,
-            message,
-            selection,
-            pieces,
-        })
+impl MeasuredBlocks {
+    pub(in crate::writer) fn prepare(
+        blocks: Vec<Block>,
+        packed: &mut PreparedMessage,
+        marked: bool,
+        remaining: &mut usize,
+    ) -> Option<Box<Self>> {
+        // A stored-field marker can change the measured value, and a
+        // sparse view may gain blocks. Neither can be bound as prepared.
+        let limit = (*remaining).min(64 * 1024);
+        let base = size_of::<Self>()
+            + blocks.capacity() * size_of::<Block>()
+            + packed.pieces.capacity() * size_of::<crate::encoding::BlockPiece>();
+        if !marked && packed.has_all_blocks() && base <= limit {
+            let mut measured = Self::of(blocks);
+            measured.charge += base;
+            if measured.charge <= limit {
+                *remaining -= measured.charge;
+                return Some(Box::new(measured));
+            }
+        }
+        packed.pieces = Vec::new();
+        None
     }
-}
 
-/// The words of a message's text blocks.
-pub(crate) fn text_words(message: &Message) -> i64 {
-    message
-        .blocks
-        .iter()
-        .filter_map(Block::text)
-        .map(|t| t.split_whitespace().count() as i64)
-        .sum()
+    fn of(mut blocks: Vec<Block>) -> Self {
+        let mut words = 0;
+        let mut metrics = Vec::with_capacity(blocks.len());
+        let mut charge = metrics.capacity() * size_of::<BlockMetrics>();
+        for block in &mut blocks {
+            if let Some(text) = block.text() {
+                words += text.split_whitespace().count() as i64;
+            }
+            let metric = BlockMetrics::of(block);
+            charge += metric.heap_bytes() + Self::strip(block);
+            metrics.push(metric);
+        }
+        Self {
+            blocks,
+            words,
+            metrics,
+            charge,
+        }
+    }
+
+    /// Drop payloads after measurement and charge the allocations kept
+    /// for row binding, including spare capacity in provider strings.
+    fn strip(block: &mut Block) -> usize {
+        let bytes = |s: &Option<String>| s.as_ref().map_or(0, String::capacity);
+        match block {
+            Block::Text { text } => {
+                *text = String::new();
+                0
+            }
+            Block::Thinking {
+                text, signature, ..
+            } => {
+                *text = None;
+                *signature = None;
+                0
+            }
+            Block::ToolCall {
+                call_id,
+                tool,
+                input,
+                written_text,
+                command,
+                path,
+                ..
+            } => {
+                *input = Json::Null;
+                *written_text = None;
+                bytes(call_id) + bytes(tool) + bytes(command) + bytes(path)
+            }
+            Block::ToolResult {
+                call_id,
+                outcome,
+                output,
+                data,
+                attachments,
+                ..
+            } => {
+                *output = None;
+                *data = None;
+                *attachments = Vec::new();
+                bytes(call_id)
+                    + match outcome {
+                        ToolOutcome::Error {
+                            reason: Some(ErrorReason::Denied(reason)),
+                        } => reason.capacity(),
+                        _ => 0,
+                    }
+            }
+            Block::Other { type_name, data } => {
+                *data = Json::Null;
+                type_name.capacity()
+            }
+            Block::Image(a) | Block::File(a) => {
+                a.source_id = None;
+                bytes(&a.name) + bytes(&a.media_type) + bytes(&a.url)
+            }
+        }
+    }
 }
 
 /// Reduce the affected destinations once at the publication fence.
@@ -151,35 +224,13 @@ fn insert_session(tx: &Connection, session: &str, counter: i64) -> Result<i64> {
 /// A parse's content group and its start within the decoded group.
 type ContentPlace = (i64, i64);
 
-#[derive(Default)]
-struct WithContentPlace<T> {
-    at: Option<ContentPlace>,
-    value: T,
-}
-
-impl<T> WithContentPlace<T> {
-    fn record(&mut self, place: ContentPlace) {
-        self.at = Some(self.at.map_or(place, |previous| previous.min(place)));
-    }
-}
-
-/// Rows with neighboring content read the same decoded group. Rows without
-/// a recorded location (such as retracted rows) are visited last, in ID order.
-fn in_content_order<T>(
-    mut rows: BTreeMap<String, WithContentPlace<T>>,
-    whole: bool,
-) -> impl Iterator<Item = (String, T)> {
-    let mut ordered = Vec::new();
-    if whole {
-        ordered.extend(std::mem::take(&mut rows));
-        let place = |at: Option<ContentPlace>| at.unwrap_or((i64::MAX, i64::MAX));
-        ordered.sort_unstable_by(|(a, left), (b, right)| {
-            (place(left.at), a).cmp(&(place(right.at), b))
-        });
-    }
-    rows.into_iter()
-        .chain(ordered)
-        .map(|(id, row)| (id, row.value))
+/// Visit nearby pieces together for any reads still needed. Rows without
+/// a location (such as retractions) follow in ID order.
+fn in_content_order(rows: BTreeMap<String, ChangedMessage>) -> Vec<String> {
+    let mut ordered: Vec<_> = rows.into_iter().collect();
+    let place = |row: &ChangedMessage| row.place.unwrap_or((i64::MAX, i64::MAX));
+    ordered.sort_unstable_by(|(a, left), (b, right)| (place(left), a).cmp(&(place(right), b)));
+    ordered.into_iter().map(|(id, _)| id).collect()
 }
 
 /// Source facts are stable while composing one unit: only its shown rows
@@ -280,8 +331,7 @@ struct CompositionWork<'a, 'c> {
     /// Calls whose pairing with a result is computed again: (session row,
     /// call ID).
     calls: BTreeSet<(i64, String)>,
-    /// Shown events to compose again because the message they follow
-    /// moved, by the ID each is stated under.
+    /// Displayed IDs of events to recompose when the message they follow moves.
     events: BTreeSet<String>,
     /// Texts a cleared block named; those nothing names any more leave.
     released_texts: BTreeSet<i64>,
@@ -291,6 +341,7 @@ struct CompositionWork<'a, 'c> {
     /// stated ID: statements do not change while a run composes.
     stated_parents: HashMap<(String, String), Vec<String>>,
     headers: messages::MessageHeaders,
+    prepared: messages::PreparedValues,
     counts: super::record::MessageWork,
     reader: crate::content::Reader,
 }
@@ -400,6 +451,7 @@ impl<'a, 'c> CompositionWork<'a, 'c> {
             displaced: Vec::new(),
             stated_parents: HashMap::new(),
             headers: messages::MessageHeaders::default(),
+            prepared: Default::default(),
             counts: Default::default(),
             reader: crate::content::Reader::with_group_cache(),
         }
@@ -412,13 +464,15 @@ impl<'c> CompositionWork<'_, 'c> {
     }
 
     fn run(&mut self, mut touched: ChangedNames) -> Result<()> {
-        let event_groups = self.changed_event_groups(&mut touched)?;
+        self.affected_event_sessions(&mut touched)?;
         let ChangedNames {
             sessions,
             whole,
             messages,
+            prepared,
             message_facts,
             events,
+            event_rows: _,
             newly_stated,
             links,
             documents,
@@ -429,6 +483,8 @@ impl<'c> CompositionWork<'_, 'c> {
             replaced: _,
             counter: _,
         } = touched;
+        self.headers.work.peak_prepared_charge = prepared.charge as u64;
+        self.prepared = prepared;
         self.released_texts = released_texts;
         // Sessions composed whole, by the names given when each was named
         // and by the sessions those names are shown as now: every message,
@@ -441,15 +497,12 @@ impl<'c> CompositionWork<'_, 'c> {
             whole_sessions.insert(stated.clone());
             whole_sessions.insert(self.ids.session(stated)?);
         }
-        let mut message_ids = BTreeMap::<String, WithContentPlace<()>>::new();
+        let mut message_ids = BTreeMap::<String, ChangedMessage>::new();
         for (message, change) in messages {
             // A stated ID is shown as itself or, for a copy's statement of
             // it, under the ID it has in the session that records the copy.
             for shown in [self.ids.message(&message)?, message] {
-                let work = message_ids.entry(shown).or_default();
-                if let Some(place) = change.place {
-                    work.record(place);
-                }
+                message_ids.entry(shown).or_default().merge(change);
             }
         }
         let tx = self.tx();
@@ -490,9 +543,7 @@ impl<'c> CompositionWork<'_, 'c> {
         // Reduction reads final identity from statements, so moving their
         // membership cannot change an already reduced key's result.
         let mut composed = BTreeSet::new();
-        let mut pending: Vec<_> = in_content_order(message_ids, true)
-            .map(|(message, ())| message)
-            .collect();
+        let mut pending = in_content_order(message_ids);
         while !pending.is_empty() {
             let mut fresh = Vec::new();
             for message in pending.drain(..) {
@@ -507,8 +558,9 @@ impl<'c> CompositionWork<'_, 'c> {
             self.insert_page(&mut fresh)?;
             std::mem::swap(&mut pending, &mut self.displaced);
         }
+        self.prepared = Default::default();
         self.pair_calls(calls)?;
-        self.compose_events(event_groups, events, &whole_sessions)?;
+        self.compose_events(events)?;
         self.compose_links(links, &whole_sessions)?;
         for document in documents {
             self.compose_document(&document)?;
@@ -538,25 +590,20 @@ impl<'c> CompositionWork<'_, 'c> {
         &mut self,
         session: &str,
         scope: MessageScope,
-        messages: &mut BTreeMap<String, WithContentPlace<()>>,
+        messages: &mut BTreeMap<String, ChangedMessage>,
     ) -> Result<()> {
         let stated = self.ids.stated(session)?;
         let renamed = stated.iter().any(|name| name != session);
         for name in stated {
             messages::visit_stated_keys(self.context.tx, &name, session, scope, |id, place| {
+                let change = ChangedMessage { place: Some(place) };
                 if renamed {
                     let shown = self.ids.named_in(session, id)?;
-                    messages.entry(shown).or_default().record(place);
+                    messages.entry(shown).or_default().merge(change);
                 } else if let Some(work) = messages.get_mut(id) {
-                    work.record(place);
+                    work.merge(change);
                 } else {
-                    messages.insert(
-                        id.to_owned(),
-                        WithContentPlace {
-                            at: Some(place),
-                            value: (),
-                        },
-                    );
+                    messages.insert(id.to_owned(), change);
                 }
                 Ok(())
             })?;
@@ -691,10 +738,7 @@ impl<'c> CompositionWork<'_, 'c> {
     fn events_after(&mut self, message: &str, placement: bool) -> Result<()> {
         let rows = self
             .tx()
-            .prepare_cached(
-                "SELECT e.pk,p.event_id FROM event e JOIN event_parse p ON p.pk=e.statement_pk
-                 WHERE e.after_message_id=?1",
-            )?
+            .prepare_cached("SELECT e.pk,e.id FROM event e WHERE e.after_message_id=?1")?
             .query_map([message], |row| <(i64, String)>::try_from(row))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (pk, id) in rows {

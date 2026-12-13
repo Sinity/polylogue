@@ -454,6 +454,7 @@ struct StartedServers {
 /// Installs signal handling before startup can block. The independent supervisor
 /// remains responsive while startup and graceful draining run on other threads.
 pub(crate) struct Supervisor {
+    pub(crate) opening_stop: polylogue_store::cancellation::Cancellation,
     started: Option<oneshot::Sender<StartedServers>>,
     thread: Option<JoinHandle<io::Result<()>>>,
     progress: Progress,
@@ -463,6 +464,8 @@ impl Supervisor {
         let inputs = inputs.clone();
         let progress = Progress::default();
         let reported = progress.clone();
+        let opening_stop = polylogue_store::cancellation::Cancellation::default();
+        let interrupted = opening_stop.clone();
         let (started, receive) = oneshot::channel();
         let (ready, ready_receiver) = mpsc::sync_channel(1);
         let thread = polylogue_model::spawn_named("polylogue-lifecycle", move || {
@@ -484,6 +487,7 @@ impl Supervisor {
                     }
                     let result = executor.block_on(supervise(
                         receive,
+                        interrupted,
                         signals,
                         notifications,
                         inputs.watchdog,
@@ -504,6 +508,7 @@ impl Supervisor {
         match ready_receiver.recv() {
             Ok(Ok(())) => Ok(Self {
                 started: Some(started),
+                opening_stop,
                 thread: Some(thread),
                 progress,
             }),
@@ -543,7 +548,8 @@ impl Supervisor {
         }
         self.join()
     }
-    fn join(&mut self) -> io::Result<()> {
+    pub(crate) fn join(&mut self) -> io::Result<()> {
+        self.started.take();
         self.thread.take().map_or(Ok(()), |thread| {
             thread
                 .join()
@@ -553,7 +559,6 @@ impl Supervisor {
 }
 impl Drop for Supervisor {
     fn drop(&mut self) {
-        self.started.take();
         if let Err(error) = self.join() {
             polylogue_store::log!(error, "lifecycle: {error}");
         }
@@ -570,6 +575,7 @@ enum Stop {
 
 async fn supervise(
     mut receive: oneshot::Receiver<StartedServers>,
+    opening_stop: polylogue_store::cancellation::Cancellation,
     mut signals: Signals,
     notifications: Option<Notifications>,
     watchdog: Option<Duration>,
@@ -596,6 +602,7 @@ async fn supervise(
                 if first_signal.is_some() { end_at_once(signal, &steps); }
                 polylogue_store::log!(info, "stopping on {}", signal.name());
                 first_signal = Some(signal);
+                opening_stop.cancel();
             }
             started = &mut receive => match started { Ok(started) => break started, Err(_) => return Ok(()) },
             _ = reports.tick() => {

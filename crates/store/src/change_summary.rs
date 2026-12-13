@@ -195,9 +195,15 @@ impl ChangeSummary {
         self.changed.borrow_mut().events.entry(pk).or_insert(None);
     }
 
+    /// A selected statement can change in place. Its projection is recorded
+    /// before that write, including in any earlier unit of this transaction.
+    pub(crate) fn event_touched(&self, pk: i64) -> bool {
+        self.changed.borrow().events.contains_key(&pk)
+    }
+
     /// Records an event before its row changes or is deleted.
     pub(crate) fn event(&self, conn: &Connection, pk: i64) -> Result<()> {
-        if self.changed.borrow().events.contains_key(&pk) {
+        if self.event_touched(pk) {
             return Ok(());
         }
         let before = event_position(conn, pk)?;

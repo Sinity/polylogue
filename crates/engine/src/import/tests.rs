@@ -193,6 +193,63 @@ fn a_registered_import_retries_after_restart_without_storing_part_blobs() {
 }
 
 #[cfg(feature = "faults")]
+#[test]
+fn multipart_import_rolls_back_both_parts_and_retries_with_a_ready_summary() {
+    use crate::parse::End;
+    use polylogue_store::fault::{self, Action};
+    use polylogue_store::writer::PublicationOutcome;
+    use polylogue_testkit::{ClaudeHome, claude_user};
+
+    let home = ClaudeHome::new();
+    let first = claude_user("one", "multipart", "first");
+    let (mut engine, _lock) = engine_with_workers(&home, first.len() as u64, 1);
+    let original = first + &claude_user("two", "multipart", "last");
+    let captured = StagedImport::stream(&engine.archive, original.as_bytes()).unwrap();
+    let due = engine
+        .import_pending(
+            &home.dir.path().join("multipart.jsonl"),
+            polylogue_sources::origin::by_name("claude-code").unwrap(),
+            captured,
+            None,
+            &mut ImportReport::default(),
+        )
+        .unwrap()
+        .unwrap();
+    let input = due.input.id.clone();
+    assert!(engine.writer.flush_rows().unwrap().errors.is_empty());
+
+    // Fail the first publication. Both units must have been admitted by
+    // then, or the suffix would be refused on its rolled-back predecessor.
+    fault::arm("write.index_commit", "", Action::Record, 0, u32::MAX);
+    fault::arm("write.batch_commit", "", Action::Fail, 0, 1);
+    let parsed = engine.parse_now(due, None);
+    let report = engine.writer.flush_rows().unwrap();
+    assert_eq!(fault::recorded("write.index_commit").len(), 2);
+    fault::clear();
+    assert!(matches!(parsed.end, End::Done), "{:?}", parsed.end);
+    assert!(matches!(
+        parsed.chain.receipt().unwrap().outcome(),
+        Some(PublicationOutcome::RolledBack(_))
+    ));
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(engine.pending(&input).unwrap().unwrap().from, 0);
+    assert!(home.texts("multipart").is_empty());
+
+    // The terminal part makes this session eligible for immediate
+    // summarization even though its prefix was background work.
+    let _pause = engine.writer.sender().pause_summary_for_test();
+    let mut retry = Report::default();
+    engine.finish_catch_up(&mut retry).unwrap();
+    assert!(retry.errors.is_empty(), "{retry:?}");
+    assert!(engine.pending(&input).unwrap().is_none());
+    assert_eq!(home.texts("multipart"), ["first", "last"]);
+    assert_eq!(
+        home.count("SELECT count(*) AS n FROM summary_pending WHERE waiting_since IS NULL"),
+        1
+    );
+}
+
+#[cfg(feature = "faults")]
 fn commit_import_prefix(
     home: &polylogue_testkit::ClaudeHome,
     path: &std::path::Path,

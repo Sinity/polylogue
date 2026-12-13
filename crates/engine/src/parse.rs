@@ -51,9 +51,8 @@ pub(crate) struct Pending {
     pub reparse: bool,
     /// The input came by import: it never grows.
     pub finished: bool,
-    /// The walk found it. A chain the archive committed while catch-up
-    /// ran is not: somebody may wait to read it, and its parts commit at
-    /// once.
+    /// The walk found it. Readers may be waiting for a new capture or
+    /// for the completion of a new import.
     pub walked: bool,
     /// The input's latest activity, in Unix ms, as the workers rank it:
     /// never later than when Polylogue last read bytes of the input.
@@ -415,12 +414,17 @@ impl Parsed {
             let queued = if self.chain.reparse {
                 replace_with_failure(&writer, &self.chain, failure.clone()).map(Answer::Reparsed)
             } else {
-                let waits = if self.chain.walked {
-                    Waits::Nobody
-                } else {
-                    Waits::Reader
-                };
-                record_failure(&writer, &self.chain, failure.clone(), waits).map(Answer::Parts)
+                let diagnosis = failed(
+                    self.chain.version.clone(),
+                    self.chain.checkpoint().parsed_to(),
+                    failure.clone(),
+                );
+                Rows {
+                    parts: vec![diagnosis],
+                    ..Rows::default()
+                }
+                .enqueue(&writer, &self.chain, InFlight::default())
+                .map(Answer::Parts)
             };
             match queued {
                 Ok(answer) => {
@@ -520,6 +524,40 @@ struct Rows {
 }
 
 impl Rows {
+    fn enqueue(
+        self,
+        writer: &WriterSender,
+        chain: &Pending,
+        release: InFlight,
+    ) -> polylogue_store::Result<Parts> {
+        // An export needs a durable cursor before its next delivery.
+        // Ordinary imports can continue on the open batch's receipt.
+        // Their end or diagnosis still asks for foreground publication,
+        // as does every part of a live capture.
+        let last = self.parts.last().expect("a nonempty hand-over");
+        let complete = last.at_end || last.failure.is_some();
+        let waits = if last.delivery.is_some() {
+            Waits::Sender
+        } else if chain.walked || (chain.finished && !complete) {
+            Waits::Nobody
+        } else {
+            Waits::Reader
+        };
+        let batch = Batch {
+            input: chain.input.clone(),
+            change: Change::Reparse { chain: chain.chain },
+            observation: None,
+            continues: false,
+            new_blob: None,
+            blobs: Vec::new(),
+            length: chain.stored,
+            parse: self.parts,
+            capture_read: None,
+            release,
+        };
+        writer.enqueue_parse(batch, self.files, waits, chain.checkpoint().clone())
+    }
+
     fn prepare_attachments(
         &mut self,
         context: &Context,
@@ -545,21 +583,7 @@ impl Write {
                 if let Some(answer) = last.take() {
                     admitted(answer, chain)?;
                 }
-                let mut batch = batch(chain);
-                batch.parse = rows.parts;
-                batch.release = charge;
-                let waits = if chain.export {
-                    Waits::Sender
-                } else if chain.walked {
-                    Waits::Nobody
-                } else {
-                    Waits::Reader
-                };
-                *last = Some(
-                    writer
-                        .enqueue_parse(batch, rows.files, waits, chain.checkpoint().clone())
-                        .map_err(Refusal)?,
-                );
+                *last = Some(rows.enqueue(writer, chain, charge).map_err(Refusal)?);
             }
             Self::Reparse { staged, .. } => {
                 // These are independent attachments. Only the replacement
@@ -1212,22 +1236,6 @@ fn read_part(
     Ok((out, parsed_to))
 }
 
-/// A batch of parts of `chain`'s stored bytes, with no rows yet.
-fn batch(chain: &Pending) -> Batch {
-    Batch {
-        input: chain.input.clone(),
-        change: Change::Reparse { chain: chain.chain },
-        observation: None,
-        continues: false,
-        new_blob: None,
-        blobs: Vec::new(),
-        length: chain.stored,
-        parse: Vec::new(),
-        capture_read: None,
-        release: InFlight::default(),
-    }
-}
-
 /// The key of input `id` read by `origin`; an imported input takes the
 /// origin's imported route.
 pub(crate) fn input_key(id: impl Into<String>, origin: &OriginSpec, imported: bool) -> InputKey {
@@ -1270,24 +1278,6 @@ fn has_rows<Resume>(state: &polylogue_model::chain::ChainState<Resume>, expected
         } => version != expected,
         _ => true,
     }
-}
-
-/// A failure changes the chain's state at its accepted prefix without
-/// claiming any bytes of the failed unit.
-fn record_failure(
-    writer: &WriterSender,
-    chain: &Pending,
-    failure: ChainFailure,
-    waits: Waits,
-) -> polylogue_store::Result<Parts> {
-    let mut batch = batch(chain);
-    let checkpoint = chain.checkpoint();
-    batch.parse = vec![failed(
-        chain.version.clone(),
-        checkpoint.parsed_to(),
-        failure,
-    )];
-    writer.enqueue_parse(batch, Vec::new(), waits, checkpoint.clone())
 }
 
 /// Records `failure` as the state of a chain that is parsed again, in

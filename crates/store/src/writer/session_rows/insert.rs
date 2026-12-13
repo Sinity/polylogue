@@ -344,7 +344,7 @@ pub(in crate::writer) fn write_messages(
         }
         for (pk, event) in for_keys(
             tx,
-            "SELECT e.pk, p.event_id FROM event e JOIN event_parse p ON p.pk=e.statement_pk
+            "SELECT e.pk,e.id FROM event e
              WHERE e.after_message_id IN (SELECT value FROM json_each(?1)) AND ?2",
             &ids.into_iter().collect::<Vec<_>>(),
             1,

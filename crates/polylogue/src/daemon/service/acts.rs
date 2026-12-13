@@ -1199,8 +1199,12 @@ fn message_text(
     if let Some(about) = about {
         pack.push_str(&format!("About: {about}\n"));
     }
+    let arguments = json!({
+        "selection": first.to_string(),
+        "steps": [{"verb":"note", "as":"finding", "text":"Your answer", "replies_to":[first.to_string()]}]
+    });
     pack.push_str(&format!(
-        "Answer with Polylogue's MCP `rows` operation (tool `polylogue_write`): `selection` and `replies_to` both name `{first}`; use a `note` step with `as: finding` and your answer as `text`. {reply}"
+        "To record a reply, use `polylogue_write` with operation `rows` and replace the answer text in `{arguments}`. {reply}"
     ));
     pack
 }
@@ -3305,7 +3309,7 @@ fn new_instance_message_text(
         pack.push_str(&format!("About: {about}\n"));
     }
     pack.push_str(&format!(
-        "Answer with a note replying to `delivery:{delivery}` (`replies_to`, tool `polylogue_write`). {reply}"
+        "To record a reply, include `\"replies_to\":[\"delivery:{delivery}\"]` in the `note` step of `polylogue_write`. {reply}"
     ));
     pack
 }

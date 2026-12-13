@@ -1888,9 +1888,12 @@ fn the_writer_s_record_becomes_named_figures() {
     assert_eq!(newer["content_groups_decoded_on_the_writer"], 897_256.0);
     assert_eq!(newer["on_the_summary_thread"], 898_200.0);
     let borrowed = daemon::writer_record(
-        "<6>polylogue: writer: 3953 transactions; content groups decoded on the writer 897256 (2.34 per message), for summaries 898200; 6134 folds read 3463746 session rows; 4897 borrowed folds read 2349820 rows; 449 checkpoints copied 1804410 pages in 371.702 s\n",
+        "<6>polylogue: writer: 3953 transactions; content groups decoded on the writer 897256 (2.34 per message), for summaries 898200; message headers 256 decoded, 31 reused, 0 evicted, peak charge 4321 bytes; 37 full message values read, 260 prepared projections reused, peak charge 9861 bytes; 6134 folds read 3463746 session rows; 4897 borrowed folds read 2349820 rows; 449 checkpoints copied 1804410 pages in 371.702 s\n",
     );
     assert_eq!(borrowed["on_the_summary_thread"], 898_200.0);
+    assert_eq!(borrowed["message_values_read"], 37.0);
+    assert_eq!(borrowed["prepared_values"], 260.0);
+    assert_eq!(borrowed["peak_prepared_bytes"], 9861.0);
     assert_eq!(borrowed["folds_read"], 6_134.0);
     assert_eq!(borrowed["session_rows"], 3_463_746.0);
     assert_eq!(borrowed["borrowed_folds"], 4_897.0);
@@ -2012,4 +2015,25 @@ fn a_reparse_marks_the_chains_of_the_named_formats_or_every_chain() {
     assert_eq!(versions(), "1: 1: 2:v 3:");
     assert_eq!(cold::mark_parsed_by_another_parser(&index, &[]).unwrap(), 4);
     assert_eq!(versions(), "1: 1: 2: 3:");
+}
+
+#[test]
+fn a_log_mark_counts_bytes_and_excludes_an_earlier_daemon() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("daemon.log");
+    let mut file = std::fs::File::create(&log).unwrap();
+    writeln!(file, "first → polylogue: writer: 4 transactions").unwrap();
+    let launch = daemon::log_length(&log);
+    writeln!(file, "second opening").unwrap();
+    assert!(daemon::writer_record(&daemon::log_after(&log, launch)).is_empty());
+    writeln!(file, "polylogue: writer: 7 transactions").unwrap();
+    let stop = daemon::log_length(&log);
+    assert_eq!(
+        daemon::writer_record(&daemon::log_after(&log, launch))["transactions"],
+        7.0
+    );
+    assert_eq!(daemon::log_after(&log, stop), "");
+    file.set_len(0).unwrap();
+    assert_eq!(daemon::log_after(&log, launch), "");
 }

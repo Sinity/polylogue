@@ -3,11 +3,12 @@
 //! demand, from the same input cut. The rules do not depend on how the
 //! claims were stored or when the result is written.
 use crate::{
-    FieldGroup, FinishState, Message, MessageId, Precision, Route, TimeQuality, Timestamp,
+    FieldGroup, FinishState, Message, MessageId, Precision, Route, SessionKind, TimeQuality,
+    Timestamp,
 };
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
 };
 
 /// Evidence that a native ChatGPT node belongs in one conversation.
@@ -70,8 +71,8 @@ pub struct MessageClaim<'a> {
     /// shown but where the message's parse is stored.
     pub input: &'a str,
     pub route: Route,
-    /// The parse's session is a main session, not a sidechain's copy of it.
-    pub main: bool,
+    /// The kind stated by this input, absent if the session was only inferred.
+    pub kind: Option<SessionKind>,
     /// The session the parse states the message in, its aliases resolved.
     pub session: &'a str,
     /// For an export's parse, the newest message time its export states:
@@ -87,6 +88,10 @@ pub struct MessageClaim<'a> {
 }
 
 impl MessageClaim<'_> {
+    fn is_main(&self) -> bool {
+        matches!(self.kind, None | Some(SessionKind::Main))
+    }
+
     /// Whether this parse states the content `main` shows: it holds the
     /// same blocks, or none. Only such a parse supplies another field group
     /// to the message `main` shows, so no shown message combines fields of
@@ -145,7 +150,7 @@ fn field_order<'a>(parse: &MessageClaim<'a>, group: FieldGroup) -> FieldOrder<'a
     };
     (
         !present,
-        Reverse(parse.main),
+        Reverse(parse.is_main()),
         parse.completion == FinishState::InProgress,
         group.rank(parse.route),
         credited_source_order(parse.observed, parse.hash, parse.input),
@@ -169,36 +174,25 @@ fn field_order<'a>(parse: &MessageClaim<'a>, group: FieldGroup) -> FieldOrder<'a
 pub fn message<E>(
     parses: &[MessageClaim<'_>],
     owner: Option<&str>,
-    mut explicit_session: impl FnMut(usize) -> Result<bool, E>,
     mut copy_extends: impl FnMut(usize, usize) -> Result<bool, E>,
     mut parent_resolves: impl FnMut(usize) -> Result<bool, E>,
     mut same_texts: impl FnMut(usize, usize) -> Result<bool, E>,
     parents_of: impl FnMut(&str, &str) -> Result<Vec<String>, E>,
 ) -> Result<Option<Composition>, E> {
-    // Build in linear time, then inspect possible explicit winners only
-    // until the first one is confirmed. The input index preserves stable ties.
-    let mut order = BinaryHeap::from(
-        parses
-            .iter()
-            .enumerate()
-            .map(|(n, parse)| Reverse((field_order(parse, FieldGroup::Content), n)))
-            .collect::<Vec<_>>(),
-    );
-    let Some(Reverse((_, first))) = order.peek() else {
+    // The kind is already known for every claim. Stable ties follow source order.
+    let Some(mut main) = (0..parses.len()).min_by_key(|&n| {
+        let claim = &parses[n];
+        (
+            matches!(claim.kind, None | Some(SessionKind::Compaction)),
+            field_order(claim, FieldGroup::Content),
+        )
+    }) else {
         return Ok(None);
     };
-    let mut main = *first;
-    if parses.len() > 1 {
-        while let Some(Reverse((_, n))) = order.pop() {
-            if explicit_session(n)? {
-                main = n;
-                break;
-            }
-        }
-    }
     let placement = main;
     let original = &parses[placement];
-    if original.main && original.has_content && original.completion == FinishState::InProgress {
+    if original.is_main() && original.has_content && original.completion == FinishState::InProgress
+    {
         let mut finished: Option<usize> = None;
         for (n, parse) in parses.iter().enumerate() {
             if parse.session == original.session
@@ -478,11 +472,8 @@ pub fn document(parses: &[DocumentClaim<'_>]) -> Option<usize> {
 
 /// The shown reading of an event or link value: route precedence, then the
 /// value's hash; between equal values, the first input ID.
-pub fn value(parses: &[(Route, &[u8], &str)]) -> Option<usize> {
-    (0..parses.len()).min_by_key(|&n| {
-        let (route, hash, input) = parses[n];
-        (FieldGroup::Content.rank(route), hash, input)
-    })
+pub fn value_order<'a>(route: Route, hash: &'a [u8], input: &'a str) -> (u8, &'a [u8], &'a str) {
+    (FieldGroup::Content.rank(route), hash, input)
 }
 
 #[cfg(test)]

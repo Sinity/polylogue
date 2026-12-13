@@ -344,6 +344,7 @@ CREATE TABLE event_parse (
   input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
   chain             INTEGER NOT NULL,
   event_id          TEXT NOT NULL,
+  shown_as          TEXT CHECK (shown_as <> event_id), -- only when an alias changes the name
   session_id        TEXT,
   route             TEXT NOT NULL,
   position          INTEGER NOT NULL,
@@ -360,7 +361,7 @@ CREATE TABLE event_parse (
   data_length       INTEGER NOT NULL,
   UNIQUE (input_pk, chain, event_id)
 ) STRICT;
-CREATE INDEX event_parse_id ON event_parse(event_id);
+CREATE INDEX event_parse_id ON event_parse(coalesce(shown_as,event_id));
 CREATE INDEX event_parse_session ON event_parse(session_id) WHERE session_id IS NOT NULL;
 CREATE INDEX event_parse_source ON event_parse(input_pk, chain, source_start);
 CREATE INDEX event_parse_group ON event_parse(content_group);

@@ -106,6 +106,13 @@ fn prepared_full_and_sparse_messages_preserve_original_positions() {
     assert_eq!(whole.block_index(2), Some(2));
     assert_eq!(whole.block_index(3), None);
 
+    // A replacement carries text identities and packed content locations.
+    // Relative block offsets are recovered from the stored content.
+    let staged: PreparedMessage = read_json(&serde_json::to_vec(&whole).unwrap()).unwrap();
+    assert!(staged.pieces.is_empty());
+    assert_eq!(staged.texts, whole.texts);
+    assert_eq!(staged.content, whole.content);
+
     let selection = ShownBlocks {
         source_version: message.content_hash().unwrap(),
         block_count: 3,
@@ -117,6 +124,9 @@ fn prepared_full_and_sparse_messages_preserve_original_positions() {
     assert_eq!(sparse.selection(), selection);
     assert_eq!(sparse.block_index(2), Some(1));
     assert_eq!(sparse.block_index(0), None);
+    let content = packer.finish().unwrap().read(staged.content).unwrap();
+    let (_, pieces) = read_message_content(&content, true).unwrap();
+    assert_eq!(pieces, whole.pieces);
 }
 
 #[test]
@@ -134,9 +144,12 @@ fn row_frames_and_message_content_read_back_across_sizes() {
         }))
         .unwrap();
         let before = message.clone();
-        let content = message_content(&mut message, &[]).unwrap();
+        let (content, pieces) = message_content(&mut message, &[]).unwrap();
         assert_eq!(message, before);
-        assert_eq!(read_message_content(&content, true).unwrap().0, message);
+        assert_eq!(
+            read_message_content(&content, true).unwrap(),
+            (message.clone(), pieces)
+        );
         let (mut header, block_count) = read_message_fields(&content).unwrap();
         assert!(header.blocks.is_empty());
         assert_eq!(block_count, message.blocks.len());
@@ -214,8 +227,9 @@ fn prepared_rows_preserve_values_for_every_block_kind() {
     }))
     .unwrap();
     let mut stored = message.clone();
-    let content = message_content(&mut stored, &[]).unwrap();
+    let (content, prepared) = message_content(&mut stored, &[]).unwrap();
     let (read, pieces) = read_message_content(&content, false).unwrap();
+    assert_eq!(prepared, pieces);
     assert_eq!(pieces.len(), message.blocks.len());
     for ((block, piece), read) in message.blocks.iter().zip(&pieces).zip(&read.blocks) {
         let mut body = block.clone();

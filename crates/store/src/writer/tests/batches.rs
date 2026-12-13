@@ -274,19 +274,155 @@ fn background_counts_read_committed_branch_marks() {
 }
 
 #[test]
-fn retrying_the_first_group_still_waits_for_the_outer_commit() {
+fn a_refused_first_unit_does_not_hide_the_outer_commit_failure() {
     let w = test_archive();
     let sender = w.writer.sender();
-    // The combined write fails after its rows are staged. Its individual
-    // retries succeed, then the batch that contains those retries fails.
     fault::arm("write.index_commit", "", Action::Fail, 0, 1);
     fault::arm("write.batch_commit", "", Action::Fail, 0, 1);
     let answers = sender.store_group(group(&w, &["first", "second"])).unwrap();
     fault::clear();
     assert_eq!(answers.len(), 2);
-    assert!(answers.iter().all(Result::is_err));
+    for (answer, point) in answers
+        .into_iter()
+        .zip(["write.index_commit", "write.batch_commit"])
+    {
+        let error = answer.unwrap_err();
+        assert!(error.to_string().contains(point), "{error}");
+    }
     assert!(read(&w).is_empty());
     assert!(positions(&w).1.is_empty());
+}
+
+#[test]
+fn a_single_refusal_leaves_only_the_later_independent_unit_visible() {
+    let w = test_archive();
+    let pending = group(&w, &["first", "second"]);
+    fault::arm("write.index_commit", "", Action::Fail, 0, 1);
+    let answers = w.writer.store_group(pending).unwrap();
+    fault::clear();
+    assert_eq!(answers.len(), 2);
+    let error = answers[0].as_ref().unwrap_err();
+    assert!(error.to_string().contains("write.index_commit"), "{error}");
+    let accepted = answers[1].as_ref().unwrap();
+    assert_eq!(accepted.stored.input, "second");
+    assert_eq!(accepted.parse.unwrap().parsed_length, 100);
+    assert_eq!(
+        read(&w),
+        BTreeMap::from([("second".into(), vec!["claude-code:second".into()])])
+    );
+    assert_eq!(positions(&w).1, BTreeMap::from([("second".into(), 100)]));
+}
+
+#[test]
+fn atomic_members_share_one_admission_and_rollback() {
+    let w = test_archive();
+    let sender = w.writer.sender();
+    let inputs = w
+        .admit_readings(["first", "second"].map(|input| reading(&w, input)))
+        .unwrap();
+    let submit = || {
+        let (reply, received) = sync_channel(1);
+        let (stored, batches) = inputs
+            .iter()
+            .map(|(stored, batch)| {
+                (
+                    Ok(stored.clone()),
+                    ParsedBatch::prepare(&sender, batch.clone(), &[]).unwrap(),
+                )
+            })
+            .unzip();
+        sender
+            .index
+            .send(IndexWriterMessage::Batch(capture::ParsedGroup {
+                batches,
+                atomic: true,
+                replay: true,
+                waits: Waits::Reader,
+                reply: capture::Reply::Stored {
+                    stored,
+                    positions: vec![0, 1],
+                    reply,
+                },
+            }))
+            .unwrap();
+        received.recv_timeout(Duration::from_secs(30)).unwrap()
+    };
+
+    let before = record().units;
+    fault::arm("write.index_commit", "", Action::Fail, 0, 1);
+    let answers = submit();
+    fault::clear();
+    assert_eq!(answers.len(), 2);
+    for answer in answers {
+        let error = answer.unwrap_err();
+        assert!(error.to_string().contains("write.index_commit"), "{error}");
+    }
+    assert_eq!(record().units - before, 1);
+    assert!(read(&w).is_empty());
+    assert!(positions(&w).1.is_empty());
+
+    let answers = submit();
+    assert_eq!(answers.len(), 2);
+    assert!(answers.iter().all(Result::is_ok));
+    assert_eq!(record().units - before, 2);
+    assert_eq!(read(&w).len(), 2);
+    assert_eq!(positions(&w).1.len(), 2);
+}
+
+#[test]
+fn sqlite_rollback_loses_earlier_members_but_later_work_can_publish() {
+    let w = test_archive();
+    let pending = group(&w, &["first", "abort", "last"]);
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    crate::archive::open_write(&w.archive.index_db(), 1)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER abort_publication BEFORE INSERT ON parse_state
+             WHEN (SELECT id FROM input_key WHERE pk = NEW.input_pk) = 'abort'
+             BEGIN SELECT RAISE(ROLLBACK, 'lost publication'); END;",
+        )
+        .unwrap();
+
+    let answers = w.writer.store_group(pending).unwrap();
+    assert!(
+        matches!(answers.as_slice(), [Err(_), Err(_), Ok(_)]),
+        "{answers:?}"
+    );
+    for answer in &answers[..2] {
+        let error = answer.as_ref().unwrap_err();
+        assert!(error.to_string().contains("lost publication"), "{error}");
+    }
+    assert_eq!(
+        read(&w),
+        BTreeMap::from([("last".into(), vec!["claude-code:last".into()])])
+    );
+    assert_eq!(positions(&w).1, BTreeMap::from([("last".into(), 100)]));
+    let report = w.writer.flush_rows().unwrap();
+    assert_eq!(report.errors.len(), 1, "{report:?}");
+    assert_eq!((report.batches, report.messages), (1, 1));
+}
+
+#[test]
+fn an_independent_unit_releases_its_payload_before_the_next_admission() {
+    let w = test_archive();
+    let mut pending = group(&w, &["first", "second"]);
+    let (released, observed) = sync_channel(1);
+    pending[0].batch_mut().release = InFlight::new(move || {
+        let _ = released.send(());
+    });
+    fault::arm("write.input", "second", Action::Hold, 0, 1);
+    let release = fault::ReleaseOnDrop;
+    let answer = w.writer.enqueue_group(pending, Waits::Reader).unwrap();
+    fault::wait_held();
+    assert_eq!(observed.try_recv(), Ok(()));
+    assert!(matches!(answer.try_recv(), Err(TryRecvError::Empty)));
+    assert!(read(&w).is_empty());
+    drop(release);
+    let answers = answer.recv_timeout(Duration::from_secs(30)).unwrap();
+    fault::clear();
+    assert_eq!(answers.len(), 2);
+    assert!(answers.iter().all(Result::is_ok));
+    assert_eq!(read(&w).len(), 2);
 }
 
 #[test]

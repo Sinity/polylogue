@@ -674,12 +674,49 @@ pub(crate) fn serve(startup: &crate::config::Startup, run: DaemonRun) -> Outcome
 fn serve_owned(
     startup: &crate::config::Startup,
     run: DaemonRun,
-    supervisor: super::lifecycle::Supervisor,
+    mut supervisor: super::lifecycle::Supervisor,
     owner: &mut RunOwner,
 ) -> Served {
     let root = &startup.config.archive;
     let mut engine = startup.engine.clone();
     engine.captures = run.captures;
+    // Offline preparation owns the archive lock and the ordinary engine loop.
+    // Never start application workers or accept requests on the copy: even a
+    // queued resume can advance authored history before a client connects.
+    if !run.captures
+        && run.lifetime == polylogue_engine::Lifetime::UntilIdle
+        && run.prepared_index.is_none()
+    {
+        let mut steps = owner
+            .progress
+            .steps(super::lifecycle::LifecycleStage::Opening);
+        let (archive, _) = owner
+            .archive
+            .open(None, |what| steps.next(what))
+            .map_err(|e| ServeFailure::Start(std::io::Error::other(e)))?;
+        let stop = archive.stop().clone();
+        let on_signal = stop.clone();
+        let _signal = supervisor
+            .opening_stop
+            .on_cancel(move || on_signal.cancel());
+        let on_storage_failure = stop.clone();
+        let _storage =
+            polylogue_store::storage_failure::on_failure(move || on_storage_failure.cancel());
+        steps.next("starting the writers");
+        let engine = polylogue_engine::Engine::new(engine, archive)
+            .map_err(|e| ServeFailure::Start(std::io::Error::other(e.to_string())))?;
+        steps.next("preparing the index");
+        let result = engine.prepare_index();
+        supervisor.join().map_err(ServeFailure::Run)?;
+        if stop.is_cancelled() {
+            return Err(ServeFailure::Run(std::io::Error::other(
+                "index preparation interrupted",
+            )));
+        }
+        return result
+            .map(Some)
+            .map_err(|e| ServeFailure::Run(std::io::Error::other(e.to_string())));
+    }
     let runtime = service::start_owned(
         Arc::clone(&startup.config),
         engine,

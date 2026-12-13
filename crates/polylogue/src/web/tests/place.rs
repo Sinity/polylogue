@@ -652,7 +652,6 @@ fn changed_page_restarts_the_read_without_its_expired_step_cursor() {
     };
     write(json!({"verb":"note","as":"page","text":"Triage"}));
     write(json!({"verb":"note","as":"heading","text":"Review the evidence. ".repeat(120)}));
-    r.w.wait_for_notice_checkpoint();
     rt().block_on(async {
         let url = polylogue_render::html::reference_url("page:triage").unwrap();
         assert_eq!(url, "/rows?selection=page%3Atriage&steps=read");
@@ -671,7 +670,6 @@ fn changed_page_restarts_the_read_without_its_expired_step_cursor() {
                 .is_some()
         );
         write(json!({"verb":"note","as":"heading","text":"New slot"}));
-        r.w.wait_for_notice_checkpoint();
         let (status, _, failed) = send_html(&r, &next).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{failed}");
         assert!(failed.contains("stale_cursor"), "{failed}");

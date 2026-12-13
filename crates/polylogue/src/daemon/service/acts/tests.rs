@@ -600,31 +600,37 @@ fn retrying_a_role_send_repeats_the_instance_it_started() {
     assert_eq!(turns(fixture.path()).len(), turns_before);
 }
 
-/// Markup is not parsed yet, so the pack names the MCP operation that
-/// records an answer.
+/// Parse the exact argument example sent to a recipient.
+fn reply_arguments(text: &str) -> serde_json::Value {
+    let raw = text
+        .rsplit_once(" in `")
+        .unwrap()
+        .1
+        .split_once("`. ")
+        .unwrap()
+        .0;
+    serde_json::from_str(raw).unwrap()
+}
+
 #[test]
 fn message_text_names_the_write_tool() {
     let reply = "Reach the sender with a `send` step (tool `polylogue_act`).";
-    let answer = format!(
-        "Answer with Polylogue's MCP `rows` operation (tool `polylogue_write`): `selection` and `replies_to` both name `annotation:p1@p1`; use a `note` step with `as: finding` and your answer as `text`. {reply}"
-    );
-    assert_eq!(
-        message_text("d1", "p1", "operator", reply, "rebase please", None),
-        format!("Message from operator (delivery:d1, annotation:p1):\nrebase please\n{answer}")
-    );
-    assert_eq!(
-        message_text(
-            "d1",
-            "p1",
-            "operator",
-            reply,
-            "rebase please",
-            Some("session:x")
-        ),
-        format!(
-            "Message from operator (delivery:d1, annotation:p1):\nrebase please\nAbout: session:x\n{answer}"
-        )
-    );
+    for about in [None, Some("session:x")] {
+        let text = message_text("d1", "p1", "operator", reply, "rebase please", about);
+        let header = "Message from operator (delivery:d1, annotation:p1):\nrebase please\n";
+        let subject = about.map(|s| format!("About: {s}\n")).unwrap_or_default();
+        assert!(text.starts_with(&format!(
+            "{header}{subject}To record a reply, use `polylogue_write` with operation `rows`"
+        )));
+        assert!(text.ends_with(reply));
+        assert_eq!(
+            reply_arguments(&text),
+            json!({
+                "selection":"annotation:p1@p1",
+                "steps":[{"verb":"note","text":"Your answer","as":"finding","replies_to":["annotation:p1@p1"]}]
+            })
+        );
+    }
 }
 
 /// A message that starts a new role instance tells it how to answer.
@@ -639,7 +645,7 @@ fn new_instance_ping_text_says_how_to_reply() {
     );
     assert_eq!(
         text,
-        "Message from operator:\nrebase please\nAbout: session:x\nAnswer with a note replying to `delivery:d1` (`replies_to`, tool `polylogue_write`). Reach the sender with a `send` step (tool `polylogue_act`)."
+        "Message from operator:\nrebase please\nAbout: session:x\nTo record a reply, include `\"replies_to\":[\"delivery:d1\"]` in the `note` step of `polylogue_write`. Reach the sender with a `send` step (tool `polylogue_act`)."
     );
 }
 
@@ -696,8 +702,8 @@ fn a_message_names_who_a_reply_reaches() {
 /// An answer written the way the pack says is an annotation linked to the message.
 #[test]
 fn an_authored_finding_replies_to_the_message() {
-    use polylogue_model::annotation::{AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink};
-    let d = test_daemon::start_with_clock("answer through assert", at("2026-03-02T10:00:00Z"));
+    use polylogue_model::annotation::LinkRole;
+    let d = test_daemon::start_with_clock("answer through rows", at("2026-03-02T10:00:00Z"));
     let sent = crate::test_answers::json(
         super::send(
             &d.daemon,
@@ -716,35 +722,15 @@ fn an_authored_finding_replies_to_the_message() {
     let reader = d.daemon.reads.reader().unwrap();
     let (_, text) = reader.delivery(delivery).unwrap().unwrap();
     drop(reader);
-    let instruction =
-        format!("`selection` and `replies_to` both name `annotation:{message}@{message}`");
-    assert!(text.contains(&instruction), "{text}");
-    let answer = NewAnnotation {
-        kind: AnnotationKind::Finding,
-        key: None,
-        value: Some(serde_json::json!("rebased onto master")),
-        valid_until: None,
-        links: [LinkRole::About, LinkRole::RepliesTo]
-            .into_iter()
-            .map(|role| NewAnnotationLink {
-                role,
-                reference: polylogue_model::Reference::parse(&format!(
-                    "annotation:{message}@{message}"
-                ))
-                .unwrap(),
-            })
-            .collect(),
+    let mut arguments = reply_arguments(&text);
+    arguments["steps"][0]["text"] = json!("rebased onto master");
+    let answer = test_daemon::Call::new("rows", arguments).answer(&d.daemon);
+    let crate::protocol::line::StepAnswer::WroteEach(outcome) = crate::test_answers::step(answer)
+    else {
+        panic!("expected a note on the message");
     };
-    let written = author(
-        &d.daemon,
-        &invocation(&d),
-        "answer".into(),
-        UserWrite::Assert {
-            annotations: vec![answer],
-        },
-    )
-    .unwrap();
-    let id = written.id.as_str();
+    assert_eq!(outcome.written, 1);
+    let id = outcome.id.as_deref().unwrap();
     let reader = d.daemon.reads.reader().unwrap();
     let stored = reader
         .annotation(&polylogue_model::RevisionReference::exact(
@@ -1499,6 +1485,38 @@ fn queued_for_resume(d: &test_daemon::TestDaemon, id: &str) {
         DeliveryFacts::new(DeliveryOutcome::Routed, Some(Channel::Resume), "queued"),
     )
     .unwrap();
+}
+
+#[test]
+fn preparing_an_index_leaves_the_queued_resume_for_the_serving_daemon() {
+    use crate::daemon::server::{DaemonRun, serve};
+    let mut d = test_daemon::start_with_clock("pending", at("2026-03-01T10:05:00Z"));
+    queued_for_resume(&d, "queued");
+    assert!(claim_ids(&d).is_empty());
+    let root = d.daemon.archive.root.clone();
+    let startup = crate::config::Startup::for_test(d.config.clone(), &root);
+    let paths = polylogue_store::paths::HomePaths::of(&root);
+    let position = || {
+        let pool = polylogue_store::ReadPool::observe(&paths).unwrap();
+        let position = pool.reader().unwrap().read_position().unwrap();
+        (position.inputs, position.authored)
+    };
+    d.restart_after_stop(|| {
+        let before = position();
+        let run = serve(
+            &startup,
+            DaemonRun {
+                prepared_index: None,
+                captures: false,
+                lifetime: polylogue_engine::Lifetime::UntilIdle,
+            },
+        );
+        let summary = run.result.unwrap().unwrap();
+        assert_eq!(run.exit, 0, "{summary:?}");
+        assert_eq!(position(), before);
+    });
+    assert_eq!(claim_ids(&d), ["queued"]);
+    assert!(claim_ids(&d).is_empty());
 }
 
 #[test]

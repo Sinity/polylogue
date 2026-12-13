@@ -134,7 +134,7 @@ fn parent_selection_uses_structural_and_credit_order_after_withdrawal() {
                 compose::MessageClaim {
                     input: &held.input,
                     route: held.route,
-                    main: true,
+                    kind: None,
                     session: &held.session,
                     observed: Some(observed[i]),
                     completion: held.completion,
@@ -148,7 +148,6 @@ fn parent_selection_uses_structural_and_credit_order_after_withdrawal() {
         let composed = compose::message::<StoreError>(
             &claims,
             None,
-            |_| Ok(false),
             |_, _| Ok(false),
             |_| Ok(false),
             |_, _| Ok(false),

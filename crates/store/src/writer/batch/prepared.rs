@@ -1,5 +1,6 @@
 use super::*;
 use crate::encoding::PreparedEvent;
+use crate::writer::session_rows::MeasuredBlocks;
 use polylogue_model::{
     Alias, BackgroundUpdate, CopyObservation, DocumentId, FinishState, IdKind, MessageAttributes,
     MessageId, RepoLookup, Route,
@@ -53,6 +54,8 @@ pub(crate) struct MessageFacts {
     pub id_kind: IdKind,
     pub content_name: Option<String>,
     pub attributes: MessageAttributes,
+    #[serde(skip)]
+    pub(in crate::writer) projection: Option<Box<MeasuredBlocks>>,
     page_text: bool,
     native_finish: FinishState,
     export_finish: FinishState,
@@ -128,7 +131,15 @@ impl PreparedRows {
 impl ParsePart {
     pub(crate) fn prepare(
         self,
+        available: impl FnMut(BlobHash) -> Result<Option<u64>>,
+    ) -> Result<PreparedPart> {
+        self.prepare_with_budget(available, 4 * 1024 * 1024)
+    }
+
+    pub(in crate::writer) fn prepare_with_budget(
+        self,
         mut available: impl FnMut(BlobHash) -> Result<Option<u64>>,
+        mut remaining: usize,
     ) -> Result<PreparedPart> {
         self.validate_export()?;
         self.counts.check()?;
@@ -214,7 +225,7 @@ impl ParsePart {
         for mut row in output.messages {
             let content_name = crate::chain_names::unnumbered_message_id(&row).map(str::to_owned);
             let stored = &row.attributes.stored_fields;
-            let packed = match &row.attributes.block_selection {
+            let mut packed = match &row.attributes.block_selection {
                 Some(selection) => PreparedMessage::projected_with_attachments(
                     &mut row.message,
                     selection,
@@ -246,6 +257,12 @@ impl ParsePart {
                     response: row.response,
                     id_kind: row.id_kind,
                     content_name,
+                    projection: MeasuredBlocks::prepare(
+                        message.blocks,
+                        &mut packed,
+                        !stored.is_empty(),
+                        &mut remaining,
+                    ),
                     attributes: row.attributes,
                     page_text: row.page_text,
                 },
