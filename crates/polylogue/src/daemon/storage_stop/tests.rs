@@ -90,12 +90,13 @@ fn a_failed_register_sync_stops_the_daemon_and_names_the_log() {
         }],
     };
     let writes = &daemon.daemon.writer();
-    // The write commits, its sync fails, and the writer stops before answering.
+    // The write commits, its sync fails, and the writer stops before
+    // answering: the caller hears of the failed sync, not of a stop.
     let answer = writes
         .archive()
         .user(context.invocation().request("storage-test".into(), write));
     assert!(
-        matches!(answer, Err(polylogue_store::StoreError::WriterGone)),
+        matches!(answer, Err(polylogue_store::StoreError::StorageFailed(_))),
         "{answer:?}"
     );
     let stopped = tokio::runtime::Builder::new_current_thread()

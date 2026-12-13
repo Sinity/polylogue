@@ -254,8 +254,43 @@ struct WriterShared {
     /// The commit numbers committed so far, which the index writer follows.
     followed: Arc<Mutex<Position>>,
     commits: crate::completion::CommitEvents,
+    /// Set when the writers are asked to stop: a thread that ends before
+    /// it is a failure ([`crate::writer_exit`]).
+    closed: std::sync::atomic::AtomicBool,
     #[cfg(any(test, feature = "fixture"))]
     dispatch: dispatch::DispatchPauses,
+}
+
+impl WriterShared {
+    /// The error for a writer that no longer takes work: a failed sync, its
+    /// recorded failure, the stop the process asked for, or an end nobody
+    /// asked for.
+    fn gone(&self) -> StoreError {
+        if let Some(failure) = crate::storage_failure::recorded() {
+            return StoreError::StorageFailed(failure);
+        }
+        if let Some(failure) = self.location.writer_failure() {
+            return StoreError::Failed(failure);
+        }
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return StoreError::WriterGone;
+        }
+        // A writer that ended unasked, answered before its guard records
+        // why (a panic unwinding past the reply).
+        StoreError::Failed(polylogue_model::Failure::bug(
+            "",
+            "the archive writer ended without being asked to stop; the daemon stops so that it is started again",
+        ))
+    }
+
+    /// Holds a writer thread's run, recording an end nobody asked for.
+    fn exit_guard(&self, thread: &'static str) -> crate::writer_exit::ExitGuard<'_> {
+        crate::writer_exit::ExitGuard {
+            exits: &self.location.state.writer_exits,
+            thread,
+            closed: &self.closed,
+        }
+    }
 }
 
 /// Read-only access to the checkpoint and wakeups of the existing archive writers.
@@ -346,6 +381,7 @@ impl ArchiveWriter {
             report: Arc::default(),
             followed: Arc::new(Mutex::new(position)),
             commits,
+            closed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "fixture"))]
             dispatch: Default::default(),
         });
@@ -360,12 +396,18 @@ impl ArchiveWriter {
         let mut queries = inner(queries, ArchiveSchema::Queries);
         let handles = vec![
             polylogue_model::spawn_named(CAPTURE_WRITER_THREAD, move || {
+                let shared = Arc::clone(&capture.shared);
+                let _exit = shared.exit_guard(CAPTURE_WRITER_THREAD);
                 capture.run_capture(&capture_rx, segments)
             })?,
             polylogue_model::spawn_named(AUTHORED_WRITER_THREAD, move || {
+                let shared = Arc::clone(&authored.shared);
+                let _exit = shared.exit_guard(AUTHORED_WRITER_THREAD);
                 authored.run_queue(&authored_rx, Queue::Authored)
             })?,
             polylogue_model::spawn_named(QUERY_WRITER_THREAD, move || {
+                let shared = Arc::clone(&queries.shared);
+                let _exit = shared.exit_guard(QUERY_WRITER_THREAD);
                 queries.run_queue(&queries_rx, Queue::Queries)
             })?,
         ];
@@ -380,7 +422,7 @@ impl ArchiveWriter {
     }
 
     /// Ends the threads after what they were handed; later calls fail with
-    /// [`StoreError::WriterGone`].
+    /// [`self.0.gone()`].
     pub fn stop(&mut self) {
         self.sender.close();
         for handle in self.handles.drain(..) {
@@ -408,9 +450,9 @@ impl ArchiveSender {
             .capture
             .locked()
             .as_ref()
-            .ok_or(StoreError::WriterGone)?
+            .ok_or(self.0.gone())?
             .send(message)
-            .map_err(|_| StoreError::WriterGone)
+            .map_err(|_| self.0.gone())
     }
 
     /// Store unattached bodies through the same queue as observations.
@@ -428,7 +470,7 @@ impl ArchiveSender {
         }
         let (reply, wait) = sync_channel(1);
         self.send_capture(Capture::Admit(captured::Submission::Blobs(files, reply)))?;
-        wait.recv().map_err(|_| StoreError::WriterGone)?
+        wait.recv().map_err(|_| self.0.gone())?
     }
 
     fn signal(&self, queue: Queue) -> &Mutex<Option<SyncSender<Signal>>> {
@@ -455,6 +497,9 @@ impl ArchiveSender {
     }
 
     fn close(&self) {
+        self.0
+            .closed
+            .store(true, std::sync::atomic::Ordering::Release);
         self.0.users.close();
         self.0.query_queue.close();
         if let Some(sender) = self.0.capture.locked().take() {
@@ -470,7 +515,7 @@ impl ArchiveSender {
     fn send_user(&self, queue: Queue, message: UserMsg) -> Result<()> {
         self.queue(queue)
             .push_wait(message)
-            .map_err(|_| StoreError::WriterGone)?;
+            .map_err(|_| self.0.gone())?;
         self.wake(queue);
         Ok(())
     }
@@ -487,18 +532,18 @@ impl ArchiveSender {
                 .authored
                 .locked()
                 .as_ref()
-                .ok_or(StoreError::WriterGone)?
+                .ok_or(self.0.gone())?
                 .send(Signal::Restored(Box::new(group), reply))
-                .map_err(|_| StoreError::WriterGone),
+                .map_err(|_| self.0.gone()),
         }?;
-        wait.recv().map_err(|_| StoreError::WriterGone)?
+        wait.recv().map_err(|_| self.0.gone())?
     }
 
     /// Waits until every capture group handed over before is committed.
     pub fn flush(&self) -> Result<()> {
         let (reply, wait) = sync_channel(1);
         self.send_capture(Capture::Flush(reply))?;
-        wait.recv().map_err(|_| StoreError::WriterGone)
+        wait.recv().map_err(|_| self.0.gone())
     }
 
     /// Writes one user request once its request ID, and waits for its
@@ -533,7 +578,7 @@ impl ArchiveSender {
         let (reply, wait) = sync_channel(1);
         slot.push(UserMsg::Request(Box::new(submission), step, reply))?;
         self.wake(Queue::Authored);
-        wait.recv().map_err(|_| StoreError::WriterGone)?
+        wait.recv().map_err(|_| self.0.gone())?
     }
 
     /// [`Self::submit`] with no limit, answering only the outcome.
@@ -563,7 +608,7 @@ impl ArchiveSender {
                     write
                 }),
             ))),
-            Err(_) => Err(StoreError::WriterGone),
+            Err(_) => Err(self.0.gone()),
         }
     }
 
@@ -591,7 +636,7 @@ impl ArchiveSender {
                 None,
                 reply,
             ))
-            .map_err(|_| StoreError::WriterGone)?;
+            .map_err(|_| self.0.gone())?;
         pending.push(request);
         drop(pending);
         self.wake(Queue::Authored);
@@ -631,6 +676,8 @@ impl ArchiveSender {
     }
 
     /// The commit numbers committed so far, for the index writer to follow.
+    /// Each is published after its commit's sync: a position here is on
+    /// disk, while a reader can see a commit before its sync ends.
     pub fn committed_position(&self) -> Position {
         *self.0.followed.locked()
     }
@@ -647,7 +694,7 @@ impl ArchiveSender {
             Queue::Authored,
             UserMsg::Consume(Box::new(request), parent, reply),
         )?;
-        wait.recv().map_err(|_| StoreError::WriterGone)?
+        wait.recv().map_err(|_| self.0.gone())?
     }
 
     pub fn pending_mail(
@@ -725,9 +772,9 @@ impl ArchiveSender {
         self.0
             .query_queue
             .push_unbounded(UserMsg::PreparedObjects(Box::new(prepared), reply))
-            .map_err(|_| StoreError::WriterGone)?;
+            .map_err(|_| self.0.gone())?;
         self.wake(Queue::Queries);
-        wait.recv().map_err(|_| StoreError::WriterGone)?
+        wait.recv().map_err(|_| self.0.gone())?
     }
 }
 
@@ -811,10 +858,14 @@ impl WriterThread {
                 Capture::Flush(reply) => {
                     let _ = reply.send(());
                 }
-                Capture::Stop => return,
+                Capture::Stop => {
+                    segments.close();
+                    return;
+                }
             }
             self.restart_full_log(crate::archive::WAL_AUTOCHECKPOINT);
         }
+        segments.close();
     }
 
     /// The authored or query writer's loop: each signal serves the queue;

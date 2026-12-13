@@ -330,3 +330,36 @@ fn standalone_history_is_published_after_sync_and_only_once() {
         0
     );
 }
+
+/// Each commit records how far the segment was committed; a clean stop
+/// leaves that record replaced whole, naming the segment's last committed
+/// byte, with no staged copy beside it.
+#[test]
+fn a_clean_stop_records_the_committed_length() {
+    let directory = tempfile::tempdir().unwrap();
+    let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
+    {
+        let writer = Writer::start(&archive).unwrap();
+        writer
+            .store_blob(archive.prepare_bytes(&b"synthetic blob\n"[..]).unwrap())
+            .unwrap();
+    }
+    let paths = crate::paths::HomePaths::of(directory.path());
+    let recorded = std::fs::read(paths.segment_committed_length()).unwrap();
+    let committed: i64 = crate::archive::open_read(&paths.inputs_db())
+        .unwrap()
+        .query_row("SELECT committed_length FROM segment_file", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        u64::from_le_bytes(recorded.try_into().unwrap()),
+        committed as u64
+    );
+    assert!(
+        !paths
+            .segment_committed_length()
+            .with_extension("new")
+            .exists()
+    );
+}

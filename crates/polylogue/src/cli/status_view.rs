@@ -208,10 +208,8 @@ fn header(status: &Answer, view: &View<'_>) -> Vec<String> {
     if let Some(previous) = &status.previous_run {
         parts.push(format!("previous run {}", clean(&previous.to_string())));
     }
-    parts.push(format!(
-        "prices {}",
-        &status.prices.hash[..12.min(status.prices.hash.len())]
-    ));
+    // The catalog's hash is in the JSON reply; its label says which it is.
+    parts.push(format!("prices {}", clean(&status.prices.label)));
     if let Some(web) = &status.web {
         parts.push(format!("web {}", clean(&web.origin)));
     }
@@ -512,13 +510,13 @@ fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
         }
         if log.copies_stopped_short > 0 {
             lines.push(format!(
-                "index log: {} copies stopped short by a reader",
+                "index log: {} times a read of an older state kept the log from being copied into the index in full; the copy finishes later",
                 count_words(log.copies_stopped_short)
             ));
         }
         if log.truncations_refused > 0 {
             lines.push(format!(
-                "index log: {} truncations refused by a reader",
+                "index log: {} times a read still open kept the copied log from being emptied; it grows until that read ends",
                 count_words(log.truncations_refused)
             ));
         }
@@ -606,14 +604,14 @@ fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
                 lines.push(format!(
                     "embedding free tokens, {}: {} left of {} {} ({} sent)",
                     clean(&model.model),
-                    count_words(model.free_tokens_left),
-                    count_words(model.free_tokens),
+                    polylogue_render::exact_count(model.free_tokens_left),
+                    polylogue_render::exact_count(model.free_tokens),
                     if model.free_tokens_stated {
                         "stated"
                     } else {
                         "assumed, not stated"
                     },
-                    count_words(model.tokens_sent),
+                    polylogue_render::exact_count(model.tokens_sent),
                 ));
             }
             if spending

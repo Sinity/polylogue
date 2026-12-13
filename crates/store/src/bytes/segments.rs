@@ -15,7 +15,6 @@ use crate::paths::{HomePaths, SEGMENT_TARGET, segment_name, segment_number};
 use crate::staging::PreparedBytes;
 use crate::{Result, StoreError, WriteReport};
 use rusqlite::Connection;
-use std::os::unix::fs::FileExt as _;
 use std::time::Instant;
 
 pub(crate) struct SegmentHome {
@@ -24,6 +23,9 @@ pub(crate) struct SegmentHome {
     number: u32,
     /// `None` after a failure or a rotation, until the next put opens it.
     writer: Option<hashed_blobs::SegmentWriter>,
+    /// The committed length last recorded without a sync, which a clean
+    /// stop records again durably.
+    unsynced: Option<u64>,
 }
 
 impl SegmentHome {
@@ -33,7 +35,22 @@ impl SegmentHome {
             paths: paths.clone(),
             number,
             writer: Some(writer),
+            unsynced: None,
         })
+    }
+
+    /// Records the committed length durably at a clean stop. Every commit
+    /// is already synced; a record that cannot be written leaves an earlier
+    /// length, as a crash would, so it is reported and nothing stops.
+    pub(crate) fn close(&mut self) {
+        if let Some(end) = self.unsynced.take()
+            && let Err(error) = record_length(&self.paths, end, true)
+        {
+            crate::log!(
+                warning,
+                "could not record the committed segment length at the stop: {error}"
+            );
+        }
     }
 
     pub(super) fn store(
@@ -89,7 +106,19 @@ impl SegmentHome {
             .as_mut()
             .ok_or_else(|| StoreError::internal("a recorded group without its segment"))?;
         writer.acknowledge(&synced)?;
-        record_length(&self.paths, synced.end)?;
+        // The group's commit is already visible. The record is not synced
+        // here ([`record_length`]): a crash can leave it naming an earlier
+        // commit's length, never a later one; rotation and a clean stop
+        // sync it. A record that cannot be written stops writing for the
+        // boot, like a failed sync.
+        if let Err(error) = record_length(&self.paths, synced.end, false) {
+            let failure = crate::storage_failure::StorageFailure::record_sync_failure(
+                self.paths.segment_committed_length(),
+                &error,
+            );
+            panic!("{failure}");
+        }
+        self.unsynced = Some(synced.end);
         if synced.end >= SEGMENT_TARGET {
             // Open the next segment when a group has bytes for it, through
             // the same checks as startup.
@@ -155,7 +184,12 @@ fn open(conn: &Connection, paths: &HomePaths) -> Result<(u32, hashed_blobs::Segm
     }
     let writer = open_checked(paths, next, append_at)?;
     if next != current {
-        record_length(paths, 0)?;
+        record_length(paths, 0, true).map_err(|error| {
+            StoreError::StorageFailed(crate::storage_failure::StorageFailure::record_sync_failure(
+                paths.segment_committed_length(),
+                &error,
+            ))
+        })?;
     }
     Ok((next, writer))
 }
@@ -224,12 +258,31 @@ fn recorded_length(paths: &HomePaths) -> Result<Option<u64>> {
 
 /// Written after the commit that recorded `length` was synced, so it never
 /// names more than a synced record does; 0 when a new segment starts.
-fn record_length(paths: &HomePaths, length: u64) -> Result<()> {
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(paths.segment_committed_length())?;
-    file.write_all_at(&length.to_le_bytes(), 0)?;
+///
+/// With `durable` (a new segment, a clean stop) the file is replaced whole
+/// and synced with its directory. After each commit it is only overwritten
+/// in place, unsynced: one aligned 8-byte write inside one sector, so it is
+/// never torn, and a crash can at worst leave an earlier commit's length.
+/// Syncing it at every commit doubled a small capture's commit time, and a
+/// replace without a sync still cost a third more on btrfs.
+fn record_length(paths: &HomePaths, length: u64, durable: bool) -> Result<()> {
+    let path = paths.segment_committed_length();
+    if !durable {
+        use std::os::unix::fs::FileExt as _;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        file.write_all_at(&length.to_le_bytes(), 0)?;
+        return Ok(());
+    }
+    use std::io::Write as _;
+    let staged = path.with_extension("new");
+    let mut file = std::fs::File::create(&staged)?;
+    file.write_all(&length.to_le_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&staged, &path)?;
+    std::fs::File::open(paths.segments_dir())?.sync_all()?;
     Ok(())
 }

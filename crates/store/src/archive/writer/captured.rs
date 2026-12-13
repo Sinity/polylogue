@@ -68,7 +68,7 @@ impl ArchiveSender {
     pub fn commit_groups(&self, units: Vec<Vec<PreparedBatch>>) -> Result<StoredGroup> {
         self.enqueue_originals(units, true)?
             .recv()
-            .map_err(|_| StoreError::WriterGone)
+            .map_err(|_| self.0.gone())
     }
 
     /// Queue a path-only observation. A refusal is reported at the next flush.
@@ -182,6 +182,15 @@ impl WriterThread {
                         | StoreError::BlobCorrupt(_)
                         | StoreError::Blobs(hashed_blobs::Error::Io(_))
                 );
+                // The daemon is woken to stop and be started again before
+                // anyone hears of the failure. A failed sync stops it for
+                // the boot instead, which the record leaves alone.
+                if !running {
+                    self.shared.location.state.writer_exits.record(
+                        super::CAPTURE_WRITER_THREAD,
+                        polylogue_model::Failure::of(&error),
+                    );
+                }
                 (Position::default(), Vec::new().into_iter(), Some(error))
             }
         };

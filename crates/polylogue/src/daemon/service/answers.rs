@@ -576,7 +576,7 @@ pub(crate) fn write_from_read(
 }
 
 pub(crate) fn browser_refusal<T>(refused: crate::browser::actions::ChatActionRefusal) -> Answer<T> {
-    error(refused.0, refused.0.as_str())
+    error(refused.0, refused.message())
 }
 
 pub(crate) fn ok(data: impl serde::Serialize) -> Answer<Value> {

@@ -41,6 +41,40 @@ pub(super) fn providers_where(
 #[derive(Debug, PartialEq, Eq)]
 pub struct ChatActionRefusal(pub polylogue_model::Code);
 
+impl ChatActionRefusal {
+    /// What the refusal means and what to do, in plain words.
+    pub fn message(&self) -> String {
+        use polylogue_model::Code;
+        match self.0 {
+            Code::UnsupportedProvider => format!(
+                "this provider cannot be driven from the browser; use one of: {}",
+                providers().collect::<Vec<_>>().join(", ")
+            ),
+            Code::EmptyText => "the message is empty; give the text to send".into(),
+            Code::ModelRequired => {
+                "an effort needs a model: name the model as the provider's menu shows it".into()
+            }
+            Code::AttachmentNameNotABasename => {
+                "an attachment's name must be a plain file name, not a path".into()
+            }
+            Code::InvalidAction => {
+                "the request could not be recorded: its fields must be plain text and its attachments named files, with no value JSON cannot hold exactly".into()
+            }
+            Code::SinceIsADateOrTime => {
+                "`since` must be a date (2026-10-01) or a timestamp (2026-10-01T12:00:00Z)".into()
+            }
+            Code::UnknownChatAction => {
+                "no chat action has this ID; list the pending ones and use an ID from there".into()
+            }
+            Code::UnknownImportJob => {
+                "no import job has this ID; start an import, or use the ID its start returned"
+                    .into()
+            }
+            code => code.as_str().replace('_', " "),
+        }
+    }
+}
+
 /// A request to draft or submit one turn in a chat web page.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ChatRequest {

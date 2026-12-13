@@ -41,6 +41,7 @@ mod hook_fields;
 mod import_counts;
 mod input_totals;
 mod known_inputs;
+mod working_directories;
 pub use import_counts::{ImportCounts, ImportRecordOutcomes, ImportedInput};
 mod parents;
 mod revisions;
@@ -453,6 +454,11 @@ pub struct KnownInput {
     /// The current revision chain and how many of its bytes are stored.
     pub chain: Option<i64>,
     pub stored: u64,
+    /// The inputs.db commit that recorded the latest of these facts. A
+    /// commit is visible before its sync ends; only a position the writer
+    /// published after its sync ([`crate::archive::writer::ArchiveSender::committed_position`])
+    /// shows it on disk.
+    pub committed_at: u64,
 }
 
 /// The archive's latest revision of an input, without its index state.
@@ -920,6 +926,7 @@ impl ReadPool {
                     state.waiters += 1;
                     self.changed.notify_all();
                 }
+                limit::ReadLimit::set_stage("waiting for a free reader");
                 state = match limit.as_ref().and_then(limit::ReadLimit::remaining) {
                     Some(left) => {
                         self.available
@@ -965,7 +972,7 @@ impl ReadPool {
         });
         let (conn, files) = match idle {
             Some(connection) => connection,
-            None => match reader.open_with(connect)? {
+            None => match open_new(&reader, connect)? {
                 Some(connection) => connection,
                 None => reader.open()?,
             },
@@ -995,6 +1002,15 @@ impl ReadPool {
         state.idle.clear();
         self.available.notify_all();
     }
+}
+
+/// Opens a new connection for `reader`, named as its own stage.
+fn open_new(
+    reader: &Reader<'_>,
+    connect: impl FnOnce(&Path) -> Result<Connection>,
+) -> Result<Option<IndexConnection>> {
+    limit::ReadLimit::set_stage("opening a reader connection");
+    reader.open_with(connect)
 }
 
 fn wake_all(state: &Mutex<PoolState>, available: &Condvar) {

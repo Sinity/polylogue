@@ -62,6 +62,16 @@ pub(crate) struct Policy {
     pub pages: bool,
     /// Prepares context within the request's token budget.
     pub budgeted: bool,
+    /// The latency class of these arguments, when it is not the row's:
+    /// a line's class follows its steps.
+    pub latency: Option<command_surface::LatencyClass>,
+}
+
+impl Policy {
+    /// The latency class the request is held to.
+    pub(crate) fn latency(&self, row: &Command) -> command_surface::LatencyClass {
+        self.latency.unwrap_or(row.latency)
+    }
 }
 
 /// How long a request's reads may run.
@@ -96,6 +106,7 @@ impl Policy {
         late: DeadlineAnswer::Refuse,
         pages: false,
         budgeted: false,
+        latency: None,
     };
 
     /// A write.
@@ -554,7 +565,7 @@ fn respond<O: Operation>(
     }
     let started = (policy.pages && policy.bound == ReadTimeLimit::Whole && !policy.changes_archive)
         .then(std::time::Instant::now);
-    let limit = limit(request.deadline, &policy, row.latency, caller);
+    let limit = limit(request.deadline, &policy, policy.latency(row), caller);
     let scope = if policy.changes_archive || !policy.pin_scope {
         None
     } else {

@@ -31,7 +31,13 @@ fn otlp_disk_ordering_and_refused_prefix_stays_out_after_index_deletion() {
     fs::write(&original, format!("{good}\n{bad}!\n{repeated}\n")).unwrap();
     let expected;
     {
-        let (mut e, _lock) = w.engine(64);
+        // The import's reply waits for its parse for at most `live_every`;
+        // make that bound unreachable, so the reply comes when the parse is
+        // read whatever the host's load, and counts every message.
+        let mut config = w.config(64);
+        config.live_every = std::time::Duration::from_secs(3600);
+        let (archive, _lock) = Archive::open_or_create(&w.root).unwrap();
+        let mut e = Engine::new(config, archive).unwrap();
         polylogue_testkit::install_empty_index(&mut e);
         let imported = e.import(std::slice::from_ref(&original)).unwrap();
         assert!(imported.refused.is_empty(), "{imported:?}");

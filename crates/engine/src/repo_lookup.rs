@@ -173,13 +173,15 @@ pub struct Background {
 }
 
 impl Background {
-    /// Starts writing the lookups of the working directories `rows` name
-    /// (session rows with `cwd` and `cwd_json`) into `dir`, unless the last
-    /// refresh is still running. `Ok(false)`: nothing started. An error is
-    /// the finished refresh's; a new one has started regardless.
+    /// Starts writing the lookups of the working directories the index's
+    /// sessions name into `dir`, unless the last refresh is still running.
+    /// The sessions are read on the refresh's thread too: over a large index
+    /// that read takes seconds, and the loop never waits for it.
+    /// `Ok(false)`: nothing started. An error is the finished refresh's; a
+    /// new one has started regardless.
     pub fn start(
         &mut self,
-        rows: Vec<serde_json::Value>,
+        reads: std::sync::Arc<polylogue_store::ReadPool>,
         dir: PathBuf,
         read_at: String,
     ) -> io::Result<bool> {
@@ -205,7 +207,13 @@ impl Background {
                     let outcome = polylogue_store::fault::check("repo_lookup.refresh", "")
                         .map_err(io::Error::other)
                         .and_then(|()| {
-                            refresh(working_directories(&rows), &dir, &mut cache, &read_at)
+                            reads
+                                .reader()
+                                .and_then(|reader| reader.session_working_directories())
+                                .map_err(io::Error::other)
+                        })
+                        .and_then(|named| {
+                            refresh(working_directories(named), &dir, &mut cache, &read_at)
                         });
                     (cache, outcome)
                 })?,
@@ -296,21 +304,9 @@ fn write_lookup(
     Ok(true)
 }
 
-/// Every working directory a session row names: its last and the earlier
-/// ones `cwd_json` lists.
-pub fn working_directories(rows: &[serde_json::Value]) -> BTreeSet<PathBuf> {
-    let mut out = BTreeSet::new();
-    for row in rows {
-        if let Some(c) = row["cwd"].as_str() {
-            out.insert(PathBuf::from(c));
-        }
-        if let Some(list) = row["cwd_json"]
-            .as_str()
-            .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
-        {
-            out.extend(list.into_iter().map(PathBuf::from));
-        }
-    }
+/// The working directories sessions name that are directories here.
+pub fn working_directories(named: BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
+    let mut out = named;
     out.retain(|p| p.is_absolute() && p.is_dir());
     out
 }

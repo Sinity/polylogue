@@ -5,6 +5,9 @@ use command_surface::CallerEvidence;
 use polylogue_model::Reason;
 use serde::Serialize;
 
+mod identity;
+pub use identity::cache_in as cache_identity_in;
+
 /// A display belongs to one reply, even on a persistent connection that
 /// sends the same request twice. The reply id is the socket's SSE id.
 #[derive(Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -91,10 +94,10 @@ pub fn revision() -> Option<&'static str> {
     option_env!("POLYLOGUE_REVISION").filter(|revision| *revision != "unavailable")
 }
 
-/// The fingerprint of daemon operations, socket envelopes and native events.
-/// The socket schema test checks this value against the current declarations.
-pub const fn identity() -> &'static str {
-    "8182f64e0f77d4ce"
+/// The fingerprint of daemon operations, socket envelopes and native events
+/// ([`identity`](mod@identity)).
+pub fn identity() -> &'static str {
+    identity::computed()
 }
 
 /// Reads one request line. The protocol is compared before the rest is

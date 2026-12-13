@@ -88,6 +88,7 @@ pub mod timing;
 pub mod tool_databases;
 mod unit;
 pub(crate) mod user_state;
+mod writer_exit;
 pub use user_state::StepResult;
 mod snapshot_lock;
 pub mod user_writes;
@@ -188,7 +189,9 @@ pub enum StoreError {
     BlobCorrupt(polylogue_model::BlobHash),
     #[error("parse step refused: {0}")]
     Counts(#[from] polylogue_model::CountMismatch),
-    #[error("the writer has stopped")]
+    /// The writer was stopped because the process is stopping. A writer
+    /// that stopped on a failure answers with that failure instead.
+    #[error("the writer was stopped: the daemon is stopping")]
     WriterGone,
     /// The process is stopping ([`cancellation`]): the read, wait or
     /// reconstructible write it ended left nothing half done, and is done
@@ -357,7 +360,7 @@ impl StoreError {
             Self::IndexStartsEmpty => Code::IndexBuilding,
             Self::BlobCorrupt(_) => Code::BlobCorrupt,
             Self::Counts(_) => Code::Internal,
-            Self::WriterGone => Code::NotRunning,
+            Self::WriterGone => Code::ShuttingDown,
             Self::Stopped => Code::ShuttingDown,
             Self::StorageFailed(_) => Code::Io,
             Self::ReadDeadlineExceeded => Code::DeadlineExceeded,

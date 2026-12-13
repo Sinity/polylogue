@@ -201,10 +201,7 @@ fn status_shows_the_price_catalog_and_a_refused_override_file() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("price overrides refused"), "{text}");
     assert!(
-        text.contains(&format!(
-            "prices {}",
-            &prices["hash"].as_str().unwrap()[..12]
-        )),
+        text.contains(&format!("prices {}", prices["label"].as_str().unwrap())),
         "{text}"
     );
 }

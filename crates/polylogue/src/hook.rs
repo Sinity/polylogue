@@ -326,16 +326,25 @@ struct HookDeadline {
     allowance: Duration,
 }
 
+/// Now, once the socket protocol's identity is ready. Every request a hook
+/// sends carries it, and computing it (when no cache file holds it, as on
+/// the first run after an upgrade) takes longer than a hook's shortest
+/// budget, so a budget starts only after it.
+fn ready_now() -> Instant {
+    let _ = crate::protocol::wire::identity();
+    Instant::now()
+}
+
 impl HookDeadline {
     fn before(until: Instant) -> Self {
         Self {
             until,
-            allowance: until.saturating_duration_since(Instant::now()),
+            allowance: until.saturating_duration_since(ready_now()),
         }
     }
 
     fn capped(until: Instant, cap: Duration) -> Self {
-        let now = Instant::now();
+        let now = ready_now();
         let until = until.min(now + cap);
         Self {
             until,
@@ -345,7 +354,7 @@ impl HookDeadline {
 
     fn after(allowance: Duration) -> Self {
         Self {
-            until: Instant::now() + allowance,
+            until: ready_now() + allowance,
             allowance,
         }
     }
@@ -1022,7 +1031,7 @@ fn respond(
 }
 
 pub fn run(harness: Harness, event: &str, startup: &Startup) -> ExitCode {
-    let until = Instant::now() + CONTEXT_BUDGET;
+    let until = ready_now() + CONTEXT_BUDGET;
     let mut input = Vec::new();
     let payload = std::io::stdin()
         .read_to_end(&mut input)

@@ -116,7 +116,7 @@ pub(crate) struct Shape {
 }
 
 /// A task a worker holds: taken out of the waiting tasks to run a part.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Held<T> {
     pub task: T,
     pub shape: Shape,
@@ -170,6 +170,7 @@ pub(crate) enum After {
     Stopped,
 }
 
+#[derive(Clone)]
 struct Entry<T> {
     task: T,
     shape: Shape,
@@ -203,6 +204,7 @@ pub(crate) struct Figures {
     pub begun: usize,
 }
 
+#[derive(Clone)]
 pub(crate) struct Policy<T> {
     workers: usize,
     limit: u64,

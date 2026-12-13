@@ -104,6 +104,20 @@ fn append(path: &Path, bytes: &[u8], id: &str) -> io::Result<Frame> {
                     "a capture frame's length disagrees with its digest".to_string(),
                 ));
             }
+            // Only the last frame can be incomplete. A complete frame after
+            // this one means its length was damaged, and the frames after it
+            // were acknowledged: none of them is cut.
+            if let Some(later) = complete_frame_after(&file, position + HEADER_LEN as u64, length)?
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "the capture frame at byte {position} runs past the end of the log, \
+                         and a complete frame starts at byte {later}: its length is damaged; \
+                         the log is left as it is"
+                    ),
+                ));
+            }
             complete_tail(&mut file, position, &[&encoded, bytes])?;
             return recorded(&file, position, true);
         }
@@ -135,6 +149,48 @@ fn append(path: &Path, bytes: &[u8], id: &str) -> io::Result<Frame> {
     file.write_all(&encoded)?;
     file.write_all(bytes)?;
     recorded(&file, position, true)
+}
+
+/// The start of the first complete frame (a header whose bytes follow it
+/// whole and match its digest) at or after `from`, before `end`. Scanned in
+/// bounded parts; a candidate's bytes are hashed as they are read.
+fn complete_frame_after(file: &File, from: u64, end: u64) -> io::Result<Option<u64>> {
+    use std::os::unix::fs::FileExt as _;
+    const PART: usize = 64 << 10;
+    let mut buffer = vec![0; PART + HEADER_LEN];
+    let mut at = from;
+    while at + HEADER_LEN as u64 <= end {
+        let want = (end - at).min(buffer.len() as u64) as usize;
+        file.read_exact_at(&mut buffer[..want], at)?;
+        let starts = want + 1 - HEADER_LEN;
+        for offset in 0..starts {
+            let Ok(header) = Header::decode(&buffer[offset..offset + HEADER_LEN]) else {
+                continue;
+            };
+            let start = at + offset as u64;
+            let body = start + HEADER_LEN as u64;
+            if body
+                .checked_add(header.length)
+                .is_none_or(|frame_end| frame_end > end)
+            {
+                continue;
+            }
+            let mut verifier = header.verifier();
+            let mut read = 0;
+            let mut part = vec![0; PART.min(header.length as usize)];
+            while read < header.length {
+                let take = (header.length - read).min(part.len() as u64) as usize;
+                file.read_exact_at(&mut part[..take], body + read)?;
+                verifier.update(&part[..take]);
+                read += take as u64;
+            }
+            if verifier.verifies() {
+                return Ok(Some(start));
+            }
+        }
+        at += starts as u64;
+    }
+    Ok(None)
 }
 
 /// Writes `parts` as the frame that starts at `start`, where the file ends

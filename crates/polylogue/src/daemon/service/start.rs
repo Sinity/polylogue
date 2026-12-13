@@ -22,7 +22,9 @@ pub struct Runtime {
     acts: Option<JoinHandle<()>>,
     status_worker: Option<crate::daemon::scope::StatusWorker>,
     pub(super) engine: Option<JoinHandle<(std::io::Result<()>, Engine)>>,
-    storage: Option<polylogue_store::cancellation::CancellationWake>,
+    /// Wake the supervisor on a failed sync and on an archive writer that
+    /// stopped by itself.
+    failure_wakes: Vec<polylogue_store::cancellation::CancellationWake>,
     drained: bool,
     /// Prepares document vectors and recent transcript content.
     warm: Option<JoinHandle<()>>,
@@ -209,7 +211,7 @@ impl Runtime {
                 failure.get_or_insert_with(|| std::io::Error::other("embedding panicked"));
             }
         }
-        self.storage.take();
+        self.failure_wakes.clear();
         steps.next("closing readers");
         self.daemon.reads.close();
         self.local_owner.take();
@@ -266,6 +268,9 @@ pub(crate) fn start_owned(
 ) -> std::io::Result<Runtime> {
     let mut steps = progress.steps(LifecycleStage::Opening);
     steps.next("checking archive startup settings");
+    // Computing the socket protocol's identity writes its cache for this
+    // binary, so a hook of the same build does not spend its short budget on it.
+    let _ = crate::protocol::wire::identity();
     let worker_events = tokio::sync::watch::channel(None).0;
     let storage_events = worker_events.clone();
     let storage = polylogue_store::storage_failure::on_failure(move || {
@@ -281,6 +286,19 @@ pub(crate) fn start_owned(
         .open(prepared_index, |what| steps.next(what))
         .map_err(std::io::Error::other)?;
     let archive = archive.with_memory_budget(settings.memory_budget);
+    // A writer that stops while the daemon runs leaves it unable to capture
+    // or write: the daemon stops like any failed worker, and the service
+    // manager starts it again from committed state.
+    let writer_events = worker_events.clone();
+    let writer_stopped = archive.on_writer_failure(move || {
+        writer_events.send_if_modified(|event| {
+            if event.is_some() {
+                return false;
+            }
+            *event = Some("an archive writer stopped");
+            true
+        });
+    });
     // The engine starts the archive's writers (one per archive file) and the
     // index writer.
     steps.next("starting the writers");
@@ -372,7 +390,7 @@ pub(crate) fn start_owned(
         acts: Some(acts_worker),
         status_worker: None,
         engine: None,
-        storage: Some(storage),
+        failure_wakes: vec![storage, writer_stopped],
         drained: false,
         warm: None,
         embedding: None,

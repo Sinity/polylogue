@@ -14,6 +14,12 @@ impl Verb for Save {
     const NAME: &'static str = "save";
     const ROWS: RowRule = RowRule::Any;
     const ACCESS: ToolAccess = ToolAccess::Write;
+    const EXAMPLES: &'static [&'static str] = &[
+        "polylogue 'tool_calls where outcome:error since:7d' save failing-calls",
+        "polylogue 'sessions where outlier:true' save outliers --watch --hold 20m --notify",
+        "polylogue 'sessions where repo:morrow since:7d' save page:morrow-week --section Sessions --as card",
+        "polylogue 'sessions where repo:morrow since:7d' save page:morrow-week --live --as table",
+    ];
     fn run(step: SaveStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         if on_page(&step)? {
             return super::page::save(&step, selection, call);

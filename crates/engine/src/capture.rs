@@ -703,16 +703,6 @@ impl Capture {
         {
             return Ok(());
         }
-        let rows = self
-            .reads
-            .reader()
-            .and_then(|r| {
-                r.query(
-                    "SELECT DISTINCT cwd, cwd_json FROM session WHERE cwd IS NOT NULL",
-                    &[],
-                )
-            })
-            .map_err(|e| Failure::new("repository lookups", &e))?;
         let dir = self
             .config
             .spool_dir(polylogue_sources::repo_lookup::ORIGIN);
@@ -720,7 +710,9 @@ impl Capture {
             polylogue_model::Timestamp::from_unix_ms(self.config.clock.now().as_millisecond())
                 .map(|t| t.to_string())
                 .unwrap_or_default();
-        let started = self.lookups.start(rows, dir.clone(), read_at);
+        let started = self
+            .lookups
+            .start(Arc::clone(&self.reads), dir.clone(), read_at);
         if !matches!(started, Ok(false)) {
             self.lookups_at = Some(Instant::now());
         }

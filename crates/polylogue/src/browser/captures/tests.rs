@@ -134,3 +134,29 @@ fn a_torn_body_that_differs_is_written_again_whole() {
         assert_eq!(fs::read(&path).unwrap(), expected);
     }
 }
+
+/// A damaged length in the middle of the log must not cut the frames after
+/// it: they were acknowledged. Only a genuinely incomplete last frame is
+/// replaced.
+#[test]
+fn a_damaged_length_before_later_frames_cuts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("capture.json");
+    let a = br#"{"observed":"a"}"#;
+    let b = br#"{"observed":"b"}"#;
+    let c = br#"{"observed":"c"}"#;
+    append(&path, a).unwrap();
+    append(&path, b).unwrap();
+    let mut damaged = fs::read(&path).unwrap();
+    let mut header = Header::of(a);
+    header.length = 10_000;
+    damaged[MAGIC.len()..MAGIC.len() + HEADER_LEN].copy_from_slice(&header.encode());
+    fs::write(&path, &damaged).unwrap();
+    let refused = append(&path, c).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        refused.to_string().contains("its length is damaged"),
+        "{refused}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), damaged);
+}

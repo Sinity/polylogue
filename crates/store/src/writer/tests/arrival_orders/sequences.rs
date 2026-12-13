@@ -1087,6 +1087,56 @@ fn an_outcome_reported_under_a_copy_pairs_when_the_record_arrives_last() {
     );
 }
 
+/// The call can also arrive after both the record of the copy and the
+/// outcome the copy states for it under the copy's name for the call
+/// (`c~t2`): the call is paired with it as in every other order.
+#[test]
+fn an_outcome_reported_under_a_copy_pairs_when_the_call_arrives_last() {
+    let world = World {
+        inputs: vec![
+            input(
+                "b",
+                Route::Capture,
+                vec![Part {
+                    header: records_the_copy(),
+                    ..Part::default()
+                }],
+            ),
+            input(
+                "b2",
+                Route::Capture,
+                vec![Part {
+                    turns: vec![turn("t2", None, Body::Call)],
+                    ..Part::default()
+                }],
+            ),
+            Input {
+                session: "c",
+                delivered: true,
+                ..input(
+                    "x",
+                    Route::Export,
+                    vec![Part {
+                        outcomes: vec![outcome("t2", false, false)],
+                        ..Part::default()
+                    }],
+                )
+            },
+        ],
+        rewritten: None,
+    };
+    let w = assert_orders_agree(
+        &world,
+        &[
+            vec![part(0, 0), part(1, 0), part(2, 0)],
+            vec![part(0, 0), part(2, 0), part(1, 0)],
+            vec![part(2, 0), part(0, 0), part(1, 0)],
+        ],
+    );
+    assert_eq!(query(&w, &calls()).len(), 1);
+    assert_eq!(query(&w, &calls())[0]["outcome"], "ok");
+}
+
 /// A second session records the copy too: the copy's outcome is the first
 /// session's call's no longer, whether the second record arrived before
 /// the call and the outcome or after both.

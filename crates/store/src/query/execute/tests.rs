@@ -2,6 +2,7 @@ use super::*;
 use crate::fixture::writer::{WriterArchive, message_in, result_block};
 use polylogue_model::{Block, Message, Role, Session, SessionId, SessionKind, ToolOutcome};
 
+mod every_field;
 mod hidden_totals;
 mod lineage;
 mod saved_fields;

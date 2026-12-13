@@ -430,9 +430,10 @@ describe("the shared page script", () => {
          <div data-chatgpt-search-message-ids="reasoning,m2">
            <div data-chatgpt-selection-message-id="m2"><div data-dil-message-id="m2"><p>${tail}</p></div></div>${menu}
          </div>`;
-    const { window, sent, fetched } = page(url, ["content/chatgpt.js"], {
+    const { window, sent, fetched, elapse: settle } = page(url, ["content/chatgpt.js"], {
       routes,
       html: `<main>${messages}</main>`,
+      manualTimers: true,
     });
     expect(window.polylogueProvider.shownMessages()).toEqual([["m1", "first"], ["m2", tail]]);
     const stored = [];
@@ -445,15 +446,6 @@ describe("the shared page script", () => {
       const [worker, contentPage] = portPair("polylogue");
       window.chrome.runtime.onConnect.fire(contentPage);
       return worker;
-    };
-    let timer = null;
-    window.setTimeout = (fn) => { timer = fn; };
-    window.clearTimeout = () => { timer = null; };
-    const settle = async () => {
-      await Promise.resolve();
-      const scheduled = timer;
-      timer = null;
-      scheduled?.();
     };
     try {
       window.eval(source("content/page.js"));
