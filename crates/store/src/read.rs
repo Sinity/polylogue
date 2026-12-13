@@ -50,7 +50,7 @@ pub use revisions::RevisionPoint;
 mod tool_outcomes;
 mod tool_pairs;
 pub use captured::CapturedSession;
-pub use pending_chains::{ChainCensus, FailedChain, OrderKey, Page, PendingChain};
+pub use pending_chains::{ChainCounts, FailedChain, OrderKey, Page, PendingChain};
 pub(crate) use tool_pairs::tool_result_reference;
 mod order;
 mod record_seek;
@@ -626,7 +626,7 @@ impl ReadPool {
     }
 
     /// Local operator observation of the installed index. It uses disk
-    /// publication fences and cannot issue an owner-bound write.
+    /// publication waits and cannot issue an owner-bound write.
     pub fn observe(paths: &crate::paths::HomePaths) -> Result<Self> {
         Self::observe_with_budget(
             paths,
@@ -1887,7 +1887,7 @@ impl Reader<'_> {
     /// against the origins' parser versions in `contracts`.
     pub fn status(&self, contracts: &[ParserContract]) -> Result<Status> {
         limit::ReadLimit::set_stage("status counts");
-        let parse_states = self.chain_census_at_position(contracts)?.by_status();
+        let parse_states = self.chain_counts_at_position(contracts)?.by_status();
         let c = self.conn()?;
         let count = |sql: &str| -> Result<u64> { c.scalar::<u64>(sql, []) };
         let (messages, tool_calls, transcripts) = self.visible_activity_counts()?;

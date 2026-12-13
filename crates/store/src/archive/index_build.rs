@@ -89,14 +89,14 @@ pub(crate) fn same_cut(left: Position, right: Position) -> bool {
 pub(crate) struct IndexFiles {
     pub(crate) path: PathBuf,
     pub(crate) identity: (u64, u64),
-    pub(crate) census: crate::read::completeness::CensusCache,
+    pub(crate) counts: crate::read::completeness::CountsCache,
     pub(crate) summaries: crate::summary::ask::SummaryWorkerHandle,
     pub(crate) resident: Arc<crate::resident::ResidentSet>,
     _pin: File,
 }
 
 impl IndexFiles {
-    /// Makes the built index, its text entries and content durable before
+    /// Makes the built index, its text entries and content synced before
     /// changing the selector. A SQLite checkpoint may be copying a WAL into
     /// its database, so sync both files and let SQLite order that copy.
     fn sync(&self, index: &Connection) -> Result<()> {
@@ -176,8 +176,8 @@ impl Archive {
     /// resolved directory before its own pin is acquired.
     pub(crate) fn index_files_at(&self, path: &Path) -> Result<Arc<IndexFiles>> {
         let root = self.paths.index_dir().canonicalize()?;
-        let admission = File::open(&root)?;
-        admission.lock_shared()?;
+        let owners = File::open(&root)?;
+        owners.lock_shared()?;
         let path = path.canonicalize()?;
         let metadata = fs::metadata(&path)?;
         let directory = path
@@ -185,7 +185,7 @@ impl Archive {
             .ok_or_else(|| StoreError::internal("the index file has no directory"))?;
         let pin = File::open(directory)?;
         pin.lock_shared()?;
-        drop(admission);
+        drop(owners);
         let identity = (metadata.dev(), metadata.ino());
         let mut state = self.state.index.inner.locked();
         if let Some(held) = state.held_files.get(&identity).and_then(Weak::upgrade) {
@@ -195,7 +195,7 @@ impl Archive {
         let files = Arc::new(IndexFiles {
             path,
             identity,
-            census: Default::default(),
+            counts: Default::default(),
             summaries: Default::default(),
             resident: Default::default(),
             _pin: pin,
@@ -208,8 +208,8 @@ impl Archive {
     pub(crate) fn prepare_replacement(&self) -> Result<Arc<IndexFiles>> {
         // Cancellation may resume collection before the creating thread
         // has handed its directory over to the normal generation pin.
-        let admission = File::open(self.paths.index_dir())?;
-        admission.lock_shared()?;
+        let owners = File::open(self.paths.index_dir())?;
+        owners.lock_shared()?;
         let archive = super::metadata::read(&self.paths)?
             .ok_or_else(|| StoreError::internal("the archive has no metadata"))?;
         let directory = create_empty(self, &IndexStart::NoIndex, &archive.archive_id, |_| {})?;
@@ -224,7 +224,7 @@ impl Archive {
         Ok(files)
     }
 
-    /// Check history and make the files durable outside the publication
+    /// Check history and make the files synced outside the publication
     /// lock. The archive can move during this work.
     pub(crate) fn prepare_selection(
         &self,
@@ -561,7 +561,7 @@ fn install_empty(
     crate::archive::open_runtime_writer(&candidate, super::cache::SETUP)
 }
 
-/// Makes the candidate's directory entry durable and prepares the relative selector.
+/// Makes the candidate's directory entry synced and prepares the relative selector.
 fn prepare_selector(paths: &crate::paths::HomePaths, candidate: &Path) -> Result<PathBuf> {
     let directory = candidate
         .parent()

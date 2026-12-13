@@ -128,7 +128,7 @@ fn s1() -> SessionId {
 }
 
 fn watches(path: &Path) -> std::collections::BTreeMap<String, Watch> {
-    let anchor = Anchor::before(&s1(), path).unwrap();
+    let anchor = TranscriptOffset::before(&s1(), path).unwrap();
     std::collections::BTreeMap::from([(
         "d1".into(),
         Watch {
@@ -290,7 +290,7 @@ fn a_large_record_continues_across_reads_and_respects_each_floor() {
     open.insert(
         "d2".into(),
         Watch {
-            anchor: Anchor::before(&s1(), &path).unwrap(),
+            anchor: TranscriptOffset::before(&s1(), &path).unwrap(),
             channel: Channel::Hook,
             stopped_since: None,
         },

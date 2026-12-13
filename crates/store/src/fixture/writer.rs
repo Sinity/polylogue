@@ -436,7 +436,7 @@ impl WriterArchive {
             .unwrap()
     }
 
-    /// The archive's current head, including bytes admitted without a parse.
+    /// The archive's current head, including bytes accepted without a parse.
     pub fn head(&self, input: &str) -> Option<crate::read::ArchivedChain> {
         self.source_reader().latest_stored_chain(input).unwrap()
     }
@@ -621,23 +621,23 @@ impl WriterArchive {
         self.commit_inputs([batch], derive);
     }
 
-    /// Admit independent originals together. The source writer receives no
+    /// Accept independent originals together. The source writer receives no
     /// parse parts. Every returned parse names its own acknowledged bytes.
-    pub(crate) fn admit_readings(
+    pub(crate) fn commit_readings(
         &self,
         readings: impl IntoIterator<Item = (Batch, PreparedBytes)>,
     ) -> crate::Result<Vec<(StoredInput, Batch)>> {
         let mut parses = Vec::new();
         let mut units = Vec::new();
         for (mut batch, file) in readings {
-            // Clone only the source metadata. The admission callback stays
+            // Clone only the source metadata. The commit callback stays
             // with the parsed payload until the index accepts or refuses it.
             let parts = std::mem::take(&mut batch.parse);
             units.push(vec![PreparedBatch::new(batch.clone(), vec![file])]);
             batch.parse = parts;
             parses.push(batch);
         }
-        let receipts = self.writer.archive().admit_groups(units)?.outcome;
+        let receipts = self.writer.archive().commit_groups(units)?.outcome;
         assert_eq!(receipts.len(), parses.len());
         receipts
             .into_iter()
@@ -662,7 +662,7 @@ impl WriterArchive {
                 .expect("prepare source bytes");
             (batch, file)
         });
-        for (_, parse) in self.admit_readings(readings).expect("commit source bytes") {
+        for (_, parse) in self.commit_readings(readings).expect("commit source bytes") {
             self.writer.send(parse).expect("send the parse");
         }
         self.flush_parses(derive);
@@ -1008,7 +1008,7 @@ impl WriterArchive {
     }
 
     /// Store the group, then make its catch-up order visible to the next reader.
-    /// The original receipt alone promises custody but no index progress.
+    /// The original result alone promises storage but no index progress.
     pub fn store_steps(&self, steps: Vec<SourceStep<'_>>) -> Vec<crate::staging::StoredInput> {
         let group = steps
             .into_iter()
@@ -1055,15 +1055,15 @@ impl WriterArchive {
                 )
             })
             .collect();
-        let admission = self
+        let owners = self
             .writer
             .archive()
-            .admit_group(group)
+            .commit_group(group)
             .expect("commit source bytes");
         self.writer
-            .followed(admission.position, None)
+            .followed(owners.position, None)
             .expect("publish the stored input order");
-        admission
+        owners
             .outcome
             .into_iter()
             .map(|stored| stored.expect("store the step"))

@@ -20,7 +20,7 @@ fn reading(w: &TestArchive, input: &str) -> (Batch, crate::staging::PreparedByte
 }
 
 fn group(w: &TestArchive, inputs: &[&str]) -> Vec<PreparedBatch> {
-    w.admit_readings(inputs.iter().map(|input| reading(w, input)))
+    w.commit_readings(inputs.iter().map(|input| reading(w, input)))
         .unwrap()
         .into_iter()
         .map(|(_, parse)| PreparedBatch::new(parse, vec![]))
@@ -84,7 +84,7 @@ fn archive_admission_returns_while_the_index_commit_is_held() {
     assert!(fault::wait_held_within(Duration::from_secs(30)));
     let (sent, received) = std::sync::mpsc::sync_channel(1);
     let ready =
-        std::thread::spawn(move || sent.send(sender.archive().admit_group(original)).unwrap());
+        std::thread::spawn(move || sent.send(sender.archive().commit_group(original)).unwrap());
     let result = received.recv_timeout(Duration::from_secs(5));
     let index_was_held = fault::held();
     drop(release);
@@ -318,7 +318,7 @@ fn atomic_members_share_one_admission_and_rollback() {
     let w = test_archive();
     let sender = w.writer.sender();
     let inputs = w
-        .admit_readings(["first", "second"].map(|input| reading(&w, input)))
+        .commit_readings(["first", "second"].map(|input| reading(&w, input)))
         .unwrap();
     let submit = || {
         let (reply, received) = sync_channel(1);

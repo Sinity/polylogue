@@ -188,10 +188,10 @@ impl<'a> Collector<'a> {
         let item = polylogue_store::staging::PreparedBatch::new(batch, vec![prepared]);
         Ok(self
             .writer
-            .admit_group(vec![item])?
+            .commit_group(vec![item])?
             .outcome
             .pop()
-            .ok_or_else(|| EngineError::internal("local file admission returned no input"))??)
+            .ok_or_else(|| EngineError::internal("local file commit returned no input"))??)
     }
 
     /// Reads the records of `source`, which starts at byte `start` of

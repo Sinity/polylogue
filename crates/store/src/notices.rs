@@ -1,4 +1,4 @@
-//! Signal checkpoints and delivery receipts share the authored source
+//! Signal checkpoints and delivery results share the authored source
 //! transaction. The evaluator and delivery worker make the decisions; this
 //! module stores them unchanged.
 use crate::ConnExt as _;

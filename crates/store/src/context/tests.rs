@@ -525,7 +525,7 @@ fn earlier_answer_uses_the_deciding_outcome_of_live_deliveries() {
             .unwrap();
     };
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    let winner = || {
+    let selected = || {
         earlier_answer(
             pool.reader().unwrap().conn().unwrap(),
             session,
@@ -540,10 +540,10 @@ fn earlier_answer_uses_the_deciding_outcome_of_live_deliveries() {
     deliver("not-sent", false);
     record("not-sent", DeliveryOutcome::NotSent);
     deliver("standing", true);
-    assert_eq!(winner().as_deref(), Some("uncertain"));
+    assert_eq!(selected().as_deref(), Some("uncertain"));
 
     deliver("prepared", false);
-    assert_eq!(winner().as_deref(), Some("prepared"));
+    assert_eq!(selected().as_deref(), Some("prepared"));
 
     let register = rusqlite::Connection::open_in_memory().unwrap();
     crate::source::attach_writable(
@@ -558,7 +558,7 @@ fn earlier_answer_uses_the_deciding_outcome_of_live_deliveries() {
             [],
         )
         .unwrap();
-    assert_eq!(winner(), None);
+    assert_eq!(selected(), None);
 }
 
 /// The last answer is the one the session's active path ends with, as the
@@ -732,7 +732,7 @@ fn neighbouring_passages_pass_over_what_is_not_prose() {
 }
 
 /// The whole batch rolls back on failure. A later close covers only
-/// its snapshot, and a lost claim reply cannot spend newer work.
+/// its snapshot, and a lost statement reply cannot spend newer work.
 #[test]
 fn mailbox_rollback_close_and_replayed_claim() {
     use crate::user_writes::{MailRequest, Mailbox};

@@ -147,7 +147,7 @@ impl ChangeSummary {
         Ok(())
     }
 
-    /// Composition binds each destination after resolving aliases and donors.
+    /// Composition binds each destination after resolving aliases and supplying statements.
     /// A later binding replaces the first even if its row number changed.
     pub(crate) fn projected_message(&self, id: &str, entries: Vec<IndexEntry>) {
         self.changed

@@ -9,7 +9,7 @@
 use super::documents::{doc_batch, document};
 use super::*;
 use crate::fault::{self, Action};
-use crate::writer::search::{Fence, SETTLES_IN_FLIGHT, Worker, answer_settle};
+use crate::writer::search::{SETTLES_IN_FLIGHT, SearchWait, Worker, answer_settle};
 use std::sync::mpsc::{Sender, channel};
 use std::time::Duration;
 
@@ -30,7 +30,7 @@ struct Settles {
     file: usize,
     /// The texts queued for `file`, in key order.
     texts: Vec<i64>,
-    steps: Option<Sender<Vec<Fence>>>,
+    steps: Option<Sender<Vec<SearchWait>>>,
     /// The thread's events; `None` when it did not wait for an answer
     /// within a minute of a hold.
     events: Receiver<Option<Event>>,
@@ -99,13 +99,13 @@ impl Settles {
             dispatch: Default::default(),
         });
         let mut worker = Worker::new(file, index_db, queue, w.archive.stop().child(), 4, 1);
-        let (steps, step_requests) = channel::<Vec<Fence>>();
+        let (steps, step_requests) = channel::<Vec<SearchWait>>();
         let (event, events) = channel();
         let done = event.clone();
         let worker = std::thread::spawn(move || {
             let mut after = None;
-            for fences in step_requests {
-                let more = worker.step(fences, &mut after);
+            for waits in step_requests {
+                let more = worker.step(waits, &mut after);
                 if done.send(Some(Event::Done(more))).is_err() {
                     return;
                 }
@@ -138,12 +138,12 @@ impl Settles {
         fault::ReleaseOnDrop
     }
 
-    fn step(&self, fences: Vec<Fence>) {
-        self.steps.as_ref().unwrap().send(fences).unwrap();
+    fn step(&self, waits: Vec<SearchWait>) {
+        self.steps.as_ref().unwrap().send(waits).unwrap();
     }
 
     fn fence(&self, through: i64, reply: SearchReply) {
-        self.step(Fence::for_threads((through, PROSE), 1, reply, None).collect());
+        self.step(SearchWait::for_threads((through, PROSE), 1, reply, None).collect());
     }
 
     fn next(&self) -> Event {
@@ -260,14 +260,14 @@ fn answer(index: &rusqlite::Connection, request: IndexWriterMessage) {
     );
 }
 
-/// Settles sent by background batches are answered before a fence walks
+/// Settles sent by background batches are answered before a wait walks
 /// from the first row, so the walk reads only what is still queued: each
 /// text is written once.
 #[test]
 fn a_fence_waits_for_the_settles_in_flight_before_its_walk() {
     let mut s = Settles::start(4);
     let _release = s.hold_next_wait();
-    let (reply, fenced) = sync_channel(1);
+    let (reply, waited_on) = sync_channel(1);
     let mut reply = Some(reply);
     let mut background = 1;
     s.step(Vec::new());
@@ -293,7 +293,7 @@ fn a_fence_waits_for_the_settles_in_flight_before_its_walk() {
             }
         }
     }
-    fenced.recv().unwrap().unwrap();
+    waited_on.recv().unwrap().unwrap();
     assert_eq!(s.finish(), s.texts.len());
     for &text in &s.texts {
         assert!(s.entry(text) && !s.pending(text), "text {text}");
@@ -311,7 +311,7 @@ fn a_failed_walk_starts_again_only_with_every_settle_answered(kind: &str) {
     let text = s.texts[0];
     // The walk's second batch fails, with the first one's settle unanswered.
     fault::arm("search.read_queue", kind, Action::Fail, 1, 1);
-    let (reply, fenced) = sync_channel(1);
+    let (reply, waited_on) = sync_channel(1);
     if kind == "finish" {
         s.fence(text, reply);
     } else {
@@ -349,7 +349,7 @@ fn a_failed_walk_starts_again_only_with_every_settle_answered(kind: &str) {
         }
     }
     if kind == "finish" {
-        assert!(fenced.recv().unwrap().is_err());
+        assert!(waited_on.recv().unwrap().is_err());
     }
     s.finish();
     assert!(s.member(text));
@@ -401,7 +401,7 @@ fn a_search_thread_has_at_most_its_bound_of_settles_unanswered() {
 }
 
 /// A settle the writer applies inside a batch it has not committed is
-/// answered only at that commit. Answered before, a fence's walk would read
+/// answered only at that commit. Answered before, a wait's walk would read
 /// the queue row as still queued and the text's membership as last
 /// committed, write an entry from it, and send a settle that finds the row
 /// gone once the batch commits: the text keeps the wrong entry with nothing
@@ -453,7 +453,7 @@ fn a_settle_in_an_open_batch_is_answered_at_its_commit(member_at_end: bool) {
         Some(&mut owed),
     );
     let _release = s.hold_next_wait();
-    let (fence, fenced) = sync_channel(1);
+    let (fence, waited_on) = sync_channel(1);
     s.fence(text, fence);
     assert!(matches!(s.next(), Event::Waiting));
     assert!(matches!(answer.try_recv(), Err(TryRecvError::Empty)));
@@ -472,7 +472,7 @@ fn a_settle_in_an_open_batch_is_answered_at_its_commit(member_at_end: bool) {
             Event::Waiting => unreachable!("one wait is held"),
         }
     }
-    fenced.recv().unwrap().unwrap();
+    waited_on.recv().unwrap().unwrap();
     s.finish();
     assert_eq!(s.member(text), member_at_end);
     assert!(
@@ -509,7 +509,7 @@ fn seeded_archive(name: &str, body: &str) -> TestArchive {
 fn catch_up(w: &TestArchive, name: &str) -> (Batch, ParseCheckpoint) {
     let reading = doc_batch(name, document(name, &format!("narwhal {name}"), 1));
     let bytes: Vec<u8> = name.bytes().cycle().take(100).collect();
-    let (stored, parse) = w.admit_reading(reading, &bytes).unwrap();
+    let (stored, parse) = w.commit_reading(reading, &bytes).unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
     let pool = w.writer.read_pool(1, 8 << 20).unwrap();
     let base = pool
@@ -527,13 +527,13 @@ fn catch_up(w: &TestArchive, name: &str) -> (Batch, ParseCheckpoint) {
 }
 
 /// Stop at the writer's payload release, after writing the unit and before
-/// answering admission or starting its idle wait. Dropping the sender also
+/// answering commit or starting its idle wait. Dropping the sender also
 /// opens the gate on a panic. A local preparation failure must never block
 /// the submitting thread in the payload's destructor.
 struct GatedParse {
     entered: Receiver<()>,
     release: SyncSender<()>,
-    admitted: Receiver<Result<ParseCheckpoint>>,
+    accepted: Receiver<Result<ParseCheckpoint>>,
 }
 
 impl GatedParse {
@@ -546,14 +546,14 @@ impl GatedParse {
                 let _ = resume.recv();
             }
         });
-        let admitted = w
+        let accepted = w
             .writer
             .enqueue_parse(parse, vec![], Waits::Nobody, base)
             .unwrap();
         Self {
             entered,
             release,
-            admitted,
+            accepted,
         }
     }
 
@@ -564,7 +564,7 @@ impl GatedParse {
     fn resume(self) -> ParseCheckpoint {
         drop(self.release);
         let checkpoint = self
-            .admitted
+            .accepted
             .recv_timeout(Duration::from_secs(10))
             .unwrap()
             .unwrap();
@@ -611,7 +611,7 @@ fn pending_count(w: &TestArchive, text_id: i64) -> i64 {
 
 /// The second parse cannot reach its gate until the writer has processed
 /// all three settles. Its rows are in the same open batch as the first
-/// parse, so the first parse's receipt must still be unresolved.
+/// parse, so the first parse's result must still be unresolved.
 struct HeldSettles {
     first: ParseCheckpoint,
     next: GatedParse,
@@ -766,8 +766,8 @@ fn a_rolled_back_batch_fails_owed_settles_including_no_op_and_leaves_pending() {
     assert_eq!(pending_count(&w, text), 0);
 }
 
-/// Queue a real fence's settle between two replays. The writer has more
-/// catch-up ready when it processes the settle. The fence must finish before
+/// Queue a real wait's settle between two replays. The writer has more
+/// catch-up ready when it processes the settle. The wait must finish before
 /// the next replay can publish, without an idle wait or a flush.
 #[test]
 fn a_fence_commits_an_open_batch_holding_its_settle_while_catch_up_runs() {
@@ -778,7 +778,7 @@ fn a_fence_commits_an_open_batch_holding_its_settle_while_catch_up_runs() {
     fault::arm("search.before_apply", "finish", Action::Hold, 0, 1);
     let release = fault::ReleaseOnDrop;
     fault::arm("search.wait_settle", "", Action::Record, 0, 1);
-    let (reply, fenced) = sync_channel(1);
+    let (reply, waited_on) = sync_channel(1);
     w.writer
         .index
         .queue
@@ -796,7 +796,7 @@ fn a_fence_commits_an_open_batch_holding_its_settle_while_catch_up_runs() {
         first.receipt().unwrap().outcome(),
         Some(PublicationOutcome::Visible)
     ));
-    fenced
+    waited_on
         .recv_timeout(Duration::from_secs(5))
         .unwrap()
         .unwrap();

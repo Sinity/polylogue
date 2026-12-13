@@ -192,7 +192,7 @@ const MAIL: &str = "d.event IN ('message','notice') AND
         AND e.outcome='routed' AND e.channel='hook')))";
 
 /// Read only IDs for settlement. The writer rechecks eligibility under
-/// its write lock and never closes a newer admission.
+/// its write lock and never closes a newer commit.
 pub(crate) fn pending(
     conn: &rusqlite::Connection,
     resumes: bool,
@@ -356,7 +356,7 @@ pub(crate) fn prepare_delivery(
         UserWrite::Deliver(delivery) | UserWrite::Delivered(delivery) => delivery,
         _ => return None,
     };
-    // Delivery rows and their receipts store Unix milliseconds;
+    // Delivery rows and their results store Unix milliseconds;
     // the original request keeps its full timestamp and retry identity.
     let at = polylogue_model::Timestamp::from_unix_ms(r.at.unix_ms())
         .expect("a stored millisecond timestamp remains representable");
@@ -747,7 +747,7 @@ pub(crate) fn apply_resolving(
             crate::annotations::write_preparing(tx, &[statement], context, &mut resolve_saved)
         }
     }?;
-    // Portable receipts have always ordered the facts by ID. Per-part
+    // Portable results have always ordered the facts by ID. Per-part
     // outcomes above use placement order, including skipped positions.
     effect.annotations.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     if !matches!(

@@ -241,18 +241,18 @@ fn an_imported_last_record_is_due_in_both_the_census_and_the_planner() {
     assert!(fixture.writer.flush_rows().unwrap().errors.is_empty());
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
-    let census = reader
-        .chain_census(&[crate::ParserContract::Expected {
+    let counts = reader
+        .chain_counts(&[crate::ParserContract::Expected {
             origin: "claude-code".into(),
             version: "synthetic=1".into(),
         }])
         .unwrap();
     assert_eq!(
-        census.chains[&("claude-code".into(), ChainStatusName::Parsing)],
+        counts.chains[&("claude-code".into(), ChainStatusName::Parsing)],
         1
     );
     assert_eq!(
-        census.pending_bytes["claude-code"]
+        counts.pending_bytes["claude-code"]
             [&polylogue_model::missing::MissingKind::NewLinesNotRead],
         3
     );

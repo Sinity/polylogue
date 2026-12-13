@@ -433,8 +433,8 @@ fn result_output_schemas_require_the_kept_columns() {
         genuine
     );
 
-    // Simulate a previously stored winner with the same normal form but a
-    // different result witness. Checking the proposed question alone passes.
+    // Simulate a previously stored selected statement with the same normal form but a
+    // different result other copy. Checking the proposed question alone passes.
     let db = crate::authored_records::test_db::writer(&archive.archive.paths);
     db.execute(
         "UPDATE queries.query SET definition=?1 WHERE hash=?2",

@@ -88,23 +88,6 @@ impl Reader<'_> {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The side files linked to one session, by kind and count; what a
-    /// session's read lists beside its transcript.
-    pub fn session_side_files(&self, session_id: &str) -> Result<Vec<(String, u64)>> {
-        let conn = self.conn()?;
-        let mut statement = conn.prepare_cached(
-            "SELECT kind, count(*) FROM main.side_file WHERE session_id = ?1
-             GROUP BY kind ORDER BY count(*) DESC, kind",
-        )?;
-        let rows = statement.query_map([session_id], |row| {
-            Ok((
-                row.get(0)?,
-                u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
-            ))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
     /// Each origin's sessions with a transcript and its newest activity.
     pub fn origin_sessions(&self) -> Result<Vec<OriginSessions>> {
         let conn = self.conn()?;

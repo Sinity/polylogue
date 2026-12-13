@@ -27,7 +27,7 @@ fn verify_through_the_daemon_checks_the_archive_and_writes_a_new_manifest() {
         crate::daemon::handler::ReadTimeLimit::CallerOnly
     );
     assert_eq!(
-        policy.lane,
+        policy.class,
         crate::daemon::handler::ConnectionClass::Background
     );
     assert_eq!(crate::client::connection_deadline(&request, None), None);

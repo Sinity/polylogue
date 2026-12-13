@@ -314,11 +314,11 @@ fn memory_limit_events_are_read_from_the_cgroup_counts() {
 
 #[test]
 fn the_exit_timings_give_stage_seconds_and_cpu_by_kind_of_thread() {
-    let log = "<6>polylogue: stopped in 0.027 s\n{\"pipeline_timings\":{\"rows\":22.5,\"writer\":26.25},\"workers\":[{\"name\":\"polylogue-writer\",\"started\":0.1,\"seconds\":40.0,\"cpu_seconds\":23.5,\"run_queue_seconds\":0.5},{\"name\":\"polylogue-parse-0\",\"started\":0.1,\"seconds\":40.0,\"cpu_seconds\":4.75,\"run_queue_seconds\":null},{\"name\":\"polylogue-parse-11\",\"started\":0.1,\"seconds\":40.0,\"cpu_seconds\":1.25,\"run_queue_seconds\":null},{\"name\":\"polylogue-codex-status\",\"started\":0.1,\"seconds\":1.0,\"cpu_seconds\":0.5,\"run_queue_seconds\":null},{\"name\":\"polylogue-warm\",\"started\":0.1,\"seconds\":1.0,\"cpu_seconds\":null,\"run_queue_seconds\":null}]}\nArena 0:\n";
+    let log = "<6>polylogue: stopped in 0.027 s\n{\"pipeline_timings\":{\"parse\":22.5,\"writer\":26.25},\"workers\":[{\"name\":\"polylogue-writer\",\"started\":0.1,\"seconds\":40.0,\"cpu_seconds\":23.5,\"run_queue_seconds\":0.5},{\"name\":\"polylogue-parse-0\",\"started\":0.1,\"seconds\":40.0,\"cpu_seconds\":4.75,\"run_queue_seconds\":null},{\"name\":\"polylogue-parse-11\",\"started\":0.1,\"seconds\":40.0,\"cpu_seconds\":1.25,\"run_queue_seconds\":null},{\"name\":\"polylogue-codex-status\",\"started\":0.1,\"seconds\":1.0,\"cpu_seconds\":0.5,\"run_queue_seconds\":null},{\"name\":\"polylogue-warm\",\"started\":0.1,\"seconds\":1.0,\"cpu_seconds\":null,\"run_queue_seconds\":null}]}\nArena 0:\n";
     let (stages, threads) = daemon::exit_timings(log);
     assert_eq!(
         stages,
-        BTreeMap::from([("rows".to_owned(), 22.5), ("writer".to_owned(), 26.25)])
+        BTreeMap::from([("parse".to_owned(), 22.5), ("writer".to_owned(), 26.25)])
     );
     assert_eq!(
         threads,
@@ -1920,34 +1920,9 @@ fn an_import_without_all_its_entries_cannot_certify_a_completed_run() {
 }
 
 #[test]
-fn a_reference_build_s_status_without_a_missing_list_is_judged_by_its_freshness() {
-    let legacy = |parsing: &str, due: u64| {
-        json!({"caught_up": true, "freshness": {"local": {"parsing": {"state": parsing}, "search": {"state": "complete"}, "derivation": {"state": "complete"}}},
-               "store": {"search_pending": 0, "summaries_due": due}})
-    };
-    assert!(
-        cold::Judged {
-            status: &legacy("complete", 0),
-            walked: false
-        }
-        .converged()
-    );
-    assert!(
-        !cold::Judged {
-            status: &legacy("incomplete", 0),
-            walked: true
-        }
-        .converged()
-    );
-    assert!(
-        !cold::Judged {
-            status: &legacy("complete", 4),
-            walked: true
-        }
-        .converged()
-    );
+fn pending_summaries_keep_a_run_from_counting_as_summarized() {
     let mut current = status(true, "complete", "complete", "complete", 0);
-    current["store"]["summaries_due"] = json!(2);
+    current["store"]["summaries_pending"] = json!(2);
     assert!(
         !cold::Judged {
             status: &current,

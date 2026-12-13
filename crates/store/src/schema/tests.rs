@@ -572,7 +572,7 @@ fn delivery_facts_written_as_text_become_typed_once() {
                     (Delivered, "written to the harness hook output"),
                 ],
             ),
-            // A claim proves the message waited in the mailbox, where a
+            // A statement proves the message waited in the mailbox, where a
             // resume no longer queued waits too: not the channel it chose.
             None,
             vec![

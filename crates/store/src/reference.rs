@@ -76,6 +76,7 @@ impl Reader<'_> {
             ControlFlow::Continue(bytes)
         }))
     }
+    #[cfg(any(test, feature = "fixture"))]
     pub fn reference_hash(&self, reference: &Reference) -> Result<Option<BlobHash>> {
         let mut hash = blake3::Hasher::new();
         Ok(self

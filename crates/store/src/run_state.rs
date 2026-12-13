@@ -1,7 +1,7 @@
 //! What the daemon saw of the files in its runs that the archive does not
-//! determine: the last file census (counts of stored files by state) and
+//! determine: the last file counts (counts of stored files by state) and
 //! each machine's last completed walk of its watched folders. A reply shows
-//! the census as from the previous run until this run has counted, and the
+//! the counts as from the previous run until this run has counted, and the
 //! walks say how far discovery reached. Neither is a function of the archive,
 //! so neither is in the index (docs/architecture.md, the archive and the
 //! index): they are kept in `run-state.json` in the archive home, beside the
@@ -20,7 +20,7 @@ use std::path::Path;
 #[serde(deny_unknown_fields)]
 struct RunState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    census: Option<FileCounts>,
+    counts: Option<FileCounts>,
     /// Each machine's last completed walk.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     walks: BTreeMap<String, FileWalk>,
@@ -61,21 +61,21 @@ fn update(path: &Path, change: impl FnOnce(&mut RunState)) -> Result<()> {
     Ok(())
 }
 
-/// Replaces the stored census with `counts`. Byte counts are left out: a
-/// census read back in a later run counts files only.
-pub(crate) fn record_census(path: &Path, counts: &FileCounts) -> Result<()> {
+/// Replaces the stored counts with `counts`. Byte counts are left out: a
+/// counts read back in a later run counts files only.
+pub(crate) fn record_counts(path: &Path, counts: &FileCounts) -> Result<()> {
     let mut counts = counts.clone();
     counts.from_previous_run = false;
     for count in &mut counts.counts {
         count.bytes = 0;
     }
-    update(path, |state| state.census = Some(counts))
+    update(path, |state| state.counts = Some(counts))
 }
 
-/// The census the last run stored, marked as from before this run's count;
+/// The counts the last run stored, marked as from before this run's count;
 /// empty when none was stored.
-pub(crate) fn stored_census(path: &Path) -> Result<FileCounts> {
-    let mut counts = read(path)?.census.unwrap_or_default();
+pub(crate) fn stored_counts(path: &Path) -> Result<FileCounts> {
+    let mut counts = read(path)?.counts.unwrap_or_default();
     counts.from_previous_run = !counts.counts.is_empty();
     Ok(counts)
 }

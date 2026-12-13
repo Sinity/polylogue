@@ -18,21 +18,3 @@ impl OutputMetadata {
         }
     }
 }
-
-#[derive(Deserialize)]
-struct BodyMetadata {
-    #[serde(default)]
-    output_metadata: OutputMetadata,
-}
-
-/// Read a kept body's output declaration; a body without one declares nothing.
-pub fn body_metadata(text: &str) -> Result<OutputMetadata, String> {
-    if !text.trim_start().starts_with('{') {
-        return Err("a saved body must be an object".into());
-    }
-    let mut parser = serde_json::Deserializer::from_str(text);
-    parser.disable_recursion_limit();
-    let body = BodyMetadata::deserialize(&mut parser).map_err(|error| error.to_string())?;
-    parser.end().map_err(|error| error.to_string())?;
-    Ok(body.output_metadata)
-}

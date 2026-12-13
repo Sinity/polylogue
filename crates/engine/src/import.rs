@@ -27,7 +27,7 @@ struct ImportAssetMember {
     sidecar: Option<String>,
 }
 
-/// An admitted import and the exact population its readability describes.
+/// An accepted import and the exact population its readability describes.
 pub struct AcceptedImport {
     pub(crate) report: ImportReport,
     packages: Vec<Vec<StoredImport>>,
@@ -58,7 +58,7 @@ const IMPORT_GROUP_MEMBERS: usize = 4096;
 /// Most input bytes of one import's group, past which the group closes.
 const IMPORT_GROUP_BYTES: u64 = 64 << 20;
 
-/// Acquisition sends original bytes and observations straight to the
+/// Capture sends original bytes and observations straight to the
 /// archive. No generation or reader is kept alive by a package walk.
 pub struct FileImport {
     pub archive: Archive,
@@ -68,7 +68,7 @@ pub struct FileImport {
     pub writer: polylogue_store::archive::writer::ArchiveSender,
 }
 
-/// Scheduling hint for one bounded admission. The inputs commit itself is
+/// Scheduling hint for one bounded commit. The inputs commit itself is
 /// discoverable even if the caller disappears before sending this hint.
 pub struct ReceivedFiles {
     pub(crate) through: u64,
@@ -78,7 +78,7 @@ pub struct ReceivedFiles {
 
 impl Engine {
     /// A stopped import can leave its original bundle committed before
-    /// restoring its authored records. Reopen that acquisition from the
+    /// restoring its authored records. Reopen that capture from the
     /// archive's record of it.
     /// Index-only workers never restore authored state.
     pub(crate) fn resume_bundle_imports(&mut self, report: &mut Report) -> Result<(), EngineError> {
@@ -138,7 +138,7 @@ impl Engine {
         let started = Instant::now();
         let mut progress = Report::default();
         let mut deadline = None;
-        let mut admission = self.file_import().admit(
+        let mut accepted = self.file_import().accept(
             paths,
             options,
             || Ok(()),
@@ -154,14 +154,14 @@ impl Engine {
                 })
             },
         )?;
-        if !options.dry_run && admission.has_members() {
+        if !options.dry_run && accepted.has_members() {
             self.drive_catch_up(&mut progress, deadline, |engine| {
-                Ok(admission.observe_for_reply(&engine.import_reads.reader()?)?)
+                Ok(accepted.observe_for_reply(&engine.import_reads.reader()?)?)
             })?;
             self.flush(&mut progress)?;
             // The scheduler serves other inputs too. Attribute only failures
             // of this import to the caller.
-            let own: HashSet<_> = admission
+            let own: HashSet<_> = accepted
                 .packages
                 .iter()
                 .flatten()
@@ -175,14 +175,14 @@ impl Engine {
             progress
                 .errors
                 .retain(|failure| own.contains(&failure.subject));
-            admission.report.work.add(progress);
-            admission.observe_for_reply(&self.import_reads.reader()?)?;
+            accepted.report.work.add(progress);
+            accepted.observe_for_reply(&self.import_reads.reader()?)?;
             // Readability is local to this request. The work report also
             // tells an offline caller if background summaries remain.
-            admission.report.work.summaries_pending = self.writer.summaries_pending()? > 0;
+            accepted.report.work.summaries_pending = self.writer.summaries_pending()? > 0;
         }
-        admission.report.work.seconds = started.elapsed().as_secs_f64();
-        Ok(admission.into_report())
+        accepted.report.work.seconds = started.elapsed().as_secs_f64();
+        Ok(accepted.into_report())
     }
 
     pub(crate) fn received_files(&mut self, group: ReceivedFiles) {
@@ -201,7 +201,7 @@ impl FileImport {
         inbox: &crossbeam_channel::Sender<LoopMsg>,
         check: impl Fn() -> polylogue_store::Result<()>,
     ) -> Result<AcceptedImport, EngineError> {
-        let accepted = self.admit(paths, options, check, |group| {
+        let accepted = self.accept(paths, options, check, |group| {
             // The producer still owns a committed receipt even if the
             // scheduler stops before it can use a notice.
             let _ = inbox.send(LoopMsg::Received(group));
@@ -218,9 +218,9 @@ impl FileImport {
         accepted
     }
 
-    /// Walk, prepare and admit without borrowing the engine or waiting
+    /// Walk, prepare and commit without borrowing the engine or waiting
     /// for interpretation. Check the caller again before each handover.
-    fn admit(
+    fn accept(
         &self,
         paths: &[PathBuf],
         options: &ImportOptions,
@@ -662,7 +662,7 @@ impl FileImport {
         report: &mut ImportReport,
     ) -> Result<Vec<Option<StoredImport>>, EngineError> {
         let mut metadata = Vec::with_capacity(items.len());
-        // Each path is an independent admission unit. The writer commits the
+        // Each path is an independent commit unit. The writer commits the
         // accepted units in one turn and replies in their submission order.
         let mut groups = Vec::<Vec<_>>::new();
         let mut current = None;
@@ -707,14 +707,14 @@ impl FileImport {
             metadata.push((at, origin, classification, asset));
             groups
                 .last_mut()
-                .expect("the path has an admission unit")
+                .expect("the path has a commit unit")
                 .push(PreparedBatch::new(batch, vec![captured.prepared]));
         }
-        let admitted = self.writer.admit_groups(groups)?;
-        if admitted.outcome.iter().any(Result::is_ok) {
-            report.position.inputs = report.position.inputs.max(admitted.position.inputs);
+        let committed = self.writer.commit_groups(groups)?;
+        if committed.outcome.iter().any(Result::is_ok) {
+            report.position.inputs = report.position.inputs.max(committed.position.inputs);
         }
-        self.finish_import_group(metadata, admitted.outcome, report)
+        self.finish_import_group(metadata, committed.outcome, report)
     }
 
     fn finish_import_group(
@@ -751,7 +751,7 @@ impl FileImport {
                 }
             };
             if let Some(classification) = classification {
-                report.members[classification].accepted = Some(ImportMemberReceipt {
+                report.members[classification].accepted = Some(ImportedMember {
                     input: stored.input.clone(),
                     chain: stored.chain,
                     bytes: stored.length,

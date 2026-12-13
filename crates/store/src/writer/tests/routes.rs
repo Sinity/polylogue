@@ -191,7 +191,7 @@ fn page_capture_never_overrides_a_field() {
 }
 
 /// A field group comes only from a parse that states the content shown, so
-/// a parse of other text lends nothing to it: the export's time, model and
+/// a parse of other text supplies nothing to it: the export's time, model and
 /// usage stay with the export's text, which the capture outranks.
 #[test]
 fn a_parse_of_other_text_lends_no_field() {
@@ -213,7 +213,7 @@ fn a_parse_of_other_text_lends_no_field() {
 
 /// A capture known to be in progress (no stop reason from an origin that
 /// records one) does not supply the content while a finished export of
-/// other text exists, and lends it nothing: the export's whole message is
+/// other text exists, and supplies it nothing: the export's whole message is
 /// shown, never the capture's truncated text marked finished by the
 /// export's stop reason.
 #[test]

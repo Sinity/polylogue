@@ -44,7 +44,8 @@ pub(crate) fn write_append(
 ) -> Result<ChainState> {
     let chain = w.chain;
     validate_range(b, p)?;
-    let Some(admitted) = crate::wire_shapes::admit(tx, &b.input.id, chain, b.length, p)? else {
+    let Some(accepted) = crate::wire_shapes::check_part(tx, &b.input.id, chain, b.length, p)?
+    else {
         return crate::parse_state::state_of_input(tx, &b.input.id, chain);
     };
     let known: Option<(i64, bool, bool)> = tx
@@ -121,7 +122,7 @@ pub(crate) fn write_append(
         p,
         touched,
     )?;
-    crate::wire_shapes::apply_admitted(
+    crate::wire_shapes::apply_accepted(
         tx,
         crate::wire_shapes::Source {
             input_pk,
@@ -135,7 +136,7 @@ pub(crate) fn write_append(
             observed_at_ms: source_commit.observed_at_ms,
         },
         p,
-        admitted,
+        accepted,
         first_replacement,
     )?;
     let latest_revision = crate::parse_state::latest_revision(w.inputs, &b.input.id, chain)?;
@@ -163,7 +164,7 @@ pub(crate) fn write_append(
              WHERE input_pk = ?1 AND chain = ?2 AND stated_activity_at IS NOT ?3",
             )?
             .execute(params![input_pk, chain, stated])?;
-        // A correction anywhere in the export can change the winner of
+        // A correction anywhere in the export can change the selected statement of
         // an unchanged message. Sole statements have no rival to outrank.
         if changed != 0 && known.is_some() {
             reselect_shared_messages(tx, input_pk, chain, touched)?;
@@ -254,8 +255,8 @@ pub(super) struct Pending {
 
 impl Pending {
     /// Complete each chain inside its own savepoint. A refusal must leave
-    /// neither a withdrawn claim nor a pending change in the batch.
-    pub fn admit(&mut self, tx: &Connection) -> Result<()> {
+    /// neither a withdrawn statement nor a pending change in the batch.
+    pub fn finish_chains(&mut self, tx: &Connection) -> Result<()> {
         let touched = &mut self.names;
         for (source, prior) in std::mem::take(&mut touched.replaced) {
             parses::finish_replacement(tx, source, prior, touched)?;

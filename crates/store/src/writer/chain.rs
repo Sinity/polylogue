@@ -96,7 +96,7 @@ impl Replacement {
     }
 
     /// A sidecar occupies the same on-disk replacement and publication
-    /// fence as other whole parses, without changing the transcript state.
+    /// wait as other whole parses, without changing the transcript state.
     pub fn parse_sidecar(
         &mut self,
         role: crate::assets::Sidecar,

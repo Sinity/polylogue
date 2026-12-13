@@ -1,4 +1,4 @@
-//! Acquisition of a pinned observation. Its only writes are archive facts.
+//! Capturing a pinned observation. Its only writes are archive facts.
 
 use crate::{CaptureTimes, EngineError, read};
 use polylogue_sources::{Arrival, OriginSpec, Parse, Support};
@@ -68,7 +68,7 @@ pub(crate) struct CapturedFile {
 
 struct CaptureWrite {
     queued: std::time::Instant,
-    reply: std::sync::mpsc::Receiver<polylogue_store::archive::writer::Admission>,
+    reply: std::sync::mpsc::Receiver<polylogue_store::archive::writer::StoredGroup>,
 }
 
 impl CaptureWrite {
@@ -92,7 +92,7 @@ impl CaptureWrite {
         file.expected_head = Some(polylogue_store::read::RevisionPoint {
             number: committed
                 .revision
-                .ok_or_else(|| EngineError::internal("file admission did not name a revision"))?,
+                .ok_or_else(|| EngineError::internal("file commit did not name a revision"))?,
             chain: committed.chain,
             length: committed.length,
         });

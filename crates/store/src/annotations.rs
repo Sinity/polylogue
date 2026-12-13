@@ -374,7 +374,7 @@ pub(crate) fn apply(conn: &Connection, annotations: &[AnnotationFact], counter: 
     )
 }
 
-/// A restored effect may contain both namespaces. Admit all its records
+/// A restored effect may contain both namespaces. Accept all its records
 /// before computing standing so even reconnected families refresh once.
 pub(crate) fn apply_revisions(
     conn: &Connection,

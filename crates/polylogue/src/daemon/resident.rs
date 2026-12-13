@@ -3,7 +3,7 @@
 //! woken by content and authored commits. While stored files are still being
 //! read the set holds only live sessions, within a quarter of its budget,
 //! and it grows back once that work has been done for a minute.
-use super::rest::{Rest, Woken};
+use super::idle_wait::{IdleWait, Woken};
 use super::service::Daemon;
 use polylogue_store::read::limit::ReadLimit;
 use polylogue_store::{Prepared, ResidentOrder};
@@ -80,7 +80,7 @@ pub(crate) fn prepare(
 pub(crate) fn run(daemon: &Daemon) {
     let stop = daemon.archive.stop();
     // Query runs are not followed: the order reads them when it is read again.
-    let rest = Rest::new(
+    let rest = IdleWait::new(
         daemon,
         polylogue_store::completion::CommittedParts {
             query_records: false,

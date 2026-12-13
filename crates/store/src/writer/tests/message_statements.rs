@@ -1,4 +1,4 @@
-//! A message projection selects one retained statement. All statements
+//! A message projection selects one statement. All statements
 //! record their original coordinates and their association to a projection.
 use super::*;
 use serde_json::json;
@@ -785,13 +785,13 @@ fn joint_export_lends_fields_without_changing_the_source_record() {
     let reading = |time: Option<i64>, model: &str| {
         let mut claims = vec![body.clone()];
         if let Some(time) = time {
-            let mut donor = joint_claim("branch", 50, None);
-            donor.message.at = Timestamp::from_unix_ms(time);
-            donor.message.at_quality = TimeQuality::Intrinsic;
-            donor.message.at_precision = Some(Precision::Second);
-            donor.message.model = Some(model.into());
-            donor.message.usage.output = Some(17);
-            claims.push(donor);
+            let mut supplier = joint_claim("branch", 50, None);
+            supplier.message.at = Timestamp::from_unix_ms(time);
+            supplier.message.at_quality = TimeQuality::Intrinsic;
+            supplier.message.at_precision = Some(Precision::Second);
+            supplier.message.model = Some(model.into());
+            supplier.message.usage.output = Some(17);
+            claims.push(supplier);
         }
         joint_export(claims)
     };
@@ -801,7 +801,7 @@ fn joint_export_lends_fields_without_changing_the_source_record() {
         .unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
     let after = record().message_reads;
-    // Election read each candidate's header. Binding the winning blocks
+    // Selection read each candidate's header. Binding the selected blocks
     // must use the composed fields without reading either header again.
     assert_eq!(after.header_decodes - before.header_decodes, 2);
     assert_eq!(after.prepared_values - before.prepared_values, 1);
@@ -1011,10 +1011,10 @@ fn joint_export_fields_must_agree_with_the_whole_sparse_union() {
         });
         claim
     };
-    let mut donor = joint_claim("branch", 50, Some("first"));
-    donor.message.model = Some("short-only".into());
-    donor.message.usage.output = Some(1);
-    let export = joint_export(vec![partial(1), donor.clone()]);
+    let mut supplier = joint_claim("branch", 50, Some("first"));
+    supplier.message.model = Some("short-only".into());
+    supplier.message.usage.output = Some(1);
+    let export = joint_export(vec![partial(1), supplier.clone()]);
     let mut capture = batch("capture", Route::Capture, 0, vec![partial(0)], &[]);
     capture.input.format = "browser-capture".into();
     capture.parse[0]
@@ -1061,11 +1061,11 @@ fn joint_export_fields_must_agree_with_the_whole_sparse_union() {
             .as_slice(),
         std::slice::from_ref(&full)
     );
-    donor.message.blocks.clone_from(&full.blocks);
-    replace(&w, joint_export(vec![partial(1), donor.clone()]));
+    supplier.message.blocks.clone_from(&full.blocks);
+    replace(&w, joint_export(vec![partial(1), supplier.clone()]));
     let mut expected = full.clone();
-    expected.model = donor.message.model;
-    expected.usage = donor.message.usage;
+    expected.model = supplier.message.model;
+    expected.usage = supplier.message.usage;
     assert_eq!(
         pool.reader()
             .unwrap()
@@ -1074,7 +1074,7 @@ fn joint_export_fields_must_agree_with_the_whole_sparse_union() {
         [expected]
     );
     // Removing the second fragment leaves a hole. The shorter complete
-    // message can no longer lend usage to this partial version.
+    // message can no longer supply usage to this partial version.
     let mut shorter = joint_claim("branch", 50, Some("first"));
     shorter.message.usage.output = Some(1);
     replace(&w, joint_export(vec![shorter]));
@@ -1408,7 +1408,7 @@ fn overlapping_routes_reduce_only_the_id_whose_votes_or_content_changed() {
     assert_eq!(texts(&w), ["first", "corrected", "last"]);
     assert_eq!(rows(&w, STATEMENTS).len(), 6);
 
-    // Withdrawing the third claim from capture leaves the same edge on
+    // Withdrawing the third statement from capture leaves the same edge on
     // the live route. The competing versions of a and b stay untouched.
     let mut capture = batch(
         "capture",
@@ -1515,7 +1515,7 @@ fn successive_corrections_and_withdrawals_keep_only_the_last_claims() {
         make("owner", None, 0).into_parsed(&owner),
         make("owner", Some("final"), 45).into_parsed(&owner),
     ] {
-        admit_unit(&w.writer, step).unwrap();
+        commit_unit(&w.writer, step).unwrap();
     }
     let report = w.writer.flush_rows().unwrap();
     assert!(report.errors.is_empty(), "{report:?}");
@@ -1554,14 +1554,14 @@ fn successive_corrections_and_withdrawals_keep_only_the_last_claims() {
         [json!({"pieces":2})]
     );
     assert_eq!(
-        super::reparse::text_custody(&w),
+        super::reparse::text_storage(&w),
         json!([{"texts":0,"wrong_owner_counts":0}])
     );
     replace(&w, make("second", None, 0));
     replace(&w, make("third", None, 0));
     assert_eq!(texts(&w), ["final\n\nfinal"]);
     assert_eq!(
-        super::reparse::text_custody(&w),
+        super::reparse::text_storage(&w),
         json!([{"texts":0,"wrong_owner_counts":0}])
     );
     assert_eq!(
@@ -1574,11 +1574,11 @@ fn successive_corrections_and_withdrawals_keep_only_the_last_claims() {
 }
 
 #[test]
-fn joined_resets_withdraw_the_same_alternates_as_separate_batches() {
+fn joined_resets_withdraw_the_same_competing_statements_as_separate_batches() {
     use crate::fault::{self, Action};
     use crate::staging::PreparedBatch;
 
-    let alternate = |messages| {
+    let competing = |messages| {
         let mut batch = stating("capture", Route::Capture, messages);
         let output = &mut batch.parse[0].output;
         output.events = output
@@ -1607,8 +1607,8 @@ fn joined_resets_withdraw_the_same_alternates_as_separate_batches() {
         message
     };
     let (first, last) = {
-        let mut first = alternate(vec![statement("a", "restated"), statement("b", "new")]);
-        let mut last = alternate(Vec::new());
+        let mut first = competing(vec![statement("a", "restated"), statement("b", "new")]);
+        let mut last = competing(Vec::new());
         for (batch, version) in [(&mut first, "synthetic=2"), (&mut last, "synthetic=3")] {
             batch.parse[0].parse_version = version.into();
         }
@@ -1626,7 +1626,7 @@ fn joined_resets_withdraw_the_same_alternates_as_separate_batches() {
         )
         .unwrap();
         w.store_reading(
-            alternate(vec![statement("a", "restated")]),
+            competing(vec![statement("a", "restated")]),
             Some(&[b'c'; 100]),
         )
         .unwrap();
@@ -1650,7 +1650,7 @@ fn joined_resets_withdraw_the_same_alternates_as_separate_batches() {
             )
             .unwrap()
     };
-    let check = |w: &TestArchive, version, alternate_count| {
+    let check = |w: &TestArchive, version, competing_count| {
         assert_eq!(texts(w), ["first", "second"]);
         assert_eq!(
             rows(
@@ -1660,17 +1660,17 @@ fn joined_resets_withdraw_the_same_alternates_as_separate_batches() {
             ),
             [json!({"parser_version":version})]
         );
-        assert_eq!(unselected(w), alternate_count);
+        assert_eq!(unselected(w), competing_count);
         assert_eq!(
             rows(w, "SELECT count(*) AS n FROM event_parse"),
-            [json!({"n":alternate_count})]
+            [json!({"n":competing_count})]
         );
         assert_eq!(
             rows(w, "SELECT parse_holds FROM text ORDER BY parse_holds"),
-            vec![json!({"parse_holds":1}); 2 + alternate_count]
+            vec![json!({"parse_holds":1}); 2 + competing_count]
         );
         assert_eq!(
-            super::reparse::text_custody(w),
+            super::reparse::text_storage(w),
             json!([{"texts":0,"wrong_owner_counts":0}])
         );
         assert_eq!(
@@ -1724,7 +1724,7 @@ fn joined_resets_withdraw_the_same_alternates_as_separate_batches() {
     check(&rolled_back, "synthetic=1", 1);
 
     let retried = setup();
-    // Refuse the second reset after it withdrew its alternates.
+    // Refuse the second reset after it withdrew its competing statements.
     // Rolling back that savepoint must keep the first reset.
     fault::arm("write.index_commit", "", Action::Fail, 1, 1);
     let mut answers = write(&retried, &replacements).into_iter();
@@ -1751,21 +1751,21 @@ fn statement_holds_follow_successful_units_and_live_appends() {
     let w = test_archive();
     let live = stating("live", Route::Live, vec![said("a", "shown", 1_000)]);
     w.store_reading(live, Some(&SOURCE_RECORD)).unwrap();
-    let alternate = |input, text| {
+    let competing = |input, text| {
         let mut message = said("a", text, 1_000);
         message.blocks.push(message.blocks[0].clone());
         stating(input, Route::Capture, vec![message])
     };
     let receipt = w
-        .store_reading(alternate("rejected", "kept"), Some(&SOURCE_RECORD))
+        .store_reading(competing("rejected", "kept"), Some(&SOURCE_RECORD))
         .unwrap();
     let first = w
-        .commit_source(alternate("first", "shared"), &SOURCE_RECORD)
+        .commit_source(competing("first", "shared"), &SOURCE_RECORD)
         .unwrap();
-    let mut rejected = alternate("rejected", "rolled back").into_parsed(&receipt);
+    let mut rejected = competing("rejected", "rolled back").into_parsed(&receipt);
     rejected.parse[0].parse_version = "synthetic=2".into();
     let last = w
-        .commit_source(alternate("last", "shared"), &SOURCE_RECORD)
+        .commit_source(competing("last", "shared"), &SOURCE_RECORD)
         .unwrap();
     w.writer.flush_rows().unwrap();
 
@@ -1773,7 +1773,7 @@ fn statement_holds_follow_successful_units_and_live_appends() {
         .into_iter()
         .map(|batch| crate::staging::PreparedBatch::new(batch, Vec::new()))
         .collect();
-    // Only the middle savepoint fails after writing its claims.
+    // Only the middle savepoint fails after writing its statements.
     fault::arm("write.index_commit", "", Action::Fail, 1, 1);
     let before = record().batches;
     let mut answers = w.writer.store_group(group).unwrap().into_iter();
@@ -1786,7 +1786,7 @@ fn statement_holds_follow_successful_units_and_live_appends() {
     assert_eq!(record().batches - before, 1);
     let counts = |expected| {
         assert_eq!(
-            super::reparse::text_custody(&w),
+            super::reparse::text_storage(&w),
             json!([{"texts":0,"wrong_owner_counts":0}])
         );
         assert_eq!(
@@ -1935,7 +1935,7 @@ fn equal_content_changes_selection_without_losing_statement_membership() {
         );
 
         // The latest chain of the same input supersedes its order
-        // vote. Treating it as an independent repeat would keep y first.
+        // statement. Treating it as an independent repeat would keep y first.
         let mut rewrite = reading(&earlier, ["x", "y"]);
         rewrite.change = Change::Rewritten;
         w.store_reading(rewrite, Some(&[b'w'; 100])).unwrap();
@@ -1974,7 +1974,7 @@ fn a_failed_publication_preserves_statement_selection_and_text_holds() {
     assert_eq!(rows(&w, SHOWN), before);
     assert_eq!(unselected(&w), 0);
     assert_eq!(
-        super::reparse::text_custody(&w),
+        super::reparse::text_storage(&w),
         json!([{"texts":0,"wrong_owner_counts":0}])
     );
     w.writer.send(next).unwrap();
@@ -1983,7 +1983,7 @@ fn a_failed_publication_preserves_statement_selection_and_text_holds() {
     assert_eq!(unselected(&w), before.len());
     assert!(rows(&w, SHOWN).iter().all(|row| row["input"] == "a"));
     assert_eq!(
-        super::reparse::text_custody(&w),
+        super::reparse::text_storage(&w),
         json!([{"texts":0,"wrong_owner_counts":0}])
     );
 }
@@ -1998,7 +1998,7 @@ fn publish(w: &TestArchive, sources: &[Batch], bytes: impl Fn(&str) -> Vec<u8>) 
         )
     });
     let group = w
-        .admit_readings(originals)
+        .commit_readings(originals)
         .unwrap()
         .into_iter()
         .map(|(_, parse)| PreparedBatch::new(parse, vec![]))
@@ -2010,15 +2010,15 @@ fn publish(w: &TestArchive, sources: &[Batch], bytes: impl Fn(&str) -> Vec<u8>) 
     }
 }
 
-/// Rebuild from the actual retained bytes and the final statements, all at
-/// once. No earlier claim or incremental summary survives into this index.
+/// Rebuild from the actual bytes and the final statements, all at
+/// once. No earlier statement or incremental summary survives into this index.
 fn fresh_index(w: &TestArchive, sources: &[Batch]) -> TestArchive {
     let fresh = test_archive();
     publish(&fresh, sources, |input| retained_bytes(w, input));
     for archive in [w, &fresh] {
         super::recompute::settled(archive);
         assert_eq!(
-            super::reparse::text_custody(archive),
+            super::reparse::text_storage(archive),
             json!([{"texts":0,"wrong_owner_counts":0}])
         );
     }
@@ -2120,7 +2120,7 @@ fn repeated_inputs_across_commits_match_whole_composition_after_withdrawal_and_r
         }
     }
     assert_eq!(&texts(&incremental)[..2], ["second", "first"]);
-    for (remove, winner) in [("a", "b"), (&earlier, "b"), ("b", "c")] {
+    for (remove, selected) in [("a", "b"), (&earlier, "b"), ("b", "c")] {
         let empty = stating(remove, Route::Live, vec![]);
         replace(&incremental, empty.clone());
         *final_reads
@@ -2134,7 +2134,7 @@ fn repeated_inputs_across_commits_match_whole_composition_after_withdrawal_and_r
                 "SELECT DISTINCT i.id FROM message m JOIN message_parse chosen ON chosen.pk=m.statement_pk
              JOIN input_key i ON i.pk=chosen.input_pk"
             ),
-            [json!({"id":winner})]
+            [json!({"id":selected})]
         );
     }
 }
@@ -2176,7 +2176,7 @@ fn a_promoted_repeat_and_changed_ancestry_match_whole_composition() {
     };
     let original = |shown| record("z-original", 30, Route::Live, shown, vec![]);
     let repeat = || record("a-repeat", 10, Route::Live, true, vec![]);
-    let alternate = |owns_parent| {
+    let competing = |owns_parent| {
         record(
             "competing",
             20,
@@ -2240,10 +2240,10 @@ fn a_promoted_repeat_and_changed_ancestry_match_whole_composition() {
         &final_reads,
         ["marker", "p", "reply", "q"],
         "p",
-        vec![original(true), alternate(false)],
+        vec![original(true), competing(false)],
     );
 
-    // The repeat changes the selected source and its order vote before the edge
+    // The repeat changes the selected source and its order statement before the edge
     // arrives. The edge alone makes q the nearer parent at publication.
     let additions = [
         reading("a-repeat", Route::Live, vec![claim("p")]),
@@ -2255,7 +2255,7 @@ fn a_promoted_repeat_and_changed_ancestry_match_whole_composition() {
         &final_reads,
         ["reply", "marker", "p", "q"],
         "q",
-        vec![repeat(), alternate(true), original(false)],
+        vec![repeat(), competing(true), original(false)],
     );
 
     final_reads[2] = reading("a-repeat", Route::Live, vec![]);
@@ -2264,18 +2264,18 @@ fn a_promoted_repeat_and_changed_ancestry_match_whole_composition() {
         &final_reads,
         ["marker", "p", "reply", "q"],
         "q",
-        vec![original(true), alternate(true)],
+        vec![original(true), competing(true)],
     );
 
-    // Removing just the ancestor edge must also remove the alternate's
-    // parent credit, although neither remaining reply claim changes.
+    // Removing just the ancestor edge must also remove the competing statement's
+    // parent credit, although neither remaining reply statement changes.
     final_reads[3] = reading("ancestry", Route::Recorded, vec![]);
     replace(&incremental, final_reads[3].clone());
     check(
         &final_reads,
         ["marker", "p", "reply", "q"],
         "p",
-        vec![original(true), alternate(false)],
+        vec![original(true), competing(false)],
     );
 }
 
@@ -2504,7 +2504,7 @@ fn same_slot_selects_the_version_before_union_and_rejects_equal_layout_conflicts
             let mut read = batch("source", Route::Live, 0, claims, &["s"]);
             read.parse[0].repeats_whole_conversations = restates;
             let queued = w.commit_source(read, &SOURCE_RECORD).unwrap();
-            let refusal = admit_unit(&w.writer, queued).unwrap_err();
+            let refusal = commit_unit(&w.writer, queued).unwrap_err();
             assert!(
                 refusal
                     .to_string()

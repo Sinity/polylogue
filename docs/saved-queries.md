@@ -46,9 +46,9 @@ The authored writer applies a step once. A query prefix must identify one distin
 
 Save keeps each occurrence in the order accepted before the first step. Repeated references occupy separate positions. A name given to an explicit list still denotes the OR query, so rerunning the name can return fewer rows than opening the kept result.
 
-A native selection keeps exact references and fetches its current native fields at the Save step. An earlier title edit can therefore be visible alongside the accepted rank, snippet, attached children and match rows. Save does not evaluate the original predicate again. The run records the selection position and the result records the position used to read its fields. An empty selection keeps its original declarations and stays empty. Explicit projections, aggregates and stored result rows retain the accepted cells, including equal rows and projections that still carry native keys. A later `read` can open the current source of a genuine reference.
+A native selection keeps exact references and fetches its current native fields at the Save step. An earlier title edit can therefore be visible alongside the accepted rank, snippet, attached children and match rows. Save does not evaluate the original predicate again. The run records the selection position and the result records the position used to read its fields. An empty selection keeps its original declarations and stays empty. Explicit projections, aggregates and stored result rows keep the accepted cells, including equal rows and projections that still carry native keys. A later `read` can open the current source of a genuine reference.
 
-A named measurement is retained as one summary row with its actual `measure` text and `data` value. A paged measurement follows its normal authenticated cursor to completion under the original binding and request deadline; the retained data contains every page, with each global summary recorded once.
+A named measurement is kept as one summary row with its actual `measure` text and `data` value. A paged measurement follows its normal authenticated cursor to completion under the original binding and request deadline; the kept data contains every page, with each global summary recorded once.
 
 `--denominator 'QUERY'` makes the saved query a [figure](#figures).
 

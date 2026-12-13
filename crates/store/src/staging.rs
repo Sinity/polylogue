@@ -355,6 +355,7 @@ impl crate::Archive {
 
     /// Encode a one-shot stream once, then inspect it through the seekable
     /// decoder. No plaintext scratch file is created.
+    #[cfg(any(test, feature = "fixture"))]
     pub fn prepare_stream<T>(
         &self,
         reader: impl std::io::Read,

@@ -343,7 +343,7 @@ impl ReplacedChain {
         chain: i64,
         touched: &mut ChangedNames,
     ) -> Result<()> {
-        // Each reset inventories the rows it replaces, including claims
+        // Each reset inventories the rows it replaces, including statements
         // and text written since an earlier reset in this unit. The final
         // ownership comparison still starts from the first reset.
         let rows = Scope::ReplacedChain(input_pk, chain).affect(tx, changes, touched)?;
@@ -423,7 +423,7 @@ impl Owners {
             owners.sessions.insert(id, rank(&session));
         }
         // chatgpt_owner reads the relation, independent of occurrence
-        // position or multiplicity. A sole claim has no competing owner.
+        // position or multiplicity. A sole statement has no competing owner.
         let mut members = tx.prepare_cached(
             "SELECT m.message_id,r.child_id,r.parent_id FROM shared_prefix r
              JOIN shared_prefix_message m ON m.prefix_pk=r.pk

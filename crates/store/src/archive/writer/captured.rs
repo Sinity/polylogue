@@ -1,4 +1,4 @@
-//! One admission turn appends new bodies, syncs once and commits their
+//! One commit turn appends new bodies, syncs once and commits their
 //! catalog entries with the accepted source units in a single transaction.
 
 use super::*;
@@ -55,17 +55,17 @@ row! {
     }
 }
 
-/// The durable archive position and one answer per original, in submission order.
-pub type Admission = Committed<Vec<Result<StoredInput>>>;
+/// The synced archive position and one answer per original, in submission order.
+pub type StoredGroup = Committed<Vec<Result<StoredInput>>>;
 
 impl ArchiveSender {
     /// Store one indivisible source unit. No derived writer participates.
-    pub fn admit_group(&self, group: Vec<PreparedBatch>) -> Result<Admission> {
-        self.admit_groups(vec![group])
+    pub fn commit_group(&self, group: Vec<PreparedBatch>) -> Result<StoredGroup> {
+        self.commit_groups(vec![group])
     }
 
     /// Share a commit without sharing the fate of independent source units.
-    pub fn admit_groups(&self, units: Vec<Vec<PreparedBatch>>) -> Result<Admission> {
+    pub fn commit_groups(&self, units: Vec<Vec<PreparedBatch>>) -> Result<StoredGroup> {
         self.enqueue_originals(units, true)?
             .recv()
             .map_err(|_| StoreError::WriterGone)
@@ -95,7 +95,7 @@ impl ArchiveSender {
         &self,
         mut units: Vec<Vec<PreparedBatch>>,
         live: bool,
-    ) -> Result<Receiver<Admission>> {
+    ) -> Result<Receiver<StoredGroup>> {
         units.retain(|unit| !unit.is_empty());
         if units
             .iter()
@@ -127,7 +127,7 @@ pub(super) enum Submission {
     Originals {
         units: Vec<Vec<PreparedBatch>>,
         live: bool,
-        reply: Option<SyncSender<Admission>>,
+        reply: Option<SyncSender<StoredGroup>>,
     },
     Blobs(Vec<PreparedBytes>, SyncSender<Result<()>>),
 }
@@ -165,7 +165,7 @@ struct Unit<'a> {
 }
 
 impl WriterThread {
-    pub(super) fn admit(&self, home: &mut SegmentHome, mut jobs: Vec<Submission>) -> bool {
+    pub(super) fn store_group(&self, home: &mut SegmentHome, mut jobs: Vec<Submission>) -> bool {
         let result = self.store(home, &mut jobs);
         let mut running = true;
         let (position, mut receipts, mut failure) = match result {
@@ -203,7 +203,7 @@ impl WriterThread {
                         Some(error) => errors(count, error),
                         None => receipts.by_ref().take(count).collect(),
                     };
-                    // Release encodings and memory charges before the receipt.
+                    // Release encodings and memory charges before the result.
                     drop(units);
                     if let Some(reply) = reply {
                         let _ = reply.send(Committed {
@@ -380,7 +380,7 @@ impl WriterThread {
             });
         }
         // Even a catalog-only change belongs to the history an index may
-        // have consulted. The capture census advances only for source facts.
+        // have consulted. The capture counts advances only for source facts.
         let number = self.bump(&tx)?;
         debug_assert_eq!(seq, number);
         let position = if captured {
@@ -402,7 +402,7 @@ impl WriterThread {
 
     pub(super) fn commit_capture(&self, tx: Transaction<'_>, seq: i64) -> Result<Position> {
         crate::fault::check("write.archive_commit", "")?;
-        // The parsing census reads these input facts, independently of later
+        // The parsing counts reads these input facts, independently of later
         // commits that only add history or authored records.
         tx.execute(
             "INSERT INTO inputs.meta(key,value) VALUES ('capture_commit',?1)
@@ -415,7 +415,7 @@ impl WriterThread {
 
 /// Validates the entire group before looking up any chain, as capture does.
 #[cfg(any(test, feature = "fixture"))]
-pub(crate) fn replay_receipts<'a>(
+pub(crate) fn replay_results<'a>(
     conn: &Connection,
     batches: impl Iterator<Item = &'a Batch> + Clone,
 ) -> Result<Vec<StoredInput>> {

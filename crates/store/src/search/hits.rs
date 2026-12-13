@@ -58,7 +58,7 @@ impl Reader<'_> {
                     matches AS MATERIALIZED ({}), \
                     candidates AS (SELECT e.*,h.rank FROM matches h JOIN eligible e USING(text_id)), {}",
                     ranked_texts(terms.index, "?1", Some("texts"), None),
-                    winner()
+                    selected()
                 )
             } else {
                 index_sql(terms.index)
@@ -180,7 +180,7 @@ fn scope_ctes(index: SnippetIndex, materialize: bool) -> String {
     )
 }
 
-fn winner() -> String {
+fn selected() -> String {
     format!(
         "ranked AS ({}) SELECT ordinal,block,session_pk,session,message FROM ranked",
         super::best_source("candidates", "ordinal")
@@ -202,7 +202,7 @@ fn index_sql(index: SnippetIndex) -> String {
         UNION ALL SELECT w.ordinal,m.block,m.session_pk,m.session,m.message,m.at,m.rank FROM wanted w JOIN ancestors a ON a.session_pk=w.pk JOIN matched m ON m.block=a.block WHERE w.is_session=1), {}",
         ranked_texts(index, "?1", None, None),
         crate::session_sql::own_messages("m", None),
-        winner()
+        selected()
     )
 }
 

@@ -650,11 +650,11 @@ fn flushed(w: &TestArchive) {
     assert!(report.errors.is_empty(), "{:?}", report.errors);
 }
 
-/// Every text is held by a block or a retained statement, every statement
+/// Every text is held by a block or a statement, every statement
 /// hold is counted, and foreign keys between rows are satisfied.
 fn assert_custody(w: &TestArchive, when: &str) {
     assert_eq!(
-        super::reparse::text_custody(w),
+        super::reparse::text_storage(w),
         json!([{"texts": 0, "wrong_owner_counts": 0}]),
         "{when}"
     );

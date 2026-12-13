@@ -44,7 +44,7 @@ fn admitted_package_resolves_sidecars_in_an_already_caught_up_index() {
 
     let mut accepted = engine
         .file_import()
-        .admit(
+        .accept(
             &[package("second", "named.png")],
             &ImportOptions::default(),
             || Ok(()),

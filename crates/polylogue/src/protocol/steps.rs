@@ -205,7 +205,7 @@ pub struct SaveStep {
     /// Also show each notice as a desktop notification
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub notify: bool,
-    /// The denominator query of a measure or aggregate figure
+    /// A query whose count each value of a measure or aggregate figure is divided by
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub denominator: Option<String>,
     /// With page:NAME: the section the slots go under; a title no heading has makes the section

@@ -43,15 +43,15 @@ fn bytes_only_and_empty(home: &Path) {
 fn bytes_only_origins_and_empty_files_leave_replies_ok_with_rows_and_empty_without() {
     let d = test_daemon::start_over_morrow(&bytes_only_and_empty);
     let reader = d.daemon.reads.reader().unwrap();
-    let census = reader
-        .chain_census(&polylogue_engine::parser_contracts())
+    let counts = reader
+        .chain_counts(&polylogue_engine::parser_contracts())
         .unwrap();
     assert_eq!(
-        census
+        counts
             .chains
             .get(&("tool-context".to_owned(), ChainStatusName::NoParser)),
         Some(&1),
-        "{census:?}"
+        "{counts:?}"
     );
     let empty = reader
         .query(
@@ -95,7 +95,7 @@ fn a_failed_parse_leaves_reads_ok_and_status_names_it_with_its_origin() {
     assert_eq!(status.exit_code(), 5, "{status:?}");
     let (value, notes) = test_answers::degraded(status);
     let [count, detail] = notes.as_slice() else {
-        panic!("the census and source failure must both be reported: {notes:?}");
+        panic!("the counts and source failure must both be reported: {notes:?}");
     };
     assert_eq!(
         count,

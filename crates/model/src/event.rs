@@ -42,7 +42,7 @@ pub struct CompactionBoundary {
     #[serde(default)]
     pub kept: Vec<MessageId>,
     pub kept_range: Option<KeptRange>,
-    /// The recorded attachment point, separate from the retained segment.
+    /// The recorded attachment point, separate from the stored segment.
     pub kept_after: Option<MessageId>,
     /// Native replacement records describe kept context, never new messages.
     #[serde(default)]

@@ -491,7 +491,7 @@ fn session_link(word: &str) -> Option<SessionId> {
         .flatten()
 }
 
-/// A session-start result uses the same durable input as the hook event.
+/// A session-start result uses the same stored input as the hook event.
 fn record_start_context(
     startup: &Startup,
     harness: Harness,

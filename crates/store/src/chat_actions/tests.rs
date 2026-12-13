@@ -449,7 +449,7 @@ fn submit_is_fenced_by_present_policy_actor_and_exact_claim_even_after_unknown()
         let mut log = MAGIC.to_vec();
         log.extend(Header::of(&bytes).encode());
         log.extend(bytes);
-        // A matching header does not prove custody of the named bytes.
+        // A matching header does not prove storage of the named bytes.
         let mut damaged = log.clone();
         let offset = damaged.windows(6).position(|w| w == b"sample").unwrap();
         damaged[offset] = b'S';
@@ -525,7 +525,7 @@ fn submit_is_fenced_by_present_policy_actor_and_exact_claim_even_after_unknown()
             );
         }
         assert!(!confirm(valid.clone()).unwrap().repeat);
-        // A committed retry returns its original receipt, even after the
+        // A committed retry returns its original result, even after the
         // spool disappears. It still has to be the same authenticated write.
         std::fs::remove_file(&path).unwrap();
         assert!(confirm(valid.clone()).unwrap().repeat);

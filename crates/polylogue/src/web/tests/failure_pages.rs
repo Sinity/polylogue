@@ -140,7 +140,7 @@ fn listings_and_read_pages_name_an_unparsed_file() {
     let r = reader();
     let d = &r.w.daemon;
     // Let capture commit and keep that input unparsed for every route.
-    // A running parser could otherwise advance past the measured census.
+    // A running parser could otherwise advance past the measured counts.
     fault::clear();
     fault::arm("parse", "pending.jsonl", Action::Hold, 0, 1);
     let release = fault::ReleaseOnDrop;

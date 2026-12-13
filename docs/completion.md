@@ -56,7 +56,7 @@ Tab completes every position of a line, with descriptions and real values from t
 
 ## Where values come from
 
-The daemon answers each request from its own readers over the index, in the interactive lane, and keeps nothing for completion between requests:
+The daemon answers each request from its own readers over the index, in the interactive latency class, and keeps nothing for completion between requests:
 
 - **Field values with counts:** origin, repository, working directory (each directory also counts for its parents), branch and harness count sessions; model and tool count the messages that name the model and the calls that use the tool, from the per-session counts the writer keeps with the rows; tags count current tag annotations, as `name` and `name:value`.
 - **Sessions:** by full ID or native ID prefix through the ID index, each with its shortest unique prefix, title, origin, repository and last activity; a prefix that starts no ID matches titles, its characters in order.

@@ -2,12 +2,12 @@
 //! session's rows on its own read connection and computing its derived
 //! values there, and sends each step's values to the writer, which only
 //! applies them ([`crate::summary::apply`]). Parse batches and user writes
-//! are served while a derivation computes. An import receipt can request a
+//! are served while a derivation computes. An import result can request a
 //! session's summary from a separate worker ([`crate::summary::ask`]).
-//! Both use the same admission and fold and publish through the index writer.
+//! Both use the same commit and fold and publish through the index writer.
 
 use super::*;
-use crate::summary::{admission::Admission, ask::SummaryRequest};
+use crate::summary::{ask::SummaryRequest, owners::SessionOwners};
 use std::sync::mpsc::{Sender, channel};
 
 /// The summary thread's name.
@@ -73,7 +73,7 @@ impl SummaryThread {
         let (requested, asks) = channel::<SummaryRequest>();
         let (oversized, large_requests) = channel::<Vec<SummaryRequest>>();
         let wake_background = requests.clone();
-        let admission = Arc::new(Admission::default());
+        let owners = Arc::new(SessionOwners::default());
         let work_kib = queue.location.memory_budget().summary_work_kib();
         let foreground_kib = (work_kib / 8).max(1);
         let interrupt = Arc::new(Mutex::new(Vec::new()));
@@ -81,7 +81,7 @@ impl SummaryThread {
         let worker = |cache_mib, work_kib| Worker {
             cache_mib,
             work_kib,
-            admission: Arc::clone(&admission),
+            owners: Arc::clone(&owners),
             files: Arc::clone(&files),
             queue: Arc::clone(&queue),
             stopping: stopping.clone(),
@@ -182,7 +182,7 @@ impl Drop for SummaryThread {
 struct Worker {
     cache_mib: i64,
     work_kib: u64,
-    admission: Arc<Admission>,
+    owners: Arc<SessionOwners>,
     files: Arc<IndexFiles>,
     queue: Arc<WriterQueue>,
     stopping: crate::cancellation::Cancellation,
@@ -306,7 +306,7 @@ impl Worker {
             .ask(|reply| IndexWriterMessage::SummaryWrite(Box::new(write), waiting, reply))
     }
 
-    /// Computes the summaries import receipts wait for.
+    /// Computes the summaries import results wait for.
     fn answer(
         &mut self,
         asked: Vec<SummaryRequest>,
@@ -353,7 +353,7 @@ impl Worker {
     fn new_pass(&self) -> crate::summary::Pass<'_> {
         crate::summary::Pass::for_archive(&self.queue.location)
             .with_work_kib(self.work_kib)
-            .with_admission(Arc::clone(&self.admission))
+            .with_owners(Arc::clone(&self.owners))
             .with_end_states(Arc::clone(&self.end_states))
     }
 

@@ -48,7 +48,7 @@ pub(crate) use {
     messages::statement_reads as message_statement_reads,
 };
 
-/// Whether any retained event statement names the stated session `?1`.
+/// Whether any event statement names the stated session `?1`.
 pub(crate) const SESSION_STATED_BY_AN_EVENT: &str =
     "SELECT EXISTS(SELECT 1 FROM event_parse WHERE session_id=?1)";
 
@@ -58,7 +58,7 @@ pub(crate) const SESSION_STATED_WITH_A_TRANSCRIPT: &str =
          OR EXISTS(SELECT 1 FROM message_parse WHERE session_id=?1)";
 
 /// Which messages can read a changed fact, in increasing order of scope.
-/// A claim in another session can lend a parent only if it resolves there.
+/// A statement in another session can supply a parent only if it resolves there.
 /// Comparing several parents within one session also reads raw ancestry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum MessageScope {
@@ -93,7 +93,7 @@ impl MeasuredBlocks {
         remaining: &mut usize,
     ) -> Option<Box<Self>> {
         // A stored-field marker can change the measured value, and a
-        // sparse view may gain blocks. Neither can be bound as prepared.
+        // partial view may gain blocks. Neither can be bound as prepared.
         let limit = (*remaining).min(64 * 1024);
         let base = size_of::<Self>()
             + blocks.capacity() * size_of::<Block>()
@@ -190,7 +190,7 @@ impl MeasuredBlocks {
     }
 }
 
-/// Reduce the affected destinations once at the publication fence.
+/// Reduce the affected destinations once at the publication lock.
 pub(super) fn compose(
     context: &Context<'_>,
     touched: ChangedNames,
@@ -506,7 +506,7 @@ impl<'c> CompositionWork<'_, 'c> {
             }
         }
         let tx = self.tx();
-        // Resolve old and new source names together at the accepted cut.
+        // Resolve old and new source names together at the commit position.
         // Whole composition also visits every row previously shown there.
         let mut scopes = BTreeMap::new();
         for (stated, scope) in message_facts {
@@ -646,8 +646,6 @@ impl<'c> CompositionWork<'_, 'c> {
     /// are computed from its parses' facts by its session summary
     /// (`summary/session.rs`).
     fn settle_session(&mut self, session: &str) -> Result<()> {
-        #[cfg(test)]
-        crate::writer::record::SETTLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let stated = self.ids.stated(session)?;
         // A session is a stub while only events name it: no parse states
         // its facts or a message of it.
@@ -972,7 +970,7 @@ impl<'c> CompositionWork<'_, 'c> {
             .prepare_cached("SELECT pk,version_hash FROM document WHERE id=?1")?
             .query_row([id], |r| <(i64, Vec<u8>)>::try_from(r))
             .optional()?;
-        let winner = compose::document(
+        let selected = compose::document(
             &found
                 .iter()
                 .map(|r| {
@@ -991,7 +989,7 @@ impl<'c> CompositionWork<'_, 'c> {
                 })
                 .collect::<Result<Vec<_>>>()?,
         );
-        let Some(winner) = winner.map(|n| &found[n]) else {
+        let Some(selected) = selected.map(|n| &found[n]) else {
             if let Some((pk, _)) = stored {
                 self.tx()
                     .execute("DELETE FROM document_block WHERE document_pk=?1", [pk])?;
@@ -1000,9 +998,10 @@ impl<'c> CompositionWork<'_, 'c> {
             }
             return Ok(());
         };
-        let (input_pk, chain, start, length) = (winner.1, winner.2, winner.5, winner.6 - winner.5);
+        let (input_pk, chain, start, length) =
+            (selected.1, selected.2, selected.5, selected.6 - selected.5);
         if let Some((pk, hash)) = &stored
-            && *hash == winner.4
+            && *hash == selected.4
         {
             self.tx()
                 .prepare_cached(
@@ -1012,11 +1011,11 @@ impl<'c> CompositionWork<'_, 'c> {
                 .execute(params![pk, input_pk, chain, start, length, self.context.counter])?;
             return Ok(());
         }
-        let mut document: polylogue_model::Document = crate::encoding::unpack_json(&winner.7)?;
+        let mut document: polylogue_model::Document = crate::encoding::unpack_json(&selected.7)?;
         let text_ids = parses::restore_texts(
             self.context.tx,
             &mut self.reader,
-            &winner.8,
+            &selected.8,
             &mut document.blocks,
         )?;
         let prepared = PreparedDocument::new(&document)?;
