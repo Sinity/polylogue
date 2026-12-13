@@ -7,7 +7,7 @@
 currency -> current revisions (`CurrentRevisions`), or freshness for the index
 seat -> choice (`Choice`)
 seats -> choices
-handed off -> routed
+handed off -> dispatched
 breakpoint hold -> wait for the next breakpoint
 custody -> storage, or spool for the producer spool
 acquisition -> capture

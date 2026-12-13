@@ -1,7 +1,7 @@
 use super::*;
 use crate::authored_records::{apply, restore};
 use polylogue_model::{Author, Timestamp, notice::Event, user::UserWrite};
-use shared_signals::{Calendar, DeliveryOutcome, DeliveryReceipt, Evaluator};
+use shared_signals::{AttemptResult, Calendar, DeliveryReceipt, Evaluator};
 
 struct CalendarFixture;
 impl Calendar for CalendarFixture {
@@ -98,7 +98,7 @@ fn checkpoint_and_receipts_are_stored_once_across_restart() {
             delivery_id: id.clone(),
             at: 101,
             outlet: "value".into(),
-            outcome: DeliveryOutcome::Unknown,
+            outcome: AttemptResult::Unknown,
         },
     }];
     let q = prepare_pending(
@@ -145,7 +145,7 @@ fn checkpoint_and_receipts_are_stored_once_across_restart() {
                 delivery_id: id.clone(),
                 at: 101,
                 outlet: "value".into(),
-                outcome: DeliveryOutcome::Unknown,
+                outcome: AttemptResult::Unknown,
             },
         }
     );
@@ -166,7 +166,7 @@ fn historical_snapshots_keep_receipts_but_run_no_effects() {
             delivery_id: id.clone(),
             at: 101,
             outlet: "value".into(),
-            outcome: DeliveryOutcome::Unknown,
+            outcome: AttemptResult::Unknown,
         },
     }];
     let q = prepare_pending(&origin, &request("next", next), &[]).unwrap();
@@ -192,7 +192,7 @@ fn historical_snapshots_keep_receipts_but_run_no_effects() {
                     delivery_id: id.clone(),
                     at: 101,
                     outlet: "value".into(),
-                    outcome: DeliveryOutcome::Unknown,
+                    outcome: AttemptResult::Unknown,
                 },
             },
         }]
@@ -225,7 +225,7 @@ fn imported_effect_with_receipts_beyond_the_request_is_refused() {
             delivery_id: id,
             at: 101,
             outlet: "value".into(),
-            outcome: DeliveryOutcome::Unknown,
+            outcome: AttemptResult::Unknown,
         },
     }];
     let q = prepare_pending(&origin, &request("next", next), &[]).unwrap();
