@@ -2034,6 +2034,7 @@ impl<'c> CompositionWork<'_, 'c> {
             Dependents {
                 calls: &mut self.calls,
                 events: &mut self.events,
+                ids: &mut self.ids,
             },
         )?;
         self.counts.written_messages += fresh.len() as u64;
@@ -2171,6 +2172,7 @@ impl<'c> CompositionWork<'_, 'c> {
                 Dependents {
                     calls: &mut self.calls,
                     events: &mut self.events,
+                    ids: &mut self.ids,
                 },
             )?[0]
         } else {

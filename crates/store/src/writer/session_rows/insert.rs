@@ -39,11 +39,14 @@ pub(in crate::writer) struct NewMessage {
 }
 
 /// What else must be composed after messages are written.
-pub(in crate::writer) struct Dependents<'a> {
+pub(in crate::writer) struct Dependents<'a, 'b> {
     /// Calls whose pairing reads stored rows: (session row, call ID).
     pub calls: &'a mut BTreeSet<(i64, String)>,
     /// Events that follow one of the messages, by stated ID.
     pub events: &'a mut BTreeSet<String>,
+    /// The copies each session records, which state outcomes under their
+    /// own names for its calls.
+    pub ids: &'a mut crate::writer::identity::Identities<'b>,
 }
 
 /// A tool result block among the messages written, as its call's pairing
@@ -97,7 +100,7 @@ pub(in crate::writer) fn write_messages(
     changes: &ChangeSummary,
     messages: &mut [NewMessage],
     alone: bool,
-    dependents: Dependents<'_>,
+    dependents: Dependents<'_, '_>,
 ) -> Result<Vec<i64>> {
     if messages.is_empty() {
         return Ok(Vec::new());
@@ -210,6 +213,30 @@ pub(in crate::writer) fn write_messages(
                 |row| row.get::<_, String>(0),
             )? {
                 open.insert((session, call));
+            }
+            // An outcome a copy of this session states names the call as
+            // the copy does; composition pairs the call with it
+            // (`CompositionWork::background_outcome`), whichever arrived first.
+            let shown: String = tx.scalar("SELECT id FROM session WHERE pk=?1", [session])?;
+            let copies = dependents.ids.copies(&shown)?;
+            if copies.is_empty() {
+                continue;
+            }
+            let origin = shown.split_once(':').map_or("", |(origin, _)| origin);
+            for copy in &copies {
+                for &call in &named {
+                    let as_stated =
+                        crate::writer::identity::renamed(&format!("{origin}:{call}"), &shown, copy)
+                            .and_then(|id| id.split_once(':').map(|(_, call)| call.to_owned()))
+                            .unwrap_or_else(|| call.to_owned());
+                    if tx.exists(
+                        "SELECT EXISTS(SELECT 1 FROM background_outcome
+                         WHERE session_id=?1 AND call_id IN (?2, ?3))",
+                        params![copy, call, as_stated],
+                    )? {
+                        open.insert((session, call.to_owned()));
+                    }
+                }
             }
         }
     }
