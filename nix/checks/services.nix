@@ -46,6 +46,14 @@ let
         ]
       )
     );
+  isolationFixture = ../../examples/morrow/claude-code/projects/-home-op-morrow/7f3a2c10-0001-4000-8000-000000000001.jsonl;
+  scratch = "${home}/scratch";
+  startScratch = pkgs.lib.escapeShellArg ''
+    ${home}/.nix-profile/bin/polylogue --archive ${scratch} \
+      --state-home ${pkgs.lib.escapeShellArg expected.XDG_STATE_HOME} --listen off daemon \
+      > ${home}/scratch.log 2>&1 &
+    echo $!
+  '';
   # A one-commit repository with an origin remote, made at build time: the
   # guest has no git of its own. `root` holds the commit the hook must report.
   gitFixture =
@@ -124,6 +132,7 @@ pkgs.testers.runNixOSTest {
     systemctl = "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 systemctl --user"
     # A lingering manager can have started before activation wrote environment.d.
     machine.succeed(systemctl + " daemon-reload")
+    machine.succeed("runuser -u alice -- ${pkgs.python3}/bin/python3 ${./isolation.py} ${polylogue}/bin/polylogue ${home} ${isolationFixture}")
     machine.succeed("runuser -u alice -- ${existingState}")
     machine.succeed(systemctl + " start polylogue-main.service polylogue-second.service")
     machine.wait_until_succeeds(systemctl + " is-active polylogue-main.service")
@@ -136,15 +145,17 @@ pkgs.testers.runNixOSTest {
         for unit, main in (("polylogue-main", pid), ("polylogue-second", second)):
             machine.succeed("test $(" + systemctl + " show --value --property=NRestarts " + unit + ".service) = 0")
             machine.succeed("test -e /proc/" + str(main))
-        # A scratch daemon started through the installed command while the
-        # unit is down holds its state directory; the unit's start is
-        # refused, and it recovers by itself once the scratch daemon stops.
+        # Explicitly give the scratch daemon the stopped unit's state home.
+        # The unit must refuse that state lock, then recover on its own.
         machine.succeed(systemctl + " stop polylogue-main.service")
-        machine.succeed(${builtins.toJSON withXdg} + " sh -c '${home}/.nix-profile/bin/polylogue --archive ${home}/scratch daemon > ${home}/scratch.log 2>&1 & echo $! > ${home}/scratch.pid'")
-        machine.wait_until_succeeds("sed -n 2p ${pkgs.lib.escapeShellArg mainLock} | grep -qx ${home}/scratch")
-        machine.succeed(systemctl + " start --no-block polylogue-main.service")
-        machine.wait_until_succeeds("test $(" + systemctl + " show --value --property=NRestarts polylogue-main.service) -ge 1")
-        machine.succeed("kill $(cat ${home}/scratch.pid)")
+        scratch_pid = int(machine.succeed(${builtins.toJSON "${withXdg} sh -c ${startScratch}"}))
+        try:
+            machine.wait_until_succeeds("sed -n 2p ${pkgs.lib.escapeShellArg mainLock} | grep -qxF ${pkgs.lib.escapeShellArg scratch}")
+            machine.succeed(systemctl + " start --no-block polylogue-main.service")
+            machine.wait_until_succeeds("journalctl --no-pager -o cat _SYSTEMD_USER_UNIT=polylogue-main.service _UID=1000 | grep -F 'the daemon of ${scratch} reads its sources from this state directory' >/dev/null")
+            machine.wait_until_succeeds("test $(" + systemctl + " show --value --property=NRestarts polylogue-main.service) -ge 1")
+        finally:
+            machine.succeed("kill " + str(scratch_pid))
         machine.wait_until_succeeds(systemctl + " is-active polylogue-main.service", timeout=120)
         machine.wait_until_succeeds("sed -n 2p ${pkgs.lib.escapeShellArg mainLock} | grep -qxF ${pkgs.lib.escapeShellArg expected.archive}")
         pid = int(machine.succeed(systemctl + " show --value --property=MainPID polylogue-main.service"))
