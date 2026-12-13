@@ -315,6 +315,9 @@ fn hermes_session_uses_the_resolved_source_profile_and_machine() {
 
 #[test]
 fn context_uses_the_configured_archive_socket_and_clock() {
+    // A hook finds the identity its daemon cached at start; only the
+    // hook's own work is timed here.
+    let _ = crate::protocol::wire::identity();
     use std::io::{BufRead, BufReader};
     let dir = tempfile::tempdir().unwrap();
     let startup = Startup::for_test(startup().engine, dir.path());
@@ -657,6 +660,9 @@ mod settings;
 
 #[test]
 fn a_silent_daemon_cannot_hold_a_hook_past_its_deadline() {
+    // A hook finds the identity its daemon cached at start; only the
+    // exchange is timed here.
+    let _ = crate::protocol::wire::identity();
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("daemon.sock");
     let listener = crate::socket::bind(&socket).unwrap();
@@ -1272,6 +1278,9 @@ fn three_pasted_sessions_give_one_index() {
 
 #[test]
 fn a_hook_that_cannot_reach_the_daemon_names_the_cause() {
+    // A hook finds the identity its daemon cached at start; only the
+    // exchange is timed here.
+    let _ = crate::protocol::wire::identity();
     let dir = tempfile::tempdir().unwrap();
     let request = command_surface::RunnableRequest::new("status", json!({}), "status");
     let budget = Duration::from_millis(50);

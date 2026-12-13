@@ -103,6 +103,9 @@ fn main() -> ExitCode {
 
 fn run() -> ExitCode {
     let process = config::ProcessInputs::capture();
+    if let Ok(paths) = config::Paths::resolve(&process.environment) {
+        protocol::wire::cache_identity_in(paths.runtime);
+    }
     let arguments = std::env::args_os().collect::<Vec<_>>();
     let invocation = cli::invocation::scan(&arguments, &process.environment);
     let start = Start {
