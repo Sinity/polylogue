@@ -273,24 +273,13 @@ pub(crate) fn refill(conn: &Connection) -> Result<u64> {
     Ok(waiting as u64)
 }
 
-/// Removes full-text sets the selected index no longer names. A busy or
-/// unreadable index defers collection to the next open.
-pub(crate) fn sweep(index: &Path) -> Result<()> {
-    let named = match Connection::open_with_flags(
-        index,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(StoreError::from)
-    .and_then(|conn| {
-        conn.busy_timeout(crate::index::file::INSPECTION_WAIT)?;
-        self::named(&conn)
-    }) {
-        Ok(name) => name,
-        Err(_) => return Ok(()),
+/// The caller holds the directory exclusively, before the writer pins it.
+/// Keep the selected files and retire only superseded search sets.
+pub(crate) fn sweep(index: &Connection, directory: &Path) -> Result<()> {
+    let Some(selected) = named(index)?.filter(|name| valid_name(name)) else {
+        return Ok(());
     };
-    let directory = index
-        .parent()
-        .ok_or_else(|| StoreError::internal("the index file has no directory"))?;
+    verify_identity(index)?;
     let sets = match std::fs::read_dir(directory.join("search")) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -299,7 +288,7 @@ pub(crate) fn sweep(index: &Path) -> Result<()> {
     for entry in sets {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if valid_name(&name) && entry.file_type()?.is_dir() && named.as_deref() != Some(&name) {
+        if valid_name(&name) && entry.file_type()?.is_dir() && name != selected {
             match std::fs::remove_dir_all(entry.path()) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

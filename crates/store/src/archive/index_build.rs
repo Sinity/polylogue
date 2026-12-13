@@ -477,6 +477,12 @@ pub(crate) fn prepare(archive: &Archive, mut step: impl FnMut(&'static str)) -> 
                     crate::fault::check("index.after_creation", "")?;
                     step("checking the index read generation");
                     crate::archive::index_instance::open(&index, Some(&archive.state.scope))?;
+                    // Once the writer pins this generation, an exclusive
+                    // lock will always fail. Existing external readers
+                    // defer retiring their search files to a later open.
+                    if let Err(error) = collect_search(&selected, &index) {
+                        crate::log!(warning, "collecting unused search files: {error}");
+                    }
                     archive.state.index.opened(files, index)?;
                     return Ok(());
                 }
@@ -637,6 +643,17 @@ fn generation_name(name: &std::ffi::OsStr) -> bool {
         })
 }
 
+fn collect_search(selected: &Path, index: &Connection) -> Result<()> {
+    let directory = selected
+        .parent()
+        .ok_or_else(|| StoreError::internal("the selected index has no directory"))?;
+    let pin = File::open(directory)?;
+    if can_collect(&pin)? {
+        crate::search::files::sweep(index, directory)?;
+    }
+    Ok(())
+}
+
 fn can_collect(directory: &File) -> Result<bool> {
     match directory.try_lock() {
         Ok(()) => Ok(true),
@@ -672,10 +689,6 @@ pub(crate) fn sweep(archive: &Archive) -> Result<bool> {
                 all_released = false;
             }
         }
-    }
-    let selected_files = File::open(selected_directory)?;
-    if can_collect(&selected_files)? {
-        crate::search::files::sweep(&selected)?;
     }
     Ok(all_released)
 }
