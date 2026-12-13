@@ -58,6 +58,7 @@ impl Operation for Line {
             },
             pages: true,
             budgeted: true,
+            latency: Some(latency(rows)),
             ..Policy::READ
         })
     }
@@ -99,6 +100,7 @@ impl Operation for Line {
                 None => answer,
             });
         }
+        ReadLimit::set_stage("resolving the selection");
         let given = given(&rows, saved.as_deref())?;
         if exact_send {
             match &given {
@@ -1175,6 +1177,9 @@ fn execute_steps(
             if let Some(limit) = limit {
                 limit.check()?;
             }
+            // A step's time outside its own named stages is the step's, so a
+            // slow line names the verb that spent it.
+            ReadLimit::set_stage(verb);
             if access == ToolAccess::Act
                 && !matches!(&step, Step::Resume(resume) if resume.harness.is_none() && selection.given == LineSubject::None)
                 && !step_call.reader()?.owns_line_execution(call.request_id)?
@@ -1540,6 +1545,28 @@ fn plan(call: &Call<'_>, text: &str) -> Result<serde_json::Value, Failure> {
             )
         },
     )
+}
+
+/// The latency class a line is held to, by its steps: a brief is a
+/// brief; a line that names its rows (references, or none) reads them, and
+/// one whose rows a query or saved name selects may search. A line with a write keeps
+/// its selection's class for the reads before the write, which itself has
+/// no deadline. Every class gives reads the same deadline (`deadlines`);
+/// the class sets how long optional work, such as a listing's count, may
+/// hold a ready page.
+fn latency(rows: &Rows) -> command_surface::LatencyClass {
+    use command_surface::LatencyClass;
+    if rows.steps.iter().any(|step| matches!(step, Step::Brief(_))) {
+        LatencyClass::Brief
+    } else if rows
+        .selection
+        .as_deref()
+        .is_some_and(|text| named(text).is_none())
+    {
+        LatencyClass::Search
+    } else {
+        LatencyClass::Read
+    }
 }
 
 #[cfg(test)]

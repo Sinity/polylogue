@@ -495,6 +495,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         name: "rows",
         reason: "Acts on selected rows with verbs, in order, on every surface",
+        // The class of a given line follows its steps (`line::latency`).
         latency: command_surface::LatencyClass::Search,
         help: "A selection and the verbs that act on its rows, in order: the line every surface carries",
         run: CommandRunner::Daemon(daemon::<line::Line>()),
@@ -885,8 +886,12 @@ pub fn deadlines() -> command_surface::Deadlines {
     let mut deadlines = command_surface::Deadlines::default();
     for (class, milliseconds) in [
         (command_surface::LatencyClass::Status, 80),
-        (command_surface::LatencyClass::Read, 250),
+        // A read's budget is 100 ms, but reads of long sessions and
+        // filtered listings over a large archive take a second or more
+        // today; a deadline at the budget would refuse them.
+        (command_surface::LatencyClass::Read, 2000),
         (command_surface::LatencyClass::Search, 2000),
+        (command_surface::LatencyClass::Brief, 2000),
         (command_surface::LatencyClass::Aggregate, 400),
     ] {
         deadlines.set(class, Some(std::time::Duration::from_millis(milliseconds)));

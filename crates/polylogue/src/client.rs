@@ -141,9 +141,6 @@ pub(crate) fn connection_deadline(
 ) -> Option<Duration> {
     use crate::daemon::handler::ReadTimeLimit;
     let command = crate::commands::command(&request.operation);
-    let class = command.map_or(command_surface::LatencyClass::Local, |command| {
-        command.latency
-    });
     let policy = command.and_then(|command| {
         crate::daemon::handler::policy(
             command,
@@ -152,6 +149,11 @@ pub(crate) fn connection_deadline(
         )
         .ok()
     });
+    let class = match (command, &policy) {
+        (Some(command), Some(policy)) => policy.latency(command),
+        (Some(command), None) => command.latency,
+        (None, _) => command_surface::LatencyClass::Local,
+    };
     let deadline = match policy {
         // A request that reads and then writes may wait on the writer after its
         // read finished; the write is the user's, so the client waits for the
@@ -288,6 +290,9 @@ pub(crate) struct Exchange<'a> {
 
 impl<'a> Exchange<'a> {
     pub(crate) fn new(request: &'a command_surface::RunnableRequest) -> Self {
+        // The protocol identity is computed (or read from its cache) before
+        // the request's budget starts, so it never counts against it.
+        let _ = crate::protocol::wire::identity();
         Self {
             request,
             caller: this_process(),
