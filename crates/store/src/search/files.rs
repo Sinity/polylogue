@@ -128,12 +128,8 @@ pub(crate) fn create(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Gives the index `conn` has open (writable, with no transaction open) a
-/// new empty full-text set in place of one that is missing or does not
-/// match it, and queues the `search` group's recompute, which fills the new
-/// set (layout/OPEN.md step 6): the index's other groups keep serving. The
-/// old set is removed by the next [`sweep`]. Attaches the new files.
-pub(crate) fn replace(conn: &Connection) -> Result<()> {
+/// Release any files opened with the old index before selecting a new set.
+pub(crate) fn detach(conn: &Connection) -> Result<()> {
     for n in 0..FILES {
         let name = schema(n);
         if conn.exists(
@@ -143,6 +139,16 @@ pub(crate) fn replace(conn: &Connection) -> Result<()> {
             conn.execute("DETACH DATABASE ?1", [&name])?;
         }
     }
+    Ok(())
+}
+
+/// Gives the index `conn` has open (writable, with no transaction open) a
+/// new empty full-text set in place of one that is missing or does not
+/// match it, and queues the `search` group's recompute, which fills the new
+/// set (layout/OPEN.md step 6): the index's other groups keep serving. The
+/// old set is removed by the next [`sweep`]. Attaches the new files.
+pub(crate) fn replace(conn: &Connection) -> Result<()> {
+    detach(conn)?;
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     create(&tx)?;
     crate::writer::queue_recompute(&tx, "search")?;
@@ -236,13 +242,9 @@ fn in_schema(sql: &str, schema: &str) -> String {
     .replace("INSERT INTO ", &format!("INSERT INTO {schema}."))
 }
 
-/// The search group's refill (layout GROUPS.md): after the group's tables
-/// are recreated, every text a block or document block holds is a member
-/// of the indexes its blocks' kinds name and waits for its entry, the
-/// trigram index on tool calls is rebuilt, and the alternates' search text
-/// is taken again from authored.db. The search thread then writes the
-/// entries through the ordinary queue. Returns how many entries wait. The
-/// caller holds the index writer's transaction.
+/// Restore text membership and queue the full-text entries for ordinary
+/// search workers. Refresh authored search text in the same writer
+/// transaction. Return the number of entries waiting.
 pub(crate) fn refill(conn: &Connection) -> Result<u64> {
     conn.execute(
         "UPDATE text SET indexed = b.bits
@@ -267,32 +269,17 @@ pub(crate) fn refill(conn: &Connection) -> Result<u64> {
          ON t.indexed & b.bit <> 0",
         [],
     )?;
-    conn.execute(
-        "INSERT INTO tool_call_trigram(tool_call_trigram) VALUES ('rebuild')",
-        [],
-    )?;
     crate::alternates::project(conn)?;
     Ok(waiting as u64)
 }
 
-/// Removes full-text sets the selected index no longer names. A busy or
-/// unreadable index defers collection to the next open.
-pub(crate) fn sweep(index: &Path) -> Result<()> {
-    let named = match Connection::open_with_flags(
-        index,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(StoreError::from)
-    .and_then(|conn| {
-        conn.busy_timeout(crate::index::file::INSPECTION_WAIT)?;
-        self::named(&conn)
-    }) {
-        Ok(name) => name,
-        Err(_) => return Ok(()),
+/// The caller holds the directory exclusively, before the writer pins it.
+/// Keep the selected files and retire only superseded search sets.
+pub(crate) fn sweep(index: &Connection, directory: &Path) -> Result<()> {
+    let Some(selected) = named(index)?.filter(|name| valid_name(name)) else {
+        return Ok(());
     };
-    let directory = index
-        .parent()
-        .ok_or_else(|| StoreError::internal("the index file has no directory"))?;
+    verify_identity(index)?;
     let sets = match std::fs::read_dir(directory.join("search")) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -301,7 +288,7 @@ pub(crate) fn sweep(index: &Path) -> Result<()> {
     for entry in sets {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if valid_name(&name) && entry.file_type()?.is_dir() && named.as_deref() != Some(&name) {
+        if valid_name(&name) && entry.file_type()?.is_dir() && name != selected {
             match std::fs::remove_dir_all(entry.path()) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

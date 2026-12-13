@@ -21,6 +21,44 @@ fn has_mark(connection: &Connection) -> bool {
 }
 
 #[test]
+fn an_old_search_set_leaves_on_the_first_open_without_a_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, lock) = Archive::open_or_create(dir.path()).unwrap();
+    let paths = archive.paths.clone();
+    drop((archive, lock));
+
+    let pool = crate::ReadPool::observe(&paths).unwrap();
+    let reader = pool.reader().unwrap();
+    let old = crate::search::files::paths(reader.conn().unwrap())
+        .unwrap()
+        .unwrap();
+    Connection::open(paths.index_db())
+        .unwrap()
+        .execute(
+            "UPDATE meta SET value = json_set(value, '$.search.rule', 0)
+         WHERE key = 'group_versions'",
+            [],
+        )
+        .unwrap();
+
+    let (archive, lock) = Archive::open_or_create(dir.path()).unwrap();
+    let current = archive.open_index_read().unwrap();
+    let selected = crate::search::files::paths(&current).unwrap().unwrap();
+    assert_ne!(old, selected);
+    assert!(old.iter().all(|path| path.is_file()));
+    drop(reader);
+    drop((pool, current, archive, lock));
+
+    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let writer = archive.index_files_at(&archive.index_db()).unwrap();
+    sweep(&archive).unwrap();
+    assert!(old.iter().all(|path| !path.exists()));
+    assert!(selected.iter().all(|path| path.is_file()));
+    crate::search::files::verify_identity(&archive.open_index_writer_at(&writer, 8).unwrap())
+        .unwrap();
+}
+
+#[test]
 fn the_installed_writer_reuses_only_its_prepared_connection() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();

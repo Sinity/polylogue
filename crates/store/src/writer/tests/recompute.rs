@@ -228,11 +228,8 @@ fn rows(w: &TestArchive, groups: &[&str]) -> Vec<String> {
     out
 }
 
-/// Opens the archive again with `group`'s stored rule moved, as a build
-/// whose rule for the group changed opens it, and runs the recompute the
-/// open queued to its end, one row per step.
-pub(super) fn recomputed(w: TestArchive, group: &str) -> (TestArchive, Vec<String>) {
-    let w = w.reopen_after(|index| {
+fn reopen_with_changed_rule(w: TestArchive, group: &str) -> TestArchive {
+    w.reopen_after(|index| {
         let conn = rusqlite::Connection::open(index).unwrap();
         conn.execute(
             "UPDATE meta SET value = json_set(value, '$.' || ?1 || '.rule', 0)
@@ -240,7 +237,14 @@ pub(super) fn recomputed(w: TestArchive, group: &str) -> (TestArchive, Vec<Strin
             [group],
         )
         .unwrap();
-    });
+    })
+}
+
+/// Opens the archive again with `group`'s stored rule moved, as a build
+/// whose rule for the group changed opens it, and runs the recompute the
+/// open queued to its end, one row per step.
+pub(super) fn recomputed(w: TestArchive, group: &str) -> (TestArchive, Vec<String>) {
+    let w = reopen_with_changed_rule(w, group);
     let mut groups = Vec::new();
     let mut steps = 0;
     while let Some(progress) = w.writer.recompute_step(1).unwrap() {
@@ -366,6 +370,38 @@ fn a_capture_facts_recompute_equals_a_fresh_fill() {
     );
     drop(fresh);
     check("capture_facts", &["capture_facts"]);
+}
+
+#[test]
+fn a_search_rule_change_selects_the_new_files_on_the_open_writer() {
+    let _archive = filled().reopen_after(|index| {
+        let conn = crate::archive::open_write(index, 8).unwrap();
+        conn.execute(
+            "UPDATE meta SET value = json_set(value, '$.search.rule', 1)
+             WHERE key = 'group_versions'",
+            [],
+        )
+        .unwrap();
+        crate::schema::ensure_index(&conn).unwrap();
+        crate::search::files::verify_identity(&conn).unwrap();
+    });
+}
+
+#[test]
+fn a_search_rule_change_allows_replacing_calls_before_text_refill() {
+    let w = reopen_with_changed_rule(filled(), "search");
+    let mut read = batch("chat", Route::Live, 0, Vec::new(), &["s"]);
+    let head = w.head(&read.input.id).unwrap();
+    let mut parse = Replacement::new().unwrap();
+    parse.push(read.parse.remove(0)).unwrap();
+    w.writer
+        .replace_chain(read.input, head.chain, head.stored, parse)
+        .unwrap();
+    let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM tool_call", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
 }
 
 #[test]

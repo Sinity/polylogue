@@ -53,9 +53,14 @@ use std::sync::{Arc, Mutex};
 
 const FLAGS: FunctionFlags = FunctionFlags::SQLITE_UTF8.union(FunctionFlags::SQLITE_DETERMINISTIC);
 
-/// Source identity lookup also runs inside write transactions, without the
-/// query renderer or operation-specific calendar functions.
-pub(crate) fn register_source_alias(conn: &Connection) -> rusqlite::Result<()> {
+/// Functions that index tables, triggers and views need on every connection.
+pub(crate) fn register_index(conn: &Connection) -> rusqlite::Result<()> {
+    crate::content::register_group_body(conn)?;
+    conn.create_scalar_function("pl_lower", 1, FLAGS, |ctx| {
+        Ok(ctx
+            .get::<Option<String>>(0)?
+            .map(|text| text.to_lowercase()))
+    })?;
     conn.create_scalar_function("pl_source_alias", 2, FLAGS, |ctx| {
         let values: String = ctx.get(0)?;
         let fallback: String = ctx.get(1)?;
@@ -100,8 +105,7 @@ pub(crate) fn register_with_prices(
     prices: std::sync::Arc<crate::archive::Prices>,
 ) -> rusqlite::Result<()> {
     temporal::register(conn)?;
-    register_source_alias(conn)?;
-    crate::content::register_group_body(conn)?;
+    register_index(conn)?;
     crate::row_keys::register_rows_found(conn)?;
     conn.create_scalar_function(
         "pl_composed_keys",
@@ -191,11 +195,6 @@ pub(crate) fn register_with_prices(
         Ok(ctx
             .get::<Option<String>>(0)?
             .map(|t| polylogue_model::text::key(&t)))
-    })?;
-    conn.create_scalar_function("pl_lower", 1, FLAGS, |ctx| {
-        Ok(ctx
-            .get::<Option<String>>(0)?
-            .map(|text| text.to_lowercase()))
     })?;
     conn.create_scalar_function("pl_random", 2, FLAGS, |ctx| {
         // Callers cast numeric row keys to TEXT. Hash opaque string IDs as

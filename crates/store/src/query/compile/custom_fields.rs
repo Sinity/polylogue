@@ -823,18 +823,19 @@ pub(crate) fn tool_call_text(
     }
     let mut parts = vec![];
     for v in x.values() {
-        // A full-text query ends at a NUL, so such a value is compared as text.
-        if v.chars().count() >= 3 && !v.contains('\0') {
-            let holds_all = c.text_param(&crate::search::holds_every_sequence(&v));
-            let lowered = c.text_param(&v.to_lowercase());
-            // A call without the value is unknown for the condition, as
-            // the shorter values' `instr` already makes it.
+        // The postings only narrow the candidates. Compare the same
+        // lowercased text even for a short or NUL-containing needle.
+        let needle = v.to_lowercase();
+        let lowered = c.text_param(&needle);
+        let exact = format!("instr(pl_lower({t}.{name}), {lowered}) > 0");
+        if needle.chars().nth(2).is_some() && !needle.contains('\0') {
+            let holds_all = c.text_param(&crate::search::holds_every_sequence(&needle));
+            // Without the field this predicate remains unknown under NOT.
             parts.push(format!(
-                "CASE WHEN {t}.{name} IS NOT NULL THEN {t}.pk IN (SELECT rowid FROM tool_call_trigram WHERE tool_call_trigram MATCH {holds_all}) AND instr(pl_lower({t}.{name}), {lowered}) > 0 END"
+                "CASE WHEN {t}.{name} IS NOT NULL THEN {t}.pk IN (SELECT rowid FROM tool_call_trigram WHERE tool_call_trigram MATCH {holds_all}) AND {exact} END"
             ));
         } else {
-            let p = c.text_param(&v.to_lowercase());
-            parts.push(format!("instr(lower({t}.{name}), {p}) > 0"));
+            parts.push(exact);
         }
     }
     any_of(x, parts)

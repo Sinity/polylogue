@@ -820,9 +820,12 @@ fills the same way. A group recompute runs at idle priority after live
 inputs. A stop during it leaves the group partly filled, and the next start
 continues it. The `parse` group owns the chain statements and their
 projections together. Both are reconstructed from stored originals. An
-emptied `search` group starts with a new, empty set of full-text files; its
-entries name text rows, and the rows of an emptied `parse` group are
-numbered again from the start.
+emptied `search` group selects fresh full-text files because text keys can
+be reassigned when rebuilding the parse rows. The writer releases the old
+files and attaches the selected set. Tool-call triggers need their prior
+postings on the first edit, so the schema transaction rebuilds those
+postings from retained calls before any catch-up. Full-text workers can
+then fill the separate files through the usual queue.
 
 ### Targets
 

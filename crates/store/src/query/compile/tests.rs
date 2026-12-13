@@ -976,3 +976,30 @@ fn added_fields_sit_beside_the_units_own_columns_where_it_has_them() {
     let mixed = compile("sessions", &options).unwrap_err();
     assert!(mixed.to_string().contains("not both"), "{mixed}");
 }
+
+#[test]
+fn command_substrings_use_the_same_unicode_lowercase_at_every_length() {
+    let id = "claude-code:unicode";
+    let fixture = written(vec![(
+        session_of(id),
+        shell_turn(
+            id,
+            "claude-code:unicode-m",
+            &["ŁÓDŹ", "İST", "abcd-xyz-bcde", "before\0AFTER"],
+        ),
+    )]);
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let counts: Vec<_> = ["ł", "łó", "łód", "łódź", "i\u{307}st", "abcde", "after"]
+        .iter()
+        .map(|term| {
+            let program = c(&format!(
+                "tool_calls where command:\"{term}\" | fields command"
+            ));
+            reader.query_rows(&program).unwrap().len()
+        })
+        .collect();
+    assert_eq!(counts, [1, 1, 1, 1, 1, 0, 1]);
+    let query = c("tool_calls where NOT command:\"i\u{307}st\" | fields command");
+    assert_eq!(reader.query_rows(&query).unwrap().len(), 3);
+}

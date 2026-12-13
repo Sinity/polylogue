@@ -76,14 +76,46 @@ client requests within the temporary deployment. The
 scenario exercises this launcher with `--binary` and a parent environment
 pointing to separate synthetic provider homes.
 
-When launching the checkout binary directly, use the same environment
-boundary for the daemon and every client. Set an absolute temporary
-`HOME` and XDG directories, clear inherited provider overrides, and pass
-an explicit `--archive` (and `--config` when using a separate deployment
-file). The installed command may set deployment paths itself. An alternate
-`--archive` gets its own spools automatically, and source capture still
-uses the supplied home and provider overrides. Use `daemon --no-sources`
-for archive-only work.
+When launching the raw checkout binary, use the same environment for the
+daemon and every client. This runs sourced capture until idle with empty
+provider directories and the web listener off.
+
+```sh
+scratch=$(mktemp -d "${TMPDIR:?}/polylogue-raw.XXXXXXXX")
+polylogue="$PWD/target/debug/polylogue"
+mkdir -m 700 "$scratch/home" "$scratch/config" "$scratch/data" \
+    "$scratch/state" "$scratch/cache" "$scratch/runtime" "$scratch/tmp"
+(
+    cd "$scratch" || exit
+    env -i HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/config" \
+        XDG_DATA_HOME="$scratch/data" XDG_STATE_HOME="$scratch/state" \
+        XDG_CACHE_HOME="$scratch/cache" XDG_RUNTIME_DIR="$scratch/runtime" \
+        TMPDIR="$scratch/tmp" "$polylogue" --archive "$scratch/archive" \
+        --listen off --json daemon --until-idle
+)
+```
+
+An alternate `--archive` gets its own spools automatically. A sourced
+daemon uses the supplied `HOME` for default provider paths. Use the raw
+binary for this boundary because installed commands can supply deployment
+paths. To use a separate deployment file, name it with `--config`. The
+daemon still has its caller's OS permissions. Provider overrides, symlinks
+and paths recorded in inputs can lead outside the scratch root. Use
+`daemon --no-sources` for archive-only work.
+
+The `services` VM runs `nix/checks/isolation.py` as its test account. It
+places a Morrow transcript in the account's passwd home, checks that a
+sourced run with empty scratch directories sees zero inputs, then points
+`HOME` at the account's home and checks that a separate run captures the
+transcript. For the same trial outside the VM, use a disposable account with
+a synthetic home and paths that account can read.
+
+```sh
+checkout=$PWD
+fixture=examples/morrow/claude-code/projects/-home-op-morrow/7f3a2c10-0001-4000-8000-000000000001.jsonl
+sudo -u polylogue-test -- python3 "$checkout/nix/checks/isolation.py" \
+    "$checkout/target/debug/polylogue" /home/polylogue-test "$checkout/$fixture"
+```
 
 Use a fresh root when testing first capture. To compare two builds,
 start both binaries from separate copies of the same stopped archive and
@@ -135,7 +167,7 @@ Start shared changes in polylogue-sinex-common. Use `cargo xtask link-common PAT
 
 ## Package
 
-`nix build` builds the optimized release package. The runtime is stripped and keeps unwinding. A separate `debug` output keeps the symbol table and line tables from the same build. `polylogue --version` reports the package revision, and version and help work before deployment. `nix flake check` also checks extension packaging, Rust and Nix formatting, settings and both modules. Its `behavior` VM exercises the packaged daemon, CLI, MCP and native messaging. Its `services` VM exercises the installed Home Manager commands, XDG configuration, scratch selection, MCP routing, and Git discovery.
+`nix build` builds the optimized release package. The runtime is stripped and keeps unwinding. A separate `debug` output keeps the symbol table and line tables from the same build. `polylogue --version` reports the package revision, and version and help work before deployment. `nix flake check` also checks extension packaging, Rust and Nix formatting, settings and both modules. Its `behavior` VM exercises the packaged daemon, CLI, MCP and native messaging. Its `services` VM exercises the installed Home Manager commands, XDG configuration, sourced scratch-home isolation, shared-state retry recovery, MCP routing, and Git discovery.
 
 `nix build .#polylogue-extension` produces Chrome and Firefox archives and an unpacked Chrome extension. The overlay exports both packages. Standalone setups using the bare package need Git on `PATH` for repository identity and commit capture. For a local artifact use `npm --prefix extension run build -- --out DIR`, with `--version VERSION` after the separator to override the artifact version only. The builder strips development suffixes and validates the browser version. Output includes `build-manifest.json`. For a source release use `npm --prefix extension version VERSION --no-git-tag-version`, then update `extension/manifest.json` to the browser version and review it with the package and lock. Test the unpacked extension in a browser to qualify runtime behaviour.
 

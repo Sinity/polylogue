@@ -2027,6 +2027,40 @@ fn fresh_index(w: &TestArchive, sources: &[Batch]) -> TestArchive {
 }
 
 #[test]
+fn a_large_shared_header_is_read_once_per_election_without_merging_sources() {
+    let w = test_archive();
+    let mut message = said("shared", "a reply", 1_000);
+    message
+        .attrs
+        .insert("detail".into(), json!("x".repeat(100_000)));
+    let sources: Vec<_> = ["c", "b", "a"]
+        .into_iter()
+        .map(|input| {
+            let mut read = stating(input, Route::Live, vec![message.clone()]);
+            read.parse[0].output.messages[0].response = Some(input.to_owned());
+            read
+        })
+        .collect();
+    let before = record().message_reads;
+    publish(&w, &sources, |_| SOURCE_RECORD.to_vec());
+    let after = record().message_reads;
+    assert_eq!(after.header_decodes - before.header_decodes, 1);
+    assert_eq!(after.header_hits - before.header_hits, 2);
+    assert_eq!(rows(&w, SHOWN)[0]["input"], "a");
+    assert_eq!(
+        rows(
+            &w,
+            "SELECT response_key FROM message_parse WHERE message_pk IS NOT NULL ORDER BY response_key"
+        ),
+        [
+            json!({"response_key":"a"}),
+            json!({"response_key":"b"}),
+            json!({"response_key":"c"})
+        ]
+    );
+}
+
+#[test]
 fn repeated_inputs_across_commits_match_whole_composition_after_withdrawal_and_reopen() {
     let earliest = ["a", "b", "c", "d", "e", "f"]
         .into_iter()

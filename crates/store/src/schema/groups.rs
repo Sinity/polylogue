@@ -32,7 +32,7 @@ pub const LIVE_VERSION: u32 = 1;
 /// `writer/capture.rs`: what catch-up takes from inputs.db rows and paths.
 pub const CAPTURE_FACTS_VERSION: u32 = 2;
 /// `search/files.rs`, `text_rows`: search membership and the full-text files.
-pub const SEARCH_VERSION: u32 = 1;
+pub const SEARCH_VERSION: u32 = 2;
 
 /// One group of index tables.
 pub struct Group {
@@ -113,8 +113,7 @@ pub const RECOMPUTE_QUEUE: &str = "recompute_queue";
 /// full-text files, writes `group_versions`, and attaches the full-text
 /// files. Runs in one transaction (its own when `conn` has none open).
 pub fn create_index(conn: &Connection) -> Result<()> {
-    // Content groups are read through this function.
-    crate::content::register_group_body(conn)?;
+    crate::sql_functions::register_index(conn)?;
     if conn.is_autocommit() {
         let tx =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
@@ -212,6 +211,9 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
     if recompute.contains("parse") {
         return Ok(GroupCheck::StartEmpty);
     }
+    if recompute.contains("search") {
+        crate::search::files::detach(conn)?;
+    }
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let recompute: Vec<&'static str> = GROUPS
         .iter()
@@ -226,6 +228,12 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
     }
     drop_undeclared(&tx)?;
     if recompute.contains(&"search") {
+        // The triggers can run as soon as catch-up begins. Their deletes
+        // require postings for the retained calls, even before text refill.
+        tx.execute(
+            "INSERT INTO tool_call_trigram(tool_call_trigram) VALUES ('rebuild')",
+            [],
+        )?;
         // The full-text entries are keyed by text rows, and a recreated
         // text table numbers its rows from the start: the entries of the
         // rows before would name other texts. The group starts with an
