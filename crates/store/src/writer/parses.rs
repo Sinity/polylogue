@@ -30,8 +30,11 @@ pub(crate) struct ChangedNames {
     pub(in crate::writer) prepared: super::session_rows::PreparedValues,
     /// Sessions whose stated message membership or ancestry has changed.
     pub message_facts: BTreeMap<String, super::session_rows::MessageScope>,
-    /// Events whose statements changed, by stated event ID.
+    /// Displayed IDs to elect, including destinations that lost a source.
     pub events: BTreeSet<String>,
+    /// Written statements grouped by the session whose aliases could
+    /// rename them. Previously renamed statements always need resolution.
+    pub event_rows: BTreeMap<Option<String>, Vec<i64>>,
     /// Chains whose parse is being replaced, with what each has stated
     /// again since: when the transaction's rows are finished, the
     /// statements a chain made before and has not made again are withdrawn.
@@ -70,6 +73,9 @@ impl ChangedNames {
             *held = (*held).max(scope);
         }
         self.events.extend(unit.events);
+        for (session, rows) in unit.event_rows {
+            self.event_rows.entry(session).or_default().extend(rows);
+        }
         self.links.extend(unit.links);
         self.documents.extend(unit.documents);
         self.calls.extend(unit.calls);

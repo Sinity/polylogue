@@ -472,6 +472,7 @@ impl<'c> CompositionWork<'_, 'c> {
             prepared,
             message_facts,
             events,
+            event_rows: _,
             newly_stated,
             links,
             documents,

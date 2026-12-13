@@ -95,9 +95,10 @@ const OWN: &str = "p.input_pk=?2 AND p.chain=?3
 const AFFECTED_SESSIONS: &str = "SELECT DISTINCT session_id FROM event_parse
     WHERE coalesce(shown_as,event_id) IN (SELECT value FROM json_each(?1)) AND session_id IS NOT NULL";
 const NAMES: &str = "SELECT p.pk,p.event_id,p.shown_as,p.after_message_id,
-    p.content_group,p.content_start,p.content_length,p.data_length,e.pk
-    FROM event_parse p LEFT JOIN event e ON e.statement_pk=p.pk
-    WHERE p.session_id=?1 AND p.pk>?2 ORDER BY p.pk LIMIT ?3";
+    p.content_group,p.content_start,p.content_length,p.data_length,e.pk,p.session_id
+    FROM event_parse p LEFT JOIN event e ON e.statement_pk=p.pk";
+const SESSION_NAMES: &str = "p.session_id=?1 AND p.pk>?2 ORDER BY p.pk LIMIT ?3";
+const WRITTEN_NAMES: &str = "p.pk IN (SELECT value FROM json_each(?1))";
 const SHOWN_SOURCES: &str = "coalesce(p.shown_as,p.event_id)=?1";
 
 const PROJECTIONS: &str = "SELECT pk,id,statement_pk,session_pk,position,
@@ -116,7 +117,8 @@ pub(crate) fn statement_reads() -> Vec<String> {
     [OWN, SHOWN_SOURCES]
         .into_iter()
         .map(|filter| format!("{STATEMENT} WHERE {filter}"))
-        .chain([NAMES, AFFECTED_SESSIONS, PROJECTIONS, CANDIDATES].map(str::to_owned))
+        .chain([SESSION_NAMES, WRITTEN_NAMES].map(|filter| format!("{NAMES} WHERE {filter}")))
+        .chain([AFFECTED_SESSIONS, PROJECTIONS, CANDIDATES].map(str::to_owned))
         .chain(replacement_reads(StatementKind::Event))
         .collect()
 }
@@ -159,16 +161,16 @@ fn each(
     Ok(())
 }
 
-fn store(tx: &Connection, statement: &EventStatement, shown_as: Option<&str>) -> Result<i64> {
+fn store(tx: &Connection, statement: &EventStatement) -> Result<i64> {
     Ok(tx.prepare_cached(
         "INSERT INTO event_parse(input_pk,chain,event_id,session_id,route,position,source_start,
              source_length,after_message_id,kind,at,hash,imported_sources,
-             content_group,content_start,content_length,data_length,shown_as)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
+             content_group,content_start,content_length,data_length)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
          ON CONFLICT(input_pk,chain,event_id) DO UPDATE SET session_id=excluded.session_id,route=excluded.route,
              position=excluded.position,source_start=excluded.source_start,source_length=excluded.source_length,
              after_message_id=excluded.after_message_id,kind=excluded.kind,at=excluded.at,hash=excluded.hash,
-             imported_sources=excluded.imported_sources,shown_as=excluded.shown_as,
+             imported_sources=excluded.imported_sources,
              content_group=excluded.content_group,content_start=excluded.content_start,
              content_length=excluded.content_length,data_length=excluded.data_length
          RETURNING pk",
@@ -191,7 +193,6 @@ fn store(tx: &Connection, statement: &EventStatement, shown_as: Option<&str>) ->
         statement.piece.start,
         statement.piece.length,
         statement.piece.data_length,
-        shown_as,
     ], |row| row.get(0))?)
 }
 
@@ -495,7 +496,6 @@ pub(in crate::writer) fn write(
     )?;
     let mut reader = crate::content::Reader::with_group_cache();
     let mut decoded = None;
-    let mut ids = Identities::new(tx);
     for (i, (_, prepared)) in step.rows.events.iter().enumerate() {
         let id = &stated_ids[i];
         let replaces = touched
@@ -569,16 +569,10 @@ pub(in crate::writer) fn write(
             }
             continue;
         }
-        let shown_as = displayed_alias(
-            tx,
-            &mut reader,
-            &mut ids,
-            id,
-            statement.session.as_deref(),
-            statement.after.as_deref(),
-            piece,
-        )?;
+        // Keep the old membership until publication. A replacement can
+        // withdraw and restate the same alias in different parts.
         let mut selected = None;
+        let mut shown_as = None;
         if let Some(old) = held {
             if old.source.piece.group != piece.group {
                 touched.released_groups.insert(old.source.piece.group);
@@ -586,16 +580,21 @@ pub(in crate::writer) fn write(
             touch(&old.source, old.shown_as.as_deref(), touched);
             if let Some(pk) = old.selected {
                 chain.changes.event(tx, pk)?;
-                if old.shown_as == shown_as {
-                    selected = Some(pk);
-                } else {
-                    tx.prepare_cached("DELETE FROM event WHERE pk=?1")?
-                        .execute([pk])?;
-                }
             }
+            selected = old.selected;
+            shown_as = old.shown_as;
         }
-        let pk = store(tx, &statement, shown_as.as_deref())?;
+        let pk = store(tx, &statement)?;
         touch(&statement, shown_as.as_deref(), touched);
+        if shown_as.is_some() {
+            touched.event_rows.entry(None).or_default().push(pk);
+        } else if statement.session.is_some() {
+            touched
+                .event_rows
+                .entry(statement.session.clone())
+                .or_default()
+                .push(pk);
+        }
         if repeated.contains(id.as_str()) {
             stored.insert(
                 id.clone(),
@@ -650,9 +649,50 @@ pub(in crate::writer) fn withdraw_unrestated(
 }
 
 impl CompositionWork<'_, '_> {
-    /// A change of alias or source recency affects all statements of the
-    /// session. Resolve membership before electing any winner, including
-    /// statements that have never won. Ordinary changes know their destination.
+    /// Resolve membership against the final aliases before any election.
+    /// Each page retains both destinations when a statement moves.
+    fn resolve_event_names(
+        &mut self,
+        filter: &str,
+        params: impl rusqlite::Params,
+        touched: &mut ChangedNames,
+    ) -> Result<Option<i64>> {
+        let tx = self.tx();
+        let mut query = tx.prepare_cached(&format!("{NAMES} WHERE {filter}"))?;
+        let mut rows = query.query(params)?;
+        let mut changes = Vec::new();
+        let mut last = None;
+        while let Some(row) = rows.next()? {
+            let pk = row.get(0)?;
+            last = Some(pk);
+            let id: String = row.get(1)?;
+            let prior: Option<String> = row.get(2)?;
+            let next = displayed_alias(
+                tx,
+                &mut self.reader,
+                &mut self.ids,
+                &id,
+                row.get::<_, Option<String>>(9)?.as_deref(),
+                row.get::<_, Option<String>>(3)?.as_deref(),
+                ContentPiece::of(row, 4)?,
+            )?;
+            if prior != next {
+                touched.events.insert(prior.unwrap_or_else(|| id.clone()));
+                changes.push((pk, next.clone(), row.get::<_, Option<i64>>(8)?));
+            }
+            touched.events.insert(next.unwrap_or(id));
+        }
+        drop(rows);
+        for (pk, next, selected) in changes {
+            if let Some(projection) = selected {
+                self.remove_event(projection)?;
+            }
+            tx.prepare_cached("UPDATE event_parse SET shown_as=?2 WHERE pk=?1")?
+                .execute(params![pk, next])?;
+        }
+        Ok(last)
+    }
+
     pub(super) fn affected_event_sessions(&mut self, touched: &mut ChangedNames) -> Result<()> {
         let mut stated = BTreeSet::new();
         for session in &touched.whole {
@@ -662,43 +702,27 @@ impl CompositionWork<'_, '_> {
         }
         let tx = self.tx();
         for session in stated {
+            touched.event_rows.remove(&Some(session.clone()));
             let mut last = 0i64;
-            loop {
-                let mut query = tx.prepare_cached(NAMES)?;
-                let mut rows = query.query(params![session, last, page_size()])?;
-                let mut changes = Vec::new();
-                let mut count = 0;
-                while let Some(row) = rows.next()? {
-                    count += 1;
-                    last = row.get(0)?;
-                    let id: String = row.get(1)?;
-                    let prior: Option<String> = row.get(2)?;
-                    let next = displayed_alias(
-                        tx,
-                        &mut self.reader,
-                        &mut self.ids,
-                        &id,
-                        Some(&session),
-                        row.get::<_, Option<String>>(3)?.as_deref(),
-                        ContentPiece::of(row, 4)?,
-                    )?;
-                    if prior != next {
-                        touched.events.insert(prior.unwrap_or_else(|| id.clone()));
-                        changes.push((last, next.clone(), row.get::<_, Option<i64>>(8)?));
-                    }
-                    touched.events.insert(next.unwrap_or(id));
-                }
-                drop(rows);
-                for (pk, next, selected) in changes {
-                    if let Some(projection) = selected {
-                        self.remove_event(projection)?;
-                    }
-                    tx.prepare_cached("UPDATE event_parse SET shown_as=?2 WHERE pk=?1")?
-                        .execute(params![pk, next])?;
-                }
-                if count < page_size() {
-                    break;
-                }
+            while let Some(pk) = self.resolve_event_names(
+                SESSION_NAMES,
+                params![session, last, page_size()],
+                touched,
+            )? {
+                last = pk;
+            }
+        }
+        for (session, rows) in std::mem::take(&mut touched.event_rows) {
+            // A statement can only move with its own session or an
+            // anchor belonging to a copy of that session.
+            if let Some(session) = session
+                && self.ids.session(&session)? == session
+                && self.ids.copies(&session)?.is_empty()
+            {
+                continue;
+            }
+            for page in rows.chunks(page_size()) {
+                self.resolve_event_names(WRITTEN_NAMES, [serde_json::to_string(page)?], touched)?;
             }
         }
         // A winner can move to a different supplier's session.
