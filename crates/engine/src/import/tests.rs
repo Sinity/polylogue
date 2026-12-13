@@ -49,7 +49,7 @@ impl Engine {
         let mut admitted = self
             .writer
             .archive()
-            .admit_group(vec![PreparedBatch::new(batch, vec![captured.prepared])])?;
+            .commit_group(vec![PreparedBatch::new(batch, vec![captured.prepared])])?;
         let stored = match admitted.outcome.pop().expect("one import outcome") {
             Ok(stored) => stored,
             Err(error) => {
