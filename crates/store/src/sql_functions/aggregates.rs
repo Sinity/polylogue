@@ -169,11 +169,6 @@ pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
             )),
         }
     })?;
-    conn.create_scalar_function("pl_lower", 1, FLAGS, |ctx| {
-        Ok(ctx
-            .get::<Option<String>>(0)?
-            .map(|value| value.to_lowercase()))
-    })?;
     conn.create_scalar_function("pl_text_length", 1, FLAGS, |ctx| {
         Ok(ctx
             .get::<Option<String>>(0)?

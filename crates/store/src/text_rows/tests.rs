@@ -362,9 +362,18 @@ fn the_trigram_index_follows_tool_calls() {
     conn.execute("UPDATE tool_call SET command='git beluga' WHERE pk=1", [])
         .unwrap();
     assert_eq!((matches("walrus"), matches("beluga")), (0, 1));
+    conn.execute("UPDATE tool_call SET path='/İST' WHERE pk=1", [])
+        .unwrap();
+    assert_eq!(matches("i\u{307}st"), 1);
+    conn.execute(
+        "INSERT INTO tool_call_trigram(tool_call_trigram) VALUES ('rebuild')",
+        [],
+    )
+    .unwrap();
+    assert_eq!(matches("i\u{307}st"), 1);
     conn.execute("DELETE FROM tool_call WHERE pk=1", [])
         .unwrap();
-    assert_eq!((matches("command:beluga"), matches("path:narwhal")), (0, 0));
+    assert_eq!((matches("beluga"), matches("i\u{307}st")), (0, 0));
     conn.execute(
         "INSERT INTO tool_call_trigram(tool_call_trigram, rank) VALUES ('integrity-check', 1)",
         [],

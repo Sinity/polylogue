@@ -116,11 +116,6 @@ fn many_tool_calls_remove_search_entries_and_keep_another_session() {
         let command = format!("echo syntheticcommand{pk}");
         let path = format!("/synthetic/path/{pk}");
         tx.execute("INSERT INTO tool_call(pk,session_pk,call_block_pk,tool,command,path,outcome) VALUES(?1,?2,?1,'shell',?3,?4,'unknown')",params![pk,session,command,path]).unwrap();
-        tx.execute(
-            "INSERT INTO tool_call_trigram(rowid,command,path) VALUES(?1,?2,?3)",
-            params![pk, command, path],
-        )
-        .unwrap();
     }
     remove(
         &tx,
