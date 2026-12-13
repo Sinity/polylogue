@@ -546,4 +546,6 @@ fn a_missing_cache_count_leaves_uncached_input_unknown() {
     assert_eq!(reply.input, None);
     assert_eq!(reply.cached_input, None);
     assert_eq!(reply.output, Some(4));
+    // The context size stays known.
+    assert_eq!(reply.total_input(), Some(10));
 }

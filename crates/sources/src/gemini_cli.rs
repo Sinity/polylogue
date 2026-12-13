@@ -480,6 +480,7 @@ fn usage(tokens: Option<&Json>) -> Usage {
     let cached = n("cached");
     Usage {
         input: Usage::uncached_input(n("input"), cached),
+        input_including_cache: n("input"),
         cached_input: cached,
         cache_write: None,
         output: n("output"),

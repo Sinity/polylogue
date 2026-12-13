@@ -959,6 +959,7 @@ fn openai_usage(u: &Json, service_tier: Option<&str>) -> Usage {
             .filter(|tier| !tier.is_empty())
             .map(str::to_owned),
         speed: None,
+        input_including_cache: u.u64("input_tokens"),
     }
 }
 

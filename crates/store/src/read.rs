@@ -1814,7 +1814,7 @@ impl Reader<'_> {
                 model: row.model,
                 prompt_kind: kind,
                 blocks,
-                usage: Usage {
+                usage: Usage { input_including_cache: None,
                     input: row.input_tokens,
                     cached_input: row.cache_read_tokens,
                     cache_write: row.cache_write_tokens,

@@ -20,7 +20,7 @@
     "772aeaf490963ed1d9ba12440682a9730f823105dc2a36129b8433e3fe71cd64"
   ],
   "browser-capture": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,browser-capture=6,chatgpt=7,claude-ai=4,codex-cloud=1,gemini-app=2,grok=3,inline-bytes=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,browser-capture=7,chatgpt=7,claude-ai=4,codex-cloud=1,gemini-app=2,grok=3,inline-bytes=1",
     "761210c5e5ee7aca19c7d362513f455cb4d36ff5757ff957161b21347a570bca"
   ],
   "browser-file": [
@@ -113,7 +113,7 @@
   ],
   "otel-genai": [
     "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,otel-genai=2",
-    "955815b5903bc8cd05d056fc537d5b7826d2ec18ee6cc7de93a2498111711807"
+    "650683ce91991046f7ebbd395ea320f66bfff0028a4a6e6c63e9283dd8be1406"
   ],
   "pi": [
     "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,pi=1,inline-bytes=1",

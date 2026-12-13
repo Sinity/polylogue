@@ -441,6 +441,7 @@ fn item_markup(
             ItemKind::Thinking { words,content } => { @match content {
                 ThinkingContent::Text { text } => { details class="thinking" { summary { "thinking (" (value(words)) " words)" } pre { (text) } } },
                 ThinkingContent::Summary { text } => { details class="thinking" { summary { "thinking summary (" (value(words)) " words)" } pre { (text) } } },
+                ThinkingContent::CollapsedSummary => { p class="thinking" { "thinking summary (" (value(words)) " words)" @if let Some(url) = expanded("show=thinking") { " " a href=(url) { "show" } } } },
                 ThinkingContent::Collapsed => { p class="thinking" { "thinking (" (value(words)) " words)" @if let Some(url) = expanded("show=thinking") { " " a href=(url) { "show" } } } },
                 ThinkingContent::Encrypted => { p class="thinking" { "thinking (encrypted)" } }, ThinkingContent::Redacted => { p class="thinking" { "thinking (redacted)" } }, ThinkingContent::Absent { blocks } => { p class="thinking" { "thinking absent · " (blocks) " blocks" } }
             } },

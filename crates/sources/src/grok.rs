@@ -256,12 +256,8 @@ impl Export {
         let mut refused = crate::document::RefusedMessages::default();
         for entry in responses {
             let fields = entry.get("response").unwrap_or(entry);
-            let sender = fields.str("sender").map(str::trim);
-            if !sender.is_some_and(|sender| {
-                ["human", "user", "assistant", "grok"]
-                    .iter()
-                    .any(|known| sender.eq_ignore_ascii_case(known))
-            }) && let Ok(Some(native)) = identity::native_id(fields, "id", "responseId")
+            if fields.str("sender").and_then(sender_role).is_none()
+                && let Ok(Some(native)) = identity::native_id(fields, "id", "responseId")
             {
                 refused.insert(native, stated_parent(fields));
             }
@@ -285,22 +281,18 @@ impl Export {
                 );
                 continue;
             };
-            let sender = fields
-                .str("sender")
-                .map(|sender| sender.trim().to_ascii_lowercase());
-            let role = match sender.as_deref() {
-                Some("human" | "user") => Role::User,
-                Some("assistant" | "grok") => Role::Assistant,
-                other => {
-                    sink.records.record(
-                        "response",
-                        &RecordOutcome::unreadable(match other {
-                            Some(other) => format!("unknown role {other}"),
-                            None => "no sender".to_owned(),
-                        }),
-                    );
-                    continue;
-                }
+            let sender = fields.str("sender");
+            let Some(role) = sender.and_then(sender_role) else {
+                sink.records.record(
+                    "response",
+                    &RecordOutcome::unreadable(match sender {
+                        Some(other) => {
+                            format!("unknown role {}", other.trim().to_ascii_lowercase())
+                        }
+                        None => "no sender".to_owned(),
+                    }),
+                );
+                continue;
             };
             let Some(text) = fields.str("message") else {
                 sink.records.record(
@@ -492,6 +484,16 @@ fn time(fields: &Json, warnings: &mut Vec<String>) -> Option<crate::time::Source
             warnings.push(reason.into());
             None
         }
+    }
+}
+
+/// The author a sender names, in any case; `None` for one this reader does
+/// not know.
+fn sender_role(sender: &str) -> Option<Role> {
+    match sender.trim().to_ascii_lowercase().as_str() {
+        "human" | "user" => Some(Role::User),
+        "assistant" | "grok" => Some(Role::Assistant),
+        _ => None,
     }
 }
 

@@ -526,7 +526,8 @@ fn block_items(
                         text: summary.clone(),
                     }
                 }
-                (Some(_), _) | (None, Some(_)) => ThinkingContent::Collapsed,
+                (Some(_), _) => ThinkingContent::Collapsed,
+                (None, Some(_)) => ThinkingContent::CollapsedSummary,
                 (None, None) if *redacted => ThinkingContent::Redacted,
                 (None, None) if signature.is_some() => ThinkingContent::Encrypted,
                 (None, None) => ThinkingContent::Absent { blocks: 1 },

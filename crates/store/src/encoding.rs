@@ -670,6 +670,8 @@ impl RowPacker {
                 let field = match block {
                     Block::ToolResult { .. } => "output",
                     Block::ToolCall { .. } => "written_text",
+                    // A summary standing alone is the block's text.
+                    Block::Thinking { text: None, .. } => "summary",
                     _ => "text",
                 };
                 stored[field] = serde_json::Value::String(String::new());

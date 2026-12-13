@@ -352,6 +352,9 @@ impl<'a, W: Write> Encoder<'a, W> {
                     self.line(&format!("thinking summary ({} words)", value_text(words)))?;
                     self.literal(text, "")?;
                 }
+                ThinkingContent::CollapsedSummary => {
+                    self.line(&format!("thinking summary ({} words)", value_text(words)))?
+                }
                 ThinkingContent::Collapsed => {
                     self.line(&format!("thinking ({} words)", value_text(words)))?
                 }

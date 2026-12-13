@@ -439,6 +439,8 @@ pub enum ThinkingContent {
     Summary {
         text: String,
     },
+    /// A summary standing alone, not expanded.
+    CollapsedSummary,
     Absent {
         blocks: u64,
     },

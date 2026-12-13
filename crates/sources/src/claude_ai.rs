@@ -391,7 +391,7 @@ pub(crate) fn conversation(conv: &Json, sink: &mut Sink<'_>) {
     let mut stated_messages = HashSet::new();
     let mut refused = crate::document::RefusedMessages::default();
     for m in messages.iter() {
-        if !matches!(m.str("sender"), Some("human" | "assistant"))
+        if sender_role(m.str("sender").unwrap_or("")).is_none()
             && let Some(uuid) = m.str("uuid").filter(|s| !s.is_empty())
         {
             refused.insert(uuid, stated_parent(m));
@@ -526,6 +526,20 @@ pub(crate) fn conversation(conv: &Json, sink: &mut Sink<'_>) {
     }
 }
 
+/// What a sender says: author, prompt kind and attachment direction;
+/// `None` for a sender this reader does not know.
+fn sender_role(sender: &str) -> Option<(Role, Option<PromptKind>, AttachmentDirection)> {
+    match sender {
+        "human" => Some((
+            Role::User,
+            Some(PromptKind::Prose),
+            AttachmentDirection::Input,
+        )),
+        "assistant" => Some((Role::Assistant, None, AttachmentDirection::Output)),
+        _ => None,
+    }
+}
+
 /// The parent a message names; the export's root placeholder names none.
 fn stated_parent(m: &Json) -> Option<&str> {
     m.str("parent_message_uuid")
@@ -543,13 +557,8 @@ fn message(
     blobs: &mut Vec<ExtractedBlob>,
 ) -> Result<(Message, IdKind, bool), RecordOutcome> {
     let (role, prompt_kind, direction) = match m.str("sender").filter(|s| !s.is_empty()) {
-        Some("human") => (
-            Role::User,
-            Some(PromptKind::Prose),
-            AttachmentDirection::Input,
-        ),
-        Some("assistant") => (Role::Assistant, None, AttachmentDirection::Output),
-        Some(other) => return Err(RecordOutcome::unreadable(format!("unknown role {other}"))),
+        Some(sender) => sender_role(sender)
+            .ok_or_else(|| RecordOutcome::unreadable(format!("unknown role {sender}")))?,
         None => return Err(RecordOutcome::unreadable("no sender")),
     };
     let native = m

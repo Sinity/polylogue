@@ -541,7 +541,7 @@ impl<'a> Tree<'a> {
         message
             .get("author")
             .and_then(|author| author.str("role"))
-            .filter(|role| MAPPED_ROLES.contains(role))?;
+            .and_then(author_role)?;
         Some(
             message
                 .str("id")
@@ -711,8 +711,17 @@ impl<'a> Tree<'a> {
     }
 }
 
-/// The author roles a message is read under; any other is refused.
-const MAPPED_ROLES: [&str; 4] = ["user", "assistant", "system", "tool"];
+/// The author a message's role names. Tool output is written by the
+/// harness in the conversation's name, as in Claude Code: a user-side
+/// message. `None` for a role this reader does not know, which is refused.
+fn author_role(name: &str) -> Option<Role> {
+    match name {
+        "user" | "tool" => Some(Role::User),
+        "assistant" => Some(Role::Assistant),
+        "system" => Some(Role::System),
+        _ => None,
+    }
+}
 
 fn message_kind(msg: &Json) -> &str {
     msg.get("content")
@@ -741,25 +750,20 @@ fn message(
         .filter(|s| !s.is_empty())
         .filter(|r| *r != "all");
 
-    let (role, prompt_kind) = match role_name {
+    let role = author_role(role_name)
+        .ok_or_else(|| RecordOutcome::unreadable(format!("unknown role {role_name}")))?;
+    let prompt_kind = match role_name {
         "user" => {
             let hidden = meta.bool("is_visually_hidden_from_conversation") == Some(true)
                 || meta.bool("is_user_system_message") == Some(true);
-            (
-                Role::User,
-                Some(if hidden {
-                    PromptKind::Harness
-                } else {
-                    PromptKind::Prose
-                }),
-            )
+            Some(if hidden {
+                PromptKind::Harness
+            } else {
+                PromptKind::Prose
+            })
         }
-        "assistant" => (Role::Assistant, None),
-        "system" => (Role::System, None),
-        // Tool output is written by the harness in the conversation's
-        // name, as in Claude Code: a user-side message of harness text.
-        "tool" => (Role::User, Some(PromptKind::Harness)),
-        other => return Err(RecordOutcome::unreadable(format!("unknown role {other}"))),
+        "tool" => Some(PromptKind::Harness),
+        _ => None,
     };
     let native = tree
         .message_native(node_id)

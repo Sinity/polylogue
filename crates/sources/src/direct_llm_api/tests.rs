@@ -232,6 +232,7 @@ fn an_anthropic_messages_call_is_a_prompt_and_its_priced_answer() {
     assert_eq!(
         answer.usage,
         Usage {
+            input_including_cache: None,
             input: Some(1000),
             cached_input: Some(20000),
             cache_write: Some(3000),
@@ -310,6 +311,7 @@ fn an_openai_responses_call_reads_its_items_and_usage() {
     assert_eq!(
         answer.usage,
         Usage {
+            input_including_cache: Some(5000),
             input: Some(1000),
             cached_input: Some(4000),
             cache_write: None,
@@ -346,6 +348,7 @@ fn an_openai_response_without_a_cached_count_leaves_uncached_input_unknown() {
     let answer = messages.last().unwrap();
     assert_eq!(answer.usage.input, None);
     assert_eq!(answer.usage.cached_input, None);
+    assert_eq!(answer.usage.total_input(), Some(5000));
     assert_eq!(answer.usage.output, Some(800));
 }
 
@@ -403,6 +406,7 @@ fn an_openai_decisions_call_keeps_each_answer() {
             cached_input: Some(2000),
             cache_write: Some(0),
             output: Some(10),
+            input_including_cache: Some(3000),
             ..Usage::default()
         }
     );
@@ -446,6 +450,7 @@ fn openai_cache_writes_keep_their_12_hour_part() {
             cache_write: Some(3000),
             cache_write_1h: Some(1000),
             output: Some(100),
+            input_including_cache: Some(4000),
             ..Usage::default()
         }
     );

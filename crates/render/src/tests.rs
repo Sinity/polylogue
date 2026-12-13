@@ -1413,6 +1413,24 @@ fn a_summary_of_withheld_thinking_is_shown_as_a_summary() {
         )),
         "{items:?}"
     );
+    // Collapsed, it is still named a summary.
+    let record = message(vec![Block::Thinking {
+        text: None,
+        summary: Some("Planning the search".into()),
+        signature: Some("sig".into()),
+        redacted: true,
+    }]);
+    let items = layout(record, &ReadOptions::default(), &LayoutFacts::default());
+    assert!(
+        items.iter().any(|item| matches!(
+            &item.kind,
+            ItemKind::Thinking {
+                content: ThinkingContent::CollapsedSummary,
+                ..
+            }
+        )),
+        "{items:?}"
+    );
 }
 #[test]
 fn orphan_result_names_its_recorded_call_id_in_every_prose_format() {

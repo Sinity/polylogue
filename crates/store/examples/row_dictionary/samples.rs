@@ -39,6 +39,7 @@ pub fn rows() -> Result<Vec<Vec<u8>>, serde_json::Error> {
             message.at = Timestamp::from_unix_ms(1_000 + n as i64);
             if n % 3 != 0 {
                 message.usage = Usage {
+                    input_including_cache: None,
                     input: Some(n),
                     cached_input: Some(n * 2),
                     cache_write: Some(n * 3),

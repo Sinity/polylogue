@@ -270,6 +270,7 @@ fn a_missing_cache_count_leaves_uncached_input_unknown() {
     let usage = &step.output.messages[1].message.usage;
     assert_eq!(usage.input, None);
     assert_eq!(usage.cached_input, None);
+    assert_eq!(usage.total_input(), Some(100));
     assert_eq!(usage.output, Some(7));
     assert_eq!(usage.reasoning, Some(20));
 }

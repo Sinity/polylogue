@@ -349,6 +349,7 @@ fn model_span(
     // even when outputs before it were empty or stored by another span.
     let mut usage = Some(Usage {
         input: Usage::uncached_input(tokens("gen_ai.usage.input_tokens"), cached),
+        input_including_cache: tokens("gen_ai.usage.input_tokens"),
         cached_input: cached,
         output: tokens("gen_ai.usage.output_tokens"),
         ..Usage::default()
