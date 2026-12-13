@@ -125,6 +125,7 @@ enum Logged {
 }
 
 /// A task of the model.
+#[derive(Clone)]
 struct Task {
     id: usize,
     spec: Spec,
@@ -144,6 +145,7 @@ struct Waited {
     lower: u32,
 }
 
+#[derive(Clone)]
 struct Model {
     workers: usize,
     policy: Policy<Task>,
@@ -515,26 +517,24 @@ fn every_schedule(workers: usize, specs: &[Spec], depth: usize) {
         Event::Commit,
     ];
     events.extend(specs.iter().map(|spec| Event::Arrive(*spec)));
-    let mut choice = vec![0usize; depth];
-    loop {
-        let mut model = Model::new(workers);
-        for at in &choice {
-            model.apply(events[*at]);
+    // Depth first: the sequences that share a prefix share the model it
+    // left, so each prefix is applied once.
+    fn extend(model: &Model, events: &[Event], depth: usize) {
+        for event in events {
+            let mut next = model.clone();
+            next.apply(*event);
+            if depth == 1 {
+                next.drain();
+            } else {
+                extend(&next, events, depth - 1);
+            }
         }
+    }
+    let mut model = Model::new(workers);
+    if depth == 0 {
         model.drain();
-        // The next sequence.
-        let mut place = 0;
-        loop {
-            if place == depth {
-                return;
-            }
-            choice[place] += 1;
-            if choice[place] < events.len() {
-                break;
-            }
-            choice[place] = 0;
-            place += 1;
-        }
+    } else {
+        extend(&model, &events, depth);
     }
 }
 
