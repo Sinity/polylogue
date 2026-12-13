@@ -309,7 +309,7 @@ pub(crate) enum End {
     /// chain is judged again.
     Refused,
     /// Names were evicted. Resume from the committed checkpoint after this
-    /// admission publishes, without keeping the worker or source reader.
+    /// commit is published, without keeping the worker or source reader.
     Yielded,
     /// These bytes cannot be read under this parser version; `recorded`
     /// when that is now the chain's state.

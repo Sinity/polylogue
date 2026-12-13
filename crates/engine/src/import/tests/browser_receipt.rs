@@ -1,4 +1,4 @@
-//! Exercise normal discovery, admission, interpretation, and attachment reads.
+//! Exercise normal discovery, storage, parsing, and attachment reads.
 //! The two image declarations deliberately have the same provider pointer.
 use super::{Engine, engine};
 use polylogue_model::{

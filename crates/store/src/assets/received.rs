@@ -5,7 +5,7 @@ use crate::OptionExt as _;
 use crate::source_read::{RawRange, ReadRoute, SourceRead};
 use polylogue_model::BlobHash;
 
-pub(super) struct Receipt<'a> {
+pub(super) struct ReceivedRevision<'a> {
     pub input: &'a str,
     pub chain: i64,
     pub length: u64,
@@ -14,7 +14,7 @@ pub(super) struct Receipt<'a> {
     pub path: &'a [u8],
 }
 
-impl Receipt<'_> {
+impl ReceivedRevision<'_> {
     pub(super) fn body(
         &self,
         conn: &Connection,

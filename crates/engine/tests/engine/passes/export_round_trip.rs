@@ -492,7 +492,7 @@ fn conflicting_forks_survive_bundle_export_and_import() {
 }
 
 #[test]
-fn earlier_bundle_is_refused_by_version_before_admission() {
+fn earlier_bundle_is_refused_by_version_before_commit() {
     let original = ClaudeHome::new();
     original.append(
         "source.jsonl",
@@ -543,7 +543,7 @@ fn chatgpt_conversation(id: &str, time: u64, messages: &[(&str, &str)]) -> serde
 }
 
 #[test]
-fn separate_chatgpt_acquisitions_round_trip_as_restatements() {
+fn separate_chatgpt_captures_round_trip_as_restatements() {
     let original = ClaudeHome::new();
     let (mut source, _source_lock) = original.installed_engine(64 << 20);
     for (name, start, messages) in [

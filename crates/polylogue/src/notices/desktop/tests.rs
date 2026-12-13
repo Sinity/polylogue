@@ -87,7 +87,7 @@ async fn stopping_drains_submitted_unknown_ack_before_joining_the_worker() {
                 .attempt(&id)
                 .unwrap()
                 .desktop,
-            Some(shared_signals::DeliveryOutcome::Unknown)
+            Some(shared_signals::AttemptResult::Unknown)
         );
         Ok::<(), zbus::Error>(())
     });

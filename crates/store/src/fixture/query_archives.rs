@@ -2,7 +2,7 @@
 //! query language's tests in this crate and in the daemon: `morrow()`
 //! borrows the Morrow example's session numbering but not its figures (the
 //! examples themselves run on the real archive), `worked()` is one session
-//! that statements, tests, commits and closes, and `logical_work()` relates
+//! that claims, tests, commits and closes, and `logical_work()` relates
 //! sessions in different directories and days.
 
 use super::writer::{WriterArchive, event, link, message_in, result_block};
@@ -415,7 +415,7 @@ pub fn morrow() -> WriterArchive {
     fx
 }
 
-/// A session that statements a Bead, fails then passes its tests, commits and
+/// A session that claims a Bead, fails then passes its tests, commits and
 /// closes the Bead; derived into its task and commit links.
 pub fn worked() -> WriterArchive {
     let mut fx = WriterArchive::new();

@@ -52,7 +52,7 @@ pub struct ImportMember {
     pub version: u8,
     pub import_id: String,
     pub member: String,
-    /// Receiver-computed import context, independent of statements in the bytes.
+    /// Receiver-computed import context, independent of claims in the bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorship: Option<polylogue_model::authorship::Authorship>,
     /// This occurrence was preserved intact after its container reader

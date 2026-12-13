@@ -89,11 +89,11 @@ pub mod tool_databases;
 mod unit;
 pub(crate) mod user_state;
 pub use user_state::StepResult;
+mod snapshot_lock;
 pub mod user_writes;
 pub mod vectors;
 pub mod verify;
 pub mod wire_shapes;
-mod write_lock;
 pub mod writer;
 
 pub use archive::{Archive, ArchiveLock};

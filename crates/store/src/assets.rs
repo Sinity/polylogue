@@ -284,7 +284,7 @@ pub(crate) fn take_in_members(tx: &Connection, after: u64, through: u64) -> Resu
         let chain: Option<i64> = row.get(7)?;
         let length: Option<u64> = row.get(8)?;
         let body = if let (Some(chain), Some(length)) = (chain, length) {
-            received::Receipt {
+            received::ReceivedRevision {
                 input: &input,
                 chain,
                 length,

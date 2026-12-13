@@ -657,7 +657,7 @@ fn serving_archive_setup_keeps_committed_wal_until_normal_checkpoint() {
             [key, value],
         )
         .unwrap();
-        crate::write_lock::commit(tx, &paths, ArchiveSchema::Inputs).unwrap();
+        crate::snapshot_lock::commit(tx, &paths, ArchiveSchema::Inputs).unwrap();
     };
     drop(Archive::open_or_create(&root).unwrap());
     let checkpointed = fs::read(&path).unwrap();

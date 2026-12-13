@@ -351,8 +351,8 @@ pub(crate) fn take_in_revisions(tx: &Connection, after: u64, through: u64) -> Re
 impl WriterSender {
     /// Replaces the stored file counts with `counts` ([`crate::run_state`]):
     /// replies use it, marked as from the previous run, after a start until
-    /// the first new counts is in. Sent without waiting; a failure is logged.
-    pub fn record_file_census(&self, counts: crate::read::FileCounts) {
+    /// the first new count is in. Sent without waiting; a failure is logged.
+    pub fn record_file_counts(&self, counts: crate::read::FileCounts) {
         if self.index.send(IndexWriterMessage::Counts(counts)).is_err() {
             crate::log!(warning, "writer: file counts: the writer has stopped");
         }

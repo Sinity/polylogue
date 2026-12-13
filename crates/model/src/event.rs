@@ -132,7 +132,7 @@ crate::stored_names! {
 
 /// One reading's observations of the same pair. A restatement records the
 /// conversation that restated the message as `child`; its `parent` is the
-/// owner at the time of projection and supplies no relationship or vote.
+/// owner at the time of projection and supplies no relationship and is never chosen.
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema,
 )]

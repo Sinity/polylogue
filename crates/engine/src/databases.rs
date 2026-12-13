@@ -355,7 +355,7 @@ impl<'a> InputWriter<'a> {
                 read.raw_total = (read.range.end == window.end).then_some(window.end);
             }
             let mut item = PreparedBatch::new(batch, file.into_iter().collect());
-            // The rest of this atomic group continues the first admission.
+            // The rest of this atomic group continues the first commit.
             if group.is_empty() {
                 item = match self.head {
                     Some(head) => item.with_expected_head(head.revision, head.chain, head.stored),

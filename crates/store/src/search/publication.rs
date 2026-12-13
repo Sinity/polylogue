@@ -13,7 +13,7 @@ pub struct SearchPosition {
     pub revisions: [u64; FILES],
 }
 
-/// Pins the full-text files while the reader holds the publication lock.
+/// Pins the full-text files while the reader holds the snapshot lock.
 pub(crate) fn pin(conn: &Connection) -> Result<bool> {
     if !super::files::attached(conn)? {
         return Ok(true);
@@ -33,7 +33,7 @@ fn has_revision(conn: &Connection, schema: &str) -> Result<bool> {
 /// baseline at revision zero, including for readers that already pinned it.
 pub(crate) fn prepare(conn: &Connection, paths: &HomePaths) -> Result<()> {
     if !has_revision(conn, "main")? {
-        let _publication = crate::write_lock::hold(paths)?;
+        let _publication = crate::snapshot_lock::hold(paths)?;
         conn.execute_batch(
             "ALTER TABLE search_file ADD COLUMN revision INTEGER NOT NULL DEFAULT 0
              CHECK (revision >= 0)",
@@ -67,7 +67,7 @@ pub(crate) fn ranks_postings(sql: &str) -> bool {
     sql.contains("pl_bm25(")
 }
 
-/// The archive publication lock keeps the shard commits out of snapshot
+/// The snapshot lock keeps the shard commits out of snapshot
 /// capture. Tokenization and checkpoints stay outside it.
 pub(crate) fn commit(tx: Transaction<'_>, paths: &HomePaths) -> Result<()> {
     if tx.execute("UPDATE search_file SET revision = revision + 1", [])? != 1 {
@@ -75,7 +75,7 @@ pub(crate) fn commit(tx: Transaction<'_>, paths: &HomePaths) -> Result<()> {
             "the full-text file has no unique identity",
         ));
     }
-    let _publication = crate::write_lock::hold_with_wait(paths, || {
+    let _publication = crate::snapshot_lock::hold_with_wait(paths, || {
         crate::fault::check("search.waiting_for_snapshot", tx.path().unwrap_or_default())
     })?;
     tx.commit()?;

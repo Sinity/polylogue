@@ -218,7 +218,7 @@ fn restart_recovers_confirmed_deliveries_and_unknown_attempts() {
             .and_then(|state| state.attempt(&ready_id).cloned())
             .is_some_and(|attempt| {
                 attempt.desktop
-                    == Some(shared_signals::DeliveryOutcome::NotSent(
+                    == Some(shared_signals::AttemptResult::NotSent(
                         "no_notification_server".into(),
                     ))
             })
@@ -232,7 +232,7 @@ fn restart_recovers_confirmed_deliveries_and_unknown_attempts() {
     let preserved = state.attempt(&unknown_id).unwrap();
     assert_eq!(
         preserved.desktop,
-        Some(shared_signals::DeliveryOutcome::Unknown)
+        Some(shared_signals::AttemptResult::Unknown)
     );
     assert!(!preserved.retried);
     let mut receipts = Vec::new();

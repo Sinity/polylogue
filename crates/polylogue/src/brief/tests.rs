@@ -1919,9 +1919,9 @@ fn unjudged_contrary_bodies_are_counted_without_hiding_the_eligible_claim() {
             },
         ]
     };
-    let claim = "Eligible operator claim with kept qualifications.";
+    let claim = "Eligible operator claim with kept caveats.";
     let operator_correction = "Operator correction: check the recorded constraint.";
-    let agent_correction = "Accepted agent correction: retain this qualification.";
+    let agent_correction = "Accepted agent correction: retain this caveat.";
     archive
         .writer
         .archive()

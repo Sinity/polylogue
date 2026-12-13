@@ -70,8 +70,8 @@ the other's.
 
 ## Terms
 
-These words have one meaning everywhere in Polylogue. Every other word is used
-in its ordinary sense and explained where it is used.
+These are the words the docs, help and replies use as Polylogue terms. Other
+words keep their ordinary sense and are explained where they are used.
 
 - **Archive**: the files that cannot be rebuilt: `archive/inputs.db`, `authored.db`, `queries.db`, `vectors.db` and the segment files ([stores](#stores)).
 - **Index**: `index/index.db`, its content file ([archive](archive.md#content)) and its search files: everything parsed and derived, rebuilt from the archive ([stores](#stores)).
@@ -87,9 +87,9 @@ in its ordinary sense and explained where it is used.
 - **Route**: one way a conversation reached the archive (`live`, `capture`, `export`, ...) ([sessions](sessions.md#one-conversation-through-several-routes)).
 - **Parse**: what a parser, at its parser version, makes of one chain ([archive](archive.md#parses)).
 - **Chain state**: no parse yet, parsed to a length, or failed with a reason; a chain whose state differs from its stored length or parser version is pending ([archive](archive.md#parser-versions)).
-- **Statement**: what one parse says about one message, event, document or link; several inputs can state the same message, and composition selects one **selected statement** to show, with other statements supplying individual fields ([composition](#composition)).
+- **Statement**: what one parse says about one message, event, document or link; several inputs can state the same message, and composition chooses one statement to show, the **chosen statement**, with other statements supplying individual fields ([composition](#composition)).
 - **Commit position**: the commit numbers of `inputs.db` and `authored.db` an index has taken in; two builds at the same commit position give the same replies ([durability](#durability)).
-- **Publication lock**: the short lock under which an index commit, a full-text commit or an index switch becomes visible; a read takes it only to start ([index commits](#index-commits)).
+- **Snapshot lock**: the short lock that lets a read start on one consistent set of files: archive commits, full-text commits and an index switch take it while becoming visible, and a read takes it only to start. Index commits take no lock ([index commits](#index-commits)).
 - **Index generation**: one index directory under `index/`; a rebuild makes a new generation beside the serving one and switches to it when caught up ([the index file](#durability)).
 - **Catch-up**: parsing pending chains into the serving index, newest first ([one path](#one-path)).
 - **Rebuilding the index**: catch-up started from an empty index, or from an emptied table group ([index groups](#the-indexs-table-groups)).
@@ -550,7 +550,7 @@ rules for what is pending and how sources are read.
   ([query](query.md#replies)). `rebuild-index` on a running daemon builds a
   new index beside the serving one. Once the new index has taken in every
   archive commit, finished summaries and search and synced its files, it
-  replaces the serving one under the publication lock, unless the archive
+  replaces the serving one under the snapshot lock, unless the archive
   committed more meanwhile, in which case it catches up again first.
   Readers already running finish on their old files, and capture continues
   throughout. Cancelling before the switch abandons the new index.
@@ -586,7 +586,7 @@ inside one transaction.
   Otherwise the batch is bounded in time, rows, input bytes and log size;
   the bounds are documented in `crates/store/src/writer.rs`.
 - **Authored writes do not wait for a batch.** A note, tag or other authored
-  write takes only the short publication lock that readers and full-text
+  write takes only the short snapshot lock that readers and full-text
   commits also take. What follows in the index from archive commits alone
   (alternate text and its search entries, import membership, the inputs'
   activity order) is applied by the index writer from the commits after the
@@ -637,7 +637,7 @@ content-derived ID, the statement also records the ID it is shown under.
 The displayed message selects one statement, and its session, position and
 names can differ from those the source stated. Moving a statement to
 another message makes both the old and the new message select again. When
-a transaction commits, the selected statement and the statements supplying
+a transaction commits, the chosen statement and the statements supplying
 other fields all belong to that message. Changing which statement is shown
 leaves the original evidence in place.
 
@@ -744,7 +744,7 @@ the archive under that lock owns the state shared by its readers and by
 index switches. Every pool of serving connections shares that owner, so
 resetting it invalidates prepared reads in every pool, including reads on
 an older index generation still in use. A local read-only look at the
-installed index (without the daemon) takes the same publication lock and
+installed index (without the daemon) takes the same snapshot lock and
 keeps its own files open; it cannot serve requests or write vectors.
 Releasing the archive lock cancels the owner's remaining reads.
 

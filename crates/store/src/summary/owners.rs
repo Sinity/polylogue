@@ -35,8 +35,8 @@ impl SessionOwners {
         }
     }
 
-    /// Only an explicit drain waits for another worker's statement. It holds
-    /// neither a snapshot nor any earlier statements while it waits.
+    /// Only an explicit drain waits for another worker's claim. It holds
+    /// neither a snapshot nor any earlier claims while it waits.
     pub(super) fn wait(&self, pk: i64) {
         drop(
             self.released

@@ -56,7 +56,7 @@ impl Source {
             identity: self.files.identity,
         };
         let tx = self.conn.unchecked_transaction()?;
-        let _shared = crate::write_lock::wait_shared(archive, || {
+        let _shared = crate::snapshot_lock::wait_shared(archive, || {
             selected.scope.check()?;
             std::thread::sleep(std::time::Duration::from_millis(1));
             Ok(())

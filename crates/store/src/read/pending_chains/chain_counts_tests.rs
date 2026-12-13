@@ -1,4 +1,4 @@
-//! The counts must agree with its earlier SQL definition while its work
+//! The chain counts must agree with their earlier SQL definition while their work
 //! follows stored rows and selected inputs, not temporary archive-wide sorts.
 use super::*;
 use crate::fixture::writer::{SourceStep, WriterArchive, seen};
@@ -248,7 +248,7 @@ fn read_to(version: &str, parsed_to: u64, seen_to: u64) -> ChainState {
 }
 
 #[test]
-fn census_matches_previous_sql_for_formats_lengths_and_states() {
+fn chain_counts_matches_previous_sql_for_formats_lengths_and_states() {
     let fixture = metadata_fixture(|inputs, index| {
         for id in [
             "chains",
@@ -479,7 +479,7 @@ fn census_matches_previous_sql_for_formats_lengths_and_states() {
 }
 
 #[test]
-fn census_streams_keep_the_readers_pinned_snapshot() {
+fn chain_counts_streams_keep_the_readers_pinned_snapshot() {
     let fixture = WriterArchive::new();
     fixture.store_step(SourceStep {
         input: "source",
@@ -598,7 +598,7 @@ fn counting_work(inputs: usize, revisions: usize, observations: usize, selected:
     assert_eq!(new, old);
     let normalized = serde_json::to_vec(&new).unwrap();
     eprintln!(
-        "census_work {}",
+        "chain_counts_work {}",
         serde_json::json!({
             "inputs": inputs,
             "revisions_per_input": revisions,
@@ -613,19 +613,19 @@ fn counting_work(inputs: usize, revisions: usize, observations: usize, selected:
     if !selected && inputs >= 128 && revisions == 1 {
         assert!(
             new_vm * 2 < old_vm,
-            "ordered counts: {new_vm}; previous SQL: {old_vm}"
+            "ordered chain counts: {new_vm}; previous SQL: {old_vm}"
         );
     }
     new_vm
 }
 
 #[test]
-fn census_cold_walk_avoids_archive_materialization() {
+fn chain_counts_cold_walk_avoids_archive_materialization() {
     counting_work(512, 1, 4, false);
 }
 
 #[test]
-fn census_history_work_is_linear() {
+fn chain_counts_history_work_is_linear() {
     for selected in [false, true] {
         let small = counting_work(1, 128, 128, selected);
         let large = counting_work(1, 512, 512, selected);
@@ -637,7 +637,7 @@ fn census_history_work_is_linear() {
 }
 
 #[test]
-fn census_selected_walk_does_not_scan_unrelated_inputs() {
+fn chain_counts_selected_walk_does_not_scan_unrelated_inputs() {
     let small = counting_work(32, 4, 4, true);
     let large = counting_work(512, 4, 4, true);
     assert!(

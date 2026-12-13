@@ -74,7 +74,9 @@ impl SegmentHome {
     ) -> Result<()> {
         for extent in &synced.extents {
             if !crate::blobs::insert_extent(conn, extent)? {
-                return Err(StoreError::internal("a new blob appeared during admission"));
+                return Err(StoreError::internal(
+                    "a new blob appeared during the commit",
+                ));
             }
         }
         crate::blobs::record_committed_end(conn, &segment_name(self.number), synced.end)?;

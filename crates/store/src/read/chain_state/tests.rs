@@ -200,7 +200,7 @@ fn a_part_that_does_not_start_where_the_parse_ends_is_refused_and_leaves_the_cha
 }
 
 #[test]
-fn an_imported_last_record_is_due_in_both_the_census_and_the_planner() {
+fn an_imported_last_record_is_due_in_both_the_chain_counts_and_the_planner() {
     use crate::fixture::writer::{SourceStep, WriterArchive, seen, step};
     use polylogue_model::chain::ChainStatusName;
     let fixture = WriterArchive::new();

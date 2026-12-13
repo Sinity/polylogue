@@ -27,7 +27,7 @@ fn a_first_read_cannot_see_states_separated_by_two_commits() {
                 false
             }
             Err(TryLockError::WouldBlock) => true,
-            Err(error) => panic!("write lock probe: {error}"),
+            Err(error) => panic!("snapshot lock probe: {error}"),
         };
         // A first read under the shared lock must finish before the writer
         // can go on. Without the lock, finish all four commits before
@@ -48,7 +48,7 @@ fn a_first_read_cannot_see_states_separated_by_two_commits() {
             let tx = conn.transaction().unwrap();
             tx.execute("INSERT INTO meta(key,value) VALUES ('commit_number',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[counter.to_string()]).unwrap();
             if inputs_write {
-                crate::write_lock::commit(
+                crate::snapshot_lock::commit(
                     tx,
                     &location.paths,
                     crate::source::ArchiveSchema::Inputs,
@@ -91,7 +91,7 @@ fn a_first_read_cannot_see_states_separated_by_two_commits() {
 }
 
 #[test]
-fn started_reads_do_not_hold_the_write_lock() {
+fn started_reads_do_not_hold_the_snapshot_lock() {
     use crate::fixture::writer::{WriterArchive, prose};
     let mut fixture = WriterArchive::new();
     fixture.write("synthetic", prose("synthetic", 1, 1, "before"));

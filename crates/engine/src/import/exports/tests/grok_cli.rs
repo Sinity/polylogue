@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn grok_history_admission_uses_valid_records_beyond_the_first_line_and_field() {
+fn grok_history_import_uses_valid_records_beyond_the_first_line_and_field() {
     for (live, named) in [(true, false), (false, false), (false, true)] {
         let w = ClaudeHome::new();
         let base = if live { &w.home } else { w.dir.path() };

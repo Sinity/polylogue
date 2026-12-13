@@ -249,7 +249,7 @@ fn native_hook_fields_remain_declarations_across_reparse() {
 }
 
 #[test]
-fn bundle_hook_fields_keep_sparse_ordinals_and_local_custody_across_replay() {
+fn bundle_hook_fields_keep_sparse_ordinals_and_local_storage_across_replay() {
     let home = ClaudeHome::new();
     let origin = polylogue_sources::polylogue_bundle::ORIGIN;
     let session = SessionId::parse("codex:hook-input").unwrap();

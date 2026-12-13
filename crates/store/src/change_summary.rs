@@ -195,7 +195,7 @@ impl ChangeSummary {
         self.changed.borrow_mut().events.entry(pk).or_insert(None);
     }
 
-    /// A selected statement can change in place. Its projection is recorded
+    /// A chosen statement can change in place. Its projection is recorded
     /// before that write, including in any earlier unit of this transaction.
     pub(crate) fn event_touched(&self, pk: i64) -> bool {
         self.changed.borrow().events.contains_key(&pk)

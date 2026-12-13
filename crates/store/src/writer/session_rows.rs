@@ -75,7 +75,7 @@ pub(crate) struct Context<'a> {
     pub catalog: &'a polylogue_model::Catalog,
 }
 
-/// Only block facts survive preparation. The elected header supplies
+/// Only block facts survive preparation. The chosen header supplies
 /// authorship and pricing and may contain arbitrary nested provider data.
 #[derive(Debug, Clone)]
 pub(in crate::writer) struct MeasuredBlocks {
@@ -190,7 +190,7 @@ impl MeasuredBlocks {
     }
 }
 
-/// Reduce the affected destinations once at the publication lock.
+/// Reduce the affected destinations once at the snapshot lock.
 pub(super) fn compose(
     context: &Context<'_>,
     touched: ChangedNames,
@@ -614,9 +614,9 @@ impl<'c> CompositionWork<'_, 'c> {
     /// The ID the message a statement states is shown with: the stated ID
     /// as a row of the statement's session names it
     /// ([`Identities::named_in`]).
-    fn shown_message(&mut self, held: &MessageStatement) -> Result<String> {
-        let session = self.ids.session(&held.session)?;
-        self.ids.named_in(&session, &held.id)
+    fn shown_message(&mut self, existing: &MessageStatement) -> Result<String> {
+        let session = self.ids.session(&existing.session)?;
+        self.ids.named_in(&session, &existing.id)
     }
 
     /// The session row of a shown session, when it has one.
@@ -979,7 +979,7 @@ impl<'c> CompositionWork<'_, 'c> {
                     } else {
                         parses::DocumentSourceOrder::default()
                     };
-                    Ok(compose::DocumentClaim {
+                    Ok(compose::StatedDocument {
                         input: &r.0,
                         source_order: order.revision(),
                         time: order.source_time,

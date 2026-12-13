@@ -377,7 +377,7 @@ fn context_uses_the_configured_archive_socket_and_clock() {
     assert_eq!(
         reply,
         Some(HookContext {
-            deliveries: vec![Receipt {
+            deliveries: vec![HookDelivery {
                 id: "context-1".into(),
                 record: None
             }],
@@ -458,7 +458,7 @@ fn pasted_session_briefs_use_rows() {
         assert_eq!(
             reply,
             Some(Context {
-                deliveries: vec![Receipt {
+                deliveries: vec![HookDelivery {
                     id: "brief-1".into(),
                     record: None
                 }],
@@ -1260,7 +1260,7 @@ fn three_pasted_sessions_give_one_index() {
     assert_eq!(
         reply,
         Some(Context {
-            deliveries: vec![Receipt {
+            deliveries: vec![HookDelivery {
                 id: "index-1".into(),
                 record: None
             }],

@@ -652,7 +652,7 @@ fn flushed(w: &TestArchive) {
 
 /// Every text is held by a block or a statement, every statement
 /// hold is counted, and foreign keys between rows are satisfied.
-fn assert_custody(w: &TestArchive, when: &str) {
+fn assert_storage(w: &TestArchive, when: &str) {
     assert_eq!(
         super::reparse::text_storage(w),
         json!([{"texts": 0, "wrong_owner_counts": 0}]),
@@ -858,14 +858,14 @@ fn stored(world: &World, ops: &[Op], schedule: &Schedule) -> TestArchive {
         build.arrive(*op);
         if schedule.flush[n % schedule.flush.len()] {
             flushed(&build.w);
-            assert_custody(&build.w, &format!("after {op:?} of {ops:?}"));
+            assert_storage(&build.w, &format!("after {op:?} of {ops:?}"));
             if schedule.derive[n % schedule.derive.len()] {
                 build.w.writer.summarize().unwrap();
             }
         }
     }
     super::recompute::settled(&build.w);
-    assert_custody(&build.w, &format!("after {ops:?}"));
+    assert_storage(&build.w, &format!("after {ops:?}"));
     build.w
 }
 

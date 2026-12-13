@@ -298,7 +298,7 @@ impl CountsCache {
 }
 
 impl CountsCacheState {
-    /// A cold counts needs changes committed while its snapshot is being
+    /// A cold count needs changes committed while its snapshot is being
     /// counted. Its input count is unknown until it publishes; keep only
     /// each input's latest change until then.
     fn parsing_base(&self, scope: &scope::ReadScopeToken) -> Option<(&CountsKey, Option<usize>)> {
@@ -778,7 +778,7 @@ impl Reader<'_> {
     }
 
     /// [`Self::missing`] without measuring: when no counts of this snapshot
-    /// is measured yet, the counts stored by the last counts (before a
+    /// is measured yet, the counts stored by the last count (before a
     /// restart too) stand in, with a note saying so.
     pub fn missing_during_catch_up(&self, contracts: &[ParserContract]) -> Result<Vec<Missing>> {
         self.read_missing(contracts, false)
@@ -834,7 +834,7 @@ impl Reader<'_> {
         Ok(missing)
     }
 
-    /// The counts the last counts stored ([`crate::run_state`]), marked as
+    /// The file counts the last run stored ([`crate::run_state`]), marked as
     /// from before this run's count.
     pub fn stored_file_counts(&self) -> Result<FileCounts> {
         crate::run_state::stored_counts(&self.archive().paths.run_state())

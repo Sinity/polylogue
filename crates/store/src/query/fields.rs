@@ -689,7 +689,7 @@ fn session_first_seen(a: &Aliases) -> String {
     )
 }
 
-/// An event's first observation on the selected statement's chain.
+/// An event's first observation on the chosen statement's chain.
 pub fn event_first_seen(a: &Aliases) -> String {
     format!(
         "(SELECT min(fr.seen_at) FROM inputs.revision fr \

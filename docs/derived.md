@@ -2,7 +2,7 @@
 
 Generated from the product declarations. Session products read parsed rows; read-time products may read settings, notes and the query clock.
 
-## logical session (K6)
+## logical session
 
 The root and depth of explicit provider ancestry
 
@@ -14,7 +14,7 @@ Reads: session.id, session.has_transcript, session_link.parent_id, session_link.
 
 Tests: arrival_order_permutation_oracle, depth_cycle_reported.
 
-## session counts (K23)
+## session counts
 
 Counts and prose words over a session's shown active-path rows
 
@@ -24,9 +24,9 @@ Unknown: While a session's counts are pending, count fields compute current rows
 
 Reads: message.written_by, message.prompt_kind, message.words, message.on_active_path, message.duplicate_of, block.kind, tool_call.action, tool_call.outcome, tool_call.run_by_script, event.kind.
 
-Tests: stored_counts_match_the_shown_path_and_action_population, stored_counts_and_time_match_morrow_after_the_real_loop.
+Tests: stored_counts_match_the_shown_path_and_action_population, stored_counts_match_morrow_after_the_real_loop.
 
-## session_span (K15)
+## session_span
 
 Recorded session clocks, clustered intervals, tool intervals and the last recorded item
 
@@ -42,7 +42,7 @@ Tests: span_and_parties_match_a_hand_computed_session, tool_intervals_extend_clu
 
 Evidence: Morrow #2, 18 own messages: clustered 62 minutes at a 5-minute gap, 75 minutes at a 10-minute gap. Time per party at both gaps: tools 1704000 ms, model 2348000 ms, human 448000 ms (2026-10-28).
 
-## session_time (K16)
+## session_time
 
 Wall span divided between tool commands, waiting for the model, waiting for the human and unattributed time
 
@@ -56,7 +56,7 @@ Tests: span_and_parties_match_a_hand_computed_session, tool_intervals_extend_clu
 
 Evidence: Morrow #2, 18 own messages: clustered 62 minutes at a 5-minute gap, 75 minutes at a 10-minute gap. Time per party at both gaps: tools 1704000 ms, model 2348000 ms, human 448000 ms (2026-10-28).
 
-## billing-cycle outlook (K12)
+## billing-cycle outlook
 
 Projected cycle usage under dated, explicitly configured plan terms
 
@@ -72,7 +72,7 @@ Tests: projections_preserve_history_zero_elapsed_and_recent_spike, grouped_billi
 
 Evidence: Ten synthetic observed days, nine at 0 then 700: projected 2700 with the trailing-7d-mean method, 2100 with the linear method (used divided by elapsed days, times cycle days), for a 30-day cycle at day 10 (2026-10-28).
 
-## facet counts (K29)
+## facet counts
 
 Selected and default-population session counts by value, with IDF and lift
 
@@ -84,7 +84,7 @@ Reads: session recorded columns, message.model, message.written_by, block.kind, 
 
 Tests: facets_group_distinct_sessions_and_compute_idf_and_lift_at_read, facets_use_the_selection_units_default_population, time_comparison_and_facets_page_with_the_query_cursor.
 
-## session compare (K30)
+## session compare
 
 Recorded fields side by side, with varying fields and unknown counts over the whole selection
 

@@ -312,7 +312,7 @@ impl Reader<'_> {
         } else if origin == bundle::FORMAT
             && let Some(hash) = source.blob
         {
-            // A portable inline reference is still a statement about the sender.
+            // A portable inline reference is still a claim about the sender.
             // Only this import's verified blob member can make it readable.
             for scope in &scopes {
                 self.check()?;

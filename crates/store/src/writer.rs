@@ -1097,7 +1097,7 @@ struct OpenBatch {
     bytes: u64,
     /// A group nobody waits to read is in it (catch-up): the batch stays
     /// open for more, unless one somebody waits for is in it too.
-    held: bool,
+    unwaited: bool,
     waited_for: bool,
     /// A group in it has a sender that waits for this commit before its
     /// next group ([`capture::Waits::Sender`]). Commit after draining the queue.
@@ -1125,7 +1125,7 @@ impl OpenBatch {
             written: started,
             rows: 0,
             bytes: 0,
-            held: false,
+            unwaited: false,
             waited_for: false,
             continues: false,
             after: AfterCommit::default(),
@@ -1164,7 +1164,7 @@ impl IndexWriterThread {
             return;
         };
         if let Some(pending) = batch.pending.take() {
-            // Composition stays in the open transaction. The counts locks
+            // Composition stays in the open transaction. The file count locks
             // protect its publication, which starts only at the outer commit.
             let compose = |writer: &mut Self| {
                 let mut meter = record::WorkMeter::compose(&writer.index);
@@ -1535,7 +1535,7 @@ impl IndexWriterThread {
                             group: &mut Vec<capture::ParsedGroup>,
                             rows: &mut usize,
                             bytes: &mut u64| match m {
-                fence @ (IndexWriterMessage::ParsesDrained { .. }
+                ordered @ (IndexWriterMessage::ParsesDrained { .. }
                 | IndexWriterMessage::Flush { .. }
                 | IndexWriterMessage::Summarize(..)
                 | IndexWriterMessage::FinishSearch(..))
@@ -1547,7 +1547,7 @@ impl IndexWriterThread {
                             )
                         }) =>
                 {
-                    held_back.push_back(fence);
+                    held_back.push_back(ordered);
                     false
                 }
                 IndexWriterMessage::Batch(parsed) if copying && parsed.waits != Waits::Reader => {
@@ -1822,7 +1822,7 @@ impl IndexWriterThread {
                     parse_end
                 } else if waits {
                     Some(Ended::Request)
-                } else if !batch.held {
+                } else if !batch.unwaited {
                     Some(Ended::NotHeld)
                 } else if batch.continues && drained {
                     Some(Ended::Sender)
@@ -2035,7 +2035,7 @@ impl IndexWriterThread {
 
     /// Pin the exact source snapshot used by this unit. The WAL can be
     /// visible before its sync finishes. Wait for the writer's post-sync
-    /// notification without holding the publication lock or delaying reads.
+    /// notification without holding the snapshot lock or delaying reads.
     fn consult(&self, tx: &Connection, source: &Connection, schema: ArchiveSchema) -> Result<u64> {
         let head = crate::source::commit_number(source, schema)?;
         let required = Position::default().with(schema, head);
@@ -2329,7 +2329,7 @@ impl IndexWriterThread {
         let _doing = crate::activity::doing("writing parsed rows");
         for mut parsed in group {
             let batches = std::mem::take(&mut parsed.batches);
-            let held = parsed.waits != Waits::Reader;
+            let unwaited = parsed.waits != Waits::Reader;
             let continues = parsed.waits == Waits::Sender;
             #[cfg(any(test, feature = "fixture"))]
             let atomic = parsed.atomic;
@@ -2349,8 +2349,8 @@ impl IndexWriterThread {
                 }
             }
             if let Some(open) = &mut self.batch {
-                open.held |= held;
-                open.waited_for |= !held;
+                open.unwaited |= unwaited;
+                open.waited_for |= !unwaited;
                 open.continues |= continues;
                 open.written = std::time::Instant::now();
             }
@@ -2405,7 +2405,7 @@ impl IndexWriterThread {
                             reply.send(capture::stored_answer(stored, &positions, answer, atomic));
                     });
                     match &mut self.batch {
-                        Some(open) if !held || continues => open.owed.push(owed),
+                        Some(open) if !unwaited || continues => open.owed.push(owed),
                         _ => owed(None),
                     }
                 }
@@ -2473,7 +2473,7 @@ impl IndexWriterThread {
     fn write_uninterrupted(
         &mut self,
         batches: &[ParsedBatch],
-        held: bool,
+        unwaited: bool,
         checkpoint: Option<&ParseCheckpoint>,
         answers: &mut Vec<Result<Option<ParseCommitted>>>,
     ) -> Result<()> {
@@ -2528,7 +2528,7 @@ impl IndexWriterThread {
             return Ok(());
         }
         let inputs: Vec<&str> = batches.iter().map(|b| b.source.input.id.as_str()).collect();
-        let settling = Settling::of(batches.iter().map(|b| (b, held)));
+        let settling = Settling::of(batches.iter().map(|b| (b, unwaited)));
         let messages =
             self.commit_parse_rows(&inputs, None, settling, |tx, archive, changes, touched| {
                 for (b, chain) in batches.iter().zip(&chains) {
@@ -2727,12 +2727,12 @@ pub(super) struct Settling {
 impl Settling {
     fn of<'a>(batches: impl Iterator<Item = (&'a ParsedBatch, bool)>) -> Self {
         let mut settling = Self::default();
-        for (b, held) in batches {
+        for (b, unwaited) in batches {
             let complete = b
                 .parts
                 .last()
                 .is_none_or(|step| step.at_end || step.failure.is_some());
-            let into = if held {
+            let into = if unwaited {
                 &mut settling.background
             } else if complete {
                 &mut settling.settled

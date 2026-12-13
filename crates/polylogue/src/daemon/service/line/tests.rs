@@ -1105,19 +1105,19 @@ fn line_deadline_still_applies_after_resolution_journal_handoff() {
         }),
     )
     .id("line-deadline");
-    let (answer, handed_off) = std::thread::scope(|scope| {
+    let (answer, taken) = std::thread::scope(|scope| {
         let worker = scope.spawn(|| request.within(&limit).answer(&d.daemon));
-        let handed_off = pause.wait();
-        if handed_off.is_ok() {
+        let taken = pause.wait();
+        if taken.is_ok() {
             // The writer owns the journal. Only the remaining line reads
             // and steps inherit the expired read deadline.
             limit.stop_by(Instant::now());
         }
         pause.release();
-        (worker.join().unwrap(), handed_off)
+        (worker.join().unwrap(), taken)
     });
     assert!(
-        handed_off.is_ok(),
+        taken.is_ok(),
         "writer did not take the line resolution journal: {answer:?}"
     );
     let answer = crate::test_answers::line(answer);

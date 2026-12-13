@@ -589,7 +589,7 @@ impl ContentPiece {
 pub(crate) const BODY_SQL: &str =
     "(SELECT pl_text_at(pl_group_body({r}_g.body,{r}_g.at,{r}_g.length),{r}.content_start,{r}.content_length)
  FROM content_group {r}_g WHERE {r}_g.id={r}.content_group)";
-/// Event query units bind the selected statement as `{r}p`.
+/// Event query units bind the chosen statement as `{r}p`.
 pub(crate) const EVENT_DATA_SQL: &str =
     "(SELECT pl_text_at(pl_group_body({r}_g.body,{r}_g.at,{r}_g.length),{r}p.content_start+{r}p.content_length,{r}p.data_length)
  FROM content_group {r}_g WHERE {r}_g.id={r}p.content_group AND {r}p.data_length IS NOT NULL)";

@@ -140,7 +140,7 @@ impl ChainCount {
         fn remove<K: Ord>(counts: &mut BTreeMap<K, u64>, key: &K) {
             let count = counts
                 .get_mut(key)
-                .expect("each input contributed to the census");
+                .expect("each input contributed to the chain counts");
             *count -= 1;
             if *count == 0 {
                 counts.remove(key);
@@ -302,7 +302,7 @@ impl Reader<'_> {
     }
 
     /// Inputs whose revisions, extents or observations committed in `(after, through]`,
-    /// ordered newest first by `catch_up_order`. Catch-up and the parsing counts
+    /// ordered newest first by `catch_up_order`. Catch-up and the chain counts
     /// use this range to refresh only inputs whose stored facts changed.
     pub fn captured_inputs_between(&self, after: u64, through: u64) -> Result<Vec<String>> {
         if after >= through {
@@ -758,4 +758,4 @@ impl ChainRow {
 mod tests;
 
 #[cfg(test)]
-mod census_tests;
+mod chain_counts_tests;
