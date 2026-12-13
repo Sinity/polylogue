@@ -139,7 +139,7 @@ fn signal_definition_uses_typed_fact_and_deployment_validation() {
 }
 
 #[test]
-fn a_tick_with_a_stored_checkpoint_writes_no_clock_heartbeat() {
+fn refreshing_rules_on_a_new_machine_does_not_advance_authored_history() {
     use std::sync::atomic::{AtomicI64, Ordering};
     let at = Arc::new(AtomicI64::new(1_792_332_000_000));
     let sampled = Arc::clone(&at);
@@ -148,14 +148,23 @@ fn a_tick_with_a_stored_checkpoint_writes_no_clock_heartbeat() {
     });
     let mut fixture = crate::test_daemon::start_with_clock("synthetic", clock);
     fixture.pause_notices();
-    tick(&fixture.daemon, operation(&fixture.daemon).unwrap()).unwrap();
-    let before = load(&fixture.daemon).unwrap().unwrap().identity().unwrap();
+    let position = || {
+        fixture
+            .daemon
+            .reads
+            .reader()
+            .unwrap()
+            .read_position()
+            .unwrap()
+            .authored
+    };
+    let before = position();
+    refresh_rules(&fixture.daemon, operation(&fixture.daemon).unwrap()).unwrap();
+    assert!(load(&fixture.daemon).unwrap().is_none());
     at.fetch_add(30_000, Ordering::SeqCst);
-    tick(&fixture.daemon, operation(&fixture.daemon).unwrap()).unwrap();
-    assert_eq!(
-        load(&fixture.daemon).unwrap().unwrap().identity().unwrap(),
-        before
-    );
+    refresh_rules(&fixture.daemon, operation(&fixture.daemon).unwrap()).unwrap();
+    assert!(load(&fixture.daemon).unwrap().is_none());
+    assert_eq!(position(), before);
 }
 
 pub(super) fn pending_delivery(name: &str) -> PendingDelivery {
@@ -184,25 +193,23 @@ fn restart_recovers_confirmed_deliveries_and_unknown_attempts() {
     drop(reader);
     let mut checkpoint = load(&fixture.daemon)
         .unwrap()
-        .unwrap_or_else(|| initial(&fixture.daemon, &context, Some(&attention)).unwrap());
+        .unwrap_or_else(|| initial(&fixture.daemon, &context, &attention).unwrap());
     let prior = load(&fixture.daemon)
         .unwrap()
         .map(|c| c.identity().unwrap());
     checkpoint.notifications = Some(state);
-    assert!(
-        persist(
-            &fixture.daemon,
-            &context,
-            prior,
-            checkpoint,
-            vec![ready, unknown],
-            began
-                .into_iter()
-                .map(|receipt| Event::Desktop { receipt })
-                .collect()
-        )
-        .unwrap()
-    );
+    persist(
+        &fixture.daemon,
+        &context,
+        prior,
+        checkpoint,
+        vec![ready, unknown],
+        began
+            .into_iter()
+            .map(|receipt| Event::Desktop { receipt })
+            .collect(),
+    )
+    .unwrap();
     fixture.restart();
     fixture.wait_for(|_| {
         load(&fixture.daemon)
@@ -265,8 +272,20 @@ impl Drop for Worker {
 fn reads_and_content_preserve_the_checkpoint_before_an_authored_rule() {
     let mut fixture = crate::test_daemon::start("synthetic");
     fixture.pause_notices();
-    tick(&fixture.daemon, operation(&fixture.daemon).unwrap()).unwrap();
-    let baseline = load(&fixture.daemon).unwrap().unwrap().identity().unwrap();
+    let context = operation(&fixture.daemon).unwrap();
+    let (prior, checkpoint) = load_or_initial(
+        &fixture.daemon,
+        &fixture.daemon.reads.reader().unwrap(),
+        &context,
+    )
+    .unwrap();
+    assert!(prior.is_none());
+    let baseline = checkpoint.identity().unwrap();
+    persist(&fixture.daemon, &context, None, checkpoint, vec![], vec![]).unwrap();
+    assert_eq!(
+        load(&fixture.daemon).unwrap().unwrap().identity().unwrap(),
+        baseline
+    );
     *fixture.daemon.notice_rules.lock().unwrap() = Value::Null;
     let stop = fixture.daemon.archive.stop().child();
     let stopped = stop.clone();
@@ -345,8 +364,8 @@ fn completion_commit_wakes_rules_while_operation_clock_is_stopped() {
         polylogue_model::WallClock::fixed(jiff::Timestamp::from_millisecond(FIXED).unwrap()),
     );
     fixture.pause_notices();
-    tick(&fixture.daemon, operation(&fixture.daemon).unwrap()).unwrap();
-    let baseline = load(&fixture.daemon).unwrap().unwrap().identity().unwrap();
+    refresh_rules(&fixture.daemon, operation(&fixture.daemon).unwrap()).unwrap();
+    assert!(load(&fixture.daemon).unwrap().is_none());
     *fixture.daemon.notice_rules.lock().unwrap() = Value::Null;
     let stop = fixture.daemon.archive.stop().child();
     let stopped = stop.clone();
@@ -363,10 +382,7 @@ fn completion_commit_wakes_rules_while_operation_clock_is_stopped() {
         );
         status["notice_rules"]["rules"].is_array()
     });
-    assert_eq!(
-        load(&fixture.daemon).unwrap().unwrap().identity().unwrap(),
-        baseline
-    );
+    assert!(load(&fixture.daemon).unwrap().is_none());
     let writes = &fixture.daemon.writer();
     let committed = writes.completion_commits();
     let write = UserWrite::Assert {
@@ -429,10 +445,9 @@ fn completion_commit_wakes_rules_while_operation_clock_is_stopped() {
             .unwrap()
             .is_empty()
     );
-    assert_eq!(
-        load(&fixture.daemon).unwrap().unwrap().identity().unwrap(),
-        baseline,
-        "an unconfirmed annotation adoption changed the stored checkpoint"
+    assert!(
+        load(&fixture.daemon).unwrap().is_none(),
+        "an unconfirmed annotation must not create a checkpoint"
     );
     assert_eq!(fixture.daemon.config.requests.now().unix_ms(), FIXED);
 }
@@ -455,7 +470,7 @@ fn unavailable_dependencies_keep_the_annotation_pending() {
     let prior = load(&fixture.daemon)
         .unwrap()
         .map(|checkpoint| checkpoint.identity().unwrap());
-    let mut checkpoint = initial(&fixture.daemon, &context, Some(&attention)).unwrap();
+    let mut checkpoint = initial(&fixture.daemon, &context, &attention).unwrap();
     let calendar = DayCalendar::new(context.clock.day.clone());
     let now = context.clock.now.as_millisecond();
     let active = ActiveRule {
@@ -505,21 +520,19 @@ fn unavailable_dependencies_keep_the_annotation_pending() {
     );
     assert_eq!(checkpoint.evaluator.pending_count(), 1);
     checkpoint.rules = vec![active];
-    assert!(
-        persist(
-            &fixture.daemon,
-            &context,
-            prior,
-            checkpoint.clone(),
-            vec![],
-            vec![]
-        )
-        .unwrap()
-    );
+    persist(
+        &fixture.daemon,
+        &context,
+        prior,
+        checkpoint.clone(),
+        vec![],
+        vec![],
+    )
+    .unwrap();
     let before = checkpoint.identity().unwrap();
     at.fetch_add(2 * shared_signals::HOUR, Ordering::SeqCst);
     // An empty current-looking annotation read does not show a withdrawal or closure.
-    tick(&fixture.daemon, operation(&fixture.daemon).unwrap()).unwrap();
+    refresh_rules(&fixture.daemon, operation(&fixture.daemon).unwrap()).unwrap();
     assert_eq!(
         load(&fixture.daemon).unwrap().unwrap().identity().unwrap(),
         before
@@ -542,7 +555,7 @@ fn unavailable_dependencies_keep_the_annotation_pending() {
             },
         ))
         .unwrap();
-    tick(&fixture.daemon, operation(&fixture.daemon).unwrap()).unwrap();
+    refresh_rules(&fixture.daemon, operation(&fixture.daemon).unwrap()).unwrap();
     assert_eq!(
         load(&fixture.daemon).unwrap().unwrap().identity().unwrap(),
         before
@@ -587,29 +600,27 @@ fn signal_rules_report_when_they_last_fired() {
     drop(reader);
     let checkpoint = load(&fixture.daemon)
         .unwrap()
-        .unwrap_or_else(|| initial(&fixture.daemon, &context, Some(&attention)).unwrap());
+        .unwrap_or_else(|| initial(&fixture.daemon, &context, &attention).unwrap());
     let prior = load(&fixture.daemon)
         .unwrap()
         .map(|c| c.identity().unwrap());
     let delivery = |rule: &str, occurrence: &str, at: i64| {
         polylogue_store::fixture::notices::pending_delivery(rule, occurrence, at, true)
     };
-    assert!(
-        persist(
-            &fixture.daemon,
-            &context,
-            prior,
-            checkpoint,
-            vec![
-                delivery("waiting", "first", 5_000),
-                delivery("waiting", "second", 9_000),
-                delivery("waiting", "third", 7_000),
-                delivery("stalled", "only", 2_000),
-            ],
-            vec![],
-        )
-        .unwrap()
-    );
+    persist(
+        &fixture.daemon,
+        &context,
+        prior,
+        checkpoint,
+        vec![
+            delivery("waiting", "first", 5_000),
+            delivery("waiting", "second", 9_000),
+            delivery("waiting", "third", 7_000),
+            delivery("stalled", "only", 2_000),
+        ],
+        vec![],
+    )
+    .unwrap();
     let firings = fixture
         .daemon
         .reads

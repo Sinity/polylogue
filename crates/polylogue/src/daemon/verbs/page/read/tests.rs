@@ -30,7 +30,6 @@ fn authored_page_obeys_a_one_token_budget_and_resumes_the_slot() {
     ] {
         step(line("page:triage", verb).answer(daemon));
     }
-    test.wait_for_notice_checkpoint();
 
     // Evidence heading takes a page at one token. Its next page resumes
     // with the remainder, then eventually reaches the text in order.

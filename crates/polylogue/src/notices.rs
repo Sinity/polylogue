@@ -131,29 +131,27 @@ fn local_attention(
 fn initial(
     d: &Daemon,
     context: &polylogue_reading::operation::Context,
-    attention: Option<&LocalAttention>,
+    attention: &LocalAttention,
 ) -> Result<Checkpoint, String> {
     let calendar = DayCalendar::new(context.clock.day.clone());
-    let host = attention.map(|a| {
-        HostPolicy::new(
-            HostSettings {
-                product: "polylogue".into(),
-                quiet_hours: a.quiet,
-                away_command: d.config.notices.notifications.away_command.is_some(),
-                ..HostSettings::default()
-            },
-            InterruptBudget {
-                per_hour: a.budget,
-                handoffs: vec![],
-            },
-        )
-    });
+    let host = HostPolicy::new(
+        HostSettings {
+            product: "polylogue".into(),
+            quiet_hours: attention.quiet,
+            away_command: d.config.notices.notifications.away_command.is_some(),
+            ..HostSettings::default()
+        },
+        InterruptBudget {
+            per_hour: attention.budget,
+            handoffs: vec![],
+        },
+    );
     Ok(Checkpoint {
         owner: context.invocation().machine.clone(),
         evaluator: Evaluator::new(context.clock.now.as_millisecond(), vec![], &calendar)
             .map_err(|e| e.to_string())?,
         rules: vec![],
-        host,
+        host: Some(host),
         notifications: None,
     })
 }
@@ -178,10 +176,7 @@ fn load_or_initial(
         .map_err(|e| e.to_string())?;
     let checkpoint = match previous {
         Some(value) => value,
-        None => {
-            let attention = Some(local_attention(reader, context)?);
-            initial(d, context, attention.as_ref())?
-        }
+        None => initial(d, context, &local_attention(reader, context)?)?,
     };
     Ok((prior, checkpoint))
 }
@@ -192,8 +187,7 @@ fn load(d: &Daemon) -> polylogue_store::Result<Option<Checkpoint>> {
         .and_then(|r| r.notice_checkpoint(d.config.requests.machine()))
 }
 
-/// Whether the checkpoint write is confirmed, as opposed to queued. Effects and
-/// worker acknowledgments are released only after the request is readable.
+/// The delivery worker may acknowledge an effect only after its receipt commits.
 fn persist(
     d: &Daemon,
     context: &polylogue_reading::operation::Context,
@@ -201,7 +195,7 @@ fn persist(
     checkpoint: Checkpoint,
     pending_delivery: Vec<PendingDelivery>,
     events: Vec<Event>,
-) -> Result<bool, HeldNoticeBody> {
+) -> Result<(), HeldNoticeBody> {
     let writes = &d.writer();
     let commit = Commit {
         prior,
@@ -216,22 +210,20 @@ fn persist(
         .invocation()
         .request(id, UserWrite::NoticeCommit(Box::new(commit)));
     writes.archive().user(request)?;
-    Ok(true)
+    Ok(())
 }
 
-struct NoticeTick {
-    notices: Vec<shared_signals::notifications::Notice>,
-    next: Option<i64>,
-}
-
-fn tick(
+/// Report the held rules without making a new machine a checkpoint owner.
+/// The first real receipt initializes its state in the same commit.
+fn refresh_rules(
     d: &Daemon,
     context: Arc<polylogue_reading::operation::Context>,
-) -> Result<NoticeTick, HeldNoticeBody> {
-    let clock = &context.clock;
+) -> Result<(), HeldNoticeBody> {
     let reader = d.reads.reader()?;
-    let (prior, checkpoint) = load_or_initial(d, &reader, &context)?;
-    if clock.now.as_millisecond() < checkpoint.evaluator.now() {
+    let checkpoint = reader.notice_checkpoint(&context.invocation().machine)?;
+    if let Some(held) = &checkpoint
+        && context.clock.now.as_millisecond() < held.evaluator.now()
+    {
         return Err("clock precedes the stored evaluator checkpoint".into());
     }
     let annotations =
@@ -258,7 +250,7 @@ fn tick(
     }
     // A current-looking row set does not show the complete revision graph.
     // In particular, an empty read cannot authorize withdrawal of kept work.
-    for kept in &checkpoint.rules {
+    for kept in checkpoint.iter().flat_map(|c| &c.rules) {
         if !held_rules.iter().any(|row| row["id"] == kept.version.id) {
             held_rules.push(held_rule(&kept.version.id));
         }
@@ -266,20 +258,7 @@ fn tick(
     *d.notice_rules.locked() = json!({"rules":definitions,"unusable":unusable,"held":held_rules});
     // `status` reports the rules: a caller waiting on it looks again.
     d.status.changed();
-    drop(reader);
-    let bootstrap = prior.is_none();
-    if bootstrap {
-        // The empty bootstrap contains no asserted rule or inferred epoch.
-        // Existing checkpoints remain byte-for-byte unchanged while held.
-        let confirmed = persist(d, &context, None, checkpoint, vec![], vec![])?;
-        if !confirmed {
-            return Err("signal checkpoint is durably pending confirmation".into());
-        }
-    }
-    Ok(NoticeTick {
-        notices: vec![],
-        next: None,
-    })
+    Ok(())
 }
 
 /// Runs the signal worker until `stop`, a child of the archive's stop

@@ -13,7 +13,7 @@ async fn connect(d: &Daemon) -> Option<zbus::Connection> {
     builder.build().await.ok()
 }
 
-async fn persist_update(d: &Daemon, update: &NotificationUpdate) -> Result<bool, HeldNoticeBody> {
+fn persist_update(d: &Daemon, update: &NotificationUpdate) -> Result<(), HeldNoticeBody> {
     let context = d
         .resolve_operation_context(d.invocation(
             &polylogue_reading::operation::Context::worker_authorship("polylogue-notices"),
@@ -74,7 +74,7 @@ pub(super) async fn run(d: Arc<Daemon>, stop: CancellationToken) -> Result<(), H
             if stopped.load(std::sync::atomic::Ordering::Acquire) {
                 break;
             }
-            // A tick reads the rule set, the attention settings and its own
+            // Rule status reads the rule set and the stored
             // checkpoint, all authored records. A rule's query reads
             // content, but every rule is held until all its dependencies are confirmed
             // (`signals::definition`), so while none runs, a commit of content
@@ -142,12 +142,9 @@ async fn drive(
         };
         let deliverer = Deliverer::new(connection, d.config.notices.notification_config(), state);
         // The worker ends when the request channel closes; stopping drops it.
-        Some(tokio::spawn(signal_delivery::run(
-            deliverer, receiver, updates,
-        )))
+        tokio::spawn(signal_delivery::run(deliverer, receiver, updates))
     };
     let mut evaluate = true;
-    let mut due = d.config.requests.now().unix_ms();
     let mut failure = None;
     let mut worker_ended = false;
     loop {
@@ -158,11 +155,8 @@ async fn drive(
         // serve, the next commit (its install among them) evaluates again.
         if evaluate && d.archive.index_state().is_ok_and(|files| !files.serves()) {
             evaluate = false;
-            due = d.config.requests.now().unix_ms().saturating_add(30_000);
         }
         if evaluate {
-            let now = d.config.requests.now().unix_ms();
-            due = now.saturating_add(30_000);
             let authorship =
                 polylogue_reading::operation::Context::worker_authorship("polylogue-notices");
             if stop.is_cancelled() {
@@ -171,40 +165,22 @@ async fn drive(
             let context = d.resolve_operation_context(d.invocation(&authorship));
             match context
                 .map_err(HeldNoticeBody::from)
-                .and_then(|context| tick(d, context))
+                .and_then(|context| refresh_rules(d, context))
             {
-                Ok(tick) => {
-                    if let Some(next) = tick.next {
-                        due = due.min(next);
-                    }
-                    for notice in tick.notices {
-                        if requests
-                            .send(NotificationRequest::Deliver(Box::new(notice)))
-                            .is_err()
-                        {
-                            worker_ended = true;
-                            break;
-                        }
-                    }
-                }
+                Ok(()) => {}
                 Err(error) if error.during_stop(d) => break,
                 Err(error) => report(d, &error),
             }
-            if worker_ended {
-                break;
-            }
             evaluate = false;
         }
-        let wait = due.saturating_sub(d.config.requests.now().unix_ms()).max(1) as u64;
         tokio::select! {
-            update=returned.recv(),if worker.is_some()=>{
+            update=returned.recv()=>{
                 let Some(update) = update else {
                     worker_ended = true;
                     break;
                 };
-                match persist_update(d,&update).await {
-                    Ok(true)=>{let _=update.persisted.send(());}
-                    Ok(false)=>{failure=Some(HeldNoticeBody::from("notification receipt is pending confirmation"));break;}
+                match persist_update(d,&update) {
+                    Ok(())=>{let _=update.persisted.send(());}
                     Err(error) if error.during_stop(d)=>break,
                     Err(error)=>{failure=Some(error);break;}
                 }
@@ -218,7 +194,7 @@ async fn drive(
                 }
                 evaluate=true;
             }
-            _=tokio::time::sleep(std::time::Duration::from_millis(wait))=>{
+            _=tokio::time::sleep(std::time::Duration::from_secs(30))=>{
                 evaluate=true;
             }
             _=stop.cancelled()=>break,
@@ -226,9 +202,7 @@ async fn drive(
     }
     stop.cancel();
     drop(requests);
-    if let Some(worker) = worker
-        && let Err(error) = drain_worker(d, &mut returned, worker).await
-    {
+    if let Err(error) = drain_worker(d, &mut returned, worker).await {
         failure.get_or_insert(error);
     }
     if worker_ended {
@@ -250,14 +224,9 @@ async fn drain_worker(
 ) -> Result<(), HeldNoticeBody> {
     let mut failure = None;
     while let Some(update) = returned.recv().await {
-        match persist_update(d, &update).await {
-            Ok(true) => {
+        match persist_update(d, &update) {
+            Ok(()) => {
                 let _ = update.persisted.send(());
-            }
-            Ok(false) => {
-                failure.get_or_insert_with(|| {
-                    HeldNoticeBody::from("notification receipt is pending confirmation")
-                });
             }
             Err(error) if error.during_stop(d) => {}
             Err(error) => {

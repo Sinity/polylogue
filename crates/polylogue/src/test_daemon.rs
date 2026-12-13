@@ -255,7 +255,6 @@ fn start_deployed(
                 None => data["caught_up"] == true,
             }
     });
-    daemon.wait_for_notice_checkpoint();
     daemon
 }
 
@@ -300,24 +299,6 @@ impl TestDaemon {
                 None,
             );
         }
-    }
-
-    /// Waits until the notices worker's first evaluation has committed its
-    /// checkpoint to archive.db, and the daemon has caught up after it. That
-    /// commit is asynchronous to the parse, so without this a test's first
-    /// two calls could see different archive positions. The commit counts as
-    /// a status change, so the wait wakes for it.
-    pub(crate) fn wait_for_notice_checkpoint(&self) {
-        let machine = self.config.machine.clone();
-        self.wait_for(|_| {
-            self.daemon
-                .reads
-                .reader()
-                .unwrap()
-                .notice_checkpoint(&machine)
-                .unwrap()
-                .is_some()
-        });
     }
 
     /// Restarts the daemon over the same synthetic archive and home.

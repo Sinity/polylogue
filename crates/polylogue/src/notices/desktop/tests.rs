@@ -26,19 +26,17 @@ fn seed(d: &Daemon) -> Notice {
         .map(Checkpoint::identity)
         .transpose()
         .unwrap();
-    let checkpoint = previous.unwrap_or_else(|| initial(d, &context, Some(&attention)).unwrap());
+    let checkpoint = previous.unwrap_or_else(|| initial(d, &context, &attention).unwrap());
     // This fixture only records a pending delivery; no rule fired it.
-    assert!(
-        persist(
-            d,
-            &context,
-            prior,
-            checkpoint,
-            vec![pending_delivery],
-            vec![]
-        )
-        .unwrap()
-    );
+    persist(
+        d,
+        &context,
+        prior,
+        checkpoint,
+        vec![pending_delivery],
+        vec![],
+    )
+    .unwrap();
     notice
 }
 
