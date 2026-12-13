@@ -1,6 +1,6 @@
 //! Historical hook files share a session's summary work while their rows
-//! continue to arrive. Live changes and an explicit read still get current
-//! summaries (docs/measures.md, convergence).
+//! continue to arrive. Transcript reads see the committed rows immediately.
+//! Live changes and explicit summary requests can bypass the quiet window.
 use super::*;
 use crate::staging::PreparedBatch;
 use polylogue_model::read::{EntryKey, IndexEntry};
@@ -65,10 +65,12 @@ fn commit_hooks(w: &TestArchive, mut input: Batch) -> Batch {
     w.commit_source(input, &bytes).unwrap()
 }
 
-fn background(w: &TestArchive, input: Batch) {
+fn background(w: &TestArchive, input: Batch) -> String {
     let stored = commit_hooks(w, input);
+    let id = stored.input.id.clone();
     w.writer.send(stored).unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    id
 }
 
 fn write_summary(
@@ -107,17 +109,16 @@ fn waiting_since(w: &TestArchive) -> Option<i64> {
     .unwrap()
 }
 
-/// Put the scheduling clock at an exact boundary without sleeping. Only the
-/// paused worker's pending mark changes; the next input still goes through
-/// the real capture and index writers.
-fn set_waiting_since(w: &TestArchive, at: i64) {
+/// Place a pending mark at a deterministic settling boundary. Only the mark
+/// changes; the next input still goes through the capture and index writers.
+fn set_waiting_since(w: &TestArchive, session: &str, at: i64) {
     let index = Connection::open(w.archive.index_db()).unwrap();
     assert_eq!(
         index
             .execute(
                 "UPDATE summary_pending SET waiting_since = ?1
-                 WHERE session_pk = (SELECT pk FROM session WHERE id = 'claude-code:s')",
-                [at],
+                 WHERE session_pk = (SELECT pk FROM session WHERE id = ?2)",
+                params![at, session],
             )
             .unwrap(),
         1
@@ -130,7 +131,7 @@ fn entries(w: &TestArchive) -> Vec<IndexEntry> {
         .unwrap()
         .item_index(&sid("s"))
         .unwrap()
-        .expect("the summarized session")
+        .expect("the stored session")
         .entries
 }
 
@@ -162,7 +163,7 @@ fn historical_hook_files_share_a_summary_after_their_last_change() {
 
     for n in (0..HOOKS).rev() {
         if n + 1 < HOOKS {
-            set_waiting_since(&many, -1);
+            set_waiting_since(&many, "claude-code:s", -1);
         }
         background(&many, hooks(&format!("file-{n}"), [n]));
         assert!(
@@ -172,7 +173,7 @@ fn historical_hook_files_share_a_summary_after_their_last_change() {
         // The background worker leaves the session pending while that
         // write is still inside the settling window. A future boundary
         // makes this independent of how long the test machine takes.
-        set_waiting_since(&many, i64::MAX);
+        set_waiting_since(&many, "claude-code:s", i64::MAX);
         assert_eq!(summaries(&many, false), 0);
     }
     // A caller waiting for the result does not wait for the quiet window.
@@ -237,21 +238,60 @@ fn requested_summaries_and_live_hooks_do_not_wait_for_background_hooks() {
     opening(&w, 4);
     assert_eq!(summaries(&w, true), 2);
 
-    background(&w, hooks("old-hook", [0]));
+    let old = [background(&w, hooks("old-hook", [0]))];
     assert!(waiting_since(&w).is_some());
-    set_waiting_since(&w, i64::MAX);
+    set_waiting_since(&w, "claude-code:s", i64::MAX);
     assert_eq!(summaries(&w, false), 0);
+
+    let mut unrelated = hooks("unrelated-hook", [3]);
+    unrelated.parse[0].output.events[0].event.session = Some(sid("blocker"));
+    let unrelated = [background(&w, unrelated)];
+    set_waiting_since(&w, "claude-code:blocker", i64::MAX);
 
     let reads = ReadPool::open(&w.archive).unwrap();
     let read = reads.reader().unwrap();
-    assert!(read.item_index(&sid("s")).unwrap().is_some());
+    let layout = read.item_index(&sid("s")).unwrap().unwrap();
+    assert_eq!(
+        layout
+            .entries
+            .iter()
+            .map(|entry| entry.key.reference())
+            .collect::<Vec<_>>(),
+        [
+            "message:claude-code:m0",
+            "block:claude-code:m0#0",
+            "event:hook-0",
+            "message:claude-code:m1",
+            "block:claude-code:m1#0",
+            "message:claude-code:m2",
+            "block:claude-code:m2#0",
+            "message:claude-code:m3",
+            "block:claude-code:m3#0",
+        ]
+    );
     drop(read);
-    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    assert_eq!(sender.summaries_pending().unwrap(), 2);
     assert_counts(&w, 4, 1);
-    assert_eq!(sender.summaries_pending().unwrap(), 0);
+
+    let read = reads.reader().unwrap();
+    let live = read.live_state("claude-code:s", 1_100).unwrap().unwrap();
+    assert!(live.summary_pending);
+    assert_eq!(live.facts.last_at, None);
+    assert_eq!(read.summarize_import(&old).unwrap(), 1);
+    let live = read.live_state("claude-code:s", 1_100).unwrap().unwrap();
+    assert!(!live.summary_pending);
+    assert_eq!(live.facts.last_at, Some(1_005));
+    assert_eq!(
+        read.import_inputs_with_pending_summaries(&unrelated)
+            .unwrap(),
+        BTreeSet::from(unrelated)
+    );
+    assert_eq!(sender.summaries_pending().unwrap(), 1);
+    drop(read);
 
     background(&w, hooks("another-old-hook", [1]));
-    set_waiting_since(&w, i64::MAX);
+    assert!(waiting_since(&w).is_some());
+    set_waiting_since(&w, "claude-code:s", i64::MAX);
     let mut live = hooks("live-hook", [2]);
     live.input.route = Route::Recorded;
     w.store_reading(live, Some(&SOURCE_RECORD)).unwrap();
@@ -265,10 +305,18 @@ fn requested_summaries_and_live_hooks_do_not_wait_for_background_hooks() {
     assert_eq!(
         entries(&w)
             .iter()
-            .filter(|entry| matches!(entry.key, EntryKey::Event { .. }))
-            .count(),
-        3
+            .filter_map(|entry| match &entry.key {
+                EntryKey::Event { event } => Some(event.as_str()),
+                EntryKey::Message { .. } => None,
+            })
+            .collect::<Vec<_>>(),
+        ["hook-0", "hook-1", "hook-2"]
     );
+    let read = reads.reader().unwrap();
+    let live = read.live_state("claude-code:s", 1_100).unwrap().unwrap();
+    assert!(!live.summary_pending);
+    assert_eq!(live.facts.last_at, Some(1_025));
+    assert_eq!(sender.summaries_pending().unwrap(), 1);
     pause.release();
 }
 
@@ -288,7 +336,7 @@ fn an_event_only_live_chain_keeps_its_first_wait_until_its_last_part() {
     let change = first.change.clone();
     w.store_reading(first, None).unwrap();
     assert!(waiting_since(&w).is_some());
-    set_waiting_since(&w, -1);
+    set_waiting_since(&w, "claude-code:s", -1);
 
     for (from, through, at_end, event) in [(50, 75, false, 1), (75, 100, true, 2)] {
         let mut next = hooks("growing-hook", [event]);
@@ -402,7 +450,7 @@ fn background_hooks_do_not_restart_an_unfinished_live_sessions_wait() {
     first.parse[0].at_end = false;
     let stored = w.store_reading(first, Some(&SOURCE_RECORD)).unwrap();
     assert!(waiting_since(&w).is_some());
-    set_waiting_since(&w, -1);
+    set_waiting_since(&w, "claude-code:s", -1);
 
     background(&w, hooks("interleaved-background", [1]));
     assert_eq!(
@@ -500,7 +548,7 @@ fn a_finished_foreground_summary_releases_its_priority_for_background_hooks() {
         waiting_since(&w).is_some_and(|at| at >= 0),
         "a successful final summary releases foreground priority for the next pending cycle"
     );
-    set_waiting_since(&w, i64::MAX);
+    set_waiting_since(&w, "claude-code:s", i64::MAX);
     assert_eq!(summaries(&w, false), 0);
     assert_eq!(summaries(&w, true), 1);
     assert_counts(&w, 4, 3);
