@@ -6,7 +6,7 @@
 //! then shown in the session, its content-named messages, call IDs and
 //! events taking the session's ID in their names.
 use crate::Result;
-use polylogue_model::{Event, MessageId, SessionId};
+use polylogue_model::{MessageId, SessionId};
 use rusqlite::Connection;
 use std::collections::HashMap;
 
@@ -138,40 +138,29 @@ impl<'c> Identities<'c> {
         })
     }
 
-    /// An event as shown: in the session its stated session is shown as,
-    /// following the message as shown, and with the ID it has there when it
-    /// is named by its content. `id` is its stated ID.
-    pub(crate) fn event(&mut self, event: &Event, id: &str) -> Result<(Option<Event>, String)> {
-        let Some(session) = &event.session else {
-            return Ok((None, id.to_owned()));
-        };
-        let after = event.after.as_ref().map(ToString::to_string);
-        let Some((shown, after)) = self.moved_event(&session.to_string(), after.as_deref())? else {
-            return Ok((None, id.to_owned()));
-        };
-        let invalid = |e: polylogue_model::IdError| crate::StoreError::Invalid(e.to_string());
-        let mut moved = event.clone();
-        moved.session = Some(SessionId::parse(&shown).map_err(invalid)?);
-        moved.after = after
-            .map(|after| MessageId::parse(&after).map_err(invalid))
-            .transpose()?;
-        let id = if crate::encoding::event_content_id(event)? == id {
-            crate::encoding::event_content_id(&moved)?
-        } else {
-            id.to_owned()
-        };
-        Ok((Some(moved), id))
-    }
-
     /// The shown coordinates when either of an event's names changes.
     pub(super) fn moved_event(
         &mut self,
-        session: &str,
+        session: Option<&str>,
         after: Option<&str>,
-    ) -> Result<Option<(String, Option<String>)>> {
+    ) -> Result<Option<(SessionId, Option<MessageId>)>> {
+        let Some(session) = session else {
+            return Ok(None);
+        };
         let shown = self.session(session)?;
         let shown_after = after.map(|id| self.named_in(&shown, id)).transpose()?;
-        Ok((shown != session || shown_after.as_deref() != after).then_some((shown, shown_after)))
+        if shown == session && shown_after.as_deref() == after {
+            return Ok(None);
+        }
+        let invalid = |e: polylogue_model::IdError| crate::StoreError::Invalid(e.to_string());
+        Ok(Some((
+            SessionId::parse(&shown).map_err(invalid)?,
+            shown_after
+                .as_deref()
+                .map(MessageId::parse)
+                .transpose()
+                .map_err(invalid)?,
+        )))
     }
 }
 

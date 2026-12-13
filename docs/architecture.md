@@ -800,8 +800,13 @@ What a change costs:
 A message statement is keyed by input, chain, stated message and stated
 conversation. Two ChatGPT conversations can name the same node in one
 export and both statements survive. An event statement is keyed by input,
-chain and stated event. The displayed row selects one statement. The
-session, position and names shown can differ from those the source stated.
+chain and stated event. When a session or message alias changes the
+content-derived event ID, the statement also records the name it is shown
+under. Election and source tracing use the same index over displayed names.
+A statement retains that membership even when a different session supplies
+the winner. Moving a statement reopens both names for election.
+The displayed row selects one statement. Its session, position and names
+can differ from those the source stated.
 The message's selected statement and the sources of fields supplied by
 other statements must all belong to that message when the transaction
 commits. Reassigning the display leaves the original evidence in place.
