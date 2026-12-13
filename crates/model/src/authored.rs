@@ -54,12 +54,12 @@ pub struct AuthoredEffect {
     /// The line owner's exact accepted child receipts. Only a ResolveLine
     /// carries these portable associations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub line_receipts: Option<LineReceipts>,
+    pub line_receipts: Option<LineStepDigests>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct LineReceipts {
+pub struct LineStepDigests {
     /// Digests of complete prepared requests by one-based step ordinal.
     pub steps: BTreeMap<u32, BlobHash>,
 }

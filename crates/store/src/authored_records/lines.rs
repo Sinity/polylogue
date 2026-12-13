@@ -1,8 +1,8 @@
-//! The authored writer owns a line's accepted child receipts. Restored
+//! The authored writer owns a line's accepted child results. Restored
 //! records establish this relation only through the recorded exact digest.
 use super::{PreparedRequest, stored_request};
 use crate::{ConnExt as _, Result, StoreError};
-use polylogue_model::authored::{LineReceipts, LineStep};
+use polylogue_model::authored::{LineStep, LineStepDigests};
 use polylogue_model::{
     BlobHash,
     authorship::Authorship,
@@ -226,12 +226,12 @@ pub(super) fn portable(conn: &Connection, mut receipt: PreparedRequest) -> Resul
             let digest = BlobHash(crate::row::decode_hash(1, digest)?);
             steps.insert(ordinal, digest);
         }
-        receipt.effect.line_receipts = Some(LineReceipts { steps });
+        receipt.effect.line_receipts = Some(LineStepDigests { steps });
     }
     Ok(receipt)
 }
 
-/// New seals on an otherwise identical portable line extend its receipts.
+/// New seals on an otherwise identical portable line extend its results.
 /// Once recorded, a step's digest cannot be changed by another copy.
 pub(super) fn extends(known: &PreparedRequest, incoming: &PreparedRequest) -> Result<bool> {
     if known == incoming {
@@ -270,7 +270,7 @@ pub(super) fn extends(known: &PreparedRequest, incoming: &PreparedRequest) -> Re
         .any(|ordinal| !previous.steps.contains_key(ordinal)))
 }
 
-pub(super) fn restore(conn: &Connection, line: &str, receipts: &LineReceipts) -> Result<()> {
+pub(super) fn restore(conn: &Connection, line: &str, receipts: &LineStepDigests) -> Result<()> {
     if continues_here(conn, line)? == Some(true) {
         return Err(StoreError::Conflict(line.into()));
     }

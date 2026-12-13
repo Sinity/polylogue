@@ -21,10 +21,11 @@ every unimplemented design as a prerequisite or every discovery as a task.
   interruption. Do not add repair or reconciliation subsystems.
   `docs/archive.md` owns the actual storage contract. Existing file and
   transaction boundaries may be reconsidered on evidence, not by fiat.
-- Keep semantic rules and authority independent of physical execution.
-  Incremental updates and bulk construction use the same retained facts
-  and deterministic composition rules, with one native publication fence.
-  Prove the affected dependencies before reusing derived results.
+- Keep the rules for what a result means separate from how it is computed.
+  Incremental updates and building from empty read the same stored facts,
+  apply the same deterministic composition rules and make results visible
+  through the same publication lock. Reuse a derived result only after
+  showing that nothing it depends on changed.
 - Sessions and lineage use recorded relationships; compactions are context
   boundaries. Authorship follows actual source/channel evidence, not an
   arbitrary caller field. Keep missing, unknown, unavailable and encrypted
@@ -37,7 +38,7 @@ every unimplemented design as a prerequisite or every discovery as a task.
   CLI, MCP, HTTP and web. Keep policy and physical execution separate.
   Unsupported operations are typed refusals; unknown cost/time is not zero.
 - `crates/model` has domain types, `sources` format readers, `store` owns
-  SQLite and durable/derived rows, `query` compiles plans, `reading` assembles
+  SQLite and the archive and index rows, `query` compiles plans, `reading` assembles
   readings, `render` presents replies, `engine` captures and catches up,
   `polylogue` serves clients. `testkit`, `clients/python`, `extension`,
   `xtask` and `nix` own tests, clients and development/deployment. Read the
@@ -76,12 +77,13 @@ Measure performance on comparable inputs, cache state and resource limits;
 use `cargo xtask bench pair` when applicable. Report useful time, CPU, memory
 and write-volume evidence rather than benchmark-specific fast paths.
 
-Before releasing a change that can invalidate a large part of an installed
-archive or index, qualify ordinary convergence on a representative stored
-cut. Compare the actual release upgrade with fresh index construction, check
-the outputs and useful reads, and use the [documented budgets](docs/architecture.md#targets).
-Keep the release held if this workload misses acceptance. See
-[benchmarks](docs/testing.md#convergence-release-acceptance).
+Before releasing a change that makes a large part of an installed index
+(or archive) be computed again, measure it on a copy of a representative
+real archive: time the actual upgrade from the previous release and a
+fresh index build, check the results and the common reads, and compare with
+the [documented targets](docs/architecture.md#targets). Keep the release
+held while it misses them. See
+[release measurement](docs/testing.md#convergence-release-acceptance).
 
 ## Development and delivery
 
@@ -114,20 +116,21 @@ reproducing hosted failures, not a default repetition of hosted checks.
 
 The task is done when the requested behavior actually works at the relevant
 scope, not when a patch or sample succeeds. Runtime work includes activation,
-normal-client qualification and finishing the data operation. For recovery
-and migration, compare the finite source population, admit all relevant
-recoverable originals and revisions, authored data and paid outputs, verify
-actual readback and independent backup, then retire redundant copies and
-superseded rollback material. Keep genuinely unique/unavailable evidence
-explicit; no indefinite "custody later" for avoidable gaps. Local caught-up
-does not mean provider completeness. Do not repeat an established expensive
+checking the result through the normal clients and finishing the data operation. For recovery
+and migration, list the whole set of sources, import every recoverable
+original and revision, authored record and paid output, check that they
+read back correctly and are in an independent backup, then delete the
+redundant copies and old rollback material. Name any evidence that is
+genuinely unique or unavailable; do not leave avoidable gaps "to keep for
+later". An index that has caught up locally does not mean the provider's
+history is complete. Do not repeat an established expensive
 operation just to satisfy paperwork.
 
 ## Privacy, shared crates and cloud
 
 Public source, fixtures, commits, PRs and docs contain no private captures,
 credentials, real databases or private analyses. Use neutral synthetic
-fixtures. Private real-data qualification reports evidence and figures
+fixtures. Private measurements on real data report evidence and figures
 without publishing content. Inspection is read-only; implementation includes
 routine delivery and deployment, within the requested scope. Operator
 decisions govern privacy, spending, publication audience and product intent.

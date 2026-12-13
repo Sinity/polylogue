@@ -213,7 +213,7 @@ fn read_again(first_time: i64, again: i64, expected: [&str; 4]) {
         )
     });
     let group = w
-        .admit_readings(readings)
+        .commit_readings(readings)
         .unwrap()
         .into_iter()
         .map(|(_, batch)| PreparedBatch::new(batch, vec![]))

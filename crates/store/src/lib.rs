@@ -88,7 +88,7 @@ pub mod timing;
 pub mod tool_databases;
 mod unit;
 pub(crate) mod user_state;
-pub use user_state::StepReceipt;
+pub use user_state::StepResult;
 pub mod user_writes;
 pub mod vectors;
 pub mod verify;
@@ -102,7 +102,7 @@ pub use context::{
     DeliveryRow, Neighbour, OpenItems, Passage, Prompt, SessionSummary, StartedSession,
 };
 pub use read::{
-    CaptureFault, CaptureFaultCategory, CapturedSession, ChainCensus, ConnectionClass,
+    CaptureFault, CaptureFaultCategory, CapturedSession, ChainCounts, ConnectionClass,
     ImportedInput, KnownInput, LatestChain, OrderKey, Page, ParserContract, PendingChain, ReadPool,
     Reader, SqlValue, Status, scope::ReadScopeToken,
 };

@@ -282,25 +282,15 @@ impl Drop for ActivityGuard {
 
 /// Records that the current thread is doing `what`.
 pub fn doing(what: &'static str) -> ActivityGuard {
-    begin(what, None, None)
+    begin(what, None)
 }
 
 /// Records that the current thread is doing `what` to or for `subject`.
 pub fn doing_on(what: &'static str, subject: impl Into<Cow<'static, str>>) -> ActivityGuard {
-    begin(what, Some(subject.into()), None)
+    begin(what, Some(subject.into()))
 }
 
-/// Records that the current thread is doing `what`, which began at `since`
-/// (a step that continues across several of the thread's turns).
-pub fn doing_since(what: &'static str, since: Instant) -> ActivityGuard {
-    begin(what, None, Some(since))
-}
-
-fn begin(
-    what: &'static str,
-    subject: Option<Cow<'static, str>>,
-    since: Option<Instant>,
-) -> ActivityGuard {
+fn begin(what: &'static str, subject: Option<Cow<'static, str>>) -> ActivityGuard {
     let record = RECORD.with(Arc::clone);
     let id = {
         let mut state = record.state.locked();
@@ -312,7 +302,7 @@ fn begin(
             id,
             what,
             subject,
-            since: since.unwrap_or(now),
+            since: now,
         });
         id
     };
@@ -396,27 +386,6 @@ pub fn threads(statements_over: Duration) -> Vec<Thread> {
         .collect();
     threads.sort_by(|a, b| a.name.cmp(&b.name));
     threads
-}
-
-/// Seconds the threads named `name` have spent on what they are doing now,
-/// each from the start of its outermost entry.
-pub(crate) fn busy_seconds(name: &str) -> f64 {
-    let records: Vec<Arc<Record>> = THREADS
-        .locked()
-        .iter()
-        .filter_map(Weak::upgrade)
-        .filter(|record| record.name == name)
-        .collect();
-    records
-        .iter()
-        .filter_map(|record| {
-            let state = record.state.locked();
-            state
-                .doing
-                .first()
-                .map(|entry| entry.since.elapsed().as_secs_f64())
-        })
-        .sum()
 }
 
 fn single_spaced(sql: &str) -> String {

@@ -148,7 +148,7 @@ fn a_replaced_parent_stops_supporting_other_messages_before_recomposition() {
         )
     };
     // Both raw parents render as s~t2. Their source credit must come from
-    // the export, whose parent alone has a retained ancestor in this cut.
+    // the export, whose parent alone has a ancestor in this cut.
     assert_eq!(
         parent_route(&reference),
         [json!({
@@ -833,7 +833,7 @@ fn two_revisions_followed_together_reorder_the_chains_below_the_newest() {
         .w
         .writer
         .archive()
-        .admit_group(vec![saved_back(0), saved_back(2)])
+        .commit_group(vec![saved_back(0), saved_back(2)])
         .unwrap()
         .outcome;
     assert!(results.iter().all(Result::is_ok), "{results:?}");
@@ -1824,7 +1824,7 @@ fn fifty_chains(w: &TestArchive) -> Vec<Batch> {
         (four_messages(&input, "first reading"), file)
     });
     let mut replacements = Vec::new();
-    for (stored, original) in w.admit_readings(readings).unwrap() {
+    for (stored, original) in w.commit_readings(readings).unwrap() {
         w.writer.send(original).unwrap();
         replacements.push(four_messages(&stored.input, "as parsed again").into_parsed(&stored));
     }
@@ -1832,7 +1832,7 @@ fn fifty_chains(w: &TestArchive) -> Vec<Batch> {
     replacements
 }
 
-/// Sharing a session alone creates no dependency between disjoint claims.
+/// Sharing a session alone creates no dependency between disjoint statements.
 #[test]
 fn fifty_disjoint_replacements_reduce_only_the_changed_messages() {
     use crate::fault::{self, Action};
@@ -1858,7 +1858,7 @@ fn fifty_disjoint_replacements_reduce_only_the_changed_messages() {
         .unwrap();
 
     // Keep the queue closed to the consumer until all fifty replacements
-    // are adjacent. The last unit stops after admission, before publication.
+    // are adjacent. The last unit stops after commit, before publication.
     let mut gate = w
         .commit_source(batch("gate", Route::Live, 0, vec![], &[]), &SOURCE_RECORD)
         .unwrap();
@@ -1888,9 +1888,9 @@ fn fifty_disjoint_replacements_reduce_only_the_changed_messages() {
     }
     open.send(()).unwrap();
     fault::wait_held();
-    let admitted = record();
-    assert_eq!(admitted.messages - before.messages, 0);
-    assert_eq!(admitted.composed_messages, before.composed_messages);
+    let accepted = record();
+    assert_eq!(accepted.messages - before.messages, 0);
+    assert_eq!(accepted.composed_messages, before.composed_messages);
     assert!(
         replies
             .iter()
@@ -1906,7 +1906,7 @@ fn fifty_disjoint_replacements_reduce_only_the_changed_messages() {
     }
     fault::clear();
     let published = record();
-    assert_eq!(published.batches - admitted.batches, 1);
+    assert_eq!(published.batches - accepted.batches, 1);
     assert_eq!(
         published.sessions_composed_whole,
         before.sessions_composed_whole
@@ -1953,7 +1953,7 @@ fn adjacent_replacements_publish_together_and_compose_the_shared_session_once() 
         let head = w.head(input).unwrap();
         let mut batch = four_messages(input, content);
         // A change of session kind affects the precedence of every
-        // claim from this chain. Exercise genuine deferred work, even
+        // statement from this chain. Exercise genuine deferred work, even
         // in the batch that loses its outer commit.
         if input != "gate" {
             batch.parse[0].output.sessions[0].kind = SessionKind::Compaction;
@@ -2188,7 +2188,7 @@ fn correcting_an_exports_activity_reselects_its_unchanged_competing_claims() {
         );
     };
     check(&w, "second");
-    for (version, activity, winner) in [
+    for (version, activity, selected) in [
         ("synthetic=2", Some(300), "first"),
         ("synthetic=3", None, "second"),
     ] {
@@ -2207,11 +2207,11 @@ fn correcting_an_exports_activity_reselects_its_unchanged_competing_claims() {
         fresh
             .store_reading(first, Some(&bytes("first", 0)))
             .unwrap();
-        check(&fresh, winner);
-        check(&w, winner);
+        check(&fresh, selected);
+        check(&w, selected);
     }
     // Both prefixes match their stored seals. Rereading just the first
-    // one must already change the winner, before its rival is replayed.
+    // one must already change the selected statement, before its rival is replayed.
     assert_eq!(
         w.writer.again(Again::Origin("claude-code".into())).unwrap(),
         2

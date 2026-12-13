@@ -74,7 +74,7 @@ impl EventStatement {
     }
 }
 
-/// A retained statement and the projection that currently selects it.
+/// A statement and the projection that currently selects it.
 struct StoredEvent {
     pk: i64,
     source: EventStatement,
@@ -105,7 +105,7 @@ const PROJECTIONS: &str = "SELECT pk,id,statement_pk,session_pk,position,
     after_message_id,session_order,kind,at,at_until,at_precision FROM event
     WHERE pk IN (SELECT value FROM json_each(?1))";
 
-// Neither provenance JSON nor the source format participates in election.
+// Neither provenance JSON nor the source format participates in selection.
 const CANDIDATES: &str = "SELECT p.pk,p.event_id,p.input_pk,p.chain,i.id,p.route,p.hash,
     p.session_id,p.after_message_id,p.position,p.source_start,p.kind,p.at,
     p.content_group,p.content_start,p.content_length,p.data_length,p.shown_as
@@ -132,8 +132,6 @@ fn each(
     let mut query = conn.prepare_cached(&format!("{STATEMENT} WHERE {filter}"))?;
     let mut rows = query.query(params)?;
     while let Some(r) = rows.next()? {
-        #[cfg(test)]
-        crate::writer::record::EVENT_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         visit(StoredEvent {
             pk: r.get(0)?,
             source: EventStatement {
@@ -206,7 +204,7 @@ struct ShownEvent {
     precision: Option<String>,
 }
 
-/// A vote and the coordinates needed to project it if it wins.
+/// A statement and the coordinates needed to project it if it wins.
 struct Candidate {
     pk: i64,
     id: String,
@@ -461,7 +459,7 @@ fn touch(statement: &EventStatement, alias: Option<&str>, touched: &mut ChangedN
     touched.sessions.extend(statement.session.iter().cloned());
 }
 
-/// Retain source claims. Placement reads the final message anchors.
+/// Retain source statements. Placement reads the final message anchors.
 pub(in crate::writer) fn write(
     tx: &Connection,
     chain: &parses::Chain<'_>,
@@ -649,7 +647,7 @@ pub(in crate::writer) fn withdraw_unrestated(
 }
 
 impl CompositionWork<'_, '_> {
-    /// Resolve membership against the final aliases before any election.
+    /// Resolve membership against the final aliases before any selection.
     /// Each page retains both destinations when a statement moves.
     fn resolve_event_names(
         &mut self,
@@ -725,7 +723,7 @@ impl CompositionWork<'_, '_> {
                 self.resolve_event_names(WRITTEN_NAMES, [serde_json::to_string(page)?], touched)?;
             }
         }
-        // A winner can move to a different supplier's session.
+        // A selected statement can move to a different supplier's session.
         let mut ids = touched.events.iter().peekable();
         while ids.peek().is_some() {
             let page: Vec<_> = ids.by_ref().take(page_size()).collect();
@@ -784,8 +782,6 @@ impl CompositionWork<'_, '_> {
         let mut query = tx.prepare_cached(CANDIDATES)?;
         let mut rows = query.query([serde_json::to_string(page)?])?;
         while let Some(r) = rows.next()? {
-            #[cfg(test)]
-            crate::writer::record::EVENT_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let pk = r.get(0)?;
             let id: String = r.get(1)?;
             let alias: Option<String> = r.get(17)?;
@@ -821,7 +817,7 @@ impl CompositionWork<'_, '_> {
     }
 
     /// Select from the newest chain stating this event for each input.
-    /// Stated ID orders equal votes of one input on the same chain.
+    /// Stated ID orders equal statements of one input on the same chain.
     fn compose_event(
         &mut self,
         id: &str,
@@ -831,7 +827,7 @@ impl CompositionWork<'_, '_> {
         let tx = self.tx();
         self.facts
             .keep_newest_chains(tx, &mut candidates, |r| (r.input_pk, r.chain))?;
-        let winner = candidates
+        let selected = candidates
             .iter()
             .min_by_key(|r| {
                 (
@@ -842,19 +838,20 @@ impl CompositionWork<'_, '_> {
             })
             .expect("at least one retained statement");
         let time = match row {
-            _ if winner.at.is_none() => (None, None, None),
+            _ if selected.at.is_none() => (None, None, None),
             Some(row)
-                if row.statement_pk == winner.pk && !self.context.changes.event_touched(row.pk) =>
+                if row.statement_pk == selected.pk
+                    && !self.context.changes.event_touched(row.pk) =>
             {
                 (row.at, row.until, row.precision.as_deref())
             }
             _ => {
-                let event: Event = self.reader.json(tx, winner.piece.body())?;
+                let event: Event = self.reader.json(tx, selected.piece.body())?;
                 let time = crate::encoding::TimeColumns::of(event.at, event.time_accuracy());
                 (time.at, time.until, time.precision_name())
             }
         };
-        self.show_event(row, id, winner, time)
+        self.show_event(row, id, selected, time)
     }
 }
 
@@ -871,7 +868,7 @@ pub(crate) struct EventParse {
     pub fields: Vec<u8>,
 }
 
-/// The retained statements of a displayed event, including statements
+/// The statements of a displayed event, including statements
 /// whose stated IDs take the displayed ID through alias resolution.
 pub(crate) fn event_parses(conn: &Connection, event_pk: i64) -> Result<Vec<EventParse>> {
     let id: String = conn

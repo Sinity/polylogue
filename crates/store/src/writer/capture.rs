@@ -1,5 +1,5 @@
 //! The index accepts interpretations of already committed chains.
-//! Source receipts and queueing belong to the archive writer.
+//! Source results and queueing belong to the archive writer.
 use super::*;
 use crate::staging::PreparedBytes;
 #[cfg(any(test, feature = "fixture"))]
@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 #[cfg(any(test, feature = "fixture"))]
 mod fixtures;
 #[cfg(test)]
-use fixtures::read_replay_receipts;
+use fixtures::read_replay_results;
 #[cfg(any(test, feature = "fixture"))]
 pub(super) use fixtures::stored_answer;
 
@@ -73,7 +73,7 @@ pub(super) enum Reply {
     /// Nobody: a failure is reported at the next flush.
     #[cfg(any(test, feature = "fixture"))]
     Nobody,
-    /// One group of parser callbacks, admitted as a single unit.
+    /// One group of parser callbacks, accepted as a single unit.
     Parse {
         checkpoint: ParseCheckpoint,
         reply: SyncSender<Result<ParseCheckpoint>>,
@@ -113,7 +113,7 @@ impl WriterSender {
     }
 
     /// These bytes already belong to the archive. Only attachments
-    /// decoded by this parse need admission before its index unit.
+    /// decoded by this parse need commit before its index unit.
     pub fn enqueue_parse(
         &self,
         batch: Batch,
@@ -153,7 +153,7 @@ pub enum Waits {
     /// batch commits once the writer has taken everything that was waiting.
     Sender,
     /// Nobody (catch-up): they commit with the batch, and the group is
-    /// answered after admission. Catch-up tracks publication on its receipt.
+    /// answered after commit. Catch-up tracks publication on its result.
     Nobody,
 }
 
@@ -349,12 +349,12 @@ pub(crate) fn take_in_revisions(tx: &Connection, after: u64, through: u64) -> Re
 }
 
 impl WriterSender {
-    /// Replaces the stored file census with `counts` ([`crate::run_state`]):
+    /// Replaces the stored file counts with `counts` ([`crate::run_state`]):
     /// replies use it, marked as from the previous run, after a start until
-    /// the first new census is in. Sent without waiting; a failure is logged.
+    /// the first new counts is in. Sent without waiting; a failure is logged.
     pub fn record_file_census(&self, counts: crate::read::FileCounts) {
-        if self.index.send(IndexWriterMessage::Census(counts)).is_err() {
-            crate::log!(warning, "writer: file census: the writer has stopped");
+        if self.index.send(IndexWriterMessage::Counts(counts)).is_err() {
+            crate::log!(warning, "writer: file counts: the writer has stopped");
         }
     }
 

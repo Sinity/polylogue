@@ -22,7 +22,7 @@ pub enum RequestAttribution {
     },
     Conflict {
         request_ref: Option<String>,
-        witnesses: [String; 2],
+        conflicting: [String; 2],
     },
     ConflictingParts([String; 2]),
     Recorded(Box<RecordedRequest>),
@@ -201,8 +201,8 @@ impl Reader<'_> {
         let (request_ref, at) = match self.request_membership(&original, selected_part, block)? {
             Membership::Known { request, at } => (request, at),
             Membership::Unavailable => return Ok(RequestAttribution::OriginalUnavailable),
-            Membership::Conflict(witnesses) => {
-                return Ok(RequestAttribution::ConflictingParts(witnesses));
+            Membership::Conflict(conflicting) => {
+                return Ok(RequestAttribution::ConflictingParts(conflicting));
             }
         };
         let (lookup, attribution) = match (request_ref.as_deref(), at) {
@@ -214,10 +214,10 @@ impl Reader<'_> {
             Selection::Missing => {
                 return Ok(request_ref.map_or(NotRecorded, |request_ref| Missing { request_ref }));
             }
-            Selection::Conflict(witnesses) => {
+            Selection::Conflict(conflicting) => {
                 return Ok(Conflict {
                     request_ref,
-                    witnesses,
+                    conflicting,
                 });
             }
             Selection::Found(event) => self.request_record(&event)?,
@@ -226,7 +226,7 @@ impl Reader<'_> {
             Some(hash) => {
                 match self.select_request_record(original.session_pk, Lookup::Shape(hash))? {
                     Selection::Missing => ShapeEvidence::Missing,
-                    Selection::Conflict(witnesses) => ShapeEvidence::Conflict(witnesses),
+                    Selection::Conflict(conflicting) => ShapeEvidence::Conflict(conflicting),
                     Selection::Found(event) => {
                         ShapeEvidence::Recorded(Box::new(self.request_record(&event)?))
                     }

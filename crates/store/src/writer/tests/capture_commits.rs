@@ -41,7 +41,7 @@ fn queued_originals_share_one_commit_through_the_next_live_change() {
             .unwrap()
     };
     // Pause after the first turn is sealed. The next four requests are
-    // waiting for admission before the writer chooses its next turn.
+    // waiting for commit before the writer chooses its next turn.
     fault::arm("capture.between_put_and_commit", "", Action::Hold, 0, 1);
     let release = fault::ReleaseOnDrop;
     let first = store("first", false);
@@ -72,7 +72,7 @@ fn a_single_original_commits_without_a_later_submission() {
     let w = test_archive();
     let sender = w.writer.sender();
     for input in ["one", "two"] {
-        let receipt = sender.archive().admit_group(group(&w, input)).unwrap();
+        let receipt = sender.archive().commit_group(group(&w, input)).unwrap();
         assert_eq!(receipt.outcome[0].as_ref().unwrap().input, input);
     }
     let commits = commits(&w);

@@ -1,5 +1,5 @@
-//! How retained statements determine shown values and field provenance.
-//! A caller supplies the retained claims and looks up supporting facts on
+//! How stored statements determine shown values and field provenance.
+//! A caller supplies the stored statements and looks up supporting facts on
 //! demand, from the same input cut. The rules do not depend on how the
 //! claims were stored or when the result is written.
 use crate::{

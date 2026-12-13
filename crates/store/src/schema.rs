@@ -114,7 +114,7 @@ UPDATE delivery SET execution = 'live';",
 ALTER TABLE delivery ADD COLUMN control TEXT;
 ALTER TABLE delivery_event ADD COLUMN channel TEXT;
 ALTER TABLE delivery_event ADD COLUMN reason TEXT;",
-        // New line requests require an owner receipt from acceptance.
+        // New line requests require an owner result from acceptance.
         // Each bound step is committed with its concrete authored effect.
         "CREATE TABLE line_receipt_owner (
   line TEXT PRIMARY KEY REFERENCES request(id),

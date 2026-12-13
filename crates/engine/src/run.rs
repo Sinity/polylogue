@@ -259,6 +259,7 @@ impl Engine {
     }
 
     /// Steps until `ended` holds or `deadline` comes, with no inbox.
+    #[cfg(any(test, feature = "fixture"))]
     pub(crate) fn drive(
         &mut self,
         report: &mut Report,
@@ -350,6 +351,7 @@ impl Engine {
     /// and waits for summaries and search: the loop run until it is idle,
     /// for a caller with no loop running (tests, tools). Returns what was
     /// done.
+    #[cfg(any(test, feature = "fixture"))]
     pub fn run_until_idle(&mut self) -> Result<Report, EngineError> {
         let watching = self.config.captures && self.capture.watcher.is_none();
         if watching {
@@ -420,7 +422,7 @@ impl Engine {
         }
     }
 
-    /// Reconstruct derived state on a copy. No command producers, acquisition
+    /// Reconstruct derived state on a copy. No command producers, capture
     /// or interrupted authored imports may advance its recorded histories.
     pub fn prepare_index(mut self) -> Result<RunSummary, EngineError> {
         self.config.captures = false;
@@ -742,7 +744,7 @@ impl Engine {
                 let outcome = parent
                     .as_ref()
                     .map_or(Ok(()), |parent| parent.check())
-                    .and_then(|()| self.admit_assistant(*frame, author));
+                    .and_then(|()| self.store_assistant(*frame, author));
                 let _ = reply.send(outcome);
                 true
             }

@@ -45,7 +45,7 @@ fn completed_walks_replace_all_roots_regardless_of_source_time() {
     );
 }
 
-/// A census read back is the previous run's: its counts as stored, without
+/// A count read back is the previous run's: its counts as stored, without
 /// the bytes measured then, and marked so; none stored reads as empty and
 /// not from a previous run.
 #[test]
@@ -53,7 +53,7 @@ fn a_stored_census_reads_back_as_the_previous_runs() {
     use crate::read::{FileCount, FileState};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("run-state.json");
-    assert_eq!(stored_census(&path).unwrap(), FileCounts::default());
+    assert_eq!(stored_counts(&path).unwrap(), FileCounts::default());
     let state = FileState::ALL[0];
     let counts = FileCounts {
         counts: vec![FileCount {
@@ -64,9 +64,9 @@ fn a_stored_census_reads_back_as_the_previous_runs() {
         }],
         from_previous_run: false,
     };
-    record_census(&path, &counts).unwrap();
+    record_counts(&path, &counts).unwrap();
     assert_eq!(
-        stored_census(&path).unwrap(),
+        stored_counts(&path).unwrap(),
         FileCounts {
             counts: vec![FileCount {
                 origin: "claude-code".into(),
@@ -86,9 +86,9 @@ fn a_damaged_run_state_reads_as_empty_and_the_next_write_replaces_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("run-state.json");
     std::fs::write(&path, b"{not json").unwrap();
-    assert_eq!(stored_census(&path).unwrap(), FileCounts::default());
+    assert_eq!(stored_counts(&path).unwrap(), FileCounts::default());
     assert!(walks(&path).unwrap().is_empty());
-    record_census(&path, &FileCounts::default()).unwrap();
-    assert_eq!(stored_census(&path).unwrap(), FileCounts::default());
+    record_counts(&path, &FileCounts::default()).unwrap();
+    assert_eq!(stored_counts(&path).unwrap(), FileCounts::default());
     assert!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).is_ok());
 }

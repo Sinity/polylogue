@@ -50,7 +50,7 @@ pub(crate) struct LoweringContext<'l> {
     /// conditions may rank by no other.
     pub similar: Option<&'l str>,
     /// A top-level alternate or language condition of a messages selection
-    /// admits these alternate texts (all languages when empty) to its
+    /// accepts these alternate texts (all languages when empty) to its
     /// prose searches.
     pub alternates: Option<&'l [String]>,
 }

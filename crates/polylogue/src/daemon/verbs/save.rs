@@ -23,7 +23,7 @@ impl Verb for Save {
             .ok_or_else(|| Failure::internal("Save has no accepted line"))?;
         if let Some(receipt) = accepted.receipt(&call.reader()?, call)? {
             if !receipt.bound {
-                // An old Save receipt does not establish the accepted retained rows
+                // An old Save record does not establish the accepted saved rows
                 // and values. Its frozen result remains readable through its own ID.
                 return Err(super::annotate::unproved_receipt(call));
             }

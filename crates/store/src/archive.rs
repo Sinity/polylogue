@@ -94,7 +94,7 @@ impl MemoryBudget {
     }
     /// The index writer's page cache: a quarter, so the pages of the indexes
     /// keyed at random (message and text IDs) stay resident while the index
-    /// grows (layout/WRITE-PATH.md 2.8).
+    /// grows.
     pub fn writer_cache_mib(self) -> i64 {
         ((self.total / 4) >> 20).max(1) as i64
     }

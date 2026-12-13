@@ -1,4 +1,4 @@
-//! The census must agree with its earlier SQL definition while its work
+//! The counts must agree with its earlier SQL definition while its work
 //! follows stored rows and selected inputs, not temporary archive-wide sorts.
 use super::*;
 use crate::fixture::writer::{SourceStep, WriterArchive, seen};
@@ -25,14 +25,14 @@ fn expected(origin: &str) -> ParserContract {
     }
 }
 
-fn census(
+fn counts(
     reader: &Reader<'_>,
     contracts: &[ParserContract],
     selected: Option<&[String]>,
 ) -> Vec<Count> {
     let mut counts = Vec::new();
     reader
-        .visit_census(contracts, selected, |input, origin, contribution| {
+        .visit_counts(contracts, selected, |input, origin, contribution| {
             counts.push(count(input, origin, contribution));
         })
         .unwrap();
@@ -109,7 +109,7 @@ JOIN formats f ON f.input = c.input
 LEFT JOIN input_key ir ON ir.id = c.input
 LEFT JOIN parse_state p ON p.input_pk = ir.pk AND p.chain = c.chain";
 
-fn previous_census(
+fn previous_counts(
     reader: &Reader<'_>,
     contracts: &[ParserContract],
     selected: Option<&[String]>,
@@ -405,8 +405,8 @@ fn census_matches_previous_sql_for_formats_lengths_and_states() {
     ];
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let all = census(&reader, &contracts, None);
-    assert_eq!(all, previous_census(&reader, &contracts, None));
+    let all = counts(&reader, &contracts, None);
+    assert_eq!(all, previous_counts(&reader, &contracts, None));
     assert_eq!(all.len(), 18);
     let for_input = |id: &str| {
         all.iter()
@@ -467,8 +467,8 @@ fn census_matches_previous_sql_for_formats_lengths_and_states() {
         ],
         vec!["without-revisions".into()],
     ] {
-        let found = census(&reader, &contracts, Some(&selected));
-        assert_eq!(found, previous_census(&reader, &contracts, Some(&selected)));
+        let found = counts(&reader, &contracts, Some(&selected));
+        assert_eq!(found, previous_counts(&reader, &contracts, Some(&selected)));
         let retained = all
             .iter()
             .filter(|row| selected.contains(&row.0))
@@ -497,7 +497,7 @@ fn census_streams_keep_the_readers_pinned_snapshot() {
     ];
     let pool = fixture.reads().unwrap();
     let pinned = pool.reader().unwrap();
-    let before = census(&pinned, &contracts, None);
+    let before = counts(&pinned, &contracts, None);
     let mut imported = seen("synthetic", "/home/op/source", 1);
     imported.import = Some(crate::ImportMember {
         not_expanded: None,
@@ -527,12 +527,12 @@ fn census_streams_keep_the_readers_pinned_snapshot() {
             length: 8,
         },
     ]);
-    assert_eq!(census(&pinned, &contracts, None), before);
+    assert_eq!(counts(&pinned, &contracts, None), before);
     let selected = vec!["source".to_owned()];
-    assert_eq!(census(&pinned, &contracts, Some(&selected)), before);
+    assert_eq!(counts(&pinned, &contracts, Some(&selected)), before);
     let current = pool.reader().unwrap();
-    let after = census(&current, &contracts, None);
-    assert_eq!(after, previous_census(&current, &contracts, None));
+    let after = counts(&current, &contracts, None);
+    assert_eq!(after, previous_counts(&current, &contracts, None));
     assert_eq!(before[0].1, "export-file");
     assert_eq!(before[0].4, 4);
     assert_eq!(after[0].1, "declared");
@@ -564,7 +564,7 @@ fn measured(reader: &Reader<'_>, run: impl FnOnce() -> Vec<Count>) -> (Vec<Count
     (rows, steps.load(Ordering::Relaxed))
 }
 
-fn census_work(inputs: usize, revisions: usize, observations: usize, selected: bool) -> usize {
+fn counting_work(inputs: usize, revisions: usize, observations: usize, selected: bool) -> usize {
     let fixture = metadata_fixture(|source, _| {
         for n in 0..inputs {
             let id = format!("input-{n:06}");
@@ -593,8 +593,8 @@ fn census_work(inputs: usize, revisions: usize, observations: usize, selected: b
     let reader = pool.reader().unwrap();
     let selected_ids = vec![format!("input-{:06}", inputs / 2)];
     let scope = selected.then_some(selected_ids.as_slice());
-    let (old, old_vm) = measured(&reader, || previous_census(&reader, &contracts, scope));
-    let (new, new_vm) = measured(&reader, || census(&reader, &contracts, scope));
+    let (old, old_vm) = measured(&reader, || previous_counts(&reader, &contracts, scope));
+    let (new, new_vm) = measured(&reader, || counts(&reader, &contracts, scope));
     assert_eq!(new, old);
     let normalized = serde_json::to_vec(&new).unwrap();
     eprintln!(
@@ -613,7 +613,7 @@ fn census_work(inputs: usize, revisions: usize, observations: usize, selected: b
     if !selected && inputs >= 128 && revisions == 1 {
         assert!(
             new_vm * 2 < old_vm,
-            "ordered census: {new_vm}; previous SQL: {old_vm}"
+            "ordered counts: {new_vm}; previous SQL: {old_vm}"
         );
     }
     new_vm
@@ -621,14 +621,14 @@ fn census_work(inputs: usize, revisions: usize, observations: usize, selected: b
 
 #[test]
 fn census_cold_walk_avoids_archive_materialization() {
-    census_work(512, 1, 4, false);
+    counting_work(512, 1, 4, false);
 }
 
 #[test]
 fn census_history_work_is_linear() {
     for selected in [false, true] {
-        let small = census_work(1, 128, 128, selected);
-        let large = census_work(1, 512, 512, selected);
+        let small = counting_work(1, 128, 128, selected);
+        let large = counting_work(1, 512, 512, selected);
         assert!(
             large <= small * 6,
             "selected={selected}; 128 revisions/observations: {small}; 512: {large}"
@@ -638,8 +638,8 @@ fn census_history_work_is_linear() {
 
 #[test]
 fn census_selected_walk_does_not_scan_unrelated_inputs() {
-    let small = census_work(32, 4, 4, true);
-    let large = census_work(512, 4, 4, true);
+    let small = counting_work(32, 4, 4, true);
+    let large = counting_work(512, 4, 4, true);
     assert!(
         large <= small * 2,
         "one selected input; 32 total inputs: {small}; 512: {large}"

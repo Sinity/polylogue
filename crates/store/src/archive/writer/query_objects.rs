@@ -133,11 +133,11 @@ impl WriterThread {
         let tx = self.begin()?;
         let number = self.bump(&tx)?;
         let before = tx.total_changes();
-        let mut winners = Vec::new();
+        let mut selected_statements = Vec::new();
         for object in prepared.queries.objects() {
             crate::fault::check("write.definition", "")?;
-            if let Some(winner) = crate::query_objects::apply_object(&tx, object, number)? {
-                winners.push(winner);
+            if let Some(selected) = crate::query_objects::apply_object(&tx, object, number)? {
+                selected_statements.push(selected);
             }
         }
         if tx.total_changes() == before {
@@ -145,7 +145,7 @@ impl WriterThread {
         } else {
             self.commit_selected(tx, number, Changed::QUERY_RECORDS, &prepared.selected)?;
         }
-        Ok(winners)
+        Ok(selected_statements)
     }
 
     /// A run and any question or outcome supplied with it are one commit.

@@ -213,7 +213,7 @@ fn pending_transcript_rejects_a_background_write_from_an_earlier_pending_cycle()
             .unwrap()
     };
     // Drive the conflicting write directly to exercise the writer's token
-    // fence independently of the workers' shared admission.
+    // wait independently of the workers' shared commit.
     let conn = fixture.archive.open_index_read().unwrap();
     assert_eq!(
         Pass::for_archive(&fixture.archive)

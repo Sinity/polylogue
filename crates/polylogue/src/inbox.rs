@@ -267,7 +267,7 @@ pub(crate) fn send(
         || now.value["messagingSocketPath"].as_str().map(Path::new) != Some(inbox.socket.as_path())
     {
         return Err(SendError::NotSent(
-            "the inbox endpoint changed during admission".into(),
+            "the inbox endpoint changed while the message was accepted".into(),
         ));
     }
     if needs_idle && now.value["status"] != "idle" {

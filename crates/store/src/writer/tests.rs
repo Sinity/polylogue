@@ -60,8 +60,8 @@ mod whole_session_memory;
 mod writer_measurement;
 mod written_text;
 
-/// Wait for admission without forcing the outer transaction to commit.
-fn admit_unit(writer: &Writer, batch: Batch) -> Result<()> {
+/// Wait for commit without forcing the outer transaction to commit.
+fn commit_unit(writer: &Writer, batch: Batch) -> Result<()> {
     let item = crate::staging::PreparedBatch::new(batch, Vec::new());
     let answers = writer
         .enqueue_group(vec![item], Waits::Nobody)?
@@ -114,8 +114,8 @@ impl TestArchive {
         })
     }
 
-    fn admit_reading(&self, batch: Batch, bytes: &[u8]) -> Result<(StoredInput, Batch)> {
-        self.admit_readings([(batch, self.archive.prepare_bytes(bytes)?)])?
+    fn commit_reading(&self, batch: Batch, bytes: &[u8]) -> Result<(StoredInput, Batch)> {
+        self.commit_readings([(batch, self.archive.prepare_bytes(bytes)?)])?
             .pop()
             .ok_or_else(|| StoreError::internal("no source receipt"))
     }
@@ -123,7 +123,7 @@ impl TestArchive {
     /// Wait for this reading's own result. No implicit summary or search flush.
     fn store_reading(&self, mut batch: Batch, bytes: Option<&[u8]>) -> Result<StoredInput> {
         let original = if let Some(bytes) = bytes {
-            let (stored, parse) = self.admit_reading(batch, bytes)?;
+            let (stored, parse) = self.commit_reading(batch, bytes)?;
             if parse.parse.is_empty() {
                 return Ok(stored);
             }
@@ -144,7 +144,7 @@ impl TestArchive {
 
     /// Return the parse at the raw acknowledgment boundary, before queueing it.
     fn commit_source(&self, batch: Batch, bytes: &[u8]) -> Result<Batch> {
-        self.admit_reading(batch, bytes).map(|(_, parse)| parse)
+        self.commit_reading(batch, bytes).map(|(_, parse)| parse)
     }
 }
 
@@ -896,7 +896,7 @@ fn revisions_extents_and_parse_state_follow_appends() {
     b2.length = 25;
     b2.parse.first_mut().unwrap().parsed_upto = 18;
     b2.parse.first_mut().unwrap().at_end = false;
-    let group = w.admit_readings([(b1, file1), (b2, file2)]).unwrap();
+    let group = w.commit_readings([(b1, file1), (b2, file2)]).unwrap();
     for (_, parse) in group {
         w.writer.send(parse).unwrap();
     }
@@ -1788,7 +1788,7 @@ fn a_refused_reading_in_a_group_of_independent_inputs_costs_only_itself() {
         group.push((parse, file));
     }
     let group = w
-        .admit_readings(group)
+        .commit_readings(group)
         .unwrap()
         .into_iter()
         .map(|(_, parse)| PreparedBatch::new(parse, vec![]))

@@ -30,7 +30,7 @@ fn is_atomic_capture_group(items: &[PreparedBatch]) -> bool {
 }
 
 impl Batch {
-    /// Bind synthetic parser output to the durable source receipt.
+    /// Bind synthetic parser output to the synced source result.
     pub(crate) fn into_parsed(mut self, stored: &StoredInput) -> Self {
         self.input.id.clone_from(&stored.input);
         self.length = stored.length;
@@ -81,7 +81,7 @@ impl WriterSender {
             .map_err(|_| StoreError::WriterGone)
     }
 
-    /// Return a receiver for the index outcome once the originals are durable.
+    /// Return a receiver for the index outcome once the originals are synced.
     pub fn enqueue_group(
         &self,
         group: Vec<PreparedBatch>,
@@ -108,7 +108,7 @@ impl WriterSender {
             let parts = prepare_parts(self, original, &mut snapshot)?;
             if !parts.is_empty() {
                 // The payload and its memory charge stay together up to
-                // admission to the index transaction.
+                // commit to the index transaction.
                 let mut source = original.clone();
                 source.release = std::mem::take(&mut original.release);
                 readings.push((at, ParsedBatch { source, parts }));
@@ -121,7 +121,7 @@ impl WriterSender {
             .all(|item| item.files().is_empty() && item.batch().replays_stored_bytes())
         {
             let conn = open_archive_reads(&self.index.location)?;
-            read_replay_receipts(&conn, position.inputs, &group)?
+            read_replay_results(&conn, position.inputs, &group)?
         } else {
             None
         };
@@ -134,8 +134,8 @@ impl WriterSender {
             } else {
                 group.into_iter().map(|item| vec![item]).collect()
             };
-            let admission = self.archive.admit_groups(units)?;
-            (admission.position, admission.outcome)
+            let owners = self.archive.commit_groups(units)?;
+            (owners.position, owners.outcome)
         };
         let mut positions = Vec::new();
         let mut batches = Vec::new();
@@ -212,19 +212,19 @@ impl WriterSender {
 }
 
 /// A transaction can be visible in SQLite before the writer syncs its log.
-/// Validate every range in one read snapshot covered by the durable position.
-pub(super) fn read_replay_receipts(
+/// Validate every range in one read snapshot covered by the synced position.
+pub(super) fn read_replay_results(
     conn: &Connection,
-    durable_inputs: u64,
+    stored_inputs: u64,
     group: &[PreparedBatch],
 ) -> Result<Option<Vec<StoredInput>>> {
     let snapshot = conn.unchecked_transaction()?;
     if crate::source::commit_number(&snapshot, crate::source::ArchiveSchema::Inputs)?
-        > durable_inputs
+        > stored_inputs
     {
         return Ok(None);
     }
-    crate::archive::writer::captured::replay_receipts(
+    crate::archive::writer::captured::replay_results(
         &snapshot,
         group.iter().map(|item| item.batch()),
     )

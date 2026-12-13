@@ -111,13 +111,13 @@ pub(super) fn lead_items(
                         "the original provider record could not be read".into(),
                     ));
                 }
-                Some((source, RequestAttribution::ConflictingParts(witnesses))) => {
+                Some((source, RequestAttribution::ConflictingParts(conflicting))) => {
                     out.push(request_omission(
                         source.clone(),
                         ValueState::Unknown { reason: None },
                         format!(
                             "response parts name different requests ({}, {})",
-                            witnesses[0], witnesses[1]
+                            conflicting[0], conflicting[1]
                         ),
                     ));
                 }
@@ -125,15 +125,17 @@ pub(super) fn lead_items(
                     source,
                     RequestAttribution::Conflict {
                         request_ref,
-                        witnesses,
+                        conflicting,
                     },
                 )) => {
                     let subject = request_ref.as_ref().map_or_else(
                         || "requests tied at the latest recorded time".into(),
                         |id| format!("records naming request {id}"),
                     );
-                    let reason =
-                        format!("conflicting {subject} ({}, {})", witnesses[0], witnesses[1]);
+                    let reason = format!(
+                        "conflicting {subject} ({}, {})",
+                        conflicting[0], conflicting[1]
+                    );
                     out.push(request_omission(
                         source.clone(),
                         ValueState::Unknown { reason: None },
@@ -273,12 +275,12 @@ fn request_items(recorded: &RecordedRequest) -> Vec<ReadItem> {
                 },
             ),
         ),
-        ShapeEvidence::Conflict(witnesses) => {
+        ShapeEvidence::Conflict(conflicting) => {
             let why = format!(
                 "conflicting records for shape {} ({}, {})",
                 hash.unwrap_or_default(),
-                witnesses[0],
-                witnesses[1]
+                conflicting[0],
+                conflicting[1]
             );
             (
                 Source::record(&recorded.request.reference),

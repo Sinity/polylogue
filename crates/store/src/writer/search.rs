@@ -1,4 +1,4 @@
-//! The search threads (layout/WRITE-PATH.md step 3): one per full-text file
+//! The search threads (docs/search.md, Index maintenance): one per full-text file
 //! ([`crate::search::files::FILES`]). Shortly after rows commit, each reads
 //! the queued changes to its file's entries (`search_pending`) on its own
 //! read connection of the index, folds their text, and writes them into its
@@ -32,13 +32,13 @@ pub(super) type SearchReply = SyncSender<Result<()>>;
 /// owed until that batch commits, and fails with it when it is lost; with
 /// no batch open the settle committed on its own. A thread that has its
 /// answers therefore reads the queue on its own connection as they left
-/// it, which is what lets every walk, the background's and a fence's
+/// it, which is what lets every walk, the background's and a wait's
 /// alike, start again from the first row once its answers are in.
 ///
 /// Inside a batch the answer waits for its commit: at most `BATCH_AGE`
 /// while catch-up keeps the batch open, `BATCH_IDLE` once nothing more
 /// arrives (the writer commits an idle batch on its own), and at once when
-/// a fence or flush asks for committed rows or a fence is active. A thread
+/// a wait or flush asks for committed rows or a wait is active. A thread
 /// at its bound of answers waits that long.
 pub(super) fn answer_settle(
     result: Result<u64>,
@@ -60,31 +60,31 @@ pub(super) fn answer_settle(
 
 /// A wait for the queue up to `through` to be settled in every file: the
 /// last file thread to finish answers.
-pub(super) struct Fence {
+pub(super) struct SearchWait {
     through: SearchKey,
-    /// Taken when the file thread answers; a fence its thread never
+    /// Taken when the file thread answers; a wait its thread never
     /// answers (the thread stopped first) answers as stopped when dropped.
-    shared: Option<Arc<FenceReply>>,
+    shared: Option<Arc<SearchWaitReply>>,
 }
 
-impl Fence {
-    /// One fence for each of `threads` file threads; the last to answer
+impl SearchWait {
+    /// One wait for each of `threads` file threads; the last to answer
     /// replies, with the first failure.
     pub(super) fn for_threads(
         through: SearchKey,
         threads: usize,
         reply: SearchReply,
         active: Option<Arc<std::sync::atomic::AtomicUsize>>,
-    ) -> impl Iterator<Item = Fence> {
+    ) -> impl Iterator<Item = SearchWait> {
         if let Some(active) = &active {
             active.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
-        let shared = Arc::new(FenceReply {
+        let shared = Arc::new(SearchWaitReply {
             left: Mutex::new((threads, None)),
             reply,
             active,
         });
-        (0..threads).map(move |_| Fence {
+        (0..threads).map(move |_| SearchWait {
             through,
             shared: Some(Arc::clone(&shared)),
         })
@@ -97,7 +97,7 @@ impl Fence {
     }
 }
 
-impl Drop for Fence {
+impl Drop for SearchWait {
     fn drop(&mut self) {
         if let Some(shared) = self.shared.take() {
             shared.done(Err(StoreError::Stopped));
@@ -105,15 +105,15 @@ impl Drop for Fence {
     }
 }
 
-struct FenceReply {
+struct SearchWaitReply {
     /// File threads still walking, and the first failure.
     left: Mutex<(usize, Option<StoreError>)>,
     reply: SearchReply,
-    /// Active fences on [`Search`]; decremented when this fence ends.
+    /// Active waits on [`Search`]; decremented when this wait ends.
     active: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
-impl Drop for FenceReply {
+impl Drop for SearchWaitReply {
     fn drop(&mut self) {
         if let Some(active) = &self.active {
             active.fetch_sub(1, std::sync::atomic::Ordering::Release);
@@ -121,7 +121,7 @@ impl Drop for FenceReply {
     }
 }
 
-impl FenceReply {
+impl SearchWaitReply {
     fn done(&self, result: Result<()>) {
         let mut left = self.left.lock().unwrap_or_else(|e| e.into_inner());
         left.0 -= 1;
@@ -151,7 +151,7 @@ pub(super) const SETTLES_IN_FLIGHT: usize = 4;
 /// One file thread's handle.
 struct FileThread {
     wake: Option<SyncSender<()>>,
-    fences: Sender<Fence>,
+    waits: Sender<SearchWait>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -160,7 +160,7 @@ pub(super) struct Search {
     files: Vec<FileThread>,
     stop: crate::cancellation::Cancellation,
     /// Fences handed to the file threads and not yet answered.
-    fences: Arc<std::sync::atomic::AtomicUsize>,
+    waits: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Search {
@@ -173,7 +173,7 @@ impl Search {
         let mut files = Vec::with_capacity(crate::search::files::FILES);
         for file in 0..crate::search::files::FILES {
             let (wake, rx) = sync_channel::<()>(1);
-            let (fences, requests) = channel();
+            let (waits, requests) = channel();
             let worker = Worker::new(
                 file,
                 index_db.clone(),
@@ -188,19 +188,19 @@ impl Search {
                 })?;
             files.push(FileThread {
                 wake: Some(wake),
-                fences,
+                waits,
                 handle: Some(handle),
             });
         }
         Ok(Self {
             files,
             stop,
-            fences: Arc::default(),
+            waits: Arc::default(),
         })
     }
 
-    pub(super) fn has_fences(&self) -> bool {
-        self.fences.load(std::sync::atomic::Ordering::Acquire) > 0
+    pub(super) fn has_waits(&self) -> bool {
+        self.waits.load(std::sync::atomic::Ordering::Acquire) > 0
     }
 
     pub(super) fn wake(&self) {
@@ -214,14 +214,14 @@ impl Search {
     /// Answers `reply` once every file thread has settled the queue up to
     /// `through`.
     pub(super) fn finish_through(&self, through: SearchKey, reply: SearchReply) {
-        let fences = Fence::for_threads(
+        let waits = SearchWait::for_threads(
             through,
             self.files.len(),
             reply,
-            Some(Arc::clone(&self.fences)),
+            Some(Arc::clone(&self.waits)),
         );
-        for (file, fence) in self.files.iter().zip(fences) {
-            if let Err(refused) = file.fences.send(fence) {
+        for (file, fence) in self.files.iter().zip(waits) {
+            if let Err(refused) = file.waits.send(fence) {
                 refused.0.answer(Err(StoreError::WriterGone));
             }
         }
@@ -295,7 +295,7 @@ impl Worker {
         }
     }
 
-    fn run(mut self, wake: Receiver<()>, requests: Receiver<Fence>) {
+    fn run(mut self, wake: Receiver<()>, requests: Receiver<SearchWait>) {
         let mut more = false;
         // Where the walk of the queue is; `None` starts it from the first row.
         let mut after = None;
@@ -316,10 +316,10 @@ impl Worker {
     /// One turn of the thread: answers `fences`, or with none writes the
     /// next batch of the walk at `after`. Returns whether there is more to
     /// do at once.
-    pub(super) fn step(&mut self, fences: Vec<Fence>, after: &mut Option<SearchKey>) -> bool {
-        if !fences.is_empty() {
+    pub(super) fn step(&mut self, waits: Vec<SearchWait>, after: &mut Option<SearchKey>) -> bool {
+        if !waits.is_empty() {
             let opened = self.open();
-            for fence in fences {
+            for fence in waits {
                 let result = match &opened {
                     Ok(()) => self.finish(&fence),
                     Err(error) => Err(StoreError::Failed(polylogue_model::Failure::new(
@@ -397,7 +397,7 @@ impl Worker {
         Ok(())
     }
 
-    fn finish(&mut self, fence: &Fence) -> Result<()> {
+    fn finish(&mut self, fence: &SearchWait) -> Result<()> {
         // What earlier walks wrote is settled first: a batch here reads the
         // queue rows those settles answer, as their commits left them.
         self.settled()?;

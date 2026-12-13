@@ -56,7 +56,7 @@ pub(crate) struct Policy {
     /// A read's reply must remain in the index instance it started in.
     pub pin_scope: bool,
     /// Which readers it may take.
-    pub lane: ConnectionClass,
+    pub class: ConnectionClass,
     pub late: DeadlineAnswer,
     /// Continues a page from the request's cursor.
     pub pages: bool,
@@ -92,7 +92,7 @@ impl Policy {
         changes_archive: false,
         bound: ReadTimeLimit::Whole,
         pin_scope: true,
-        lane: ConnectionClass::Ordinary,
+        class: ConnectionClass::Ordinary,
         late: DeadlineAnswer::Refuse,
         pages: false,
         budgeted: false,
@@ -124,7 +124,7 @@ pub(crate) struct Call<'a> {
     pub budget: TokenBudget,
     /// The request's one read limit.
     pub limit: &'a ReadLimit,
-    pub lane: ConnectionClass,
+    pub class: ConnectionClass,
     /// The archive position a preceding write needs the next reader to see.
     pub after_write: Option<polylogue_store::archive::writer::Position>,
     /// A step whose full line intent and population have been journaled.
@@ -142,7 +142,7 @@ impl Call<'_> {
             .resolve_operation_context(self.invocation.clone())
     }
 
-    /// The request's reader, taken in its lane: under its limit while it
+    /// The request's reader, taken in its connection class: under its limit while it
     /// reads, and only under its cancellation once a write was handed over
     /// or for a write, so a committed result is read back whatever the time.
     pub fn reader(&self) -> Result<polylogue_store::Reader<'_>, Failure> {
@@ -151,9 +151,9 @@ impl Call<'_> {
             .unwrap_or_else(|| ReadLimit::without_deadline(self.limit.cancellation.clone()));
         Ok(match self.after_write {
             Some(position) => {
-                reads.checkout_after(&self.daemon.writer(), position, self.lane, &limit)?
+                reads.checkout_after(&self.daemon.writer(), position, self.class, &limit)?
             }
-            None => reads.checkout(self.lane, &limit)?,
+            None => reads.checkout(self.class, &limit)?,
         })
     }
 
@@ -584,13 +584,13 @@ fn respond<O: Operation>(
         cursor: request.cursor.as_deref(),
         budget: request.budget_tokens,
         limit: &limit,
-        lane: policy.lane,
+        class: policy.class,
         after_write: None,
         accepted_line: None,
         output: &guarded,
         query: &query,
     };
-    permit.foreground(policy.lane != ConnectionClass::Background);
+    permit.foreground(policy.class != ConnectionClass::Background);
     let _doing = polylogue_store::activity::doing_on("answering a request", row.name);
     let mut answer = within_limit(
         &limit,

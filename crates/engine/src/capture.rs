@@ -396,7 +396,7 @@ impl Capture {
     }
 
     /// Refresh generation-bound reads and coverage. Database comparisons
-    /// and in-flight acquisitions belong to the archive across selection.
+    /// and in-flight captures belong to the archive across selection.
     pub(crate) fn serve(&mut self, writer: WriterSender, reads: Arc<ReadPool>) {
         self.writer = writer;
         self.reads = reads;

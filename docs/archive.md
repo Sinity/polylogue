@@ -32,7 +32,7 @@ Readers briefly lock `archive/` itself shared while opening a snapshot across fi
 | Table | One row is |
 |---|---|
 | `request` | one authored request, with its outcome and effect |
-| `line_receipt_owner` | one accepted line with portable receipt metadata, recording whether this archive accepted it for execution |
+| `line_receipt_owner` | one accepted command line with the record of its acceptance that travels with it, saying whether this archive accepted it for execution |
 | `line_step_receipt` | one ordinal of that line and the digest of its exact authored request, outcome and effect |
 | `annotation` | one annotation revision: a note, tag, setting, saved query name, rubric value or any other kind ([annotations](annotations.md)) |
 | `annotation_link` | one reference an annotation revision makes, in one role |
@@ -80,10 +80,10 @@ Archive tables carry no `CHECK` lists of enum values: the row codecs refuse an u
 - **A new chain records where it stops agreeing with what came before.** With a new chain `inputs.db` keeps the earlier chain of the same input that the new bytes begin like for longest (the newest of equals), and through which byte, as compared when the chain was stored. The value is fixed then and never changed. How far any two chains of an input are known to agree follows from these values without reading a byte: at least as far as the shortest agreement on the way from one to the other. The known agreement is never longer than the true one. It is recorded with the bytes so that no build compares bytes to find it ([Readings](#parses)).
 - **Compressed Codex rollouts.** The chain holds the exact decoded bytes across all frames. Each distinct zstd file is recorded by the BLAKE3 hash and length of the entire encoded file in `container`, with one `container_member` naming the rollout input and its decoded and packed lengths. These rows commit with the observation, including on a same-inode append. New observations name the exact encoding in `details_json.encoded` as `[encoded_hash, 0]`, including sightings of earlier revisions and shorter prefixes. The observation owns the input, location and file facts. The encoding determines the packed and decoded lengths. An older sighting without a recorded link cannot be attributed by matching sizes. Recompression of a stored revision records a `back` observation without adding a revision. Separate copies keep their own file facts even when they share an input. The archive can replay the rollout without the source file. It cannot reproduce the original zstd encoding from the hash.
 - **Export containers are recorded, not stored.** A ZIP or tar import stores each member as its own input, named by its content, and records the container in `container` and `container_member`: names, order, sizes, checksums and times, and the container's own hash, so the same file imported again is recognised. The container's bytes are not stored; identical member bytes are stored once with every observation kept. Each import observation records where and when the member was received. New observations keep the ordered pairs of container digest and member position from the outermost container inward in `details_json.import_container`, so equal members at different positions remain distinct. A repeated import at the same receiving location, with the same machine, author and member bytes, keeps its import namespace and adds no observation; a change to any of those establishes a new namespace.
-- **Receiving evidence and sidecars.** Following each inputs commit associates the original member with its namespace, revision and declared role. A whole body is bound by its receiving read or stored extents. An empty import needs the exact capture read and a real encoded frame. Opening it verifies that frame even though the decoded range is empty. A matching digest elsewhere cannot supply a missing member.
-- The ordinary parser pool reads each distinct sidecar role of a received revision. A new receipt can add a role without adding bytes or reparsing the transcript. Metadata becomes visible together with a successful outcome. Malformed input publishes a failure without partial metadata. A stop before publication leaves that role pending on reopen. Import readiness includes these outcomes alongside the ordinary parses and summaries.
+- **Receiving evidence and sidecars.** Following each inputs commit associates the original member with its namespace, revision and declared role. A whole body is bound by its receiving read or stored extents. An empty import needs the exact read that captured it and a real encoded frame. Opening it verifies that frame even though the decoded range is empty. A matching digest elsewhere cannot supply a missing member.
+- The ordinary parser pool reads each distinct sidecar role of a received revision. A newly received revision can add a role without adding bytes or reparsing the transcript. Metadata becomes visible together with a successful outcome. Malformed input records a failure without partial metadata. A stop before that leaves that role pending on reopen. Import readiness includes these outcomes alongside the ordinary parses and summaries.
 - **Tool databases** are inputs of row dumps ([capture.md](capture.md#tool-databases)).
-- **Keep every acquired original.** The archive holds the originals it has acquired. An index caught up with those originals says nothing about what a provider or filesystem walk exposed. Inputs that only an earlier store still holds arrive as ordinary files through `import` ([capture.md](capture.md#import)); there is no reader for an earlier store ([Evolution](#evolution)).
+- **Keep every captured original.** The archive holds the originals it has captured. An index caught up with those originals says nothing about what a provider or filesystem walk exposed. Inputs that only an earlier store still holds arrive as ordinary files through `import` ([capture.md](capture.md#import)); there is no reader for an earlier store ([Evolution](#evolution)).
 
 ## No deletion
 
@@ -94,47 +94,60 @@ Polylogue keeps every input, and can parse it again at any time; the deletion st
 
 ## Recovering the historical hook inputs
 
-The hook compaction's original maps describe immutable imports with one revision and one whole-blob extent. The offline `restore_hook_originals` example checks those maps with `--check MAPS` and can admit them to an existing, stopped archive with `--restore MAPS ARCHIVE_HOME`. Check the map files against their independent backup receipt before using them. The inputs writer verifies each referenced body by size and digest before attaching it. It writes ordinary input rows and preserves the original observation IDs and paths. A later sighting gets a local position after the revision's acquisition so the revision and parse readers keep the acquisition evidence. The batch publishes both positions atomically. An exact retry writes nothing, and an interrupted run can resume by reading the same maps again.
+Earlier builds compacted the hook event files into converted files; the
+compaction's maps list the original files, each an immutable import with one
+revision covering one whole blob. The offline `restore_hook_originals`
+example checks those maps with `--check MAPS` and can add the originals to
+an existing, stopped archive with `--restore MAPS ARCHIVE_HOME`. Check the
+map files against the record of their independent backup first. The inputs
+writer verifies each referenced body by size and digest before attaching
+it, writes ordinary input rows and keeps the original observation IDs and
+paths. A later sighting of the same revision is ordered after the original
+one, so readers still see where the revision was first read; both positions
+commit together. Repeating the exact run writes nothing, and an interrupted
+run resumes by reading the same maps again.
 
-The original hook layouts are parsed using the acquisition observation. Hook
-events with a producer ID are keyed by session and invocation ID. In the
-selected historical originals, an unkeyed invocation is identified by its input,
-chain and record coordinates. Equal payloads and times can belong to different
-invocations. Repeated sightings of the same input do not add occurrences.
+The original hook files are parsed using the observation that first read
+them. Hook events with a producer ID are keyed by session and invocation ID.
+In the selected originals an invocation without one is identified by its
+input, chain and record position, since equal payloads and times can belong
+to different invocations. Seeing the same input again adds no events.
 
-Conversion provenance is established by replaying the preserved converter
-against the original maps and comparing each generated carrier stream against
-the exact archived revision. From that replay, `restore_hook_originals --select`
-reads a JSON line per emitted record. Each line supplies `carrier` (its content
-digest), `carrier_start` (its byte offset), `converted` (the full line),
-`original_path` (the acquisition path), `original_start` and `original` (the
-exact source line). The selection includes complete carrier ranges whose
-session, event and data have original readings. The original supplies the
-recorded clock when conversion computed a different wrapper timestamp.
-Unreadable originals and carrier-only readings leave the carrier contribution
-in place. The original and converted bytes remain individually addressable.
+To prove which converted line came from which original line, the preserved
+converter is run again over the original maps, and each converted file it
+produces (the *carrier*: the file that has carried the hook records until
+now) is compared with the archived revision. From that run,
+`restore_hook_originals --select` reads one JSON line per converted record:
+`carrier` (the converted file's content digest), `carrier_start` (the line's
+byte offset in it), `converted` (the full converted line), `original_path`
+(where the original was read), `original_start` and `original` (the exact
+source line). The selection takes whole ranges of converted lines whose
+session, event and data all have original lines. Where the converter wrote a
+different timestamp, the original's time is used. Converted lines whose
+original is unreadable, or which have no original, stay as they are. Both
+the original and the converted bytes stay individually addressable.
 
-On a stopped **copied archive**, `restore_hook_originals --replace MAPS
-CARRIER_SELECTION ARCHIVE_HOME` commits the complete original catalog and
-selected carrier ranges in one capture transaction. Repeating the exact
-selection writes nothing. Ordinary catch-up replaces the affected parses,
-including withdrawal of carrier statements that have lost their contribution.
-Only selected original and carrier identities receive an interpretation version.
+On a stopped copy of the archive, `restore_hook_originals --replace MAPS
+CARRIER_SELECTION ARCHIVE_HOME` commits all the originals and the selected
+converted ranges in one capture transaction. Repeating the same selection
+writes nothing. Ordinary catch-up then parses the affected inputs again and
+withdraws converted statements that no longer contribute anything. Only the
+selected originals and converted files get a new interpretation version.
 
-Catch-up commits index work in parts. A replacement run on a disposable copy
-qualifies the source mapping and resulting interpretation. Publication on
-the serving archive requires the hook transaction in that archive's writer
-history. The same archive ID and commit number can refer to different
-evidence after a copy accepts its own writes.
+Run the replacement on a disposable copy first to check the mapping and the
+resulting sessions. Doing it on the serving archive requires the hook
+transaction to be in that archive's own commit history: after a copy accepts
+its own writes, the same archive ID and commit number can name different
+contents.
 
-Take the construction copy after the serving archive has recorded native
-commit identities for inputs and authored state. It can keep accepting writes
-while the new generation is built. The prepared-index handoff checks the
-native identities of the prefix the new index has taken in and applies the
-serving archive's later commits before selecting the generation. If the hook
-transaction comes after the copy, tail qualification must include its
-captures and interpretation changes. Preserve the previous matched cut until
-replacement and independent restore pass readback.
+Take the copy used to build the new index after the serving archive has
+recorded commit identities for inputs and authored state. The serving
+archive can keep accepting writes while the new index is built: switching to
+it checks the commit identities the new index has taken in and applies the
+serving archive's later commits first. If the hook transaction comes after
+the copy, the check of those later commits must include its captures and
+the changes they cause. Keep the previous matching archive and index pair
+until the replacement and an independent restore both read back correctly.
 
 ## Parses
 
@@ -142,9 +155,9 @@ A *parse* is what a parser, at its parser version, makes of one chain: one row f
 
 - **A parse follows the input bytes and its parser version.** A repeat of the same bytes, framing, input context and parser version yields the same parse. A shared prefix proves the bytes within it. End-of-input can complete a record that the newer input frames differently, and later records can add blocks to a message whose cited byte range is its first statement.
 - **A parse is owned by its chain.** Its statements name the input and the chain. A re-parse replaces that chain's statements; a statement the new parse makes again, unchanged, is not rewritten. Parses under older parser versions are not kept, because the bytes reproduce them.
-- **Select the occurrence before combining partial views.** A chain keeps the earliest occurrence of a message, or the latest when the source restates whole conversations. A later callback can finish the same occurrence in place. ChatGPT scopes this choice to the stated conversation. Only views of the selected version contribute blocks. Every overlap must agree, including after the last missing ordinal arrives. A replacement starts with no contributions from the old parse.
+- **Choose the occurrence before combining partial views of a message.** A chain keeps the earliest occurrence of a message, or the latest when the source restates whole conversations. A later callback can finish the same occurrence in place. ChatGPT scopes this choice to the stated conversation. Only views of the selected version contribute blocks. Every overlap must agree, including after the last missing ordinal arrives. A replacement starts with no contributions from the old parse.
 - **A chain orders each stated session by position, position within the record and message ID.** Each statement carries the greatest known time through that point. Missing times leave the prior maximum intact, including an unknown maximum. Zero is a known time. After all callbacks and replacement withdrawals in a unit, the writer starts at the surviving predecessor of the first change and stops when the maximum agrees beyond the last change.
-- **Publish from the accepted statements.** A savepoint admits all its callbacks together, including sparse validation and withdrawals. At the outer commit the writer selects each affected message from the standing claims, binds its fields and placement, then resolves dependent calls and events against the final message positions.
+- **Commit from the accepted statements.** One unit's statements, the check that its partial views agree, and its withdrawals are accepted or refused together. At commit the writer selects each affected message from the current statements, sets its fields and placement, then resolves dependent calls and events against the final message positions.
 - **Equal statements of one message share their stored content.**
 - **A repeated chain needs no parse of its own.** A newer chain repeats an older one once a committed parse of the newer chain supplies the older chain's indexed contributions and source evidence. Recorded byte agreement bounds that proof. An older parse stays available while the newer one is pending or has failed. Status shows such a chain as `repeated`.
 - **An older chain keeps what only it contributes.** A shared prefix is an opportunity to omit a duplicate contribution with proven equivalent framing, parser output and provenance. A byte range alone does not cover blocks or links added to its row by an older chain's later records. A document read whole needs a complete equivalent parse before its contribution can be omitted.
@@ -167,14 +180,14 @@ A *parse* is what a parser, at its parser version, makes of one chain: one row f
 - **Text is held in the index, not read back from the stored input.** A session can be read and searched when its bytes are not at hand (in primary mode, with Sinex unreachable), and reading does not depend on running a parser.
 - **Texts read together are stored together.** A text's bytes are in a content group of texts ([Content](#content)): the texts of one parse one after another, up to about 64 KiB, or one longer text alone. The texts of one session lie together, and consecutive reads from one group decode it once. Bytes of a text that an earlier group already holds may stay in a later group beside new texts; they are never read.
 - **Full text names a text by its key in this index; vectors name it by its hash.** There is one full-text entry for each distinct searchable text, and a hit reaches its messages through the blocks that hold the text ([search.md](search.md#index-maintenance)). A key a removed text had is never given to another text. Vectors are keyed by the text's hash and the embedding key in `vectors.db`, outside the index, so replacing the index never loses or recomputes a paid vector. Each text also records BLAKE3 of its NFC form for request lookup; several raw spellings may share it.
-- **A parse holds its body's text keys by local block position.** The keys are stored with the message or document parse. The index counts a text once per holding parse, even when that parse uses it in several blocks. Within a publication transaction, the writer combines changes to the holds of alternate message statements per text, including when composition moves a statement onto or off its shown row. A text leaves with the last parse that holds it, together with its search entries, in the transaction that removes that parse's claim.
+- **A parse holds its body's text keys by local block position.** The keys are stored with the message or document parse. The index counts a text once per holding parse, even when that parse uses it in several blocks. Within one index transaction, the writer combines, per text, the changes in which message statements use it, including when composition moves a statement onto or off its shown row. A text leaves with the last parse that holds it, together with its search entries, in the transaction that removes that parse's statement.
 
 ## Content
 
 - **Each content is stored once.** A message parse's content is its fields, then each of its blocks with its text moved to its text row, and apart from each block its structured value (a tool result's data); an event parse's content is its fields, then its data. That content is stored once, in a content group, and nothing else in the index holds those bytes: the parse row and the session rows hold keys, times, hashes and small columns, and a reference to the piece. A session's block names the piece of its message's main-route parse that holds the block, and a session's event the piece of the parse it shows; the event's session and the message it follows are its own columns, since a copy's event is shown under the names its session gives.
 - Complete observations of the same message version can name the same packed bytes, including across replacement of a chain's parse. The writer checks the packed value before sharing it. Each observation keeps its own chain, source range and block positions, and the bytes stay live while any observation names them.
 - **Content is compressed in groups, in the order it was read.** A content group is one zstd frame of pieces laid one after another as a parse worker wrote them, up to about 64 KiB, or one longer piece alone; a group holds texts, or parses' content. A reference is the group, the start and the length in its decoded bytes, so neighbouring rows read from one decoded group, and a parse's content is read whole without its texts.
-- **A block's position is its source position when they agree.** Partial messages can retain a block whose source position differs from its position among the retained blocks. Only those differing positions need a second index. Reads by source position also use the ordinary message position index.
+- **A block's position is its source position when they agree.** Partial messages can keep a block whose source position differs from its position among the kept blocks. Only those differing positions need a second index. Reads by source position also use the ordinary message position index.
 - **An opaque payload stays in the stored bytes.** A value no search, count or read uses until it is shown, and that the input keeps byte for byte, is not copied into the index: a Codex reasoning item's encrypted content, and the history a Codex compaction restates. The parser names where it is (the record's byte range in its chain and the value's JSON pointer in the record), and the index holds that place in the value's stead. A read of whole values (an export, a message or event read as data) takes the value from the stored bytes; a text read shows that the reasoning is encrypted, or that a compaction restated history, without reading it. A message or event read while those bytes are not at hand still reads, with the value's place where the value would be; an export needs the bytes. A message's version is its content hash with the value in place, so it does not change with where the value is kept.
 - **A group's bytes are in the index's content file, written once.** The groups are most of the index's bytes. Each is appended to `index.db-content`, the file beside the selected index catalog, and its row in the index says where it starts and how long it is. A row's bytes inside `index.db` go to the index's log and are then copied into the index; appended to the content file they reach the disk once. The file is synced before any index commit that names bytes in it, so a committed group's bytes are there; bytes appended by a transaction that did not commit are named by nothing and stay as unused space, as a removed group's bytes do, until the index is built again, which starts the file empty. Readers take a group through the index, which reads its bytes from the file.
 - **A group never changes and its key is never given to another group.** A group is named by the hash of its compressed bytes, so a group a later step or another worker brings again with the same bytes is the same row. A group leaves, in the transaction that removed the last row naming it, once no text, message parse or event parse names it; the session rows name only pieces of the parses present, so nothing else can.
@@ -182,10 +195,10 @@ A *parse* is what a parser, at its parser version, makes of one chain: one row f
 ## Evolution
 
 - **No reader for an earlier store.** There are no importers for stores written by earlier builds of Polylogue or by Python Polylogue, and no reader for an earlier version of any of Polylogue's own formats. An archive home in an earlier layout is refused at open, unchanged. History arrives as ordinary files, in each tool's own layout or as a Polylogue bundle, through the ordinary `import` ([capture.md](capture.md#import)); moving to a new layout is a fresh archive that captures and imports its inputs again ([installing.md](installing.md#upgrades)).
-- **Archive formats preserve the facts.** Each archive database has a format number, recorded in `archive.json`. The format consists of a base schema and an ordered list of additions, each a new table, index, view or nullable column; an addition that adds a column may set it on existing rows from what the file already records. A released addition is never edited. At open, a supported file gains any remaining additions in one transaction before `archive.json` is rewritten. If the process stops between those steps, the next open verifies the file's schema and archive identity and updates the recorded format. Polylogue refuses to open a file older than the recorded format, newer than the build supports, or inconsistent with its declared schema (exit 78). An addition may replace a derived index in this transaction. Authored format 6 checks every prior annotation standing against the links and indexes alternate standing by the same rule. A disagreement or contradictory alternate edge rolls the transaction back. The original links, revisions, requests, effects and commit positions stay intact. An addition that gives a type to facts an earlier format held only as text also writes those facts into the stored copies of the same record (a request's write and its effect, whose content hash is computed again), in the same transaction; the text it read stays as it was. A row such a conversion cannot read (a stored value this build cannot parse) is refused by name, with the schema refusal's exit status, and the file stays at its format.
+- **Archive formats preserve the facts.** Each archive database has a format number, recorded in `archive.json`. The format consists of a base schema and an ordered list of additions, each a new table, index, view or nullable column; an addition that adds a column may set it on existing rows from what the file already records. A released addition is never edited. At open, a supported file gains any remaining additions in one transaction before `archive.json` is rewritten. If the process stops between those steps, the next open verifies the file's schema and archive identity and updates the recorded format. Polylogue refuses to open a file older than the recorded format, newer than the build supports, or inconsistent with its declared schema (exit 78). An addition may replace a derived index in this transaction. Authored format 6 checks, for every existing annotation, that its recorded current-or-withdrawn state agrees with its links, and indexes which alternates are current by the same rule. A disagreement or contradictory alternate edge rolls the transaction back. The original links, revisions, requests, effects and commit positions stay intact. An addition that gives a type to facts an earlier format held only as text also writes those facts into the stored copies of the same record (a request's write and its effect, whose content hash is computed again), in the same transaction; the text it read stays as it was. A row such a conversion cannot read (a stored value this build cannot parse) is refused by name, with the schema refusal's exit status, and the file stays at its format.
 - **The index changes by group.** Each table group of the index has an identity (its SQL and the rule version of the code that writes it). At open, a group whose tables or rows changed is emptied with the groups that depend on it, and catch-up computes them again while the others serve. A change to the base or parse group starts a new generation from the originals ([architecture.md](architecture.md#the-indexs-table-groups)). A parser-version change re-parses exactly the chains it affects ([Parsing](#parsing)).
 - **An index must prove the history it used.** Each numbered commit to `inputs.db` or `authored.db` records a random identity in that file's `commit_identity` table. An index transaction records the greatest position it consulted in each file and that commit's identity once the archive writer has synced it. This can be ahead of the contiguous progress that catch-up reports, especially during newest-first fill. The unfinished interval only orders the remaining work.
-- Installed, observed and prepared indexes must match the archive identity and both histories through those positions. Copies can have equal counters after accepting different writes. An observer refuses an unproved generation. Ordinary open starts a fresh generation and catches up from the archive. A rejected prepared index leaves the selector unchanged. Prepared startup and online rebuild use the same selection rule. The candidate finishes its interval and follows both histories. While summaries, search and file sync finish, candidate parsing pauses, including retries. Capture continues through the archive writer. Under the publication lock, selection checks that the request still stands and both positions still match. A winning input or authored commit sends the candidate back to catch-up. An original admitted later reaches the selected generation through its live tail. A directory sync failure after rename is reported with the new generation still serving. Readers already started keep their files and snapshot ([durability](architecture.md#durability)).
+- Installed, observed and prepared indexes must match the archive identity and both histories through those positions. Copies can have equal counters after accepting different writes. An observer refuses an unproved generation. Ordinary open starts a fresh generation and catches up from the archive. A rejected prepared index leaves the selector unchanged. Prepared startup and online rebuild use the same selection rule. The candidate finishes its interval and follows both histories. While summaries, search and file sync finish, candidate parsing pauses, including retries. Capture continues through the archive writer. Under the publication lock, selection checks that the request still stands and both positions still match. An input or authored commit that arrived meanwhile sends the candidate back to catch-up. An original accepted later reaches the selected generation through its live tail. A directory sync failure after rename is reported with the new generation still serving. Readers already started keep their files and snapshot ([durability](architecture.md#durability)).
 
 ### How the stored layout changes
 
@@ -197,7 +210,7 @@ So a change to a schema file is one of two things: an addition appended to the a
 cargo test -p polylogue-store --lib --features fixture -- --ignored --exact schema::tests::evolution::record_the_schema_snapshot
 ```
 
-The recorder appends a snapshot only when the declarations or their numbers change. A snapshot whose index no deployment still holds may be retired; copy any SQL it supplied to the first remaining snapshot that needs it so that layout stays the same. The history only moves forward: the newest recorded snapshot is never removed, and no format number or rule version goes down. `cargo xtask schema-history --base REV` checks that against master on every pull request and staging commit.
+The recorder appends a snapshot only when the declarations or their numbers change. A snapshot whose index no deployment still holds may be retired, except one that introduced an archive file's format, which stays while any archive at that format may still exist; copy any SQL it supplied to the first remaining snapshot that needs it so that layout stays the same. The history only moves forward: the newest recorded snapshot is never removed, and no format number or rule version goes down. `cargo xtask schema-history --base REV` checks that against master on every pull request and staging commit.
 
 ## Parsing
 
@@ -241,7 +254,7 @@ The recorder appends a snapshot only when the declarations or their numbers chan
 - **Every leaf is accounted for, at any depth.** Each origin declares the paths it reads and the paths it keeps verbatim. Every leaf of a record, including leaves below a declared path, is one of: read into a column, kept verbatim in the row's attributes, or counted as `unused` with its full path. Declaring a parent path never hides its children.
 - Fields that are read, not merely kept, include: Claude `thinking_tokens`, `server_tool_use`, `iterations`, every `tool_result` content part including `tool_reference`, `toolUseResult` for multi-result records, subagent messages present only inside `agent_progress`, signature-only thinking, exit codes, `structuredPatch` edits; Codex `base_instructions.text`, `git.commit_hash`, `originator`, `model_provider`, workspace roots, `context_window`, `agent_role` and `agent_path`, `phase`, `encrypted_content` as bytes, every `turn_context`; every column of Hermes `sessions`; ChatGPT citations, `content_references`, `search_result_groups`, canvas, search queries, selected sources, image results, async tasks, `weight`, inline cite marks; claude.ai `token_budget`, non-text tool results, per-block citations and timestamps, thinking summaries.
 - **Record outcomes per input:** `used`, `skipped` (with a declared reason) and `unreadable` (with the reason). They sum to the records read.
-- **Field faults per parse:** An attachment with an unreadable byte claim keeps its reason. Each such attachment adds one fault by kind and reason to the parse's counts. Field faults do not change the record outcome.
+- **Field faults per parse:** An attachment whose stated bytes cannot be read keeps its reason. Each such attachment adds one fault by kind and reason to the parse's counts. Field faults do not change the record outcome.
 - **Parse state per input chain** is the chain's state ([Parser versions](#parser-versions)): no parse, parsed to a length, or failed with its reason. A failure is a fact of its chain; there is no separate failure table. Only the chain's bytes under its parser version fail it: a record the parser cannot read, counts that differ, decoded bytes that differ from their declared hash, a parser panic with its message and location, or an input its origin's shape check refuses. Anything else met while parsing the chain (a busy database, a part planned from an earlier state, a scratch file that cannot be written, a bug in the parsing code) leaves the chain pending and it is parsed again; a failure of the machine itself (permissions, a full disk) stops the work, which is tried again.
 
 

@@ -95,12 +95,12 @@ impl<'a> Compiler<'a> {
         let measured = selection.measured;
         let alternates = (selection.unit == Unit::Messages)
             .then(|| {
-                let mut admitted = false;
+                let mut accepted = false;
                 let mut languages = Vec::new();
                 for clause in &selection.clauses {
                     if let Filter::Field(field) = &clause.filter {
                         match (field.field.declaration().name, &field.test) {
-                            ("alternate", Test::Bool(true)) => admitted = true,
+                            ("alternate", Test::Bool(true)) => accepted = true,
                             (
                                 "lang",
                                 Test::Special(
@@ -111,14 +111,14 @@ impl<'a> Compiler<'a> {
                                     | SpecialCondition::Known),
                                 ),
                             ) => {
-                                admitted = true;
+                                accepted = true;
                                 languages.extend(value.listed());
                             }
                             _ => {}
                         }
                     }
                 }
-                admitted.then_some(languages)
+                accepted.then_some(languages)
             })
             .flatten();
         let scope = RowContext::plain(selection.unit);

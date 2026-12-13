@@ -272,7 +272,7 @@ fn saved_rows<'a>(
     use std::borrow::Cow;
     reader.check()?;
     let relation = retained.relation.as_ref().ok_or_else(|| {
-        Failure::not_yet_available("this accepted line has no retained output declaration")
+        Failure::not_yet_available("this accepted line has no saved output declaration")
     })?;
     if retained.matches.is_none() && retained.current_fields.is_none() {
         return Ok(Cow::Borrowed(relation));

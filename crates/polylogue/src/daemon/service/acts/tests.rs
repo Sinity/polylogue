@@ -2846,7 +2846,7 @@ fn an_empty_mailbox_sweep_opens_no_archive_snapshot() {
 /// start, so a message pending for a session the index reads as ended stays
 /// pending with its flag raised, and the sweep after the catch-up records
 /// it `not_sent` (session-control.md, the mailbox). The start sweep reads
-/// neither live state nor the catch-up census, whose cost is the archive's
+/// neither live state nor the catch-up counts, whose cost is the archive's
 /// size.
 #[test]
 fn the_start_sweep_raises_flags_and_closes_nothing() {

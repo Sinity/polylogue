@@ -57,7 +57,7 @@ impl Daemon {
 /// (docs/operations.md).
 pub(crate) const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Admission, foreground priority and shutdown observe one transition.
+/// Starting a request, foreground priority and shutdown observe one transition.
 #[derive(Clone, Default)]
 pub(crate) struct Requests(Arc<Gate>);
 
@@ -69,7 +69,7 @@ struct Gate {
 
 #[derive(Default)]
 struct Activity {
-    admitted: usize,
+    running: usize,
     foreground: usize,
     background: bool,
     closing: Option<Instant>,
@@ -95,7 +95,7 @@ impl RunningRequest {
         }
     }
 
-    /// Keep the admission across a reader-free wait, including unwind.
+    /// Keep the request counted across a reader-free wait, including unwind.
     pub(in crate::daemon) fn waiting<T>(&self, wait: impl FnOnce() -> T) -> T {
         struct Restore<'a>(&'a RunningRequest);
         impl Drop for Restore<'_> {
@@ -115,7 +115,7 @@ impl Drop for RunningRequest {
     fn drop(&mut self) {
         let gate = &self.requests.0;
         let mut state = gate.state.locked();
-        state.admitted -= 1;
+        state.running -= 1;
         state.foreground -= usize::from(self.foreground.get());
         gate.changed.notify_all();
     }
@@ -136,7 +136,7 @@ impl Requests {
         if state.closing.is_some() {
             return Err(super::shutting_down());
         }
-        state.admitted += 1;
+        state.running += 1;
         Ok(RunningRequest {
             requests: self.clone(),
             foreground: Default::default(),
@@ -159,20 +159,20 @@ impl Requests {
 
     #[cfg(test)]
     pub(crate) fn running(&self) -> usize {
-        self.0.state.locked().admitted
+        self.0.state.locked().running
     }
 
     pub(crate) fn wait(&self) -> usize {
         let mut state = self.0.state.locked();
         let until = state.closing.unwrap_or_else(Instant::now);
-        while state.admitted > 0 {
+        while state.running > 0 {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
             }
             state = polylogue_model::unpoisoned(self.0.changed.wait_timeout(state, left)).0;
         }
-        state.admitted
+        state.running
     }
 
     /// Waits on this thread until `ready` holds, then runs `claim` under the

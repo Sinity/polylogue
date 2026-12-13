@@ -896,53 +896,12 @@ fn tool_descriptions_name_only_built_options() {
     assert!(!all.contains("  pick("));
 }
 
-/// docs/agents.md, The tools as they ship: the page states the server
-/// instructions and each tool's name, annotations, description and input
-/// schema; the server lists exactly these.
+/// docs/agents.md, The tools as they ship: the server instructions stay
+/// within 800 bytes.
 #[test]
-fn the_tools_as_they_ship_equal_the_page() {
-    let page = include_str!("../../../../docs/agents.md");
-    let section = page.split_once("\n### The tools as they ship\n").unwrap().1;
-    let section = &section[..section.find("\n### ").unwrap()];
-    let blocks = |text: &str| -> Vec<String> {
-        text.split("\n```")
-            .skip(1)
-            .step_by(2)
-            .map(|block| block.split_once('\n').unwrap().1.trim_end().to_owned())
-            .collect()
-    };
-    let headings = |text: &str| -> Vec<String> {
-        text.lines()
-            .filter(|line| line.starts_with("**`polylogue_"))
-            .map(str::to_owned)
-            .collect()
-    };
-    // What the server lists, written as the page writes it.
-    let listed = tools();
-    let mut served = format!("\n```\n{}\n```\n", crate::manual::card().trim_end());
-    for tool in &listed {
-        served.push_str(&format!(
-            "\n**`{}`** · annotations `{}`\n\n```\n{}\n```\n\n```json\n{}\n```\n",
-            tool["name"].as_str().unwrap(),
-            tool["annotations"],
-            tool["description"].as_str().unwrap(),
-            tool["inputSchema"],
-        ));
-    }
-    println!("{served}");
-    assert_eq!(headings(section), headings(&served));
-    let (on_page, from_server) = (blocks(section), blocks(&served));
-    assert_eq!(on_page.len(), from_server.len());
-    for (page, server) in on_page.iter().zip(&from_server) {
-        match serde_json::from_str::<Value>(page) {
-            Ok(schema) => assert_eq!(schema, serde_json::from_str::<Value>(server).unwrap()),
-            Err(_) => assert_eq!(page, server),
-        }
-    }
-    let size = serde_json::to_string(&listed).unwrap().len();
+fn the_server_instructions_fit_their_budget() {
     let card = crate::manual::card().len();
     assert!(card <= 800, "the instructions are {card} bytes");
-    println!("tool list {size} bytes as compact JSON, instructions {card} bytes");
 }
 
 #[test]

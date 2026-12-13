@@ -301,7 +301,7 @@ pub(in crate::writer) fn write_messages(
     )?;
     if alone {
         // These are the new direct projections assigned IDs in this batch.
-        // Associate each retained claim through the explicit selection key.
+        // Associate each statement through the explicit selection key.
         tx.prepare_cached(
             "UPDATE message_parse AS p SET message_pk=m.pk FROM message m
              WHERE m.pk>=?1 AND m.pk<=?2 AND p.pk=m.statement_pk",

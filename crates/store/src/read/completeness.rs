@@ -22,22 +22,22 @@ pub(super) struct ParsingPosition {
 }
 
 #[derive(PartialEq, Eq)]
-struct CensusPosition {
+struct CountsPosition {
     parsing: ParsingPosition,
     capture: u64,
 }
 
-struct CensusKey {
+struct CountsKey {
     scope: scope::ReadScopeToken,
-    position: CensusPosition,
+    position: CountsPosition,
     contracts: Vec<ParserContract>,
 }
 
-impl CensusKey {
+impl CountsKey {
     fn matches(
         &self,
         scope: &scope::ReadScopeToken,
-        position: &CensusPosition,
+        position: &CountsPosition,
         contracts: &[ParserContract],
     ) -> bool {
         self.scope.same(scope)
@@ -62,15 +62,15 @@ impl CensusKey {
 }
 
 #[derive(Default)]
-pub(crate) struct CensusCache {
-    state: RwLock<CensusCacheState>,
+pub(crate) struct CountsCache {
+    state: RwLock<CountsCacheState>,
     parse_changes: Mutex<ParseChanges>,
 }
 
 #[derive(Default)]
-struct CensusCacheState {
+struct CountsCacheState {
     latest: Option<MeasuredCoverage>,
-    measuring: Vec<Arc<CensusMeasurement>>,
+    measuring: Vec<Arc<CountsMeasurement>>,
 }
 
 /// Inputs a parse unit changed between two index positions.
@@ -94,7 +94,7 @@ struct ParseChanges {
 impl ParseChanges {
     fn append<'a>(
         &mut self,
-        base: &CensusKey,
+        base: &CountsKey,
         measured_inputs: Option<usize>,
         before: i64,
         through: i64,
@@ -124,7 +124,7 @@ impl ParseChanges {
         self.discard_measured(measured);
     }
 
-    fn for_key(&self, key: &CensusKey) -> bool {
+    fn for_key(&self, key: &CountsKey) -> bool {
         self.scope
             .as_ref()
             .is_some_and(|held| held.same(&key.scope))
@@ -138,7 +138,7 @@ impl ParseChanges {
         }
     }
 
-    fn affected(&self, key: &CensusKey, from: i64, through: i64) -> Option<Vec<String>> {
+    fn affected(&self, key: &CountsKey, from: i64, through: i64) -> Option<Vec<String>> {
         if from == through {
             return Some(Vec::new());
         }
@@ -158,8 +158,8 @@ impl ParseChanges {
 }
 
 struct MeasuredCoverage {
-    key: Arc<CensusKey>,
-    counts: Arc<ChainCensus>,
+    key: Arc<CountsKey>,
+    counts: Arc<ChainCounts>,
     inputs: HashMap<String, InputCoverage>,
 }
 
@@ -179,13 +179,13 @@ impl InputCoverage {
 }
 
 struct Measured {
-    counts: Arc<ChainCensus>,
+    counts: Arc<ChainCounts>,
     inputs: HashMap<String, InputCoverage>,
     /// A scoped update replaces only the named inputs of this exact cache entry.
-    base: Option<(Arc<CensusKey>, Vec<String>)>,
+    base: Option<(Arc<CountsKey>, Vec<String>)>,
 }
 
-impl CensusCache {
+impl CountsCache {
     /// A reader that sees the new SQLite position can use the same commit's
     /// input set. A failed commit leaves the previous set intact.
     pub(crate) fn commit_parsing(
@@ -213,7 +213,7 @@ impl CensusCache {
         Ok(())
     }
 
-    fn measure(&self, reader: &Reader<'_>, next: &CensusKey) -> Result<Measured> {
+    fn measure(&self, reader: &Reader<'_>, next: &CountsKey) -> Result<Measured> {
         let base = self
             .state
             .locked()
@@ -226,7 +226,7 @@ impl CensusCache {
         {
             return Ok(measured);
         }
-        let mut counts = ChainCensus::default();
+        let mut counts = ChainCounts::default();
         let inputs = reader.input_coverage(&next.contracts, None, |chain, origin| {
             chain.add(&mut counts, origin);
         })?;
@@ -240,8 +240,8 @@ impl CensusCache {
     fn advance(
         &self,
         reader: &Reader<'_>,
-        base: Arc<CensusKey>,
-        next: &CensusKey,
+        base: Arc<CountsKey>,
+        next: &CountsKey,
     ) -> Result<Option<Measured>> {
         let affected = self.parse_changes.locked().affected(
             next,
@@ -285,9 +285,9 @@ impl CensusCache {
     fn cached(
         &self,
         scope: &scope::ReadScopeToken,
-        position: &CensusPosition,
+        position: &CountsPosition,
         contracts: &[ParserContract],
-    ) -> Option<Arc<ChainCensus>> {
+    ) -> Option<Arc<ChainCounts>> {
         let state = match self.state.try_read() {
             Ok(state) => state,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
@@ -297,11 +297,11 @@ impl CensusCache {
     }
 }
 
-impl CensusCacheState {
-    /// A cold census needs changes committed while its snapshot is being
+impl CountsCacheState {
+    /// A cold counts needs changes committed while its snapshot is being
     /// counted. Its input count is unknown until it publishes; keep only
     /// each input's latest change until then.
-    fn parsing_base(&self, scope: &scope::ReadScopeToken) -> Option<(&CensusKey, Option<usize>)> {
+    fn parsing_base(&self, scope: &scope::ReadScopeToken) -> Option<(&CountsKey, Option<usize>)> {
         scope.check().ok()?;
         if let Some(latest) = self
             .latest
@@ -320,9 +320,9 @@ impl CensusCacheState {
     fn cached(
         &self,
         scope: &scope::ReadScopeToken,
-        position: &CensusPosition,
+        position: &CountsPosition,
         contracts: &[ParserContract],
-    ) -> Option<Arc<ChainCensus>> {
+    ) -> Option<Arc<ChainCounts>> {
         self.latest.as_ref().and_then(|latest| {
             latest
                 .key
@@ -332,20 +332,20 @@ impl CensusCacheState {
     }
 }
 
-struct CensusMeasurement {
-    key: Arc<CensusKey>,
+struct CountsMeasurement {
+    key: Arc<CountsKey>,
     result: Mutex<MeasurementResult>,
     ready: Condvar,
 }
 
 enum MeasurementResult {
     Measuring,
-    Measured(Arc<ChainCensus>),
+    Measured(Arc<ChainCounts>),
     Abandoned,
 }
 
-impl CensusMeasurement {
-    fn wait(self: &Arc<Self>, reader: &Reader<'_>) -> Result<Option<Arc<ChainCensus>>> {
+impl CountsMeasurement {
+    fn wait(self: &Arc<Self>, reader: &Reader<'_>) -> Result<Option<Arc<ChainCounts>>> {
         // Take the result lock in each wake so cancellation or a scope change
         // cannot fall between the waiter checking its state and parking.
         let wake = |measurement: Arc<Self>| {
@@ -372,7 +372,7 @@ impl CensusMeasurement {
                 stop.check()?;
             }
             match &*result {
-                MeasurementResult::Measured(census) => return Ok(Some(Arc::clone(census))),
+                MeasurementResult::Measured(counts) => return Ok(Some(Arc::clone(counts))),
                 MeasurementResult::Abandoned => return Ok(None),
                 MeasurementResult::Measuring => {}
             }
@@ -385,13 +385,13 @@ impl CensusMeasurement {
 }
 
 /// A caller's deadline or failure must release the measurement for other readers.
-struct MeasuringCensus<'a> {
-    cache: &'a CensusCache,
-    measurement: Arc<CensusMeasurement>,
+struct CountingChains<'a> {
+    cache: &'a CountsCache,
+    measurement: Arc<CountsMeasurement>,
     result: Option<Measured>,
 }
 
-impl Drop for MeasuringCensus<'_> {
+impl Drop for CountingChains<'_> {
     fn drop(&mut self) {
         let measurement = &self.measurement;
         let mut state = polylogue_model::unpoisoned(self.cache.state.write());
@@ -423,8 +423,8 @@ impl Drop for MeasuringCensus<'_> {
     }
 }
 
-impl MeasuringCensus<'_> {
-    fn publish(&self, state: &mut CensusCacheState, measured: Measured) {
+impl CountingChains<'_> {
+    fn publish(&self, state: &mut CountsCacheState, measured: Measured) {
         let key = &self.measurement.key;
         if let Some((base, affected)) = measured.base {
             let Some(latest) = state
@@ -543,7 +543,7 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
-/// The file counts of a census, and whether they are from before the
+/// The file counts of a count, and whether they are from before the
 /// restart (read back from the run state) because this run has not counted
 /// yet.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -578,8 +578,8 @@ impl FileCounts {
     }
 }
 
-/// The census judged against the origin table: each chain's state by origin.
-fn judge(census: &ChainCensus, contracts: &[ParserContract]) -> FileCounts {
+/// The counts judged against the origin table: each chain's state by origin.
+fn judge(chains: &ChainCounts, contracts: &[ParserContract]) -> FileCounts {
     use polylogue_model::chain::ChainStatusName as Status;
     let declared: BTreeMap<&str, &ParserContract> = contracts
         .iter()
@@ -591,10 +591,10 @@ fn judge(census: &ChainCensus, contracts: &[ParserContract]) -> FileCounts {
         entry.0 += n;
         entry.1 += bytes;
     };
-    for ((origin, status), n) in &census.chains {
+    for ((origin, status), n) in &chains.chains {
         let n = (
             *n,
-            census
+            chains
                 .bytes
                 .get(&(origin.clone(), *status))
                 .copied()
@@ -620,13 +620,13 @@ fn judge(census: &ChainCensus, contracts: &[ParserContract]) -> FileCounts {
                 Status::Refused => add(origin, FileState::Refused, n),
                 Status::Failed => add(origin, FileState::Failed, n),
                 Status::Parsing => {
-                    for (kind, n) in census.pending.get(origin).into_iter().flatten() {
+                    for (kind, n) in chains.pending.get(origin).into_iter().flatten() {
                         let state = match kind {
                             MissingKind::FilesReadAgain => FileState::ReadAgain,
                             MissingKind::NewLinesNotRead => FileState::NewLines,
                             _ => FileState::NotRead,
                         };
-                        let bytes = census
+                        let bytes = chains
                             .pending_bytes
                             .get(origin)
                             .and_then(|sums| sums.get(kind))
@@ -662,7 +662,7 @@ impl Reader<'_> {
         let mut inputs = HashMap::<String, InputCoverage>::new();
         let mut origins = HashMap::<String, Arc<str>>::new();
         if selected.is_none_or(|inputs| !inputs.is_empty()) {
-            self.visit_census(contracts, selected, |input, origin, chain| {
+            self.visit_counts(contracts, selected, |input, origin, chain| {
                 count(chain, &origin);
                 match inputs.entry(input) {
                     std::collections::hash_map::Entry::Occupied(mut input) => {
@@ -701,14 +701,8 @@ impl Reader<'_> {
         Ok(position)
     }
 
-    /// Current `(index_instance, parsing_position)` from `index.db` metadata.
-    pub fn parsing_position_mark(&self) -> Result<(String, i64)> {
-        let position = self.parsing_position()?;
-        Ok((position.index_instance, position.commit))
-    }
-
-    fn census_position(&self) -> Result<CensusPosition> {
-        Ok(CensusPosition {
+    fn counts_position(&self) -> Result<CountsPosition> {
+        Ok(CountsPosition {
             parsing: self.parsing_position()?,
             capture: self.conn()?.scalar(
                 "SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM inputs.meta
@@ -719,26 +713,26 @@ impl Reader<'_> {
     }
 
     /// Exact parsing coverage for the capture and parser state in this read.
-    pub(crate) fn chain_census_at_position(
+    pub(crate) fn chain_counts_at_position(
         &self,
         contracts: &[ParserContract],
-    ) -> Result<std::sync::Arc<ChainCensus>> {
-        let position = self.census_position()?;
-        let cache = &self.index_files()?.census;
+    ) -> Result<std::sync::Arc<ChainCounts>> {
+        let position = self.counts_position()?;
+        let cache = &self.index_files()?.counts;
         loop {
             self.check()?;
-            if let Some(census) = cache
+            if let Some(counts) = cache
                 .state
                 .locked()
                 .cached(&self.scope, &position, contracts)
             {
-                return Ok(census);
+                return Ok(counts);
             }
             // Another exact reader may have published while we moved from
             // the shared lock to the exclusive lock.
             let mut state = polylogue_model::unpoisoned(cache.state.write());
-            if let Some(census) = state.cached(&self.scope, &position, contracts) {
-                return Ok(census);
+            if let Some(counts) = state.cached(&self.scope, &position, contracts) {
+                return Ok(counts);
             }
             if let Some(measurement) = state
                 .measuring
@@ -747,14 +741,14 @@ impl Reader<'_> {
                 .cloned()
             {
                 drop(state);
-                if let Some(census) = measurement.wait(self)? {
-                    return Ok(census);
+                if let Some(counts) = measurement.wait(self)? {
+                    return Ok(counts);
                 }
                 continue;
             }
 
-            let measurement = Arc::new(CensusMeasurement {
-                key: Arc::new(CensusKey {
+            let measurement = Arc::new(CountsMeasurement {
+                key: Arc::new(CountsKey {
                     scope: self.scope_token(),
                     position,
                     contracts: contracts.to_vec(),
@@ -764,27 +758,27 @@ impl Reader<'_> {
             });
             state.measuring.push(Arc::clone(&measurement));
             drop(state);
-            let mut measuring = MeasuringCensus {
+            let mut measuring = CountingChains {
                 cache,
                 measurement,
                 result: None,
             };
             let measured = cache.measure(self, &measuring.measurement.key)?;
-            let census = Arc::clone(&measured.counts);
+            let counts = Arc::clone(&measured.counts);
             measuring.result = Some(measured);
             self.check()?;
-            return Ok(census);
+            return Ok(counts);
         }
     }
 
-    /// What a reply is missing, from a census of this read's snapshot,
+    /// What a reply is missing, from a count of this read's snapshot,
     /// measured now when no reader has measured it yet.
     pub fn missing(&self, contracts: &[ParserContract]) -> Result<Vec<Missing>> {
         self.read_missing(contracts, true)
     }
 
-    /// [`Self::missing`] without measuring: when no census of this snapshot
-    /// is measured yet, the counts stored by the last census (before a
+    /// [`Self::missing`] without measuring: when no counts of this snapshot
+    /// is measured yet, the counts stored by the last counts (before a
     /// restart too) stand in, with a note saying so.
     pub fn missing_during_catch_up(&self, contracts: &[ParserContract]) -> Result<Vec<Missing>> {
         self.read_missing(contracts, false)
@@ -800,23 +794,23 @@ impl Reader<'_> {
     /// counts and what the writer stores in the run state.
     pub fn file_counts(&self, contracts: &[ParserContract]) -> Result<FileCounts> {
         check_contracts(contracts)?;
-        let census = self.chain_census_at_position(contracts)?;
-        Ok(judge(&census, contracts))
+        let counts = self.chain_counts_at_position(contracts)?;
+        Ok(judge(&counts, contracts))
     }
 
     fn read_missing(&self, contracts: &[ParserContract], count: bool) -> Result<Vec<Missing>> {
         check_contracts(contracts)?;
         let token = self.scope_token();
         let conn = self.conn()?;
-        let census = if count {
-            Some(self.chain_census_at_position(contracts)?)
+        let counts = if count {
+            Some(self.chain_counts_at_position(contracts)?)
         } else {
             self.index_files()?
-                .census
-                .cached(&self.scope, &self.census_position()?, contracts)
+                .counts
+                .cached(&self.scope, &self.counts_position()?, contracts)
         };
-        let files = match &census {
-            Some(census) => judge(census, contracts),
+        let files = match &counts {
+            Some(counts) => judge(counts, contracts),
             None => self.stored_file_counts()?,
         };
         let mut missing = files.missing();
@@ -840,10 +834,10 @@ impl Reader<'_> {
         Ok(missing)
     }
 
-    /// The counts the last census stored ([`crate::run_state`]), marked as
+    /// The counts the last counts stored ([`crate::run_state`]), marked as
     /// from before this run's count.
     pub fn stored_file_counts(&self) -> Result<FileCounts> {
-        crate::run_state::stored_census(&self.archive().paths.run_state())
+        crate::run_state::stored_counts(&self.archive().paths.run_state())
     }
 }
 

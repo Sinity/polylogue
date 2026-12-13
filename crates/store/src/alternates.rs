@@ -20,6 +20,7 @@ use rusqlite::{Connection, params};
 use std::collections::BTreeSet;
 
 /// Derive the stable preference key used by `reading.alternates`.
+#[cfg(any(test, feature = "fixture"))]
 pub fn key(alternate: &Alternate) -> String {
     match &alternate.to_lang {
         Some(lang) => format!("{}:{lang}", alternate.kind.as_str()),
@@ -203,6 +204,7 @@ impl Reader<'_> {
 
     /// An explicit read may show an earlier source revision. Fresh matches
     /// take precedence within each key; clocks never break an ambiguity.
+    #[cfg(any(test, feature = "fixture"))]
     pub fn selected_alternate(
         &self,
         source: &str,

@@ -588,8 +588,8 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "assistant-event",
-        help: "Admit one versioned shell assistant event from standard input",
-        reason: "Give the first-party shell assistant a durable archive receipt",
+        help: "Store one versioned shell assistant event from standard input",
+        reason: "Store the first-party shell assistant's events in the archive and say where they are",
         run: CommandRunner::Daemon(daemon::<H::AssistantEvent>()),
         read_stdin: Some(local::assistant_frame),
         writes: true,

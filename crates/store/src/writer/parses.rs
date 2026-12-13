@@ -19,14 +19,14 @@ pub(crate) struct ChangedNames {
     /// Sessions to compose whole, by the names statements give them and by
     /// the sessions those names were shown as when each was named
     /// ([`ChangedNames::compose_whole`]). Used when a change can affect
-    /// every claim in the session, such as a new alias.
+    /// every statement in the session, such as a new alias.
     pub whole: BTreeSet<String>,
     /// Sessions a chain began to state before any message of theirs, as
     /// stated.
     pub newly_stated: BTreeSet<String>,
     /// Messages whose statements changed, by stated message ID.
     pub messages: BTreeMap<String, super::session_rows::ChangedMessage>,
-    /// Disposable projections admitted by this unit or its successful predecessors.
+    /// Disposable projections accepted by this unit or its successful predecessors.
     pub(in crate::writer) prepared: super::session_rows::PreparedValues,
     /// Sessions whose stated message membership or ancestry has changed.
     pub message_facts: BTreeMap<String, super::session_rows::MessageScope>,
@@ -350,7 +350,7 @@ fn write_background_outcomes(
     Ok(())
 }
 
-/// Admit each reading once per step, whether the declaration or one of
+/// Accept each reading once per step, whether the declaration or one of
 /// its members arrived first. A declaration with zero members is evidence.
 fn write_copies(
     tx: &Connection,
@@ -408,13 +408,13 @@ fn write_copies(
             continue;
         };
         let id = message.to_string();
-        let admitted = tx.prepare_cached(
+        let accepted = tx.prepare_cached(
             "INSERT INTO shared_prefix_message(prefix_pk,message_id,position,record_position,agreeing_blocks)
              VALUES (?1,?2,?3,?4,?5)
              ON CONFLICT DO UPDATE SET agreeing_blocks=excluded.agreeing_blocks
              WHERE agreeing_blocks IS excluded.agreeing_blocks",
         )?.execute(params![key,id,position[0].to_string(),position[1].to_string(),agreeing_blocks.as_ref().map(|hash| hash.0.as_slice())])?;
-        if admitted == 0 {
+        if accepted == 0 {
             return Err(StoreError::Invalid(
                 "one copy witness gives conflicting block evidence".into(),
             ));

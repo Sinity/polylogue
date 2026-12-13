@@ -88,7 +88,7 @@ fn standings(
     Ok(())
 }
 
-/// Admitted revisions are immutable. A standing can change but its owner
+/// Accepted revisions are immutable. A standing can change but its owner
 /// never disappears or moves. Leave unchanged rows and their indexes alone.
 pub(crate) fn recompute(conn: &Connection, roots: BTreeSet<String>) -> Result<()> {
     if roots.is_empty() {

@@ -16,6 +16,41 @@
 //! archive commits alone (chain progress of stored chains, alternate text)
 //! is applied here from what the archive writer hands over with each commit,
 //! up to the position kept in the index's `meta` as `archive_position`.
+//!
+//! **Batches.** One `index.db` transaction holds a batch of independent
+//! units: each group of parsed rows, summary write or search update. The
+//! first unit can roll back the empty transaction; later units run inside
+//! savepoints, so a refused unit rolls back alone and its neighbours in the
+//! queue never run again to find out which one failed. Each parse unit
+//! writes its statements, checks that the partial parses of one version
+//! agree, and withdraws statements missing from its last part before it is
+//! accepted. Only accepted units contribute changed names and earliest
+//! affected positions. Before commit the writer resolves the final aliases,
+//! adds dependent keys and whole sessions, composes each affected message
+//! once from the current statements, finishes each affected session once
+//! and marks its summaries pending. Nothing crosses the commit on behalf of
+//! a later batch.
+//!
+//! **When a batch commits.** At once for a live capture, the foreground
+//! completion or failure of an import, a flush, a waiting reader or a stop.
+//! During catch-up also when the last parse for this index returns with no
+//! ready work left, after 250 ms with no new group, or when the batch
+//! covers 200,000 rows, 512 MB of input, 20 seconds, or the rows that at the
+//! previous batch's pages per row would write 256 MiB of log: a commit
+//! writes every page the batch changed, so without that bound a batch's log
+//! grows to the writer's page cache. A part waiting for memory ends no
+//! batch. Export deliveries commit before the next delivery starts.
+//!
+//! **Attached archive files.** The connection has `inputs.db` and
+//! `authored.db` attached, and a transaction that reads an attached file
+//! keeps the state it first saw. So nothing reads them inside a batch: what
+//! a group needs from `inputs.db` is read on a separate connection, and the
+//! index takes in archive commits between batches.
+//!
+//! **Failure.** A batch that fails to commit is rolled back whole; its
+//! waiting callers are told and nothing it wrote is remembered. Its inputs
+//! stay pending by their chains' parse positions, which commit with the
+//! rows they describe.
 
 use crate::ConnExt as _;
 use crate::OptionExt as _;
@@ -68,8 +103,9 @@ use crate::archive::writer::captured::stored_parse_chain;
 use crate::encoding::{PreparedDocument, PreparedMessage, block_text};
 use crate::index::file::{AUTHORED_COMMIT, INPUTS_COMMIT, index_position};
 pub use batch::{
-    ArchiveWriteWork, Batch, ContainerDirectory, DatabaseLog, ImportMember, InContainer, InFlight,
-    InputKey, Observation, ParseCheckpoint, ParsePart, PublicationOutcome, Receipt, WriteReport,
+    ArchiveWriteWork, Batch, CommitResult, ContainerDirectory, DatabaseLog, ImportMember,
+    InContainer, InFlight, InputKey, Observation, ParseCheckpoint, ParsePart, PublicationOutcome,
+    WriteReport,
 };
 use capture::ParsedBatch;
 pub use capture::Waits;
@@ -116,8 +152,8 @@ enum IndexWriterMessage {
     FinishSearch(SearchReply),
     /// How many sessions wait for their summaries.
     SummariesPending(SyncSender<Result<u64>>),
-    /// A file census to store in place of the last one.
-    Census(crate::read::FileCounts),
+    /// A file counts to store in place of the last one.
+    Counts(crate::read::FileCounts),
     /// Finished stages' rates to keep for later estimates.
     StageRuns(Vec<crate::activity::StageRun>),
     /// Catch-up has walked every input with nothing pending: the index's
@@ -267,7 +303,7 @@ impl WriterQueue {
 const ROWS_PER_TRANSACTION: usize = 50_000;
 
 /// Groups waiting for the writer before senders block. A batch's bytes stay
-/// counted against the parse pool's limit until the writer admits or refuses it
+/// counted against the parse pool's limit until the writer accepts or refuses it
 /// ([`InFlight`]), so that limit bounds their memory, not this depth. The
 /// writer commits every group waiting at the start of its turn together,
 /// up to [`ROWS_PER_TRANSACTION`] and [`BYTES_PER_TRANSACTION`]; with four
@@ -432,7 +468,7 @@ impl Writer {
         self.sender.clone()
     }
 
-    /// The archive position known to have reached durable storage.
+    /// The archive position known to have reached synced storage.
     pub fn archive_position(&self) -> crate::archive::writer::Position {
         self.sender.archive.commit_reader().position()
     }
@@ -674,7 +710,7 @@ pub struct WriterSender {
 
 impl WriterSender {
     /// Register the owning engine's bounded inbox before its initial read.
-    /// A cue means to check receipts and archive progress, never success.
+    /// A cue means to check results and archive progress, never success.
     pub fn wake_catch_up(&self, cue: crossbeam_channel::Sender<()>) {
         *self.index.published.progress.locked() = Some(cue);
     }
@@ -862,7 +898,7 @@ impl WriterSender {
     /// this is for a caller that must see the result (`--until-idle`, tests).
     pub fn summarize(&self) -> Result<u64> {
         // A prior send can still be crossing from the archive queue to
-        // this index. Do not let the summary and search fence pass it.
+        // this index. Do not let the summary and search wait pass it.
         self.archive.flush()?;
         self.summarize_index()
     }
@@ -972,7 +1008,7 @@ struct IndexWriterThread {
     /// Sessions whose current pending summaries serve a foreground write.
     /// Background arrivals keep their live deadline until the final summary
     /// applies. Queue priority belongs to this writer; pending rows remain
-    /// the durable record after it stops.
+    /// the synced record after it stops.
     foreground_summaries: HashSet<i64>,
     /// The index transaction the writer has open across turns.
     batch: Option<OpenBatch>,
@@ -1078,7 +1114,7 @@ impl OpenBatch {
     ) -> Self {
         Self {
             publisher: batch::Publisher {
-                receipt: Receipt::default(),
+                receipt: CommitResult::default(),
                 progress,
             },
             pending: None,
@@ -1128,18 +1164,16 @@ impl IndexWriterThread {
             return;
         };
         if let Some(pending) = batch.pending.take() {
-            // Composition stays in the open transaction. The census locks
+            // Composition stays in the open transaction. The counts locks
             // protect its publication, which starts only at the outer commit.
             let compose = |writer: &mut Self| {
                 let mut meter = record::WorkMeter::compose(&writer.index);
-                let foreground = crate::timing::time(crate::timing::TimedStage::Rows, || {
-                    pending.finish(
-                        &writer.index,
-                        writer.location.price_catalog(),
-                        &mut meter.messages,
-                        &writer.foreground_summaries,
-                    )
-                })?;
+                let foreground = pending.finish(
+                    &writer.index,
+                    writer.location.price_catalog(),
+                    &mut meter.messages,
+                    &writer.foreground_summaries,
+                )?;
                 meter.composed();
                 writer.foreground_summaries.extend(foreground);
                 Ok(meter.messages.written_messages)
@@ -1164,11 +1198,9 @@ impl IndexWriterThread {
             return;
         }
         let started = std::time::Instant::now();
-        let committed = self.files.census.commit_parsing(&batch.parsed, || {
+        let committed = self.files.counts.commit_parsing(&batch.parsed, || {
             crate::fault::check("write.batch_commit", "")?;
-            crate::timing::time(crate::timing::TimedStage::Commit, || {
-                Ok(self.index.execute_batch("COMMIT")?)
-            })
+            Ok(self.index.execute_batch("COMMIT")?)
         });
         match committed {
             Ok(()) => {
@@ -1201,7 +1233,7 @@ impl IndexWriterThread {
             }
             Err(error) => {
                 // A failed COMMIT with no transaction left cannot establish
-                // whether the disk contains the admitted units.
+                // whether the disk contains the accepted units.
                 if self.index.is_autocommit() {
                     batch.publisher.resolve(PublicationOutcome::Unknown);
                     self.stop.cancel();
@@ -1394,14 +1426,14 @@ impl IndexWriterThread {
         let mut flushes = Vec::new();
         let mut summarize_waits = Vec::new();
         let mut pending_counts = Vec::new();
-        let mut censuses = Vec::new();
+        let mut counts_cache = Vec::new();
         let mut stage_runs = Vec::new();
         let mut filled = false;
         let mut recomputes = Vec::new();
         let mut agains = Vec::new();
         let mut summary_writes = Vec::new();
         let mut search_writes = Vec::new();
-        let mut search_fences = Vec::new();
+        let mut search_waits = Vec::new();
         let mut coverage = Vec::new();
         let mut live_clock = Vec::new();
         let mut replacements = Vec::new();
@@ -1483,7 +1515,7 @@ impl IndexWriterThread {
             let mut rows = 0;
             let mut bytes = 0;
             let copying = self.copying.is_some();
-            let search_waited = self.search.has_fences();
+            let search_waited = self.search.has_waits();
             // The rows this turn may take before the open batch's expected
             // log reaches [`BATCH_LOG_BYTES`]; the first group is taken all
             // the same.
@@ -1594,15 +1626,15 @@ impl IndexWriterThread {
                     false
                 }
                 IndexWriterMessage::FinishSearch(reply) => {
-                    search_fences.push(reply);
+                    search_waits.push(reply);
                     false
                 }
                 IndexWriterMessage::SummariesPending(reply) => {
                     pending_counts.push(reply);
                     false
                 }
-                IndexWriterMessage::Census(counts) => {
-                    censuses.push(counts);
+                IndexWriterMessage::Counts(counts) => {
+                    counts_cache.push(counts);
                     false
                 }
                 IndexWriterMessage::StageRuns(runs) => {
@@ -1653,7 +1685,7 @@ impl IndexWriterThread {
                 self.after_log_copy(done);
             }
             if !group.is_empty() {
-                crate::timing::time(crate::timing::TimedStage::Rows, || self.write_group(group));
+                self.write_group(group);
             }
             // A fold reads the unordered step's marks on another connection.
             // Its acknowledgement, like a reader's, needs the outer commit.
@@ -1720,7 +1752,7 @@ impl IndexWriterThread {
                 let _ = reply.send(result);
             }
             let search_waited = search_waited
-                || !search_fences.is_empty()
+                || !search_waits.is_empty()
                 || summarize_waits.iter().any(|(_, search)| search.is_some())
                 || flushes.iter().any(|(_, search, _)| search.is_some());
             if search_waited {
@@ -1777,7 +1809,7 @@ impl IndexWriterThread {
                 || !(replacements.is_empty()
                     && agains.is_empty()
                     && recomputes.is_empty()
-                    && search_fences.is_empty()
+                    && search_waits.is_empty()
                     && summarize_waits.is_empty()
                     && coverage.is_empty()
                     && live_clock.is_empty()
@@ -1865,9 +1897,7 @@ impl IndexWriterThread {
             for (input, chain, length, replacement, reply) in replacements.drain(..) {
                 let _doing = crate::activity::doing("replacing a chain's parse");
                 let weight = replacement.weight();
-                let result = crate::timing::time(crate::timing::TimedStage::Rows, || {
-                    self.replace_chain(input, chain, length, replacement)
-                });
+                let result = self.replace_chain(input, chain, length, replacement);
                 if result.is_ok()
                     && let Some(batch) = &mut self.batch
                     && batch.pending.is_some()
@@ -1906,11 +1936,11 @@ impl IndexWriterThread {
                 let _doing = crate::activity::doing("recomputing an index group");
                 let _ = reply.send(self.recompute_step(budget));
             }
-            if let Some(counts) = censuses.drain(..).next_back()
+            if let Some(counts) = counts_cache.drain(..).next_back()
                 && let Err(error) =
-                    crate::run_state::record_census(&self.location.paths.run_state(), &counts)
+                    crate::run_state::record_counts(&self.location.paths.run_state(), &counts)
             {
-                crate::log!(warning, "writer: file census: {error}");
+                crate::log!(warning, "writer: file counts: {error}");
             }
             if !stage_runs.is_empty() {
                 let runs = std::mem::take(&mut stage_runs);
@@ -1941,7 +1971,7 @@ impl IndexWriterThread {
                 );
             }
 
-            for reply in search_fences.drain(..) {
+            for reply in search_waits.drain(..) {
                 self.finish_search(reply);
             }
             for (reply, search) in summarize_waits.drain(..) {
@@ -2293,7 +2323,7 @@ impl IndexWriterThread {
         }
     }
 
-    /// Queue neighbours share publication, never admission. Release each
+    /// Queue neighbours share publication, never commit. Release each
     /// payload before answering its sender or taking the next unit.
     fn write_group(&mut self, group: Vec<capture::ParsedGroup>) {
         let _doing = crate::activity::doing("writing parsed rows");
@@ -2331,7 +2361,7 @@ impl IndexWriterThread {
                         .batch
                         .as_ref()
                         .map(|open| open.publisher.receipt.clone());
-                    let answer = result.map(|parse| checkpoint.admitted(parse, receipt));
+                    let answer = result.map(|parse| checkpoint.accepted(parse, receipt));
                     if continues
                         && let Ok(next) = &answer
                         && next
@@ -2339,7 +2369,7 @@ impl IndexWriterThread {
                             .is_some_and(|receipt| receipt.outcome().is_none())
                         && let Some(open) = &mut self.batch
                     {
-                        // The export cursor must be durable before the next delivery.
+                        // The export cursor must be synced before the next delivery.
                         let progress = self.published.clone();
                         open.owed.push(Box::new(move |lost| {
                             let _ = reply.send(match lost {
@@ -2350,7 +2380,7 @@ impl IndexWriterThread {
                         }));
                     } else {
                         // Live appends request an immediate commit, but
-                        // their workers only need the admitted checkpoint.
+                        // their workers only need the accepted checkpoint.
                         let _ = reply.send(answer);
                         self.published.wake();
                     }
@@ -2395,7 +2425,7 @@ impl IndexWriterThread {
         }
     }
 
-    /// Admit one atomic unit. Earlier groups already have their receipt
+    /// Accept one atomic unit. Earlier groups already have their result
     /// or an answer waiting on the publisher. Only independent members of
     /// this same reply can still need a rollback reported here.
     fn write(
@@ -2547,9 +2577,9 @@ impl IndexWriterThread {
             .batch
             .as_mut()
             .expect("admitted parse has an open batch");
-        for admitted in batches {
-            batch.rows += weight(admitted);
-            batch.bytes += input_bytes(admitted);
+        for accepted in batches {
+            batch.rows += weight(accepted);
+            batch.bytes += input_bytes(accepted);
         }
         batch.after.parse_batches += batches.len() as u64;
         batch.after.messages += messages;
@@ -2557,7 +2587,7 @@ impl IndexWriterThread {
     }
 
     /// Whether `step` is an export delivery the index has already applied
-    /// ([`crate::wire_shapes::admit`]). A unit of such steps needs no write.
+    /// ([`crate::wire_shapes::check_part`]). A unit of such steps needs no write.
     fn export_applied(
         &self,
         input: &str,
@@ -2566,7 +2596,7 @@ impl IndexWriterThread {
         step: &PreparedPart,
     ) -> Result<bool> {
         Ok(step.delivery.is_some()
-            && crate::wire_shapes::admit(&self.index, input, chain, length, step)?.is_none())
+            && crate::wire_shapes::check_part(&self.index, input, chain, length, step)?.is_none())
     }
 
     /// Writes parse rows in one index transaction: `write` puts the steps'
@@ -2637,7 +2667,7 @@ impl IndexWriterThread {
         };
         write(&tx, &archive, &unit.changes, &mut unit.names)?;
         archive.commit()?;
-        unit.admit(&tx)?;
+        unit.finish_chains(&tx)?;
         crate::fault::check("write.index_commit", "")?;
         if let Some(input) = reparsed {
             crate::fault::check("reparse.commit", input)?;
@@ -2649,7 +2679,7 @@ impl IndexWriterThread {
             inputs: inputs.iter().map(|&input| input.to_owned()).collect(),
         });
         let commit_time = if reparsed.is_none() || self.batch.is_some() {
-            tx.admit()?;
+            tx.release_into_batch()?;
             let batch = self.batch.get_or_insert_with(|| {
                 OpenBatch::new(
                     self.published.clone(),
@@ -2674,9 +2704,9 @@ impl IndexWriterThread {
             )?;
             meter.composed();
             let started = std::time::Instant::now();
-            self.files.census.commit_parsing(parsed.as_slice(), || {
-                crate::timing::time(crate::timing::TimedStage::Commit, || tx.commit())
-            })?;
+            self.files
+                .counts
+                .commit_parsing(parsed.as_slice(), || tx.commit())?;
             self.foreground_summaries.extend(foreground);
             started.elapsed()
         };

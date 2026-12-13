@@ -25,7 +25,7 @@ pub struct AssetMatch {
     pub input: String,
     pub chain: i64,
     pub observation: String,
-    /// Body start in an admitted file frame. Ordinary members occupy the whole input.
+    /// Body start in an accepted file frame. Ordinary members occupy the whole input.
     pub body_offset: Option<u64>,
     pub blob: Option<BlobHash>,
     pub source_version: String,
@@ -312,7 +312,7 @@ impl Reader<'_> {
         } else if origin == bundle::FORMAT
             && let Some(hash) = source.blob
         {
-            // A portable inline reference is still a claim about the sender.
+            // A portable inline reference is still a statement about the sender.
             // Only this import's verified blob member can make it readable.
             for scope in &scopes {
                 self.check()?;
@@ -509,7 +509,7 @@ impl AssetMatch {
 
 impl AttachmentExport {
     // Import inputs are content-addressed. A split chain has no single
-    // blob extent, so establish its hash once and check the admitted ID.
+    // blob extent, so establish its hash once and check the accepted ID.
     fn receive(&mut self, reader: &Reader<'_>, asset: &AssetMatch) -> Result<BlobHash> {
         let expected = BlobHash::parse(&asset.input)
             .map_err(|_| StoreError::stored_data("invalid attachment member hash"))?;
@@ -653,7 +653,7 @@ fn matching_chatgpt_export_scopes(
     Ok(scopes)
 }
 
-/// A portable candidate grants access only through a matching member admitted
+/// A portable candidate grants access only through a matching member accepted
 /// with the receiving import. Provider IDs and archive-wide blobs are not proof.
 fn bundle_matches(
     conn: &Connection,
@@ -852,7 +852,7 @@ fn scope_matches(
         return Ok(());
     }
     // A sidecar describes this ID throughout the namespace. Read it once
-    // against its admitted revision, even with many same-ID members.
+    // against its accepted revision, even with many same-ID members.
     let mut meta=conn.prepare_cached(
         "SELECT DISTINCT x.name,x.media_type,x.size FROM import_member m
          JOIN import_asset_metadata x ON x.input=m.input AND x.sidecar=m.sidecar AND x.revision=m.revision
