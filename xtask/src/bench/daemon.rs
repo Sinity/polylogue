@@ -902,6 +902,8 @@ pub fn writer_record(log: &str) -> BTreeMap<String, f64> {
         ("vm_steps", " VM steps"),
         ("pages_written", " pages written"),
         ("sessions_composed_whole", " sessions composed whole"),
+        ("message_values_read", " full message values read"),
+        ("prepared_values", " prepared projections reused"),
         ("folds_read", " folds read"),
         ("session_rows", " session rows"),
         ("borrowed_folds", " borrowed folds read"),
@@ -919,6 +921,10 @@ pub fn writer_record(log: &str) -> BTreeMap<String, f64> {
         ),
         ("on_the_summary_thread", ", on the summary thread "),
         ("on_the_summary_thread", ", for summaries "),
+        (
+            "peak_prepared_bytes",
+            " prepared projections reused, peak charge ",
+        ),
         ("borrowed_fold_rows", " borrowed folds read "),
         ("checkpoint_pages", " checkpoints copied "),
     ] {

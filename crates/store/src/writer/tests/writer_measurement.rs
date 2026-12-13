@@ -264,12 +264,19 @@ fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
     }
     assert_eq!(after.messages - before.messages, WIDTH * decisions);
     assert_eq!(composed, WIDTH * decisions - shown);
-    assert_eq!(
-        after.message_reads.full_values - before.message_reads.full_values,
-        WIDTH * decisions
-    );
-    // Event discovery and election each traverse the affected claims.
-    assert_eq!(events, 2 * candidates);
+    let decoded = after.message_reads.full_values - before.message_reads.full_values;
+    let prepared = after.message_reads.prepared_values - before.message_reads.prepared_values;
+    assert_eq!(decoded + prepared, WIDTH * decisions);
+    // A distinct later version may lose to an earlier publication. Equal
+    // statements share the exact stored piece, whichever input wins credit.
+    if distinct {
+        assert!(prepared >= WIDTH);
+    } else {
+        assert_eq!(decoded, 0);
+    }
+    assert!((1..=32 * 1024 * 1024).contains(&after.message_reads.peak_prepared_charge));
+    // Only election needs the statements. Discovery needs session names.
+    assert_eq!(events, candidates);
     let pool = writer.read_pool(1, 8 << 20).unwrap();
     let reader = pool.reader().unwrap();
     let conn = reader.conn().unwrap();
@@ -376,7 +383,7 @@ fn overlapping_writer_cost() {
         });
         let after = record();
         eprintln!(
-            "stride={stride:?} reverse={reverse} window={window} peak_bytes={peak} batches={} composed={} statement_reads={} sql_statements={} steps={} parse_steps={} pages={} parse={:?} compose={:?} full_values={}",
+            "stride={stride:?} reverse={reverse} window={window} peak_bytes={peak} batches={} composed={} statement_reads={} sql_statements={} steps={} parse_steps={} pages={} parse={:?} compose={:?} full_values={} prepared_values={} peak_prepared_charge={}",
             after.batches - before.batches,
             after.composed_messages - before.composed_messages,
             record::MESSAGE_READS.load(Relaxed) - reads,
@@ -387,6 +394,8 @@ fn overlapping_writer_cost() {
             after.parse_rows - before.parse_rows,
             after.compose - before.compose,
             after.message_reads.full_values - before.message_reads.full_values,
+            after.message_reads.prepared_values - before.message_reads.prepared_values,
+            after.message_reads.peak_prepared_charge,
         );
         let shown = if stride.is_none() {
             WIDTH * INPUTS
