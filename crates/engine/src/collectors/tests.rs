@@ -216,3 +216,45 @@ fn collector_acceptance_requires_the_complete_archived_body() {
         "revision is not archived"
     );
 }
+
+/// A commit is visible to readers before its sync ends. The spool's copy
+/// is the other copy of the bytes, so the collector accepts only a commit
+/// the writer has synced.
+#[test]
+fn collector_acceptance_waits_for_the_commit_to_be_synced() {
+    use polylogue_store::fault;
+    let home = polylogue_testkit::ClaudeHome::new();
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 64 << 10);
+    let spool = engine.config.state_dir().join("drive/ai-studio");
+    std::fs::create_dir_all(&spool).unwrap();
+    let paths = CollectorPaths {
+        home: &home.home,
+        state: home.dir.path(),
+        spool: &spool,
+    };
+    let complete =
+        br#"{"runSettings":{},"chunkedPrompt":{"chunks":[{"role":"user","text":"synced bytes"}]}}"#;
+    std::fs::write(paths.state.join("expected.json"), complete).unwrap();
+    std::fs::write(spool.join("1AbC.json"), complete).unwrap();
+    let archive = engine.capture.collector_archive();
+    fault::arm("write.archive_sync", "", fault::Action::Hold, 0, 1);
+    std::thread::scope(|scope| {
+        let capture = scope.spawn(|| engine.run_until_idle());
+        assert!(fault::wait_held_within(std::time::Duration::from_secs(60)));
+        // The capture's commit is visible and its sync has not ended.
+        assert_eq!(
+            archive
+                .advance("ai-studio", &ARCHIVE_ACCEPTANCE, &paths)
+                .unwrap_err()
+                .to_string(),
+            "revision is not archived"
+        );
+        fault::release();
+        let pass = capture.join().unwrap().unwrap();
+        assert!(pass.errors.is_empty(), "{pass:?}");
+    });
+    fault::clear();
+    archive
+        .advance("ai-studio", &ARCHIVE_ACCEPTANCE, &paths)
+        .unwrap();
+}

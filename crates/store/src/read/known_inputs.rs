@@ -226,6 +226,10 @@ impl Reader<'_> {
                     facts: seen.observation.facts(owner),
                     chain: revision.map(|r| r.chain),
                     stored: revision.map_or(0, |r| r.length as u64),
+                    committed_at: revision
+                        .map_or(0, |r| r.commit_number)
+                        .max(seen.observation.commit_number)
+                        .max(0) as u64,
                 }
             })
             .collect();

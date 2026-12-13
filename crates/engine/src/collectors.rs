@@ -127,6 +127,8 @@ pub(crate) struct CollectorArchive {
     pub machine: String,
     pub reads: Arc<polylogue_store::ReadPool>,
     pub blobs: Arc<polylogue_store::blobs::Blobs>,
+    /// Its commit positions, published only after each commit's sync.
+    pub writer: polylogue_store::WriterSender,
 }
 
 impl crate::capture::Capture {
@@ -135,6 +137,7 @@ impl crate::capture::Capture {
             machine: self.config.machine.clone(),
             reads: Arc::clone(&self.reads),
             blobs: Arc::clone(&self.blobs),
+            writer: self.writer.clone(),
         }
     }
 }
@@ -161,6 +164,10 @@ impl CollectorArchive {
             text
         };
         let advanced = advance(paths, &|path, hash, length| {
+            // A commit is visible to readers before its sync ends. Only what
+            // the writer published after its sync is on disk, and only that
+            // may release the spool's copy, the one other copy of the bytes.
+            let durable = self.writer.archive().committed_position().inputs;
             let reader = self.reads.reader().map_err(|e| keep(e.into()))?;
             let known = reader
                 .known_watched_input_at(&self.machine, path.as_os_str().as_encoded_bytes())
@@ -173,6 +180,7 @@ impl CollectorArchive {
             if (known.format != origin && !owned_side_file)
                 || known.stored != length
                 || known.chain.is_none()
+                || known.committed_at > durable
             {
                 return Ok(false);
             }
