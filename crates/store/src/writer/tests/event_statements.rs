@@ -449,6 +449,109 @@ fn a_renamed_winner_moves_across_pages_and_withdrawal_restores_the_other_source(
     assert_eq!(rows(&w, STATEMENTS).len(), 2);
 }
 
+const SHOWN_EVENT: &str = "SELECT e.id, e.kind, i.id AS input, s.id AS session FROM event e
+    JOIN event_parse p ON p.pk=e.statement_pk JOIN input_key i ON i.pk=p.input_pk
+    JOIN session s ON s.pk=e.session_pk";
+
+fn aliased_event_with_unrelated_winner(alias_first: bool) -> (TestArchive, String, String) {
+    crate::writer::session_rows::set_events_per_page(1);
+    let w = test_archive();
+    let mut copied = stated("copied", 1_000, (10, 20));
+    let shown_id = crate::encoding::event_content_id(&copied).unwrap();
+    copied.session = Some(sid("copy"));
+    let copy_id = crate::encoding::event_content_id(&copied).unwrap();
+    assert_ne!(copy_id, shown_id);
+    let mut copy = batch("copy", Route::Capture, 0, vec![], &["copy"]);
+    copy.parse[0].output.push_event(copied);
+    w.store_reading(copy, Some(&SOURCE_RECORD)).unwrap();
+    assert_eq!(
+        rows(&w, SHOWN_EVENT),
+        [json!({"id": copy_id, "kind": "copied", "input": "copy", "session": "claude-code:copy"})]
+    );
+
+    let mut names = stating("names", Route::Live, vec![]);
+    names.parse[0].output.sessions[0].aliases.push(sid("copy"));
+    let mut other = batch("other", Route::Live, 0, vec![], &["other"]);
+    let mut explicit = stated("explicit", 2_000, (30, 40));
+    explicit.session = Some(sid("other"));
+    other.parse[0].output.push_event(explicit);
+    other.parse[0].output.events[0].id = Some(shown_id.clone());
+
+    if alias_first {
+        w.store_reading(names, Some(&SOURCE_RECORD)).unwrap();
+        assert_eq!(
+            rows(&w, SHOWN_EVENT),
+            [
+                json!({"id": shown_id, "kind": "copied", "input": "copy", "session": "claude-code:s"})
+            ]
+        );
+        w.store_reading(other, Some(&SOURCE_RECORD)).unwrap();
+    } else {
+        w.store_reading(other, Some(&SOURCE_RECORD)).unwrap();
+        w.store_reading(names, Some(&SOURCE_RECORD)).unwrap();
+    }
+    assert_eq!(
+        rows(&w, SHOWN_EVENT),
+        [
+            json!({"id": shown_id, "kind": "explicit", "input": "other", "session": "claude-code:other"})
+        ]
+    );
+    assert_eq!(
+        rows(&w, STATEMENTS),
+        [
+            json!({"event": copy_id, "input": "copy", "chain": 1, "kind": "copied", "at": 1_000}),
+            json!({"event": shown_id, "input": "other", "chain": 1, "kind": "explicit", "at": 2_000}),
+        ]
+    );
+    (w, copy_id, shown_id)
+}
+
+#[test]
+fn an_unrelated_event_winner_keeps_the_aliased_sources_traceable() {
+    let found = [false, true].map(|alias_first| {
+        let (w, _, _) = aliased_event_with_unrelated_winner(alias_first);
+        let pool = ReadPool::open(&w.archive).unwrap();
+        let reader = pool.reader().unwrap();
+        let conn = reader.conn().unwrap();
+        let pk = conn
+            .query_row("SELECT pk FROM event", [], |r| r.get(0))
+            .unwrap();
+        let mut sources: Vec<_> = crate::writer::session_rows::event_parses(conn, pk)
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.input, p.chain, p.start, p.end))
+            .collect();
+        sources.sort_unstable();
+        sources
+    });
+    let expected = vec![
+        ("copy".to_owned(), 1, Some(10), Some(20)),
+        ("other".to_owned(), 1, Some(30), Some(40)),
+    ];
+    assert_eq!(found, [expected.clone(), expected]);
+}
+
+#[test]
+fn withdrawing_an_unrelated_event_winner_keeps_the_aliased_event() {
+    let found = [false, true].map(|alias_first| {
+        let (w, copy_id, shown_id) = aliased_event_with_unrelated_winner(alias_first);
+        replace(&w, batch("other", Route::Live, 0, vec![], &["other"]));
+        assert_eq!(
+            rows(&w, STATEMENTS),
+            [json!({"event": copy_id, "input": "copy", "chain": 1, "kind": "copied", "at": 1_000})]
+        );
+        (rows(&w, SHOWN_EVENT), shown_id)
+    });
+    for (shown, shown_id) in found {
+        assert_eq!(
+            shown,
+            [
+                json!({"id": shown_id, "kind": "copied", "input": "copy", "session": "claude-code:s"})
+            ]
+        );
+    }
+}
+
 /// One step states an event twice: once following a copy's message and
 /// once following the session's own. The session records the copy, so the
 /// two statements select one displayed event, whether the message they
