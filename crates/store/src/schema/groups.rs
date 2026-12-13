@@ -3,7 +3,7 @@
 //! and drops and recreates a group whose identity differs, with the groups
 //! that depend on it, queueing their recompute in meta `recompute_queue`.
 //! A changed `base` or `parse` group starts an empty generation. Ordinary
-//! catch-up fills it from admitted originals before publication.
+//! catch-up fills it from accepted originals before publication.
 //!
 //! The session rows are in the `parse` group: the row of a message or event
 //! holds the statement it is shown from, so the rows cannot be made again
@@ -229,7 +229,7 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
     drop_undeclared(&tx)?;
     if recompute.contains(&"search") {
         // The triggers can run as soon as catch-up begins. Their deletes
-        // require postings for the retained calls, even before text refill.
+        // require postings for the calls, even before text refill.
         tx.execute(
             "INSERT INTO tool_call_trigram(tool_call_trigram) VALUES ('rebuild')",
             [],

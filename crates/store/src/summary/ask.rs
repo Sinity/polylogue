@@ -1,4 +1,4 @@
-//! An import receipt can wait for the worker to publish a session summary.
+//! An import result can wait for the worker to publish a session summary.
 //! Transcript reads already have their layout in the committed snapshot.
 
 use crate::Result;

@@ -10,7 +10,7 @@ use polylogue_model::{
     user::UserRequest,
 };
 
-pub struct StepReceipt {
+pub struct StepResult {
     pub request: UserRequest,
     pub committed: Committed<WriteResult>,
     /// Older requests may only be resumed after reconstructing their intent.
@@ -56,13 +56,13 @@ impl Reader<'_> {
     }
 
     /// A committed child, checked against its native owner and complete
-    /// accepted receipt, or an older child with no recorded association.
-    pub fn line_step_receipt(
+    /// accepted result, or an older child with no recorded association.
+    pub fn line_step_result(
         &self,
         association: &LineStep,
         machine: &str,
         author: &Authorship,
-    ) -> Result<Option<StepReceipt>> {
+    ) -> Result<Option<StepResult>> {
         use crate::authored_records::lines::Step;
         let conn = self.conn()?;
         let (record, bound) =
@@ -72,7 +72,7 @@ impl Reader<'_> {
                 Step::Historical(record) => (record, false),
             };
         let committed = committed(conn, &record)?;
-        Ok(Some(StepReceipt {
+        Ok(Some(StepResult {
             request: record.request,
             committed,
             bound,

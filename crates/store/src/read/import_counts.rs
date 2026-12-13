@@ -102,7 +102,7 @@ impl Reader<'_> {
         let files = self.index_files()?;
         self.restart()?;
         let mut derived = 0;
-        // Submit one session at a time so other receipts can make progress.
+        // Submit one session at a time so other results can make progress.
         for answer in sessions
             .into_iter()
             .filter_map(|session| files.summaries.ask(session))

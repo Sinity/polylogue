@@ -23,7 +23,7 @@ fn sightings(w: &TestArchive, times: &[i64]) {
         .collect();
     w.writer
         .archive()
-        .admit_group(group)
+        .commit_group(group)
         .unwrap()
         .outcome
         .into_iter()

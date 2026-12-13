@@ -179,7 +179,7 @@ pub(crate) struct PreparedMessage {
     /// Each block's text hash, for a block that keeps its text in `text`.
     pub(crate) texts: Vec<Option<[u8; 32]>>,
     pub(crate) content: crate::content::PieceLocation,
-    /// Relative to the message, independent of frame omissions at admission.
+    /// Relative to the message, independent of frame omissions at commit.
     #[serde(skip)]
     pub(crate) pieces: Vec<BlockPiece>,
 }

@@ -229,7 +229,7 @@ pub struct RowWindow {
 pub enum SessionRows {
     Physical,
     Logical,
-    /// A private SQL coordinate, selected with the winning operand's values.
+    /// A private SQL coordinate, selected with the selected operand's values.
     PerRow(String),
 }
 

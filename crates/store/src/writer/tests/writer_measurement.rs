@@ -76,7 +76,7 @@ fn writer_measurement_counts_rolled_back_units_as_work() {
         .collect();
     let before = record();
 
-    // The middle unit wrote claims before its savepoint rolled back.
+    // The middle unit wrote statements before its savepoint rolled back.
     // Both neighbours reach projection together at the outer commit.
     crate::fault::arm("write.index_commit", "", crate::fault::Action::Fail, 1, 1);
     let answers = w.writer.store_group(group).unwrap();
@@ -216,7 +216,7 @@ fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
         part.observation = None;
         parts.push(part);
     }
-    for stored in w.writer.archive().admit_group(originals).unwrap().outcome {
+    for stored in w.writer.archive().commit_group(originals).unwrap().outcome {
         assert_eq!(stored.unwrap().chain, 1);
     }
     let building = private.then(|| w.writer.start_replacement().unwrap());
@@ -224,7 +224,7 @@ fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
     assert!(writer.flush_rows().unwrap().errors.is_empty());
     let before = record();
     for (i, batch) in parts.into_iter().enumerate() {
-        admit_unit(writer, batch).unwrap();
+        commit_unit(writer, batch).unwrap();
         // Exercise successful commit boundaries even on a fast host.
         if private && (i + 1).is_multiple_of(4) {
             assert!(writer.flush_rows().unwrap().errors.is_empty());
@@ -359,7 +359,7 @@ fn overlapping_writer_cost() {
         let before = record();
         let peak = super::whole_session_memory::peak_growth(|| {
             for (i, part) in parts.into_iter().enumerate() {
-                admit_unit(writer, part).unwrap();
+                commit_unit(writer, part).unwrap();
                 if (i + 1) % window == 0 {
                     assert!(writer.flush_rows().unwrap().errors.is_empty());
                 }

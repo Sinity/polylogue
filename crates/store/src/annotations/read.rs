@@ -205,7 +205,7 @@ impl Reader<'_> {
 
     /// Streams current exact annotation references with a link in `roles`, including
     /// every conflicting head, without loading bodies. A revision that is not current
-    /// never becomes a chosen winner.
+    /// never becomes a chosen selected statement.
     pub fn visit_annotation_references_linked(
         &self,
         reference: &Reference,

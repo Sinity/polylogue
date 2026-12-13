@@ -144,7 +144,7 @@ pub(crate) fn membership(
 }
 
 /// Recorded conversation memberships include the statements attached to the
-/// shown message and retained statements that name it without a projection.
+/// shown message and statements that name it without a projection.
 pub(crate) fn message_sessions(message: &str) -> (&'static str, &str) {
     (
         "SELECT DISTINCT session.id FROM message_parse source

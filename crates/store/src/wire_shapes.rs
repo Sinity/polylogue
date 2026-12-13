@@ -282,19 +282,19 @@ impl ChainParse {
 
 /// The observations to update if this step writes rows. A reset keeps
 /// historical occurrences even when its old cursor cannot be used.
-pub(crate) struct Admitted {
+pub(crate) struct CheckedPart {
     previous: Option<ChainParse>,
 }
 
 /// Check the callback once before either the rows or their counts change.
 /// None means this export delivery is already committed.
-pub(crate) fn admit(
+pub(crate) fn check_part(
     tx: &Connection,
     input: &str,
     chain: i64,
     length: u64,
     step: &PreparedPart,
-) -> Result<Option<Admitted>> {
+) -> Result<Option<CheckedPart>> {
     let stored = tx
         .prepare_cached(concat!(
             "SELECT w.state, w.active AND NOT EXISTS (
@@ -316,7 +316,7 @@ pub(crate) fn admit(
     if !export::accept(previous.as_ref().filter(|_| reusable), length, step)? {
         return Ok(None);
     }
-    Ok(Some(Admitted { previous }))
+    Ok(Some(CheckedPart { previous }))
 }
 
 /// Apply before or after the parse checkpoint, in the same transaction.
@@ -328,17 +328,17 @@ pub(crate) fn admit(
 #[cfg(test)]
 fn apply(tx: &Connection, source: Source<'_>, step: &ParsePart) -> Result<()> {
     let step = &step.clone().prepare(|_| Ok(None))?;
-    if let Some(admitted) = admit(tx, source.input, source.chain, source.length, step)? {
-        apply_admitted(tx, source, step, admitted, false)?;
+    if let Some(accepted) = check_part(tx, source.input, source.chain, source.length, step)? {
+        apply_accepted(tx, source, step, accepted, false)?;
     }
     Ok(())
 }
 
-pub(crate) fn apply_admitted(
+pub(crate) fn apply_accepted(
     tx: &Connection,
     source: Source<'_>,
     step: &PreparedPart,
-    Admitted { previous }: Admitted,
+    CheckedPart { previous }: CheckedPart,
     replacement: bool,
 ) -> Result<()> {
     // Only a whole-chain byte replacement can restart the aggregate.

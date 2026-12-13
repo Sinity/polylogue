@@ -1296,7 +1296,7 @@ fn event_identity(id: &str, entry: &IndexEntry) -> Result<Vec<u8>> {
     Ok(digest.finalize().as_bytes().to_vec())
 }
 
-/// Reconstruct a retained message without structured tool result data.
+/// Reconstruct a message without structured tool result data.
 fn message_body(
     conn: &Connection,
     reader: &mut crate::content::Reader,

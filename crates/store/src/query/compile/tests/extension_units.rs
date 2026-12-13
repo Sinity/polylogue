@@ -107,10 +107,10 @@ fn import_jobs_unit_lists_provider_imports() {
         930_000,
         report_job("job-finished", "ext-1", "finished", &finished, 40),
     );
-    // Claimed long ago and quiet since: the claim has expired.
+    // Claimed long ago and quiet since: the statement has expired.
     at(&mut f, 900_000, job("job-quiet", "claude-ai"));
     at(&mut f, 800_000, claim_job("ext-2"));
-    // Claimed and renewed by reports within each claim's lifetime.
+    // Claimed and renewed by reports within each statement's lifetime.
     at(&mut f, 750_000, job("job-running", "grok"));
     at(&mut f, 700_000, claim_job("ext-3"));
     let running = claim_generation(&f, "job-running");
@@ -245,7 +245,7 @@ fn chat_actions_unit_lists_turns() {
     at(&mut f, 930_000, drafted);
     // A submit into an existing conversation waits for the operator.
     at(&mut f, 900_000, action("held", Some("conv-9"), true));
-    // Sending began after the clock stepped back, then the claim expired.
+    // Sending began after the clock stepped back, then the statement expired.
     at(&mut f, 800_000, action("sent", None, true));
     at(&mut f, 790_000, claim_action("tab-b"));
     let begin = report_action(
@@ -261,8 +261,8 @@ fn chat_actions_unit_lists_turns() {
         },
     );
     at(&mut f, 790_001, begin);
-    // Claimed once the sending claim lapsed, before sending, and quiet
-    // since: back in the queue. One action is out at a time, so a held claim
+    // Claimed once the sending statement lapsed, before sending, and quiet
+    // since: back in the queue. One action is out at a time, so a held statement
     // is its own fixture below.
     at(&mut f, 590_000, action("returned", None, false));
     at(&mut f, 580_000, claim_action("tab-d"));
@@ -333,7 +333,7 @@ fn a_renewed_chat_action_claim_names_its_holder() {
     f.setting("browser.actions", "on");
     at(&mut f, 650_000, action("claimed", None, false));
     at(&mut f, 640_000, claim_action("tab-c"));
-    // Each renewal falls within the lifetime of the claim before it.
+    // Each renewal falls within the lifetime of the statement before it.
     for before in [500_000, 350_000, 200_000, 60_000] {
         let renew = report_action(&f, "claimed", "tab-c", ChatUpdate::Renew {});
         at(&mut f, before, renew);

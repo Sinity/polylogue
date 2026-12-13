@@ -152,7 +152,7 @@ fn commit_subscribers_wake_for_new_commits_and_skip_retries() {
         .unwrap();
     assert!(!first.outcome.outcome.repeat);
     assert_eq!(commits.try_recv().unwrap(), CommittedParts::AUTHORED);
-    // Following a setting advances the durable archive cursor without
+    // Following a setting advances the synced archive cursor without
     // publishing a second change to readers of index content.
     assert!(archive.writer.flush_rows().unwrap().errors.is_empty());
     let reader = pool.reader().unwrap();

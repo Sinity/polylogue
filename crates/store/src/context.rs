@@ -466,7 +466,7 @@ impl Reader<'_> {
     }
 
     /// Newest committed handover of one of the requested kinds. Apply the
-    /// deciding outcome before limiting, and expand only the winning record.
+    /// deciding outcome before limiting, and expand only the selected record.
     pub fn last_handover(
         &self,
         session: &str,

@@ -363,14 +363,14 @@ fn replacing_each_chain_equals_a_fresh_build_and_plan_order_does_not_matter() {
 fn retracting_the_winner_restores_complete_structured_payloads() {
     let w = test_archive();
     let original = super::hash_order::structured_message(false);
-    let mut winner = original.clone();
-    winner.blocks = vec![Block::Text {
+    let mut selected = original.clone();
+    selected.blocks = vec![Block::Text {
         text: "shown first".into(),
     }];
     write(
         &w,
         [
-            batch("a", Route::Live, 0, vec![row(1, winner)], &["hash-order"]),
+            batch("a", Route::Live, 0, vec![row(1, selected)], &["hash-order"]),
             batch(
                 &polylogue_model::BlobHash::of(&EXPORT_RECORD).to_string(),
                 Route::Export,
@@ -825,8 +825,8 @@ fn changing_a_shared_event_marks_the_old_and_restored_sessions() {
     };
     write(&w, [make("b", "b", Route::Capture, 100)]);
     let before = changed();
-    let winner = make("a", "a", Route::Live, 90);
-    write(&w, [winner.clone()]);
+    let selected = make("a", "a", Route::Live, 90);
+    write(&w, [selected.clone()]);
     let moved = changed();
     assert!(moved > before);
     let mut parse = Replacement::new().unwrap();
@@ -839,7 +839,7 @@ fn changing_a_shared_event_marks_the_old_and_restored_sessions() {
         ))
         .unwrap();
     w.writer
-        .replace_chain(winner.input, 1, winner.length, parse)
+        .replace_chain(selected.input, 1, selected.length, parse)
         .unwrap();
     w.writer.summarize().unwrap();
     assert!(changed() > moved);
@@ -1304,7 +1304,7 @@ fn status_totals_equal_a_recount_across_imports_reparses_and_retractions() {
 }
 
 /// Texts that have no owner or whose stored count disagrees with the parses.
-pub(super) fn text_custody(w: &TestArchive) -> Json {
+pub(super) fn text_storage(w: &TestArchive) -> Json {
     let pool = ReadPool::open(&w.archive).unwrap();
     let r = pool.reader().unwrap();
     json!(
@@ -1351,13 +1351,13 @@ fn no_unreferenced_versions_after_each_operation() {
         w.store_reading(b, Some(bytes)).unwrap();
         let report = w.writer.flush().unwrap();
         assert!(report.errors.is_empty(), "{report:?}");
-        assert_eq!(text_custody(&w), none);
+        assert_eq!(text_storage(&w), none);
     }
     for mut b in fixture(true) {
         let mut parse = Replacement::new().unwrap();
         parse.push(b.parse.remove(0)).unwrap();
         w.writer.replace_chain(b.input, 1, b.length, parse).unwrap();
-        assert_eq!(text_custody(&w), none);
+        assert_eq!(text_storage(&w), none);
     }
 }
 
@@ -1384,7 +1384,7 @@ fn a_rewrite_back_to_an_earlier_chain_shows_that_chain_again() {
     assert!(w.writer.flush().unwrap().errors.is_empty());
     assert_eq!(texts(&w, "s"), ["second"]);
     assert_eq!(
-        text_custody(&w),
+        text_storage(&w),
         json!([{"texts":0,"wrong_owner_counts":0}])
     );
     // The file is saved back to its first bytes: a revision of chain 1, with
@@ -1398,7 +1398,7 @@ fn a_rewrite_back_to_an_earlier_chain_shows_that_chain_again() {
     w.writer.summarize().unwrap();
     assert_eq!(texts(&w, "s"), ["first"]);
     assert_eq!(
-        text_custody(&w),
+        text_storage(&w),
         json!([{"texts":0,"wrong_owner_counts":0}])
     );
 }

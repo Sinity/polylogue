@@ -333,7 +333,7 @@ fn stored_reading_validation_uses_logical_lengths_without_archive_writes() {
     }))
     .unwrap();
     for (chain, length) in [(1, 0), (2, 0), (2, 100), (2, 200), (4, 10)] {
-        let stored = replay_receipt(&conn, prepared("input", chain, length).batch()).unwrap();
+        let stored = replay_result(&conn, prepared("input", chain, length).batch()).unwrap();
         assert_eq!(
             (
                 stored.chain,
@@ -353,15 +353,15 @@ fn stored_reading_validation_uses_logical_lengths_without_archive_writes() {
         prepared("input", 1, u64::MAX),
     ] {
         assert!(matches!(
-            replay_receipt(&conn, item.batch()),
+            replay_result(&conn, item.batch()),
             Err(StoreError::Invalid(_) | StoreError::Internal(_))
         ));
     }
 }
 
-fn replay_receipt(conn: &Connection, batch: &Batch) -> Result<StoredInput> {
+fn replay_result(conn: &Connection, batch: &Batch) -> Result<StoredInput> {
     Ok(
-        crate::archive::writer::captured::replay_receipts(conn, std::iter::once(batch))?
+        crate::archive::writer::captured::replay_results(conn, std::iter::once(batch))?
             .pop()
             .expect("one replay group member"),
     )
@@ -390,7 +390,7 @@ fn validation_steps(revisions: usize) -> usize {
         }),
     )
     .unwrap();
-    let stored = replay_receipt(&conn, prepared("input", 1, revisions as u64).batch()).unwrap();
+    let stored = replay_result(&conn, prepared("input", 1, revisions as u64).batch()).unwrap();
     assert_eq!(stored.length, revisions as u64);
     conn.progress_handler(0, None::<fn() -> bool>).unwrap();
     count.load(Ordering::Relaxed)
@@ -428,7 +428,7 @@ fn stored_replay_skips_durable_capture_but_a_mixed_group_keeps_it() {
 
     let reads = super::super::open_archive_reads(&archive).unwrap();
     assert!(
-        read_replay_receipts(&reads, durable - 1, &[replay()])
+        read_replay_results(&reads, durable - 1, &[replay()])
             .unwrap()
             .is_none()
     );

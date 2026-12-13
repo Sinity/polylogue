@@ -1,5 +1,5 @@
 //! Receiving observations establish membership. The parser pool reads sidecar
-//! roles from retained bytes and publishes each through a whole-parse replacement.
+//! roles from bytes and publishes each through a whole-parse replacement.
 use crate::ConnExt as _;
 use crate::row::{Rows as _, row};
 use crate::{ImportMember, Reader, Result, StoreError};
@@ -252,7 +252,7 @@ impl Reader<'_> {
 }
 
 /// Apply the same commit interval as catch-up ordering. Membership belongs
-/// to the receiving observation, even when no new revision was admitted.
+/// to the receiving observation, even when no new revision was accepted.
 pub(crate) fn take_in_members(tx: &Connection, after: u64, through: u64) -> Result<()> {
     let mut query = tx.prepare_cached(
         "SELECT o.id,o.input,i.origin,o.details_json,o.machine,o.path_bytes,r.number,r.chain,r.length
@@ -421,16 +421,16 @@ impl ParsedSidecar {
     ) -> Result<()> {
         let role = &self.role.kind;
         let revision = self.role.revision;
-        let admitted: bool = tx.scalar(
+        let accepted: bool = tx.scalar(
             "SELECT EXISTS(SELECT 1 FROM import_member WHERE input=?1 AND revision=?2 AND sidecar=?3
               AND chain=?4 AND length=?5 AND body_hash IS NOT NULL)",
             params![input,revision,role,chain,length],
         )?;
-        if !admitted {
+        if !accepted {
             return Err(StoreError::SourceChanged("sidecar receipt changed"));
         }
         // Immutable bytes and version give one outcome even if discovery
-        // raced another receipt in the same import.
+        // raced another result in the same import.
         let current: bool = tx.scalar(
             "SELECT EXISTS(SELECT 1 FROM import_asset_sidecar
             WHERE input=?1 AND revision=?2 AND sidecar=?3 AND version=?4)",

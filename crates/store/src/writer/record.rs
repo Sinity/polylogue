@@ -131,7 +131,7 @@ pub fn record() -> WriterRecord {
 /// Message content work during statement reduction.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct MessageReadWork {
-    /// Header decodes attempted, including uncached claims.
+    /// Header decodes attempted, including uncached statements.
     pub header_decodes: u64,
     pub header_hits: u64,
     /// Preparations of a full message value, including sparse alternatives.

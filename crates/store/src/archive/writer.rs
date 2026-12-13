@@ -37,7 +37,7 @@ use std::thread::JoinHandle;
 
 pub mod agreement;
 pub(crate) mod captured;
-pub use captured::Admission;
+pub use captured::StoredGroup;
 mod hook_originals;
 pub(crate) use hook_originals::hook_version;
 pub use hook_originals::{
@@ -475,7 +475,7 @@ impl ArchiveSender {
         Ok(())
     }
 
-    /// Restore one group and wait for its durable position.
+    /// Restore one group and wait for its synced position.
     pub fn commit(&self, group: Group) -> Result<Committed<Outcome>> {
         let (reply, wait) = sync_channel(1);
         match group {
@@ -514,7 +514,7 @@ impl ArchiveSender {
         self.submit_user(submission.into().map_write(StepWrite::Ready), None, limit)
     }
 
-    /// Commits a line step and its exact receipt association together.
+    /// Commits a line step and its exact result association together.
     pub fn submit_step(
         &self,
         submission: CheckedRequest<StepWrite>,
@@ -803,7 +803,7 @@ impl WriterThread {
                             Err(_) => break,
                         }
                     }
-                    if !self.admit(&mut segments, jobs) {
+                    if !self.store_group(&mut segments, jobs) {
                         return;
                     }
                 }
@@ -1218,14 +1218,16 @@ impl WriterThread {
                 }),
             },
         )?;
-        if let Some(winner) = previous {
+        if let Some(selected) = previous {
             // Never expose a losing standing answer, even briefly.
             let mut refusal = request.clone();
             refusal.id = crate::user_writes::new_request_id();
             refusal.write = UserWrite::delivery_event(
                 &request.id,
                 polylogue_model::authored::DeliveryFacts::not_sent(
-                    polylogue_model::delivery::NotSentReason::AlreadyAnswered { delivery: winner },
+                    polylogue_model::delivery::NotSentReason::AlreadyAnswered {
+                        delivery: selected,
+                    },
                     None,
                 ),
             );
@@ -1248,9 +1250,10 @@ impl WriterThread {
         source.rollback()?;
         if let Some(batch) = batch {
             crate::fault::check("write.before_definitions", &request.id)?;
-            let winners = ArchiveSender(Arc::clone(&self.shared)).write_prepared_objects(batch)?;
-            for winner in winners {
-                crate::query_objects::validate_result_bindings(&tx, &winner)?;
+            let selected_statements =
+                ArchiveSender(Arc::clone(&self.shared)).write_prepared_objects(batch)?;
+            for selected in selected_statements {
+                crate::query_objects::validate_result_bindings(&tx, &selected)?;
             }
         }
         let position = self.commit_selected(

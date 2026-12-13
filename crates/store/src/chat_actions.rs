@@ -2,7 +2,7 @@
 //! submit in a chat web page. The request is stored once, with its
 //! attachments as blobs; what happened to it is a list of events, and its
 //! state is the latest one. The writer applies every change
-//! ([`crate::user_writes`]), so two extension instances never claim the
+//! ([`crate::user_writes`]), so two extension instances never statement the
 //! same action.
 
 /// Live events take effect in archive commit order. Transferred history can

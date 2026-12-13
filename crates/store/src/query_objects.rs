@@ -229,7 +229,7 @@ fn pack(value: &impl serde::Serialize) -> Result<Vec<u8>> {
 }
 
 /// Stores a query and its dependencies in the caller's queries.db transaction.
-/// Return a different winning body so the authored writer can check its own view.
+/// Return a different selected body so the authored writer can check its own view.
 pub(crate) fn apply_object(
     conn: &Connection,
     object: &QueryObject,

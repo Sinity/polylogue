@@ -149,14 +149,14 @@ impl CompositionWork<'_, '_> {
         for mut found in by_coordinates.into_values() {
             self.facts
                 .keep_newest_chains(self.context.tx, &mut found, |r| (r.input_pk, r.chain))?;
-            let Some((winner, _)) = found
+            let Some((selected, _)) = found
                 .iter()
                 .enumerate()
                 .min_by_key(|(_, r)| (compose::value_order(r.route, &r.hash, &r.input), r.chain))
             else {
                 continue;
             };
-            let source = found.swap_remove(winner);
+            let source = found.swap_remove(selected);
             let link = found.into_iter().fold(source.link, |link, other| {
                 parses::merge_link(link, other.link)
             });

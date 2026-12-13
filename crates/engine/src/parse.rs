@@ -146,7 +146,7 @@ impl Pending {
         self.checkpoint.as_ref().expect("planned before dispatch")
     }
 
-    pub(crate) fn receipt(&self) -> Option<&polylogue_store::writer::Receipt> {
+    pub(crate) fn receipt(&self) -> Option<&polylogue_store::writer::CommitResult> {
         self.checkpoint.as_ref().and_then(ParseCheckpoint::receipt)
     }
 
@@ -308,7 +308,7 @@ pub(crate) enum End {
     /// from: the writer refused the part, nothing was changed, and the
     /// chain is judged again.
     Refused,
-    /// Names were evicted. Resume from the durable checkpoint after this
+    /// Names were evicted. Resume from the committed checkpoint after this
     /// admission publishes, without keeping the worker or source reader.
     Yielded,
     /// These bytes cannot be read under this parser version; `recorded`
@@ -530,7 +530,7 @@ impl Rows {
         chain: &Pending,
         release: InFlight,
     ) -> polylogue_store::Result<Parts> {
-        // An export needs a durable cursor before its next delivery.
+        // An export needs a committed cursor before its next delivery.
         // Ordinary imports can continue on the open batch's receipt.
         // Their end or diagnosis still asks for foreground publication,
         // as does every part of a live capture.

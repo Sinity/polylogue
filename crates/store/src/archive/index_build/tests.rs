@@ -373,7 +373,7 @@ fn selecting_a_prepared_index_keeps_external_snapshots_and_accepts_a_restarted_s
     assert_eq!(started.read_position().unwrap(), before);
 }
 
-/// Install a closed copy without going through candidate admission, as
+/// Install a closed copy without going through candidate commit, as
 /// restoring the wrong generation beside a copied archive would do.
 fn restore_generation(paths: &crate::paths::HomePaths, catalog: &Path) {
     let name = "generation-RestoredCatalog1";

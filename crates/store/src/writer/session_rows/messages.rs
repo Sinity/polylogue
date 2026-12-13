@@ -1,4 +1,4 @@
-//! Retained message statements and the projection composed from them.
+//! Message statements and the projection composed from them.
 //! A statement keeps its source identity when selection, field credit or
 //! displayed membership changes.
 
@@ -239,10 +239,10 @@ pub(crate) fn statements_of(conn: &Connection, id: &str) -> Result<Vec<MessageSt
     statements(conn, &BY_ID, [id])
 }
 
-/// A witness establishes an independent parent edge or reusable bytes.
-/// Its vote and placement are read only at publication.
+/// A other_copy establishes an independent parent edge or reusable bytes.
+/// Its statement and placement are read only at publication.
 #[derive(Clone)]
-struct Witness {
+struct OtherCopy {
     session: String,
     hash: Vec<u8>,
     layout: ParseLayout,
@@ -250,17 +250,17 @@ struct Witness {
 }
 
 #[derive(Default)]
-struct Admission {
-    witness: Option<Witness>,
+struct HeldStatements {
+    other_copy: Option<OtherCopy>,
     own: Vec<MessageStatement>,
 }
 
-fn admission(
+fn held_statements(
     conn: &Connection,
     ids: &[&str],
     (input, chain): (i64, i64),
-) -> Result<HashMap<String, Admission>> {
-    let mut found = HashMap::<String, Admission>::new();
+) -> Result<HashMap<String, HeldStatements>> {
+    let mut found = HashMap::<String, HeldStatements>::new();
     if ids.is_empty() {
         return Ok(found);
     }
@@ -271,7 +271,7 @@ fn admission(
     let mut query = conn.prepare_cached(WITNESSES)?;
     let mut rows = query.query(params![list, input, chain])?;
     while let Some(row) = rows.next()? {
-        found.entry(row.get(0)?).or_default().witness = Some(Witness {
+        found.entry(row.get(0)?).or_default().other_copy = Some(OtherCopy {
             session: row.get(1)?,
             hash: row.get(2)?,
             layout: row.get(3)?,
@@ -619,12 +619,12 @@ pub(in crate::writer) fn validate_sparse(tx: &Connection, touched: &ChangedNames
 }
 
 /// Other messages read membership and raw parent edges, never this key's
-/// displayed parent. A changed vote need not change either fact.
+/// displayed parent. A changed statement need not change either fact.
 fn parent_facts(
     tx: &Connection,
     reader: &mut crate::content::Reader,
     touched: &mut ChangedNames,
-    witness: Option<&Witness>,
+    other_copy: Option<&OtherCopy>,
     before: Option<&MessageStatement>,
     after: Option<(&MessageStatement, &Option<MessageId>)>,
 ) -> Result<()> {
@@ -650,7 +650,7 @@ fn parent_facts(
         return Ok(());
     }
 
-    // A move loses one claim and gains another. An overlapping source
+    // A move loses one statement and gains another. An overlapping source
     // that still states the same edge establishes locality in either
     // direction, even if the two versions have different text.
     let lost = before.map(|held| (held, None));
@@ -659,7 +659,7 @@ fn parent_facts(
         if touched.message_facts.get(&held.session) == Some(&MessageScope::Ancestry) {
             continue;
         }
-        if let Some(other) = witness.filter(|other| other.session == held.session) {
+        if let Some(other) = other_copy.filter(|other| other.session == held.session) {
             if other.hash == held.hash {
                 continue;
             }
@@ -671,7 +671,7 @@ fn parent_facts(
                 continue;
             }
         }
-        // With no remaining witness, withdrawing a claim can also
+        // With no remaining other_copy, withdrawing a statement can also
         // remove an edge. Avoid decoding every withdrawn singleton.
         let scope = if incoming.is_some_and(Option::is_none) {
             MessageScope::Membership
@@ -700,7 +700,7 @@ fn withdraw(tx: &Connection, held: &MessageStatement, touched: &mut ChangedNames
     Ok(())
 }
 
-/// Read only IDs with missing claims. A native ChatGPT ID may be restated
+/// Read only IDs with missing statements. A native ChatGPT ID may be restated
 /// in one conversation and withdrawn in another in the very same chain.
 pub(in crate::writer) fn withdraw_unrestated(
     tx: &Connection,
@@ -721,14 +721,14 @@ pub(in crate::writer) fn withdraw_unrestated(
         if page.is_empty() {
             return Ok(());
         }
-        for found in admission(tx, &page, (input_pk, chain))?.into_values() {
+        for found in held_statements(tx, &page, (input_pk, chain))?.into_values() {
             for held in &found.own {
                 if restated.messages.get(&held.session_key()) == Some(&false) {
                     parent_facts(
                         tx,
                         &mut reader,
                         touched,
-                        found.witness.as_ref(),
+                        found.other_copy.as_ref(),
                         Some(held),
                         None,
                     )?;
@@ -952,7 +952,7 @@ struct Edit {
     index: usize,
     place: (i64, i64),
     prior: Option<MessageStatement>,
-    witness: Option<Witness>,
+    other_copy: Option<OtherCopy>,
     keep_place: bool,
     body: Body,
 }
@@ -1020,7 +1020,7 @@ impl SourceReader<'_> {
         tx: &Connection,
         i: usize,
         own: Option<&MessageStatement>,
-        witness: Option<&Witness>,
+        other_copy: Option<&OtherCopy>,
     ) -> Result<Body> {
         let step = self.step;
         let (row, incoming) = &step.rows.messages[i];
@@ -1029,7 +1029,7 @@ impl SourceReader<'_> {
             && own.layout == incoming.layout()
             && self.same_piece(tx, incoming.content, own.stored)?
         {
-            // A sparse view names the complete version. Its packed
+            // A partial view names the complete version. Its packed
             // piece omits dictionary text, so a replacement must still
             // resolve the actual texts it brought.
             return Ok(if incoming.has_all_blocks() {
@@ -1040,14 +1040,14 @@ impl SourceReader<'_> {
         }
         // A stored-field marker refers to bytes in its own chain. The
         // same marker in a different chain need not name the same value.
-        if let Some(witness) = witness
+        if let Some(other_copy) = other_copy
             && row.attributes.stored_fields.is_empty()
         {
-            if witness.hash == incoming.hash
-                && witness.layout == incoming.layout()
-                && self.same_piece(tx, incoming.content, witness.stored)?
+            if other_copy.hash == incoming.hash
+                && other_copy.layout == incoming.layout()
+                && self.same_piece(tx, incoming.content, other_copy.stored)?
             {
-                return Ok(Body::Shared(witness.stored));
+                return Ok(Body::Shared(other_copy.stored));
             }
             if incoming.has_all_blocks() {
                 let mut pieces = tx.prepare_cached(SHARED_PIECES)?;
@@ -1062,7 +1062,9 @@ impl SourceReader<'_> {
                         start: piece.get(1)?,
                         length: piece.get(2)?,
                     };
-                    if stored != witness.stored && self.same_piece(tx, incoming.content, stored)? {
+                    if stored != other_copy.stored
+                        && self.same_piece(tx, incoming.content, stored)?
+                    {
                         return Ok(Body::Shared(stored));
                     }
                 }
@@ -1072,13 +1074,13 @@ impl SourceReader<'_> {
     }
 
     /// An equal offset in a later callback can finish a growing message.
-    /// A pre-reset claim can lend bytes, never a vote or a sparse fragment.
+    /// A pre-reset statement can supply bytes, never a statement or a sparse fragment.
     fn select(
         &mut self,
         tx: &Connection,
         slot: Slot,
         prior: Option<MessageStatement>,
-        witness: Option<Witness>,
+        other_copy: Option<OtherCopy>,
         live: bool,
     ) -> Result<Option<Edit>> {
         let step = self.step;
@@ -1116,13 +1118,13 @@ impl SourceReader<'_> {
         } else if keep_place {
             return Ok(None);
         } else {
-            self.reuse(tx, index, prior.as_ref(), witness.as_ref())?
+            self.reuse(tx, index, prior.as_ref(), other_copy.as_ref())?
         };
         Ok(Some(Edit {
             index,
             place,
             prior,
-            witness,
+            other_copy,
             keep_place,
             body,
         }))
@@ -1153,7 +1155,7 @@ fn select_edits(
             break;
         }
         let ids: Vec<_> = page.iter().map(|(id, _)| id.as_str()).collect();
-        let mut previous = admission(tx, &ids, source)?;
+        let mut previous = held_statements(tx, &ids, source)?;
         for (id, slots) in page {
             let mut found = previous.remove(&id).unwrap_or_default();
             for (key, slot) in slots {
@@ -1171,7 +1173,7 @@ fn select_edits(
                     }
                 }
                 let selected = slot.index;
-                let edit = reader.select(tx, slot, prior, found.witness.clone(), live)?;
+                let edit = reader.select(tx, slot, prior, found.other_copy.clone(), live)?;
                 if !matches!(edit.as_ref().map(|edit| &edit.body), Some(Body::Prepared)) {
                     groups.omit(step.rows.messages[selected].1.content);
                 }
@@ -1216,7 +1218,7 @@ pub(in crate::writer) fn write(
             index: i,
             place,
             prior,
-            witness,
+            other_copy,
             keep_place,
             body,
         } = edit;
@@ -1277,7 +1279,7 @@ pub(in crate::writer) fn write(
                 } else {
                     crate::content::StoredGroupRows::new(&packed).place(tx, merged.content)?
                 };
-                // Every text is either already held by the live claim or
+                // Every text is either already held by the live statement or
                 // present in this callback's prepared text groups.
                 let keys = parses::resolve_text_keys(tx, &merged.texts, &step.rows.texts)?;
                 (
@@ -1367,7 +1369,7 @@ pub(in crate::writer) fn write(
             tx,
             &mut reader,
             touched,
-            witness.as_ref(),
+            other_copy.as_ref(),
             own,
             Some((&held, &row.parent)),
         )?;
@@ -1416,7 +1418,7 @@ struct MessageHeader {
 }
 
 /// A packed piece omits dictionary text. Equal ranges alone are therefore
-/// insufficient, even in one transaction. A winner must name the exact
+/// insufficient, even in one transaction. A selected statement must name the exact
 /// version, complete layout and text mapping. Placement and provenance
 /// always come from the elected statement.
 type PreparedKey = (Piece, [u8; 32]);
@@ -1439,7 +1441,7 @@ impl PreparedValues {
     ) {
         let range = held.stored;
         let key = ((range.group, range.start, range.length), packed.hash);
-        // The callback owns its facts until admission succeeds or retries.
+        // The callback owns its facts until held_statements succeeds or retries.
         // Also charge the table, placed offsets, ordinals and resolved keys.
         let charge = measured.charge
             + 3 * size_of::<(PreparedKey, String, Box<ProjectedBlocks>)>()
@@ -1497,7 +1499,7 @@ impl PreparedValues {
     }
 }
 
-/// Group all standing suppliers, including those without a vote. Only
+/// Group all standing suppliers, including those without a statement. Only
 /// versions with sparse observations need a union. A complete candidate
 /// still reads its own piece and keeps its own statement credit.
 type SparseVersions<'a> = BTreeMap<&'a [u8], Vec<&'a MessageStatement>>;
@@ -1695,7 +1697,7 @@ impl<'c> CompositionWork<'_, 'c> {
         )
     }
 
-    /// Compose one projection from its statements at the accepted cut,
+    /// Compose one projection from its statements at the commit position,
     /// then link every associated statement to it.
     pub(super) fn compose_message(
         &mut self,
@@ -1729,7 +1731,7 @@ impl<'c> CompositionWork<'_, 'c> {
         if standing.is_empty() && row.is_none() {
             return Ok(None);
         }
-        // Each input votes from its newest chain stating this message.
+        // Each input statements from its newest chain stating this message.
         // Superseded content names remain available as source facts.
         let mut candidates: Vec<usize> = (0..standing.len()).collect();
         self.facts.keep_newest_chains(tx, &mut candidates, |&i| {
@@ -1757,7 +1759,7 @@ impl<'c> CompositionWork<'_, 'c> {
             let mut reduced = self.reduce_message(shown, &standing, &candidates)?;
             let bound = self.bind_message(shown, &mut reduced)?;
             if row.is_none() && standing.len() == 1 && standing[0].message_pk.is_none() {
-                // A single voter has no exceptional donors. The paged
+                // A single voter has no exceptional supplying statements. The paged
                 // insert links it by statement_pk and pairs its calls.
                 debug_assert!(reduced.groups.is_empty());
                 fresh.push(bound);
@@ -1787,8 +1789,8 @@ impl<'c> CompositionWork<'_, 'c> {
         let (main, owner, groups, header) = if let [only] = members {
             (*only, None, Vec::new(), None)
         } else {
-            // Nothing can borrow these fields after this election. Even a
-            // large repeated piece needs just one header while its votes live.
+            // Nothing can borrow these fields after this selection. Even a
+            // large repeated piece needs just one header while its statements live.
             let mut headers = HashMap::new();
             let mut candidates = Vec::with_capacity(members.len());
             for &i in members {
@@ -1885,7 +1887,7 @@ impl<'c> CompositionWork<'_, 'c> {
                         Ok(answer)
                     },
                     |n, main| {
-                        // The content winner is fixed for this comparison.
+                        // The content selected statement is fixed for this comparison.
                         // Each sparse version has one ordered text sequence.
                         let candidate = &candidates[n];
                         let hash = candidate.statement.hash.as_slice();
@@ -1937,7 +1939,7 @@ impl<'c> CompositionWork<'_, 'c> {
             (main, Some(session), groups, Some(composed.message))
         };
         let content = &standing[main];
-        // Election already composed a header for multiple voters. A
+        // Selection already composed a header for multiple voters. A
         // singleton only needs its packed fields if its blocks are ready.
         let (mut message, value) = if let Some(value) = self.prepared.take(content) {
             self.reads.prepared_values += 1;
@@ -2071,7 +2073,7 @@ impl<'c> CompositionWork<'_, 'c> {
                 source_position: (ordinal != idx as u64).then(|| ordinal.to_string()),
             });
         }
-        // Match the input counts retained by value_columns, after pricing
+        // Match the input counts by value_columns, after pricing
         // the full value. Entries use the body's provider call IDs, while
         // the resolved IDs above belong to pairing.
         let usage = &mut message.usage;

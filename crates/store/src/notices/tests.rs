@@ -75,7 +75,7 @@ fn initial() -> Commit {
         events: vec![],
     }
 }
-fn admit(conn: &mut Connection, p: &polylogue_model::authored::PreparedRequest, seq: i64) {
+fn commit_request(conn: &mut Connection, p: &polylogue_model::authored::PreparedRequest, seq: i64) {
     let tx = conn.transaction().unwrap();
     apply(&tx, p, seq).unwrap();
     tx.commit().unwrap();
@@ -116,8 +116,8 @@ fn checkpoint_and_receipts_are_stored_once_across_restart() {
         )
         .is_err()
     );
-    admit(&mut conn, &p, 1);
-    admit(&mut conn, &q, 2);
+    commit_request(&mut conn, &p, 1);
+    commit_request(&mut conn, &q, 2);
     drop(conn);
     let conn = crate::authored_records::test_db::archive_at(&path);
     assert_eq!(
@@ -157,7 +157,7 @@ fn historical_snapshots_keep_receipts_but_run_no_effects() {
     let first = initial();
     let id = first.pending_delivery[0].metadata.delivery.id().to_owned();
     let p = prepare_pending(&origin, &request("first", first.clone()), &[]).unwrap();
-    admit(&mut origin, &p, 1);
+    commit_request(&mut origin, &p, 1);
     let mut next = first.clone();
     next.prior = Some(first.checkpoint.identity().unwrap());
     next.pending_delivery.clear();
@@ -216,7 +216,7 @@ fn imported_effect_with_receipts_beyond_the_request_is_refused() {
     let first = initial();
     let id = first.pending_delivery[0].metadata.delivery.id().to_owned();
     let p = prepare_pending(&origin, &request("first", first.clone()), &[]).unwrap();
-    admit(&mut origin, &p, 1);
+    commit_request(&mut origin, &p, 1);
     let mut next = first;
     next.prior = Some(next.checkpoint.identity().unwrap());
     next.pending_delivery.clear();

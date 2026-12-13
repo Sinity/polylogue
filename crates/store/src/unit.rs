@@ -46,7 +46,7 @@ impl<'c> Unit<'c> {
 
     /// Hand the first unit's transaction to the batch writer. Later units
     /// release their savepoint into that same transaction.
-    pub(crate) fn admit(mut self) -> Result<()> {
+    pub(crate) fn release_into_batch(mut self) -> Result<()> {
         if self.nested {
             self.conn.prepare_cached("RELEASE unit")?.execute([])?;
         }
@@ -56,7 +56,7 @@ impl<'c> Unit<'c> {
 
     pub(crate) fn commit(mut self) -> Result<()> {
         if self.nested {
-            return self.admit();
+            return self.release_into_batch();
         }
         self.conn.execute_batch("COMMIT")?;
         self.open = false;
