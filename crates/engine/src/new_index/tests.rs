@@ -36,7 +36,7 @@ fn a_same_cut_retry_due_during_settlement_runs_only_after_selection() {
     let failure = retries.failures().next().unwrap().clone();
     retries.failed(key, failure, Some(Instant::now()));
     fault::arm("parse", "retry.jsonl", Action::Record, 0, 1);
-    engine.step_new_index(false).unwrap();
+    engine.step_new_index().unwrap();
     let State::Online(candidate) = &engine.new_index.as_ref().unwrap().state else {
         panic!("selected before settlement")
     };

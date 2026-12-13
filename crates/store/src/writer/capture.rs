@@ -102,13 +102,13 @@ impl Batch {
 }
 
 impl WriterSender {
-    /// Tells the index writer that its senders have nothing more on the
-    /// way: an open batch commits now instead of waiting for more.
-    pub fn nothing_coming(&self) {
+    /// No parse can send another part before publication. A yielded
+    /// parser resumes from the committed checkpoint.
+    pub fn parses_drained(&self, resumes: bool) {
         if let Ok(wake) = self.index.wake.lock()
             && let Some(wake) = wake.as_ref()
         {
-            let _ = wake.try_send(IndexWriterMessage::NothingComing);
+            let _ = wake.try_send(IndexWriterMessage::ParsesDrained { resumes });
         }
     }
 

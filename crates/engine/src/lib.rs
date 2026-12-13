@@ -809,8 +809,6 @@ pub struct Engine {
     /// waits.
     recomputing: bool,
     recompute_stage: Option<polylogue_store::activity::StageHandle>,
-    /// The pool was idle when the loop last looked.
-    pool_idle: bool,
 }
 
 impl Engine {
@@ -880,7 +878,6 @@ impl Engine {
             collect_indexes: true,
             recomputing: true,
             recompute_stage: None,
-            pool_idle: true,
         })
     }
 }

@@ -168,30 +168,24 @@ impl Engine {
         } else if captures {
             again = self.capture.step(&self.pool, report, &mut self.phases)?;
         }
-        // The pool has just become idle: no part is coming to the writers,
-        // and each catch-up tells its own.
-        let idle = self.pool.idle();
-        let went_idle = idle && !self.pool_idle;
-        self.pool_idle = idle;
         if !stopping
             && self
                 .new_index
                 .as_ref()
                 .is_some_and(new_index::NewIndex::prepared)
         {
-            self.step_new_index(went_idle)?;
+            self.step_new_index()?;
             return Ok(false);
         }
         self.catch_up.step(
             &self.pool,
             self.new_index.is_some(),
             stopping,
-            went_idle,
             report,
             &mut self.phases,
         )?;
         if !stopping {
-            self.step_new_index(went_idle)?;
+            self.step_new_index()?;
         }
         let waiting = !stopping
             && (!captures || self.capture.quiet())

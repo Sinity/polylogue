@@ -94,9 +94,10 @@ enum IndexWriterMessage {
     /// A commit is available or a reader waits for it. The index can only
     /// take it in between transactions, so close the current batch.
     Follow,
-    /// The writer's senders have nothing more on the way
-    /// ([`WriterSender::nothing_coming`]).
-    NothingComing,
+    /// The current parses finished or need a published checkpoint.
+    ParsesDrained {
+        resumes: bool,
+    },
     /// The copy of the index log into the index ended, with what it did,
     /// in this time ([`log_copy`]).
     LogCopied(log_copy::Copied, std::time::Duration),
@@ -1482,7 +1483,7 @@ impl IndexWriterThread {
             // could not enter a full queue. Do not let bulk replay keep
             // a newly stored input invisible until its last parse.
             let mut follow_now = self.follow.try_recv().is_ok();
-            let mut nothing_coming = false;
+            let mut parse_end = None;
             let mut group = Vec::new();
             let mut rows = 0;
             let mut bytes = 0;
@@ -1507,7 +1508,8 @@ impl IndexWriterThread {
                             group: &mut Vec<capture::ParsedGroup>,
                             rows: &mut usize,
                             bytes: &mut u64| match m {
-                fence @ (IndexWriterMessage::Flush { .. }
+                fence @ (IndexWriterMessage::ParsesDrained { .. }
+                | IndexWriterMessage::Flush { .. }
                 | IndexWriterMessage::Summarize(..)
                 | IndexWriterMessage::FinishSearch(..))
                     if copying
@@ -1567,8 +1569,12 @@ impl IndexWriterThread {
                     follow_now = true;
                     false
                 }
-                IndexWriterMessage::NothingComing => {
-                    nothing_coming = true;
+                IndexWriterMessage::ParsesDrained { resumes } => {
+                    parse_end = Some(if resumes {
+                        record::Ended::Sender
+                    } else {
+                        record::Ended::NothingComing
+                    });
                     false
                 }
                 IndexWriterMessage::Batch(parsed) => {
@@ -1771,9 +1777,7 @@ impl IndexWriterThread {
             // catch-up groups and nothing in this turn needs its commit:
             // every message below either waits for committed rows or
             // writes a transaction of its own.
-            let waits = stopping
-                || follow_now
-                || nothing_coming
+            let waits = follow_now
                 || filled
                 || !(replacements.is_empty()
                     && agains.is_empty()
@@ -1787,8 +1791,8 @@ impl IndexWriterThread {
                 use record::Ended;
                 if stopping || batch.waited_for {
                     Some(Ended::Reader)
-                } else if nothing_coming {
-                    Some(Ended::NothingComing)
+                } else if parse_end.is_some() {
+                    parse_end
                 } else if waits {
                     Some(Ended::Request)
                 } else if !batch.held {

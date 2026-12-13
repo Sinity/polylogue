@@ -213,26 +213,25 @@ impl CatchUp {
         let _doing = polylogue_store::activity::doing("waiting for the writer");
         let written = self.writer.flush_rows()?;
         report.record_writes(written);
-        self.take_results(self.stopping, report)
+        self.take_results(self.stopping, report)?;
+        Ok(())
     }
 
     /// Takes the parses that ended, reads what is pending and hands it to
     /// free workers. Publication is observed without waiting on a writer.
     /// With `hold_walk`, chains the walk found wait and the walk reads no
     /// further: a new index is being built that will hold their parses, so
-    /// parsing them into this one would be work thrown away. `went_idle`
-    /// when the pool has just become idle.
+    /// parsing them into this one would be work thrown away.
     pub(crate) fn step(
         &mut self,
         pool: &Pool,
         hold_walk: bool,
         stopping: bool,
-        went_idle: bool,
         report: &mut Report,
         phases: &mut Phases,
     ) -> Result<(), EngineError> {
         self.stopping = stopping;
-        self.take_results(stopping, report)?;
+        let finished = self.take_results(stopping, report)?;
         if stopping {
             return Ok(());
         }
@@ -245,15 +244,10 @@ impl CatchUp {
         if !hold_walk {
             self.read_walk(pool.workers(), phases)?;
         }
-        // Nothing more is coming to the writer: its open batch commits now
-        // rather than after its idle wait. A task waiting for room is not
-        // such a case: the writer makes room by taking in what it holds,
-        // which needs no commit, and ending its batch there would compose
-        // the sessions it names again at every part.
-        if went_idle {
-            self.writer.nothing_coming();
-        }
         self.dispatch(pool, hold_walk)?;
+        if finished && self.ready.is_empty() {
+            self.finish_batch();
+        }
         if matches!(self.walk, Walk::Reading { read: true, .. }) && self.quiet() {
             self.walk = Walk::Done;
             // Every input walked with nothing pending: an index filling
@@ -261,6 +255,21 @@ impl CatchUp {
             self.writer.index_filled();
         }
         Ok(())
+    }
+
+    /// A worker queue can drain between pages. Check this index's
+    /// leases after dispatch: even a parse waiting for room can send
+    /// another part. A yielded parser, however, needs the writer to
+    /// publish its checkpoint before it can resume.
+    fn finish_batch(&self) {
+        let mut resumes = false;
+        for work in self.inputs.values() {
+            match &work.lease {
+                Lease::Idle | Lease::Parsing => return,
+                Lease::Publishing(parsed) => resumes |= matches!(parsed.end, End::Yielded),
+            }
+        }
+        self.writer.parses_drained(resumes);
     }
 
     /// Starts the walk once the index has taken in the commits through its
@@ -479,8 +488,11 @@ impl CatchUp {
         Ok(())
     }
 
-    fn take_results(&mut self, stopping: bool, report: &mut Report) -> Result<(), EngineError> {
+    /// Whether any parse returned on this turn.
+    fn take_results(&mut self, stopping: bool, report: &mut Report) -> Result<bool, EngineError> {
+        let mut finished = false;
         while let Ok(outcome) = self.results.1.try_recv() {
+            finished = true;
             match outcome {
                 Outcome::Parsed(parsed) => {
                     report.bytes_read += parsed.bytes_read;
@@ -546,7 +558,7 @@ impl CatchUp {
                 }
             }
         }
-        Ok(())
+        Ok(finished)
     }
 
     fn ended(&mut self, input: &str, done: Parsed, stopping: bool, report: &mut Report) {

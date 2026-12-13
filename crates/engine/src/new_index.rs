@@ -94,11 +94,7 @@ impl NewIndex {
 
     /// A moved cut releases the dispatch freeze. The next step observes
     /// the delta through ordinary catch-up before choosing a fresh target.
-    fn step(
-        &mut self,
-        engine: &mut Engine,
-        went_idle: bool,
-    ) -> Result<Option<Position>, EngineError> {
+    fn step(&mut self, engine: &mut Engine) -> Result<Option<Position>, EngineError> {
         if let Some(parent) = &self.parent {
             parent.check()?;
         }
@@ -132,7 +128,6 @@ impl NewIndex {
                 &engine.pool,
                 false,
                 false,
-                went_idle,
                 &mut Report::default(),
                 &mut Phases::unseen(),
             )?;
@@ -265,11 +260,11 @@ impl Engine {
         }
     }
 
-    pub(super) fn step_new_index(&mut self, went_idle: bool) -> Result<(), EngineError> {
+    pub(super) fn step_new_index(&mut self) -> Result<(), EngineError> {
         let Some(mut index) = self.new_index.take() else {
             return Ok(());
         };
-        match index.step(self, went_idle) {
+        match index.step(self) {
             Ok(None) => self.new_index = Some(index),
             Ok(Some(through)) => index.answer(Ok(through)),
             Err(error) if index.prepared() => return Err(error),

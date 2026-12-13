@@ -269,7 +269,7 @@ fn kill_scenario_view(w: &ClaudeHome) -> Vec<Vec<polylogue_model::bundle::Record
 }
 
 #[test]
-#[ignore = "child process of a_kill_at_any_declared_point_leaves_a_state_the_next_start_continues_from"]
+#[ignore = "child process of the restart tests"]
 fn killed_child() {
     let base = std::path::PathBuf::from(std::env::var_os("POLYLOGUE_KILL_BASE").unwrap());
     let point = std::env::var("POLYLOGUE_KILL_POINT").unwrap();
@@ -284,12 +284,30 @@ fn killed_child() {
     std::process::exit(87);
 }
 
+// The two tests share the declared inventory. Each restart has its
+// own durable directory, so the harness can schedule them independently.
+fn storage_point(point: &str) -> bool {
+    matches!(
+        point.split('.').next(),
+        Some("capture" | "index" | "segment" | "write")
+    )
+}
+
+#[test]
+fn restart_after_kill_at_storage_points() {
+    check_restarts(storage_point, &["write.index_commit", "segment.after_sync"]);
+}
+
+#[test]
+fn restart_after_kill_at_other_points() {
+    check_restarts(|point| !storage_point(point), &["parse", "export.delivery"]);
+}
+
 /// A process killed at any declared point the loop reaches leaves an
 /// archive and index the next start continues from: running the scenario
 /// again gives what an uninterrupted run gives.
 #[allow(unsafe_code)]
-#[test]
-fn a_kill_at_any_declared_point_leaves_a_state_the_next_start_continues_from() {
+fn check_restarts(include: fn(&str) -> bool, required: &[&str]) {
     let clean = ClaudeHome::new();
     let export = kill_scenario(&clean);
     {
@@ -300,6 +318,9 @@ fn a_kill_at_any_declared_point_leaves_a_state_the_next_start_continues_from() {
     assert!(expected.iter().all(|records| !records.is_empty()));
     let mut reached = Vec::new();
     for &point in fault::DECLARED_POINTS {
+        if !include(point) {
+            continue;
+        }
         let w = ClaudeHome::in_directory(
             tempfile::tempdir_in(polylogue_sandbox::disk_scratch()).unwrap(),
         );
@@ -336,12 +357,7 @@ fn a_kill_at_any_declared_point_leaves_a_state_the_next_start_continues_from() {
         run_kill_scenario(&mut engine, &export);
         assert_eq!(kill_scenario_view(&w), expected, "{point}: after restart");
     }
-    for point in [
-        "parse",
-        "write.index_commit",
-        "export.delivery",
-        "segment.after_sync",
-    ] {
+    for &point in required {
         assert!(reached.contains(&point), "{point} not reached: {reached:?}");
     }
 }

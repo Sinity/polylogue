@@ -247,10 +247,7 @@ impl Pool {
         });
     }
 
-    /// Whether nothing runs, waits or is held: no part is coming to the
-    /// writers, and the loop tells them so once, as the pool becomes idle.
-    /// A task that waits for room is not such a case: the writers make
-    /// room as they write what they hold, which ends no batch.
+    #[cfg(all(test, feature = "faults"))]
     pub(crate) fn idle(&self) -> bool {
         self.shared.idle()
     }

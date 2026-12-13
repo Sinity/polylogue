@@ -700,11 +700,13 @@ holds: a live capture, a write a caller waits on, a flush, a read that waits
 for the index to follow the archive or for a session's summary, a stop. As
 soon as the writer has taken everything that was waiting, when a sender
 waits for the commit before sending more (an export hands over a delivery
-after the one before it committed, a database capture its next batch), or
+after the one before it committed, a database capture its next batch, a
+parser its next part after releasing the names it kept between parts), or
 when a group brought no rows and is answered once the index has followed the
-archive commit that stored it. Otherwise, during catch-up, when the parse
-pool has nothing more in flight, when no group has come for 250 ms, or when
-the batch covers 200,000 rows, 512 MB of input, 20 seconds, or the rows that
+archive commit that stored it. Otherwise, during catch-up, when the last parse
+for this index returns and dispatch has no more ready work, when no group
+has come for 250 ms, or when the batch covers 200,000 rows, 512 MB of
+input, 20 seconds, or the rows that
 at the previous batch's pages per row write 256 MiB of log. A commit writes
 every page the batch changed, so without that last bound a batch's log is as
 large as the writer's page cache (a quarter of the memory budget), and its

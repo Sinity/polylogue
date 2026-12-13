@@ -560,8 +560,7 @@ impl<C: Send + Sync + 'static> Shell<C> {
         true
     }
 
-    /// Whether nothing runs, waits or is held: no part is coming to a
-    /// writer.
+    #[cfg(all(test, feature = "faults"))]
     pub(crate) fn idle(&self) -> bool {
         self.state().policy.idle()
     }

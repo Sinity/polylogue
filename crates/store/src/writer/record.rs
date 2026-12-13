@@ -393,7 +393,7 @@ pub(super) enum Ended {
     /// A sender waits for the commit, or a group brought no rows, and the
     /// queue was drained.
     Sender = 2,
-    /// The parse pool had nothing more in flight.
+    /// This index's parses finished, with no yielded sender waiting.
     NothingComing = 3,
     /// It held no catch-up group.
     NotHeld = 4,

@@ -58,14 +58,7 @@ fn a_capture_before_the_walk_opens_keeps_its_priority() {
     let release = fault::ReleaseOnDrop;
     engine
         .catch_up
-        .step(
-            &engine.pool,
-            false,
-            false,
-            false,
-            &mut report,
-            &mut engine.phases,
-        )
+        .step(&engine.pool, false, false, &mut report, &mut engine.phases)
         .unwrap();
     assert!(fault::wait_held_within(Duration::from_secs(30)));
     engine.writer.flush_rows().unwrap();
@@ -167,14 +160,7 @@ fn publication_holds_input_without_holding_pool_and_coalesces_reconsideration() 
     engine.catch_up.judge([input.clone(), input.clone()]);
     engine
         .catch_up
-        .step(
-            &engine.pool,
-            false,
-            false,
-            false,
-            &mut report,
-            &mut engine.phases,
-        )
+        .step(&engine.pool, false, false, &mut report, &mut engine.phases)
         .unwrap();
     assert!(engine.pool.idle());
     assert!(engine.catch_up.ready.is_empty());
