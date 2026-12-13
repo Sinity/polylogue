@@ -327,6 +327,128 @@ fn restating_a_selected_event_updates_it_under_the_same_source_key() {
     assert_eq!(event_writes(&w), ["update after", "update statement after"]);
 }
 
+#[test]
+fn changing_only_the_winners_precision_replaces_the_projected_interval() {
+    use polylogue_model::Precision;
+
+    let w = test_archive();
+    let reading = |input: &str, route, precision| {
+        let mut event = stated("shared", 1_000, (0, 10));
+        event.at_precision = Some(precision);
+        stating(input, route, vec![event])
+    };
+    w.store_reading(
+        reading("winner", Route::Live, Precision::Instant),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    record_event_writes(&w);
+    // Neither the event ID nor the hash of its data includes precision.
+    replace(&w, reading("winner", Route::Live, Precision::Second));
+    w.store_reading(
+        reading("other", Route::Capture, Precision::Minute),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    assert_eq!(
+        rows(&w, "SELECT at,at_until,at_precision FROM event"),
+        [json!({"at":1000,"at_until":2000,"at_precision":"second"})]
+    );
+    assert_eq!(
+        event_writes(&w),
+        [
+            "insert statement shared",
+            "update shared",
+            "update statement shared"
+        ]
+    );
+}
+
+#[test]
+fn the_latest_revision_can_elect_an_older_chain_of_the_same_event() {
+    let w = test_archive();
+    let reading = |at| {
+        let mut read = stating("file", Route::Live, vec![stated("marker", at, (0, 10))]);
+        read.parse[0].output.events[0].id = Some("2".repeat(64));
+        read
+    };
+    let selected = "SELECT p.chain,e.at FROM event e JOIN event_parse p ON p.pk=e.statement_pk";
+    w.store_reading(reading(1_000), Some(&[b'a'; 100])).unwrap();
+    let mut rewrite = reading(2_000);
+    rewrite.change = Change::Rewritten;
+    w.store_reading(rewrite, Some(&[b'b'; 100])).unwrap();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    assert_eq!(rows(&w, selected), [json!({"chain":2,"at":2000})]);
+
+    let mut back = reading(1_000);
+    back.change = Change::Rewritten;
+    back.parse.clear();
+    assert_eq!(w.store_reading(back, Some(&[b'a'; 100])).unwrap().chain, 1);
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    assert_eq!(rows(&w, selected), [json!({"chain":1,"at":1000})]);
+    assert_eq!(rows(&w, STATEMENTS).len(), 2);
+}
+
+#[test]
+fn a_renamed_winner_moves_across_pages_and_withdrawal_restores_the_other_source() {
+    crate::writer::session_rows::set_events_per_page(1);
+    let w = test_archive();
+    let mut copied = stated("shared", 1_000, (10, 20));
+    copied.session = Some(sid("copy"));
+    let mut copy = batch("copy", Route::Live, 0, vec![], &["copy"]);
+    copy.parse[0].output.push_event(copied);
+    w.store_reading(copy, Some(&SOURCE_RECORD)).unwrap();
+    w.store_reading(
+        stating(
+            "native",
+            Route::Capture,
+            vec![stated("shared", 1_000, (0, 10))],
+        ),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    assert_eq!(rows(&w, SHOWN).len(), 2);
+    let mut names = stating("names", Route::Live, vec![]);
+    names.parse[0].output.sessions[0].aliases.push(sid("copy"));
+    w.store_reading(names, Some(&SOURCE_RECORD)).unwrap();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    assert_eq!(
+        rows(&w, SHOWN),
+        [json!({"kind":"shared","input":"copy","session":"claude-code:s"})]
+    );
+    // Another session explicitly uses the original name of the copy.
+    // Composing just that session must not take the copy's selected claim.
+    let mut other = batch("other", Route::Capture, 0, vec![], &["other"]);
+    let mut event = stated("separate", 2_000, (0, 10));
+    event.session = Some(sid("other"));
+    other.parse[0].output.push_event(event);
+    let copy_id = rows(&w, "SELECT event_id FROM event_parse WHERE source_start=10");
+    other.parse[0].output.events[0].id = Some(copy_id[0]["event_id"].as_str().unwrap().to_owned());
+    w.store_reading(other.clone(), Some(&SOURCE_RECORD))
+        .unwrap();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    other.parse[0].output.sessions[0].kind = SessionKind::Compaction;
+    replace(&w, other);
+    assert_eq!(
+        rows(&w, SHOWN),
+        [
+            json!({"kind":"shared","input":"copy","session":"claude-code:s"}),
+            json!({"kind":"separate","input":"other","session":"claude-code:other"}),
+        ]
+    );
+    replace(&w, batch("copy", Route::Live, 0, vec![], &["copy"]));
+    assert_eq!(
+        rows(&w, SHOWN),
+        [
+            json!({"kind":"shared","input":"native","session":"claude-code:s"}),
+            json!({"kind":"separate","input":"other","session":"claude-code:other"}),
+        ]
+    );
+    assert_eq!(rows(&w, STATEMENTS).len(), 2);
+}
+
 /// One step states an event twice: once following a copy's message and
 /// once following the session's own. The session records the copy, so the
 /// two statements select one displayed event, whether the message they
