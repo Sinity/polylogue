@@ -26,6 +26,8 @@ pub(crate) struct ChangedNames {
     pub newly_stated: BTreeSet<String>,
     /// Messages whose statements changed, by stated message ID.
     pub messages: BTreeMap<String, super::session_rows::ChangedMessage>,
+    /// Disposable projections admitted by this unit or its successful predecessors.
+    pub(in crate::writer) prepared: super::session_rows::PreparedValues,
     /// Sessions whose stated message membership or ancestry has changed.
     pub message_facts: BTreeMap<String, super::session_rows::MessageScope>,
     /// Events whose statements changed, by stated event ID.
@@ -59,6 +61,7 @@ impl ChangedNames {
         self.sessions.extend(unit.sessions);
         self.whole.extend(unit.whole);
         self.newly_stated.extend(unit.newly_stated);
+        self.prepared.merge(unit.prepared);
         for (id, change) in unit.messages {
             self.messages.entry(id).or_default().merge(change);
         }

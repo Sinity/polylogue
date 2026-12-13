@@ -167,22 +167,31 @@ fn message_header(message: &Message, place: MessagePlace, written_by: WrittenBy)
     header
 }
 
-/// The entries of one stored message, header first, blocks in their original
-/// order. `ordinals` are the stored blocks' original positions.
-pub fn message_entries(
-    message: &Message,
-    ordinals: &[u64],
-    place: MessagePlace,
-) -> Vec<IndexEntry> {
-    let written_by = WrittenBy::of(message);
-    let base = |key, kind| message_base(message, place, written_by, key, kind);
-    let mut entries = vec![message_header(message, place, written_by)];
-    for (ordinal, block) in ordinals.iter().zip(&message.blocks) {
-        let key = EntryKey::Message {
-            message: message.id.clone(),
-            block: Some(*ordinal),
+/// Transcript measurements independent of which session shows the block.
+/// A prepared message can release the text and structured payload after
+/// measuring them. Provider call IDs stay with the block for pairing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockMetrics {
+    kind: EntryKind,
+    body_bytes: u64,
+    tokens_line: u64,
+    tokens_full: u64,
+    output_lines: u64,
+    action: Option<ToolAction>,
+    target: Option<String>,
+}
+
+impl BlockMetrics {
+    pub fn of(block: &Block) -> Self {
+        let mut entry = Self {
+            kind: EntryKind::Other,
+            body_bytes: 0,
+            tokens_line: 0,
+            tokens_full: 0,
+            output_lines: 0,
+            action: None,
+            target: None,
         };
-        let mut entry = base(key, EntryKind::Other);
         match block {
             Block::Text { text } => {
                 entry.kind = EntryKind::Text;
@@ -206,7 +215,6 @@ pub fn message_entries(
                 entry.tokens_full = estimate(text).max(THINKING_LINE);
             }
             Block::ToolCall {
-                call_id,
                 tool,
                 action,
                 input,
@@ -216,8 +224,8 @@ pub fn message_entries(
             } => {
                 entry.kind = EntryKind::Call;
                 let target = command
-                    .clone()
-                    .or_else(|| path.clone())
+                    .as_deref()
+                    .or(path.as_deref())
                     .unwrap_or_else(|| first_string(input));
                 let target: String = target.chars().take(TARGET_CHARACTERS).collect();
                 let input_text = input.to_string();
@@ -227,18 +235,14 @@ pub fn message_entries(
                 entry.tokens_full = entry.tokens_line + estimate(&input_text);
                 entry.action = Some(*action);
                 entry.target = Some(target);
-                entry.call_id.clone_from(call_id);
             }
-            Block::ToolResult {
-                call_id, output, ..
-            } => {
+            Block::ToolResult { output, .. } => {
                 entry.kind = EntryKind::Result;
                 let output = output.as_deref().unwrap_or("");
                 entry.body_bytes = output.len() as u64;
                 entry.output_lines = output.lines().count() as u64;
                 entry.tokens_line = 0;
                 entry.tokens_full = estimate(output);
-                entry.call_id.clone_from(call_id);
             }
             Block::Image(attachment) | Block::File(attachment) => {
                 entry.kind = EntryKind::Attachment;
@@ -254,6 +258,54 @@ pub fn message_entries(
                 entry.tokens_line = estimate(type_name) + CALL_LINE;
                 entry.tokens_full = entry.tokens_line + estimate(&text);
             }
+        }
+        entry
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        self.target.as_ref().map_or(0, String::capacity)
+    }
+}
+
+/// The entries of one stored message, header first, blocks in their original
+/// order. `ordinals` are the stored blocks' original positions.
+pub fn message_entries(
+    message: &Message,
+    ordinals: &[u64],
+    place: MessagePlace,
+) -> Vec<IndexEntry> {
+    measured_message_entries(
+        message,
+        ordinals,
+        place,
+        message.blocks.iter().map(BlockMetrics::of),
+    )
+}
+
+/// Bind already measured blocks to the final message identity and header.
+pub fn measured_message_entries(
+    message: &Message,
+    ordinals: &[u64],
+    place: MessagePlace,
+    metrics: impl IntoIterator<Item = BlockMetrics>,
+) -> Vec<IndexEntry> {
+    let written_by = WrittenBy::of(message);
+    let mut entries = Vec::with_capacity(message.blocks.len() + 1);
+    entries.push(message_header(message, place, written_by));
+    for ((ordinal, block), metrics) in ordinals.iter().zip(&message.blocks).zip(metrics) {
+        let key = EntryKey::Message {
+            message: message.id.clone(),
+            block: Some(*ordinal),
+        };
+        let mut entry = message_base(message, place, written_by, key, metrics.kind);
+        entry.body_bytes = metrics.body_bytes;
+        entry.tokens_line = metrics.tokens_line;
+        entry.tokens_full = metrics.tokens_full;
+        entry.output_lines = metrics.output_lines;
+        entry.action = metrics.action;
+        entry.target = metrics.target;
+        if let Block::ToolCall { call_id, .. } | Block::ToolResult { call_id, .. } = block {
+            entry.call_id.clone_from(call_id);
         }
         entries.push(entry);
     }
@@ -311,14 +363,14 @@ fn header_tokens(message: &Message) -> u64 {
     // Time, author, model and the message reference.
     8 + message.model.as_deref().map_or(0, estimate) + estimate(&message.id.to_string())
 }
-fn first_string(input: &serde_json::Value) -> String {
+fn first_string(input: &serde_json::Value) -> &str {
     match input {
-        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::String(text) => text,
         serde_json::Value::Object(fields) => fields
             .values()
-            .find_map(|value| value.as_str().map(str::to_owned))
+            .find_map(serde_json::Value::as_str)
             .unwrap_or_default(),
-        _ => String::new(),
+        _ => "",
     }
 }
 

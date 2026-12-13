@@ -2514,3 +2514,108 @@ fn withdrawn_before_publication_never_creates_display_rows_or_text_holds() {
     assert!(rows(&w, STATEMENTS).is_empty());
     assert!(rows(&w, "SELECT id FROM text").is_empty());
 }
+
+#[test]
+fn prepared_projection_follows_omissions_and_spooled_replacement() {
+    let w = test_archive();
+    for replacement in [false, true] {
+        let mut messages = with_call();
+        let version = if replacement {
+            "second version"
+        } else {
+            "first"
+        };
+        messages[0] = said("a", version, 1_000);
+        messages[0].blocks.push(Block::Thinking {
+            text: Some("two words".into()),
+            signature: Some("synthetic".into()),
+            redacted: false,
+        });
+        if let Block::ToolCall { command, input, .. } = &mut messages[1].blocks[0] {
+            *command = None;
+            *input = json!({"target":version});
+        }
+        if let Block::ToolResult {
+            output,
+            data,
+            reported_duration_ms,
+            ..
+        } = &mut messages[2].blocks[0]
+        {
+            *output = Some(format!("{version}\n{}", "large output\n".repeat(8192)));
+            *data = Some(json!({"nested":[version, 123]}));
+            *reported_duration_ms = Some(23);
+        }
+        // A discarded occurrence precedes the call and result in their
+        // prepared frame. Their block addresses must move with the pieces.
+        let mut input = messages.clone();
+        input.insert(1, said("a", "discard this longer duplicate", 1_500));
+        let mut read = stating("original", Route::Live, input);
+        let before = record().message_reads;
+        if replacement {
+            read.parse[0].parse_version = "synthetic=2".into();
+            replace(&w, read);
+        } else {
+            w.store_reading(read, Some(&SOURCE_RECORD)).unwrap();
+        }
+        assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+        let after = record().message_reads;
+        assert_eq!(after.prepared_values - before.prepared_values, 3);
+        assert_eq!(after.full_values, before.full_values);
+        let pool = ReadPool::open(&w.archive).unwrap();
+        let reader = pool.reader().unwrap();
+        assert_eq!(reader.messages(&sid("s"), false).unwrap(), messages);
+        assert_eq!(
+            reader
+                .query("SELECT words FROM message WHERE id='claude-code:a'", &[])
+                .unwrap(),
+            [json!({"words": if replacement { 4 } else { 3 }})]
+        );
+        assert_eq!(
+            reader
+                .query(
+                    "SELECT written_by FROM message WHERE id='claude-code:result'",
+                    &[]
+                )
+                .unwrap(),
+            [json!({"written_by":"tool"})]
+        );
+        assert_eq!(
+            reader
+                .query(
+                    "SELECT call_id,reported_duration_ms,result_message_id FROM tool_call",
+                    &[]
+                )
+                .unwrap(),
+            [
+                json!({"call_id":"c1","reported_duration_ms":23,"result_message_id":"claude-code:result"})
+            ]
+        );
+        super::items::assert_matches_rows(&w, "s");
+    }
+}
+
+#[test]
+fn oversized_projection_uses_the_stored_value_without_excluding_neighbours() {
+    let w = test_archive();
+    let mut wide = said("wide", "one two", 1_000);
+    wide.attrs
+        .insert("detail".into(), json!("x".repeat(80_000)));
+    let messages = vec![wide, said("small", "three", 2_000)];
+    let before = record().message_reads;
+    w.store_reading(
+        stating("source", Route::Live, messages.clone()),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let after = record().message_reads;
+    assert_eq!(after.prepared_values - before.prepared_values, 1);
+    assert_eq!(after.full_values - before.full_values, 1);
+    let pool = ReadPool::open(&w.archive).unwrap();
+    assert_eq!(
+        pool.reader().unwrap().messages(&sid("s"), false).unwrap(),
+        messages
+    );
+    super::items::assert_matches_rows(&w, "s");
+}

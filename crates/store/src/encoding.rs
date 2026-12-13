@@ -179,6 +179,8 @@ pub(crate) struct PreparedMessage {
     /// Each block's text hash, for a block that keeps its text in `text`.
     pub(crate) texts: Vec<Option<[u8; 32]>>,
     pub(crate) content: crate::content::PieceLocation,
+    /// Relative to the message, independent of frame omissions at admission.
+    pub(crate) pieces: Vec<BlockPiece>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -246,7 +248,7 @@ impl PreparedMessage {
         packer: &mut crate::content::Packer,
     ) -> Result<Self> {
         let blocks_hash = message.blocks_hash()?.map(|hash| hash.0);
-        let bytes = message_content(message, stored)?;
+        let (bytes, pieces) = message_content(message, stored)?;
         let content = packer.add(&bytes)?;
         Ok(Self {
             hash: hash.0,
@@ -254,6 +256,7 @@ impl PreparedMessage {
             texts: text_hashes(&message.blocks),
             sparse_blocks,
             content,
+            pieces,
         })
     }
 
@@ -382,7 +385,7 @@ pub(crate) fn text_hashes(blocks: &[Block]) -> Vec<Option<[u8; 32]>> {
 pub(crate) fn message_content(
     message: &mut Message,
     stored: &[polylogue_model::StoredField],
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, Vec<BlockPiece>)> {
     let blocks = std::mem::take(&mut message.blocks);
     let header = serde_json::to_vec(&*message);
     message.blocks = blocks;
@@ -408,7 +411,19 @@ pub(crate) fn message_content(
                 .unwrap_or_default(),
         );
     }
-    Ok(crate::content::join_parts(&parts).0)
+    let (bytes, header) = crate::content::join_parts(&parts);
+    let mut start = header + parts[0].len();
+    let pieces = parts[1..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[body, data]| {
+            let piece = BlockPiece::new(start, body.len(), data.len());
+            start += body.len() + data.len();
+            piece
+        })
+        .collect();
+    Ok((bytes, pieces))
 }
 
 /// Where one block's piece lies in its message's content: its body, then

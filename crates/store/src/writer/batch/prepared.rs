@@ -1,5 +1,6 @@
 use super::*;
 use crate::encoding::PreparedEvent;
+use crate::writer::session_rows::MeasuredMessage;
 use polylogue_model::{
     Alias, BackgroundUpdate, CopyObservation, DocumentId, FinishState, IdKind, MessageAttributes,
     MessageId, RepoLookup, Route,
@@ -53,6 +54,7 @@ pub(crate) struct MessageFacts {
     pub id_kind: IdKind,
     pub content_name: Option<String>,
     pub attributes: MessageAttributes,
+    pub(in crate::writer) projection: Option<Box<MeasuredMessage>>,
     page_text: bool,
     native_finish: FinishState,
     export_finish: FinishState,
@@ -211,10 +213,11 @@ impl ParsePart {
         let mut content = crate::content::Packer::default();
         let mut attachment_faults = BTreeMap::new();
         let mut messages = Vec::with_capacity(output.messages.len());
+        let mut remaining = 4 * 1024 * 1024;
         for mut row in output.messages {
             let content_name = crate::chain_names::unnumbered_message_id(&row).map(str::to_owned);
             let stored = &row.attributes.stored_fields;
-            let packed = match &row.attributes.block_selection {
+            let mut packed = match &row.attributes.block_selection {
                 Some(selection) => PreparedMessage::projected_with_attachments(
                     &mut row.message,
                     selection,
@@ -237,15 +240,21 @@ impl ParsePart {
                 MessageFacts {
                     native_finish: FinishState::of(&message, Route::Live),
                     export_finish: FinishState::of(&message, Route::Export),
-                    id: message.id,
-                    session: message.session,
-                    parent: message.parent,
+                    id: message.id.clone(),
+                    session: message.session.clone(),
+                    parent: message.parent.clone(),
                     at: message.at,
                     offset: row.offset,
                     end: row.end,
                     response: row.response,
                     id_kind: row.id_kind,
                     content_name,
+                    projection: MeasuredMessage::prepare(
+                        message,
+                        &mut packed,
+                        !stored.is_empty(),
+                        &mut remaining,
+                    ),
                     attributes: row.attributes,
                     page_text: row.page_text,
                 },
