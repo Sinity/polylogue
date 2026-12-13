@@ -972,10 +972,7 @@ impl ReadPool {
         });
         let (conn, files) = match idle {
             Some(connection) => connection,
-            None => match {
-                limit::ReadLimit::set_stage("opening a reader connection");
-                reader.open_with(connect)?
-            } {
+            None => match open_new(&reader, connect)? {
                 Some(connection) => connection,
                 None => reader.open()?,
             },
@@ -1005,6 +1002,15 @@ impl ReadPool {
         state.idle.clear();
         self.available.notify_all();
     }
+}
+
+/// Opens a new connection for `reader`, named as its own stage.
+fn open_new(
+    reader: &Reader<'_>,
+    connect: impl FnOnce(&Path) -> Result<Connection>,
+) -> Result<Option<IndexConnection>> {
+    limit::ReadLimit::set_stage("opening a reader connection");
+    reader.open_with(connect)
 }
 
 fn wake_all(state: &Mutex<PoolState>, available: &Condvar) {
