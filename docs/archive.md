@@ -10,7 +10,7 @@ Readers briefly lock `archive/` itself shared while opening a snapshot across fi
 
 **`archive.json`** names the archive: its random `archive_id`, written when the archive is created, its `mode` (`standalone`), and the format number of each database (`inputs`, `authored`, `queries`, `vectors`). It is written first, synced, before any database, and replaced whole (written aside, synced, renamed).
 
-**`segments/`** holds the input bytes: `00000001.seg`, `00000002.seg` and so on, each a sequence of seekable zstd frames holding blobs. New bytes are appended to the newest segment; after about 4 GiB the next blob group starts a new one, and a group is never split across segments. `committed-length` beside them records how far the newest segment was committed, for the open path ([architecture.md](architecture.md#durability)).
+**`segments/`** holds the input bytes: `00000001.seg`, `00000002.seg` and so on, each a sequence of seekable zstd frames holding blobs. New bytes are appended to the newest segment; after about 4 GiB the next blob group starts a new one, and a group is never split across segments. `committed-length` beside them records how far the newest segment was committed, replaced whole and synced after each commit, for the open path ([architecture.md](architecture.md#durability)).
 
 **`inputs.db`**, the capture record. Its metadata holds the cursor signing key across index rebuilds. One row is:
 

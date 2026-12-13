@@ -15,7 +15,6 @@ use crate::paths::{HomePaths, SEGMENT_TARGET, segment_name, segment_number};
 use crate::staging::PreparedBytes;
 use crate::{Result, StoreError, WriteReport};
 use rusqlite::Connection;
-use std::os::unix::fs::FileExt as _;
 use std::time::Instant;
 
 pub(crate) struct SegmentHome {
@@ -223,13 +222,18 @@ fn recorded_length(paths: &HomePaths) -> Result<Option<u64>> {
 }
 
 /// Written after the commit that recorded `length` was synced, so it never
-/// names more than a synced record does; 0 when a new segment starts.
+/// names more than a synced record does; 0 when a new segment starts. The
+/// file is replaced whole and synced with its directory: an overwrite in
+/// place can be torn or lost by a crash, and a record shorter than the
+/// segment's committed bytes would let the next start cut them.
 fn record_length(paths: &HomePaths, length: u64) -> Result<()> {
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(paths.segment_committed_length())?;
-    file.write_all_at(&length.to_le_bytes(), 0)?;
+    use std::io::Write as _;
+    let path = paths.segment_committed_length();
+    let staged = path.with_extension("new");
+    let mut file = std::fs::File::create(&staged)?;
+    file.write_all(&length.to_le_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&staged, &path)?;
+    std::fs::File::open(paths.segments_dir())?.sync_all()?;
     Ok(())
 }
