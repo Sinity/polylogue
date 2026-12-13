@@ -9,7 +9,6 @@ import select
 import shutil
 import subprocess
 import sys
-import time
 import tomllib
 
 profile, expected_pid, second_pid = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
@@ -25,12 +24,6 @@ for name, path in expected.items():
         assert environment[name.encode()].decode() == path, (name, environment)
 argv = (process / "cmdline").read_bytes().split(b"\0")
 assert argv[1:-1] == [b"daemon"], argv
-# The open installs an empty index at index/index.db (docs/archive.md); it
-# can appear after the unit reports ready.
-deadline = time.monotonic() + 30
-while not Path(expected["archive"], "index", "index.db").is_file():
-    assert time.monotonic() < deadline, sorted(os.listdir(expected["archive"]))
-    time.sleep(0.1)
 config = Path(expected["XDG_CONFIG_HOME"], "polylogue/polylogue.toml")
 deployment = tomllib.loads(config.read_text())
 assert deployment["archive"] == expected["archive"], deployment
@@ -44,51 +37,49 @@ def holder(state_home):
     return (state_home / "polylogue" / "daemon.lock").read_text().splitlines()[1]
 
 
-second_state = Path(expected["XDG_STATE_HOME"], "polylogue-archives", "polylogue-second")
-deadline = time.monotonic() + 30
-while not ((main_state / "polylogue" / "daemon.lock").is_file() and (second_state / "polylogue" / "daemon.lock").is_file()):
-    assert time.monotonic() < deadline, list(Path(expected["XDG_STATE_HOME"]).rglob("*"))
-    time.sleep(0.1)
-assert holder(main_state) == expected["archive"], holder(main_state)
-assert holder(second_state) == expected["second"], holder(second_state)
-second = subprocess.run(
-    [str(profile / "polylogue-second"), "--json", "status"],
-    check=True, capture_output=True, timeout=30,
-)
-answer = json.loads(second.stdout)
-assert answer["outcome"] == "ok" and answer["value"]["pid"] == second_pid, answer
-assert answer["value"]["archive"] == expected["second"], answer
+def service_status(name, pid, archive, *, wait=False):
+    # A ready unit can still be opening its index or reading its sources.
+    command = [str(profile / name), "--json", "status"]
+    if wait:
+        command.extend(["--wait", "60s"])
+    result = subprocess.run(
+        command, capture_output=True, timeout=70 if wait else 30,
+    )
+    assert result.returncode == 0, result
+    answer = json.loads(result.stdout)
+    assert answer["outcome"] == "ok" and answer["value"]["pid"] == pid, answer
+    assert answer["value"]["archive"] == archive, answer
+    if wait:
+        assert answer["value"]["caught_up"], answer
+    return answer
 
 
-def existing_state_is_read():
+def existing_state_is_read(status):
     """The token, collector progress and unread hook line placed before the
     first start, in the state directory earlier versions used, are what
     the default archive's daemon reads."""
-    deadline = time.monotonic() + 60
-    while True:
-        status = json.loads(subprocess.run(
-            [str(profile / "polylogue"), "--json", "status"],
-            check=True, capture_output=True, timeout=30,
-        ).stdout)
-        counts = status["value"]["files"]["counts"] if status["value"].get("files") else []
-        read = [c for c in counts if c["origin"] == "hook-spool" and c["state"] == "read"]
-        if read and read[0]["count"] >= 1:
-            break
-        assert time.monotonic() < deadline, status
-        time.sleep(0.5)
+    counts = status["value"]["files"]["counts"]
+    assert any(
+        c["origin"] == "hook-spool" and c["state"] == "read" and c["count"] >= 1
+        for c in counts
+    ), counts
+    sources = status["value"]["sources"]
+    assert sources["drive_authorization_needed"] is False, sources
+    assert sources["drive_revisions"] == {"state": "observed", "undownloadable": 1}, sources
     notes = status["notes"]
     assert not any("not authorized" in note for note in notes), notes
     assert "Drive declined to serve 1 AI Studio prompt revision" in notes, notes
 
 
-existing_state_is_read()
+main = service_status("polylogue", expected_pid, expected["archive"], wait=True)
+service_status("polylogue-second", second_pid, expected["second"], wait=True)
+assert Path(expected["archive"], "index", "index.db").is_file(), expected["archive"]
+second_state = Path(expected["XDG_STATE_HOME"], "polylogue-archives", "polylogue-second")
+assert holder(main_state) == expected["archive"], holder(main_state)
+assert holder(second_state) == expected["second"], holder(second_state)
+existing_state_is_read(main)
 for name in ("polylogue", "plg", "plog", "polylogue-main"):
-    status = subprocess.run(
-        [str(profile / name), "--json", "status"],
-        check=True, capture_output=True, timeout=30,
-    )
-    answer = json.loads(status.stdout)
-    assert answer["outcome"] == "ok" and answer["value"]["pid"] == expected_pid, answer
+    service_status(name, expected_pid, expected["archive"])
     registration = subprocess.run(
         [str(profile / name)], env=dict(os.environ, COMPLETE="bash"),
         check=True, capture_output=True, timeout=30,
