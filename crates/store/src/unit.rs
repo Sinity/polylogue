@@ -6,7 +6,7 @@ use crate::Result;
 use rusqlite::Connection;
 
 /// Begins a write transaction on `conn`'s main database alone.
-pub(crate) fn begin_on_main(conn: &Connection) -> Result<()> {
+fn begin_on_main(conn: &Connection) -> Result<()> {
     conn.execute_batch("BEGIN; UPDATE main.meta SET value = value WHERE key = ''")
         .inspect_err(|_| {
             if !conn.is_autocommit() {
@@ -18,27 +18,11 @@ pub(crate) fn begin_on_main(conn: &Connection) -> Result<()> {
 
 pub(crate) struct Unit<'c> {
     conn: &'c Connection,
-    boundary: Boundary,
+    nested: bool,
     open: bool,
 }
 
-enum Boundary {
-    Transaction,
-    Savepoint,
-    EmptyBatch,
-}
-
 impl<'c> Unit<'c> {
-    /// A fresh batch has no preceding writes to preserve if this unit fails.
-    pub(crate) fn in_empty_batch(conn: &'c Connection) -> Self {
-        debug_assert!(!conn.is_autocommit());
-        Self {
-            conn,
-            boundary: Boundary::EmptyBatch,
-            open: true,
-        }
-    }
-
     /// Begins the unit. A transaction of its own begins as a write on the
     /// connection's main database, so it waits for the write lock like any
     /// writer (a transaction that has read cannot wait to write). It is
@@ -49,27 +33,32 @@ impl<'c> Unit<'c> {
     pub(crate) fn begin(conn: &'c Connection) -> Result<Self> {
         let nested = !conn.is_autocommit();
         if nested {
-            conn.execute_batch("SAVEPOINT unit")?;
+            conn.prepare_cached("SAVEPOINT unit")?.execute([])?;
         } else {
             begin_on_main(conn)?;
         }
         Ok(Self {
             conn,
-            boundary: if nested {
-                Boundary::Savepoint
-            } else {
-                Boundary::Transaction
-            },
+            nested,
             open: true,
         })
     }
 
-    pub(crate) fn commit(mut self) -> Result<()> {
-        match self.boundary {
-            Boundary::Savepoint => self.conn.execute_batch("RELEASE unit")?,
-            Boundary::Transaction => self.conn.execute_batch("COMMIT")?,
-            Boundary::EmptyBatch => {}
+    /// Hand the first unit's transaction to the batch writer. Later units
+    /// release their savepoint into that same transaction.
+    pub(crate) fn admit(mut self) -> Result<()> {
+        if self.nested {
+            self.conn.prepare_cached("RELEASE unit")?.execute([])?;
         }
+        self.open = false;
+        Ok(())
+    }
+
+    pub(crate) fn commit(mut self) -> Result<()> {
+        if self.nested {
+            return self.admit();
+        }
+        self.conn.execute_batch("COMMIT")?;
         self.open = false;
         Ok(())
     }
@@ -79,11 +68,18 @@ impl Drop for Unit<'_> {
     fn drop(&mut self) {
         // SQLite ends the whole transaction itself after some failures (a
         // full disk, an interrupt): there is then nothing left to undo.
-        if self.open && !self.conn.is_autocommit() {
-            let _ = self.conn.execute_batch(match self.boundary {
-                Boundary::Savepoint => "ROLLBACK TO unit; RELEASE unit",
-                Boundary::Transaction | Boundary::EmptyBatch => "ROLLBACK",
-            });
+        if !self.open || self.conn.is_autocommit() {
+            return;
+        }
+        // If the savepoint cannot be restored, the outer transaction
+        // cannot safely publish any of its units.
+        if !self.nested
+            || self
+                .conn
+                .execute_batch("ROLLBACK TO unit; RELEASE unit")
+                .is_err()
+        {
+            let _ = self.conn.execute_batch("ROLLBACK");
         }
     }
 }

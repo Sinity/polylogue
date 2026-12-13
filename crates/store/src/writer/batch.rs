@@ -238,8 +238,7 @@ pub struct Batch {
     /// The chain's stored length after this batch.
     pub length: u64,
     pub parse: Vec<ParsePart>,
-    /// Releases payload memory after admission or refusal, including
-    /// the per-input retry of a refused group, or when dropped unsent.
+    /// Releases payload memory after admission or refusal, or when dropped unsent.
     pub release: InFlight,
     /// The receiver's record of the capture read that produced the body; not
     /// parsed payload data.
@@ -354,8 +353,7 @@ pub struct WriteReport {
     pub blobs_appended: u64,
     pub blobs_deduplicated: u64,
     pub archive_write: ArchiveWriteWork,
-    /// Batches the writer could not store, with the reason. The rest of
-    /// their transaction was retried one batch at a time.
+    /// Failed writes and publications, with their causes.
     pub errors: Vec<polylogue_model::Failure>,
 }
 

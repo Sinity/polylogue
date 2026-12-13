@@ -66,7 +66,7 @@ fn writer_measurement_counts_deferred_writes_at_the_outer_commit() {
 #[test]
 fn writer_measurement_counts_rolled_back_units_as_work() {
     let w = test_archive();
-    let group = ["first", "second"]
+    let group = ["first", "refused", "second"]
         .into_iter()
         .map(|input| {
             let batch = reading(input);
@@ -76,18 +76,29 @@ fn writer_measurement_counts_rolled_back_units_as_work() {
         .collect();
     let before = record();
 
-    // The failed unit wrote claims inside its savepoint. Only the
-    // successful retries can reach projection at the outer commit.
-    crate::fault::arm("write.index_commit", "", crate::fault::Action::Fail, 0, 1);
+    // The middle unit wrote claims before its savepoint rolled back.
+    // Both neighbours reach projection together at the outer commit.
+    crate::fault::arm("write.index_commit", "", crate::fault::Action::Fail, 1, 1);
     let answers = w.writer.store_group(group).unwrap();
     let report = w.writer.flush_rows().unwrap();
     crate::fault::clear();
 
-    assert!(answers.into_iter().all(|answer| answer.is_ok()));
+    assert!(
+        matches!(answers.as_slice(), [Ok(_), Err(_), Ok(_)]),
+        "{answers:?}"
+    );
+    assert!(
+        answers[1]
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("write.index_commit")
+    );
     assert!(report.errors.is_empty(), "{report:?}");
     assert_eq!(report.messages, 2);
     let after = record();
     assert_eq!(after.units - before.units, 3);
+    assert_eq!(after.batches - before.batches, 1);
     assert_eq!(after.inserted_messages - before.inserted_messages, 2);
     assert_eq!(after.composed_messages - before.composed_messages, 0);
     assert_eq!(after.messages - before.messages, 2);

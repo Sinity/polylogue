@@ -1694,13 +1694,19 @@ fn joined_resets_withdraw_the_same_alternates_as_separate_batches() {
 
     let joined = setup();
     let replacements = [first, last];
-    fault::arm("write.index_commit", "", Action::Record, 0, 2);
+    fault::arm("write.index_commit", "", Action::Record, 0, 3);
+    let before = record().batches;
     let answers = write(&joined, &replacements);
     let units = fault::recorded("write.index_commit").len();
     fault::clear();
     assert_eq!(answers.len(), 2);
     assert!(answers.into_iter().all(|answer| answer.is_ok()));
-    assert_eq!(units, 1, "both resets were admitted in one unit");
+    assert_eq!(units, 2, "each reset was admitted once");
+    assert_eq!(
+        record().batches - before,
+        1,
+        "both resets published together"
+    );
     check(&joined, "synthetic=3", 0);
     assert_eq!(rows(&joined, STATEMENTS), rows(&separate, STATEMENTS));
 
@@ -1718,9 +1724,8 @@ fn joined_resets_withdraw_the_same_alternates_as_separate_batches() {
     check(&rolled_back, "synthetic=1", 1);
 
     let retried = setup();
-    // Refuse the joined unit, then the second reset after it withdrew its
-    // alternates. Rolling back that savepoint must keep the first reset.
-    fault::arm("write.index_commit", "", Action::Fail, 0, 1);
+    // Refuse the second reset after it withdrew its alternates.
+    // Rolling back that savepoint must keep the first reset.
     fault::arm("write.index_commit", "", Action::Fail, 1, 1);
     let mut answers = write(&retried, &replacements).into_iter();
     fault::clear();
@@ -1768,9 +1773,7 @@ fn statement_holds_follow_successful_units_and_live_appends() {
         .into_iter()
         .map(|batch| crate::staging::PreparedBatch::new(batch, Vec::new()))
         .collect();
-    // The joined write rolls back. The writer retries each file inside
-    // one transaction, with the middle savepoint failing after its writes.
-    fault::arm("write.index_commit", "", Action::Fail, 0, 1);
+    // Only the middle savepoint fails after writing its claims.
     fault::arm("write.index_commit", "", Action::Fail, 1, 1);
     let before = record().batches;
     let mut answers = w.writer.store_group(group).unwrap().into_iter();
