@@ -1,4 +1,4 @@
-//! Original admissions share a sync only with work already queued.
+//! Original commits share a sync only with work already queued.
 use super::*;
 use crate::fault::{self, Action};
 use crate::staging::PreparedBatch;

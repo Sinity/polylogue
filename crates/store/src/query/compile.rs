@@ -57,10 +57,9 @@ pub use statements::{
     TextSearch, page_of,
 };
 
-/// Reciprocal rank fusion gives a row `1 / (RANK_FUSION_OFFSET + place)` in
-/// each ranked list it is in; the offset keeps one list's first places
-/// from outweighing agreement between lists.
-pub const RANK_FUSION_OFFSET: u32 = 60;
+/// Reciprocal rank fusion gives a row `1 / (FUSION_K + place)` in each ranked
+/// list it is in, with the shared query language's constant.
+use query_language::fusion::K as FUSION_K;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]

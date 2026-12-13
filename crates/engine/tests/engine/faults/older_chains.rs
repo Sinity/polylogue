@@ -118,7 +118,7 @@ fn a_failure_after_a_build_range_leaves_a_diagnosis_at_the_committed_cursor() {
     // The one-shot fault is gone, but this version's failed attempt is
     // already recorded. An idle pass should not try it again.
     fault::clear();
-    // Let acquisition record the missing file. Its bytes and the parser
+    // Let capture record the missing file. Its bytes and the parser
     // version have not changed, so the committed diagnosis still holds.
     engine.config.captures = true;
     let idle = engine.run_until_idle().unwrap();

@@ -314,7 +314,7 @@ impl<'a> Compiler<'a> {
                 .collect::<Vec<_>>();
             let scores = self.slot();
             self.ctes.push(format!(
-                "{scores} AS MATERIALIZED (SELECT k,CASE WHEN max(counts) THEN -sum(CASE WHEN counts THEN 1.0/({RANK_FUSION_OFFSET}+place) ELSE 0.0 END ORDER BY place) END AS r,max(recency) AS recency,{} FROM ({}) GROUP BY k)",
+                "{scores} AS MATERIALIZED (SELECT k,CASE WHEN max(counts) THEN -sum(CASE WHEN counts THEN 1.0/({FUSION_K}+place) ELSE 0.0 END ORDER BY place) END AS r,max(recency) AS recency,{} FROM ({}) GROUP BY k)",
                 found_in.join(", "), lists.join(" UNION ALL ")
             ));
             let rank = self.slot();

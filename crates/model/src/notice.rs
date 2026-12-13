@@ -32,7 +32,7 @@ pub struct Outlet {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Metadata {
-    /// The host policy's handoff record: the firing, its decision and the
+    /// The host policy's routing record: the firing, its decision and the
     /// attention it was decided under.
     pub delivery: Delivery,
     pub notice: Notice,

@@ -360,7 +360,7 @@ fn text_and_relations(statement: &mut NewAnnotation) -> Result<HashMap<Reference
     Ok(span_quotes)
 }
 
-/// Only saved definitions and links to current text read the currency
+/// Only saved definitions and links to current text read the current-revisions
 /// index. Placement reads the actual revision graph directly.
 fn needs_current(statement: &NewAnnotation) -> bool {
     statement.kind == AnnotationKind::SavedQuery
