@@ -42,7 +42,6 @@ fixture = []
 polylogue-query = { workspace = true, features = ["fixture"] }
 uuid.workspace = true
 jiff.workspace = true
-mimalloc.workspace = true
 polylogue-store = { workspace = true, features = ["fixture"] }
 proptest.workspace = true
 shuttle.workspace = true

@@ -40,7 +40,7 @@ every unimplemented design as a prerequisite or every discovery as a task.
 - `crates/model` has domain types, `sources` format readers, `store` owns
   SQLite and the archive and index rows, `query` compiles plans, `reading` assembles
   readings, `render` presents replies, `engine` captures and catches up,
-  `polylogue` serves clients. `testkit`, `clients/python`, `extension`,
+  `polylogue` serves clients. `testkit`, `sandbox`, `clients/python`, `extension`,
   `xtask` and `nix` own tests, clients and development/deployment. Read the
   actual implementation for current details; avoid redundant inventories.
 

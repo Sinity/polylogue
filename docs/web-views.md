@@ -4,24 +4,26 @@ These views use the [web UI frame](web.md#frame). Session and document reading i
 
 ## Views
 
+This build serves `/`, `/search`, `/cost`, `/day/DATE`, `/rows` and the readers `/s/SESSION`, `/d/DOCUMENT`, `/m/MESSAGE` and `/a/ANNOTATION`. The other routes in this table are planned and not served yet; they are marked so.
+
 | View | Route | Line or command |
 |---|---|---|
 | [Home](#home-) | `/` | the sections of bare `polylogue`: `polylogue waiting`, `polylogue running`, `polylogue recent`; `polylogue status` |
-| [Running, Waiting](#running-and-waiting-running-waiting) | `/running`, `/waiting` | `polylogue running`, `polylogue waiting`; `read --follow`; `answer`, `interrupt`, `send` |
+| [Running, Waiting](#running-and-waiting-running-waiting) | `/running`, `/waiting` (planned) | `polylogue running`, `polylogue waiting`; `read --follow`; `answer`, `interrupt`, `send` |
 | [Search](#search-searchq) | `/search?q=QUERY` | the listing `polylogue 'QUERY'` with `polylogue 'QUERY \| measure facets'` for the rail; `save` |
 | [Session reader](#session-reader-ssession) | `/s/SESSION` | `polylogue SESSION read` with every view and show/hide word; `note`, `tag`, `edit`, `withdraw`, `send`, `resume` (with `--in`), `brief` |
-| [Notes, claims, triage](#notes-claims-and-triage-notes-claims-triage) | `/notes`, `/claims`, `/triage` | `polylogue annotations`, `polylogue 'annotations where kind:claim'`, `polylogue triage` |
-| [Review and compare](#review-and-compare-review-compare) | `/review`, `/compare` | `polylogue review`; `judge`; `polylogue result:01JD7Q4M read --view compare --blind` on a saved result; `read --view compare --align prompt\|lineage\|time\|file` |
-| [Rubric runs](#rubric-runs-judge) | `/judge` | `\| sample`, `\| measure agreement`, forecasts' calibration, rubric runs ([judging.md](judging.md)) |
-| [Pages](#pages) | `/pages`, `/page/NAME` | `polylogue pages`; `polylogue page:NAME read` with its views and `--at`; `save page:NAME`, `note --section`, `edit`, `judge`, `withdraw`, `import` of a working copy; `polylogue 'links where target:REF'` for backlinks |
-| [Project story](#project-story) | `/page/NAME` | a page from the `project-story` template |
-| [Workspaces](web.md#workspaces) | `/w/MODE`, `/page/NAME` | a page from the `workspace` template |
-| [Timeline, days, firehose](#timeline-days-firehose) | `/timeline`, `/day/DATE`, `/firehose` | time conditions and `\| group by day(at)`; `polylogue recent read --follow` |
+| [Notes, claims, triage](#notes-claims-and-triage-notes-claims-triage) | `/notes`, `/claims`, `/triage` (planned) | `polylogue annotations`, `polylogue 'annotations where kind:claim'`, `polylogue triage` |
+| [Review and compare](#review-and-compare-review-compare) | `/review`, `/compare` (planned) | `polylogue review`; `judge`; `polylogue result:01JD7Q4M read --view compare --blind` on a saved result; `read --view compare --align prompt\|lineage\|time\|file` |
+| [Rubric runs](#rubric-runs-judge) | `/judge` (planned) | `\| sample`, `\| measure agreement`, forecasts' calibration, rubric runs ([judging.md](judging.md)) |
+| [Pages](#pages) | `/pages`, `/page/NAME` (planned) | `polylogue pages`; `polylogue page:NAME read` with its views and `--at`; `save page:NAME`, `note --section`, `edit`, `judge`, `withdraw`, `import` of a working copy; `polylogue 'links where target:REF'` for backlinks |
+| [Project story](#project-story) | `/page/NAME` (planned) | a page from the `project-story` template |
+| [Workspaces](web.md#workspaces) | `/w/MODE`, `/page/NAME` (planned) | a page from the `workspace` template |
+| [Timeline, days, firehose](#timeline-days-firehose) | `/timeline` (planned), `/day/DATE`, `/firehose` (planned) | time conditions and `\| group by day(at)`; `polylogue recent read --follow` |
 | [Cost](#cost) | `/cost` | `\| measure usage`, `responses`, `quota`, `outlook`, `daily`; the built-in page `page:cost` |
-| [Analysis](#analysis-analysisq) | `/analysis?q=QUERY` | any `\| measure` or `\| agg` query |
-| [Pastes, attachments, topics](#pastes-attachments-topics) | `/pastes`, `/attachments`, `/topic?q=QUERY` | `polylogue pastes`, `polylogue attachments`, `polylogue 'QUERY' read` |
-| [Status, Settings](#status-and-settings-status-settings) | `/status`, `/settings` | `polylogue status`; `polylogue set` (listing and writing) |
-| [Saved and kept](#saved-and-kept-saved-rresult) | `/saved`, `/r/RESULT` | `polylogue saved`; `polylogue result:01JD7Q4M read`; "run again" is `query:<hash>` |
+| [Analysis](#analysis-analysisq) | `/analysis?q=QUERY` (planned) | any `\| measure` or `\| agg` query |
+| [Pastes, attachments, topics](#pastes-attachments-topics) | `/pastes`, `/attachments`, `/topic?q=QUERY` (planned) | `polylogue pastes`, `polylogue attachments`, `polylogue 'QUERY' read` |
+| [Status, Settings](#status-and-settings-status-settings) | `/status`, `/settings` (planned) | `polylogue status`; `polylogue set` (listing and writing) |
+| [Saved and kept](#saved-and-kept-saved-rresult) | `/saved`, `/r/RESULT` (planned) | `polylogue saved`; `polylogue result:01JD7Q4M read`; "run again" is `query:<hash>` |
 
 ### Home `/`
 
