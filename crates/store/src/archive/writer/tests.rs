@@ -262,10 +262,13 @@ fn a_failed_sync_refuses_an_authored_retry_and_every_later_writer() {
     let writer = Writer::start(&archive).unwrap();
     fail_next_sync();
     let first = writer.archive().restore_authored(original.clone());
-    assert!(matches!(first, Err(StoreError::WriterGone)), "{first:?}");
+    assert!(
+        matches!(first, Err(StoreError::StorageFailed(_))),
+        "{first:?}"
+    );
     let retry = writer.archive().restore_authored(original.clone());
     assert!(
-        matches!(retry, Err(StoreError::WriterGone)),
+        matches!(retry, Err(StoreError::StorageFailed(_))),
         "a retry was answered after the failed sync: {retry:?}"
     );
     drop(writer);
@@ -286,10 +289,13 @@ fn a_failed_sync_refuses_a_repeated_import_and_every_later_writer() {
     let sender = writer.sender();
     fail_next_sync();
     let first = sender.store_group(vec![imported(&archive, bytes)]);
-    assert!(matches!(first, Err(StoreError::WriterGone)), "{first:?}");
+    assert!(
+        matches!(first, Err(StoreError::StorageFailed(_))),
+        "{first:?}"
+    );
     let retry = sender.store_group(vec![imported(&archive, bytes)]);
     assert!(
-        matches!(retry, Err(StoreError::WriterGone)),
+        matches!(retry, Err(StoreError::StorageFailed(_))),
         "a repeated import was answered after the failed sync: {retry:?}"
     );
     drop(sender);
@@ -319,7 +325,9 @@ fn a_writer_that_panics_wakes_the_process_and_answers_with_its_failure() {
         1,
     );
     let first = sender.store_group(vec![imported(&archive, b"first bytes\n")]);
-    assert!(first.is_err(), "{first:?}");
+    // Whether its guard recorded why before this reply or not, the caller
+    // hears that the writer failed, never that the daemon is stopping.
+    assert!(matches!(first, Err(StoreError::Failed(_))), "{first:?}");
     wait.recv_timeout(std::time::Duration::from_secs(60))
         .expect("the process is woken when its writer stops");
     let failure = archive.writer_failure().expect("the stop is recorded");
@@ -340,8 +348,11 @@ fn a_requested_stop_is_not_a_writer_failure() {
     let directory = tempfile::tempdir().unwrap();
     let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
     let mut writer = Writer::start(&archive).unwrap();
+    let sender = writer.sender();
     writer.stop();
     assert_eq!(archive.writer_failure(), None);
+    let after = sender.store_group(vec![imported(&archive, b"after the stop\n")]);
+    assert!(matches!(after, Err(StoreError::WriterGone)), "{after:?}");
 }
 
 #[test]

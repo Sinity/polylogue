@@ -262,13 +262,25 @@ struct WriterShared {
 }
 
 impl WriterShared {
-    /// The error for a writer that no longer takes work: its recorded
-    /// failure, else the stop the process asked for.
+    /// The error for a writer that no longer takes work: a failed sync, its
+    /// recorded failure, the stop the process asked for, or an end nobody
+    /// asked for.
     fn gone(&self) -> StoreError {
-        match self.location.writer_failure() {
-            Some(failure) => StoreError::Failed(failure),
-            None => StoreError::WriterGone,
+        if let Some(failure) = crate::storage_failure::recorded() {
+            return StoreError::StorageFailed(failure);
         }
+        if let Some(failure) = self.location.writer_failure() {
+            return StoreError::Failed(failure);
+        }
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return StoreError::WriterGone;
+        }
+        // A writer that ended unasked, answered before its guard records
+        // why (a panic unwinding past the reply).
+        StoreError::Failed(polylogue_model::Failure::bug(
+            "",
+            "the archive writer ended without being asked to stop; the daemon stops so that it is started again",
+        ))
     }
 
     /// Holds a writer thread's run, recording an end nobody asked for.
@@ -846,10 +858,14 @@ impl WriterThread {
                 Capture::Flush(reply) => {
                     let _ = reply.send(());
                 }
-                Capture::Stop => return,
+                Capture::Stop => {
+                    segments.close();
+                    return;
+                }
             }
             self.restart_full_log(crate::archive::WAL_AUTOCHECKPOINT);
         }
+        segments.close();
     }
 
     /// The authored or query writer's loop: each signal serves the queue;

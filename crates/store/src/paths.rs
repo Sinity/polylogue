@@ -107,7 +107,7 @@ impl HomePaths {
     }
 
     /// The largest committed length any commit recorded for the current
-    /// segment, replaced and synced after each commit (`bytes/segments.rs`).
+    /// segment, written after each commit and synced at rotation and a clean stop (`bytes/segments.rs`).
     pub fn segment_committed_length(&self) -> PathBuf {
         self.segments_dir().join("committed-length")
     }

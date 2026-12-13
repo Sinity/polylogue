@@ -739,7 +739,7 @@ A query resolves to a closed `Plan`, which the store executes. All SQL lives in
 the `store` crate, with one deliberate exception: each query field's rule is
 declared beside the published field in `crates/query/src/fields/declarations.rs`,
 so a field's name and its SQL fragment change together; the store expands those
-fragments, and a store test runs every field's SQL against an empty index. No
+fragments. A store test runs the column SQL of every field that has one, special fields included, against an empty index; filter-only fields (such as `since` or `similar`) are covered by the query tests. No
 other crate opens SQLite. Clients of the daemon receive typed
 replies, never connections or SQL.
 

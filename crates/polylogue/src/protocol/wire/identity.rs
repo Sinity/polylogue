@@ -19,34 +19,45 @@ pub fn cache_in(directory: std::path::PathBuf) {
 /// cache this executable wrote.
 pub(super) fn computed() -> &'static str {
     static IDENTITY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        let cached = CACHE.get().and_then(|directory| cache_file(directory));
-        if let Some(file) = &cached
-            && let Ok(text) = std::fs::read_to_string(file)
-            && text.len() == 16
-            && text.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
-            return text;
-        }
-        let identity = fingerprint(
-            crate::commands::declarations().descriptions(),
-            schemars::schema_for!(super::OutgoingRequest<'static>).to_value(),
-            native_events(),
-            accepted_options(),
-        );
-        if let Some(file) = cached {
-            // A cache that cannot be written only costs the next process
-            // the computation again.
-            let staged = file.with_extension(format!("{}.new", std::process::id()));
-            if std::fs::create_dir_all(file.parent().unwrap_or(&file)).is_ok()
-                && std::fs::write(&staged, &identity).is_ok()
-                && std::fs::rename(&staged, &file).is_err()
-            {
-                let _ = std::fs::remove_file(&staged);
-            }
-        }
-        identity
+        load(
+            CACHE
+                .get()
+                .and_then(|directory| cache_file(directory))
+                .as_deref(),
+        )
     });
     &IDENTITY
+}
+
+/// The identity from `cached` when it holds one, else computed and written
+/// there. A cache that cannot be written only costs the next process the
+/// computation again.
+fn load(cached: Option<&std::path::Path>) -> String {
+    if let Some(file) = cached
+        && let Ok(text) = std::fs::read_to_string(file)
+        && text.len() == 16
+        && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return text;
+    }
+    let identity = fingerprint(
+        crate::commands::declarations().descriptions(),
+        schemars::schema_for!(super::OutgoingRequest<'static>).to_value(),
+        native_events(),
+        accepted_options(),
+    );
+    if let Some(file) = cached {
+        let staged = file.with_extension(format!("{}.new", std::process::id()));
+        let written = file
+            .parent()
+            .map_or(Ok(()), crate::config::create_private_dir)
+            .and_then(|()| std::fs::write(&staged, &identity))
+            .and_then(|()| std::fs::rename(&staged, file));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&staged);
+        }
+    }
+    identity
 }
 
 /// The cache file of the running executable: named by its path, inode,
@@ -190,3 +201,6 @@ fn remove_annotations(schema: &mut Value) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

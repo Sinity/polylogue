@@ -191,7 +191,7 @@ pub enum StoreError {
     Counts(#[from] polylogue_model::CountMismatch),
     /// The writer was stopped because the process is stopping. A writer
     /// that stopped on a failure answers with that failure instead.
-    #[error("the writer has stopped because the daemon is stopping")]
+    #[error("the writer was stopped: the daemon is stopping")]
     WriterGone,
     /// The process is stopping ([`cancellation`]): the read, wait or
     /// reconstructible write it ended left nothing half done, and is done

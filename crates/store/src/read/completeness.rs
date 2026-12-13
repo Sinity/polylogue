@@ -4,7 +4,7 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::sync::{RwLock, TryLockError};
+use std::sync::RwLock;
 
 use super::pending_chains::ChainCount;
 
@@ -282,18 +282,33 @@ impl CountsCache {
         }))
     }
 
-    fn cached(
+    /// The counts at `position` when they are cached, or when a count of
+    /// that position already running ends before `until`, the time the
+    /// reply's optional work has. Without `until` nothing is waited for.
+    /// The lock is taken, not tried: its holders only swap results in
+    /// memory.
+    fn cached_within(
         &self,
-        scope: &scope::ReadScopeToken,
+        reader: &Reader<'_>,
         position: &CountsPosition,
         contracts: &[ParserContract],
-    ) -> Option<Arc<ChainCounts>> {
-        let state = match self.state.try_read() {
-            Ok(state) => state,
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => return None,
+        until: Option<std::time::Instant>,
+    ) -> Result<Option<Arc<ChainCounts>>> {
+        let running = {
+            let state = polylogue_model::unpoisoned(self.state.read());
+            if let Some(counts) = state.cached(&reader.scope, position, contracts) {
+                return Ok(Some(counts));
+            }
+            state
+                .measuring
+                .iter()
+                .find(|active| active.key.matches(&reader.scope, position, contracts))
+                .cloned()
         };
-        state.cached(scope, position, contracts)
+        match (running, until) {
+            (Some(measurement), Some(until)) => measurement.wait(reader, Some(until)),
+            _ => Ok(None),
+        }
     }
 }
 
@@ -345,7 +360,13 @@ enum MeasurementResult {
 }
 
 impl CountsMeasurement {
-    fn wait(self: &Arc<Self>, reader: &Reader<'_>) -> Result<Option<Arc<ChainCounts>>> {
+    /// Waits for the measurement's result, within the reader's limit and,
+    /// when `until` is given, no later than it (then `None`).
+    fn wait(
+        self: &Arc<Self>,
+        reader: &Reader<'_>,
+        until: Option<std::time::Instant>,
+    ) -> Result<Option<Arc<ChainCounts>>> {
         // Take the result lock in each wake so cancellation or a scope change
         // cannot fall between the waiter checking its state and parking.
         let wake = |measurement: Arc<Self>| {
@@ -376,7 +397,19 @@ impl CountsMeasurement {
                 MeasurementResult::Abandoned => return Ok(None),
                 MeasurementResult::Measuring => {}
             }
-            result = match reader.limit.as_ref().and_then(limit::ReadLimit::remaining) {
+            let until_left =
+                until.map(|until| until.saturating_duration_since(std::time::Instant::now()));
+            if until_left.is_some_and(|left| left.is_zero()) {
+                return Ok(None);
+            }
+            let left = match (
+                reader.limit.as_ref().and_then(limit::ReadLimit::remaining),
+                until_left,
+            ) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            result = match left {
                 Some(left) => polylogue_model::unpoisoned(self.ready.wait_timeout(result, left)).0,
                 None => polylogue_model::unpoisoned(self.ready.wait(result)),
             };
@@ -741,7 +774,7 @@ impl Reader<'_> {
                 .cloned()
             {
                 drop(state);
-                if let Some(counts) = measurement.wait(self)? {
+                if let Some(counts) = measurement.wait(self, None)? {
                     return Ok(counts);
                 }
                 continue;
@@ -805,9 +838,17 @@ impl Reader<'_> {
         let counts = if count {
             Some(self.chain_counts_at_position(contracts)?)
         } else {
-            self.index_files()?
-                .counts
-                .cached(&self.scope, &self.counts_position()?, contracts)
+            // A count being published, or measured for this position, is
+            // waited for within the reply's optional work; past it the
+            // counts stored by the previous run stand in, marked as such.
+            self.index_files()?.counts.cached_within(
+                self,
+                &self.counts_position()?,
+                contracts,
+                self.limit
+                    .as_ref()
+                    .and_then(limit::ReadLimit::optional_until),
+            )?
         };
         let files = match &counts {
             Some(counts) => judge(counts, contracts),

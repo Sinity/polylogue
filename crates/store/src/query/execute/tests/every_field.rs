@@ -1,10 +1,14 @@
-//! The SQL of every field rule, wherever it is written (most are
-//! fragments in `polylogue_query::fields::declarations`), runs against
-//! the index schema: a fragment that names a missing table or column, or
-//! does not parse, fails here rather than at a caller's first query.
+//! The column SQL of every field rule, special fields included, wherever
+//! it is written (most are fragments in
+//! `polylogue_query::fields::declarations`), runs against the index
+//! schema: a fragment that names a missing table or column, or does not
+//! parse, fails here rather than at a caller's first query. A field with no
+//! column (only a filter, such as `since` or `similar`) is refused as a
+//! column by the compiler; its filter SQL is covered by the query tests,
+//! not here.
 
 use super::*;
-use polylogue_query::fields::{FIELDS, Kind};
+use polylogue_query::fields::FIELDS;
 
 #[test]
 fn every_field_runs_as_a_column_on_an_empty_index() {
@@ -13,14 +17,20 @@ fn every_field_runs_as_a_column_on_an_empty_index() {
     let reader = pool.reader().unwrap();
     let mut failed = Vec::new();
     let mut ran = 0;
-    for field in FIELDS.iter().filter(|field| field.kind != Kind::Special) {
+    for field in FIELDS.iter() {
         let unit = field.unit.name();
         let mut opts = options();
         opts.fields = vec![field.name.to_owned()];
         let program = match crate::query::compile(unit, &opts) {
             Ok(program) => program,
             Err(error) => {
-                failed.push(format!("{unit}.{}: {error}", field.name));
+                let text = error.to_string();
+                // No column SQL to run: the field only filters.
+                if !(text.ends_with("cannot be grouped or sorted by")
+                    || text.ends_with("not a scalar field"))
+                {
+                    failed.push(format!("{unit}.{}: {error}", field.name));
+                }
                 continue;
             }
         };

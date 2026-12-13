@@ -209,7 +209,7 @@ fn header(status: &Answer, view: &View<'_>) -> Vec<String> {
         parts.push(format!("previous run {}", clean(&previous.to_string())));
     }
     // The catalog's hash is in the JSON reply; its label says which it is.
-    parts.push(format!("prices: {}", clean(&status.prices.label)));
+    parts.push(format!("prices {}", clean(&status.prices.label)));
     if let Some(web) = &status.web {
         parts.push(format!("web {}", clean(&web.origin)));
     }

@@ -310,7 +310,10 @@ fn query_sync_failure_disconnects_the_batch_and_refuses_the_authored_write() {
         .queue(store.save())
         .recv_timeout(Duration::from_secs(10))
         .unwrap();
-    assert!(matches!(reply, Err(StoreError::WriterGone)), "{reply:?}");
+    assert!(
+        matches!(reply, Err(StoreError::StorageFailed(_))),
+        "{reply:?}"
+    );
     assert!(
         crate::authored_records::stored_request(&store.db, "kept")
             .unwrap()

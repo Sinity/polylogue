@@ -57,7 +57,9 @@ impl ChatActionRefusal {
             Code::AttachmentNameNotABasename => {
                 "an attachment's name must be a plain file name, not a path".into()
             }
-            Code::InvalidAction => "the action could not be read; send it again".into(),
+            Code::InvalidAction => {
+                "the request could not be recorded: its fields must be plain text and its attachments named files, with no value JSON cannot hold exactly".into()
+            }
             Code::SinceIsADateOrTime => {
                 "`since` must be a date (2026-10-01) or a timestamp (2026-10-01T12:00:00Z)".into()
             }

@@ -291,7 +291,8 @@ pub(crate) struct Exchange<'a> {
 impl<'a> Exchange<'a> {
     pub(crate) fn new(request: &'a command_surface::RunnableRequest) -> Self {
         // The protocol identity is computed (or read from its cache) before
-        // the request's budget starts, so it never counts against it.
+        // the exchange's budget below starts. A hook's budget starts
+        // earlier, after the identity is ready (`hook::ready_now`).
         let _ = crate::protocol::wire::identity();
         Self {
             request,
