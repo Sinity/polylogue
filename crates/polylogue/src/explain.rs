@@ -37,6 +37,7 @@ pub fn help(arguments: &Value, cursor: Option<&str>) -> Result<Value, Failure> {
                     "signature": verb.signature(),
                     "arguments": verb.arguments(),
                     "fields": verb.input_schema()["properties"],
+                    "examples": crate::daemon::verbs::examples(topic),
                 }));
             }
             if commands::is_cli_command(topic) {
@@ -217,6 +218,11 @@ pub fn print(value: &Value, style: command_surface::TextStyle) -> String {
             let name = argument["name"].as_str().unwrap_or_default();
             let help = argument["help"].as_str().unwrap_or_default();
             text.push_str(&format!("  {}  {help}\n", name.replace('_', "-")));
+        }
+        for example in value["examples"].as_array().into_iter().flatten() {
+            if let Some(example) = example.as_str() {
+                text.push_str(&format!("  e.g. {example}\n"));
+            }
         }
         return polylogue_render::terminal::escape(&text);
     }

@@ -29,6 +29,8 @@ pub(crate) trait Verb {
     const ACCESS: ToolAccess;
     /// It needs a person at a terminal, so no MCP tool offers it.
     const NEEDS_A_PERSON: bool = false;
+    /// Lines `help VERB` shows as examples.
+    const EXAMPLES: &'static [&'static str] = &[];
     fn run(step: Self::Step, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure>;
     /// What the step would do on these rows; the dry run writes and sends nothing.
     fn would(step: &Self::Step, selection: &Selection, call: &Call<'_>) -> Result<String, Failure> {
@@ -95,6 +97,14 @@ macro_rules! verbs {
                     $(Self::$variant(step) => <$verb as Verb>::would(step, selection, call),)+
                 }
             }
+        }
+
+        /// The examples `help VERB` shows for `verb`.
+        pub fn examples(verb: &str) -> &'static [&'static str] {
+            $(if verb == <$verb as Verb>::NAME {
+                return <$verb as Verb>::EXAMPLES;
+            })+
+            &[]
         }
 
         /// Every verb's declaration, in the order of the verb table: its

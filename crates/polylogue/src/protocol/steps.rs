@@ -66,7 +66,7 @@ pub struct BriefStep {
     /// The directory (default: the caller's working directory)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
-    /// The session that will continue from the brief
+    /// The session that will continue from the brief; with a selection, it and its continuations are left out of what the brief packages
     #[serde(rename = "for", default, skip_serializing_if = "Option::is_none")]
     pub for_session: Option<String>,
     /// Tokens the brief may hold; none lifts the token cap
@@ -95,7 +95,7 @@ pub struct NoteStep {
     /// The text: Markdown with references, or `-` for standard input
     #[schemars(extend("argument_form" = "positional"))]
     pub text: String,
-    /// The kind of note (default `note`): decision, finding, title, outcome, page, …
+    /// The kind of annotation to write (default `note`): decision, finding, title, outcome, page, …; on `save`, `as` is a slot's form instead
     #[serde(rename = "as", default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     /// The key of a kind keyed by name
@@ -211,7 +211,7 @@ pub struct SaveStep {
     /// With page:NAME: the section the slots go under; a title no heading has makes the section
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<String>,
-    /// With page:NAME: how each slot shows its row: text, excerpt, card or table
+    /// With page:NAME: the form each slot shows its row in (text, excerpt, card, full, table, list, count, value, chart or compare); on `note`, `as` is the annotation's kind instead
     #[serde(rename = "as", default, skip_serializing_if = "Option::is_none")]
     pub form: Option<String>,
     /// With page:NAME: place the selection's question as one query slot that runs at each read
@@ -287,7 +287,7 @@ pub struct InterruptStep {}
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ResumeStep {
-    /// Continue the work in a new session of this harness
+    /// Continue the work in a new session of this harness (default: reopen the session in its own harness)
     #[serde(rename = "in", default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<String>,
     /// With in: the message to continue from (default the latest)
