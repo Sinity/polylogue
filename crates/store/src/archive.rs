@@ -157,6 +157,8 @@ pub(crate) struct OpenState {
     pub(crate) index: index_build::State,
     pub(crate) prices: std::sync::Arc<Prices>,
     owner: Mutex<Option<Arc<File>>>,
+    /// Why an archive writer of this open stopped while the process went on.
+    pub(crate) writer_exits: crate::writer_exit::WriterExits,
 }
 
 impl OpenState {
@@ -253,6 +255,22 @@ impl Archive {
         &self.stop
     }
 
+    /// Why an archive writer stopped while this process went on, if one did.
+    pub fn writer_failure(&self) -> Option<polylogue_model::Failure> {
+        self.state.writer_exits.recorded()
+    }
+
+    /// Calls `wake` once an archive writer stops while this process goes
+    /// on, including a stop that raced registration. The process stops so
+    /// its service manager starts it again. A failed sync is reported by
+    /// [`crate::storage_failure::on_failure`] instead.
+    pub fn on_writer_failure(
+        &self,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> crate::cancellation::CancellationWake {
+        self.state.writer_exits.on_failure(wake)
+    }
+
     /// This archive as a new process would open it, with a stop request of
     /// its own: a test's restart after a stop.
     #[cfg(any(test, feature = "fixture"))]
@@ -312,6 +330,7 @@ impl Archive {
                 index: Default::default(),
                 prices: std::sync::Arc::new(Prices::new(catalog)),
                 owner: Mutex::default(),
+                writer_exits: Default::default(),
             }),
         }
     }
