@@ -421,8 +421,8 @@ impl ArchiveWriter {
         self.sender.clone()
     }
 
-    /// Ends the threads after what they were handed; later calls fail with
-    /// [`self.0.gone()`].
+    /// Ends the threads after what they were handed; later sends fail with
+    /// [`crate::StoreError::WriterGone`], or with the failure that stopped a writer.
     pub fn stop(&mut self) {
         self.sender.close();
         for handle in self.handles.drain(..) {
@@ -450,7 +450,7 @@ impl ArchiveSender {
             .capture
             .locked()
             .as_ref()
-            .ok_or(self.0.gone())?
+            .ok_or_else(|| self.0.gone())?
             .send(message)
             .map_err(|_| self.0.gone())
     }
@@ -532,7 +532,7 @@ impl ArchiveSender {
                 .authored
                 .locked()
                 .as_ref()
-                .ok_or(self.0.gone())?
+                .ok_or_else(|| self.0.gone())?
                 .send(Signal::Restored(Box::new(group), reply))
                 .map_err(|_| self.0.gone()),
         }?;
