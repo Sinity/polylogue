@@ -362,6 +362,8 @@ fn enclosing() -> Vec<String> {
 /// process exits, so its accounting can still be read; [`Unit::stop`]
 /// unloads it.
 pub struct Unit {
+    /// The first byte this process can contribute to the run's shared log.
+    pub log_start: u64,
     name: String,
     stopped: bool,
 }
@@ -423,6 +425,7 @@ impl Unit {
             command.args(["taskset", "--cpu-list", cpus]);
         }
         command.args(program);
+        let log_start = log_length(log);
         let out = command.output().map_err(|e| format!("systemd-run: {e}"))?;
         if !out.status.success() {
             let _ = systemctl(&["reset-failed", name]);
@@ -432,6 +435,7 @@ impl Unit {
             ));
         }
         Ok(Unit {
+            log_start,
             name: name.to_owned(),
             stopped: false,
         })
@@ -978,6 +982,14 @@ pub fn log_length(log: &Path) -> u64 {
 
 /// The text a log gained after byte `from`.
 pub fn log_after(log: &Path, from: u64) -> String {
-    let bytes = fs::read(log).unwrap_or_default();
-    String::from_utf8_lossy(bytes.get(from as usize..).unwrap_or_default()).into_owned()
+    use std::io::{Read, Seek, SeekFrom};
+    let mut bytes = Vec::new();
+    let result = fs::File::open(log).and_then(|mut file| {
+        file.seek(SeekFrom::Start(from))?;
+        file.read_to_end(&mut bytes)
+    });
+    if result.is_err() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }

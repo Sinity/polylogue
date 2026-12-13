@@ -2016,3 +2016,24 @@ fn a_reparse_marks_the_chains_of_the_named_formats_or_every_chain() {
     assert_eq!(cold::mark_parsed_by_another_parser(&index, &[]).unwrap(), 4);
     assert_eq!(versions(), "1: 1: 2: 3:");
 }
+
+#[test]
+fn a_log_mark_counts_bytes_and_excludes_an_earlier_daemon() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("daemon.log");
+    let mut file = std::fs::File::create(&log).unwrap();
+    writeln!(file, "first → polylogue: writer: 4 transactions").unwrap();
+    let launch = daemon::log_length(&log);
+    writeln!(file, "second opening").unwrap();
+    assert!(daemon::writer_record(&daemon::log_after(&log, launch)).is_empty());
+    writeln!(file, "polylogue: writer: 7 transactions").unwrap();
+    let stop = daemon::log_length(&log);
+    assert_eq!(
+        daemon::writer_record(&daemon::log_after(&log, launch))["transactions"],
+        7.0
+    );
+    assert_eq!(daemon::log_after(&log, stop), "");
+    file.set_len(0).unwrap();
+    assert_eq!(daemon::log_after(&log, launch), "");
+}

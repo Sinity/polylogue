@@ -1451,6 +1451,7 @@ pub fn run(
     // probe already in flight on the serving daemon and keep its result.
     drop(finish_reads);
     let timings = reader.map(thread::JoinHandle::join).transpose();
+    let last_launch = unit.log_start;
     let log_mark = daemon::log_length(&run.log);
     unit_pressure = unit_pressure.add(unit.pressure().unwrap_or_default());
     memory_now = unit.memory_events().unwrap_or(memory_now);
@@ -1514,9 +1515,13 @@ pub fn run(
     }
     // The writer's own record, with the per-message and per-byte figures
     // that compare runs of any size.
-    let shutdown_log = daemon::log_after(&run.log, log_mark);
-    exit_timing_figures(&mut figures, &shutdown_log);
-    let writer = daemon::writer_record(&shutdown_log);
+    // A daemon that ended before the stop request may already have written
+    // its counters. Never take them from an earlier process after a restart.
+    let log = fs::read(&run.log).unwrap_or_default();
+    let since = |mark: u64| String::from_utf8_lossy(log.get(mark as usize..).unwrap_or_default());
+    let last_process = since(last_launch);
+    exit_timing_figures(&mut figures, &last_process);
+    let writer = daemon::writer_record(&last_process);
     for (name, value) in &writer {
         if name.starts_with("time.") {
             figures.time(format!("writer.{name}_seconds"), Some(*value));
@@ -1662,8 +1667,8 @@ pub fn run(
             "probes": probes,
             "sessions_by_origin": observations.last().map(|o| o.origins.clone()),
             "final_status": last_status,
-            "opening_steps": daemon::opening_stages(&daemon::log_after(&run.log, 0)),
-            "log_after_stop": shutdown_log.lines().collect::<Vec<_>>(),
+            "opening_steps": daemon::opening_stages(&since(0)),
+            "log_after_stop": since(log_mark).lines().collect::<Vec<_>>(),
             "time_left": time_left,
             "host_load": load.to_json(),
             "beside": {
