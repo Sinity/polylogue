@@ -44,7 +44,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod assistant;
-pub use assistant::AssistantReceipt;
+pub use assistant::StoredAssistantEvent;
 
 mod chain_names;
 pub mod collectors;
@@ -656,12 +656,12 @@ pub struct ImportClassification {
     pub class: String,
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub accepted: Option<ImportMemberReceipt>,
+    pub accepted: Option<ImportedMember>,
 }
 
-/// Custody of one classified member, independent of its derived rows.
+/// Where one classified member was stored, independent of its derived rows.
 #[derive(Debug, Clone, Serialize, serde::Deserialize, schemars::JsonSchema)]
-pub struct ImportMemberReceipt {
+pub struct ImportedMember {
     pub input: String,
     pub chain: i64,
     pub bytes: u64,
@@ -759,7 +759,7 @@ pub enum LoopMsg {
         frame: Box<polylogue_sources::assistant::Frame>,
         author: polylogue_model::authorship::Authorship,
         parent: Option<Arc<polylogue_store::writer::ParentLifetime>>,
-        reply: SyncSender<polylogue_store::Result<AssistantReceipt>>,
+        reply: SyncSender<polylogue_store::Result<StoredAssistantEvent>>,
     },
     /// Chains were made pending outside the loop (`dev reparse`): the
     /// walk reads every input again.

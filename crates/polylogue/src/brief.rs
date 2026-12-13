@@ -1065,16 +1065,16 @@ impl Fitter {
 }
 
 /// The sections that ran into the brief's deadline. Each section that reads
-/// the archive runs through [`Deadline::section`]; one that meets the
+/// the archive runs through [`LateSections::section`]; one that meets the
 /// deadline is left out with reason `deadline`, and the brief answers with
 /// the sections it has instead of nothing.
 #[derive(Default)]
-struct Deadline {
+struct LateSections {
     late: Vec<&'static str>,
     failed: Vec<LeftOut>,
 }
 
-impl Deadline {
+impl LateSections {
     fn section<T>(
         &mut self,
         reader: &Reader<'_>,
@@ -1368,7 +1368,7 @@ fn session_start(
         }
         _ => None,
     };
-    let mut deadline = Deadline::default();
+    let mut deadline = LateSections::default();
     let mut header = format!(
         "[polylogue brief delivery:{delivery_id}: refs in entry map]\nPolylogue brief for {here} (delivery {delivery_id})\n"
     );
@@ -1976,7 +1976,7 @@ fn session_brief(
             next: None,
         });
     };
-    let mut deadline = Deadline::default();
+    let mut deadline = LateSections::default();
     let prompts = deadline
         .section(reader, "operator prompts", || reader.prompts(&id))
         .unwrap_or_default();

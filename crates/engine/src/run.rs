@@ -422,7 +422,7 @@ impl Engine {
         }
     }
 
-    /// Reconstruct derived state on a copy. No command producers, acquisition
+    /// Reconstruct derived state on a copy. No command producers, capture
     /// or interrupted authored imports may advance its recorded histories.
     pub fn prepare_index(mut self) -> Result<RunSummary, EngineError> {
         self.config.captures = false;
@@ -744,7 +744,7 @@ impl Engine {
                 let outcome = parent
                     .as_ref()
                     .map_or(Ok(()), |parent| parent.check())
-                    .and_then(|()| self.admit_assistant(*frame, author));
+                    .and_then(|()| self.store_assistant(*frame, author));
                 let _ = reply.send(outcome);
                 true
             }

@@ -1,4 +1,4 @@
-//! Matched real archive and client measurements, retained in devkit history.
+//! Matched real archive and client measurements, kept in devkit history.
 
 use super::*;
 
