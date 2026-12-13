@@ -150,7 +150,7 @@ impl Compiler<'_> {
                  JOIN block b ON b.pk = t.call_block_pk JOIN message m ON m.pk = b.message_pk
                  WHERE NOT h.ready AND {failed}
                  GROUP BY h._session, t.tool",
-                current = crate::session_sql::current(s, "tool_failures"),
+                current = crate::session_sql::current(s, "counts"),
                 where_shown = and_all(&conditions),
                 failed = crate::session_sql::failed_calls("t", "m"),
             )
@@ -171,16 +171,18 @@ impl Compiler<'_> {
                 own = fields::own_messages("m", None),
             )
         };
-        relation.program.derived_mut().rows = sql;
-        relation.program.derived_mut().count = None;
-        relation.program.derived_mut().members = None;
-        relation.program.columns = vec![Column {
-            name: "tool".into(),
-            kind: ColKind::Text,
-            reference: None,
-        }];
-        relation.program.column_slots.clear();
-        relation.program.time_text_columns.clear();
+        relation.rows = RowSql::Derived(sql);
+        relation.count = None;
+        relation.members = None;
+        relation.columns = vec![RelationColumn::native(
+            Column {
+                name: "tool".into(),
+                kind: ColKind::Text,
+                reference: None,
+            },
+            Unit::ToolCalls,
+            "tool",
+        )];
         relation.sources = vec![
             RowSource {
                 prefix: String::new(),

@@ -112,22 +112,20 @@ static WRAPPER_FIELDS: Fields = Fields::new(
 static RESPONSE_WRAPPER_FIELDS: Fields =
     Fields::new("response_wrapper", &[("response", Rule::Read(T::Object))]);
 
-impl ExportParser for Export {
-    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
-        |raw| {
-            let value: Json = serde_json::from_slice(raw).ok()?;
-            value
-                .array("responses")?
-                .iter()
-                .filter_map(|entry| {
-                    let fields = entry.get("response").unwrap_or(entry);
-                    identity::time(fields).ok().flatten()
-                })
-                .map(crate::time::SourceTime::unix_ms)
-                .max()
-        }
-    }
+fn activity_at(raw: &[u8]) -> Option<i64> {
+    let value: Json = serde_json::from_slice(raw).ok()?;
+    value
+        .array("responses")?
+        .iter()
+        .filter_map(|entry| {
+            let fields = entry.get("response").unwrap_or(entry);
+            identity::time(fields).ok().flatten()
+        })
+        .map(crate::time::SourceTime::unix_ms)
+        .max()
+}
 
+impl ExportParser for Export {
     fn scan(
         &mut self,
         _input: &str,
@@ -138,7 +136,14 @@ impl ExportParser for Export {
         self.metadata = None;
         let (metadata, stats) =
             crate::export::scan_nested_unique(reader, &["conversations"], |range, raw| {
-                item.push(range, Vec::new(), None, raw.get().as_bytes())
+                item.push(
+                    range,
+                    crate::export::ItemOrder {
+                        newest_at: activity_at(raw.get().as_bytes()),
+                        ..Default::default()
+                    },
+                    raw.get().as_bytes(),
+                )
             })?;
         self.metadata = Some(metadata);
         Ok(stats)

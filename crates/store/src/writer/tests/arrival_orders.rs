@@ -650,9 +650,8 @@ fn flushed(w: &TestArchive) {
     assert!(report.errors.is_empty(), "{:?}", report.errors);
 }
 
-/// Every text is held by a block row or a statement kept apart from block
-/// rows, the counts of the latter are right, and every row names rows the
-/// index holds.
+/// Every text is held by a block or a retained statement, every statement
+/// hold is counted, and foreign keys between rows are satisfied.
 fn assert_custody(w: &TestArchive, when: &str) {
     assert_eq!(
         super::reparse::text_custody(w),
@@ -679,7 +678,7 @@ struct Build<'a> {
     world: &'a World,
     w: TestArchive,
     /// Each input's parts as they were last parsed.
-    parsed: BTreeMap<usize, Vec<Batch>>,
+    parsed: BTreeMap<usize, Batch>,
     /// The rewritten file's contents by chain: stored, and parsed.
     contents: BTreeMap<usize, (Batch, bool)>,
 }
@@ -728,52 +727,55 @@ impl Build<'_> {
                         read.parse[0].parse_version = "synthetic=0".into();
                     }
                     read.parse = delivered(read.parse.remove(0));
+                    if of.fails {
+                        // A failure at the start must withdraw an actual
+                        // activity time left by the successful old parse.
+                        for part in &mut read.parse {
+                            part.export_newest_at = Some(1_000);
+                        }
+                    }
                 }
-                let name = of.name;
-                self.w
-                    .store_reading(read.clone(), Some(&bytes(name, 100 * part as u64)))
-                    .unwrap();
-                self.parsed.entry(input).or_default().push(read);
+                let body = bytes(of.name, 100 * part as u64);
+                let read = self.w.commit_source(read, &body).unwrap();
+                self.w.store_reading(read.clone(), None).unwrap();
+                if let Some(whole) = self.parsed.get_mut(&input) {
+                    assert_eq!(whole.change, read.change);
+                    whole.length = read.length;
+                    whole.parse.extend(read.parse);
+                } else {
+                    self.parsed.insert(input, read);
+                }
             }
             Op::Replace { input } => {
                 let of = &self.world.inputs[input];
+                let mut whole = self.parsed.remove(&input).unwrap();
+                let Change::Reparse { chain } = whole.change else {
+                    unreachable!()
+                };
                 if of.fails || of.delivered {
                     // The chain is read again from its start, as catch-up
                     // does: the parser fails there, or the export's
                     // deliveries arrive again.
-                    let mut again = if of.fails {
-                        self.failure(input)
+                    whole.parse = if of.fails {
+                        self.failure(input).parse
                     } else {
-                        let mut read = self.part(input, 0, false);
-                        read.parse = delivered(read.parse.remove(0));
-                        read
+                        delivered(self.part(input, 0, false).parse.remove(0))
                     };
-                    again.change = Change::Reparse { chain: 1 };
-                    again.observation = None;
-                    let results = self
-                        .w
+                    self.w.store_reading(whole.clone(), None).unwrap();
+                } else {
+                    whole.parse = (0..of.parts.len())
+                        .flat_map(|part| self.part(input, part, false).parse)
+                        .collect();
+                    let mut parse = Replacement::new().unwrap();
+                    for step in &whole.parse {
+                        parse.push(step.clone()).unwrap();
+                    }
+                    self.w
                         .writer
-                        .store_group(vec![crate::staging::PreparedBatch {
-                            batch: again.clone(),
-                            files: Vec::new(),
-                        }])
+                        .replace_chain(whole.input.clone(), chain, whole.length, parse)
                         .unwrap();
-                    assert!(results.iter().all(Result::is_ok), "{results:?}");
-                    self.parsed.insert(input, vec![again]);
-                    return;
                 }
-                let mut parts: Vec<Batch> = (0..of.parts.len())
-                    .map(|part| self.part(input, part, false))
-                    .collect();
-                let mut parse = Replacement::new().unwrap();
-                for step in parts.iter_mut().flat_map(|part| &mut part.parse) {
-                    parse.push(step).unwrap();
-                }
-                self.w
-                    .writer
-                    .replace_chain(parts[0].input.clone(), 1, 100 * parts.len() as u64, parse)
-                    .unwrap();
-                self.parsed.insert(input, parts);
+                self.parsed.insert(input, whole);
             }
             Op::Revision(n) => {
                 let file = self.world.rewritten.as_ref().unwrap();
@@ -786,7 +788,8 @@ impl Build<'_> {
                     // after a later revision.
                     let mut back = batch("r", Route::Live, 0, Vec::new(), &[]);
                     back.change = Change::Rewritten;
-                    self.w.commit_source(back, &stored).unwrap();
+                    back.parse.clear();
+                    self.w.store_reading(back, Some(&stored)).unwrap();
                 } else {
                     let mut read = reading(
                         "r",
@@ -824,21 +827,11 @@ impl Build<'_> {
             for (read, _) in self.contents.values().filter(|(_, parsed)| *parsed) {
                 again.push(read.clone());
             }
-            for parts in self.parsed.values() {
-                let mut whole = parts[0].clone();
-                whole.parse = parts.iter().flat_map(|part| part.parse.clone()).collect();
-                whole.length = 100 * parts.len() as u64;
-                whole.change = Change::Reparse { chain: 1 };
-                whole.observation = None;
-                again.push(whole);
-            }
+            again.extend(self.parsed.values().cloned());
             let group = again
                 .into_iter()
                 .rev()
-                .map(|batch| crate::staging::PreparedBatch {
-                    batch,
-                    files: Vec::new(),
-                })
+                .map(|batch| crate::staging::PreparedBatch::new(batch, Vec::new()))
                 .collect();
             let results = self.w.writer.store_group(group).unwrap();
             assert!(results.iter().all(Result::is_ok), "{results:?}");
@@ -1025,8 +1018,8 @@ fn an_event_stated_before_the_message_it_follows_takes_that_messages_position() 
         query(
             &w,
             "SELECT e.kind, e.position, e.after_message_id AS after,
-                    (SELECT p.position FROM event_parse p WHERE p.event_id = e.id) AS stated
-             FROM event e ORDER BY e.kind"
+                    p.position AS stated
+             FROM event e JOIN event_parse p ON p.pk=e.statement_pk ORDER BY e.kind"
         ),
         [
             json!({"kind": "kind-0", "position": 10, "after": "claude-code:s~t1", "stated": -1}),
@@ -1077,10 +1070,10 @@ fn a_time_taken_from_another_source_does_not_order_the_first_sources_later_messa
         assert_eq!(
             query(
                 &w,
-                "SELECT m.id, m.at, m.order_time,
+                "SELECT m.id, m.at, chosen.order_time,
                         (SELECT p.at FROM message_parse p JOIN input_key i ON i.pk = p.input_pk
-                         WHERE p.message_id = m.id AND i.id = 'a') AS stated
-                 FROM message m ORDER BY m.id"
+                         WHERE p.message_pk=m.pk AND i.id='a') AS stated
+                 FROM message m JOIN message_parse chosen ON chosen.pk=m.statement_pk ORDER BY m.id"
             ),
             [
                 json!({"id": "claude-code:s~t0", "at": 1_000, "order_time": null, "stated": null}),
@@ -1754,14 +1747,7 @@ fn case() -> impl Strategy<Value = Case> {
         prop::collection::vec(any::<bool>(), 8),
         prop::option::of((
             0usize..16,
-            prop::sample::select(vec![
-                "parse",
-                "summary",
-                "active_path",
-                "live",
-                "capture_facts",
-                "search",
-            ]),
+            prop::sample::select(vec!["parse", "summary", "live", "capture_facts", "search"]),
         )),
     )
 }

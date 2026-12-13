@@ -1,21 +1,13 @@
-//! The map of sessions by directory: every main session that has its transcript, by the
-//! working directories it recorded, with its repository, activity, stored
-//! message count and live facts. The daemon holds one in memory, so a brief
-//! or a resume list finds the sessions under a directory, the repositories
-//! recorded there, the sessions working there now and the Beads they hold
-//! without reading the index, at any directory, `/` included.
-//!
-//! It is read in full once ([`Reader::scope_changes`] with no position) and
-//! then follows the change feed: sessions whose rows or live columns changed
-//! after its position, and sessions removed after it. Another index
-//! generation is read in full again. Nothing here looks at the clock: live
-//! states are computed for the `now` a caller passes.
+//! Directory context at the caller's pinned archive and index positions.
+//! Recent work, repositories and claims use the last cwd. A live peer may
+//! have worked here at any point, even if its latest cwd is elsewhere.
 
 use crate::row::Columns;
 use crate::{Reader, Result};
-use polylogue_model::{ReadPosition, SessionId, SessionKind, Timestamp};
+use polylogue_model::{SessionId, SessionKind, Timestamp};
+use rusqlite::params;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 /// A session that worked in or below a directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -26,20 +18,15 @@ pub struct NearbySession {
     pub title: Option<String>,
     pub started: Option<Timestamp>,
     pub last_activity: Option<Timestamp>,
-    /// Its shown messages as the derive step last counted them; unknown
-    /// until the derive step has counted them.
+    /// Its shown messages, unknown while the count is pending or obsolete.
     pub messages: Option<u64>,
     pub cwd: Option<String>,
 }
 
-/// One session as the map of sessions by directory holds it.
+/// Metadata for a brief entry. Summaries are expanded only after admission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeSession {
-    pub pk: i64,
     pub session: NearbySession,
-    /// Every working directory it recorded, its last one included.
-    pub directories: Vec<String>,
-    pub repo: Option<String>,
     live: polylogue_model::live::LiveFacts,
 }
 
@@ -83,9 +70,9 @@ impl ScopeSession {
 }
 
 /// A session working, waiting or idle now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ScopedLiveSession<'a> {
-    pub session: &'a ScopeSession,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedLiveSession {
+    pub session: ScopeSession,
     /// `waiting`, `working` or `idle`.
     pub state: polylogue_model::live::LiveState,
 }
@@ -99,338 +86,233 @@ pub struct OpenBead {
     pub last_active: Option<Timestamp>,
 }
 
-/// Session rows read from the index for the map of sessions by directory: all of them, or
-/// those that changed after a position.
-#[derive(Debug)]
-pub struct ScopeChanges {
-    position: ReadPosition,
-    /// The rows replace the whole directory map.
-    full: bool,
-    rows: Vec<ScopeRow>,
-    /// Sessions removed after the position, by ID.
-    removed: Vec<String>,
+// Disjoint roots keep UNION ALL exact even for the root directory, where
+// the descendant range already contains the exact spelling.
+fn bounds(dirs: &[String]) -> Result<String> {
+    let mut ranges: Vec<_> = dirs
+        .iter()
+        .map(|dir| crate::session_sql::directory_bounds(dir))
+        .collect();
+    ranges.sort_unstable();
+    let mut roots: Vec<[String; 3]> = Vec::new();
+    for range in ranges {
+        if !roots.iter().any(|[exact, first, end]| {
+            range[0] == *exact || (range[0] >= *first && range[0] < *end)
+        }) {
+            roots.push(range);
+        }
+    }
+    Ok(serde_json::to_string(&roots)?)
 }
 
-#[derive(Debug)]
-struct ScopeRow {
-    pk: i64,
-    id: String,
-    /// A main session with its transcript; other rows leave the index.
-    session: Option<ScopeSession>,
-}
-
-/// The map of sessions by directory itself. See the module documentation.
-#[derive(Debug, Default)]
-pub struct SessionsByDirectory {
-    position: Option<ReadPosition>,
-    sessions: HashMap<i64, ScopeSession>,
-    by_id: HashMap<String, i64>,
-    /// Every recorded working directory, with the sessions that recorded it.
-    by_directory: BTreeMap<String, BTreeSet<i64>>,
-}
+const ROOTS: &str = "roots(exact,first,end) AS (
+    SELECT value ->> 0, value ->> 1, value ->> 2 FROM json_each(?1)
+)";
+const LATEST: &str = "latest(pk) AS (
+    SELECT s.pk FROM roots CROSS JOIN session s INDEXED BY session_cwd
+     WHERE exact <> first AND s.cwd = exact AND s.kind='main' AND s.has_transcript=1
+    UNION ALL
+    SELECT s.pk FROM roots CROSS JOIN session s INDEXED BY session_cwd
+     WHERE s.cwd >= first AND s.cwd < end AND s.kind='main' AND s.has_transcript=1
+)";
+const ORDER: &str = "last_active_at DESC, origin, id";
 
 fn columns() -> String {
     format!(
-        "pk, id, kind, has_transcript, {}, started_at, last_active_at, cwd, cwd_json, repo, \
-         message_count, live_facts",
-        crate::session_sql::display_title("session")
+        "s.id, {}, s.started_at, s.last_active_at, {}, s.cwd, s.live_facts",
+        crate::session_sql::display_title("s"),
+        crate::session_sql::current_count("s", "message_count")
     )
 }
 
-fn scope_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScopeRow> {
-    let pk: i64 = r.get(0)?;
-    let id: String = r.get(1)?;
-    let session_id: SessionId = r.id(1)?;
-    let kind: String = r.get(2)?;
-    let has_transcript: bool = r.get(3)?;
-    let session = match kind.as_str() {
-        name if name == SessionKind::Main.as_str() && has_transcript => {
-            let cwd: Option<String> = r.get(7)?;
-            let mut directories: Vec<String> = r
-                .get::<_, Option<String>>(8)?
-                .map(|json| {
-                    serde_json::from_str::<Vec<String>>(&json).map_err(|error| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            8,
-                            rusqlite::types::Type::Text,
-                            Box::new(error),
-                        )
-                    })
-                })
-                .transpose()?
-                .unwrap_or_default();
-            if let Some(cwd) = &cwd {
-                directories.push(cwd.clone());
-            }
-            directories.sort();
-            directories.dedup();
-            Some(ScopeSession {
-                pk,
-                session: NearbySession {
-                    id: session_id,
-                    kind: SessionKind::Main,
-                    title: r.get(4)?,
-                    started: r.optional_time_ms(5)?,
-                    last_activity: r.optional_time_ms(6)?,
-                    messages: r.get(10)?,
-                    cwd,
-                },
-                directories,
-                repo: r.get(9)?,
-                live: r
-                    .get::<_, Option<String>>(11)?
-                    .map(|json| {
-                        serde_json::from_str(&json).map_err(|error| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                11,
-                                rusqlite::types::Type::Text,
-                                Box::new(error),
-                            )
-                        })
-                    })
-                    .transpose()?
-                    .unwrap_or_default(),
-            })
-        }
-        _ => None,
-    };
-    Ok(ScopeRow { pk, id, session })
+fn metadata(r: &rusqlite::Row<'_>) -> Result<ScopeSession> {
+    Ok(ScopeSession {
+        session: NearbySession {
+            id: r.id(0)?,
+            kind: SessionKind::Main,
+            title: r.get(1)?,
+            started: r.optional_time_ms(2)?,
+            last_activity: r.optional_time_ms(3)?,
+            messages: r.get(4)?,
+            cwd: r.get(5)?,
+        },
+        live: r
+            .get::<_, Option<String>>(6)?
+            .map(|json| serde_json::from_str(&json))
+            .transpose()?
+            .unwrap_or_default(),
+    })
 }
 
 impl Reader<'_> {
-    /// Read the entire directory map when `after` is missing or names another
-    /// index instance. Otherwise read the current rows of changed sessions,
-    /// including any that left the map, and IDs of deleted sessions.
-    pub fn scope_changes(&self, after: Option<&ReadPosition>) -> Result<ScopeChanges> {
-        let position = self.read_position()?;
-        let after = after.filter(|after| after.index_instance == position.index_instance);
+    /// Only a full page proves that a bounded global walk found the scoped
+    /// prefix. Sparse and absent directories fall back to cwd index ranges.
+    pub fn recent_ids(&self, dirs: &[String], limit: usize) -> Result<Vec<SessionId>> {
         let conn = self.conn()?;
-        let columns = columns();
-        let mut rows = Vec::new();
-        let mut removed = Vec::new();
-        match after {
-            None => {
-                let mut statement = conn.prepare(&format!(
-                    "SELECT {columns} FROM session WHERE kind = ?1 AND has_transcript = 1"
-                ))?;
-                let mut found = statement.query([SessionKind::Main.as_str()])?;
-                while let Some(row) = found.next()? {
-                    rows.push(scope_row(row)?);
-                }
-            }
-            Some(since) => {
-                // IN combines the changed keys before reading each row.
-                // UNION ALL lets each range use its own commit index.
-                let retitled = crate::read::retitled_sessions(conn, since.authored)?;
-                let mut statement = conn.prepare_cached(&format!(
-                    "SELECT {columns} FROM session WHERE pk IN (
-                         SELECT pk FROM session WHERE commit_number > ?1
-                         UNION ALL SELECT pk FROM session WHERE live_commit_number > ?1
-                         UNION ALL SELECT pk FROM session WHERE summary_commit_number > ?1
-                         UNION ALL SELECT pk FROM session WHERE id IN (SELECT value FROM json_each(?2))
-                     )"
-                ))?;
-                let mut found = statement.query(rusqlite::params![
-                    since.index,
-                    serde_json::to_string(&retitled)?,
-                ])?;
-                while let Some(row) = found.next()? {
-                    rows.push(scope_row(row)?);
-                }
-                let mut statement = conn.prepare_cached(
-                    "SELECT session_id FROM vanished_session WHERE commit_number > ?1",
-                )?;
-                for id in statement.query_map([since.index], |r| r.get::<_, String>(0))? {
-                    removed.push(id?);
-                }
-            }
-        }
-        self.check()?;
-        Ok(ScopeChanges {
-            position,
-            full: after.is_none(),
-            rows,
-            removed,
-        })
-    }
-}
-
-impl SessionsByDirectory {
-    /// The index of `changes`, which must be a full read.
-    pub fn new(changes: ScopeChanges) -> Self {
-        let mut index = Self::default();
-        index.apply(changes);
-        index
-    }
-
-    /// Where it has followed the change feed to.
-    pub fn position(&self) -> Option<&ReadPosition> {
-        self.position.as_ref()
-    }
-
-    /// Whether it already follows the change feed past what `changes` read,
-    /// in the same index instance.
-    pub fn is_newer_than(&self, changes: &ScopeChanges) -> bool {
-        self.position.as_ref().is_some_and(|stored| {
-            stored.index_instance == changes.position.index_instance
-                && (stored.index > changes.position.index
-                    || stored.authored > changes.position.authored)
-        })
-    }
-
-    /// Takes in what changed. A full read replaces everything held.
-    pub fn apply(&mut self, changes: ScopeChanges) {
-        if changes.full {
-            self.sessions.clear();
-            self.by_id.clear();
-            self.by_directory.clear();
-        }
-        for id in &changes.removed {
-            if let Some(pk) = self.by_id.get(id).copied() {
-                self.remove(pk);
-            }
-        }
-        for row in changes.rows {
-            self.remove(row.pk);
-            if let Some(pk) = self.by_id.get(&row.id).copied() {
-                self.remove(pk);
-            }
-            if let Some(session) = row.session {
-                for directory in &session.directories {
-                    self.by_directory
-                        .entry(directory.clone())
-                        .or_default()
-                        .insert(session.pk);
-                }
-                self.by_id.insert(row.id, session.pk);
-                self.sessions.insert(session.pk, session);
-            }
-        }
-        self.position = Some(changes.position);
-    }
-
-    fn remove(&mut self, pk: i64) {
-        let Some(old) = self.sessions.remove(&pk) else {
-            return;
+        let roots = bounds(dirs)?;
+        let prefix = format!(
+            "WITH {ROOTS}, recent AS MATERIALIZED (
+            SELECT id,origin,last_active_at,cwd FROM session INDEXED BY session_directory_recency
+            WHERE kind='main' AND has_transcript=1 AND cwd IS NOT NULL
+            ORDER BY {ORDER} LIMIT 128)
+            SELECT id FROM recent WHERE EXISTS (
+              SELECT 1 FROM roots WHERE cwd=exact OR (cwd>=first AND cwd<end))
+            ORDER BY {ORDER} LIMIT ?2"
+        );
+        let fallback = format!(
+            "WITH {ROOTS}, {LATEST}
+            SELECT id FROM latest CROSS JOIN session s ON s.pk=latest.pk
+            ORDER BY {ORDER} LIMIT ?2"
+        );
+        let read = |sql: &str| -> Result<Vec<SessionId>> {
+            let mut stmt = conn.prepare_cached(sql)?;
+            let rows = stmt.query_map(params![roots, limit], |row| row.id(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
         };
-        self.by_id.remove(&old.session.id.to_string());
-        for directory in &old.directories {
-            if let Some(pks) = self.by_directory.get_mut(directory) {
-                pks.remove(&pk);
-                if pks.is_empty() {
-                    self.by_directory.remove(directory);
-                }
+        if limit <= 128 {
+            let ids = read(&prefix)?;
+            if ids.len() == limit {
+                return Ok(ids);
             }
         }
+        read(&fallback)
     }
 
-    /// Sessions that recorded a working directory at or below one of `dirs`.
-    fn recorded_under(&self, dirs: &[String]) -> BTreeSet<i64> {
-        let mut out = BTreeSet::new();
-        for dir in dirs {
-            let [exact, first, end] = crate::session_sql::directory_bounds(dir);
-            if let Some(pks) = self.by_directory.get(&exact) {
-                out.extend(pks);
-            }
-            for (_, pks) in self.by_directory.range(first..end) {
-                out.extend(pks);
+    pub fn sessions_under(
+        &self,
+        dirs: &[String],
+        exclude: Option<&str>,
+        after: Option<Timestamp>,
+    ) -> Result<Vec<ScopeSession>> {
+        let mut stmt = self.conn()?.prepare_cached(&format!(
+            "WITH {ROOTS}, {LATEST}
+            SELECT {} FROM latest CROSS JOIN session s ON s.pk=latest.pk
+            WHERE s.id IS NOT ?2 AND (?3 IS NULL OR last_active_at > ?3)
+            ORDER BY {ORDER}",
+            columns()
+        ))?;
+        let mut rows = stmt.query(params![
+            bounds(dirs)?,
+            exclude,
+            after.map(|at| at.unix_ms())
+        ])?;
+        let mut sessions = Vec::new();
+        while let Some(row) = rows.next()? {
+            self.check()?;
+            sessions.push(metadata(row)?);
+        }
+        Ok(sessions)
+    }
+
+    pub fn count_under(&self, dirs: &[String]) -> Result<usize> {
+        Ok(self
+            .conn()?
+            .prepare_cached(&format!(
+                "WITH {ROOTS}, {LATEST} SELECT count(*) FROM latest"
+            ))?
+            .query_row([bounds(dirs)?], |row| row.get(0))?)
+    }
+
+    /// Check only a repository named by an advisory. A basename isn't evidence.
+    pub fn repo_under(&self, dir: &str, repo: &str) -> Result<bool> {
+        let [exact, first, end] = crate::session_sql::directory_bounds(dir);
+        Ok(self.conn()?.prepare_cached("SELECT EXISTS(
+            SELECT 1 FROM session INDEXED BY session_repo WHERE repo=?1 AND kind='main' AND has_transcript=1
+              AND (cwd=?2 OR (cwd>=?3 AND cwd<?4)))")?
+            .query_row(params![repo,exact,first,end], |row| row.get(0))?)
+    }
+
+    /// Repository names in order of their most recent session.
+    pub fn repos_under(&self, dirs: &[String]) -> Result<Vec<String>> {
+        let mut stmt = self.conn()?.prepare_cached(&format!(
+            "WITH {ROOTS}, {LATEST}
+            SELECT repo FROM latest CROSS JOIN session s ON s.pk=latest.pk
+            WHERE repo IS NOT NULL ORDER BY {ORDER}"
+        ))?;
+        let mut seen = BTreeSet::new();
+        let mut repos = Vec::new();
+        for repo in stmt.query_map([bounds(dirs)?], |row| row.get::<_, String>(0))? {
+            let repo = repo?;
+            if seen.insert(repo.clone()) {
+                repos.push(repo);
             }
         }
-        out
+        Ok(repos)
     }
 
-    /// Sessions whose last working directory is one of `dirs` or below one,
-    /// newest activity first (unknown activity last), leaving out `exclude`.
-    pub fn sessions_under(&self, dirs: &[String], exclude: Option<&str>) -> Vec<&ScopeSession> {
-        let mut out: Vec<&ScopeSession> = self
-            .recorded_under(dirs)
-            .into_iter()
-            .filter_map(|pk| self.sessions.get(&pk))
-            .filter(|s| {
-                s.session.cwd.as_deref().is_some_and(|cwd| {
-                    dirs.iter()
-                        .any(|dir| crate::session_sql::path_under(cwd, dir))
-                }) && exclude.is_none_or(|exclude| s.session.id.to_string() != exclude)
-            })
-            .collect();
-        out.sort_by(|a, b| {
-            b.session
-                .last_activity
-                .cmp(&a.session.last_activity)
-                .then_with(|| a.session.id.cmp(&b.session.id))
-        });
-        out
-    }
-
-    /// The repositories recorded for sessions in these directories, the
-    /// most recently active first.
-    pub fn repos_under(&self, dirs: &[String]) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for s in self.sessions_under(dirs, None) {
-            if let Some(repo) = &s.repo
-                && !out.contains(repo)
-            {
-                out.push(repo.clone());
+    /// Claims do not expire with inactivity. Keep the newest claimant per task.
+    pub fn open_beads(&self, dirs: &[String]) -> Result<Vec<OpenBead>> {
+        let mut stmt = self.conn()?.prepare_cached(&format!(
+            "WITH {ROOTS}, {LATEST}
+            SELECT json_extract(live_facts,'$.task'),id,last_active_at
+            FROM latest CROSS JOIN session s ON s.pk=latest.pk
+            WHERE json_extract(live_facts,'$.task') IS NOT NULL ORDER BY {ORDER}"
+        ))?;
+        let mut rows = stmt.query([bounds(dirs)?])?;
+        let mut seen = BTreeSet::new();
+        let mut claims = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            if seen.insert(id.clone()) {
+                claims.push(OpenBead {
+                    id,
+                    session: row.get(1)?,
+                    last_active: row.optional_time_ms(2)?,
+                });
             }
         }
-        out
+        Ok(claims)
     }
 
-    /// Sessions working, waiting or idle at `now` (Unix ms) that recorded a
-    /// working directory under `dirs`, leaving out `exclude`: waiting first,
-    /// then working, then idle, each by latest hook event.
     pub fn live_under(
         &self,
         dirs: &[String],
         exclude: Option<&str>,
         now: i64,
-    ) -> Vec<ScopedLiveSession<'_>> {
-        let mut out: Vec<ScopedLiveSession<'_>> = self
-            .recorded_under(dirs)
-            .into_iter()
-            .filter_map(|pk| self.sessions.get(&pk))
-            .filter(|s| exclude.is_none_or(|exclude| s.session.id.to_string() != exclude))
-            .filter_map(|s| {
-                let view = polylogue_model::live::view(
-                    Some(&s.live),
-                    s.session.last_activity.map(|at| at.unix_ms()),
-                    now,
-                );
-                view.state.active().then_some(ScopedLiveSession {
-                    session: s,
-                    state: view.state,
-                })
-            })
-            .collect();
+    ) -> Result<Vec<ScopedLiveSession>> {
+        // An unvisited directory must not initialize archive-wide live
+        // state on a cold pool. Include historical cwd in this proof too.
+        let ranges = bounds(dirs)?;
+        let recorded: bool = self.conn()?.prepare_cached(&format!(
+            "WITH {ROOTS} SELECT EXISTS(
+                SELECT 1 FROM roots CROSS JOIN session_directory d WHERE d.cwd=exact
+                UNION ALL
+                SELECT 1 FROM roots CROSS JOIN session_directory d WHERE d.cwd>=first AND d.cwd<end)"
+        ))?.query_row([&ranges], |row| row.get(0))?;
+        if !recorded {
+            return Ok(Vec::new());
+        }
+        let candidates = self.running_candidates(now)?;
+        let active = candidates.active_ids(now);
+        if active.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn()?.prepare_cached(&format!("WITH {ROOTS}
+            SELECT {} FROM json_each(?2) c CROSS JOIN session s ON s.id=c.value
+            WHERE s.kind='main' AND s.has_transcript=1 AND s.id IS NOT ?3 AND NOT {}
+              AND EXISTS (SELECT 1 FROM session_directory d INDEXED BY session_directory_session
+                CROSS JOIN roots WHERE d.session_pk=s.pk AND (d.cwd=exact OR (d.cwd>=first AND d.cwd<end)))",
+            columns(),crate::query::fields::hidden("s")))?;
+        let mut rows = stmt.query(params![ranges, serde_json::to_string(&active)?, exclude])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let session = metadata(row)?;
+            let state = polylogue_model::live::view(
+                Some(&session.live),
+                session.session.last_activity.map(|t| t.unix_ms()),
+                now,
+            )
+            .state;
+            out.push(ScopedLiveSession { session, state });
+        }
         out.sort_by(|a, b| {
             a.state
                 .rank()
                 .cmp(&b.state.rank())
-                .then(b.session.live.last_at.cmp(&a.session.live.last_at))
+                .then(b.session.last_event_at().cmp(&a.session.last_event_at()))
                 .then_with(|| a.session.session.id.cmp(&b.session.session.id))
         });
-        out
-    }
-
-    /// Last-observed task claims under `dirs`, with no observed close or
-    /// release, most recently active first, each once. Age or an unknown
-    /// activity time never proves that a claim ended. External state is unknown.
-    pub fn open_beads(&self, dirs: &[String]) -> Vec<OpenBead> {
-        let mut out: Vec<OpenBead> = Vec::new();
-        let mut seen = BTreeSet::new();
-        for s in self.sessions_under(dirs, None) {
-            let Some(task) = &s.live.task else {
-                continue;
-            };
-            if seen.insert(task.as_str()) {
-                out.push(OpenBead {
-                    id: task.clone(),
-                    session: s.session.id.to_string(),
-                    last_active: s.session.last_activity,
-                });
-            }
-        }
-        out
+        Ok(out)
     }
 }
 

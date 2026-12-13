@@ -3,29 +3,29 @@ use super::*;
 use crate::completion::CommittedParts as Changed;
 use polylogue_model::query_objects::{QueryObject, QueryRun, QueryRunOutcome};
 
-/// Content and scope validation of a saved query.s objects.
+/// A closed batch. Only immutable bodies and the selection guard cross writers.
 pub(super) struct PreparedObjects {
-    scope: crate::ReadScopeToken,
+    selected: saved::Selection,
     queries: crate::selection::ProvisionalQueries,
 }
 impl PreparedObjects {
     pub(super) fn validate(
-        authored: &Connection,
-        scope: crate::ReadScopeToken,
+        published: &rusqlite::Transaction<'_>,
+        selected: &saved::Selection,
         queries: crate::selection::ProvisionalQueries,
-    ) -> Result<Self> {
-        if authored.is_autocommit() {
-            return Err(StoreError::Invalid(
-                "query batch validation requires its pinned authored view".into(),
-            ));
+    ) -> Result<Option<Self>> {
+        if queries.objects().next().is_none() {
+            return Ok(None);
         }
-        scope.check()?;
         for object in queries.objects() {
             crate::query_objects::validate_object(object)?;
-            crate::query_objects::validate_result_bindings(authored, object)?;
-            scope.check()?;
+            // A later authored refusal may leave this batch on its own.
+            crate::query_objects::validate_result_bindings(published, object)?;
         }
-        Ok(Self { scope, queries })
+        Ok(Some(Self {
+            selected: selected.clone(),
+            queries,
+        }))
     }
 }
 
@@ -37,7 +37,7 @@ pub struct HistorySlot {
 }
 
 pub(super) struct History {
-    pub(super) object: QueryObject,
+    pub(super) object: Option<QueryObject>,
     pub(super) run: QueryRun,
     pub(super) outcome: QueryRunOutcome,
 }
@@ -46,7 +46,7 @@ impl HistorySlot {
     /// Commit one whole execution record before returning a successful read.
     pub fn record(
         self,
-        object: QueryObject,
+        object: Option<QueryObject>,
         run: QueryRun,
         outcome: QueryRunOutcome,
     ) -> Result<()> {
@@ -128,13 +128,24 @@ impl WriterThread {
     pub(super) fn write_prepared_objects(
         &mut self,
         prepared: PreparedObjects,
-    ) -> Result<crate::ReadScopeToken> {
+    ) -> Result<Vec<QueryObject>> {
+        prepared.selected.check(&self.shared.location)?;
+        let tx = self.begin()?;
+        let number = self.bump(&tx)?;
+        let before = tx.total_changes();
+        let mut winners = Vec::new();
         for object in prepared.queries.objects() {
-            scoped::require_current(&self.shared.location, Some(&prepared.scope))?;
-            self.persist_query_object(object, Some(&prepared.scope))?;
-            scoped::require_current(&self.shared.location, Some(&prepared.scope))?;
+            crate::fault::check("write.definition", "")?;
+            if let Some(winner) = crate::query_objects::apply_object(&tx, object, number)? {
+                winners.push(winner);
+            }
         }
-        Ok(prepared.scope)
+        if tx.total_changes() == before {
+            tx.rollback()?;
+        } else {
+            self.commit_selected(tx, number, Changed::QUERY_RECORDS, &prepared.selected)?;
+        }
+        Ok(winners)
     }
 
     /// A run and any question or outcome supplied with it are one commit.
@@ -185,24 +196,11 @@ impl WriterThread {
     pub(super) fn write_query_object(&mut self, object: &QueryObject) -> Result<()> {
         crate::query_objects::validate_object(object)?;
         crate::query_objects::validate_result_bindings(&self.conn, object)?;
-        self.persist_query_object(object, None)
-    }
-
-    /// Both callers have validated bodies and result schemas: the object path
-    /// against stored rows, or the sealed batch against its original and
-    /// authored view.
-    fn persist_query_object(
-        &mut self,
-        object: &QueryObject,
-        scope: Option<&crate::ReadScopeToken>,
-    ) -> Result<()> {
-        scoped::require_current(&self.shared.location, scope)?;
         let tx = self.begin()?;
         let commit_number = self.bump(&tx)?;
         let before = tx.total_changes();
         crate::query_objects::apply_object(&tx, object, commit_number)?;
         if tx.total_changes() != before {
-            scoped::require_current(&self.shared.location, scope)?;
             self.commit(tx, commit_number, Changed::QUERY_RECORDS)?;
         } else {
             tx.rollback()?;

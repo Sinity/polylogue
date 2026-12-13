@@ -12,11 +12,11 @@ pub(crate) mod relaunch;
 
 use crate::client::{Connection, Target};
 use crate::commands::{COMMANDS, Command, Tool};
-use crate::protocol::line::{LineAnswer, StepAnswer, StepOutcome};
+use crate::protocol::line::LineAnswer;
 use command_surface::Answer;
 use polylogue_model::LockExt as _;
 #[cfg(test)]
-use polylogue_store::Archive;
+use polylogue_store::paths::HomePaths;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ClientRequest, CompleteRequestParams,
     CompleteResult, ContentBlock, CustomRequest, CustomResult, ErrorCode, Implementation,
@@ -55,6 +55,10 @@ pub fn tools() -> Vec<Value> {
 /// One text form for a failure: its code, message and runnable correction,
 /// so an agent can retry with it as given.
 fn error_text(failure: &command_surface::Failure) -> String {
+    diagnostic(failure, &[])
+}
+
+fn diagnostic(failure: &command_surface::Failure, next: &[command_surface::Next]) -> String {
     let code = failure.code.clone().unwrap_or_else(|| {
         serde_json::to_value(failure.kind)
             .ok()
@@ -62,7 +66,9 @@ fn error_text(failure: &command_surface::Failure) -> String {
             .unwrap_or_default()
     });
     let mut text = format!("error ({code}): {}", failure.message);
-    if let Some(suggestion) = crate::protocol::suggestion_text(failure).as_deref() {
+    if crate::cli::print::separate_suggestion(failure, next).is_some()
+        && let Some(suggestion) = crate::protocol::suggestion_text(failure).as_deref()
+    {
         text.push_str(&format!("\ntry: {suggestion}"));
     }
     if let Some(hint) = &failure.hint {
@@ -82,106 +88,42 @@ fn bad_request(message: &str) -> String {
 /// travels only as structured data, with diagnostics still available as text.
 fn format_answer(
     command: &Command,
-    answer: Result<&Answer<Value>, &std::io::Error>,
+    answer: &Answer<Value>,
     format: command_surface::Format,
-    failed: bool,
-) -> Result<String, String> {
-    // An unreachable daemon is an answer with its reason; what is left is a
-    // failed exchange.
-    let answer = answer.map_err(|e| {
-        polylogue_render::terminal::escape(&format!(
-            "error (io): the exchange with the daemon failed: {e}"
-        ))
-    })?;
-    let notes = crate::protocol::notes(answer)
-        .map(|note| format!("\nnote: {}", polylogue_render::terminal::escape(note)))
-        .collect::<String>();
-    if format == command_surface::Format::Json {
-        if let Some(error) = answer.failure() {
-            return Err(format!("{}{notes}", error_text(error)));
-        }
-        if failed
-            && command.name == "rows"
-            && let Some(value) = answer.value()
-            && let Ok(line) = LineAnswer::deserialize(value)
-            && let Some(error) = line.failed_step()
-        {
-            return Err(format!("{}{notes}", error_text(error)));
-        }
-        return Ok(notes.strip_prefix('\n').unwrap_or(&notes).to_owned());
-    }
-    match answer {
-        command_surface::Answer {
-            outcome: command_surface::Outcome::Error(error),
-            ..
-        } => Err(format!("{}{notes}", error_text(error))),
-        answer => {
-            let value = answer.value().expect("a non-error answer has a value");
-            match command.operation().and_then(|row| row.model_text(value)) {
-                Some(text) => text
-                    .map(|text| format!("{text}{notes}"))
-                    .map_err(|error| bad_request(&error)),
-                None => Ok(polylogue_render::terminal::json(
-                    value,
-                    command.name != "status",
-                )),
-            }
-        }
-    }
-}
-
-/// A line's answer as text for a model: each step's reply, its undo lines,
-/// and each failed or refused step's error.
-pub(crate) fn line_text(line: &LineAnswer) -> Result<String, String> {
-    let LineAnswer::Steps(steps) = line else {
-        return Ok(crate::cli::print::line(
-            line,
-            command_surface::TextStyle::Plain,
-        ));
-    };
-    let mut text = String::new();
-    for step in &steps.steps {
-        let printed = match &step.outcome {
-            StepOutcome::Done { reply, undo } => {
-                let mut printed = match reply {
-                    StepAnswer::Read(_) => crate::cli::print::line(
-                        &LineAnswer::Steps(crate::protocol::line::StepsAnswer {
-                            resolved: None,
-                            steps: vec![step.clone()],
-                        }),
-                        command_surface::TextStyle::Plain,
-                    ),
-                    other => crate::cli::print::step_reply(
-                        other,
-                        &step.verb,
-                        command_surface::TextStyle::Plain,
-                    ),
-                };
-                for line in undo {
-                    printed.push_str(&format!(
-                        "\nundo: {}",
-                        polylogue_render::terminal::escape(line)
-                    ));
-                }
-                printed
-            }
-            StepOutcome::Failed { error } => error_text(error),
-            StepOutcome::NotRun => format!("{} not run", step.verb),
-            StepOutcome::WouldDo { would, refusal } => match refusal {
-                Some(error) => format!(
-                    "{}\n{}",
-                    polylogue_render::terminal::escape(would),
-                    error_text(error)
+) -> String {
+    let mut parts = Vec::new();
+    if format != command_surface::Format::Json
+        && let Some(value) = answer.value()
+    {
+        let text = if command.name == "rows" {
+            match LineAnswer::deserialize(value) {
+                Ok(line) => crate::cli::print::line_for(
+                    &line,
+                    command_surface::TextStyle::Plain,
+                    command_surface::Via::Mcp,
                 ),
-                None => polylogue_render::terminal::escape(would),
-            },
+                Err(error) => bad_request(&error.to_string()),
+            }
+        } else {
+            polylogue_render::terminal::json(value, command.name != "status")
         };
         if !text.is_empty() {
-            text.push('\n');
+            parts.push(text);
         }
-        text.push_str(&printed);
     }
-    Ok(text)
+    if let Some(error) = answer.failure() {
+        parts.push(diagnostic(error, &answer.envelope.next));
+    }
+    for note in crate::protocol::notes(answer) {
+        parts.push(format!(
+            "note: {}",
+            polylogue_render::terminal::escape(note)
+        ));
+    }
+    for next in &answer.envelope.next {
+        parts.push(format!("next: {}", call_text(&next.request)));
+    }
+    parts.join("\n")
 }
 
 /// The call that runs `request` on the smallest tool that can, as a model
@@ -346,7 +288,7 @@ async fn run(
     if tool_call_id.is_some() {
         caller.tool_call_id = tool_call_id;
     }
-    let mut answer = crate::client::call_as_bounded(
+    let answer = crate::client::call_as_bounded(
         target,
         &request,
         cancelled,
@@ -354,54 +296,19 @@ async fn run(
         deadline_ms,
         connection,
     )
-    .await;
-    // The daemon's refusal carries the same line with `all` set; MCP offers
-    // it as the next call.
-    let all = answer
-        .as_ref()
-        .ok()
-        .and_then(|answer| answer.failure())
-        .filter(|failure| failure.code.as_deref() == Some(polylogue_model::Code::NeedsAll.as_str()))
-        .and_then(|failure| match failure.suggestion() {
-            Some(command_surface::Suggestion::Request(next)) => Some(next.clone()),
-            _ => None,
-        });
-    if let (Ok(answer), Some(next)) = (&mut answer, all) {
-        answer.envelope.next.push(command_surface::Next {
-            label: "act on all matching rows".into(),
-            request: next,
-        });
-    }
-    let structured = match &answer {
-        Ok(answer) => serde_json::to_value(answer).expect("answer serializes"),
-        Err(error) => serde_json::to_value(command_surface::Answer::<Value>::error(
-            crate::protocol::failure(
-                polylogue_model::Code::Io,
-                format!("the exchange with the daemon failed: {error}"),
-            ),
+    .await
+    .unwrap_or_else(|error| {
+        Answer::error(crate::protocol::failure(
+            polylogue_model::Code::Io,
+            format!("the exchange with the daemon failed: {error}"),
         ))
-        .expect("failure serializes"),
-    };
-    let failed = answer.as_ref().is_ok_and(|answer| {
-        answer.is_error()
-            || answer.value().is_some_and(|value| {
-                command
-                    .operation()
-                    .is_some_and(|row| row.failure_inside(value).is_some())
-            })
-    }) || answer.is_err();
-    let mut text = match format_answer(command, answer.as_ref(), request.format, failed) {
-        Ok(text) | Err(text) => text,
-    };
-    if let Ok(answer) = &answer {
-        for next in &answer.envelope.next {
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(&format!("next: {}", call_text(&next.request)));
-        }
-    }
-    Ok((text, structured, failed))
+    });
+    let text = format_answer(command, &answer, request.format);
+    Ok((
+        text,
+        serde_json::to_value(&answer).expect("answer serializes"),
+        answer.is_error(),
+    ))
 }
 
 /// A tool answer as the MCP result: the text, the structured answer, and

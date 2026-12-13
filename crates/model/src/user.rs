@@ -3,6 +3,8 @@
 
 use crate::{BlobHash, DeliveryOutcome, Timestamp, authorship::Authorship};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Trusted host and wall-clock inputs captured by the binary. Authored writes
 /// receive one timestamp from this handle; storage never samples another clock.
@@ -32,16 +34,154 @@ impl RequestMetadata {
     }
 }
 
-/// Accepted inputs for Save. Native keyed rows are hydrated at the step;
-/// derived relations and match rows retain their resolved values.
+/// Accepted inputs for the line. Each occurrence keeps its evidence at the
+/// same ordinal as its reference. Only the declared native paths may refresh.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LineSelection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<crate::RunId>,
     pub binding: crate::query_objects::ExecutionBinding,
-    pub relation: Option<serde_json::Value>,
-    pub matches: Option<serde_json::Value>,
+    /// The output description and fixed cells, including empty schemas.
+    pub relation: Option<LineRelation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_fields: Option<Vec<String>>,
+    pub matches: Option<LineMatches>,
+}
+
+/// The accepted output in saved-body order. Compiler and presentation
+/// declarations are opaque here. Occurrences, keys and hits are indexed
+/// together, including when native cells can be read by key later.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LineRelation {
+    pub unit: String,
+    pub shape: String,
+    pub columns: Value,
+    pub rows: Vec<Value>,
+    pub query: String,
+    pub now: Timestamp,
+    pub read_position: Value,
+    pub definitions: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ranked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identities: Option<Vec<Vec<Value>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_columns: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matches: Option<Vec<LineMatch>>,
+    pub output_metadata: crate::saved_result::OutputMetadata,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "line_hits"
+    )]
+    pub hits: BTreeMap<usize, crate::Reference>,
+}
+
+// Internally tagged UserWrite buffers keys as strings. Decode JSON object
+// keys through the JSON deserializer so ordinals remain numeric.
+fn line_hits<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<BTreeMap<usize, crate::Reference>, D::Error> {
+    serde_json::from_value(Value::deserialize(input)?).map_err(serde::de::Error::custom)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LineMatches {
+    pub rows: Vec<LineMatch>,
+    pub columns: Value,
+    pub schema: Option<query_language::catalog::OutputSchema>,
+}
+
+/// The matches relation declares a parent address before the match,
+/// position, step and any projected child fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct LineMatch {
+    pub parent: String,
+    #[serde(flatten)]
+    pub cells: serde_json::Map<String, Value>,
+}
+
+impl LineSelection {
+    /// A mark names one original ordinal. Equal targets may occur more
+    /// than once, but the same mark cannot be submitted twice.
+    pub fn choose(
+        &mut self,
+        targets: &[crate::Reference],
+        ordinals: &[usize],
+        named: &[crate::Reference],
+    ) -> Option<()> {
+        let relation = self.relation.as_mut()?;
+        let mut seen = BTreeSet::new();
+        if ordinals.len() != named.len()
+            || ordinals
+                .iter()
+                .zip(named)
+                .any(|(&index, target)| targets.get(index) != Some(target) || !seen.insert(index))
+            || (!relation.rows.is_empty() && relation.rows.len() != targets.len())
+            || relation
+                .identities
+                .as_ref()
+                .is_some_and(|keys| keys.len() != targets.len())
+        {
+            return None;
+        }
+        if !relation.rows.is_empty() {
+            relation.rows = ordinals
+                .iter()
+                .map(|&index| relation.rows[index].take())
+                .collect();
+        }
+        if let Some(keys) = &mut relation.identities {
+            *keys = ordinals
+                .iter()
+                .map(|&index| std::mem::take(&mut keys[index]))
+                .collect();
+        }
+        relation.hits = ordinals
+            .iter()
+            .enumerate()
+            .filter_map(|(chosen, index)| relation.hits.remove(index).map(|hit| (chosen, hit)))
+            .collect();
+        // Only an unstaged native question produces a separate match
+        // table. Its parent address is unique before narrowing.
+        if let Some(matches) = &mut self.matches {
+            let parent = |target: &crate::Reference| match target {
+                // The matches relation identifies the particular annotation
+                // fact, while its read address also names the family.
+                crate::Reference::Annotation(crate::RevisionReference {
+                    revision: Some(id),
+                    ..
+                }) => crate::Reference::Annotation(crate::RevisionReference {
+                    root: id.clone(),
+                    revision: None,
+                })
+                .to_string(),
+                _ => target.to_string(),
+            };
+            let mut parents: BTreeMap<_, Vec<_>> = named
+                .iter()
+                .map(|target| (parent(target), Vec::new()))
+                .collect();
+            for row in std::mem::take(&mut matches.rows) {
+                if let Some(group) = parents.get_mut(&row.parent) {
+                    group.push(row);
+                }
+            }
+            matches.rows = named
+                .iter()
+                .flat_map(|target| parents.remove(&parent(target)).unwrap_or_default())
+                .collect();
+        }
+        Some(())
+    }
 }
 
 /// One Save step's accepted rows and optional named query and watch.
@@ -169,8 +309,15 @@ pub enum UserWrite {
     ChatClaim {
         by: String,
     },
-    /// What the instance holding a chat action's claim reports.
-    ChatReport {
+    ChatUpdate {
+        action: String,
+        claim: ChatClaim,
+        update: Box<ChatUpdate>,
+    },
+    /// Immutable inputs of earlier authored requests. Their canonical hashes
+    /// include the supplied phase. Never admitted as new reports.
+    #[serde(rename = "chat_report")]
+    HistoricalChatReport {
         action: String,
         by: String,
         outcome: String,
@@ -278,6 +425,11 @@ impl UserWrite {
     /// The caller's content, without data resolved when the write runs.
     pub fn intent(&self) -> Self {
         let mut intent = match self {
+            Self::ResolveLine { request, .. } => Self::ResolveLine {
+                request: request.clone(),
+                resolved: None,
+                retained: None,
+            },
             Self::Save(save) => Self::Save(Box::new(Save {
                 name: save.name.clone(),
                 query: save.query.clone(),
@@ -298,15 +450,8 @@ impl UserWrite {
             }
             _ => self.clone(),
         };
-        match &mut intent {
-            Self::AssertQuery { resolved, .. } => resolved.clear(),
-            Self::ResolveLine {
-                resolved, retained, ..
-            } => {
-                *resolved = None;
-                *retained = None;
-            }
-            _ => {}
+        if let Self::AssertQuery { resolved, .. } = &mut intent {
+            resolved.clear();
         }
         intent
     }
@@ -364,12 +509,36 @@ impl AssertQueryOutcome {
 /// One user write with the request that carries it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct UserRequest {
+pub struct UserRequest<W = UserWrite> {
     pub id: String,
     pub machine: String,
     pub authorship: Authorship,
     pub at: Timestamp,
-    pub write: UserWrite,
+    pub write: W,
+}
+
+/// In-flight commands. Only the resolved UserWrite is serializable.
+pub enum StepWrite {
+    Ready(UserWrite),
+    Append(crate::page::Append),
+}
+
+impl From<UserWrite> for StepWrite {
+    fn from(write: UserWrite) -> Self {
+        Self::Ready(write)
+    }
+}
+
+impl<W> UserRequest<W> {
+    pub fn map_write<T>(self, f: impl FnOnce(W) -> T) -> UserRequest<T> {
+        UserRequest {
+            id: self.id,
+            machine: self.machine,
+            authorship: self.authorship,
+            at: self.at,
+            write: f(self.write),
+        }
+    }
 }
 
 /// A new chat action, as the writer stores it.
@@ -421,17 +590,106 @@ pub struct ImportJobCounts {
     pub failed: u64,
 }
 
-/// What the extension instance holding a job reports.
+/// Only the browser holding a new claim receives its generation and the
+/// result of the first accepted listing. A profile is not a provider identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ImportClaim {
+    pub generation: String,
+    pub binding: ImportBinding,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ImportBinding {
+    Unbound,
+    Provider {
+        scope: String,
+    },
+    Local {
+        by: String,
+    },
+    /// Work predating scope evidence cannot be attributed retrospectively.
+    Unknown,
+}
+
+/// An authored report. Preserve accepted request hashes, including any
+/// historical cursor. Live requests must name a generation and omit it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ImportJobReport {
-    /// `progress`, `paused`, `finished`, `incomplete` or `failed`.
+    /// `verified`, `progress`, `paused`, `finished`, `incomplete` or `failed`.
     pub kind: String,
-    /// Where in the provider's conversation list to continue.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub generation: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub position: Option<String>,
+    pub scope: Option<String>,
+    #[serde(rename = "position", default, skip_serializing_if = "Option::is_none")]
+    pub historical_position: Option<String>,
     pub counts: ImportJobCounts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+/// The originating claim request distinguishes successive runs by one profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChatClaim {
+    pub by: String,
+    pub generation: String,
+}
+
+/// The document and provider account checked at the end of preparation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChatBinding {
+    pub tab: u64,
+    pub document: String,
+    pub scope: String,
+}
+
+crate::stored_names! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ChatFailure {
+        ProviderWarning => "provider_warning",
+        RateLimited => "rate_limited",
+        SafetyLocked => "safety_locked",
+        AuthChallenge => "auth_challenge",
+        CapabilityMismatch => "capability_mismatch",
+        ProviderDrift => "provider_drift",
+        NetworkError => "network_error",
+        Failed => "failed",
+    }
+}
+
+/// Only BeginSubmit spends permission. A confirmation carries the actual
+/// capture coordinate, even if it arrives after the worker lost its reply.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ChatUpdate {
+    Renew {},
+    BeginSubmit {
+        binding: ChatBinding,
+    },
+    Drafted {
+        url: String,
+        model: Option<String>,
+        effort: Option<String>,
+        project: Option<String>,
+        attachment_count: u64,
+    },
+    FailedBeforeTransfer {
+        reason: ChatFailure,
+        detail: String,
+    },
+    OutcomeUnknown {
+        detail: String,
+    },
+    Submitted {
+        binding: ChatBinding,
+        conversation: String,
+        turn: String,
+        capture: Box<crate::capture_log::Receipt>,
+        evidence: serde_json::Value,
+    },
 }
 
 /// How long an extension's chat claim lasts, in milliseconds.
@@ -476,21 +734,22 @@ impl ChatStatus {
     }
 }
 
-/// What an extension instance may report about the action it holds, and
-/// the state each outcome leaves; `progress` renews the claim.
-pub fn chat_outcome(kind: &str) -> Option<Option<ChatStatus>> {
+/// Terminal and uncertain outcomes in the retained event history.
+pub fn chat_outcome(kind: &str) -> Option<ChatStatus> {
     Some(match kind {
-        "progress" => None,
-        "drafted" => Some(ChatStatus::Drafted),
-        "submitted" => Some(ChatStatus::Submitted),
-        "outcome_unknown" => Some(ChatStatus::OutcomeUnknown),
-        "rate_limited" | "auth_challenge" | "safety_locked" | "provider_warning" => {
-            Some(ChatStatus::Blocked)
-        }
-        "failed" | "network_error" | "capability_mismatch" | "provider_drift" => {
-            Some(ChatStatus::Failed)
-        }
-        _ => return None,
+        "drafted" => ChatStatus::Drafted,
+        "submitted" => ChatStatus::Submitted,
+        "outcome_unknown" => ChatStatus::OutcomeUnknown,
+        _ => match ChatFailure::from_name(kind)? {
+            ChatFailure::RateLimited
+            | ChatFailure::AuthChallenge
+            | ChatFailure::SafetyLocked
+            | ChatFailure::ProviderWarning => ChatStatus::Blocked,
+            ChatFailure::Failed
+            | ChatFailure::NetworkError
+            | ChatFailure::CapabilityMismatch
+            | ChatFailure::ProviderDrift => ChatStatus::Failed,
+        },
     })
 }
 
@@ -531,7 +790,7 @@ impl ChatAction {
 
     /// The state at `now`, and the instance holding an unexpired claim.
     pub fn status(&self, now: i64) -> (ChatStatus, Option<&str>) {
-        chat_status(self.needs_approval, &self.events, now)
+        chat_state(self.needs_approval, &self.events).status(now)
     }
 
     /// The instance that started sending may still confirm the outcome, without
@@ -544,75 +803,66 @@ impl ChatAction {
     }
 }
 
-/// The state a chat action's events leave, before the clock decides
-/// whether a claim has expired.
-fn chat_state(needs_approval: bool, events: &[ChatEvent]) -> ChatState<'_> {
-    let mut status = if needs_approval {
-        ChatStatus::AwaitingApproval
-    } else {
-        ChatStatus::Queued
-    };
-    let mut claim: Option<(&str, i64)> = None;
-    // A later display phase or claim renewal cannot undo a possible send.
-    let mut sending_by = None;
-    for e in events {
-        match e.kind.as_str() {
-            "approved" => status = ChatStatus::Queued,
-            "declined" => status = ChatStatus::Cancelled,
+/// The same constant-space fold serves history and ordered SQL aggregates.
+/// The writer checks generations before appending live facts. A historical
+/// sending phase also spends permission, even if later progress changed it.
+pub struct ChatState<S> {
+    status: ChatStatus,
+    claim: Option<(S, i64)>,
+    sending_by: Option<S>,
+}
+
+impl<S: Clone + Eq> ChatState<S> {
+    pub fn new(needs_approval: bool) -> Self {
+        Self {
+            status: if needs_approval {
+                ChatStatus::AwaitingApproval
+            } else {
+                ChatStatus::Queued
+            },
+            claim: None,
+            sending_by: None,
+        }
+    }
+
+    pub fn observe(&mut self, kind: &str, phase: &str, by: Option<S>, at: i64) {
+        let expires = at.saturating_add(CHAT_CLAIM_MS);
+        match kind {
+            "approved" => self.status = ChatStatus::Queued,
+            "declined" => self.status = ChatStatus::Cancelled,
             "claimed"
-                if sending_by.is_none()
-                    && matches!(status, ChatStatus::Queued | ChatStatus::Claimed) =>
+                if self.sending_by.is_none()
+                    && matches!(self.status, ChatStatus::Queued | ChatStatus::Claimed) =>
             {
-                status = ChatStatus::Claimed;
-                claim = e.by.as_deref().map(|by| (by, e.at + CHAT_CLAIM_MS));
+                self.status = ChatStatus::Claimed;
+                self.claim = by.map(|by| (by, expires));
             }
-            "progress" => {
-                if status == ChatStatus::Claimed
-                    && let Some((by, until)) = claim
-                    && e.by.as_deref() == Some(by)
-                    && e.at <= until
+            "progress" | "renew" | "begin_submit" => {
+                if self.status == ChatStatus::Claimed
+                    && let Some((holder, until)) = &mut self.claim
+                    && by.as_ref() == Some(&*holder)
+                    && at <= *until
                 {
-                    if e.phase == "sending" {
-                        sending_by.get_or_insert(by);
+                    if kind == "begin_submit" || (kind == "progress" && phase == "sending") {
+                        self.sending_by.get_or_insert_with(|| holder.clone());
                     }
-                    claim = Some((by, e.at + CHAT_CLAIM_MS));
+                    *until = expires;
                 }
             }
-            kind => {
-                if let Some(Some(next)) = chat_outcome(kind) {
-                    status = next;
-                    claim = None;
+            _ => {
+                if let Some(next) = chat_outcome(kind) {
+                    self.status = next;
+                    self.claim = None;
                 }
             }
         }
     }
-    ChatState {
-        status,
-        claim,
-        sending_by,
-    }
-}
 
-/// The state at `now` that `events` leave a chat action in, and the
-/// instance holding an unexpired claim.
-pub fn chat_status(
-    needs_approval: bool,
-    events: &[ChatEvent],
-    now: i64,
-) -> (ChatStatus, Option<&str>) {
-    chat_state(needs_approval, events).status(now)
-}
-
-struct ChatState<'a> {
-    status: ChatStatus,
-    claim: Option<(&'a str, i64)>,
-    sending_by: Option<&'a str>,
-}
-
-impl<'a> ChatState<'a> {
-    fn status(&self, now: i64) -> (ChatStatus, Option<&'a str>) {
-        match (self.status, self.claim) {
-            (ChatStatus::Claimed, Some((by, until))) if until >= now => (self.status, Some(by)),
+    pub fn status(&self, now: i64) -> (ChatStatus, Option<S>) {
+        match (self.status, &self.claim) {
+            (ChatStatus::Claimed, Some((by, until))) if *until >= now => {
+                (self.status, Some(by.clone()))
+            }
             (ChatStatus::Claimed, _) if self.sending_by.is_some() => {
                 (ChatStatus::OutcomeUnknown, None)
             }
@@ -620,6 +870,14 @@ impl<'a> ChatState<'a> {
             _ => (self.status, None),
         }
     }
+}
+
+fn chat_state(needs_approval: bool, events: &[ChatEvent]) -> ChatState<&str> {
+    let mut state = ChatState::new(needs_approval);
+    for e in events {
+        state.observe(&e.kind, &e.phase, e.by.as_deref(), e.at);
+    }
+    state
 }
 
 /// How long an extension's import job claim lasts, in milliseconds.
@@ -670,7 +928,7 @@ impl ImportJobStatus {
 /// each report leaves; `progress` renews the claim.
 pub fn import_job_report_status(kind: &str) -> Option<ImportJobStatus> {
     Some(match kind {
-        "progress" => ImportJobStatus::Running,
+        "verified" | "progress" => ImportJobStatus::Running,
         "paused" => ImportJobStatus::Paused,
         "finished" => ImportJobStatus::Finished,
         "incomplete" => ImportJobStatus::Incomplete,
@@ -696,11 +954,11 @@ impl ImportJob {
         import_job_status(&self.events, now)
     }
 
-    /// The totals and position reported together in the latest event.
-    pub fn progress(&self) -> (ImportJobCounts, Option<&str>) {
+    /// The totals in the latest event.
+    pub fn progress(&self) -> ImportJobCounts {
         self.events
             .last()
-            .map(|event| (event.counts, event.position.as_deref()))
+            .map(|event| event.counts)
             .unwrap_or_default()
     }
 }
@@ -710,7 +968,7 @@ impl ImportJob {
 pub fn import_job_status(events: &[ImportJobEvent], now: i64) -> (ImportJobStatus, Option<&str>) {
     for event in events.iter().rev() {
         match event.kind.as_str() {
-            "claimed" | "progress" => {
+            "claimed" | "verified" | "progress" => {
                 let holder = event
                     .by
                     .as_deref()

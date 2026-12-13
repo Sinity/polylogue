@@ -112,10 +112,10 @@ fn physical_family_counts_match_membership_without_reading_payload_columns() {
             })
             .is_err()
     );
-    fixture.archive.read_scope.begin_reset().unwrap();
+    fixture.archive.state.scope.begin_reset().unwrap();
     assert!(matches!(
         reader.physical_record_counts(&SessionId::parse("test:target").unwrap()),
         Err(StoreError::ScopeChanged)
     ));
-    fixture.archive.read_scope.finish_reset();
+    fixture.archive.state.scope.finish_reset();
 }

@@ -44,9 +44,9 @@ fn resume_in_hands_off() {
             ranking_identity: None,
             near: None,
         },
-        &d.daemon.scope,
         &[],
         &crate::brief::BriefRequest::Sessions {
+            continuation: None,
             sessions: vec![source],
             follow_continuations: false,
             unresolved: Vec::new(),

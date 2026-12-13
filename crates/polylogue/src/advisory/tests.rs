@@ -107,21 +107,10 @@ fn judge(w: &TestDaemon, reference: &RevisionReference, id: &str) {
         },
     );
 }
-/// A map of sessions by directory at `reader`'s snapshot that only the test holds.
-/// Selection reads the map of sessions by directory without waiting for its lock, and the
-/// daemon's scope worker takes that lock on its own thread after every
-/// commit, so selecting from the daemon's index could find it held and
-/// answer empty.
-fn scope_at(reader: &Reader<'_>) -> SharedSessionsByDirectory {
-    let scope = SharedSessionsByDirectory::default();
-    scope.refresh(reader).unwrap();
-    scope
-}
 pub(crate) fn selected(w: &TestDaemon, prompt: &str, cwd: &str) -> PreparedBrief {
     let reader = w.daemon.reads.reader().unwrap();
     prepare(
         &reader,
-        &scope_at(&reader),
         prompt,
         Path::new(cwd),
         &SessionId::parse("codex:advisory-test").unwrap(),
@@ -199,6 +188,15 @@ fn unscoped_relative_files_are_not_inferred_global_and_absolute_files_match_exac
     assert!(selected(&w, "Inspect src/parser.rs", CWD).empty);
     statement(
         &w,
+        "basename",
+        AnnotationKind::Correction,
+        "file:src/parser.rs@fixture-commit",
+        Some("repo:repo"),
+        true,
+    );
+    assert!(selected(&w, "Inspect src/parser.rs", CWD).empty);
+    statement(
+        &w,
         "absolute",
         AnnotationKind::Correction,
         "file:/synthetic/repo/src/parser.rs@fixture-commit",
@@ -234,7 +232,6 @@ fn an_expired_request_prepares_nothing_where_a_live_one_prepares_the_judged_file
     let reader = w.daemon.reads.reader().unwrap();
     let prepared = prepare(
         &reader,
-        &scope_at(&reader),
         "Inspect src/parser.rs",
         Path::new(CWD),
         &SessionId::parse("codex:advisory-test").unwrap(),
@@ -275,6 +272,54 @@ fn an_expired_request_prepares_nothing_where_a_live_one_prepares_the_judged_file
 }
 
 #[test]
+#[ignore = "measures the real hook deadline on an idle runner"]
+fn advisory_deadline_workload() {
+    let (w, _) = fixture();
+    let judged = statement(
+        &w,
+        "advice",
+        AnnotationKind::Decision,
+        "file:src/parser.rs@fixture-commit",
+        Some("cwd:/synthetic/repo"),
+        true,
+    );
+    let mut useful = 0;
+    for attempt in 0..11 {
+        // Distinct recipients keep the cooldown and delivery history out of the timing.
+        let id = format!("advice-{attempt}");
+        let request = test_daemon::Call::new(
+            "internal advisory",
+            json!({
+                "prompt": "Inspect src/parser.rs", "cwd": CWD,
+                "session": SessionId::parse(&format!("codex:recipient-{attempt}")).unwrap(),
+            }),
+        )
+        .id(&id)
+        .channel(command_surface::Via::Hook);
+        let started = std::time::Instant::now();
+        let answer = request.answer(&w.daemon);
+        let elapsed = started.elapsed();
+        let value = crate::test_answers::ok(answer);
+        let delivered = value["delivery"] == id;
+        eprintln!("attempt={attempt} hook_elapsed={elapsed:?} prepared={delivered}");
+        if delivered {
+            useful += 1;
+            assert_eq!(
+                value["prepared"]["refs"],
+                json!([
+                    Reference::Annotation(judged.clone()).to_string(),
+                    "file:src/parser.rs@fixture-commit"
+                ])
+            );
+        } else {
+            assert!(value["delivery"].is_null());
+            assert_eq!(value["prepared"]["refs"], json!([]));
+        }
+    }
+    assert!(useful > 0, "no useful advisory within the hook budget");
+}
+
+#[test]
 fn pending_pair_is_suppressed_without_assuming_history_application() {
     let (w, _) = fixture();
     let reference = statement(
@@ -291,7 +336,6 @@ fn pending_pair_is_suppressed_without_assuming_history_application() {
     let pending = vec![vec![reference, "file:src/parser.rs@fixture-commit".into()]];
     let prepared = prepare(
         &reader,
-        &scope_at(&reader),
         "Inspect src/parser.rs",
         Path::new(CWD),
         &SessionId::parse("codex:advisory-test").unwrap(),
@@ -374,7 +418,6 @@ fn a_new_file_annotation_revision_requires_its_own_judgment_and_is_a_distinct_pa
     let reader = w.daemon.reads.reader().unwrap();
     let prepared = prepare(
         &reader,
-        &scope_at(&reader),
         "Inspect src/parser.rs",
         Path::new(CWD),
         &SessionId::parse("codex:advisory-test").unwrap(),

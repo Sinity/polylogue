@@ -32,6 +32,21 @@ pub struct NotReadTarget {
     pub reason: &'static str,
 }
 
+impl Reference {
+    /// A message or an item whose original coordinates resolve within one
+    /// message. A span inherits that property from its text container.
+    pub fn is_message_item(&self) -> bool {
+        let item = match self {
+            Self::Span { container, .. } => container.as_ref(),
+            item => item,
+        };
+        matches!(
+            item,
+            Self::Message(_) | Self::Block { .. } | Self::ToolCall(..)
+        )
+    }
+}
+
 impl TryFrom<Reference> for ReadTarget {
     type Error = NotReadTarget;
     fn try_from(reference: Reference) -> Result<Self, NotReadTarget> {

@@ -1,6 +1,6 @@
 //! The browser extension's capture spool: one capture log per conversation
 //! (`$XDG_STATE_HOME/polylogue/browser-capture/<provider>/*.json`). Each distinct
-//! capture is parsed once. A file without the capture-log header is read as
+//! capture has its own byte range. A file without the log header is read as
 //! one capture.
 //!
 //! A capture carries the provider's own conversation JSON
@@ -9,14 +9,13 @@
 //! the same conversation in an export get the same IDs and unite. Where
 //! there is no provider JSON, the extension's own normalized turns are read
 //! instead, under the provider's origin.
-//! Attachment bytes the extension inlined are stored and linked to their
-//! attachment; a file whose bytes an earlier capture already stored is named
-//! by its blob hash instead.
+//! New observations emit the original slot coordinates for independent file
+//! outcomes. Historical inlined bytes and hash references remain readable.
 
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("browser-capture", 4);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("browser-capture", 6);
 
 mod files;
 
@@ -26,15 +25,154 @@ use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
 use crate::parse::{DocumentParser, MessageRow, Output, Parse};
 use crate::{RecordOutcome, Records};
+use polylogue_model::capture_log::{HEADER_LEN, Header, MAGIC, Receipt};
 use polylogue_model::{
     Attachment, AttachmentDirection, AttachmentFailure, BlobHash, Block, Event, IdKind, Json,
     Message, PromptKind, Role, Session, SessionKind, TitleSource,
 };
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 pub const ORIGIN: &str = "browser-capture";
 
 pub(crate) const LOCATIONS: &[&str] = &["polylogue/browser-capture/*/*.json"];
+
+/// A path segment from untrusted text: safe characters only, bounded.
+fn safe_token(s: &str) -> String {
+    let t: String = s
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let t = t.trim_matches(|c| c == '.' || c == '-');
+    if t.is_empty() {
+        "session".into()
+    } else {
+        t.chars().take(96).collect()
+    }
+}
+
+/// Where a provider conversation's capture log lives, relative to the
+/// spool. It keeps every distinct capture in order, including captures
+/// stored before the loop parsed them.
+pub fn capture_log_path(provider: &str, conversation: &str) -> String {
+    let hash = blake3::hash(format!("{provider}:{conversation}").as_bytes());
+    format!(
+        "{}/{}-{}.json",
+        safe_token(provider),
+        safe_token(conversation),
+        &hash.to_hex()[..12]
+    )
+}
+
+/// Every new producer writes the observation key first. During the log
+/// walk a small prefix read suffices even for multi-megabyte captures.
+pub fn observation_prefix(id: &str) -> String {
+    format!(r#"{{"capture_id":"{id}","#)
+}
+
+/// The host creates missing entries, but never follows a provider or file symlink.
+pub fn check_spool_entry(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            Err(io::Error::other("symlink in the spool"))
+        }
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Read exactly one observation from the native host's append-only log.
+/// Follow headers from the magic so that an interval inside another frame
+/// cannot stand in for an observation. Earlier bodies need no decoding.
+pub fn read_frame(spool: &Path, receipt: &Receipt) -> io::Result<Vec<u8>> {
+    let invalid = |problem| io::Error::new(io::ErrorKind::InvalidData, problem);
+    if receipt.input != capture_log_path(&receipt.provider, &receipt.conversation)
+        || receipt.start < (MAGIC.len() + HEADER_LEN) as u64
+        || receipt.end <= receipt.start
+    {
+        return Err(invalid("invalid capture receipt"));
+    }
+    let path = spool.join(&receipt.input);
+    check_spool_entry(path.parent().unwrap_or(spool))?;
+    check_spool_entry(&path)?;
+    let mut log = File::open(path)?;
+    let mut magic = [0; MAGIC.len()];
+    if receipt.end > log.metadata()?.len() {
+        return Err(invalid("missing capture interval"));
+    }
+    log.read_exact(&mut magic)?;
+    if magic != MAGIC {
+        return Err(invalid("invalid capture log"));
+    }
+    let mut position = MAGIC.len() as u64;
+    let header = loop {
+        let mut encoded = [0; HEADER_LEN];
+        log.read_exact(&mut encoded)?;
+        let header = Header::decode(&encoded)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let start = position + HEADER_LEN as u64;
+        if start == receipt.start {
+            break header;
+        }
+        position = start
+            .checked_add(header.length)
+            .filter(|end| *end <= receipt.start - HEADER_LEN as u64)
+            .ok_or_else(|| invalid("invalid capture boundary"))?;
+        log.seek(SeekFrom::Start(position))?;
+    };
+    if header.length != receipt.end - receipt.start || header.digest != receipt.digest {
+        return Err(invalid("capture interval changed"));
+    }
+    let mut bytes = Vec::new();
+    log.take(header.length).read_to_end(&mut bytes)?;
+    if !header.verifies(&bytes)
+        || !bytes.starts_with(observation_prefix(&receipt.observation_id).as_bytes())
+    {
+        return Err(invalid("capture identity changed"));
+    }
+    Ok(bytes)
+}
+
+/// The user turn the extension names must occur unambiguously in the
+/// provider response from this account and conversation.
+pub fn submitted_text(bytes: &[u8], receipt: &Receipt, scope: &str, turn: &str) -> Option<String> {
+    let capture: Json = serde_json::from_slice(bytes).ok()?;
+    let raw = &capture["raw_provider_payload"];
+    if capture["schema_version"] != 2
+        || capture["capture_id"] != receipt.observation_id
+        || capture["provenance"]["scope"] != scope
+        || capture["session"]["provider"] != "chatgpt"
+        || capture["session"]["provider_session_id"] != receipt.conversation
+        || raw["conversation_id"] != receipt.conversation
+    {
+        return None;
+    }
+    let mut matches = raw
+        .object("mapping")?
+        .values()
+        .map(|node| &node["message"])
+        .filter(|message| message["id"] == turn);
+    let message = matches.next()?;
+    if matches.next().is_some() || message["author"]["role"] != "user" {
+        return None;
+    }
+    Some(
+        message["content"]
+            .array("parts")?
+            .iter()
+            .filter_map(Json::as_str)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
 
 const KIND_KEY: &str = "polylogue_capture_kind";
 
@@ -59,15 +197,11 @@ pub fn open(path: &Path) -> Option<Parse> {
         .then(|| Parse::CaptureLog(Box::new(Capture)))
 }
 
-static CAPTURE_FIELDS: Fields = Fields::new(
-    "capture",
-    &[
+const fn capture_rules(id: Rule) -> [(&'static str, Rule); 9] {
+    [
         (KIND_KEY, Rule::Read(T::String)),
         ("schema_version", Rule::Read(T::Number)),
-        (
-            "capture_id",
-            Rule::Excluded("the extension's own key; the provider IDs identify the conversation"),
-        ),
+        ("capture_id", id),
         (
             "source",
             Rule::Excluded("names the capturing program, always the extension"),
@@ -83,8 +217,16 @@ static CAPTURE_FIELDS: Fields = Fields::new(
         ),
         ("raw_provider_payload", Rule::Read(T::Object)),
         ("session", Rule::Read(T::Object)),
-    ],
+    ]
+}
+static CAPTURE_FIELDS: Fields = Fields::new(
+    "capture",
+    &capture_rules(Rule::Excluded(
+        "historical extension key with no parsed representation",
+    )),
 );
+static OBSERVATION_FIELDS: Fields =
+    Fields::new("capture_v2", &capture_rules(Rule::Read(T::String)));
 
 static NATIVE_SESSION_FIELDS: Fields = Fields::new(
     "native_session",
@@ -259,6 +401,16 @@ impl DocumentParser for Capture {
                 &RecordOutcome::unreadable(format!("source {origin:?} is not an origin name")),
             );
         }
+        let observation = if capture["schema_version"] == 2 {
+            let Some(id) = capture.str("capture_id").filter(|id| !id.is_empty()) else {
+                return sink
+                    .records
+                    .record("capture", &RecordOutcome::unreadable("no observation ID"));
+            };
+            Some(id)
+        } else {
+            None
+        };
         sink.records.record("capture", &RecordOutcome::Used);
 
         let raw = capture
@@ -274,7 +426,15 @@ impl DocumentParser for Capture {
                 &["session"]
             },
         );
-        sink.records.fields("capture", &header, &CAPTURE_FIELDS);
+        sink.records.fields(
+            "capture",
+            &header,
+            if observation.is_some() {
+                &OBSERVATION_FIELDS
+            } else {
+                &CAPTURE_FIELDS
+            },
+        );
         if let Some(session) = capture.get("session") {
             let header = crate::fields::header(
                 session,
@@ -317,7 +477,7 @@ impl DocumentParser for Capture {
                 }
             }
             (Some(NativeShape::ChatGpt), Some(raw)) => {
-                crate::chatgpt::conversation(raw, &mut sink, &mut Default::default());
+                crate::chatgpt::conversation(raw, &mut sink);
             }
             (Some(NativeShape::ClaudeAi), Some(raw)) => {
                 crate::claude_ai::conversation(raw, &mut sink);
@@ -370,13 +530,24 @@ impl DocumentParser for Capture {
         }
         if let Some(session) = session.filter(|_| !elsewhere) {
             let provenance = capture.get("provenance").cloned().unwrap_or(Json::Null);
-            sink.out.push_event({ let (at,time_accuracy)=crate::time::parts(provenance.get("captured_at").and_then(time_of).map(crate::time::SourceTime::captured)); Event {
-                session: Some(session),
-                kind: "browser_capture".into(),
- at, at_quality:time_accuracy.quality, at_precision:time_accuracy.precision, at_until:time_accuracy.until,
-                after: None,
-                range: None,
-                data: serde_json::json!({
+            let (at, time_accuracy) = crate::time::parts(
+                provenance
+                    .get("captured_at")
+                    .and_then(time_of)
+                    .map(crate::time::SourceTime::captured),
+            );
+            let data = match observation {
+                Some(id) => serde_json::json!({
+                    "schema_version": 2,
+                    "observation_id": id,
+                    "provider": provider,
+                    "conversation": capture.pointer("/session/provider_session_id"),
+                    "digest": blake3::hash(bytes).to_hex().as_str(),
+                    "provenance": provenance,
+                    "provider_meta": capture.get("provider_meta"),
+                    "slots": files::manifest(&capture, &sink.out.messages[first_message..]),
+                }),
+                None => serde_json::json!({
                     "schema_version": capture.get("schema_version"),
                     "provenance": provenance,
                     "provider_meta": capture.get("provider_meta"),
@@ -385,9 +556,23 @@ impl DocumentParser for Capture {
                             "id": a.get("provider_attachment_id"), "not_fetched": a.get("not_fetched")
                         })).collect::<Vec<_>>(),
                 }),
-            } });
+            };
+            sink.out.push_event(Event {
+                session: Some(session),
+                kind: "browser_capture".into(),
+                at,
+                at_quality: time_accuracy.quality,
+                at_precision: time_accuracy.precision,
+                at_until: time_accuracy.until,
+                after: None,
+                range: None,
+                data,
+            });
         }
-        attach_files(&capture, origin, first_message, &mut sink);
+        // Only historical producers put attachment outcomes in the session.
+        if observation.is_none() {
+            attach_files(&capture, origin, first_message, &mut sink);
+        }
     }
 }
 

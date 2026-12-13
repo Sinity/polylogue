@@ -60,6 +60,7 @@ pub use route::{FieldGroup, FinishState, Route};
 mod alternate;
 mod session;
 pub mod settings;
+pub mod statement;
 mod usage;
 pub mod user;
 pub use alternate::{
@@ -79,8 +80,8 @@ pub use block::{
 pub use delivery::{DELIVERY_STATES, DeliveryEvent, DeliveryOutcome, DeliverySender};
 pub use document::{Document, DocumentAuthorship, DocumentPurpose};
 pub use event::{
-    CompactionBoundary, Event, KeptRange, LINK_KIND_NAMES, LINK_REASON_NAMES, Link, LinkKind,
-    MicrocompactionBoundary, PrefixCopy, PrefixMember, PrefixSource, ReferenceReason,
+    CompactionBoundary, CopyMode, CopyObservation, CopyRun, Event, KeptRange, LINK_KIND_NAMES,
+    LINK_REASON_NAMES, Link, LinkKind, MicrocompactionBoundary, PrefixSource, ReferenceReason,
 };
 pub use id::{
     BlobHash, DocumentId, IdError, MessageId, NativeId, Origin, RunId, SessionId, is_uuid,

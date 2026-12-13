@@ -4,7 +4,7 @@
 //! chosen first and then checked, and an incomplete newest boundary is
 //! reported, never replaced by an older one. Tool results a later
 //! microcompaction names are then removed.
-use super::{Boundary, EntryKey, EntryKind, IndexEntry};
+use super::{Boundary, BranchState, EntryKey, EntryKind, IndexEntry};
 use crate::SessionId;
 
 /// A run of one session's entries, `start..end`, in a composed reading.
@@ -15,6 +15,8 @@ pub struct CompositionPart {
     pub end: usize,
     /// Messages the read session did not write: a parent's prefix.
     pub inherited: bool,
+    /// A copied run can be on a different path in the reading than in its owner.
+    pub inherited_branch: Option<BranchState>,
     /// For a logical reading, the link that brought this session in.
     pub joined_by: Option<String>,
 }

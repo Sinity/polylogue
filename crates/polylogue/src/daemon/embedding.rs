@@ -267,7 +267,7 @@ impl Stage {
         daemon: &Daemon,
         provider: &Provider,
     ) -> Result<(Page, Vec<Pending>), EmbedError> {
-        let _turn = daemon.idle_gate.background()?;
+        let _turn = daemon.requests.background()?;
         let reader = daemon.reads.reader()?;
         let page = self.page(&reader)?;
         let (texts, chunks) = match &page {

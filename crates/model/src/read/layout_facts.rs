@@ -129,8 +129,6 @@ pub struct LayoutFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authored: Option<AuthoredSelection>,
     #[serde(default)]
-    pub fragment_origin: ValueState<super::FragmentOrigin>,
-    #[serde(default)]
     pub before: Vec<PreparedIndicator>,
     #[serde(default)]
     pub after: Vec<PreparedIndicator>,

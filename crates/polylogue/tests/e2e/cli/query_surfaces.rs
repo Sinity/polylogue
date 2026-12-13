@@ -262,8 +262,8 @@ fn mcp_and_socket_briefs_are_the_same_and_record_no_delivery() {
     );
     let _daemon = start_daemon(&env);
     wait_status(&env, |status| status["store"]["messages"] == 0);
-    let archive = polylogue_store::Archive::at(env.archive());
-    let reads = polylogue_store::ReadPool::open(&archive).unwrap();
+    let archive = polylogue_store::paths::HomePaths::of(env.archive());
+    let reads = polylogue_store::ReadPool::observe(&archive).unwrap();
     let mut mcp = Mcp::start(&env);
     for (source, request_id, empty) in [
         ("startup", "native-context-startup", false),
@@ -593,7 +593,7 @@ fn unavailable_rankings_and_empty_reads_explain_themselves_on_morrow() {
     };
     assert_eq!(error.kind.name(), "bad_value");
     assert_eq!(error.code.as_deref(), Some("bad_value"));
-    let origins = "codex, aider, grok, grok-cli, hermes, llm, pi, ai-studio, chatgpt, claude-ai, hook-spool, openai-chat, openrouter, claude-code, codex-cloud, gemini-app, gemini-cli, antigravity, export-file, otel-genai, tool-context, chatgpt-space, browser-capture, claude-design, tool-database, codex-database, direct-llm-api, hermes-snapshot, claude-code-side, codex-compressed, codex-local-file, polylogue-bundle, shell-assistant, claude-code-history, antigravity-exports, antigravity-database, polylogue-repo-lookup, ai-studio-drive-assets, ai-studio-drive-attachment";
+    let origins = "codex, aider, grok, grok-cli, hermes, llm, pi, ai-studio, chatgpt, claude-ai, hook-spool, openai-chat, openrouter, claude-code, codex-cloud, gemini-app, gemini-cli, antigravity, browser-file, export-file, otel-genai, tool-context, chatgpt-space, browser-capture, claude-design, tool-database, codex-database, direct-llm-api, hermes-snapshot, claude-code-side, codex-compressed, codex-local-file, polylogue-bundle, shell-assistant, claude-code-history, antigravity-exports, antigravity-database, polylogue-repo-lookup, ai-studio-drive-assets, ai-studio-drive-attachment";
     assert_eq!(error.candidates(), origins.split(", ").collect::<Vec<_>>());
     assert_eq!(
         error.message.lines().next().unwrap(),

@@ -23,7 +23,7 @@ const REFRESH_PAUSES: u32 = 4;
 /// large archive the read takes minutes.
 const UNPRICED_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// What the scope worker reads from the index after content or authored
+/// What the status worker reads from the index after content or authored
 /// changes. A status request reads only memory and never waits for a reader,
 /// the writer's lock or a query whose cost grows with the archive.
 struct Snapshot {
@@ -507,7 +507,11 @@ fn compose(
             .map(|path| format!("{}: cannot be read", path.display())),
     );
     problems.extend(notice_rules_error);
-    let prices = crate::protocol::status::Prices::in_force(d.config.prices_error.clone());
+    let prices = crate::protocol::status::Prices::in_force(
+        d.archive.price_hash(),
+        &d.archive.price_catalog().version,
+        d.config.prices.as_ref().err().cloned(),
+    );
     problems.extend(
         prices
             .error
@@ -555,7 +559,7 @@ fn compose(
     // hold up everything else that takes the lock, a stop included.
     let web = d.web.locked().clone();
     let pending_writes = pending_writes(d);
-    let cache = d.warm.summary(d.scope.is_loaded());
+    let cache = d.warm.summary();
     let mut status = crate::protocol::status::Answer {
         headline: headline::unset(),
         archive: Some(d.archive.root.clone()),
@@ -570,7 +574,7 @@ fn compose(
             }
             version
         },
-        previous_run: crate::daemon::phase::previous_run(),
+        previous_run: d.previous_run.clone(),
         prices,
         figures_from,
         changes,

@@ -43,11 +43,11 @@ impl Compiler<'_> {
 /// `.matches`): its stored values, read as they were kept, never re-run.
 /// Only stages may follow.
 impl Compiler<'_> {
-    pub(super) fn saved_result_program(
-        mut self,
+    pub(super) fn saved_result_relation(
+        &mut self,
         bound: &QueryBinding,
-    ) -> Result<Program, QueryError> {
-        let query = &bound.query;
+    ) -> Result<Relation, QueryError> {
+        let query = bound.query();
         let Source::Result {
             reference,
             part,
@@ -74,6 +74,7 @@ impl Compiler<'_> {
             .ok_or_else(|| QueryError::Unavailable {
                 reason: format!("saved result {id:?} is unavailable"),
             })?;
+        let schema = saved_result.output_schema(*part);
         let matched = *part == ResultPart::Matches;
         let part = if matched { "matches" } else { "rows" };
         let columns = if matched {
@@ -93,7 +94,6 @@ impl Compiler<'_> {
                 saved_result.unit
             ),
         })?;
-        let named_unit = Some(unit);
         let shape = if matched {
             Shape::Matches
         } else {
@@ -104,8 +104,7 @@ impl Compiler<'_> {
             "j.ordinal AS _pk".into(),
             format!("json_array({id_param}, '{part}') AS _saved_source"),
         ];
-        let mut slots = std::collections::BTreeMap::new();
-        let mut time_text_columns = std::collections::BTreeSet::new();
+        let mut projected = Vec::with_capacity(columns.len());
         for (index, column) in columns.iter().enumerate() {
             let path = self.text_param(&format!(
                 "$.{}",
@@ -121,13 +120,15 @@ impl Compiler<'_> {
             };
             let slot = format!("_kept_value{index}");
             select.push(format!("{value} AS {}", column_sql(&slot)));
-            slots.insert(column.name.clone(), slot);
-            if column.kind == ColKind::Time {
-                time_text_columns.insert(column.name.clone());
+            let mut compiled = RelationColumn::new(column.clone(), slot);
+            if let Some(declaration) = schema.fields.get(index) {
+                compiled.use_declaration(declaration);
             }
+            compiled.saved_time = column.kind == ColKind::Time;
+            projected.push(compiled);
         }
         let native_unit =
-            named_unit.filter(|_| !matched && saved_result.row_identity && shape == Shape::Rows);
+            (!matched && saved_result.row_identity && shape == Shape::Rows).then_some(unit);
         let row_kind = if let Some(unit) = native_unit {
             let mut identity = vec![];
             let count = units::spec(unit).identity.len();
@@ -147,51 +148,21 @@ impl Compiler<'_> {
                 columns: vec!["_saved_source".into(), "_pk".into()],
             }
         };
-        let program = Program {
-            query: self.text.into(),
-            row_kind,
-            unit,
-            shape,
-            statements: Statements::Derived(DerivedRows {
-                rows: format!(
-                    "SELECT {} FROM authored.saved_result_row j WHERE j.result={id_param} AND j.part='{part}' ORDER BY j.ordinal",
-                    select.join(", ")
-                ),
-                count: None,
-                members: None,
-            }),
-            params: std::mem::take(&mut self.params),
-            columns: columns.clone(),
-            column_slots: slots,
-            row_sources: Some(vec![]),
-            session_rows: SessionRows::Physical,
-            time_text_columns,
-            ranked: false,
-            order_uses_rank: false,
-            snippet_terms: vec![],
-            id_checks: vec![],
-            annotation_cutoffs: vec![],
-            attach: vec![],
-            notes: vec![],
-            incomplete: vec![],
-            why: vec![],
-            why_defaults: vec![],
-            why_of: format!(
+        let sql = format!(
+            "SELECT {} FROM authored.saved_result_row j WHERE j.result={id_param} AND j.part='{part}' ORDER BY j.ordinal",
+            select.join(", ")
+        );
+        let mut relation = Relation::new(RowSql::Derived(sql), unit, shape, row_kind);
+        relation.columns = projected;
+        relation.order = vec![OrderKey {
+            not_null: true,
+            ..OrderKey::ascending("_pk")
+        }];
+        if self.explain {
+            self.why.1 = format!(
                 "SELECT count(*) FROM authored.saved_result_row j WHERE j.result={id_param} AND j.part='{part}'"
-            ),
-            page_size: opts.page_size.unwrap_or(default_page_size(unit, shape)),
-            window: None,
-            near: None,
-            counts_near: false,
-            definitions: vec![],
-            clock: opts.clock.clone(),
-            resolved_times: vec![],
-            measure: None,
-            order: vec![OrderKey {
-                not_null: true,
-                ..OrderKey::ascending("_pk")
-            }],
-        };
-        self.program_over(bound, program)
+            );
+        }
+        Ok(relation)
     }
 }

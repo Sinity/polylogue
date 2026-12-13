@@ -70,8 +70,7 @@ fn appends_read_one_by_one_match_one_whole_parse_and_citations() {
         let citations: Vec<(String, i64, i64)> = index
             .prepare(
                 "SELECT m.id,s.source_start,s.source_start+s.source_length AS source_end
-                      FROM message m JOIN message_parse s ON s.message_id=coalesce(m.stated_id,m.id)
-                      AND s.input_pk=m.input_pk AND s.chain=m.source_chain ORDER BY m.id",
+                      FROM message m JOIN message_parse s ON s.pk=m.statement_pk ORDER BY m.id",
             )
             .unwrap()
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))

@@ -9,7 +9,7 @@
 use crate::cancellation::Cancellation;
 use polylogue_model::LockExt;
 use std::path::PathBuf;
-use std::sync::{Condvar, Mutex};
+use std::sync::{LazyLock, Mutex};
 
 /// Which file failed to sync, and how.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,15 +57,16 @@ impl StorageFailure {
 }
 
 static FAILED: Mutex<Option<StorageFailure>> = Mutex::new(None);
-static RECORDED: Condvar = Condvar::new();
+static NOTIFY: LazyLock<Cancellation> = LazyLock::new(Cancellation::default);
 
 /// Records the first failure of this process; later ones keep the first.
 pub(crate) fn record(failure: StorageFailure) {
     let mut failed = FAILED.locked();
     if failed.is_none() {
+        *failed = Some(failure.clone());
+        drop(failed);
+        NOTIFY.cancel();
         crate::log!(error, "{failure}");
-        *failed = Some(failure);
-        RECORDED.notify_all();
     }
 }
 
@@ -74,21 +75,10 @@ pub fn recorded() -> Option<StorageFailure> {
     FAILED.locked().clone()
 }
 
-/// Waits for a recorded failure or the end of this observer. A failure
-/// recorded before the observer ends still takes precedence.
-pub fn wait(stop: &Cancellation) -> Option<StorageFailure> {
-    let _wake = stop.on_cancel(|| {
-        let _state = FAILED.locked();
-        RECORDED.notify_all();
-    });
-    let mut failed = FAILED.locked();
-    loop {
-        if let Some(failure) = failed.as_ref() {
-            return Some(failure.clone());
-        }
-        if stop.is_cancelled() {
-            return None;
-        }
-        failed = polylogue_model::unpoisoned(RECORDED.wait(failed));
-    }
+/// Wakes the supervisor on the first failure, including one that raced
+/// registration. The callback runs on the recording thread and may repeat.
+pub fn on_failure(
+    wake: impl Fn() + Send + Sync + 'static,
+) -> crate::cancellation::CancellationWake {
+    NOTIFY.on_cancel(wake)
 }

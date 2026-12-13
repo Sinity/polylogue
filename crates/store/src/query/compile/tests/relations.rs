@@ -94,6 +94,14 @@ fn projected_time_comparisons_keep_the_source_period() {
             "claude-code:late",
         ),
         (
+            "messages | fields id as left_id | join (messages | fields id as right_id, at as stamp) on left_id = right_id | fields left_id as id, match.stamp as recorded | where recorded < 1970-01-01T00:00:01.500Z | fields id",
+            "claude-code:early",
+        ),
+        (
+            "messages | fields id as left_id | join (messages | fields id as right_id, at as stamp) on left_id = right_id | fields left_id as id, match.stamp as recorded | where NOT (recorded < 1970-01-01T00:00:01.500Z) | fields id",
+            "claude-code:late",
+        ),
+        (
             "messages | fields id, at as stamp | where stamp:unknown | fields id",
             "claude-code:unknown",
         ),
@@ -152,6 +160,73 @@ fn aliases_keep_row_identity_and_order_slots() {
         ),
         [json!({"_pk":"claude-code:b", "_id":3, "_o0":"east"})]
     );
+}
+
+#[test]
+fn nested_membership_keeps_positional_bindings_and_empty_output_declarations() {
+    use query_language::catalog::FieldKind;
+
+    let fixture = fixture();
+    let reads = fixture.reads().unwrap();
+    let reader = reads.reader().unwrap();
+    let options = Options {
+        page_size: Some(1),
+        ..opts(&[])
+    };
+    let query = |conditions| {
+        format!(
+            "sessions where repo:east AND id in (sessions where {conditions} | group by id) \
+             | fields input_tokens as _pk, id as session_ref | sort by _pk"
+        )
+    };
+    let run = |text: &str| {
+        let plan = polylogue_query::compile(text, &options).unwrap();
+        let program = lower(&plan, &options).unwrap();
+        let mut page = reader.query_page(&program, None).unwrap();
+        if page.more {
+            let first = &page.rows[0];
+            let after: Vec<_> = program
+                .order
+                .iter()
+                .map(|key| first[&key.column].clone())
+                .collect();
+            let next = reader.query_page(&program, Some(&after)).unwrap();
+            assert!(!next.more);
+            page.rows.extend(next.rows);
+        }
+        for row in &mut page.rows {
+            crate::query::execute::present(&program, row).unwrap();
+        }
+        (plan.query_id(), program.output_schema().clone(), page.rows)
+    };
+
+    let (original, schema, rows) = run(&query("repo:east AND input_tokens > 0"));
+    let (reordered, reordered_schema, reordered_rows) =
+        run(&query("input_tokens > 0 AND repo:east"));
+    assert_eq!(original, reordered);
+    assert_eq!(schema, reordered_schema);
+    assert_eq!(
+        rows,
+        [
+            json!({"_pk":1,"session_ref":"claude-code:a"}),
+            json!({"_pk":3,"session_ref":"claude-code:b"})
+        ]
+    );
+    assert_eq!(rows, reordered_rows);
+    assert_eq!(
+        schema
+            .fields
+            .iter()
+            .map(|field| field.name.as_str())
+            .collect::<Vec<_>>(),
+        ["_pk", "session_ref"]
+    );
+    assert_eq!(schema.fields[1].kind, FieldKind::Reference);
+    assert_eq!(schema.fields[1].unit.as_deref(), Some("sessions"));
+
+    let (_, empty_schema, empty) = run(&query("repo:west AND input_tokens > 0"));
+    assert!(empty.is_empty());
+    assert_eq!(empty_schema, schema);
 }
 
 #[test]
@@ -504,14 +579,18 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
         assert!(
             compile(text, &opts(&[]))
                 .unwrap()
-                .rows()
+                .statements
+                .derived()
+                .rows
                 .contains("tool_error_counts"),
             "{text}"
         );
         assert!(
             !compile(&calls(text), &opts(&[]))
                 .unwrap()
-                .rows()
+                .statements
+                .derived()
+                .rows
                 .contains("tool_error_counts")
         );
         let answer = rows(&fixture, &calls(text));
@@ -535,7 +614,9 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
     assert!(
         compile(text, &with_fields)
             .unwrap()
-            .rows()
+            .statements
+            .derived()
+            .rows
             .contains("tool_error_counts")
     );
     assert_eq!(rows_with(&fixture, text, &with_fields), expected[0]);
@@ -548,7 +629,9 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
         assert!(
             !compile(text, &opts(&[]))
                 .unwrap()
-                .rows()
+                .statements
+                .derived()
+                .rows
                 .contains("tool_error_counts")
         );
         assert_eq!(rows(&fixture, text), rows(&fixture, &calls(text)), "{text}");
@@ -574,6 +657,150 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
     for (text, answer) in spellings.iter().zip(&expected) {
         assert_eq!(&rows(&fixture, text), answer, "{text}");
     }
+    // A settled session with an obsolete counts stamp also reads its calls.
+    writer
+        .execute_batch(
+            "DELETE FROM summary_pending;
+             UPDATE summary_state SET version='0' WHERE name='counts'
+             AND session_pk=(SELECT pk FROM session WHERE id='claude-code:named');",
+        )
+        .unwrap();
+    for (text, answer) in spellings.iter().zip(&expected) {
+        assert_eq!(&rows(&fixture, text), answer, "{text}");
+    }
+}
+
+#[test]
+fn failed_call_counts_follow_late_script_evidence_and_results() {
+    use crate::fixture::writer::event;
+    use polylogue_model::{MessageId, ToolAction, ToolOutcome};
+
+    let id = "claude-code:late";
+    let make_message = |name: &str, role, at, parent: Option<&str>, blocks| {
+        let mut message = message_in(id, name, role, at, blocks);
+        message.parent = parent.map(|id| MessageId::parse(id).unwrap());
+        message
+    };
+    let call = |id, name: Option<&str>, kind, script| {
+        let mut call = shell_block(id, "exit 1");
+        let Block::ToolCall {
+            tool,
+            action,
+            run_by_script,
+            ..
+        } = &mut call
+        else {
+            unreachable!()
+        };
+        *tool = name.map(str::to_owned);
+        *action = kind;
+        *run_by_script = script;
+        call
+    };
+    let failed = |id| result_block(id, ToolOutcome::Error { reason: None }, "failed");
+    let before = vec![
+        make_message(
+            "claude-code:calling",
+            Role::Assistant,
+            1,
+            None,
+            vec![
+                call("bash", Some("Bash"), ToolAction::Shell, false),
+                call("code", Some("Bash"), ToolAction::Code, false),
+                call("edit", Some("Edit"), ToolAction::Other, false),
+                call("unnamed", None, ToolAction::Other, false),
+                call("delayed", Some("Read"), ToolAction::Other, false),
+            ],
+        ),
+        make_message(
+            "claude-code:results",
+            Role::User,
+            2,
+            Some("claude-code:calling"),
+            ["bash", "code", "edit", "unnamed"].map(failed).to_vec(),
+        ),
+    ];
+    let off_path = make_message(
+        "claude-code:script",
+        Role::Assistant,
+        3,
+        Some("claude-code:calling"),
+        vec![call("script", Some("Bash"), ToolAction::Shell, true)],
+    );
+    let result = make_message(
+        "claude-code:delayed-result",
+        Role::User,
+        4,
+        Some("claude-code:results"),
+        vec![failed("delayed")],
+    );
+    let active = |time, leaf| event(id, "active_leaf", time, Some(leaf));
+    let assert_groups = |fixture: &WriterArchive, expected: Value| {
+        for query in [
+            "tool_calls where outcome:error | group by tool | count",
+            "tool_calls where outcome:error | group by tool | agg count()",
+        ] {
+            let actual = rows(fixture, query);
+            assert_eq!(actual.len(), expected.as_array().unwrap().len(), "{query}");
+            for group in expected.as_array().unwrap() {
+                assert!(actual.contains(group), "{query}: {actual:?}");
+            }
+        }
+    };
+    let projected = |fixture: &WriterArchive| {
+        fixture.rows("SELECT error_count, tool_error_counts FROM session")
+    };
+    let mut fixture = WriterArchive::new();
+    fixture.events = vec![active(2, "claude-code:results")];
+    fixture.write("late", before.clone());
+    assert_groups(
+        &fixture,
+        json!([{"tool":"Bash","count":2}, {"tool":"Edit","count":1}, {"tool":null,"count":1}]),
+    );
+    assert_eq!(
+        projected(&fixture),
+        [json!({"error_count":4,"tool_error_counts":"[[null,1],[\"Bash\",2],[\"Edit\",1]]"})]
+    );
+    fixture.write("late", vec![off_path.clone()]);
+    assert_eq!(
+        fixture.rows("SELECT on_active_path FROM message WHERE id='claude-code:script'"),
+        [json!({"on_active_path":0})]
+    );
+    assert_groups(
+        &fixture,
+        json!([{"tool":"Bash","count":1}, {"tool":"Edit","count":1}, {"tool":null,"count":1}]),
+    );
+    assert_eq!(
+        projected(&fixture),
+        [json!({"error_count":3,"tool_error_counts":"[[null,1],[\"Bash\",1],[\"Edit\",1]]"})]
+    );
+    assert_eq!(
+        rows(&fixture, "tool_calls where outcome:error | limit 2 | count"),
+        [json!({"count":2})]
+    );
+
+    fixture.restart();
+    fixture.events = vec![active(4, "claude-code:delayed-result")];
+    fixture.write("late", vec![result.clone()]);
+    let expected = json!([{"tool":"Bash","count":1},{"tool":"Edit","count":1},{"tool":"Read","count":1},{"tool":null,"count":1}]);
+    assert_groups(&fixture, expected.clone());
+    assert_eq!(
+        projected(&fixture),
+        [
+            json!({"error_count":4,"tool_error_counts":"[[null,1],[\"Bash\",1],[\"Edit\",1],[\"Read\",1]]"})
+        ]
+    );
+    let mut fresh = WriterArchive::new();
+    fresh.events = vec![
+        active(2, "claude-code:results"),
+        active(4, "claude-code:delayed-result"),
+    ];
+    fresh.write(
+        "late",
+        before.into_iter().chain([off_path, result]).collect(),
+    );
+    assert_groups(&fresh, expected);
+    assert_eq!(projected(&fresh), projected(&fixture));
 }
 
 #[test]
@@ -1022,19 +1249,19 @@ fn direct_and_projected_cwd_prefixes_match_path_components() {
         );
     }
 
-    use crate::{read::VisitFrom, selection::SelectionError};
+    use crate::{StoreError, read::VisitFrom};
     use std::ops::ControlFlow;
 
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     for query in [direct, projected] {
         let prepared = reader
-            .prepare_selection(&format!("{query} | fields id | sort by id"), &opts(&[]))
+            .prepare_query_selection(&format!("{query} | fields id | sort by id"), &opts(&[]))
             .unwrap();
         let mut first_position = None;
         let mut targets = Vec::new();
         reader
-            .visit_selection::<SelectionError>(&prepared, VisitFrom::First, None, |row| {
+            .visit_selection::<StoreError>(&prepared, VisitFrom::First, None, |row| {
                 targets.push(row.target.unwrap().to_string());
                 first_position = Some(row.position);
                 Ok(ControlFlow::Break(()))
@@ -1042,7 +1269,7 @@ fn direct_and_projected_cwd_prefixes_match_path_components() {
             .unwrap();
         assert_eq!(targets, ["session:claude-code:child"], "{query}");
         reader
-            .visit_selection::<SelectionError>(
+            .visit_selection::<StoreError>(
                 &prepared,
                 VisitFrom::After(first_position.as_ref().unwrap()),
                 None,
@@ -1090,36 +1317,31 @@ fn text_matches_read_the_input_alias_beside_order_row() {
 
 #[test]
 fn grouped_references_keep_metadata_not_row_targets() {
-    use crate::selection::{RowIdentity, SelectionError};
+    use crate::{StoreError, selection::RowIdentity};
     use std::ops::ControlFlow;
     let fixture = fixture();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     for text in ["sessions | group by id", "sessions | agg min(id)"] {
-        let prepared = reader.prepare_selection(text, &opts(&[])).unwrap();
+        let prepared = reader.prepare_query_selection(text, &opts(&[])).unwrap();
         assert_eq!(
             prepared.program().columns[0].reference,
             Some(ColumnReference::Session)
         );
         let mut seen = 0;
         reader
-            .visit_selection::<SelectionError>(
-                &prepared,
-                crate::read::VisitFrom::First,
-                None,
-                |row| {
-                    assert!(row.target.is_none(), "{text}");
-                    assert!(
-                        matches!(
-                            row.identity,
-                            Some(RowIdentity::Group { .. } | RowIdentity::Summary)
-                        ),
-                        "{text}"
-                    );
-                    seen += 1;
-                    Ok(ControlFlow::Continue(()))
-                },
-            )
+            .visit_selection::<StoreError>(&prepared, crate::read::VisitFrom::First, None, |row| {
+                assert!(row.target.is_none(), "{text}");
+                assert!(
+                    matches!(
+                        row.identity,
+                        Some(RowIdentity::Group { .. } | RowIdentity::Summary)
+                    ),
+                    "{text}"
+                );
+                seen += 1;
+                Ok(ControlFlow::Continue(()))
+            })
             .unwrap();
         assert!(seen > 0);
     }

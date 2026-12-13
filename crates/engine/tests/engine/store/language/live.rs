@@ -37,34 +37,40 @@ fn hooks(w: &mut WriterArchive, lines: &[(&str, &str, i64, Json)]) {
 /// Stores live event lines `(session, full kind, minutes after T0,
 /// data)` as one step of the hook spool.
 fn append_live_lines<K: AsRef<str>>(w: &mut WriterArchive, lines: &[(&str, K, i64, Json)]) {
-    let start = w.offset();
-    let events: Vec<Event> = lines
-        .iter()
-        .enumerate()
-        .map(|(i, (s, kind, min, data))| Event {
-            session: Some(sid(s)),
-            kind: kind.as_ref().to_owned(),
-            at: Timestamp::from_unix_ms(T0 + min * MIN),
-            at_quality: polylogue_model::TimeQuality::Intrinsic,
-            at_precision: Some(polylogue_model::Precision::Instant),
-            at_until: None,
-            after: None,
-            range: Some((start + i as u64, start + i as u64 + 1)),
-            data: data.clone(),
-        })
-        .collect();
-    let mut sessions: Vec<Session> = vec![];
-    for (s, ..) in lines {
-        if !sessions.iter().any(|x| x.id == sid(s)) {
-            sessions.push(Session::new(sid(s), SessionKind::Main));
-        }
-    }
-    let output = Output {
-        sessions,
-        events: events.into_iter().map(Into::into).collect(),
-        ..Output::default()
-    };
-    w.write_output("spool", "hook-spool", "/spool", output, lines.len() as u64);
+    w.append_output(
+        "spool",
+        "hook-spool",
+        "/spool",
+        lines.len() as u64,
+        |start| {
+            let events: Vec<Event> = lines
+                .iter()
+                .enumerate()
+                .map(|(i, (s, kind, min, data))| Event {
+                    session: Some(sid(s)),
+                    kind: kind.as_ref().to_owned(),
+                    at: Timestamp::from_unix_ms(T0 + min * MIN),
+                    at_quality: polylogue_model::TimeQuality::Intrinsic,
+                    at_precision: Some(polylogue_model::Precision::Instant),
+                    at_until: None,
+                    after: None,
+                    range: Some((start + i as u64, start + i as u64 + 1)),
+                    data: data.clone(),
+                })
+                .collect();
+            let mut sessions: Vec<Session> = vec![];
+            for (s, ..) in lines {
+                if !sessions.iter().any(|x| x.id == sid(s)) {
+                    sessions.push(Session::new(sid(s), SessionKind::Main));
+                }
+            }
+            Output {
+                sessions,
+                events: events.into_iter().map(Into::into).collect(),
+                ..Output::default()
+            }
+        },
+    );
 }
 
 /// A person's prompt in session `n` at `at` ms.

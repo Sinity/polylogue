@@ -31,13 +31,9 @@ fn a_late_reader_page_keeps_the_deadline_hint_and_next_command() {
         )
         .await;
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
-        let ids = body.split("--request-id ").skip(1)
-            .filter_map(|text| text.split_once(' ').map(|(id, _)| id.to_owned()))
-            .collect::<Vec<_>>();
-        let mut body = body;
-        for id in ids {
-            body = body.replace(&format!("--request-id {id}"), "--request-id REQUEST");
-        }
+        let (id, _) = body.split_once("Command: <code>polylogue --request-id ")
+            .expect("failed command with request identity").1.split_once(' ').unwrap();
+        uuid::Uuid::parse_str(id).expect("generated request ID");
         assert!(
             body.contains("<p>the read deadline was exceeded</p>"),
             "{body}"
@@ -46,15 +42,18 @@ fn a_late_reader_page_keeps_the_deadline_hint_and_next_command() {
             body.contains("<p>rerun with `--deadline none`, or narrow to one session</p>"),
             "{body}"
         );
+        let link = body.split_once("\">complete without a deadline</a>").unwrap().0
+            .rsplit_once("href=\"").unwrap().1;
+        assert!(link.split("&amp;").any(|arg| arg == format!("request_id={id}")), "{link}");
         // The rerun is a link to follow, with the line to type beside it.
         assert!(
-            body.contains(
-                "\">complete without a deadline</a> <code>polylogue --deadline none -- sessions</code>"
-            ),
+            body.contains(&format!(
+                "\">complete without a deadline</a> <code>polylogue --request-id {id} --deadline none -- sessions</code>"
+            )),
             "{body}"
         );
         assert!(
-            body.contains("Command: <code>polylogue -- sessions</code>"),
+            body.contains(&format!("Command: <code>polylogue --request-id {id} -- sessions</code>")),
             "{body}"
         );
     });
@@ -112,7 +111,8 @@ fn partial_pages_show_all_missing_reasons_notes_and_next_calls() {
         crate::web::pages::search(
             "sessions",
             &answer.value().unwrap()["reply"],
-            &Default::default(),
+            None,
+            false,
             "",
             "polylogue sessions",
         )
@@ -134,31 +134,48 @@ fn partial_pages_show_all_missing_reasons_notes_and_next_calls() {
 
 #[test]
 fn listings_and_read_pages_name_an_unparsed_file() {
+    use polylogue_store::fault::{self, Action};
+    use std::time::{Duration, Instant};
+
     let r = reader();
-    let bytes = polylogue_testkit::claude_user("pending", "s-pending", "not parsed yet");
-    for (origin, path) in [
-        ("synthetic-unregistered", "/home/op/unknown.jsonl"),
-        ("claude-code", "/home/op/pending.jsonl"),
-    ] {
-        let mut batch =
-            polylogue_store::fixture::writer::step(origin, origin, path, Default::default(), 0, 0);
-        batch.length = bytes.len() as u64;
-        batch.parse.clear();
-        let prepared = r.w.daemon.archive.prepare_bytes(bytes.as_bytes()).unwrap();
-        r.w.daemon.writer().store_bytes(prepared, batch).unwrap();
-    }
-    // Measure coverage for the fixture inputs before checking its rendered reasons.
-    r.w.daemon
-        .reads
-        .reader()
-        .unwrap()
-        .file_counts(&polylogue_engine::parser_contracts())
-        .unwrap();
-    // The status snapshot follows commits within its refresh gap
-    // (docs/operations.md#status); read it now, as the scope worker would.
     let d = &r.w.daemon;
-    d.status_snapshot
-        .refresh(d, &d.reads.reader().unwrap(), d.writer().commits_made());
+    // Let capture commit and keep that input unparsed for every route.
+    // A running parser could otherwise advance past the measured census.
+    fault::clear();
+    fault::arm("parse", "pending.jsonl", Action::Hold, 0, 1);
+    let release = fault::ReleaseOnDrop;
+    let origin = "synthetic-unregistered";
+    let mut batch = polylogue_store::fixture::writer::step(
+        origin,
+        origin,
+        "/home/op/unknown.jsonl",
+        Default::default(),
+        0,
+        0,
+    );
+    let unknown = b"unknown format\n";
+    batch.length = unknown.len() as u64;
+    batch.parse.clear();
+    let prepared = d.archive.prepare_bytes(unknown.as_slice()).unwrap();
+    d.writer().store_bytes(prepared, batch).unwrap();
+    let path = r.w.dir.path().join("pending.jsonl");
+    std::fs::write(
+        &path,
+        polylogue_testkit::claude_user("pending", "s-pending", "not parsed yet"),
+    )
+    .unwrap();
+    std::fs::rename(path, r.w.home.join(".claude/projects/-p/pending.jsonl")).unwrap();
+    fault::wait_held();
+
+    // Wait for the status worker's own publication, including the unknown
+    // origin. A second refresh here could race an older in-flight sample.
+    let commits = d.writer().commits_made();
+    let until = Instant::now() + Duration::from_secs(30);
+    let mut seen = d.status.changes();
+    while d.status_snapshot.due_at(commits).is_some() {
+        assert!(Instant::now() < until, "status did not cover capture");
+        seen = d.status.wait_past(seen, until, None);
+    }
     rt().block_on(async {
         for path in [
             "/search?q=sessions",
@@ -194,6 +211,9 @@ fn listings_and_read_pages_name_an_unparsed_file() {
             );
         }
     });
+    drop(release);
+    drop(r);
+    fault::clear();
 }
 
 #[test]
@@ -250,7 +270,8 @@ fn failure_pages_show_the_suggested_shorter_period() {
                 .to_vec(),
         )
         .unwrap();
-        assert_copy_command(&body, "polylogue -- sessions");
+        assert!(body.contains("data-copy-forms="), "{body}");
+        assert!(body.contains(r#"<code id="page-command">polylogue -- sessions</code>"#), "{body}");
         assert!(body.contains("<p><code>deadline_exceeded</code></p>"));
         assert!(body.contains("<p>restrict the query to a shorter time range or one session</p>"));
         assert!(body.contains("<p>Try <a href=\"/search?q=sessions%20since%3A7d\"><code>sessions since:7d</code></a></p>"));

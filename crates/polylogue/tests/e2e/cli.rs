@@ -2,6 +2,7 @@
 //! home directory, driven through the CLI.
 
 #[cfg(target_os = "linux")]
+use polylogue_testkit::read::Items;
 use std::io::Write;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -113,6 +114,16 @@ fn read_failure(answer: command_surface::Answer<serde_json::Value>) -> command_s
     assert_eq!(steps.len(), 1, "{answer:?}");
     assert_eq!(steps[0]["outcome"]["status"], "failed", "{answer:?}");
     serde_json::from_value(steps[0]["outcome"]["error"].clone()).unwrap()
+}
+
+fn read_text(items: &[polylogue_model::read::ReadItem]) -> String {
+    items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            polylogue_model::read::ItemKind::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn followed_page(
@@ -626,13 +637,13 @@ fn status_list_read_and_import_through_the_daemon_then_not_running() {
 
     let out = cli(&env, &["--json", "session:claude-code:exported", "read"]);
     let read: polylogue_model::read::ReadPage = read_page(json(&out));
-    let mut imported_items = read_current::Items::default();
-    imported_items.push(&read);
+    let mut imported_items = Items::default();
+    imported_items.extend(&read.document.items);
     assert!(
         read.document.footer.next.is_none(),
         "single short imported message must fit its root"
     );
-    assert_eq!(imported_items.text(), "from an import");
+    assert_eq!(read_text(&imported_items.finish()), "from an import");
 
     let out = cli(&env, &["session:claude-code:live", "read"]);
     assert!(String::from_utf8_lossy(&out.stdout).contains("from a live file"));
@@ -690,9 +701,9 @@ fn named_session_tail_attributes_work_in_the_daemon_read_record() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let mut items = read_current::Items::default();
-    items.push(&read_page(json(&out)));
-    assert_eq!(items.text(), "a synthetic prompt");
+    let mut items = Items::default();
+    items.extend(&read_page(json(&out)).document.items);
+    assert_eq!(read_text(&items.finish()), "a synthetic prompt");
 
     let status = json(&cli(&env, &["--json", "status", "--log"]));
     let prefix = format!("read rows ({id}) answered in ");
@@ -733,7 +744,11 @@ fn named_session_tail_attributes_work_in_the_daemon_read_record() {
 
 #[test]
 fn ai_studio_drive_prompt_and_title_read_identically_after_a_rebuild_from_stored_bytes() {
-    use polylogue_model::read::{ItemKind, ReadHeader, ReadItem, ValueState};
+    use polylogue_model::Reference;
+    use polylogue_model::bundle::SelectionProof;
+    use polylogue_model::read::{ItemKind, ReadHeader, ReadItem, SelectionKey, ValueState};
+
+    const ADDRESS: &str = "session:ai-studio:drive-id";
 
     fn reading(env: &crate::Fixture) -> (ReadHeader, Vec<ReadItem>) {
         // The system instruction is a harness message, which a default read
@@ -750,16 +765,21 @@ fn ai_studio_drive_prompt_and_title_read_identically_after_a_rebuild_from_stored
         );
         assert!(out.status.success(), "{out:?}");
         let mut page = read_page(json(&out));
-        let mut items = read_current::Items::default();
+        let mut items = Items::default();
         let mut header = None;
         let mut continuations = std::collections::BTreeSet::new();
         loop {
+            assert_eq!(
+                page.snapshot.selection,
+                SelectionKey::address(&Reference::parse(ADDRESS).unwrap()).unwrap()
+            );
+            assert!(page.snapshot.execution.is_none());
             if let Some(expected) = &header {
                 assert_eq!(&page.document.header, expected);
             } else {
                 header = Some(page.document.header.clone());
             }
-            items.push(&page);
+            items.extend(&page.document.items);
             let Some(next) = page.document.footer.next else {
                 break;
             };
@@ -769,7 +789,7 @@ fn ai_studio_drive_prompt_and_title_read_identically_after_a_rebuild_from_stored
             );
             page = followed_page(env, &next);
         }
-        (header.unwrap(), items.into_values())
+        (header.unwrap(), items.finish())
     }
 
     fn messages(env: &crate::Fixture, destination: &Path) -> Vec<polylogue_model::Message> {
@@ -795,6 +815,12 @@ fn ai_studio_drive_prompt_and_title_read_identically_after_a_rebuild_from_stored
             panic!("bundle must start with its manifest");
         };
         manifest.validate().unwrap();
+        assert_eq!(manifest.selector, ADDRESS);
+        assert!(manifest.execution.is_none());
+        assert!(
+            matches!(manifest.selection, SelectionProof::Fixed { references, .. }
+            if references == [Reference::parse(ADDRESS).unwrap()])
+        );
         records
             .filter_map(|record| match record {
                 polylogue_model::bundle::Record::Message(row) => Some(row.message),
@@ -893,6 +919,30 @@ fn ai_studio_drive_prompt_and_title_read_identically_after_a_rebuild_from_stored
     );
     assert!(!prompt.exists() && !listing.exists());
     drop(daemon);
+
+    let restored = polylogue_testkit::ClaudeHome::new();
+    let restored_config = restored.dir.path().join("config");
+    let restored_env = crate::Fixture::new(&restored.root, &restored.home, &restored_config);
+    let _restored_daemon = start_daemon(&restored_env);
+    let imported = cli(
+        &restored_env,
+        &[
+            "--deadline",
+            "none",
+            "--json",
+            "import",
+            w.dir.path().join("before-bundle").to_str().unwrap(),
+        ],
+    );
+    assert!(imported.status.success(), "{imported:?}");
+    wait_status(&restored_env, |s| {
+        s["store"]["messages"].as_u64() == Some(3)
+    });
+    assert_eq!(reading(&restored_env).0.title, before.0.title);
+    assert_eq!(
+        messages(&restored_env, &restored.dir.path().join("restored-bundle")),
+        before_messages
+    );
 }
 
 #[test]
@@ -964,8 +1014,6 @@ mod python;
 mod query_surfaces;
 
 mod daemon_states;
-
-mod surface_table;
 
 mod agent_guidance;
 
@@ -1158,7 +1206,7 @@ fn two_session_cli() -> (tempfile::TempDir, crate::Fixture, Daemon) {
 #[test]
 fn verb_alone_refused_off_terminal_with_lines() {
     let (_dir, env, _daemon) = two_session_cli();
-    let output = cli(&env, &["--json", "read"]);
+    let output = cli(&env, &["--json", "--request-id", "choose", "read"]);
     let answer: command_surface::Answer<serde_json::Value> =
         serde_json::from_slice(&output.stdout).unwrap();
     let failure = answer
@@ -1171,13 +1219,23 @@ fn verb_alone_refused_off_terminal_with_lines() {
     assert_eq!(
         candidates,
         [
+            "polylogue --request-id choose --json -- session:claude-code:s1 read",
+            "polylogue --request-id choose --json -- session:claude-code:s2 read",
             "polylogue SESSION read",
-            "polylogue latest read",
-            "polylogue session:claude-code:s1 read",
-            "polylogue session:claude-code:s2 read"
+            "polylogue latest read"
         ]
     );
-    let output = cli(&env, &["--json", "sessions | sort by id", "pick", "read"]);
+    let output = cli(
+        &env,
+        &[
+            "--json",
+            "--request-id",
+            "pick-row",
+            "sessions | sort by id",
+            "pick",
+            "read",
+        ],
+    );
     let answer: command_surface::Answer<serde_json::Value> =
         serde_json::from_slice(&output.stdout).unwrap();
     let failure = answer.failure().expect("a picker needs a terminal");
@@ -1185,9 +1243,16 @@ fn verb_alone_refused_off_terminal_with_lines() {
     assert_eq!(
         failure.candidates(),
         [
-            "polylogue session:claude-code:s1 read",
-            "polylogue session:claude-code:s2 read"
+            "polylogue --request-id pick-row --json -- session:claude-code:s1 read",
+            "polylogue --request-id pick-row --json -- session:claude-code:s2 read"
         ]
+    );
+    let proposed: Vec<_> = failure.candidates()[1].split_whitespace().skip(1).collect();
+    let read = cli(&env, &proposed);
+    assert!(read.status.success(), "{read:?}");
+    assert_eq!(
+        json(&read)["reply"]["resolved"]["first"][0],
+        "session:claude-code:s2"
     );
 }
 

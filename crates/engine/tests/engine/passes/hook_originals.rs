@@ -73,7 +73,7 @@ fn observations(home: &ClaudeHome, id: &str) -> Vec<polylogue_model::Json> {
 }
 
 fn exact_original(home: &ClaudeHome, original: &HookOriginal) -> Option<Vec<u8>> {
-    let blobs = Archive::at(&home.root).blobs().unwrap();
+    let blobs = polylogue_store::paths::HomePaths::of(&home.root).blobs();
     home.read(|reader| {
         reader
             .schema_input(&original.hash.to_string(), Some(1))?
@@ -112,10 +112,9 @@ fn round_trip(reverse: bool) -> BTreeMap<String, Vec<polylogue_model::Event>> {
         assert!(carrier_import.refused.is_empty(), "{carrier_import:?}");
         assert!(engine.run_until_idle().unwrap().errors.is_empty());
         let writer = engine.writer();
-        let bytes = writer.bytes();
         for body in &bodies {
-            bytes
-                .put(engine.archive.prepare_bytes(body.as_bytes()).unwrap())
+            writer
+                .store_blob(engine.archive.prepare_bytes(body.as_bytes()).unwrap())
                 .unwrap();
         }
 
@@ -255,7 +254,10 @@ fn round_trip(reverse: bool) -> BTreeMap<String, Vec<polylogue_model::Event>> {
         assert_eq!(event.data["repo_state"]["branch"], "topic");
     }
     assert_eq!(
-        home.count("SELECT count(*) AS n FROM event_other_parse WHERE kind='hook_pre_tool_use'"),
+        home.count(
+            "SELECT count(*) AS n FROM event_parse p WHERE p.kind='hook_pre_tool_use'
+             AND NOT EXISTS (SELECT 1 FROM event e WHERE e.statement_pk=p.pk)"
+        ),
         2
     );
     assert_eq!(home.count("SELECT sum(p.unreadable) AS n FROM parse_state p JOIN input_key k ON k.pk=p.input_pk WHERE k.origin='hook-spool'"), 2);
@@ -293,8 +295,7 @@ fn historical_hook_originals_without_invocation_id_have_distinct_statements() {
         .unwrap();
     let writer = engine.writer();
     writer
-        .bytes()
-        .put(engine.archive.prepare_bytes(old.as_bytes()).unwrap())
+        .store_blob(engine.archive.prepare_bytes(old.as_bytes()).unwrap())
         .unwrap();
     writer
         .archive()
@@ -411,8 +412,7 @@ fn historical_hook_compaction_preserves_occurrences_and_unreplaced_carrier_recor
         let writer = engine.writer();
         for body in [&original_a, &original_b] {
             writer
-                .bytes()
-                .put(engine.archive.prepare_bytes(body.as_bytes()).unwrap())
+                .store_blob(engine.archive.prepare_bytes(body.as_bytes()).unwrap())
                 .unwrap();
         }
         let sender = writer.archive();
@@ -490,7 +490,8 @@ fn historical_hook_compaction_preserves_occurrences_and_unreplaced_carrier_recor
         );
         assert_eq!(
             home.count(
-                "SELECT count(*) AS n FROM event_other_parse WHERE kind='hook_post_tool_use'"
+                "SELECT count(*) AS n FROM event_parse p WHERE p.kind='hook_post_tool_use'
+                 AND NOT EXISTS (SELECT 1 FROM event e WHERE e.statement_pk=p.pk)"
             ),
             1
         );

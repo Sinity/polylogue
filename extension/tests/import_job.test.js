@@ -11,35 +11,33 @@ import { fakeChrome, json } from "./support/fake_chrome.js";
 function setup({
   job, held, listing = null, conversation = null, acceptReport = () => true,
   database = new IDBFactory(), files = [], fetchFile = () => ({ status: 404 }), archived = new Map(),
-  scheduler,
+  scheduler, binding = { kind: "unbound" }, generation = "new-claim",
 }) {
   const reports = [];
   const problems = [];
   const stored = [];
   const operations = {
-    "internal import claim": () => ({ json: { job } }),
+    "internal import claim": () => ({ json: { job: { listed: 0, captured: 0, unchanged: 0, failed: 0, ...job }, claim: { generation, binding } } }),
     "internal import report": (body) => {
       const report = { by: body.by, ...body.report };
       reports.push(report);
-      return report.by === job.claimed_by && acceptReport(report) ? { json: { job: { ...job, status: report.kind } } } : { status: 409, json: { error: "not_the_claimant" } };
+      return report.by === job.claimed_by && report.generation === generation && acceptReport(report) ? { json: { job: { ...job, status: report.kind } } } : { status: 409, json: { error: "not_the_claimant" } };
     },
     "spooled": ({ ids }) => ({ json: { spooled: ids.map((id) => held[id]?.spooled === true) } }),
     "internal conversations": (body) => {
       const { ids } = body;
       return { json: { daemon: "running", conversations: ids.map((id) => ({ id, ...(held[id] || { messages: null }) })) } };
     },
-    "internal capture-files": ({ capture }) => ({ json: {
-      conversation: { provider: "chatgpt", id: JSON.parse(capture).session.provider_session_id }, files,
+    inspect: ({ receipt }) => ({ json: {
+      conversation: { provider: receipt.provider, id: receipt.conversation }, scope: binding.scope ?? (files.length ? "example" : null),
+      files: files.map((file) => ({ ...file, slot: { field: file.id } })),
     } }),
-    "internal stored-files": () => ({ json: { files: [...archived.values()] } }),
-    "capture": (body) => {
-      const capture = json(body);
-      stored.push(capture);
-      for (const item of capture.session.attachments) {
-        if (!item.content_base64) continue;
-        const id = item.provider_attachment_id;
-        archived.set(id, { id, blob: "ab".repeat(32), size: Buffer.from(item.content_base64, "base64").length });
-      }
+    file: ({ result, bytes }) => {
+      archived.set(result.slot.field, { bytes, refusal: result.refusal });
+      return { json: {} };
+    },
+    capture: (body) => {
+      stored.push(json(body));
       return { json: { new: true } };
     },
   };
@@ -59,20 +57,21 @@ function setup({
         return { status: 200, info: { conversations: [{ id: "spooled", updated_at: "2026-01-07T00:00:00Z" }], next: null, done: true, newest_first: true } };
       }
       if (request.type === "conversation") {
-        if (conversation) return conversation(request.id);
-        return { status: 200, info: { id: request.id, url: `https://chatgpt.com/c/${request.id}` }, body: new Blob([JSON.stringify({ conversation_id: request.id })]) };
+        if (conversation) return conversation(request.id, request.scope);
+        return { status: 200, info: { id: request.id, scope: files.length ? "example" : null, url: `https://chatgpt.com/c/${request.id}` }, body: new Blob([JSON.stringify({ conversation_id: request.id })]) };
       }
-      if (request.type === "file") return fetchFile(request.file.id);
+      if (request.type === "file") return { ...await fetchFile(request.file.id), info: { scope: "example" } };
       return { status: 400 };
     },
   };
   const chrome = fakeChrome({ operations, pages, tabs: [{ id: 7, url: "https://chatgpt.com/" }] });
   const host = new Host(chrome.runtime);
-  const capturer = new Capturer({ chrome, host, outbox: new Outbox(database), seen: chrome.storage.session, scheduler });
+  const capturer = new Capturer({ chrome, host, instance: async () => job.claimed_by, outbox: new Outbox(database), seen: chrome.storage.session, scheduler });
   const importJob = new ImportJob({ chrome, host, capturer, indexedDB: database, instance: async () => job.claimed_by, log: (text) => problems.push(text), sleep: async () => {} });
   return { importJob, reports, stored, lists, chrome, capturer, problems, database, archived };
 }
 
+const local = { kind: "local", by: "ext-1" };
 const HELD = {
   "old-same": { messages: 3, last_captured_at: Date.parse("2026-01-03T00:00:00Z") },
   changed: { messages: 3, last_captured_at: Date.parse("2026-01-04T00:00:00Z") },
@@ -80,8 +79,8 @@ const HELD = {
 };
 
 describe("an import job held by Polylogue", () => {
-  it("captures what the archive lacks or holds an older copy of, and reports its position and totals", async () => {
-    const job = { id: "j1", provider: "chatgpt", claimed_by: "ext-1", position: null, listed: 0, captured: 0, unchanged: 0, failed: 0 };
+  it("captures what the archive lacks or holds an older copy of, and reports totals without its traversal", async () => {
+    const job = { id: "j1", provider: "chatgpt", claimed_by: "ext-1", listed: 0, captured: 0, unchanged: 0, failed: 0 };
     const { importJob, reports, stored, lists } = setup({ job, held: HELD });
     await importJob.step();
     expect(lists).toEqual([null, "0:3"]);
@@ -89,12 +88,12 @@ describe("an import job held by Polylogue", () => {
     // browser has not captured it before, so it is stored.
     expect(stored.map((c) => c.session.provider_session_id)).toEqual(["changed", "new", "spooled"]);
     expect(stored[0].provenance.reason).toBe("import_job");
-    expect(reports.some((r) => r.kind === "progress" && r.position === "0:3")).toBe(true);
+    expect(reports.every((r) => !("position" in r))).toBe(true);
     expect(reports.at(-1).counts).toEqual({ listed: 4, captured: 3, unchanged: 1, failed: 0 });
   });
 
   it("stops at the provider's wait and at conversations older than the job's date", async () => {
-    const job = { id: "j1", provider: "chatgpt", claimed_by: "ext-1", position: null, since: "2026-01-04T00:00:00Z", listed: 0, captured: 0, unchanged: 0, failed: 0 };
+    const job = { id: "j1", provider: "chatgpt", claimed_by: "ext-1", since: "2026-01-04T00:00:00Z", listed: 0, captured: 0, unchanged: 0, failed: 0 };
     const { importJob, reports, stored, lists } = setup({ job, held: HELD });
     await importJob.step();
     // The first page reaches past the date, so the list ends there.
@@ -121,19 +120,19 @@ describe("an import job held by Polylogue", () => {
   });
 
   it.each([401, 403])("a_sign_in_refusal_pauses_the_import_and_raises_a_notice (%i), and a resume continues from the saved position", async (status) => {
-    const job = { id: "j1", provider: "chatgpt", claimed_by: "ext-1", position: null, listed: 0, captured: 0, unchanged: 0, failed: 0 };
+    const job = { id: "j1", provider: "chatgpt", claimed_by: "ext-1", listed: 0, captured: 0, unchanged: 0, failed: 0 };
     const refusing = setup({ job, held: HELD, listing: (position) => (position === "0:3"
       ? { status, error: "signed_out" }
       : { status: 200, info: { conversations: [{ id: "new", updated_at: "2026-01-06T00:00:00Z" }], next: "0:3", done: false, newest_first: true } }) });
     await refusing.importJob.step();
     expect(refusing.lists).toEqual([null, "0:3"]);
     const paused = refusing.reports.at(-1);
-    expect(paused).toMatchObject({ kind: "paused", position: "0:3", counts: { listed: 1, captured: 0, unchanged: 0, failed: 0 } });
+    expect(paused).toMatchObject({ kind: "paused", counts: { listed: 1, captured: 0, unchanged: 0, failed: 0 } });
     expect(paused.detail).toBe("Sign in to chatgpt in this browser, then run `polylogue import chatgpt` to resume.");
     expect(refusing.problems).toEqual([`Import of chatgpt paused: ${paused.detail}`]);
 
-    // Starting the import again hands the job back with its saved position.
-    const resumed = setup({ job, held: HELD, database: refusing.database });
+    // Starting the import again uses the checkpoint in this browser.
+    const resumed = setup({ job, held: HELD, database: refusing.database, binding: local });
     await resumed.importJob.step();
     expect(resumed.lists).toEqual(["0:3"]);
     expect(resumed.stored.map((c) => c.session.provider_session_id)).toEqual(["new", "spooled"]);
@@ -142,7 +141,7 @@ describe("an import job held by Polylogue", () => {
 });
 
 it("a_provider_edit_after_spooling_is_captured", async () => {
-  const job = { id: "j1", provider: "chatgpt", claimed_by: "ext-1", position: null, listed: 0, captured: 0, unchanged: 0, failed: 0 };
+  const job = { id: "j1", provider: "chatgpt", claimed_by: "ext-1", listed: 0, captured: 0, unchanged: 0, failed: 0 };
   let text = "first";
   const { importJob, capturer, stored, reports } = setup({ job, held: { a: { spooled: true }, b: { spooled: true } },
     listing: () => ({ status: 200, info: { conversations: [
@@ -163,7 +162,7 @@ it("a_provider_edit_after_spooling_is_captured", async () => {
 });
 
 it("imports a native ChatGPT title change that advances the provider's update time", async () => {
-  const job = { id: "j1", provider: "chatgpt", claimed_by: "ext-1", position: null, listed: 0, captured: 0, unchanged: 0, failed: 0 };
+  const job = { id: "j1", provider: "chatgpt", claimed_by: "ext-1", listed: 0, captured: 0, unchanged: 0, failed: 0 };
   const held = { c1: { messages: 1, last_captured_at: Date.parse("2026-01-02T00:00:00Z") } };
   let title = "First title";
   const { importJob, capturer, stored, reports } = setup({ job, held,
@@ -185,7 +184,7 @@ it("imports a native ChatGPT title change that advances the provider's update ti
 });
 
 it("resumes a current conversation whose attachment bytes are still downloading", async () => {
-  const job = { id: "j1", provider: "chatgpt", claimed_by: "ext-1", position: null, listed: 0, captured: 0, unchanged: 0, failed: 0 };
+  const job = { id: "j1", provider: "chatgpt", claimed_by: "ext-1", listed: 0, captured: 0, unchanged: 0, failed: 0 };
   const { importJob, stored } = setup({ job, held: { ...HELD,
     "old-same": { ...HELD["old-same"], downloading: true },
   } });
@@ -194,7 +193,7 @@ it("resumes a current conversation whose attachment bytes are still downloading"
 });
 
 it("continues the other ChatGPT partitions after a date cutoff in each partition", async () => {
-  const job = { id: "j1", provider: "chatgpt", claimed_by: "ext-1", position: null, since: "2026-01-04", listed: 0, captured: 0, unchanged: 0, failed: 0 };
+  const job = { id: "j1", provider: "chatgpt", claimed_by: "ext-1", since: "2026-01-04", listed: 0, captured: 0, unchanged: 0, failed: 0 };
   const { importJob, lists, stored, reports } = setup({ job, held: {}, listing: (position) => {
     const partition = Number((position || "0:0").split(":")[0]);
     return { status: 200, info: { conversations: [
@@ -209,7 +208,7 @@ it("continues the other ChatGPT partitions after a date cutoff in each partition
 });
 
 it("observes cancellation within an unchanged page", async () => {
-  const job = { id: "j1", provider: "chatgpt", claimed_by: "ext-1", position: null, listed: 0, captured: 0, unchanged: 0, failed: 0 };
+  const job = { id: "j1", provider: "chatgpt", claimed_by: "ext-1", listed: 0, captured: 0, unchanged: 0, failed: 0 };
   const conversations = Array.from({ length: 30 }, (_, i) => ({ id: String(i), updated_at: "2026-01-02T00:00:00Z" }));
   let reportsSeen = 0;
   const { importJob, reports } = setup({ job, held: Object.fromEntries(conversations.map((c) => [c.id, HELD["old-same"]])),
@@ -222,7 +221,7 @@ it("observes cancellation within an unchanged page", async () => {
 });
 
 it("a_resumed_import_counts_each_conversation_once", async () => {
-  const job = { id: "j1", provider: "chatgpt", claimed_by: "ext-1", position: "0:100", listed: 100, captured: 4, unchanged: 96, failed: 0 };
+  const job = { id: "j1", provider: "chatgpt", claimed_by: "ext-1", listed: 100, captured: 4, unchanged: 96, failed: 0 };
   const conversations = Array.from({ length: 25 }, (_, i) => ({ id: String(i), updated_at: "2026-01-02T00:00:00Z" }));
   const held = Object.fromEntries(conversations.map((c) => [c.id, HELD["old-same"]]));
   held["15"] = { messages: null };
@@ -231,9 +230,9 @@ it("a_resumed_import_counts_each_conversation_once", async () => {
   await first.importJob.step();
   const paused = first.reports.at(-1);
   expect(paused).toMatchObject({ kind: "paused", counts: { listed: 25, captured: 0, unchanged: 15, failed: 0 } });
-  const second = setup({ job, held, listing, database: first.database });
+  const second = setup({ job, held, listing, database: first.database, binding: local });
   await second.importJob.step();
-  expect(second.lists).toEqual([]);
+  expect(second.lists).toEqual([null]);
   expect(second.stored.map((c) => c.session.provider_session_id)).toEqual(["15"]);
   expect(second.reports.at(-1)).toMatchObject({ kind: "finished", counts: { listed: 25, captured: 1, unchanged: 24, failed: 0 } });
 });
@@ -267,7 +266,7 @@ it("recovers the conversation that moves before the offset and counts repeated I
     position ? { status: 401 } : pages.shift() });
   await first.importJob.step();
   expect(first.reports.at(-1).kind).toBe("paused");
-  const resumed = setup({ job, held: {}, database: first.database, listing: () => pages.shift() });
+  const resumed = setup({ job, held: {}, database: first.database, binding: local, listing: () => pages.shift() });
   await resumed.importJob.step();
   expect(first.lists).toEqual([null, "0:2"]);
   expect(resumed.lists).toEqual(["0:2", null, "0:2", null, "0:2"]);
@@ -297,9 +296,9 @@ it("persists the deferred identity and retries it after other conversations", as
   await first.importJob.step();
   expect(first.stored).toEqual([]);
   expect(first.reports.at(-1).kind).toBe("progress");
-  const resumed = setup({ job, held: {}, database: first.database });
+  const resumed = setup({ job, held: {}, database: first.database, binding: local });
   await resumed.importJob.step();
-  expect(resumed.lists).toEqual([]);
+  expect(resumed.lists).toEqual([null]);
   expect(resumed.stored.map((capture) => capture.session.provider_session_id)).toEqual(["later", "slow"]);
   expect(resumed.reports.at(-1)).toMatchObject({
     kind: "finished", counts: { listed: 2, captured: 2, unchanged: 0, failed: 0 },
@@ -334,20 +333,18 @@ it("settles its own attachments, keeps the obtained bytes at sign-out and retrie
   release({ status: 403, error: "signed_out" });
   await running;
   expect(first.reports.at(-1).kind).toBe("paused");
-  expect(first.stored.at(-1).session.attachments.map((item) => [item.provider_attachment_id, Boolean(item.content_base64)]))
-    .toEqual([["first", true], ["second", false]]);
+  expect([...first.archived.keys()]).toEqual(["first"]);
+  expect(first.archived.get("first").bytes.toString()).toBe("bytes");
   const requested = [];
   const resumed = setup({
-    job, files, database: first.database, archived: first.archived,
+    job, files, database: first.database, binding: local, archived: first.archived,
     held: { c1: { messages: 1, last_captured_at: Date.parse("2026-01-03"), files_missing: true } },
     fetchFile(id) { requested.push(id); return fileResponse(); },
   });
   await resumed.importJob.step();
   expect(requested).toEqual(["second"]);
-  expect(resumed.stored.at(-1).session.attachments).toEqual([
-    expect.objectContaining({ provider_attachment_id: "first", blob: "ab".repeat(32) }),
-    expect.objectContaining({ provider_attachment_id: "second", content_base64: "Ynl0ZXM=" }),
-  ]);
+  expect(resumed.stored).toEqual([]);
+  expect(resumed.archived.get("second").bytes.toString()).toBe("bytes");
   expect(resumed.reports.at(-1)).toMatchObject({
     kind: "finished", counts: { listed: 1, captured: 1, unchanged: 0, failed: 0 },
   });
@@ -388,8 +385,87 @@ it("a conversation with a terminally unavailable file leaves a visible incomplet
     return id === "first" ? fileResponse() : { status: 404, error: "expired" };
   } });
   await run.importJob.step();
-  expect(run.stored.at(-1).session.attachments[1].not_fetched).toBe("expired");
+  expect(run.archived.get("second").refusal).toBe("expired");
   expect(run.reports.at(-1)).toMatchObject({
     kind: "incomplete", counts: { listed: 1, captured: 0, unchanged: 0, failed: 1 },
   });
+});
+
+
+it("verifies the accepted scope before fetching on a replacement profile and counts a fresh census", async () => {
+  const binding = { kind: "provider", scope: "workspace-a" };
+  const calls = [];
+  const run = setup({
+    job: { ...job, claimed_by: "replacement", listed: 14, captured: 8 }, held: {}, binding,
+    listing: () => ({ status: 200, info: { scope: "workspace-a", conversations: [{ id: "a" }], done: true } }),
+    acceptReport: (report) => { calls.push(report.kind); return true; },
+    conversation: (id, scope) => {
+      calls.push([id, scope]);
+      return { status: 200, info: { id, scope }, body: new Blob([JSON.stringify({ conversation_id: id })]) };
+    },
+  });
+  await run.importJob.step();
+  expect(calls.indexOf("verified")).toBeGreaterThanOrEqual(0);
+  expect(calls.indexOf("verified")).toBeLessThan(calls.findIndex(Array.isArray));
+  expect(calls).toContainEqual(["a", "workspace-a"]);
+  expect(run.reports.at(-1)).toMatchObject({
+    kind: "finished", generation: "new-claim", scope: "workspace-a",
+    counts: { listed: 1, captured: 1, unchanged: 0, failed: 0 },
+  });
+});
+
+it.each(["workspace-b", null])("refuses a replacement listing with scope %s after checkpoint loss", async (scope) => {
+  const fetches = [];
+  const run = setup({
+    job: { ...job, claimed_by: "replacement", listed: 4, captured: 2 }, held: {},
+    binding: { kind: "provider", scope: "workspace-a" },
+    listing: () => ({ status: 200, info: { scope, conversations: [{ id: "b" }], done: true } }),
+    conversation: (id) => fetches.push(id),
+  });
+  await run.importJob.step();
+  expect(fetches).toEqual([]);
+  expect(run.reports.at(-1)).toMatchObject({ kind: "paused", counts: { listed: 4, captured: 2 } });
+  expect(run.reports.some((report) => ["verified", "finished"].includes(report.kind))).toBe(false);
+});
+
+it("checks scope on restart even when all pending work could be skipped", async () => {
+  const first = setup({ job, held: {},
+    listing: () => ({ status: 200, info: { ...listingPage(["old-same"], null).info, scope: "a" } }),
+    conversation: () => ({ status: 403 }),
+  });
+  await first.importJob.step();
+  expect(first.reports.at(-1).kind).toBe("paused");
+  const next = setup({ job, held: HELD, database: first.database, binding: { kind: "provider", scope: "a" },
+    listing: () => ({ status: 200, info: { scope: "b", conversations: [], done: true } }),
+  });
+  await next.importJob.step();
+  expect(next.lists).toEqual([null]);
+  expect(next.reports.at(-1).kind).toBe("paused");
+});
+
+it("cannot transfer an unscoped traversal with its checkpoint to another profile", async () => {
+  const first = setup({ job, held: {}, listing: () => listingPage(["a"], null), conversation: () => ({ status: 403 }) });
+  await first.importJob.step();
+  expect(first.reports.at(-1).kind).toBe("paused");
+  const replacement = setup({ job: { ...job, claimed_by: "replacement" }, held: {}, database: first.database, binding: local });
+  await replacement.importJob.step();
+  expect(replacement.lists).toEqual([]);
+  expect(replacement.reports.at(-1).kind).toBe("incomplete");
+});
+
+it("cannot finish an unscoped job without its local traversal", async () => {
+  const run = setup({ job, held: {}, binding: local });
+  await run.importJob.step();
+  expect(run.lists).toEqual([]);
+  expect(run.reports.at(-1).kind).toBe("incomplete");
+});
+
+it("does not fetch a conversation if the first binding was not acknowledged", async () => {
+  const fetches = [];
+  const run = setup({ job, held: {}, acceptReport: (report) => report.kind !== "verified",
+    conversation: (id) => fetches.push(id),
+  });
+  await run.importJob.step();
+  expect(fetches).toEqual([]);
+  expect(run.reports.at(-1).kind).toBe("verified");
 });

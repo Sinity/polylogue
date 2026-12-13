@@ -1,7 +1,7 @@
 use super::run;
 use polylogue_model::{Block, Role, Session, SessionId, SessionKind, Usage};
+use polylogue_store::fixture::options::query_options;
 use polylogue_store::fixture::writer::{WriterArchive, message_in};
-use query_language::time::DaySetting;
 
 #[test]
 fn measures_on_a_fresh_reader_see_current_tags_without_a_preceding_query() {
@@ -30,33 +30,22 @@ fn measures_on_a_fresh_reader_see_current_tags_without_a_preceding_query() {
         );
     }
     f.note("hidden", None, None, "session:codex:hidden");
-    let day = DaySetting::new(jiff::tz::TimeZone::UTC, "00:00:00".parse().unwrap()).unwrap();
+    let options = query_options("2023-11-14T22:15:00Z", "UTC", 0, &["codex"]);
     let pool = f.reads().unwrap();
-
-    let reader = pool.reader().unwrap();
-    let usage = run(
-        &reader,
-        "usage",
-        None,
-        (None, None),
-        1_700_000_100_000,
-        &day,
-    )
-    .unwrap();
+    let read = |query| {
+        let reader = pool.reader().unwrap();
+        let selection = reader.prepare_query_selection(query, &options).unwrap();
+        reader
+            .with_selection(&selection, None, |program| {
+                run(&reader, program, Default::default())
+            })
+            .unwrap()
+            .data
+    };
+    let usage = read("sessions | measure usage");
     assert_eq!(usage["known_response_messages"], 2);
     assert_eq!(usage["hidden_sessions"], 1);
-    drop(reader);
-
-    let reader = pool.reader().unwrap();
-    let quota = run(
-        &reader,
-        "quota",
-        None,
-        (None, None),
-        1_700_000_100_000,
-        &day,
-    )
-    .unwrap();
+    let quota = read("sessions | measure quota");
     assert_eq!(quota["now"], 1_700_000_100_000_i64);
     assert!(quota["tools"].is_array(), "{quota}");
 }

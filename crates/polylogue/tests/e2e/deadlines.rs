@@ -166,8 +166,11 @@ fn read_stream() -> (Vec<u8>, polylogue_model::read::ReadDocument) {
     let begin = ReadHeader {
         options: Some(Box::new(ReadOptions::default())),
         snapshot: Some(Box::new(polylogue_model::bundle::ReadSnapshot {
-            query: format!("query:{}", "a".repeat(64)),
-            query_text: "sessions".into(),
+            selection: polylogue_model::bundle::SelectionProof::Query {
+                query: polylogue_model::BlobHash([170; 32]),
+            },
+            execution: None,
+            selector: "sessions".into(),
             ran_at: polylogue_model::Timestamp::from_unix_ms(1).unwrap(),
             read_position: polylogue_model::ReadPosition {
                 index_instance: "synthetic".into(),

@@ -27,6 +27,9 @@ pub struct KeyedRows {
     pub rows: String,
     /// The count of selected rows and of those without a similarity.
     pub count: String,
+    /// Unordered membership is sufficient until a window cuts the keys.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub members: Option<String>,
     /// Text-selection alternatives before row hydration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search: Option<TextSearch>,
@@ -115,9 +118,7 @@ pub enum PageColumns {
 }
 
 impl Statements {
-    /// The rows a relation over this answer reads in order. Only an
-    /// answer's own rows are read key first; a stage or combination reads
-    /// the derived statement its inner query was lowered to.
+    #[cfg(test)]
     pub(super) fn derived(&self) -> &DerivedRows {
         match self {
             Statements::Derived(rows) => rows,
@@ -149,12 +150,16 @@ impl Statements {
     pub fn members(&self, counts_near: bool) -> String {
         let near = if counts_near { "_near" } else { "1" };
         match self {
-            Statements::Keyed(keyed) => format!("SELECT _pk, _near FROM ({})", keyed.keys),
-            Statements::Derived(DerivedRows {
+            Statements::Keyed(KeyedRows {
+                members: Some(members),
+                ..
+            })
+            | Statements::Derived(DerivedRows {
                 members: Some(members),
                 ..
             }) => members.clone(),
-            Statements::Derived(DerivedRows { rows, .. }) => {
+            Statements::Keyed(KeyedRows { keys: rows, .. })
+            | Statements::Derived(DerivedRows { rows, .. }) => {
                 format!("SELECT _pk, {near} AS _near FROM ({rows})")
             }
         }
@@ -230,13 +235,8 @@ impl Statements {
     }
 }
 
-impl super::Program {
-    /// The same answer holding only the rows `window` cuts from its order:
-    /// `limit`, `first` and `offset` stages over rows read key first. The
-    /// keys statement selects just those rows, read as a page is (in index
-    /// order where the order has one), so the count, the members and every
-    /// later page agree on them. A relation's input is cut the same way.
-    pub(super) fn windowed(mut self, window: super::RowWindow) -> Self {
+impl super::Relation {
+    pub(super) fn cut(&mut self, window: super::RowWindow) {
         let cut = |source: &str, order: &[OrderKey]| {
             // The rows up to the window's end, then those after its start.
             let through = window
@@ -261,9 +261,10 @@ impl super::Program {
             ));
             rest
         };
-        match &mut self.statements {
-            Statements::Keyed(keyed) => {
+        match &mut self.rows {
+            super::RowSql::Keyed(keyed) => {
                 keyed.keys = cut(&keyed.keys, &self.order);
+                keyed.members = None;
                 // The cut holds the selection's rows from its offset on, so
                 // its count follows from the selection's, which ranks
                 // nothing; rows without a similarity, ordered after every
@@ -278,18 +279,15 @@ impl super::Program {
                      max(0, {end} - max({offset}, c - w)) FROM whole",
                     keyed.count
                 );
-                // The executor stops the search plans at the cut.
                 self.window = Some(window);
             }
-            // The selection's rows as later stages read them: still one
-            // statement over the unit's tables, so it is cut the same way.
-            Statements::Derived(derived) => {
-                derived.rows = cut(&derived.rows, &self.order);
-                derived.count = None;
-                derived.members = None;
+            super::RowSql::Derived(rows) => {
+                *rows = cut(rows, &self.order);
+                self.count = None;
+                self.members = None;
             }
+            super::RowSql::Step(_) => unreachable!("the native prefix is cut before stages"),
         }
-        self
     }
 }
 

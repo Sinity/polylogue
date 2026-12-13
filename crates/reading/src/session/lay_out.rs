@@ -5,13 +5,13 @@
 use super::compose::{ComposedSession, Runs};
 use super::entries::{PageEntry, ShownEntries};
 use super::still_wanted;
-use crate::records::SelectedRecord;
 use crate::{Error, ReadRequest, ReadServices};
 use crate::{layout_facts, output};
+use crate::{operation::Context, records::SelectedRecord};
 use polylogue_model::{SessionId, bundle::Record, read::*};
-use polylogue_store::Reader;
 use polylogue_store::items::ItemLookup;
 use polylogue_store::requests::{RecordedRequest, RequestAttribution, RequestMatch, ShapeEvidence};
+use polylogue_store::{Reader, assets::AttachmentExport};
 use std::collections::HashSet;
 
 /// The first page begins with what the reading leaves out: an inherited
@@ -365,6 +365,7 @@ fn card(
     child: &SessionId,
     call: Option<&IndexEntry>,
     view: View,
+    operation: &Context,
 ) -> Result<ReadItem, Error> {
     let reference = format!("session:{child}");
     let open = services.continuation(
@@ -376,6 +377,7 @@ fn card(
             },
         ),
         None,
+        operation,
         command_surface::Deadline::Default,
     )?;
     let kind = if link.kind == "spawn" {
@@ -443,14 +445,16 @@ fn item_key(item: &ReadItem) -> Option<EntryKey> {
 /// Page and stream layout share this cache; neither retains the reading's bodies.
 pub(super) struct PreparedRecord {
     key: EntryKey,
-    inherited: bool,
+    part: usize,
     record: Option<ReadRecord>,
+    attachments: Option<AttachmentExport>,
     items: std::collections::HashMap<EntryKey, Vec<ReadItem>>,
 }
 
 pub(super) struct LaidOut {
-    pub items: Vec<Vec<ReadItem>>,
-    pub records: Vec<(usize, ReadRecord)>,
+    pub items: Vec<ReadItem>,
+    pub has_payload: bool,
+    pub original: Option<(ReadRecord, Option<AttachmentExport>)>,
 }
 
 /// Lay out indexed entries in order through the same record projection. Streams
@@ -461,7 +465,7 @@ pub(super) fn lay_out(
     services: &impl ReadServices,
     composed: &ComposedSession,
     reading: &Runs,
-    page: &[PageEntry],
+    entry: &PageEntry,
     options: &ReadOptions,
     at: polylogue_model::Timestamp,
     cache: &mut Option<PreparedRecord>,
@@ -469,8 +473,9 @@ pub(super) fn lay_out(
     originals: bool,
 ) -> Result<LaidOut, Error> {
     let mut laid = LaidOut {
-        items: vec![Vec::new(); page.len()],
-        records: Vec::new(),
+        items: Vec::new(),
+        has_payload: false,
+        original: None,
     };
     // Pages receive the stored bytes in `decorate`. A raw stream also
     // carries the corresponding portable source records.
@@ -497,175 +502,170 @@ pub(super) fn lay_out(
     };
     let ready_attachment = |at: &crate::AttachmentPlace| services.attachment_call(reader, at);
     let mut footer = ReadFooter::default();
-    let mut captured = HashSet::new();
-    for (slot, entry) in page.iter().enumerate() {
-        still_wanted(reader)?;
-        let inherited = composed.parts[entry.part].inherited;
-        let key = match &entry.entry.key {
-            EntryKey::Message { message, .. } => EntryKey::header(message),
-            key => key.clone(),
+
+    still_wanted(reader)?;
+    let inherited = composed.parts[entry.part].inherited;
+    let key = match &entry.entry.key {
+        EntryKey::Message { message, .. } => EntryKey::header(message),
+        key => key.clone(),
+    };
+    if cache
+        .as_ref()
+        .is_none_or(|cached| cached.key != key || cached.part != entry.part)
+    {
+        let record = match &key {
+            EntryKey::Message { message, .. } => crate::records::message(reader, message, None)?,
+            EntryKey::Event { event } => {
+                Record::Event(reader.event_record(event)?.ok_or_else(|| {
+                    Error::stale_cursor(format!("event {event} is no longer in this session"))
+                })?)
+            }
         };
-        if cache
-            .as_ref()
-            .is_none_or(|cached| cached.key != key || cached.inherited != inherited)
-        {
-            let record = match &key {
-                EntryKey::Message { message, .. } => {
-                    crate::records::message(reader, message, None)?
-                }
-                EntryKey::Event { event } => {
-                    Record::Event(reader.event_record(event)?.ok_or_else(|| {
-                        Error::stale_cursor(format!("event {event} is no longer in this session"))
-                    })?)
-                }
+        let mut items: std::collections::HashMap<EntryKey, Vec<ReadItem>> = Default::default();
+        let mut attachments = None;
+        let record = if options.view == View::Raw {
+            let mut raw = ReadRecord::Original {
+                record: Box::new(record),
+                parts: Vec::new(),
             };
-            let mut items: std::collections::HashMap<EntryKey, Vec<ReadItem>> = Default::default();
-            let record = if options.view == View::Raw {
-                Some(ReadRecord::Original {
-                    record: Box::new(record),
-                    parts: Vec::new(),
-                })
-            } else {
-                project_layout(
-                    reader,
-                    record,
-                    LayoutFacts {
-                        inherited: inherited && matches!(&key, EntryKey::Message { .. }),
-                        ..Default::default()
-                    },
-                    options,
-                    at,
-                    &selected,
-                    bounded,
-                    &ready_attachment,
-                    &mut footer,
-                    &mut |item| {
-                        if let Some(key) = item_key(&item) {
-                            items.entry(key).or_default().push(item);
-                        }
-                    },
-                )?
-            };
-            *cache = Some(PreparedRecord {
-                key: key.clone(),
-                inherited,
+            attachments = output::attachments(reader, &mut raw)?;
+            Some(raw)
+        } else {
+            project_layout(
+                reader,
                 record,
-                items,
-            });
-        }
-        let cached = cache.as_ref().expect("the entry's source was prepared");
-        if originals
-            && captured.insert(key)
-            && let Some(record) = &cached.record
-        {
-            laid.records.push((slot, record.clone()));
-        }
-        if let Some(items) = cached.items.get(&entry.entry.key) {
-            laid.items[slot].extend(items.iter().cloned());
-        }
+                LayoutFacts {
+                    inherited: inherited && matches!(&key, EntryKey::Message { .. }),
+                    ..Default::default()
+                },
+                options,
+                at,
+                &selected,
+                bounded,
+                &ready_attachment,
+                originals.then_some(&mut attachments),
+                &mut footer,
+                &mut |item| {
+                    if let Some(key) = item_key(&item) {
+                        items.entry(key).or_default().push(item);
+                    }
+                },
+            )?
+        };
+        *cache = Some(PreparedRecord {
+            key,
+            part: entry.part,
+            record,
+            attachments,
+            items,
+        });
     }
+    let cached = cache.as_mut().expect("the entry's source was prepared");
+    if originals {
+        laid.original = cached
+            .record
+            .take()
+            .map(|record| (record, cached.attachments.take()));
+    }
+    laid.items = cached.items.remove(&entry.entry.key).unwrap_or_default();
+    laid.has_payload = !laid.items.is_empty();
     Ok(laid)
 }
 
 /// What a reading adds around laid-out entries: `continues` lines and
 /// cards from composition, turn dividers, the context meter on model
 /// headers, and for the raw view each record's stored bytes.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn decorate(
     services: &impl ReadServices,
     reader: &Reader<'_>,
     composed: &ComposedSession,
     shown: &ShownEntries,
-    page: &[PageEntry],
-    laid: &mut [Vec<ReadItem>],
+    entry: &PageEntry,
+    items: &mut Vec<ReadItem>,
     options: &ReadOptions,
+    operation: &Context,
 ) -> Result<(), Error> {
     let human_prompt = |entry: &IndexEntry| {
         entry.kind == EntryKind::Header
             && entry.written_by == polylogue_model::WrittenBy::Human
             && entry.prompt_kind == Some(polylogue_model::PromptKind::Prose)
     };
-    let mut placed = place_cards(services, reader, composed, shown, page, options)?;
-    for (offset, items) in laid.iter_mut().enumerate() {
-        let PageEntry {
-            part,
-            seq: at,
-            entry,
-        } = &page[offset];
-        let (part, at) = (*part, *at);
-        let mut before: Vec<ReadItem> =
-            composed.before.get(&entry.key).cloned().unwrap_or_default();
-        if options.turns() && human_prompt(entry) {
-            let (number, calls) = turn(reader, composed, part, at)?;
-            before.push(ReadItem {
-                source: Source::record(entry.key.reference()),
-                kind: ItemKind::Indicator {
-                    indicator: IndicatorKind::Turn,
-                    text: format!("turn {number} · {calls} calls"),
-                    expand: None,
-                },
-            });
-        }
-        if options.context_meter() && entry.written_by == polylogue_model::WrittenBy::Model {
-            let meter = context_meter(reader, composed, part, at, entry)?;
-            for item in items.iter_mut() {
-                if let ItemKind::MessageHeader { header } = &mut item.kind {
-                    header.context = Some(match meter {
-                        ContextMeter::Reported(tokens) => ValueState::known(tokens),
-                        ContextMeter::Estimated(tokens) => ValueState::Inferred { value: tokens },
-                        ContextMeter::Unknown => ValueState::Unknown {
-                            reason: Some("no usage recorded".into()),
-                        },
-                    });
-                }
-            }
-        }
-        if options.view == View::Raw {
-            let record = match &entry.key {
-                EntryKey::Message {
-                    message,
-                    block: None,
-                } => Some((
-                    polylogue_store::items::RecordTable::Message,
-                    message.to_string(),
-                )),
-                EntryKey::Event { event } => {
-                    Some((polylogue_store::items::RecordTable::Event, event.clone()))
-                }
-                _ => None,
-            };
-            if let Some((table, id)) = record {
-                let stored = reader.stored_record(table, &id)?.ok_or_else(|| {
-                    Error::not_yet_available(format!(
-                        "{} has no stored record",
-                        entry.key.reference()
-                    ))
-                })?;
-                let media_type = if stored.bytes.first() == Some(&b'{') {
-                    "application/json"
-                } else {
-                    "application/octet-stream"
-                };
-                items.push(ReadItem {
-                    source: Source::record(entry.key.reference()),
-                    kind: ItemKind::Raw {
-                        record: Box::new(RawRecord {
-                            reference: entry.key.reference(),
-                            input: stored.input,
-                            media_type: media_type.into(),
-                            bytes: stored.bytes,
-                            document_source: None,
-                        }),
+    let (ahead, after) = place_cards(services, reader, composed, shown, entry, options, operation)?;
+    let PageEntry {
+        part,
+        seq: at,
+        entry,
+    } = entry;
+    let (part, at) = (*part, *at);
+    let mut before: Vec<ReadItem> = composed.before.get(&entry.key).cloned().unwrap_or_default();
+    if options.turns() && human_prompt(entry) {
+        let (number, calls) = turn(reader, composed, part, at)?;
+        before.push(ReadItem {
+            source: Source::record(entry.key.reference()),
+            kind: ItemKind::Indicator {
+                indicator: IndicatorKind::Turn,
+                text: format!("turn {number} · {calls} calls"),
+                expand: None,
+            },
+        });
+    }
+    if options.context_meter() && entry.written_by == polylogue_model::WrittenBy::Model {
+        let meter = context_meter(reader, composed, part, at, entry)?;
+        for item in items.iter_mut() {
+            if let ItemKind::MessageHeader { header } = &mut item.kind {
+                header.context = Some(match meter {
+                    ContextMeter::Reported(tokens) => ValueState::known(tokens),
+                    ContextMeter::Estimated(tokens) => ValueState::Inferred { value: tokens },
+                    ContextMeter::Unknown => ValueState::Unknown {
+                        reason: Some("no usage recorded".into()),
                     },
                 });
             }
         }
-        let (ahead, after) = placed.remove(&offset).unwrap_or_default();
-        let mut joined = before;
-        joined.extend(ahead);
-        joined.append(items);
-        joined.extend(after);
-        *items = joined;
     }
+    if options.view == View::Raw {
+        let record = match &entry.key {
+            EntryKey::Message {
+                message,
+                block: None,
+            } => Some((
+                polylogue_store::items::RecordTable::Message,
+                message.to_string(),
+            )),
+            EntryKey::Event { event } => {
+                Some((polylogue_store::items::RecordTable::Event, event.clone()))
+            }
+            _ => None,
+        };
+        if let Some((table, id)) = record {
+            let stored = reader.stored_record(table, &id)?.ok_or_else(|| {
+                Error::not_yet_available(format!("{} has no stored record", entry.key.reference()))
+            })?;
+            let media_type = if stored.bytes.first() == Some(&b'{') {
+                "application/json"
+            } else {
+                "application/octet-stream"
+            };
+            items.push(ReadItem {
+                source: Source::record(entry.key.reference()),
+                kind: ItemKind::Raw {
+                    record: Box::new(RawRecord {
+                        reference: entry.key.reference(),
+                        input: stored.input,
+                        media_type: media_type.into(),
+                        bytes: stored.bytes,
+                        document_source: None,
+                    }),
+                },
+            });
+        }
+    }
+    let mut joined = before;
+    joined.extend(ahead);
+    joined.append(items);
+    joined.extend(after);
+    *items = joined;
     Ok(())
 }
 
@@ -807,30 +807,21 @@ fn context_meter(
     })
 }
 
-/// Per page slot, the cards placed before its entry and after it.
-type PlacedCards = std::collections::HashMap<usize, (Vec<ReadItem>, Vec<ReadItem>)>;
-
-/// Cards for each page slot, placed after the entry they follow when it is
-/// shown, or before the next shown entry when the reading hides that entry
-/// (a spawning call in the dialogue view), so a card is never lost. A card
-/// belongs to this page when that entry comes after the shown entry before
-/// the page and no later than the page's last entry.
+/// A card on a hidden spawning call travels before the next visible entry.
 fn place_cards(
     services: &impl ReadServices,
     reader: &Reader<'_>,
     composed: &ComposedSession,
     shown: &ShownEntries,
-    page: &[PageEntry],
+    entry: &PageEntry,
     options: &ReadOptions,
-) -> Result<PlacedCards, Error> {
-    let mut placed = PlacedCards::new();
-    let (Some(first), Some(last)) = (page.first(), page.last()) else {
-        return Ok(placed);
-    };
+    operation: &Context,
+) -> Result<(Vec<ReadItem>, Vec<ReadItem>), Error> {
+    let mut placed = (Vec::new(), Vec::new());
     if composed.after.is_empty() {
         return Ok(placed);
     }
-    let previous = shown.last_before(first.place())?.map(|entry| entry.place());
+    let previous = shown.last_before(entry.place())?.map(|entry| entry.place());
     for card_slot in &composed.after {
         let Some(place) = composed
             .parts
@@ -843,14 +834,13 @@ fn place_cards(
         else {
             continue;
         };
-        if place > last.place() || previous.is_some_and(|previous| place <= previous) {
+        if place > entry.place() || previous.is_some_and(|previous| place <= previous) {
             continue;
         }
         // A spawned session's card is a delegation.
         if options.spawns() == SpawnDisplay::Hidden && card_slot.link.kind == "spawn" {
             continue;
         }
-        let slot = page.partition_point(|entry| entry.place() < place);
         // A spawned session's card shows its spawning call's objective.
         let call = if card_slot.link.kind == "spawn" {
             composed.entry(reader, place.0, place.1)?
@@ -864,12 +854,12 @@ fn place_cards(
             &card_slot.child,
             call.as_ref(),
             options.view,
+            operation,
         )?;
-        let held = placed.entry(slot).or_default();
-        if page[slot].place() == place {
-            held.1.push(card);
+        if entry.place() == place {
+            placed.1.push(card);
         } else {
-            held.0.push(card);
+            placed.0.push(card);
         }
     }
     Ok(placed)
@@ -885,6 +875,7 @@ fn project_layout(
     selected: &dyn Fn(&Source) -> Result<bool, Error>,
     bounded: bool,
     ready_attachment: &crate::attachment_facts::ReadyAttachment<'_>,
+    attachments: Option<&mut Option<AttachmentExport>>,
     footer: &mut ReadFooter,
     out: &mut dyn FnMut(ReadItem),
 ) -> Result<Option<ReadRecord>, Error> {
@@ -905,7 +896,7 @@ fn project_layout(
         {
             if selected(&Source::block(
                 &row.message.id,
-                &row.message.session,
+                &row.owner,
                 ordinal,
                 facts.inherited,
             ))? {
@@ -916,8 +907,6 @@ fn project_layout(
         row.message.blocks = blocks;
         row.block_ordinals = ordinals;
         row.injections
-            .retain(|item| row.block_ordinals.binary_search(&item.block).is_ok());
-        row.bindings
             .retain(|item| row.block_ordinals.binary_search(&item.block).is_ok());
     }
     let mut facts = facts;
@@ -933,7 +922,7 @@ fn project_layout(
             not_recorded: Vec::new(),
         });
     }
-    let Some(record) = output::project(
+    let Some(mut record) = output::project(
         SelectedRecord::Original(Box::new(record)),
         options,
         &facts,
@@ -943,7 +932,14 @@ fn project_layout(
     else {
         return Ok(None);
     };
+    let attachments = if let Some(out) = attachments {
+        *out = output::attachments(reader, &mut record)?;
+        out.as_ref()
+    } else {
+        None
+    };
     let layout = layout_facts::Layout {
+        attachments,
         options,
         facts: &facts,
         selected,

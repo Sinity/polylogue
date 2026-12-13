@@ -61,17 +61,17 @@ pub(crate) fn prepare(
 ) -> polylogue_store::Result<Prepared> {
     let limit = ReadLimit::new(TURN, daemon.archive.stop().clone());
     let prepared = limit.scope(|| {
-        let _turn = daemon.idle_gate.background()?;
+        let _turn = daemon.requests.background()?;
         let (prepared, view) = daemon
             .reads
-            .prepare_resident(order, budget, &limit, || !daemon.idle_gate.has_foreground())?;
+            .prepare_resident(order, budget, &limit, || !daemon.requests.has_foreground())?;
         daemon.warm.set_resident(view);
         Ok(prepared)
     });
     match prepared {
         // A read the turn's limit or a foreground request interrupted.
         Err(_) if limit.remaining().is_some_and(|left| left.is_zero()) => Ok(Prepared::Stopped),
-        Err(_) if daemon.idle_gate.has_foreground() => Ok(Prepared::Stopped),
+        Err(_) if daemon.requests.has_foreground() => Ok(Prepared::Stopped),
         prepared => prepared,
     }
 }

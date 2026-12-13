@@ -1,105 +1,15 @@
 //! Real typed read delivery through the CLI.
 use super::*;
-use polylogue_model::BlobHash;
-use polylogue_model::read::{ItemKind, ReadItem, ReadPage, SelectionLocator};
-use std::collections::BTreeMap;
+use polylogue_model::read::ReadPage;
 
 fn typed_page(output: &Output) -> ReadPage {
     assert!(output.status.success(), "{output:?}");
     read_page(json(output))
 }
-#[derive(Default)]
-pub(super) struct Items {
-    values: Vec<ReadItem>,
-    partial: BTreeMap<(SelectionLocator, u64, BlobHash), (String, u64)>,
-}
-impl Items {
-    pub(super) fn push(&mut self, page: &ReadPage) {
-        self.push_document(&page.document);
-    }
-    pub(super) fn push_document(&mut self, document: &polylogue_model::read::ReadDocument) {
-        for item in &document.items {
-            if let ItemKind::Fragment {
-                text,
-                position,
-                until,
-                total,
-            } = &item.kind
-            {
-                let key = (position.selection, position.item, position.item_hash);
-                let (encoded, characters) = self.partial.entry(key).or_default();
-                assert_eq!(
-                    position.character, *characters,
-                    "fragment gap or repeated prefix"
-                );
-                assert!(*until > *characters && *until <= *total);
-                assert_eq!(*until - *characters, text.chars().count() as u64);
-                encoded.push_str(text);
-                *characters = *until;
-                if until == total {
-                    let (encoded, _) = self.partial.remove(&key).unwrap();
-                    assert_eq!(BlobHash::of(encoded.as_bytes()), position.item_hash);
-                    let item: ReadItem = serde_json::from_str(&encoded).unwrap();
-                    assert!(!matches!(item.kind, ItemKind::Fragment { .. }));
-                    assert!(!self.values.contains(&item), "duplicate source item");
-                    self.values.push(item);
-                }
-            } else if let ItemKind::TextPiece {
-                text,
-                position,
-                until,
-                total,
-                ..
-            } = &item.kind
-            {
-                // A text cut at a page bound: join its pieces, then the item
-                // is the piece's source with the whole text.
-                let key = (position.selection, position.item, position.item_hash);
-                let (joined, characters) = self.partial.entry(key).or_default();
-                assert_eq!(position.character, *characters, "text piece gap");
-                assert_eq!(*until - *characters, text.chars().count() as u64);
-                joined.push_str(text);
-                *characters = *until;
-                if until == total {
-                    let (joined, _) = self.partial.remove(&key).unwrap();
-                    let item = ReadItem {
-                        source: item.source.clone(),
-                        kind: ItemKind::Text { text: joined },
-                    };
-                    assert!(!self.values.contains(&item), "duplicate source item");
-                    self.values.push(item);
-                }
-            } else {
-                assert!(!self.values.contains(item), "duplicate source item");
-                self.values.push(item.clone());
-            }
-        }
-    }
-    pub(super) fn into_values(self) -> Vec<ReadItem> {
-        assert!(
-            self.partial.is_empty(),
-            "delivery ended within an encoded item"
-        );
-        self.values
-    }
-    pub(super) fn text(&self) -> String {
-        assert!(
-            self.partial.is_empty(),
-            "delivery ended within an encoded item"
-        );
-        self.values
-            .iter()
-            .filter_map(|item| match &item.kind {
-                ItemKind::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect()
-    }
-}
 fn words(page: &ReadPage) -> String {
     let mut items = Items::default();
-    items.push(page);
-    items.text()
+    items.extend(&page.document.items);
+    read_text(&items.finish())
 }
 
 #[test]
@@ -154,14 +64,14 @@ fn typed_read_pages_unicode_once_and_writes_a_bundle() {
         );
         assert_eq!(answer.exit_code(), 0, "{answer:?}");
         let page = read_page(answer.value().unwrap().clone());
-        reconstructed.push(&page);
+        reconstructed.extend(&page.document.items);
         let Some(next) = page.document.footer.next else {
             break;
         };
         assert!(page_number < 999, "continuation failed to reach the end");
         answer = follow(&fixture, &next);
     }
-    assert_eq!(reconstructed.text(), expected);
+    assert_eq!(read_text(&reconstructed.finish()), expected);
     let destination = directory.as_path().join("bundle");
     std::fs::create_dir(&destination).unwrap();
     wait_caught_up(&fixture);

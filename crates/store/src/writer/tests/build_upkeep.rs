@@ -169,10 +169,7 @@ fn reading_an_aliased_session_again_keeps_unchanged_and_rewritten_event_ids() {
         .map(|(mut batch, chain)| {
             batch.change = Change::Reparse { chain };
             batch.observation = None;
-            crate::staging::PreparedBatch {
-                batch,
-                files: Vec::new(),
-            }
+            crate::staging::PreparedBatch::new(batch, Vec::new())
         })
         .collect();
     let results = w.writer.store_group(group).unwrap();
@@ -225,7 +222,7 @@ fn a_copied_session_finds_its_parses_through_both_renamed_id_forms() {
     let index = crate::archive::open_read(&w.archive.index_db()).unwrap();
     let found: Vec<(String, String, i64)> = index
         .prepare(
-            "SELECT m.id, s.id, 1 + (SELECT count(*) FROM message_other_parse c WHERE c.message_pk = m.pk)
+            "SELECT m.id, s.id, (SELECT count(*) FROM message_parse c WHERE c.message_pk = m.pk)
              FROM message m JOIN session s ON s.pk = m.session_pk ORDER BY m.id",
         )
         .unwrap()
@@ -251,10 +248,18 @@ fn a_copied_session_finds_its_parses_through_both_renamed_id_forms() {
     let pool = ReadPool::open(&w.archive).unwrap();
     let reader = pool.reader().unwrap();
     for (id, _, _) in found {
+        let shown = MessageId::parse(&id).unwrap();
         let (message, selection) = reader
-            .message_with_block_selection(&MessageId::parse(&id).unwrap())
+            .message_with_block_selection(&shown)
             .unwrap()
             .unwrap();
+        assert_eq!(message.content_hash().unwrap(), selection.source_version);
+        assert!(reader.message_commit(&shown).unwrap().is_some());
+        let (time, _) = reader
+            .message_header(&message.id, selection.source_version)
+            .unwrap()
+            .unwrap();
+        assert_eq!(time.at, Timestamp::from_unix_ms(1_000));
         let expected = if id.ends_with("#scoped") {
             "scoped form"
         } else {
@@ -289,8 +294,8 @@ fn a_session_that_loses_its_last_line_reads_like_one_that_never_had_one() {
         let items = r.item_index(&sid("x")).unwrap().map(|items| items.entries);
         let state = r
             .query(
-                "SELECT d.state IS NULL AS empty FROM summary_state d JOIN session s ON s.pk = d.session_pk
-                 WHERE s.id = 'claude-code:x' AND d.name = 'transcript_lines'",
+                "SELECT NOT EXISTS(SELECT 1 FROM transcript_state d WHERE d.session_pk = s.pk) AS empty
+                 FROM session s WHERE s.id = 'claude-code:x'",
                 &[],
             )
             .unwrap();
@@ -305,7 +310,7 @@ fn a_session_that_loses_its_last_line_reads_like_one_that_never_had_one() {
     lost.writer.summarize().unwrap();
     let mut parse = Replacement::new().unwrap();
     let mut replacement = moved.clone();
-    parse.push(&mut replacement.parse[0]).unwrap();
+    parse.push(replacement.parse.remove(0)).unwrap();
     lost.writer
         .replace_chain(replacement.input, chain, replacement.length, parse)
         .unwrap();

@@ -26,7 +26,6 @@ mod compose;
 mod cut;
 mod entries;
 mod lay_out;
-mod markdown;
 mod range;
 mod window;
 use compose::ComposedSession;
@@ -108,15 +107,7 @@ pub(super) fn scope(reader: &Reader<'_>, target: &str) -> Result<Option<Scope>, 
                 selected: None,
             })
         }
-        Reference::Block { .. } | Reference::ToolCall(..) | Reference::Span { .. } => {
-            if let Reference::Span { container, .. } = &reference
-                && !matches!(
-                    container.as_ref(),
-                    Reference::Message(_) | Reference::Block { .. } | Reference::ToolCall(..)
-                )
-            {
-                return Ok(None);
-            }
+        reference if reference.is_message_item() => {
             let source = reader
                 .reading_item(&reference)?
                 .ok_or_else(|| Error::not_found(format!("no item {reference}")))?;
@@ -360,7 +351,7 @@ fn make_header(
 
 /// A session reading composed from one pinned reader, before any of its
 /// entries is laid out.
-pub(super) struct SessionReading {
+struct SessionReading {
     /// The request as accepted: its seen marks bound to every physical owner.
     request: ReadRequest,
     /// An explicit start in the prefix makes that prefix part of the layout.
@@ -369,6 +360,7 @@ pub(super) struct SessionReading {
     /// its message, else the accepted request.
     continuation: ReadRequest,
     scope: Scope,
+    addressed: Reference,
     composed: ComposedSession,
     runs: compose::Runs,
     header: ReadHeader,
@@ -392,7 +384,7 @@ impl SessionReading {
         reader: &Reader<'_>,
         request: &ReadRequest,
         operation: &crate::operation::Context,
-        scope: Scope,
+        resolved: Scope,
         opened: Option<&PageCursor>,
     ) -> Result<Self, Error> {
         let options = &request.options;
@@ -403,6 +395,8 @@ impl SessionReading {
         if options.physical && !request.target.starts_with("root:") && !bound_physical {
             return Err(Reason::PhysicalNeedsRoot {}.into());
         }
+        polylogue_store::read::limit::ReadLimit::set_stage("read composition");
+        let addressed = bind::addressed(request, &resolved, opened);
         let scope =
             match bind::session_read(request).filter(|bound| opened.is_some() && bound.logical) {
                 Some(bound) => Scope {
@@ -412,11 +406,10 @@ impl SessionReading {
                     selected: None,
                 },
                 None => Scope {
-                    logical: scope.logical && !options.physical,
-                    ..scope
+                    logical: resolved.logical && !options.physical,
+                    ..resolved
                 },
             };
-        polylogue_store::read::limit::ReadLimit::set_stage("read composition");
         let mut composed = compose::compose(reader, &scope, options)?;
         polylogue_store::read::limit::ReadLimit::set_stage("read message selection");
         let mut accepted = request.clone();
@@ -469,11 +462,15 @@ impl SessionReading {
         } else {
             0
         };
+        // The pager hashes each item's source, including opening lines. Cite the
+        // bound context message from the first page, even when the header names
+        // the session or root that selected it.
+        let continuation = bound.unwrap_or_else(|| accepted.clone());
         let mut lead = lay_out::lead_items(
             &composed,
             &runs,
             options,
-            &request.target,
+            &continuation.target,
             &read_session,
             inherited_messages,
             if options.annotations() {
@@ -506,7 +503,7 @@ impl SessionReading {
         }
         let omission = if let Some(omission) = omission {
             let item = ReadItem {
-                source: Source::record(&request.target),
+                source: Source::record(&continuation.target),
                 kind: ItemKind::Omission {
                     count: ValueState::known(omission.count),
                     unit: "message".into(),
@@ -543,10 +540,11 @@ impl SessionReading {
             .transpose()?
             .flatten();
         Ok(Self {
-            continuation: bound.unwrap_or_else(|| accepted.clone()),
+            continuation,
             request: accepted,
             layout,
             scope,
+            addressed,
             composed,
             runs,
             header,
@@ -579,8 +577,8 @@ impl SessionReading {
         reader: &Reader<'_>,
         services: &impl ReadServices,
         shown: &ShownEntries<'_, '_>,
-        entries: &[entries::PageEntry],
-        at: polylogue_model::Timestamp,
+        entry: &entries::PageEntry,
+        operation: &crate::operation::Context,
         cache: &mut Option<lay_out::PreparedRecord>,
         originals: bool,
     ) -> Result<lay_out::LaidOut, Error> {
@@ -591,9 +589,9 @@ impl SessionReading {
             services,
             &self.composed,
             &self.runs,
-            entries,
+            entry,
             options,
-            at,
+            operation.invocation().at,
             cache,
             self.request.start.uses_seen(),
             originals,
@@ -604,16 +602,20 @@ impl SessionReading {
             reader,
             &self.composed,
             shown,
-            entries,
+            entry,
             &mut laid.items,
             options,
+            operation,
         )?;
-        for positioned in [&self.omission, &self.selection].into_iter().flatten() {
-            if let Some(slot) = entries
+        if options.view == View::Raw {
+            laid.has_payload = laid
+                .items
                 .iter()
-                .position(|entry| entry.place() == positioned.place)
-            {
-                let items = &mut laid.items[slot];
+                .any(|item| matches!(item.kind, ItemKind::Raw { .. }));
+        }
+        for positioned in [&self.omission, &self.selection].into_iter().flatten() {
+            if entry.place() == positioned.place {
+                let items = &mut laid.items;
                 if positioned.after {
                     items.push(positioned.item.clone());
                 } else {
@@ -686,8 +688,8 @@ pub(super) fn page(
     request: &ReadRequest,
     operation: &Arc<crate::operation::Context>,
     scope: Scope,
-) -> Result<(ReadPage, Vec<polylogue_model::user::SeenMark>), Error> {
-    let (_, limits, digest) = super::page_terms(request);
+) -> Result<(ReadPage, Vec<polylogue_model::user::SeenMark>, Reference), Error> {
+    let (_, _, digest) = super::page_terms(request);
     let key = super::cursor_seal(reader)?;
     let opened = request
         .cursor
@@ -701,35 +703,15 @@ pub(super) fn page(
         })
         .transpose()?;
     let reading = SessionReading::open(reader, request, operation, scope, opened.as_ref())?;
-    let bound = limits.bytes.get();
-    let mut room = bound;
-    loop {
-        let result = cut::page(
-            reader,
-            services,
-            request,
-            operation,
-            &reading,
-            (opened.as_ref(), &key),
-            room,
-        )?;
-        if request.options.view != View::Raw {
-            return Ok(result);
-        }
-        let bytes = polylogue_render::json_bytes(&result.0)
-            .map_err(Error::internal)?
-            .len();
-        if bytes <= bound {
-            return Ok(result);
-        }
-        // The ready calls depend on the chosen cut. Give their actual
-        // encoded size, the snapshot and JSON structure room before
-        // returning a raw page. Seen marks from a trial are never applied.
-        room = room
-            .checked_sub(bytes - bound)
-            .filter(|room| *room > 0)
-            .ok_or(Reason::BudgetBelowFraming {})?;
-    }
+    let (page, marks) = cut::page(
+        reader,
+        services,
+        request,
+        operation,
+        &reading,
+        (opened.as_ref(), &key),
+    )?;
+    Ok((page, marks, reading.addressed))
 }
 
 /// The whole session reading as a stream, laid out window by window. Only a
@@ -741,7 +723,6 @@ pub(super) fn stream(
     request: &ReadRequest,
     operation: &Arc<crate::operation::Context>,
     scope: Scope,
-    snapshot: polylogue_model::bundle::ReadSnapshot,
     output: &mut dyn std::io::Write,
 ) -> Result<ReadFooter, Error> {
     let mut reading = SessionReading::open(reader, request, operation, scope, None)?;
@@ -749,7 +730,13 @@ pub(super) fn stream(
     let shown = reading.shown(reader)?;
     let check = || still_wanted(reader);
     let mut header = reading.header.clone();
-    header.snapshot = Some(Box::new(snapshot));
+    header.snapshot = Some(Box::new(super::addressed_snapshot(
+        reader,
+        services,
+        request,
+        operation,
+        reading.addressed.clone(),
+    )?));
     header.options = Some(Box::new(request.options.clone()));
     let mut stream = output::Stream::begin(output, &check, &header)?;
     let mut emitted = HashSet::new();
@@ -783,71 +770,47 @@ pub(super) fn stream(
         }
     }
     for item in &reading.lead {
-        stream.record(&ReadRecord::Presentation {
-            parts: vec![ReadPart::Item(item.clone())],
-        })?;
+        stream.item(item.clone())?;
     }
     let mut blobs = (request.delivery == ReadDelivery::Bundle)
         .then(|| super::blobs::Blobs::new(reader))
         .transpose()?;
     let mut cache = None;
-    let mut from = shown.start();
-    loop {
+    shown.walk(shown.start(), |entry| {
         check()?;
-        let window = shown.page_after(from, u64::MAX, entries::FIRST_WINDOW)?;
-        if window.entries.is_empty() {
-            break;
-        }
-        let laid = reading.lay_out(
-            reader,
-            services,
-            &shown,
-            &window.entries,
-            operation.invocation().at,
-            &mut cache,
-            true,
-        )?;
-        let mut records = laid.records.into_iter().peekable();
-        for (slot, items) in laid.items.into_iter().enumerate() {
-            if records.peek().is_some_and(|(at, _)| *at == slot) {
-                let (_, record) = records.next().expect("the slot has its prepared record");
-                let reference = record
-                    .record()
-                    .and_then(Record::reference)
-                    .ok_or_else(|| Error::internal("a composed source has no reference"))?;
-                if emitted.insert(reference.to_owned()) {
-                    // Copied membership can name a canonical source session
-                    // outside the display parts. Preserve that source header too.
-                    let source_session = match record.record() {
-                        Some(Record::Message(row)) => Some(&row.message.session),
-                        Some(Record::Event(row)) => row.event.session.as_ref(),
-                        _ => None,
-                    };
-                    if let Some(id) = source_session
-                        && emitted.insert(format!("session:{id}"))
-                    {
-                        stream.record(&ReadRecord::Original {
-                            record: Box::new(super::records::session_record(reader, id)?),
-                            parts: vec![],
-                        })?;
-                    }
-                    stream.record(&record)?;
-                    if let Some(blobs) = &mut blobs {
-                        blobs.record(&record, &mut stream, &check)?;
-                    }
+        let laid = reading.lay_out(reader, services, &shown, entry, operation, &mut cache, true)?;
+        if let Some((record, attachments)) = laid.original {
+            let reference = record
+                .record()
+                .and_then(Record::reference)
+                .ok_or_else(|| Error::internal("a composed source has no reference"))?;
+            if emitted.insert(reference.to_owned()) {
+                // An inherited message can belong to a session outside
+                // the display parts. Include the header that owns its order.
+                let source_session = match record.record() {
+                    Some(Record::Message(row)) => Some(&row.owner),
+                    Some(Record::Event(row)) => row.event.session.as_ref(),
+                    _ => None,
+                };
+                if let Some(id) = source_session
+                    && emitted.insert(format!("session:{id}"))
+                {
+                    stream.record(&ReadRecord::Original {
+                        record: Box::new(super::records::session_record(reader, id)?),
+                        parts: vec![],
+                    })?;
+                }
+                stream.record(&record)?;
+                if let Some(blobs) = &mut blobs {
+                    blobs.record(&record, attachments.as_ref(), &mut stream, &check)?;
                 }
             }
-            for item in items {
-                stream.record(&ReadRecord::Presentation {
-                    parts: vec![ReadPart::Item(item)],
-                })?;
-            }
         }
-        match window.next {
-            Some(next) => from = next.place(),
-            None => break,
+        for item in laid.items {
+            stream.item(item)?;
         }
-    }
+        Ok(true)
+    })?;
     check()?;
     stream.finish(ReadFooter::default())
 }

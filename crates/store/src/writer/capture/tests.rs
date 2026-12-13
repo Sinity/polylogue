@@ -1,4 +1,5 @@
 use super::*;
+use crate::staging::PreparedBatch;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -75,13 +76,10 @@ fn an_unreferenced_private_stage_is_refused_before_any_group_installation() {
         .unwrap();
     let source_hash = source.hash();
     let stray_hash = stray.hash();
-    let mut batch = batch(&source_hash.to_string(), source.len());
-    batch.new_blob = Some(NewBlob::whole(source_hash, source.len()));
+    let batch = batch(&source_hash.to_string(), source.len());
+
     let result = writer
-        .store_group(vec![crate::staging::PreparedBatch {
-            batch,
-            files: vec![source, stray],
-        }])
+        .store_group(vec![PreparedBatch::new(batch, vec![source, stray])])
         .unwrap();
     assert!(
         result[0].is_err(),
@@ -193,14 +191,14 @@ fn late_encoding_refusal_spools_no_group_and_reopen_retries() {
         let mut group = Vec::new();
         for body in bodies {
             let prepared = archive.prepare_bytes(body).unwrap();
-            let mut item = batch(&prepared.hash().to_string(), prepared.len());
-            item.new_blob = Some(NewBlob::whole(prepared.hash(), prepared.len()));
-            group.push(crate::staging::PreparedBatch {
-                batch: item,
-                files: vec![prepared],
-            });
+            let item = batch(&prepared.hash().to_string(), prepared.len());
+
+            let mut prepared = prepared;
+            if !group.is_empty() {
+                prepared.replace_encoding(b"synthetic damaged encoding");
+            }
+            group.push(PreparedBatch::new(item, vec![prepared]));
         }
-        group[1].files[0].replace_encoding(b"synthetic damaged encoding");
         let result = writer.store_group(group).unwrap();
         assert_eq!(result.len(), 2);
         assert!(result.iter().all(Result::is_err));
@@ -219,12 +217,9 @@ fn late_encoding_refusal_spools_no_group_and_reopen_retries() {
     let mut group = Vec::new();
     for body in bodies {
         let prepared = archive.prepare_bytes(body).unwrap();
-        let mut item = batch(&prepared.hash().to_string(), prepared.len());
-        item.new_blob = Some(NewBlob::whole(prepared.hash(), prepared.len()));
-        group.push(crate::staging::PreparedBatch {
-            batch: item,
-            files: vec![prepared],
-        });
+        let item = batch(&prepared.hash().to_string(), prepared.len());
+
+        group.push(PreparedBatch::new(item, vec![prepared]));
     }
     let results = writer.store_group(group).unwrap();
     assert!(results.iter().all(Result::is_ok));
@@ -247,8 +242,8 @@ fn an_equal_length_change_to_a_staged_file_is_refused_at_append() {
     let writer = Writer::start(&archive).unwrap();
     let body = b"synthetic staged source".as_slice();
     let prepared = archive.prepare_bytes(body).unwrap();
-    let mut item = batch(&prepared.hash().to_string(), prepared.len());
-    item.new_blob = Some(NewBlob::whole(prepared.hash(), prepared.len()));
+    let item = batch(&prepared.hash().to_string(), prepared.len());
+
     // One encoded byte changes and the length stays: only the append's
     // encoded digest can see it.
     let mut prepared = prepared;
@@ -256,10 +251,7 @@ fn an_equal_length_change_to_a_staged_file_is_refused_at_append() {
     encoded[0] ^= 1;
     prepared.replace_encoding(&encoded);
     let results = writer
-        .store_group(vec![crate::staging::PreparedBatch {
-            batch: item,
-            files: vec![prepared],
-        }])
+        .store_group(vec![PreparedBatch::new(item, vec![prepared])])
         .unwrap();
     assert!(results[0].is_err());
     assert!(matches!(
@@ -275,13 +267,10 @@ fn an_equal_length_change_to_a_staged_file_is_refused_at_append() {
     let (control, _control_lock) = Archive::open_or_create(control_directory.path()).unwrap();
     let control_writer = Writer::start(&control).unwrap();
     let prepared = control.prepare_bytes(body).unwrap();
-    let mut item = batch(&prepared.hash().to_string(), prepared.len());
-    item.new_blob = Some(NewBlob::whole(prepared.hash(), prepared.len()));
+    let item = batch(&prepared.hash().to_string(), prepared.len());
+
     let results = control_writer
-        .store_group(vec![crate::staging::PreparedBatch {
-            batch: item,
-            files: vec![prepared],
-        }])
+        .store_group(vec![PreparedBatch::new(item, vec![prepared])])
         .unwrap();
     assert!(results[0].is_ok());
     control
@@ -292,8 +281,8 @@ fn an_equal_length_change_to_a_staged_file_is_refused_at_append() {
 }
 
 fn prepared(input: &str, chain: i64, length: u64) -> PreparedBatch {
-    PreparedBatch {
-        batch: Batch {
+    PreparedBatch::new(
+        Batch {
             input: InputKey {
                 id: input.into(),
                 // An imported input can keep export-file as its register
@@ -311,8 +300,8 @@ fn prepared(input: &str, chain: i64, length: u64) -> PreparedBatch {
             capture_read: None,
             release: Default::default(),
         },
-        files: Vec::new(),
-    }
+        Vec::new(),
+    )
 }
 
 fn kept() -> Connection {
@@ -344,7 +333,7 @@ fn stored_reading_validation_uses_logical_lengths_without_archive_writes() {
     }))
     .unwrap();
     for (chain, length) in [(1, 0), (2, 0), (2, 100), (2, 200), (4, 10)] {
-        let stored = replay_receipt(&conn, &prepared("input", chain, length).batch).unwrap();
+        let stored = replay_receipt(&conn, prepared("input", chain, length).batch()).unwrap();
         assert_eq!(
             (
                 stored.chain,
@@ -364,7 +353,7 @@ fn stored_reading_validation_uses_logical_lengths_without_archive_writes() {
         prepared("input", 1, u64::MAX),
     ] {
         assert!(matches!(
-            replay_receipt(&conn, &item.batch),
+            replay_receipt(&conn, item.batch()),
             Err(StoreError::Invalid(_) | StoreError::Internal(_))
         ));
     }
@@ -401,7 +390,7 @@ fn validation_steps(revisions: usize) -> usize {
         }),
     )
     .unwrap();
-    let stored = replay_receipt(&conn, &prepared("input", 1, revisions as u64).batch).unwrap();
+    let stored = replay_receipt(&conn, prepared("input", 1, revisions as u64).batch()).unwrap();
     assert_eq!(stored.length, revisions as u64);
     conn.progress_handler(0, None::<fn() -> bool>).unwrap();
     count.load(Ordering::Relaxed)
@@ -435,10 +424,7 @@ fn stored_replay_skips_durable_capture_but_a_mixed_group_keeps_it() {
         chain: stored.chain,
     };
     original.observation = None;
-    let replay = || PreparedBatch {
-        batch: original.clone(),
-        files: Vec::new(),
-    };
+    let replay = || PreparedBatch::new(original.clone(), Vec::new());
 
     let reads = super::super::open_archive_reads(&archive).unwrap();
     assert!(
@@ -470,17 +456,11 @@ fn stored_replay_skips_durable_capture_but_a_mixed_group_keeps_it() {
     let asset = archive
         .prepare_bytes(b"synthetic decoded replay asset".as_slice())
         .unwrap();
-    let mut with_asset = original.clone();
-    with_asset
-        .blobs
-        .push(NewBlob::whole(asset.hash(), asset.len()));
+    let with_asset = original.clone();
     let mixed = || {
         vec![
             replay(),
-            PreparedBatch {
-                batch: with_asset.clone(),
-                files: vec![asset.clone()],
-            },
+            PreparedBatch::new(with_asset.clone(), vec![asset.clone()]),
         ]
     };
     let failed = writer.store_group(mixed()).unwrap();

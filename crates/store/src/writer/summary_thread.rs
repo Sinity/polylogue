@@ -2,12 +2,12 @@
 //! session's rows on its own read connection and computing its derived
 //! values there, and sends each step's values to the writer, which only
 //! applies them ([`crate::summary::apply`]). Parse batches and user writes
-//! are served while a derivation computes. A reader waiting for one due
-//! session's summary asks this thread directly
-//! ([`crate::summary::ask`]); it is answered before the next session of the
-//! pass in progress, or at once when none runs.
+//! are served while a derivation computes. An import receipt can request a
+//! session's summary from a separate worker ([`crate::summary::ask`]).
+//! Both use the same admission and fold and publish through the index writer.
 
 use super::*;
+use crate::summary::{admission::Admission, ask::SummaryRequest};
 use std::sync::mpsc::{Sender, channel};
 
 /// The summary thread's name.
@@ -45,8 +45,8 @@ pub(super) enum SummaryWaiter {
     Flush(SyncSender<Result<WriteReport>>, Box<WriteReport>),
     /// A background pass, requested without waiting for its values.
     Nobody,
-    /// One session a reader waits for.
-    Session(crate::summary::ask::SummaryRequest),
+    /// A requested session too large for the foreground allowance.
+    Requested,
 }
 
 /// The summary thread's handle. Dropping it stops the thread: a computation
@@ -55,10 +55,11 @@ pub(super) struct SummaryThread {
     requests: Option<Sender<SummaryWaiter>>,
     /// A child of the archive's stop request, also cancelled when the writer ends.
     stopping: crate::cancellation::Cancellation,
-    interrupt: Arc<Mutex<Option<rusqlite::InterruptHandle>>>,
-    handle: Option<JoinHandle<()>>,
+    interrupt: Arc<Mutex<Vec<rusqlite::InterruptHandle>>>,
+    handles: Vec<JoinHandle<()>>,
+    pub(super) end_states: Arc<Mutex<crate::summary::ordered::EndStates>>,
     files: Arc<IndexFiles>,
-    registration: u64,
+    registration: Option<u64>,
 }
 
 impl SummaryThread {
@@ -69,35 +70,69 @@ impl SummaryThread {
         cache_mib: i64,
     ) -> Result<Self> {
         let (requests, rx) = channel::<SummaryWaiter>();
-        let interrupt = Arc::new(Mutex::new(None));
-        let thread = Worker {
+        let (requested, asks) = channel::<SummaryRequest>();
+        let (oversized, large_requests) = channel::<Vec<SummaryRequest>>();
+        let wake_background = requests.clone();
+        let admission = Arc::new(Admission::default());
+        let work_kib = queue.location.memory_budget().summary_work_kib();
+        let foreground_kib = (work_kib / 8).max(1);
+        let interrupt = Arc::new(Mutex::new(Vec::new()));
+        let end_states = Arc::default();
+        let worker = |cache_mib, work_kib| Worker {
             cache_mib,
+            work_kib,
+            admission: Arc::clone(&admission),
             files: Arc::clone(&files),
-            queue,
+            queue: Arc::clone(&queue),
             stopping: stopping.clone(),
             interrupt: Arc::clone(&interrupt),
             conn: None,
             unreported: BackgroundFailures::default(),
-            end_states: Arc::default(),
+            end_states: Arc::clone(&end_states),
         };
-        let handle = polylogue_model::spawn_named(THREAD, move || thread.run(&rx))?;
-        let asked = Mutex::new(requests.clone());
-        let registration = files.summaries.serve(move |request| {
-            if let Ok(asked) = asked.lock()
-                && let Err(refused) = asked.send(SummaryWaiter::Session(request))
-                && let SummaryWaiter::Session(request) = refused.0
-            {
-                request.answer(Ok(false));
-            }
-        });
-        Ok(Self {
+        // Both lanes share the previous cache allowance, apart from the
+        // minimum page cache when the allowance is already at its floor.
+        let mut foreground = worker((cache_mib / 4).max(1), foreground_kib);
+        let mut background = worker(
+            (cache_mib - foreground.cache_mib).max(1),
+            work_kib.saturating_sub(foreground_kib).max(1),
+        );
+        let mut thread = Self {
             requests: Some(requests),
             stopping,
             interrupt,
-            handle: Some(handle),
+            handles: Vec::new(),
             files,
-            registration,
-        })
+            registration: None,
+            end_states,
+        };
+        thread
+            .handles
+            .push(polylogue_model::spawn_named(THREAD, move || {
+                background.run(&rx, &large_requests)
+            })?);
+        thread.handles.push(polylogue_model::spawn_named(
+            "polylogue-summary-read",
+            move || {
+                while let Ok(first) = asks.recv() {
+                    let requests = std::iter::once(first).chain(asks.try_iter()).collect();
+                    foreground.answer(
+                        requests,
+                        Some(&mut |requests| {
+                            if oversized.send(requests).is_ok() {
+                                let _ = wake_background.send(SummaryWaiter::Requested);
+                            }
+                        }),
+                    );
+                }
+            },
+        )?);
+        thread.registration = Some(thread.files.summaries.serve(move |request| {
+            if let Err(refused) = requested.send(request) {
+                refused.0.answer(Err(StoreError::WriterGone));
+            }
+        }));
+        Ok(thread)
     }
 
     /// Queues a pass; `waiting` is answered when it is done. The writer
@@ -118,22 +153,21 @@ impl SummaryThread {
                 ));
                 let _ = reply.send(Ok(*report));
             }
-            Some(SummaryWaiter::Session(request)) => request.answer(Err(StoreError::WriterGone)),
-            Some(SummaryWaiter::Nobody) | None => {}
+            Some(SummaryWaiter::Nobody | SummaryWaiter::Requested) | None => {}
         }
     }
 
     pub(super) fn stop(&mut self) {
         // Readers stop asking first: the registration holds a sender.
-        self.files.summaries.end(self.registration);
+        if let Some(registration) = self.registration.take() {
+            self.files.summaries.end(registration);
+        }
         self.requests.take();
         self.stopping.cancel();
-        if let Ok(interrupt) = self.interrupt.lock()
-            && let Some(interrupt) = interrupt.as_ref()
-        {
+        for interrupt in self.interrupt.locked().iter() {
             interrupt.interrupt();
         }
-        if let Some(handle) = self.handle.take() {
+        for handle in self.handles.drain(..) {
             let _ = handle.join();
         }
     }
@@ -147,10 +181,12 @@ impl Drop for SummaryThread {
 
 struct Worker {
     cache_mib: i64,
+    work_kib: u64,
+    admission: Arc<Admission>,
     files: Arc<IndexFiles>,
     queue: Arc<WriterQueue>,
     stopping: crate::cancellation::Cancellation,
-    interrupt: Arc<Mutex<Option<rusqlite::InterruptHandle>>>,
+    interrupt: Arc<Mutex<Vec<rusqlite::InterruptHandle>>>,
     /// The read connection the calculations read on.
     conn: Option<Connection>,
     /// Failures of passes nobody waited for, reported with the next flush.
@@ -187,73 +223,43 @@ impl BackgroundFailures {
 }
 
 impl Worker {
-    fn run(mut self, requests: &Receiver<SummaryWaiter>) {
-        let mut queued = Vec::new();
-        // Sessions left waiting for changes to settle: a pass nobody
-        // asked for runs once they have waited long enough.
+    fn run(
+        &mut self,
+        requests: &Receiver<SummaryWaiter>,
+        large_requests: &Receiver<Vec<SummaryRequest>>,
+    ) {
         let mut waiting_left = false;
         loop {
-            if queued.is_empty() {
-                let next = if waiting_left {
-                    match requests.recv_timeout(crate::summary::QUIET_FOR) {
-                        Ok(first) => Ok(first),
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                            Ok(SummaryWaiter::Nobody)
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(()),
-                    }
-                } else {
-                    requests.recv().map_err(|_| ())
-                };
-                match next {
-                    Ok(first) => queued.push(first),
-                    Err(()) => break,
+            let next = if waiting_left {
+                match requests.recv_timeout(crate::summary::QUIET_FOR) {
+                    Ok(first) => Ok(first),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(SummaryWaiter::Nobody),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(()),
                 }
-            }
-            queued.extend(requests.try_iter());
-            // Readers' sessions first; every other request waiting now is
-            // answered by one pass, which starts after all of them were made.
-            let (asked, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut queued)
-                .into_iter()
-                .partition(|w| matches!(w, SummaryWaiter::Session(_)));
-            self.answer(
-                asked
-                    .into_iter()
-                    .filter_map(|w| match w {
-                        SummaryWaiter::Session(request) => Some(request),
-                        _ => None,
-                    })
-                    .collect(),
-            );
-            if waiting.is_empty() {
+            } else {
+                requests.recv().map_err(|_| ())
+            };
+            let Ok(first) = next else { break };
+            let waiting: Vec<_> = std::iter::once(first).chain(requests.try_iter()).collect();
+            if waiting
+                .iter()
+                .all(|w| matches!(w, SummaryWaiter::Requested))
+            {
+                self.answer(large_requests.try_iter().flatten().collect(), None);
                 continue;
             }
-            // Requests that arrive during the pass: readers' sessions are
-            // answered between its sessions, the rest after it.
-            let later = std::cell::RefCell::new(Vec::new());
-            let asked = || {
-                let mut asked = Vec::new();
-                for w in requests.try_iter() {
-                    match w {
-                        SummaryWaiter::Session(request) => asked.push(request),
-                        other => later.borrow_mut().push(other),
-                    }
-                }
-                asked
-            };
             // A caller that waits takes every due session; a pass after a
             // commit leaves sessions whose changes are still settling.
             let every = waiting
                 .iter()
                 .any(|w| matches!(w, SummaryWaiter::Summarize(_) | SummaryWaiter::Flush(..)));
             let result = crate::timing::time(crate::timing::TimedStage::Summarize, || {
-                self.pass(&asked, every)
+                self.pass(every, large_requests)
             });
             waiting_left = self
                 .conn
                 .as_ref()
                 .is_some_and(|conn| crate::summary::any_waiting(conn).unwrap_or(false));
-            queued.extend(later.into_inner());
             for waiting in waiting {
                 match waiting {
                     SummaryWaiter::Summarize(reply) => {
@@ -274,57 +280,81 @@ impl Worker {
                         }
                         let _ = reply.send(Ok(*report));
                     }
+                    SummaryWaiter::Requested => {}
                     SummaryWaiter::Nobody => {
                         if let Err(e) = &result {
                             self.unreported
                                 .push(polylogue_model::Failure::new("summary", e));
                         }
                     }
-                    SummaryWaiter::Session(_) => unreachable!("answered before the pass"),
                 }
             }
         }
     }
 
-    /// Computes the sessions readers wait for.
-    fn answer(&mut self, asked: Vec<crate::summary::ask::SummaryRequest>) {
+    /// The writer owns a submitted write. Stop before handing it work
+    /// computed during cancellation, even when this is the only step.
+    fn publish(
+        &self,
+        write: crate::summary::Write,
+        waiting: bool,
+    ) -> Result<crate::summary::Applied> {
+        if self.stopping.is_cancelled() {
+            return Err(StoreError::WriterGone);
+        }
+        self.queue
+            .ask(|reply| IndexWriterMessage::SummaryWrite(Box::new(write), waiting, reply))
+    }
+
+    /// Computes the summaries import receipts wait for.
+    fn answer(
+        &mut self,
+        asked: Vec<SummaryRequest>,
+        defer: Option<&mut dyn FnMut(Vec<SummaryRequest>)>,
+    ) {
         if asked.is_empty() {
             return;
         }
-        let end_states = Arc::clone(&self.end_states);
-        let pass = match self.open().and_then(|_| {
-            crate::summary::Pass::active()?
-                .keeping_end_states(self.conn.as_ref().expect("opened"), end_states)
-        }) {
-            Ok(pass) => pass,
-            Err(e) => {
-                let failure = polylogue_model::Failure::new("summary", &e);
-                for request in asked {
-                    request.answer(Err(StoreError::Failed(failure.clone())));
-                }
-                return;
+        if let Err(error) = self.open() {
+            let failure = polylogue_model::Failure::new("summary", &error);
+            for request in asked {
+                request.answer(Err(StoreError::Failed(failure.clone())));
             }
-        };
+            return;
+        }
+        self.answer_opened(asked, defer);
+    }
+
+    fn answer_opened(
+        &self,
+        asked: Vec<SummaryRequest>,
+        defer: Option<&mut dyn FnMut(Vec<SummaryRequest>)>,
+    ) {
+        if asked.is_empty() {
+            return;
+        }
+        let pass = self.new_pass();
         let conn = self.conn.as_ref().expect("opened above");
-        let queue = &self.queue;
-        let stopping = &self.stopping;
-        let result = pass.answer(
+        let _ = pass.answer(
             conn,
             &mut |write| {
                 #[cfg(any(test, feature = "fixture"))]
-                queue
+                self.queue
                     .dispatch
                     .reach(REQUESTED_SUMMARY_COMPUTED, DispatchStage::Owned)?;
-                // A reader waits to read these.
-                queue.ask(|reply| IndexWriterMessage::SummaryWrite(Box::new(write), true, reply))
+                self.publish(write, true)
             },
-            &|| stopping.is_cancelled(),
+            &|| self.stopping.is_cancelled(),
             asked,
+            defer,
         );
-        if let Err(e) = result {
-            self.unreported
-                .push(polylogue_model::Failure::new("summary", &e));
-        }
+    }
+
+    fn new_pass(&self) -> crate::summary::Pass<'_> {
+        crate::summary::Pass::for_archive(&self.queue.location)
+            .with_work_kib(self.work_kib)
+            .with_admission(Arc::clone(&self.admission))
+            .with_end_states(Arc::clone(&self.end_states))
     }
 
     fn open(&mut self) -> Result<()> {
@@ -336,18 +366,13 @@ impl Worker {
             conn.pragma_update(None, "cache_size", -(self.cache_mib * 1024))?;
             let stopping = self.stopping.clone();
             conn.progress_handler(10_000, Some(move || stopping.is_cancelled()))?;
-            *self.interrupt.lock().map_err(|_| StoreError::WriterGone)? =
-                Some(conn.get_interrupt_handle());
+            self.interrupt.locked().push(conn.get_interrupt_handle());
             self.conn = Some(conn);
         }
         Ok(())
     }
 
-    fn pass(
-        &mut self,
-        asked: &dyn Fn() -> Vec<crate::summary::ask::SummaryRequest>,
-        every: bool,
-    ) -> Result<u64> {
+    fn pass(&mut self, every: bool, large_requests: &Receiver<Vec<SummaryRequest>>) -> Result<u64> {
         self.open()?;
         let conn = self.conn.as_ref().expect("opened above");
         let workers = self
@@ -364,7 +389,6 @@ impl Worker {
                     archive: self.queue.location.clone(),
                     path: self.files.path.clone(),
                     cache_mib: remote_cache / slots as i64,
-                    row_budget: self.queue.location.memory_budget().summary_work_rows(),
                     stop: self.stopping.clone(),
                 })
             });
@@ -374,32 +398,28 @@ impl Worker {
             self.cache_mib
         };
         conn.pragma_update(None, "cache_size", -(local_cache * 1024))?;
-        let pass = crate::summary::Pass::active()?
-            .keeping_end_states(conn, Arc::clone(&self.end_states))?
-            .with_fold_workers(workers);
-        let queue = &self.queue;
-        let stopping = &self.stopping;
+        let pass = self.new_pass().with_fold_workers(workers);
         let result = pass.run(
             conn,
             &mut |write| {
                 #[cfg(any(test, feature = "fixture"))]
-                queue
+                self.queue
                     .dispatch
                     .reach(SUMMARY_COMPUTED, DispatchStage::Owned)?;
                 // Background folds can share the open batch. Any earlier
                 // step that the folds read is answered after it commits.
-                let waited_for = every || write.reader_waits;
-                queue.ask(|reply| {
-                    IndexWriterMessage::SummaryWrite(Box::new(write), waited_for, reply)
-                })
+                self.publish(write, every)
             },
-            &|| stopping.is_cancelled(),
-            asked,
+            &|| self.stopping.is_cancelled(),
             every,
+            &mut || {
+                self.answer_opened(large_requests.try_iter().flatten().collect(), None);
+                Ok(())
+            },
         );
         match result {
             Err(StoreError::Sqlite(error))
-                if stopping.is_cancelled()
+                if self.stopping.is_cancelled()
                     && error.sqlite_error_code()
                         == Some(rusqlite::ErrorCode::OperationInterrupted) =>
             {

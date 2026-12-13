@@ -16,6 +16,8 @@ use std::{
 
 fn row(name: &str) -> Candidate {
     Candidate {
+        ordinal: 0,
+        hit: None,
         reference: format!("session:codex:{name}"),
         title: format!("{name} title"),
         first_prompt: format!("Discuss {name}"),
@@ -55,6 +57,14 @@ impl Fixture {
         match self.case.as_str() {
             "empty" => vec![],
             "single" => vec![row("Alpha")],
+            "repeated" => ["Alpha", "Beta", "Alpha"]
+                .into_iter()
+                .enumerate()
+                .map(|(ordinal, name)| Candidate {
+                    ordinal,
+                    ..row(name)
+                })
+                .collect(),
             "pages" | "fails" | "held" => ["Alpha", "Beta", "Gamma", "Delta", "Epsilon"]
                 .map(row)
                 .to_vec(),
@@ -100,6 +110,7 @@ impl Source for Fixture {
         if request.selection == "older" {
             self.delayed("query", "older").await;
             return Ok(Page {
+                incomplete: false,
                 rows: vec![row("Old")],
                 count: Some(1),
                 next: None,
@@ -108,6 +119,7 @@ impl Source for Fixture {
         if request.selection == "newer" {
             self.release.add_permits(1);
             return Ok(Page {
+                incomplete: false,
                 rows: vec![row("New"), row("Newest")],
                 count: Some(2),
                 next: None,
@@ -120,6 +132,7 @@ impl Source for Fixture {
             std::future::pending::<()>().await;
         }
         Ok(Page {
+            incomplete: false,
             count: Some(self.rows().len() as u64),
             rows: self.rows(),
             next: None,
@@ -145,11 +158,9 @@ impl Source for Fixture {
         };
         Ok(text)
     }
-    fn act(&self, action: Action, references: &[String]) -> Result<()> {
-        self.emit(
-            json!({"action":format!("{action:?}"),"references":references,
-            "raw":crossterm::terminal::is_raw_mode_enabled().unwrap()}),
-        );
+    fn read(&self, reference: &str) -> Result<()> {
+        self.emit(json!({"action":"Read","references":[reference],
+            "raw":crossterm::terminal::is_raw_mode_enabled().unwrap()}));
         Ok(())
     }
     fn shown(&self, selection: &str, rows: &[Candidate]) -> Result<()> {
@@ -172,14 +183,16 @@ fn terminal_child() {
         started: Instant::now(),
         first_pages: AtomicUsize::new(0),
     });
-    let selection = if case == "ambiguous" {
-        Selection::Ambiguous {
-            selection: "codex".into(),
-            candidates: source.rows(),
-        }
-    } else {
-        Selection::Query("sessions".into())
-    };
+    let selection = "sessions".to_owned();
+    let first = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(source.page(PageRequest {
+            selection: selection.clone(),
+            cursor: None,
+            fuzzy: Some(String::new()),
+        }))
+        .unwrap();
     let result = open(
         source,
         Options {
@@ -191,9 +204,14 @@ fn terminal_child() {
             },
             multiple: true,
         },
+        first,
     );
     let result = match result {
-        Ok(Choice::Selected(references)) => {
+        Ok(Choice::Selected(selected)) => {
+            let references: Vec<_> = selected
+                .into_iter()
+                .map(|(_, reference)| reference)
+                .collect();
             if case == "print" {
                 for reference in &references {
                     println!("{reference}");
@@ -394,7 +412,7 @@ fn lines(output: &str) -> Vec<&str> {
 fn picker_footer_shows_keys_and_enter_action() {
     let mut terminal = Terminal::new("normal", true, true);
     terminal.until("Esc cancel");
-    terminal.send(b"\t\x19\x0f\x12\x10\r");
+    terminal.send(b"\t\x12\x10\r");
     let (result, output, events) = terminal.finish();
     assert_eq!(result, json!({"choice":["session:codex:Alpha"]}));
     let footer: Vec<_> = lines(&output)
@@ -404,7 +422,7 @@ fn picker_footer_shows_keys_and_enter_action() {
         .collect();
     assert_eq!(
         footer.join(" "),
-        "↑ up · ↓ down · Tab mark · Enter tag reviewed · Esc cancel · ^j down · ^k up · ^y copy · ^r read · ^o browser · ^p print · ^e query/fuzzy · ^/ preview"
+        "↑ up · ↓ down · Tab mark · Enter tag reviewed · Esc cancel · ^j down · ^k up · ^r read · ^p print · ^e query/fuzzy · ^/ preview"
     );
     assert_eq!(
         printed_references(&output),
@@ -418,12 +436,7 @@ fn picker_footer_shows_keys_and_enter_action() {
         .collect();
     assert_eq!(
         actions,
-        vec![
-            json!({"action":"Copy","references":["session:codex:Beta"],"raw":false}),
-            json!({"action":"Browser","references":["session:codex:Beta"],"raw":false}),
-            json!({"action":"Read","references":["session:codex:Beta"],"raw":false}),
-            json!({"action":"Enter","references":["session:codex:Alpha"],"raw":false}),
-        ]
+        vec![json!({"action":"Read","references":["session:codex:Beta"],"raw":false}),]
     );
     let mut terminal = Terminal::new("normal", true, true);
     terminal.until("Esc cancel");
@@ -578,10 +591,7 @@ fn single_match_never_opens_picker() {
             .filter(|event| event.get("action").is_some())
             .cloned()
             .collect();
-        assert_eq!(
-            actions,
-            vec![json!({"action":"Enter","references":["session:codex:Alpha"],"raw":false})]
-        );
+        assert!(actions.is_empty());
     }
 }
 
@@ -661,6 +671,25 @@ fn printed_references(output: &str) -> Vec<String> {
         .filter(|line| line.starts_with("session:"))
         .map(str::to_owned)
         .collect()
+}
+
+#[test]
+fn picker_marks_both_occurrences_of_a_repeated_target() {
+    let mut terminal = Terminal::new("repeated", true, true);
+    terminal.until("Esc cancel");
+    terminal.send(b"\t\x1b[B\t\r");
+    let (result, _, events) = terminal.finish();
+    assert_eq!(
+        result,
+        json!({"choice":["session:codex:Alpha","session:codex:Alpha"]})
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.get("page").is_some())
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -839,7 +868,7 @@ impl Source for Scripted {
     async fn preview(&self, _: PreviewRequest) -> Result<String> {
         std::future::pending().await
     }
-    fn act(&self, _: Action, _: &[String]) -> Result<()> {
+    fn read(&self, _: &str) -> Result<()> {
         Ok(())
     }
     fn shown(&self, _: &str, _: &[Candidate]) -> Result<()> {
@@ -847,7 +876,7 @@ impl Source for Scripted {
     }
 }
 
-/// The page state in words, with the page number and the cursors known.
+/// The displayed page and whether it was reached through a continuation.
 fn page_state(state: &State) -> String {
     let page = match &state.page {
         CurrentPage::Loading { highlight, .. } => format!("loading, to highlight {highlight:?}"),
@@ -865,9 +894,12 @@ fn page_state(state: &State) -> String {
         CurrentPage::Failed(why) => format!("failed: {why}"),
     };
     format!(
-        "page {} of {:?}: {page}",
-        state.page_number + 1,
-        state.cursors
+        "{}: {page}",
+        if state.cursor.is_some() {
+            "continuation"
+        } else {
+            "first"
+        }
     )
 }
 
@@ -887,7 +919,15 @@ fn page_state_transitions() {
         Page {
             rows: names.iter().map(|name| row(name)).collect(),
             count: Some(3),
-            next: next.map(str::to_owned),
+            incomplete: false,
+            next: next.map(|id| {
+                Cursor::Call(
+                    Box::new(polylogue_model::read::ReadyCall {
+                        request: command_surface::RunnableRequest::new("rows", json!({}), id),
+                    }),
+                    2,
+                )
+            }),
         }
     }
     let source = Arc::new(Scripted(|request| {
@@ -901,61 +941,57 @@ fn page_state_transitions() {
     let mut state = State::new(
         "sessions".into(),
         None,
-        None,
         page(&["Alpha", "Beta"], Some("after Beta")),
     );
     assert_eq!(
         page_state(&state),
-        "page 1 of [None]: loaded Alpha title,Beta title, highlighted 1"
+        "first: loaded Alpha title,Beta title, highlighted 1"
     );
     assert!(!state.settle(), "a loaded page waits for nothing");
 
     // Moving inside a loaded page keeps it loaded.
-    state.move_row(false, &source, &runtime);
-    state.move_row(true, &source, &runtime);
+    state.move_row(false, &source, &runtime).unwrap();
+    state.move_row(true, &source, &runtime).unwrap();
     assert_eq!(
         page_state(&state),
-        "page 1 of [None]: loaded Alpha title,Beta title, highlighted 2"
+        "first: loaded Alpha title,Beta title, highlighted 2"
     );
-    state.marked.push("session:codex:Beta".into());
+    state.marked.push((1, "session:codex:Beta".into()));
 
     // Past the last row the next page is loading, and arrives.
-    state.move_row(true, &source, &runtime);
+    state.move_row(true, &source, &runtime).unwrap();
     assert_eq!(
         page_state(&state),
-        "page 2 of [None, Some(\"after Beta\")]: loading, to highlight First"
+        "continuation: loading, to highlight First"
     );
     assert_eq!(state.highlighted(), None);
     settled(&mut state);
     assert_eq!(
         page_state(&state),
-        "page 2 of [None, Some(\"after Beta\")]: loaded Gamma title, highlighted 1"
+        "continuation: loaded Gamma title, highlighted 1"
     );
-    state.move_row(true, &source, &runtime);
+    state.move_row(true, &source, &runtime).unwrap();
     assert_eq!(
         page_state(&state),
-        "page 2 of [None, Some(\"after Beta\")]: loaded Gamma title, highlighted 1",
+        "continuation: loaded Gamma title, highlighted 1",
         "the last page has no page after it"
     );
 
     // Before the first row the earlier page is loading, and fails.
-    state.move_row(false, &source, &runtime);
-    assert_eq!(
-        page_state(&state),
-        "page 1 of [None, Some(\"after Beta\")]: loading, to highlight Last"
-    );
+    state.move_row(false, &source, &runtime).unwrap();
+    assert_eq!(page_state(&state), "first: loading, to highlight Last");
     settled(&mut state);
-    assert_eq!(
-        page_state(&state),
-        "page 1 of [None, Some(\"after Beta\")]: failed: unavailable"
-    );
+    assert_eq!(page_state(&state), "first: failed: unavailable");
     assert_eq!(state.highlighted(), None);
-    assert_eq!(state.chosen(), ["session:codex:Beta"]);
-    state.move_row(true, &source, &runtime);
-    state.move_row(false, &source, &runtime);
+    assert!(
+        state.chosen().is_empty(),
+        "a failed page cannot confirm old marks"
+    );
+    state.move_row(true, &source, &runtime).unwrap();
+    state.move_row(false, &source, &runtime).unwrap();
     assert_eq!(
         page_state(&state),
-        "page 1 of [None, Some(\"after Beta\")]: failed: unavailable",
+        "first: failed: unavailable",
         "a failed first page has no page on either side"
     );
 
@@ -963,36 +999,149 @@ fn page_state_transitions() {
     // request it replaces takes its highlight with it.
     state.fuzzy.push('a');
     state.restart(&source, &runtime);
-    assert_eq!(
-        page_state(&state),
-        "page 1 of [None]: loading, to highlight First"
-    );
-    assert_eq!(state.chosen(), Vec::<String>::new());
+    assert_eq!(page_state(&state), "first: loading, to highlight First");
+    assert!(state.chosen().is_empty());
     assert!(!state.settle(), "the page has not arrived");
-    state.move_row(true, &source, &runtime);
-    state.move_row(false, &source, &runtime);
-    assert_eq!(
-        page_state(&state),
-        "page 1 of [None]: loading, to highlight First"
-    );
+    state.move_row(true, &source, &runtime).unwrap();
+    state.move_row(false, &source, &runtime).unwrap();
+    assert_eq!(page_state(&state), "first: loading, to highlight First");
     state.fuzzy.push('l');
     state.restart(&source, &runtime);
     settled(&mut state);
     assert_eq!(
         page_state(&state),
-        "page 1 of [None]: loaded Alpha title,Beta title, highlighted 1"
+        "first: loaded Alpha title,Beta title, highlighted 1"
     );
 
     // The earlier page can be asked for while a later one is on its way.
-    state.move_row(true, &source, &runtime);
-    state.move_row(true, &source, &runtime);
+    state.move_row(true, &source, &runtime).unwrap();
+    state.move_row(true, &source, &runtime).unwrap();
     assert_eq!(
         page_state(&state),
-        "page 2 of [None, Some(\"after Beta\")]: loading, to highlight First"
+        "continuation: loading, to highlight First"
     );
-    state.move_row(false, &source, &runtime);
+    state.move_row(false, &source, &runtime).unwrap();
+    assert_eq!(page_state(&state), "first: loading, to highlight Last");
+}
+
+#[test]
+fn picker_spool_requires_a_complete_transfer_and_finds_the_page_65_winner() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut spool = Spool::new(directory.path()).unwrap();
+    let last = 64 * CANDIDATE_PAGE;
+    for ordinal in 0..=last {
+        let mut candidate = row(if ordinal == last { "Sentinel" } else { "Other" });
+        candidate.ordinal = ordinal;
+        spool
+            .append(&serde_json::to_string(&candidate).unwrap())
+            .unwrap();
+    }
+    assert!(spool.confirm(Some(last as u64)).is_err());
+    assert!(spool.confirm(None).is_err());
+    spool.confirm(Some(last as u64 + 1)).unwrap();
+    let request = |text: &str| PageRequest {
+        selection: "sessions".into(),
+        fuzzy: Some(text.into()),
+        cursor: None,
+    };
+    let first = spool.page(&request(""), || false).unwrap();
+    assert_eq!(first.rows.last().unwrap().ordinal, CANDIDATE_PAGE - 1);
+    let second = spool
+        .page(
+            &PageRequest {
+                cursor: first.next,
+                ..request("")
+            },
+            || false,
+        )
+        .unwrap();
+    assert_eq!(second.rows[0].ordinal, CANDIDATE_PAGE);
+    let winner = spool.page(&request("sentinel"), || false).unwrap();
+    assert_eq!(winner.count, Some(1));
+    assert_eq!(winner.rows[0].ordinal, last);
+    assert!(spool.page(&request("other"), || true).is_err());
+    let others = spool.page(&request("other"), || false).unwrap();
+    assert_eq!(others.count, Some(last as u64));
+    assert_eq!(others.rows.len(), CANDIDATE_PAGE);
+    assert_eq!(others.rows[0].ordinal, 0);
+    assert!(others.next.is_some());
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn picker_incomplete_singleton_needs_confirmation() {
+    let mut page = Page {
+        rows: vec![row("Alpha")],
+        incomplete: true,
+        ..Page::default()
+    };
+    assert!(!page.singleton());
+    page.incomplete = false;
+    page.count = Some(2);
+    assert!(!page.singleton());
+    page.count = Some(1);
+    assert!(page.singleton());
+    page.rows[0].ordinal = 2;
+    page.count = None;
+    assert!(!page.singleton());
+}
+
+#[test]
+fn picker_resume_keeps_destination_out_of_candidate_scope() {
+    use crate::protocol::steps::ResumeStep;
+    let mut resume: ResumeStep = serde_json::from_value(json!({
+        "in":"codex","at":"message:claude-code:u1","stop_source":true,
+        "cwd":"/destination","for":"claude-code:s1","page_size":4
+    }))
+    .unwrap();
+    let listing = resume.take_listing();
     assert_eq!(
-        page_state(&state),
-        "page 1 of [None, Some(\"after Beta\")]: loading, to highlight Last"
+        serde_json::to_value(listing).unwrap(),
+        json!({"for":"claude-code:s1","page_size":4})
     );
+    assert_eq!(
+        serde_json::to_value(resume).unwrap(),
+        json!({
+            "in":"codex","at":"message:claude-code:u1","stop_source":true,"cwd":"/destination"
+        })
+    );
+    let mut ordinary = ResumeStep {
+        cwd: Some("/candidates".into()),
+        ..ResumeStep::default()
+    };
+    assert_eq!(ordinary.take_listing().cwd, Some("/candidates".into()));
+    assert_eq!(ordinary, ResumeStep::default());
+}
+
+#[test]
+fn picker_backtracking_preserves_each_cursor_and_replaces_abandoned_pages() {
+    let mut back = BackPages::default();
+    for ordinal in 1..=65 {
+        back.push(&Cursor::File { byte: 137, ordinal }).unwrap();
+    }
+    assert!(matches!(
+        back.pop().unwrap(),
+        Some(Cursor::File { ordinal: 65, .. })
+    ));
+    back.push(&Cursor::Call(
+        Box::new(polylogue_model::read::ReadyCall {
+            request: command_surface::RunnableRequest::new(
+                "rows",
+                json!({"selection":"sessions"}),
+                "replacement",
+            ),
+        }),
+        12,
+    ))
+    .unwrap();
+    let Some(Cursor::Call(call, 12)) = back.pop().unwrap() else {
+        panic!()
+    };
+    assert_eq!(call.request.request_id, "replacement");
+    for expected in (1..=64).rev() {
+        assert!(
+            matches!(back.pop().unwrap(), Some(Cursor::File { byte:137, ordinal }) if ordinal == expected)
+        );
+    }
+    assert!(back.pop().unwrap().is_none());
 }

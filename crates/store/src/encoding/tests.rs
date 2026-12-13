@@ -134,12 +134,9 @@ fn row_frames_and_message_content_read_back_across_sizes() {
         }))
         .unwrap();
         let before = message.clone();
-        let (content, pieces) = message_content(&mut message, &[]).unwrap();
+        let content = message_content(&mut message, &[]).unwrap();
         assert_eq!(message, before);
-        assert_eq!(
-            read_message_content(&content, true).unwrap(),
-            (message.clone(), pieces)
-        );
+        assert_eq!(read_message_content(&content, true).unwrap().0, message);
         let (mut header, block_count) = read_message_fields(&content).unwrap();
         assert!(header.blocks.is_empty());
         assert_eq!(block_count, message.blocks.len());
@@ -217,10 +214,9 @@ fn prepared_rows_preserve_values_for_every_block_kind() {
     }))
     .unwrap();
     let mut stored = message.clone();
-    let (content, packed_pieces) = message_content(&mut stored, &[]).unwrap();
+    let content = message_content(&mut stored, &[]).unwrap();
     let (read, pieces) = read_message_content(&content, false).unwrap();
     assert_eq!(pieces.len(), message.blocks.len());
-    assert_eq!(packed_pieces, pieces);
     for ((block, piece), read) in message.blocks.iter().zip(&pieces).zip(&read.blocks) {
         let mut body = block.clone();
         match &mut body {
@@ -461,27 +457,5 @@ fn hook_event_copies_with_differing_bytes_share_one_identity() {
     assert_ne!(
         id(&event("claude-code:s", json!({"cwd": "/w"}))),
         id(&event("claude-code:s", json!({"cwd": "/x"})))
-    );
-}
-
-#[test]
-fn a_content_group_crosses_a_work_file_as_base64_text_and_back() {
-    let group = crate::content::Group {
-        hash: [7; 32],
-        body: vec![0, 1, 2, 250, 255],
-    };
-    let json = serde_json::to_value(&group).unwrap();
-    assert_eq!(
-        json,
-        json!({"hash": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=", "body": "AAEC+v8="})
-    );
-    let back: crate::content::Group = serde_json::from_value(json).unwrap();
-    assert_eq!(back, group);
-    let short = json!({"hash": "AAEC+v8=", "body": ""});
-    assert_eq!(
-        serde_json::from_value::<crate::content::Group>(short)
-            .unwrap_err()
-            .to_string(),
-        "5 bytes do not fit the field"
     );
 }

@@ -35,7 +35,7 @@ fn ids(f: &WriterArchive, text: &str, field: &str) -> Vec<String> {
     let mut options = options();
     options.page_size = None;
     options.fields = vec![field.into()];
-    let selected = reader.prepare_selection(text, &options).unwrap();
+    let selected = reader.prepare_query_selection(text, &options).unwrap();
     all_rows(&reader, &selected)
         .into_iter()
         .map(|row| row.values[field].as_str().unwrap_or_default().to_owned())
@@ -582,10 +582,10 @@ fn pending_outcome_matches_open_live_call() {
     options.page_size = None;
     options.fields = vec!["message".into(), "outcome".into()];
     let selected = reader
-        .prepare_selection("tool_calls where message:test:open", &options)
+        .prepare_query_selection("tool_calls where message:test:open", &options)
         .unwrap();
     reader
-        .visit_selection::<SelectionError>(&selected, crate::read::VisitFrom::First, None, |row| {
+        .visit_selection::<StoreError>(&selected, crate::read::VisitFrom::First, None, |row| {
             assert_eq!(row.values["outcome"], "pending");
             Ok(ControlFlow::Continue(()))
         })

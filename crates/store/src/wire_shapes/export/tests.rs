@@ -302,7 +302,7 @@ fn header_line_failures_preserve_counts_and_allow_valid_items_and_complete() {
             ExportDelivery::seed(),
         )
         .unwrap();
-    assert!(!is_refusal(&header));
+    assert!(!is_refusal(&header.clone().prepare(|_| Ok(None)).unwrap()));
     apply_step(&mut conn, 2, &header).unwrap();
     let started: ChainParse = serde_json::from_str(&state(&conn)).unwrap();
     assert!(!started.refused_export);

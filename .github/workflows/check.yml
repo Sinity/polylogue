@@ -32,7 +32,9 @@ env:
   # A fresh runner gains nothing from incremental state; the dev profile
   # keeps Cargo's default for local type checks.
   CARGO_INCREMENTAL: "0"
-  CHECKOUT_TEST: 'test(=sandbox::cargo_xtask_run_serves_its_scratch_archive_and_stops_with_its_daemon)'
+  COMPILER_TESTS: >-
+    test(=sandbox::cargo_xtask_run_serves_its_scratch_archive_and_stops_with_its_daemon) |
+    test(=tests::selections_build_their_packages_with_their_test_features)
 
 concurrency:
   # A newer push supersedes an older run on the same ref: on master the newest
@@ -83,24 +85,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          # A batch has at most eight staged squashes and one original parent.
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'land-queue-') && 9 || 2 }}
           ref: ${{ inputs.rev || '' }}
       - id: rust
         uses: ./.github/actions/rust
         with:
           rev: ${{ inputs.rev || '' }}
       - run: cargo xtask fast
-      # Against master: the pull request's merge commit's first parent, or
-      # the tip a staging batch was built on.
+      # Tree-based evidence reused from staging does not prove the
+      # transition from the first parent of the landed commit.
       - name: The recorded schema does not go back
-        if: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'land-queue-')) }}
+        if: ${{ github.event_name == 'pull_request' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'land-queue-')) }}
         run: |
-          base=HEAD^1
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
-            git fetch -q --no-tags --depth=1 origin master
-            base=FETCH_HEAD
+            cargo xtask schema-history --staging
+          else
+            cargo xtask schema-history --base HEAD^1
           fi
-          cargo xtask schema-history --base "$base"
       # Pruning checks Clippy, test and xtask artifacts against this checkout.
       # An earlier lint failure can still yield a complete build, but a failed
       # preparation can leave a mix of artifacts from this and the restored commit.
@@ -136,15 +138,14 @@ jobs:
         with:
           rev: ${{ inputs.rev || github.sha }}
       - run: cargo xtask test-archive "$RUNNER_TEMP/tests.tar.zst"
-      # This scenario invokes `cargo xtask run` in the checkout. Keep it
-      # with the compiler artifacts it needs for that real Cargo invocation.
-      - name: Exercise the development launcher with the warm build
-        run: cargo xtask test -E "$CHECKOUT_TEST" --junit "$RUNNER_TEMP/launcher.xml"
+      # The launcher and selection fixture invoke Cargo from their tests.
+      - name: Run the tests that need a compiler
+        run: cargo xtask test -E "$COMPILER_TESTS" --junit "$RUNNER_TEMP/builder.xml"
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: junit-launcher
-          path: ${{ runner.temp }}/launcher.xml
+          name: junit-builder
+          path: ${{ runner.temp }}/builder.xml
           if-no-files-found: ignore
           overwrite: true
       - uses: actions/upload-artifact@v4
@@ -173,7 +174,7 @@ jobs:
       - uses: ./.github/actions/rust
         with:
           rev: ${{ inputs.rev || github.sha }}
-          restore-build: 'false'
+          mode: archive
       - uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ needs.test-build.outputs.artifact }}
@@ -191,10 +192,23 @@ jobs:
           path = "junit.xml"
           report-skipped = "all"
           JUNIT
-          cargo nextest run --tool-config-file "ci:$RUNNER_TEMP/nextest-junit.toml" \
+          # GitHub's image supplies Rust via PATH even without Rust job setup.
+          IFS=: read -r -a path_entries <<< "$PATH"
+          runtime_path=()
+          for entry in "${path_entries[@]}"; do
+            if [[ -n "$entry" && ! -x "$entry/cargo" && ! -x "$entry/rustc" ]]; then
+              runtime_path+=("$entry")
+            fi
+          done
+          PATH=$(IFS=:; echo "${runtime_path[*]}")
+          unset CARGO RUSTC
+          if command -v cargo || command -v rustc; then
+            exit 1
+          fi
+          cargo-nextest nextest run --tool-config-file "ci:$RUNNER_TEMP/nextest-junit.toml" \
             --archive-file "$RUNNER_TEMP/tests.tar.zst" \
             --extract-to "$GITHUB_WORKSPACE" --workspace-remap "$GITHUB_WORKSPACE" \
-            --partition hash:${{ matrix.shard }}/4 --no-tests=fail -E "!($CHECKOUT_TEST)"
+            --partition hash:${{ matrix.shard }}/4 --no-tests=fail -E "!($COMPILER_TESTS)"
       # The report names every test's outcome and duration, so a flaky test
       # can be traced across recorded runs.
       - if: ${{ !cancelled() }}
@@ -218,7 +232,8 @@ jobs:
       - uses: ./.github/actions/rust
         with:
           rev: ${{ inputs.rev || '' }}
-      - run: cargo xtask nix ${{ github.event_name == 'pull_request' && '--base HEAD^1' || '' }}
+          mode: nix
+      - run: nix build --no-link .#checks.x86_64-linux.quick
 
   browser:
     needs: verified

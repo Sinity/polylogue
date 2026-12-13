@@ -4,15 +4,6 @@ use polylogue_model::SessionId;
 use polylogue_store::fault::{self, Action};
 use std::time::{Duration, Instant};
 
-/// Lets the runtime join a deliberately held worker if an assertion fails.
-struct ReleaseFault;
-
-impl Drop for ReleaseFault {
-    fn drop(&mut self) {
-        fault::release();
-    }
-}
-
 /// One session is parsed, then five more are written together and the
 /// parse of the first of them is held. A stop then discards the held
 /// parse's private reading, keeps its stored bytes and starts no queued
@@ -354,7 +345,7 @@ fn a_new_archive_shows_files_newest_first_whatever_tool_wrote_them() {
         &Default::default(),
     )
     .unwrap();
-    let release = ReleaseFault;
+    let release = fault::ReleaseOnDrop;
     assert!(fault::wait_held_within(Duration::from_secs(30)));
     // What the worker handed over before the held parse is stored and
     // committed by the writer's own threads; wait for them, not the pool.
@@ -393,6 +384,8 @@ fn a_new_archive_shows_files_newest_first_whatever_tool_wrote_them() {
         crate::test_daemon::read_call(polylogue_reading::ReadRequest {
             start: Default::default(),
             references: None,
+            accepted_question: None,
+            fixed_run: None,
             target: format!("session:{codex_new}"),
             options: ReadOptions {
                 view: View::Tree,
@@ -613,9 +606,8 @@ fn a_stop_during_derivation_leaves_the_session_due_and_restart_derives_it() {
     resumed.shutdown().unwrap();
 }
 
-/// A stop while an import parses a stored export ends it between items:
-/// the import is not reported done, no later item is parsed, and importing
-/// it again after a restart finishes the export, each item once.
+/// Stopping during an admitted export leaves an exact receipt with
+/// pending readability. The next import finishes the same revision.
 #[test]
 fn a_stop_during_an_import_is_not_reported_done_and_importing_again_finishes_it() {
     let mut daemon = crate::test_daemon::start_with_workers("before the import", 1);
@@ -660,10 +652,22 @@ fn a_stop_during_an_import_is_not_reported_done_and_importing_again_finishes_it(
     let answer = crate::client::receive(&mut client, None, |_| Ok(false))
         .unwrap()
         .expect("the import answers");
-    assert!(
-        answer.value().is_none(),
-        "a stopped import is not reported done: {answer:?}"
+    let command_surface::Outcome::Degraded { value, .. } = answer.outcome else {
+        panic!("the stopped import must retain its admission receipt: {answer:?}");
+    };
+    let receipt: polylogue_engine::ImportReport = serde_json::from_value(value).unwrap();
+    assert!(matches!(
+        &receipt.readable,
+        polylogue_engine::Readable::Incomplete { pending, failed }
+            if pending == &receipt.imported && pending.len() == 1 && failed.is_empty()
+    ));
+    let accepted = receipt.members[0].accepted.as_ref().unwrap();
+    let bytes = std::fs::read(&export).unwrap();
+    assert_eq!(
+        accepted.input,
+        polylogue_model::BlobHash::of(&bytes).to_string()
     );
+    assert_eq!(accepted.bytes, bytes.len() as u64);
 
     let session = |n: usize| SessionId::parse(&format!("claude-ai:imported-{n}")).unwrap();
     {
@@ -676,10 +680,16 @@ fn a_stop_during_an_import_is_not_reported_done_and_importing_again_finishes_it(
         );
     }
     let mut resumed = crate::test_daemon::start_runtime(&root, daemon.config.clone()).unwrap();
-    crate::test_answers::ok(
+    let retried: polylogue_engine::ImportReport = serde_json::from_value(crate::test_answers::ok(
         crate::test_daemon::Call::new("import", serde_json::json!({"paths": [export]}))
             .answer(&resumed.daemon),
-    );
+    ))
+    .unwrap();
+    assert_eq!(retried.readable, polylogue_engine::Readable::Now);
+    assert_eq!(retried.already_stored.len(), 1);
+    let retried_member = retried.members[0].accepted.as_ref().unwrap();
+    assert_eq!(retried_member.input, accepted.input);
+    assert_eq!(retried_member.chain, accepted.chain);
     let reader = resumed.daemon.reads.reader().unwrap();
     let texts: Vec<String> = (0..3)
         .flat_map(|n| reader.messages(&session(n), false).unwrap())
@@ -735,7 +745,7 @@ fn status_reports_a_source_walk_and_what_the_loop_then_did() {
         &Default::default(),
     )
     .unwrap();
-    let release_walk = ReleaseFault;
+    let release_walk = fault::ReleaseOnDrop;
     assert!(
         fault::wait_held_within(Duration::from_secs(30)),
         "the walk did not reach the last file"
@@ -744,7 +754,7 @@ fn status_reports_a_source_walk_and_what_the_loop_then_did() {
         let mut request = test_daemon::Call::new(operation, arguments);
         // The fixture checks observations during a held walk, independent
         // of the host's scheduling within the interactive latency budget.
-        request.deadline = command_surface::Deadline::Milliseconds(10_000);
+        request.request.deadline = command_surface::Deadline::Milliseconds(10_000);
         request.answer(&runtime.daemon)
     };
     let read_status = || {
@@ -831,4 +841,42 @@ fn status_reports_a_source_walk_and_what_the_loop_then_did() {
     );
     runtime.shutdown().unwrap();
     fault::clear();
+}
+
+#[test]
+fn parked_requests_remain_admitted_and_regain_priority_after_unwind() {
+    let requests = super::Requests::default();
+    let follow = requests.enter().unwrap();
+    follow.foreground(true);
+    let write = requests.enter().unwrap();
+    write.foreground(true);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        follow.waiting(|| {
+            assert!(requests.has_foreground());
+            drop(write);
+            let _turn = requests.background().unwrap();
+            assert_eq!(requests.running(), 1);
+            let deadline = requests.refuse();
+            assert!(requests.enter().is_err());
+            assert_eq!(requests.refuse(), deadline);
+            panic!("interrupted follow");
+        });
+    }));
+    assert_eq!(
+        unwound.unwrap_err().downcast_ref::<&str>(),
+        Some(&"interrupted follow")
+    );
+    assert!(requests.has_foreground());
+    drop(follow);
+    assert_eq!(requests.wait(), 0);
+    assert!(!requests.has_foreground());
+}
+
+#[test]
+fn yielding_a_stream_releases_the_reader_outside_the_gate() {
+    let requests = super::Requests::default();
+    let foreground = requests.enter().unwrap();
+    foreground.foreground(true);
+    requests.idle_releasing(|| drop(foreground)).unwrap();
+    assert_eq!(requests.running(), 0);
 }

@@ -1,13 +1,11 @@
 //! Failures while composing, paging or streaming a reading.
 use polylogue_render::pager::PageError;
-use polylogue_store::{StoreError, selection::SelectionError};
+use polylogue_store::StoreError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
     Store(#[from] StoreError),
-    #[error(transparent)]
-    Selection(#[from] SelectionError),
     #[error(transparent)]
     Layout(polylogue_render::ReadError),
     #[error(transparent)]
@@ -39,7 +37,6 @@ impl Error {
         use polylogue_model::Code;
         match self {
             Self::Store(error) => error.code(),
-            Self::Selection(error) => error.code(),
             Self::Layout(polylogue_render::ReadError::MissingPreparedData { .. }) => {
                 Code::NotYetAvailable
             }
@@ -91,12 +88,12 @@ impl Error {
 }
 impl From<polylogue_store::query::QueryError> for Error {
     fn from(error: polylogue_store::query::QueryError) -> Self {
-        Self::Selection(SelectionError::Query(error))
+        Self::Store(error.into())
     }
 }
 impl From<query_language::Error> for Error {
     fn from(error: query_language::Error) -> Self {
-        Self::Selection(SelectionError::Language(error))
+        Self::Store(error.into())
     }
 }
 impl From<polylogue_model::Reason> for Error {

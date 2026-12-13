@@ -159,6 +159,8 @@ fn read(d: &test_daemon::TestDaemon, target: &str, options: ReadOptions) -> Read
     let response = (crate::test_daemon::read_call(polylogue_reading::ReadRequest {
         start: Default::default(),
         references: None,
+        accepted_question: None,
+        fixed_run: None,
         target: target.into(),
         options,
         delivery: polylogue_model::read::ReadDelivery::Page,
@@ -354,7 +356,7 @@ fn the_last_page_follows_what_the_session_appends() {
     let follow = last.document.footer.follow.expect("a follow call");
     let status = |arguments: StatusArguments| -> Status {
         let mut call = Call::new("status", serde_json::to_value(arguments).unwrap());
-        call.deadline = command_surface::Deadline::None;
+        call.request.deadline = command_surface::Deadline::None;
         let value = crate::protocol::into_value(call.answer(&d.daemon)).unwrap();
         serde_json::from_value(value).unwrap()
     };
@@ -711,6 +713,7 @@ fn the_context_meter_estimates_from_stored_sums_what_context_at_computes() {
         start: 0,
         end: index.entries.len(),
         inherited: false,
+        inherited_branch: None,
         joined_by: None,
     }];
     let mut meters = Vec::new();
@@ -977,6 +980,8 @@ fn context_result_data_and_attachments_survive_entry_windows_and_page_boundaries
             let request = polylogue_reading::ReadRequest {
                 start: Default::default(),
                 references: None,
+                accepted_question: None,
+                fixed_run: None,
                 target: target.into(),
                 options,
                 delivery: polylogue_model::read::ReadDelivery::Page,
@@ -1086,8 +1091,8 @@ fn composed_context_streams_keep_distinct_physical_session_headers_once() {
                 reader.session_commit(&header.session.id).unwrap()
             );
             assert_eq!(
-                header.copied_prefixes,
-                reader.copied_prefixes(&header.session.id).unwrap()
+                header.copy_sources,
+                reader.copy_sources(&header.session.id).unwrap()
             );
         }
         for record in &originals {
@@ -1136,6 +1141,8 @@ fn context_removals_are_one_line_per_unit_and_the_budget_bounds_the_page() {
     let response = (crate::test_daemon::read_call(polylogue_reading::ReadRequest {
         start: Default::default(),
         references: None,
+        accepted_question: None,
+        fixed_run: None,
         target: "session:claude-code:many".into(),
         options: ReadOptions {
             view: View::Context,
@@ -1506,7 +1513,7 @@ fn a_word_search_takes_added_columns_on_every_surface() {
     assert_eq!(socket["reply"]["rows"][0]["messages"], 1);
     // One prompt and no model response: nothing is priced, so no cost.
     assert!(socket["reply"]["rows"][0]["cost"].is_null(), "{socket}");
-    let archive = polylogue_store::Archive::at(&d.daemon.archive.root);
+    let archive = polylogue_store::paths::HomePaths::of(&d.daemon.archive.root);
     let mcp = crate::mcp::tests::structured_call_as(
         &archive,
         "rows",

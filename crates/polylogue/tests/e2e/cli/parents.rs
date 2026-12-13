@@ -13,7 +13,7 @@ fn exported(name: &str, text: &str, parent: Option<(&str, Option<&str>)>) -> Vec
     .unwrap();
     let mut records = vec![
         Record::Session(bundle::SessionRecord {
-            copied_prefixes: Vec::new(),
+            copy_sources: Vec::new(),
             reference: format!("session:{}", session.id),
             commit: 1,
             session,
@@ -21,6 +21,7 @@ fn exported(name: &str, text: &str, parent: Option<(&str, Option<&str>)>) -> Vec
         Record::Message(Box::new(bundle::MessageRecord {
             reference: format!("message:{}", message.id),
             commit: 1,
+            owner: message.session.clone(),
             order: 0,
             source_version: message.content_hash().unwrap(),
             block_count: 1,
@@ -40,6 +41,7 @@ fn exported(name: &str, text: &str, parent: Option<(&str, Option<&str>)>) -> Vec
         records.push(Record::Link(bundle::LinkRecord {
             reference: bundle::LinkRecord::reference(&link),
             commit: 1,
+            recorded_copy: link.copies_prefix,
             link,
         }));
     }
@@ -51,8 +53,11 @@ fn write_bundle(path: &Path, sessions: Vec<Vec<Record>>) -> Vec<u8> {
     let manifest = bundle::Manifest {
         format: bundle::FORMAT.into(),
         version: bundle::VERSION,
-        query: format!("query:{}", "a".repeat(64)),
-        query_text: "sessions".into(),
+        selection: bundle::SelectionProof::Query {
+            query: polylogue_model::BlobHash([170; 32]),
+        },
+        execution: None,
+        selector: "sessions".into(),
         ran_at: polylogue_model::Timestamp::from_unix_ms(1).unwrap(),
         read_position: polylogue_model::ReadPosition {
             index_instance: "synthetic".into(),
@@ -132,12 +137,12 @@ fn read(
     assert!(matches!(out.status.code(), Some(0 | 5)), "{out:?}");
     let exit_code = out.status.code();
     let mut page = read_page(json(&out));
-    let mut items = super::read_current::Items::default();
+    let mut items = Items::default();
     let mut seen = std::collections::BTreeSet::new();
     let mut pages = 0;
     loop {
         assert!(!page.document.items.is_empty(), "empty continuation");
-        items.push(&page);
+        items.extend(&page.document.items);
         pages += 1;
         let Some(next) = page.document.footer.next else {
             break;
@@ -149,7 +154,7 @@ fn read(
         page = followed_page(env, &next);
     }
     Reading {
-        items: items.into_values(),
+        items: items.finish(),
         pages,
         exit_code,
     }
@@ -208,6 +213,383 @@ fn lineage(reading: &Reading) -> &polylogue_model::read::ValueState<bool> {
 }
 fn sid(name: &str) -> polylogue_model::SessionId {
     polylogue_model::SessionId::parse(&format!("claude-code:{name}")).unwrap()
+}
+
+const CODEX_PARENT: &str = "019a0000-0000-7000-8000-000000000001";
+const CODEX_CHILD: &str = "019a0000-0000-7000-8000-000000000002";
+
+fn archive_fixture(root: &Path) -> crate::Fixture {
+    std::fs::create_dir_all(root).unwrap();
+    crate::Fixture::new(
+        &root.join("archive"),
+        &root.join("home"),
+        &root.join("config"),
+    )
+}
+
+fn codex_through_point(home: &Path) {
+    let rollouts = home.join(".codex/sessions/2026/03/01");
+    std::fs::create_dir_all(&rollouts).unwrap();
+    let record = |n: u64, kind: &str, payload: serde_json::Value| {
+        format!(
+            "{}\n",
+            json!({"timestamp":format!("2026-03-01T10:00:{n:02}Z"),
+                   "ordinal":n,"type":kind,"payload":payload})
+        )
+    };
+    let message = |n, id, text| {
+        record(
+            n,
+            "response_item",
+            json!({"type":"message","id":id,"role":"user",
+            "content":[{"type":"input_text","text":text}]}),
+        )
+    };
+    let parent_header = json!({"id":CODEX_PARENT,"session_id":CODEX_PARENT,"source":"exec",
+        "timestamp":"2026-03-01T10:00:00Z","cwd":"/work/synthetic"});
+    let first = message(3, "through", "copied through point");
+    let parent = record(1, "session_meta", parent_header.clone())
+        + &first
+        + &message(5, "parent-tail", "outside the cut");
+    let child = record(
+        1,
+        "session_meta",
+        json!({"id":CODEX_CHILD,"session_id":CODEX_PARENT,
+            "parent_thread_id":CODEX_PARENT,"forked_from_id":CODEX_PARENT,"thread_source":"subagent",
+            "subagent_history_start_ordinal":4,"source":{"subagent":{"thread_spawn":{
+                "parent_thread_id":CODEX_PARENT,"depth":1}}}}),
+    ) + &record(2, "session_meta", parent_header)
+        + &first
+        + &message(4, "child-own", "child's own message");
+    for (id, bytes) in [(CODEX_PARENT, parent), (CODEX_CHILD, child)] {
+        std::fs::write(
+            rollouts.join(format!("rollout-2026-03-01T10-00-00-{id}.jsonl")),
+            bytes,
+        )
+        .unwrap();
+    }
+}
+
+fn write_reading_bundle(env: &crate::Fixture, selection: &str, output: &Path) -> Vec<Record> {
+    std::fs::create_dir(output).unwrap();
+    let out = cli(
+        env,
+        &[
+            "--deadline",
+            "none",
+            "--json",
+            selection,
+            "read",
+            "--format",
+            "jsonl",
+            "--hide",
+            "inherited",
+            "--to",
+            output.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    std::fs::read_to_string(output.join("records.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn import_reading_bundle(env: &crate::Fixture, bundle: &Path) {
+    let out = cli(
+        env,
+        &[
+            "--deadline",
+            "none",
+            "--json",
+            "import",
+            bundle.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    wait_caught_up(env);
+}
+
+fn assert_codex_through_point(env: &crate::Fixture) {
+    let child = read(env, &format!("codex:{CODEX_CHILD}"), true, "json", "10000");
+    assert_eq!(messages(&child), ["codex:through", "codex:child-own"]);
+    assert!(issues(&child).is_empty(), "{:?}", issues(&child));
+}
+
+#[test]
+fn native_bundle_through_point_survives_whole_and_repeated_transfers() {
+    let root = tempfile::tempdir().unwrap();
+    let original = root.path().join("original");
+    let source = archive_fixture(&original);
+    codex_through_point(&original.join("home"));
+    let _source = start_daemon(&source);
+    wait_status(&source, |status| status["store"]["messages"] == 3);
+    assert_codex_through_point(&source);
+
+    let query = "sessions where origin:codex AND physical:true";
+    let mut first_records = None;
+    let mut previous = &source;
+    let restores = ["first", "second"].map(|name| archive_fixture(&root.path().join(name)));
+    let mut daemons = Vec::new();
+    for (generation, target) in restores.iter().enumerate() {
+        let path = root.path().join(format!("whole-{generation}"));
+        let records = write_reading_bundle(previous, query, &path);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| matches!(r, Record::Session(_)))
+                .count(),
+            2
+        );
+        let link = records
+            .iter()
+            .find_map(|record| match record {
+                Record::Link(record) if record.link.branch_point.is_some() => Some(&record.link),
+                _ => None,
+            })
+            .expect("the transfer carries the recorded branch point");
+        assert_eq!(
+            link.branch_point.as_ref().unwrap().to_string(),
+            "codex:through"
+        );
+        let mut orders = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Message(record) => Some((
+                    record.message.id.clone(),
+                    record.message.session.clone(),
+                    record.order,
+                    record.source_version,
+                )),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        orders.sort();
+        match &first_records {
+            Some(first) => assert_eq!(&orders, first),
+            None => first_records = Some(orders),
+        }
+        daemons.push(start_daemon(target));
+        import_reading_bundle(target, &path);
+        assert_codex_through_point(target);
+        previous = target;
+    }
+}
+
+#[test]
+fn native_bundle_through_point_replays_when_subset_parent_arrives() {
+    let root = tempfile::tempdir().unwrap();
+    let original = root.path().join("original");
+    let source = archive_fixture(&original);
+    codex_through_point(&original.join("home"));
+    let _source = start_daemon(&source);
+    wait_status(&source, |status| status["store"]["messages"] == 3);
+    assert_codex_through_point(&source);
+
+    let subset = root.path().join("subset");
+    let child = format!("codex:{CODEX_CHILD}");
+    let records = write_reading_bundle(&source, &format!("session:{child}"), &subset);
+    let names: Vec<_> = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Message(record) => Some(record.message.id.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, ["codex:child-own"]);
+    assert!(records.iter().any(|record| matches!(record, Record::Link(record)
+        if record.link.branch_point.as_ref().is_some_and(|point| point.to_string() == "codex:through"))));
+    let target = archive_fixture(&root.path().join("restored"));
+    let _target = start_daemon(&target);
+    import_reading_bundle(&target, &subset);
+    let partial = read(&target, &child, true, "json", "10000");
+    assert_eq!(messages(&partial), ["codex:child-own"]);
+    assert!(partial.items.iter().any(|item| matches!(
+        &item.kind,
+        polylogue_model::read::ItemKind::LinkIssue { .. }
+            | polylogue_model::read::ItemKind::Indicator {
+                indicator: polylogue_model::read::IndicatorKind::Continues,
+                ..
+            }
+    )));
+
+    let parent = root.path().join("parent");
+    write_reading_bundle(&source, &format!("session:codex:{CODEX_PARENT}"), &parent);
+    import_reading_bundle(&target, &parent);
+    assert_codex_through_point(&target);
+}
+
+#[test]
+fn native_bundle_preserves_absent_empty_and_mixed_copy_runs() {
+    use polylogue_model::{CopyMode, CopyRun, PrefixSource};
+
+    let root = tempfile::tempdir().unwrap();
+    let source = archive_fixture(&root.path().join("original"));
+    let _source = start_daemon(&source);
+    let parent = sid("copy-parent");
+    let empty = sid("empty-list");
+    let mixed = sid("mixed-runs");
+    let make_run = |child, mode, input: &str| CopyRun {
+        parent: parent.clone(),
+        child,
+        mode,
+        source: PrefixSource {
+            input: input.into(),
+            chain: 1,
+            parse_version: "synthetic=1".into(),
+        },
+    };
+    let empty_run = make_run(empty, CopyMode::Listed, "empty-original");
+    let listed_run = make_run(mixed.clone(), CopyMode::Listed, "listed-original");
+    let chain_run = make_run(mixed, CopyMode::FromChain, "chain-original");
+    let declarations = [
+        ("empty-list", vec![(empty_run, 0)]),
+        (
+            "mixed-runs",
+            vec![(listed_run.clone(), 1), (chain_run.clone(), 1)],
+        ),
+        ("absent-list", Vec::new()),
+    ];
+    let mut parent_records = exported("copy-parent", "shared prompt", None);
+    let witnesses = vec![
+        bundle::CopiedFor {
+            run: listed_run,
+            position: [u64::MAX, 7],
+            agreeing_blocks: None,
+        },
+        bundle::CopiedFor {
+            run: chain_run,
+            position: [24, 3],
+            agreeing_blocks: None,
+        },
+    ];
+    let Record::Message(parent_message) = &mut parent_records[1] else {
+        unreachable!()
+    };
+    parent_message.copied_for = witnesses.clone();
+    let mut records = vec![parent_records];
+    for (name, sources) in declarations {
+        let mut child = exported(
+            name,
+            "own prompt",
+            Some(("copy-parent", Some("copy-parent-message"))),
+        );
+        let Record::Session(session) = &mut child[0] else {
+            unreachable!()
+        };
+        session.copy_sources = sources
+            .into_iter()
+            .map(|(run, count)| bundle::CopyDeclaration {
+                run,
+                expected_members: Some(count),
+            })
+            .collect();
+        records.push(child);
+    }
+    let input = root.path().join("observed.jsonl");
+    write_bundle(&input, records);
+    import_reading_bundle(&source, &input);
+
+    let target = archive_fixture(&root.path().join("restored"));
+    let _target = start_daemon(&target);
+    let subset = root.path().join("children");
+    let subset_records = write_reading_bundle(
+        &source,
+        "sessions where physical:true AND NOT id:claude-code:copy-parent",
+        &subset,
+    );
+    let expected = [
+        ("absent-list", None),
+        ("empty-list", Some(&[0][..])),
+        ("mixed-runs", Some(&[1, 1][..])),
+    ];
+    for (name, counts) in expected {
+        let header = subset_records
+            .iter()
+            .find_map(|record| match record {
+                Record::Session(record) if record.session.id.native().as_str() == name => {
+                    Some(record)
+                }
+                _ => None,
+            })
+            .expect("selected physical child");
+        assert_eq!(
+            header
+                .copy_sources
+                .iter()
+                .map(|copy| copy.expected_members.unwrap())
+                .collect::<Vec<_>>(),
+            counts.unwrap_or(&[]),
+            "{name}"
+        );
+    }
+    import_reading_bundle(&target, &subset);
+
+    let bare_parent = root.path().join("parent-without-witnesses.jsonl");
+    write_bundle(
+        &bare_parent,
+        vec![exported("copy-parent", "shared prompt", None)],
+    );
+    import_reading_bundle(&target, &bare_parent);
+    let partial = read(
+        &target,
+        &sid("mixed-runs").to_string(),
+        true,
+        "json",
+        "10000",
+    );
+    assert_eq!(texts(&partial), ["own prompt"]);
+    let missing: std::collections::BTreeSet<_> = issues(&partial)
+        .into_iter()
+        .map(|issue| {
+            let polylogue_model::read::ParentIssue::IncompleteCopy {
+                run,
+                expected: 1,
+                available: 0,
+            } = issue
+            else {
+                panic!("unexpected issue {issue:?}");
+            };
+            *run
+        })
+        .collect();
+    assert_eq!(
+        missing,
+        witnesses.iter().map(|copy| copy.run.clone()).collect()
+    );
+
+    let parent_bundle = root.path().join("parent");
+    let parent_records =
+        write_reading_bundle(&source, "session:claude-code:copy-parent", &parent_bundle);
+    let mut observed = parent_records
+        .iter()
+        .find_map(|record| match record {
+            Record::Message(record) => Some(record.copied_for.clone()),
+            _ => None,
+        })
+        .expect("parent's own message");
+    let mut expected = witnesses;
+    observed.sort();
+    expected.sort();
+    assert_eq!(observed, expected);
+    import_reading_bundle(&target, &parent_bundle);
+
+    for archive in [&source, &target] {
+        for (name, want) in [
+            ("absent-list", &["shared prompt", "own prompt"][..]),
+            ("empty-list", &["own prompt"][..]),
+            ("mixed-runs", &["shared prompt", "own prompt"][..]),
+        ] {
+            let restored = read(archive, &sid(name).to_string(), true, "json", "10000");
+            assert_eq!(texts(&restored), want, "{name}");
+            assert!(
+                issues(&restored).is_empty(),
+                "{name}: {:?}",
+                issues(&restored)
+            );
+        }
+    }
 }
 
 #[test]

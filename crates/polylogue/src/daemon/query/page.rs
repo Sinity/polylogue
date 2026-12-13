@@ -2,8 +2,10 @@
 use super::{Failure, Options, Program};
 use polylogue_model::ReadPosition;
 use polylogue_store::vectors::Similarity;
+#[cfg(test)]
+use query_language::cursor::SealedCursor;
 use query_language::cursor::{
-    AuthenticatedCursor, Continuation, CursorContext, CursorSeal, OrderPosition, SealedCursor,
+    AuthenticatedCursor, Continuation, CursorContext, CursorSeal, OrderPosition,
 };
 use query_language::identity::QueryId;
 use query_language::{Error, ErrorKind};
@@ -99,25 +101,6 @@ fn invalid(message: &str) -> Failure {
     Failure::from(Error::new(ErrorKind::InvalidQuery, message, 0))
 }
 
-/// The read positions a cursor records: the index instance, the index file and
-/// the counters the read saw.
-pub(crate) fn read_positions(
-    position: &ReadPosition,
-    index_file: (u64, u64),
-) -> BTreeMap<String, String> {
-    BTreeMap::from([
-        ("index_instance".into(), position.index_instance.clone()),
-        (
-            "index_file".into(),
-            format!("{}:{}", index_file.0, index_file.1),
-        ),
-        ("index".into(), position.index.to_string()),
-        ("inputs".into(), position.inputs.to_string()),
-        ("authored".into(), position.authored.to_string()),
-        ("queries".into(), position.queries.to_string()),
-    ])
-}
-
 /// Whether the recorded read positions are still reachable from the current
 /// ones: same index instance and index file, counters not ahead.
 pub(crate) fn read_positions_unchanged<C>(
@@ -172,6 +155,7 @@ pub(super) struct Paging<'a> {
     pub context: CursorContext,
 }
 
+#[cfg(test)]
 pub(super) fn open(
     text: &str,
     seal: &CursorSeal,
@@ -246,6 +230,7 @@ fn definitions(program: &Program) -> Result<String, Failure> {
     context_digest("definitions", &definitions)
 }
 
+#[cfg(test)]
 pub(super) fn context(
     query_id: QueryId,
     position: &ReadPosition,
@@ -255,20 +240,30 @@ pub(super) fn context(
     seed: u64,
     why: bool,
 ) -> Result<CursorContext, Failure> {
-    let versions = BTreeMap::from([
-        ("compiler".into(), COMPILER_VERSION.into()),
-        ("binding".into(), binding(options, why)?),
-        ("definitions".into(), definitions(program)?),
+    let context = polylogue_store::query::continuation::context(
+        query_id,
+        position,
+        index_file,
+        program,
+        seed,
+        Default::default(),
+    )?;
+    listing_context(context, options, program, why)
+}
+
+/// A listing seals its binding and concrete definitions in addition to the
+/// shared positions, clock, seed and time witnesses of the preparation.
+pub(super) fn listing_context(
+    mut context: CursorContext,
+    options: &Options,
+    program: &Program,
+    why: bool,
+) -> Result<CursorContext, Failure> {
+    context.versions.extend([
+        ("compiler".to_owned(), COMPILER_VERSION.to_owned()),
+        ("binding".to_owned(), binding(options, why)?),
+        ("definitions".to_owned(), definitions(program)?),
     ]);
-    let mut context = CursorContext {
-        query: query_id,
-        clock: options.clock.clone(),
-        resolved_times: program.resolved_times.clone(),
-        random_seed: seed,
-        read_positions: read_positions(position, index_file),
-        versions,
-    };
-    polylogue_store::query::continuation::compact_resolved_times(&mut context)?;
     Ok(context)
 }
 
@@ -296,8 +291,16 @@ pub(super) fn check(
     options: &Options,
     why: bool,
 ) -> Result<Place, Failure> {
+    let arity = match &program.measure {
+        Some(measure) => super::super::measure::find_checked(&measure.what)?
+            .0
+            .paging()
+            .map_or(0, |p| p.arity()),
+        None if cursor.context.versions.contains_key("fixed") => 1,
+        None => program.order.len(),
+    };
     if cursor.context.versions.get("binding") != Some(&binding(options, why)?)
-        || cursor.after.values.len() != program.order.len()
+        || cursor.after.values.len() != arity
     {
         return Err(invalid(
             "the cursor belongs to different query options or ordering",
@@ -345,6 +348,15 @@ pub(super) fn beside_row(
         .iter()
         .map(|key| row[&key.column].clone())
         .collect();
+    beside(values, paging, before, offset)
+}
+
+pub(super) fn beside(
+    values: Vec<Value>,
+    paging: &Paging<'_>,
+    before: bool,
+    offset: u64,
+) -> Result<String, Failure> {
     // The complete product key is already total, with its stable identity last.
     let row_identity =
         serde_json::to_string(&values).map_err(|_| invalid("the row key cannot be encoded"))?;

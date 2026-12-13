@@ -29,19 +29,6 @@ macro_rules! event_order {
 }
 pub(crate) use event_order;
 
-/// The report fields recorded for one chat action event.
-pub(crate) struct ChatEventReport<'a> {
-    pub request: &'a str,
-    pub id: &'a str,
-    pub at: i64,
-    pub kind: &'a str,
-    pub phase: &'a str,
-    pub detail: Option<&'a str>,
-    pub by: Option<&'a str>,
-    pub receipt: Option<&'a serde_json::Value>,
-    pub seq: i64,
-}
-
 use crate::{Reader, Result, StoreError};
 use polylogue_model::BlobHash;
 use polylogue_model::JsonExt;
@@ -49,7 +36,8 @@ use polylogue_model::authored::RunsHere;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use polylogue_model::user::{
-    ChatAction, ChatAttachment, ChatEvent, ChatStatus, NewChatAction, chat_outcome,
+    ChatAction, ChatAttachment, ChatClaim, ChatEvent, ChatStatus, ChatUpdate, NewChatAction,
+    UserRequest, UserWrite,
 };
 
 impl Reader<'_> {
@@ -86,11 +74,22 @@ impl Reader<'_> {
         &self,
         action: &str,
         attachment: &str,
+        claim: &ChatClaim,
+        actor: &polylogue_model::authorship::Authorship,
+        machine: &str,
+        at: i64,
     ) -> Result<(ChatAttachment, Vec<u8>)> {
         use std::io::Read;
-        let a = self
+        let action = self
             .chat_action(action)?
-            .ok_or_else(|| refused("unknown_chat_action"))?
+            .ok_or_else(|| refused("unknown_chat_action"))?;
+        let conn = self.conn()?;
+        require_enabled(conn, machine)?;
+        require_claim(conn, &action, claim, actor, machine)?;
+        if action.status(at).1 != Some(claim.by.as_str()) || began(&action).is_some() {
+            return Err(refused("not_the_claimant"));
+        }
+        let a = action
             .attachments
             .into_iter()
             .find(|a| a.id == attachment)
@@ -305,7 +304,12 @@ fn event(
 }
 
 /// Hands the oldest queued action to `by`, unless another action is out.
-pub(crate) fn claim(tx: &Connection, by: &str, at: i64, seq: i64, request: &str) -> Result<String> {
+pub(crate) fn claim(tx: &Connection, by: &str, seq: i64, request: &UserRequest) -> Result<String> {
+    if by.trim().is_empty() {
+        return Err(refused("not_the_claimant"));
+    }
+    require_enabled(tx, &request.machine)?;
+    let at = request.at.unix_ms();
     let ids: Vec<String> = tx
         .prepare_cached(
             "SELECT id FROM authored.chat_action WHERE execution='live' ORDER BY created_at, id",
@@ -326,64 +330,261 @@ pub(crate) fn claim(tx: &Connection, by: &str, at: i64, seq: i64, request: &str)
     insert_event(
         tx,
         &id,
-        &event(request, at, "claimed", "claimed", None, Some(by), None),
+        &event(&request.id, at, "claimed", "claimed", None, Some(by), None),
         seq,
     )?;
     Ok(id)
 }
 
-/// A report from the extension instance holding the claim.
-pub(crate) fn report(tx: &Connection, report: ChatEventReport<'_>) -> Result<()> {
-    let ChatEventReport {
-        request,
-        id,
-        at,
-        kind,
-        phase,
-        detail,
-        by,
-        receipt,
-        seq,
-    } = report;
-    let by = by.ok_or_else(|| refused("not_the_claimant"))?;
+fn require_enabled(conn: &Connection, machine: &str) -> Result<()> {
+    let setting = crate::annotations::settings::current(conn, "browser.actions", machine)?;
+    if setting.value != Some(polylogue_model::settings::Value::Boolean(true)) {
+        return Err(refused("browser_actions_off"));
+    }
+    Ok(())
+}
+
+/// A profile name alone is neither a generation nor an authenticated caller.
+fn require_claim(
+    conn: &Connection,
+    action: &ChatAction,
+    claim: &ChatClaim,
+    actor: &polylogue_model::authorship::Authorship,
+    machine: &str,
+) -> Result<()> {
+    let latest = action.events.iter().rev().find(|e| e.kind == "claimed");
+    if action.execution != RunsHere::Live
+        || latest.is_none_or(|e| {
+            e.request != claim.generation || e.by.as_deref() != Some(claim.by.as_str())
+        })
+    {
+        return Err(refused("not_the_claimant"));
+    }
+    let original = crate::authored_records::stored_request(conn, &claim.generation)?
+        .ok_or_else(|| refused("not_the_claimant"))?;
+    if original.request.machine != machine
+        || &original.request.authorship != actor
+        || original.outcome.id != action.id
+        || !matches!(original.request.write, UserWrite::ChatClaim { by } if by == claim.by)
+    {
+        return Err(refused("not_the_claimant"));
+    }
+    Ok(())
+}
+
+fn began(action: &ChatAction) -> Option<&ChatEvent> {
+    action
+        .events
+        .iter()
+        .find(|e| e.kind == "begin_submit" || (e.kind == "progress" && e.phase == "sending"))
+}
+
+/// Prepared from the configured spool before queueing a write. Bind the
+/// proof to the same authenticated intent the writer uses for retries.
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedSubmission {
+    request_hash: [u8; 32],
+    text: BlobHash,
+}
+
+// Match the extension's ECMAScript whitespace normalization across text parts.
+fn normalized_text_hash(text: &str) -> BlobHash {
+    let words = text
+        .split(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
+        .filter(|s| !s.is_empty());
+    let mut hash = blake3::Hasher::new();
+    for word in words {
+        hash.update(word.as_bytes());
+        hash.update(b" ");
+    }
+    BlobHash(*hash.finalize().as_bytes())
+}
+
+impl crate::user_writes::PreparationContext {
+    /// Missing or mismatched evidence cannot authorize a new event. The
+    /// writer can still return an already committed, authenticated retry.
+    pub fn for_submission(spool: &std::path::Path, request: &UserRequest) -> Result<Option<Self>> {
+        use polylogue_sources::browser_capture;
+        use std::io::ErrorKind;
+        let UserWrite::ChatUpdate { claim, update, .. } = &request.write else {
+            return Ok(None);
+        };
+        let ChatUpdate::Submitted {
+            binding,
+            conversation,
+            turn,
+            capture,
+            ..
+        } = update.as_ref()
+        else {
+            return Ok(None);
+        };
+        if conversation.trim().is_empty()
+            || turn.trim().is_empty()
+            || capture.observation_id != format!("{}:{}", claim.by, claim.generation)
+            || capture.provider != "chatgpt"
+            || capture.conversation != *conversation
+        {
+            return Ok(None);
+        }
+        let bytes = match browser_capture::read_frame(spool, capture) {
+            Ok(bytes) => bytes,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::NotFound | ErrorKind::InvalidData | ErrorKind::UnexpectedEof
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let Some(text) = browser_capture::submitted_text(&bytes, capture, &binding.scope, turn)
+        else {
+            return Ok(None);
+        };
+        let mut context = Self::new(Vec::new());
+        context.submission = Some(VerifiedSubmission {
+            request_hash: crate::authored_records::request_hash(request)?,
+            text: normalized_text_hash(&text),
+        });
+        Ok(Some(context))
+    }
+}
+
+/// Only the writer can grant a click. A lost grant reply consumes permission
+/// just as a delivered reply does. Evidence may outlive that execution lease.
+pub(crate) fn report(
+    tx: &Connection,
+    request: &UserRequest,
+    seq: i64,
+    submission: Option<&VerifiedSubmission>,
+) -> Result<()> {
+    let UserWrite::ChatUpdate {
+        action: id,
+        claim,
+        update,
+    } = &request.write
+    else {
+        return Err(refused("unknown_report"));
+    };
+    let update = update.as_ref();
+    let at = request.at.unix_ms();
     let action = read(tx, id)?.ok_or_else(|| refused("unknown_chat_action"))?;
-    let next = chat_outcome(kind).ok_or_else(|| refused("unknown_outcome"))?;
+    require_claim(tx, &action, claim, &request.authorship, &request.machine)?;
     let (status, holder) = action.status(at);
     if status.finished() {
         return Err(refused("action_finished"));
     }
-    let late_confirmation =
-        next == Some(ChatStatus::Submitted) && action.unconfirmed_submitter(at) == Some(by);
-    if holder != Some(by) && !late_confirmation {
+    let begin = began(&action);
+    let confirmation = matches!(update, ChatUpdate::Submitted { .. });
+    if holder != Some(claim.by.as_str()) && !(confirmation && status == ChatStatus::OutcomeUnknown)
+    {
         return Err(refused("not_the_claimant"));
     }
-    if action.stage_only && next == Some(ChatStatus::Submitted) {
+    let submit = !action.stage_only && action.request["submit"] == true;
+    if !submit
+        && matches!(
+            update,
+            ChatUpdate::BeginSubmit { .. } | ChatUpdate::Submitted { .. }
+        )
+    {
         return Err(refused("stage_only_action_cannot_submit"));
     }
-    if late_confirmation {
-        // This is the existing trusted extension's captured-turn report, not
-        // renewed permission to act or an independent check against the index.
-        let field = |key| {
-            receipt
-                .and_then(|receipt| receipt.get(key))
-                .and_then(|value| value.as_str())
-                .filter(|value| !value.trim().is_empty())
-        };
-        let (Some(conversation), Some(_turn)) = (field("conversation"), field("turn")) else {
-            return Err(refused("submission_receipt_required"));
-        };
-        if action
-            .request
-            .str("conversation")
-            .is_some_and(|requested| requested != conversation)
-        {
-            return Err(refused("submission_conversation_mismatch"));
+    let (kind, phase, detail, receipt) = match update {
+        ChatUpdate::BeginSubmit { binding } if begin.is_none() => {
+            require_enabled(tx, &request.machine)?;
+            if binding.scope.trim().is_empty()
+                || binding.document.trim().is_empty()
+                || action.request.str("provider") != Some("chatgpt")
+                || ((action.needs_approval || action.request.str("conversation").is_some())
+                    && !action.events.iter().any(|e| e.kind == "approved"))
+            {
+                return Err(refused("invalid_action"));
+            }
+            ("begin_submit", "sending", None, None)
         }
-    }
+        ChatUpdate::Renew {} if begin.is_none() => {
+            require_enabled(tx, &request.machine)?;
+            ("renew", "preparing", None, None)
+        }
+        ChatUpdate::Drafted {
+            attachment_count, ..
+        } if begin.is_none() && action.stage_only => {
+            if *attachment_count != action.attachments.len() as u64 {
+                return Err(refused("invalid_action"));
+            }
+            (
+                "drafted",
+                "drafted",
+                None,
+                Some(serde_json::to_value(update)?),
+            )
+        }
+        ChatUpdate::FailedBeforeTransfer { reason, detail } if begin.is_none() => {
+            (reason.as_str(), "failed", Some(detail.as_str()), None)
+        }
+        ChatUpdate::OutcomeUnknown { detail } if begin.is_some() => (
+            "outcome_unknown",
+            "outcome_unknown",
+            Some(detail.as_str()),
+            None,
+        ),
+        ChatUpdate::Submitted {
+            binding,
+            conversation,
+            ..
+        } => {
+            let grant = begin.ok_or_else(|| refused("not_the_claimant"))?;
+            let grant = crate::authored_records::stored_request(tx, &grant.request)?
+                .ok_or_else(|| refused("not_the_claimant"))?;
+            let UserWrite::ChatUpdate {
+                claim: owner,
+                update: decision,
+                ..
+            } = grant.request.write
+            else {
+                return Err(refused("not_the_claimant"));
+            };
+            if &owner != claim
+                || !matches!(decision.as_ref(), ChatUpdate::BeginSubmit { binding: original } if original == binding)
+            {
+                return Err(refused("not_the_claimant"));
+            }
+            if action
+                .request
+                .str("conversation")
+                .is_some_and(|requested| requested != conversation)
+            {
+                return Err(refused("submission_conversation_mismatch"));
+            }
+            let proof = submission.ok_or_else(|| refused("submission_receipt_required"))?;
+            if proof.request_hash != crate::authored_records::request_hash(request)?
+                || action.request.str("text").map(normalized_text_hash) != Some(proof.text)
+            {
+                return Err(refused("submission_receipt_required"));
+            }
+            (
+                "submitted",
+                "submitted",
+                None,
+                Some(serde_json::to_value(update)?),
+            )
+        }
+        _ => return Err(refused("not_the_claimant")),
+    };
     insert_event(
         tx,
         id,
-        &event(request, at, kind, phase, detail, Some(by), receipt),
+        &event(
+            &request.id,
+            at,
+            kind,
+            phase,
+            detail,
+            Some(&claim.by),
+            receipt.as_ref(),
+        ),
         seq,
     )
 }
@@ -398,7 +599,7 @@ pub(crate) fn held_turn(
 ) -> Result<ChatAction> {
     let mut query = conn.prepare_cached(
         "SELECT id FROM authored.chat_action
-         WHERE needs_approval AND json_extract(request_json, '$.provider') = ?1
+         WHERE execution='live' AND needs_approval AND json_extract(request_json, '$.provider') = ?1
            AND json_extract(request_json, '$.conversation') = ?2
          ORDER BY created_at, id",
     )?;
@@ -441,7 +642,7 @@ pub(crate) fn decide(
 ) -> Result<()> {
     let at = request.at.unix_ms();
     let action = read(tx, id)?.ok_or_else(|| refused("unknown_chat_action"))?;
-    if action.status(at).0 != ChatStatus::AwaitingApproval {
+    if action.execution != RunsHere::Live || action.status(at).0 != ChatStatus::AwaitingApproval {
         return Err(refused("not_awaiting_approval"));
     }
     record_decision(tx, id, approve, by, detail, seq, request)
@@ -456,6 +657,9 @@ pub(crate) fn record_decision(
     seq: i64,
     request: &polylogue_model::user::UserRequest,
 ) -> Result<()> {
+    if request.authorship.author != polylogue_model::Author::Operator || by != "operator" {
+        return Err(refused("operator_required"));
+    }
     let (kind, phase) = if approve {
         ("approved", "queued")
     } else {

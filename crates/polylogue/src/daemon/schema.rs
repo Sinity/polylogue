@@ -1,8 +1,8 @@
 //! Read-only schema operations over pinned stored revisions, at idle
 //! priority. Selection and payload observation release their SQL readers
 //! independently.
-use super::idle::{IdleGate, check};
 use super::service::{Daemon, error, store_error};
+use super::service::{Requests, check};
 use command_surface::Answer;
 use polylogue_sources::{
     Parse,
@@ -81,7 +81,7 @@ pub struct Inference {
 
 struct IdleRead<'a> {
     source: ChainReader,
-    gate: &'a IdleGate,
+    gate: &'a Requests,
     read: &'a std::cell::Cell<u64>,
 }
 impl Read for IdleRead<'_> {
@@ -100,11 +100,11 @@ pub(super) fn infer(d: &Daemon, selection: InferArguments) -> Answer<Inference> 
     if let Err(message) = selection.validate() {
         return error(polylogue_model::Code::BadRequest, message);
     }
-    let _turn = match d.idle_gate.background() {
+    let _turn = match d.requests.background() {
         Ok(turn) => turn,
         Err(e) => return store_error(&e),
     };
-    match observe(&d.reads, &d.idle_gate, selection) {
+    match observe(&d.reads, &d.requests, selection) {
         Ok(report) => Answer::ok(report),
         Err(e) => store_error(&e),
     }
@@ -112,7 +112,7 @@ pub(super) fn infer(d: &Daemon, selection: InferArguments) -> Answer<Inference> 
 
 fn observe(
     pool: &ReadPool,
-    gate: &IdleGate,
+    gate: &Requests,
     selection: InferArguments,
 ) -> Result<Inference, StoreError> {
     let mut summary = SelectionSummary {
@@ -192,7 +192,7 @@ fn observe(
 
 fn observe_input(
     pool: &ReadPool,
-    gate: &IdleGate,
+    gate: &Requests,
     selection: &InferArguments,
     stored: InputRevision,
     observers: &mut BTreeMap<String, (Observer, Vec<Selection>)>,

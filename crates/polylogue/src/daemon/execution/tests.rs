@@ -6,7 +6,21 @@ use std::time::{Duration, Instant};
 #[test]
 fn completed_read_diagnostics_keep_stages_and_hide_caller_text() {
     let limit = ReadLimit::without_deadline(Default::default());
+    let stages = [
+        "read resolve",
+        "read composition",
+        "read message selection",
+        "read header",
+        "read page entries",
+        "read coverage",
+        "read connection checkout",
+        "opening read snapshot",
+        "query history acknowledgement",
+    ];
     limit.scope(|| {
+        for stage in stages {
+            ReadLimit::set_stage(stage);
+        }
         ReadLimit::set_stage("query preparation");
         ReadLimit::during_stage("query start acknowledgement", || Ok::<_, ()>(())).unwrap();
         assert_eq!(limit.stage(), Some("query preparation"));
@@ -26,7 +40,10 @@ fn completed_read_diagnostics_keep_stages_and_hide_caller_text() {
     let line = read_record(Duration::from_secs(2), "rows", identifier, true, &limit).unwrap();
     assert!(line.starts_with("slow read rows ("));
     assert!(line.contains("degraded in 2000.0 ms, 0 SQLite steps"));
-    assert!(line.contains("query preparation"));
+    for stage in stages {
+        assert!(line.contains(stage), "missing {stage} in {line}");
+    }
+    assert_eq!(line.matches("query preparation").count(), 1);
     assert!(line.contains("query start acknowledgement"));
     assert!(line.contains("page"));
     assert!(!line.contains(identifier));
@@ -48,8 +65,8 @@ fn history_acknowledgement_after_a_deadline_keeps_the_phase_that_stopped() {
 /// How the daemon treats this call before it runs.
 fn policy(call: &test_daemon::Call) -> Policy {
     crate::daemon::handler::policy(
-        crate::commands::command(&call.operation).unwrap(),
-        &call.arguments,
+        crate::commands::command(&call.request.operation).unwrap(),
+        &call.request.arguments,
         call.caller.channel(),
     )
     .unwrap()
@@ -174,7 +191,12 @@ fn write_requests_do_not_enter_a_read_scope_even_with_an_expired_cancelled_limit
         crate::test_daemon::Call::new("embed", serde_json::json!({"yes":true})),
     ] {
         let policy = policy(&request);
-        assert_eq!(policy.bound, ReadTimeLimit::None, "{}", request.operation);
+        assert_eq!(
+            policy.bound,
+            ReadTimeLimit::None,
+            "{}",
+            request.request.operation
+        );
         let response = within_limit(&limit, false, false, "write", &|| None, || {
             assert!(ReadLimit::current().is_none());
             super::super::service::ok(serde_json::json!({"done": true}))
@@ -270,7 +292,7 @@ fn an_authored_write_commits_with_an_expired_read_deadline() {
     .id(id.clone().as_ref())
     .by_operator();
     // A pure write has no read deadline (docs/latency.md, writes and deadlines).
-    call.deadline = command_surface::Deadline::Milliseconds(0);
+    call.request.deadline = command_surface::Deadline::Milliseconds(0);
     let response = call.answer(&daemon.daemon);
     crate::test_answers::ok(response);
     assert!(
@@ -445,7 +467,7 @@ fn only_a_request_that_ranked_nothing_may_lift_its_deadline() {
                 saved: Default::default(),
                 fields: vec![],
                 saved_results: Default::default(),
-                provider_catalog: None,
+                conversation_session: None,
             };
             for selection in selections {
                 let program = polylogue_store::query::compile(selection, &options).unwrap();

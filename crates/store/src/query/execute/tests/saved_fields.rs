@@ -7,6 +7,8 @@ use polylogue_model::{
     user::UserWrite,
 };
 
+mod parent_cost;
+
 fn all_columns_options() -> crate::query::Options {
     let mut opts = super::options();
     opts.fields.clear();
@@ -684,67 +686,86 @@ fn alternate_true_admits_alternate_text() {
         writer::{WriterArchive, message},
     };
     use polylogue_model::{
-        AlternateKind, AlternateRelation, Block, NewAlternate, NewAlternatePart, Role,
+        AlternateKind, AlternateRelation, Block, NewAlternate, NewAlternatePart, PromptKind, Role,
     };
     let mut archive = WriterArchive::new();
+    let mut harness = message(
+        "harness",
+        "work",
+        Role::User,
+        2,
+        vec![Block::Text {
+            text: "unikalny unikalny".into(),
+        }],
+    );
+    harness.prompt_kind = Some(PromptKind::Harness);
     archive.write(
         "work",
-        vec![message(
-            "original",
-            "work",
-            Role::Assistant,
-            1,
-            vec![Block::Text {
-                text: "original text".into(),
-            }],
-        )],
+        vec![
+            message(
+                "original",
+                "work",
+                Role::Assistant,
+                1,
+                vec![Block::Text {
+                    text: "original text".into(),
+                }],
+            ),
+            harness,
+        ],
     );
     let source = "message:claude-code:work-original";
     let part = "block:claude-code:work-original#0";
-    let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    let reader = pool.reader().unwrap();
-    let source_hash = reader
-        .reference_hash(&Reference::parse(source).unwrap())
-        .unwrap()
-        .unwrap();
-    let of_hash = reader
-        .reference_hash(&Reference::parse(part).unwrap())
-        .unwrap()
-        .unwrap();
-    drop(reader);
-    drop(pool);
-    archive
-        .writer
-        .archive()
-        .user(operator_request(
-            "translated".into(),
-            UserWrite::Alternate {
-                alternate: NewAlternate {
-                    base: None,
-                    source: source.into(),
-                    source_hash,
-                    kind: AlternateKind::Translation,
-                    from_lang: Some("en".into()),
-                    to_lang: Some("pl".into()),
-                    method: None,
-                    parts: vec![NewAlternatePart {
-                        of: part.into(),
-                        of_hash,
-                        relation: AlternateRelation::Translates,
-                        body: "unikalny".into(),
-                    }],
+    let hash = |reference: &str| {
+        let pool = crate::ReadPool::open(&archive.archive).unwrap();
+        let reader = pool.reader().unwrap();
+        reader
+            .reference_hash(&Reference::parse(reference).unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    let source_hash = hash(source);
+    let translate = |id: &str, base: Option<&str>, source: &str, part: &str, body: &str| {
+        archive
+            .writer
+            .archive()
+            .user(operator_request(
+                id.into(),
+                UserWrite::Alternate {
+                    alternate: NewAlternate {
+                        base: base.map(str::to_owned),
+                        source: source.into(),
+                        source_hash: hash(source),
+                        kind: AlternateKind::Translation,
+                        from_lang: Some("en".into()),
+                        to_lang: Some("pl".into()),
+                        method: None,
+                        parts: vec![NewAlternatePart {
+                            of: part.into(),
+                            of_hash: hash(part),
+                            relation: AlternateRelation::Translates,
+                            body: body.into(),
+                        }],
+                    },
                 },
-            },
-        ))
-        .unwrap();
-    archive.writer.flush_rows().unwrap();
+            ))
+            .unwrap();
+        archive.writer.flush_rows().unwrap();
+    };
+    translate("translated", None, source, part, "unikalny");
     let read = |text: &str| {
         let mut opts = all_columns_options();
         opts.origins = vec!["claude-code".into()];
         opts.fields = vec!["id".into()];
         let program = crate::query::compile(text, &opts).unwrap();
         let pool = crate::ReadPool::open(&archive.archive).unwrap();
-        let mut rows = pool.reader().unwrap().query_rows(&program).unwrap();
+        let reader = pool.reader().unwrap();
+        let mut rows = reader.query_rows(&program).unwrap();
+        assert_eq!(
+            reader.query_count(&program).unwrap(),
+            Some((rows.len() as u64, 0)),
+            "{text}"
+        );
         for row in &mut rows {
             present(&program, row).unwrap();
         }
@@ -759,6 +780,11 @@ fn alternate_true_admits_alternate_text() {
         read("messages where lang:pl unikalny")[0]["id"],
         "claude-code:work-original"
     );
+    assert_eq!(
+        read("messages where lang:pl (unikalny OR missing)")[0]["id"],
+        "claude-code:work-original"
+    );
+    assert!(read("messages where lang:pl NOT unikalny").is_empty());
     assert!(read("messages where lang:de unikalny").is_empty());
     assert_eq!(read("alternates where to_lang:pl").len(), 1);
     let assert_head = |expected: Option<&str>| {
@@ -774,33 +800,7 @@ fn alternate_true_admits_alternate_text() {
             .collect::<Vec<_>>();
         assert_eq!(read("alternates where to_lang:pl"), expected_rows);
     };
-    let revise = |id: &str, base: &str, body: &str| {
-        archive
-            .writer
-            .archive()
-            .user(operator_request(
-                id.into(),
-                UserWrite::Alternate {
-                    alternate: NewAlternate {
-                        base: Some(base.into()),
-                        source: source.into(),
-                        source_hash,
-                        kind: AlternateKind::Translation,
-                        from_lang: Some("en".into()),
-                        to_lang: Some("pl".into()),
-                        method: None,
-                        parts: vec![NewAlternatePart {
-                            of: part.into(),
-                            of_hash,
-                            relation: AlternateRelation::Translates,
-                            body: body.into(),
-                        }],
-                    },
-                },
-            ))
-            .unwrap();
-        archive.writer.flush_rows().unwrap();
-    };
+    let revise = |id, base, body| translate(id, Some(base), source, part, body);
     let withdraw = |id: &str, target: &str| {
         archive
             .writer
@@ -837,6 +837,90 @@ fn alternate_true_admits_alternate_text() {
     withdraw("restore-root", "annotation:withdraw-root@withdraw-root");
     assert_head(Some("translated"));
     assert_eq!(read("messages where alternate:true unikalny").len(), 1);
+
+    translate(
+        "translated-harness",
+        None,
+        "message:claude-code:work-harness",
+        "block:claude-code:work-harness#0",
+        "unikalny",
+    );
+    assert!(read("messages where unikalny").is_empty());
+    let translated = read("messages where lang:pl unikalny");
+    assert_eq!(translated.len(), 2);
+    // Identical translations score alike. The original harness prompt
+    // supplies no prose match or score, even when a translation admits it.
+    assert!(translated[0]["rank"].is_number());
+    assert_eq!(translated[0]["rank"], translated[1]["rank"]);
+
+    // Standalone imports and local requests have independent ID spaces.
+    // The withdrawal here has exactly the name of the harness alternate.
+    withdraw("undo-last", "annotation:withdraw-last@withdraw-last");
+    let assert_translation = |id: &str| {
+        let pool = archive.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        assert_eq!(
+            reader
+                .selected_alternate(source, source_hash, &["translation:pl".into()], false)
+                .unwrap()
+                .unwrap()
+                .id,
+            id
+        );
+        let mut hits = Vec::new();
+        reader
+            .visit_alternate_search("trzeci", Some("pl"), |hit| {
+                hits.push(hit.alternate.id);
+                Ok(())
+            })
+            .unwrap();
+        let expected = usize::from(id == "translated-last");
+        assert_eq!(hits.len(), expected);
+        assert_eq!(read("messages where lang:pl trzeci").len(), expected);
+        let current = read("alternates where current:true to_lang:pl");
+        assert_eq!(current.len(), 2);
+        assert!(current.iter().any(|row| row["id"] == id));
+        assert!(current.iter().any(|row| row["id"] == "translated-harness"));
+    };
+    assert_translation("translated-last");
+    use polylogue_model::annotation::{AnnotationFact, AnnotationLink};
+    let mut imported = AnnotationFact::from_request(
+        "translated-harness".into(),
+        "translated-harness".into(),
+        NewAnnotation {
+            kind: AnnotationKind::Withdrawal,
+            key: None,
+            value: None,
+            valid_until: None,
+            links: vec![],
+        },
+        vec![AnnotationLink {
+            role: LinkRole::Withdraws,
+            reference: Reference::parse("alternate:translated@translated-last").unwrap(),
+            seen_hash: None,
+            quote: None,
+        }],
+        &operator_request(
+            "translated-harness".into(),
+            UserWrite::WithdrawAnnotations {
+                targets: vec![Reference::parse("alternate:translated@translated-last").unwrap()],
+                reason: None,
+            },
+        ),
+    );
+    imported.via = polylogue_model::authorship::Channel::Import;
+    archive
+        .writer
+        .archive()
+        .restore_annotation(imported, None)
+        .unwrap();
+    archive.writer.flush_rows().unwrap();
+    assert_translation("translated");
+    withdraw(
+        "undo-import",
+        "annotation:translated-harness@translated-harness",
+    );
+    assert_translation("translated-last");
 }
 
 #[test]
@@ -1436,7 +1520,7 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let reader = pool.reader().unwrap();
     let selected = reader
-        .prepare_selection(&format!("run:{}", expected.id), &current)
+        .prepare_query_selection(&format!("run:{}", expected.id), &current)
         .unwrap();
     assert_eq!(selected.query_id(), object.id);
     let mut rerun = reader.query_rows(selected.program()).unwrap();
@@ -1480,7 +1564,6 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
                 delivery: polylogue_model::read::ReadDelivery::Stream,
                 format: polylogue_model::read::Format::Jsonl,
                 page_budget: None,
-                direct_source: None,
             },
             accepted_request: None,
         }),

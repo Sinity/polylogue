@@ -1,5 +1,5 @@
 // Turns the extension drafts or sends in ChatGPT for Polylogue's chat
-// actions. The functions below run inside the ChatGPT page (MAIN world), so
+// actions. The functions below run in the extension’s isolated world, so
 // each one is self-contained.
 
 /** The outcome a failed chat action reports, from its error text. */
@@ -75,16 +75,34 @@ export function attachmentInPage(actionId, runId, command, item = null, offset =
   return { ok: true };
 }
 
-/** Revokes a still-running page action after its claim renewal failed. */
-export function cancelChatActionInPage(actionId, runId) {
-  const state = globalThis.__polylogueChatAttachments;
-  if (state?.actionId === actionId && state.runId === runId) state.cancelled = true;
+/** Consume the prepared closure before checking scope or dispatching. */
+export async function submitInPage(actionId, runId, baseline, scope) {
+  const prepared = globalThis.__polylogueChatAttachments;
+  if (!prepared || prepared.actionId !== actionId || prepared.runId !== runId || !prepared.submit) {
+    throw new Error("chat_run_unavailable");
+  }
+  const state = { actionId, runId };
+  globalThis.__polylogueChatAttachments = state;
+  const dispatch = (async () => {
+    await globalThis.polylogueProvider.checkScope(scope);
+    if (globalThis.__polylogueChatAttachments !== state) throw new Error("chat_run_unavailable");
+    return { observation: prepared.submit(baseline) };
+  })();
+  // Keep the read in the document even if the scripting reply is lost.
+  state.observation = dispatch.then(({ observation }) => observation, () => null);
+  return dispatch.then(() => ({ status: 200 }), (error) => ({
+    status: error.status || 409, error: String(error.message || error), retry_after: error.retryAfter ?? null,
+  }));
 }
 
-/**
- * Drafts the action's turn in the composer, or sends it once, and answers
- * what the page showed: the conversation and the sent turn's ID.
- */
+/** Read the one-shot dispatch's observation, without access to its composer. */
+export function observeInPage(actionId, runId) {
+  const state = globalThis.__polylogueChatAttachments;
+  if (!state || state.actionId !== actionId || state.runId !== runId) return null;
+  return state.observation;
+}
+
+/** Perform all slow, reversible page work before asking for a grant. */
 export async function chatActionInPage(action, runId) {
   // chrome.scripting serializes this function into the page, so every
   // helper lives inside it.
@@ -169,29 +187,6 @@ export async function chatActionInPage(action, runId) {
     const marker = parts.indexOf("c");
     return marker >= 0 ? parts[marker + 1] || null : null;
   };
-  const providerConversation = async (conversationId, allowUnavailable = false) => {
-    const response = await fetch(`/backend-api/conversation/${encodeURIComponent(conversationId)}`, {
-      credentials: "include",
-    });
-    if (allowUnavailable && [401, 403, 404].includes(response.status)) {
-      return { conversation: null, status: response.status };
-    }
-    if (!response.ok) {
-      const retryAfter = response.headers.get("Retry-After");
-      const error = new Error(`provider response http_${response.status}${retryAfter ? ` retry_after_${retryAfter}` : ""}`);
-      error.retryAfterSeconds = Number.parseInt(retryAfter || "", 10) || null;
-      error.status = response.status;
-      error.retryAfter = retryAfter;
-      throw error;
-    }
-    return { conversation: await response.json(), status: response.status };
-  };
-  const userMessages = (conversation) => Object.values(conversation?.mapping || {})
-    .map((node) => node?.message)
-    .filter((message) => message?.author?.role === "user");
-  const messageText = (message) => normalizedText(
-    (message?.content?.parts || []).filter((part) => typeof part === "string").join("\n"),
-  );
   // This function runs in the provider's page world, away from the capture
   // adapter. A current prompt has a bubble and one ID in its search wrapper.
   const domUserMessages = () => [...document.querySelectorAll(
@@ -208,32 +203,19 @@ export async function chatActionInPage(action, runId) {
 
   const attachmentState = globalThis.__polylogueChatAttachments;
   const attachments = action.attachments || [];
-  let submissionMayHaveOccurred = false;
+
   try {
     if (location.hostname !== "chatgpt.com" && !location.hostname.endsWith(".chatgpt.com")) {
       throw new Error("protocol_wrong_host");
     }
     if (action.provider !== "chatgpt") throw new Error("unsupported provider target mismatch");
+    const preparedUrl = location.href;
     const reply = Boolean(action.conversation);
     const locationConversationId = conversationIdFromLocation();
     if (!reply && locationConversationId) throw new Error("protocol_new_conversation_target_required");
     if (reply && locationConversationId !== action.conversation) throw new Error("protocol_reply_target_mismatch");
-    if (expectedProject && !location.pathname.includes(expectedProject)) {
+    if (action.project && (!expectedProject || location.pathname.match(/^\/g\/(g-p-[A-Za-z0-9]+)(?:[-/]|$)/)?.[1] !== expectedProject)) {
       throw new Error("project mismatch before compose");
-    }
-
-    let baselineUserIds = new Set();
-    let providerBaselineComplete = !reply;
-    if (reply) {
-      const baselineRead = await providerConversation(action.conversation, true);
-      const baseline = baselineRead.conversation;
-      providerBaselineComplete = Boolean(baseline);
-      baselineUserIds = baseline
-        ? new Set(userMessages(baseline).map((message) => message.id))
-        : new Set(domUserMessages().map((message) => message.id));
-      if (expectedProject && baseline && baseline.gizmo_id !== expectedProject) {
-        throw new Error("project mismatch in provider response");
-      }
     }
 
     await waitFor(() => document.querySelector("#prompt-textarea"), 30_000, "composer");
@@ -384,52 +366,45 @@ export async function chatActionInPage(action, runId) {
       30_000,
       "send_button",
     );
-    if (attachmentState?.cancelled) throw new Error("chat_claim_lost");
-    submissionMayHaveOccurred = true;
-    pointerClick(send);
-    const conversationId = await waitFor(conversationIdFromLocation, 30_000, "conversation_navigation");
-    const receipt = await waitFor(async () => {
-      const providerRead = await providerConversation(conversationId, true);
-      const conversation = providerRead.conversation;
-      if (conversation && providerBaselineComplete) {
-        const submitted = userMessages(conversation)
-          .find((message) => !baselineUserIds.has(message.id) && messageText(message) === expectedText);
-        if (!submitted) return null;
-        return { conversation, submitted, source: "provider_api", readStatus: providerRead.status };
-      }
-      const submitted = domUserMessages()
-        .find((message) => !baselineUserIds.has(message.id) && message.text === expectedText);
-      if (!submitted) return null;
-      return { conversation: null, submitted, source: "provider_dom", readStatus: providerRead.status };
-    }, 30_000, "provider_turn_receipt");
-    if (expectedProject && receipt.conversation && receipt.conversation.gizmo_id !== expectedProject) {
-      throw new Error("project mismatch after submit");
+    if (!attachmentState || attachmentState.actionId !== action.id || attachmentState.runId !== runId
+      || attachmentState !== globalThis.__polylogueChatAttachments || attachmentState.submit) {
+      throw new Error("chat_run_unavailable");
     }
-    return {
-      ok: true,
-      outcome: "submitted",
-      provider_conversation_id: conversationId,
-      provider_conversation_url: location.href,
-      provider_turn_id: receipt.submitted.id,
-      observed_surface: "Chat",
-      observed_model: expectedModel,
-      observed_effort: expectedEffort,
-      // Only a conversation the provider API returned says what project it is in.
-      observed_project_ref: receipt.conversation ? receipt.conversation.gizmo_id || null : null,
-      provider_evidence: {
-        receipt_source: receipt.source,
-        conversation_read_status: receipt.readStatus,
-        current_node: receipt.conversation?.current_node || null,
-        conversation_update_time: receipt.conversation?.update_time || null,
-        user_turn_status: receipt.submitted.status || null,
-        attachment_count: attachments.length,
-      },
+    const selected = composerPill() || flatSwitcherButton();
+    const label = textOf(selected);
+    attachmentState.verify = () => {
+      const mode = selectedMode();
+      if (location.href !== preparedUrl || !mode.chat || mode.work || !send.isConnected || send.disabled
+        || !composer.isConnected || document.querySelector("#prompt-textarea") !== composer
+        || normalizedText(textOf(composer)) !== expectedText || composer.querySelector("[data-inline-selection-pill]")
+        || selected !== (composerPill() || flatSwitcherButton()) || textOf(selected) !== label
+        || attachments.some((item) => !document.body.innerText.includes(item.name))) {
+        throw new Error("prepared_composer_changed");
+      }
     };
+    attachmentState.submit = (baseline) => {
+      attachmentState.verify();
+      const previous = new Set([...(baseline?.ids || []), ...domUserMessages().map((message) => message.id)]);
+      const clickedAt = Math.floor(Date.now() / 1000) * 1000;
+      pointerClick(send);
+      let conversation = action.conversation;
+      return waitFor(() => {
+        const current = conversationIdFromLocation();
+        if (!current && !conversation && location.href === preparedUrl) return null;
+        if (!current || (conversation && conversation !== current)) throw new Error("chat_document_changed");
+        conversation = current;
+        const fresh = new Set(domUserMessages().filter((message) => !previous.has(message.id)
+          && message.text === expectedText).map((message) => message.id));
+        if (fresh.size > 1) throw new Error("ambiguous_provider_turn");
+        if (fresh.size === 1) return { conversation, turn: [...fresh][0], url: location.href, clickedAt };
+        return null;
+      }, 30_000, "provider_turn_receipt").catch(() => null);
+    };
+    return { ok: true, outcome: "prepared", project: expectedProject };
   } catch (error) {
     return {
       ok: false,
       detail: String(error?.message || error),
-      submission_may_have_occurred: submissionMayHaveOccurred,
       status: error?.status || null,
       retry_after: error?.retryAfter || null,
       retry_after_seconds: error?.retryAfterSeconds || null,

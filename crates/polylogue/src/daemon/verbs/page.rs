@@ -12,20 +12,19 @@ use crate::daemon::handler::Call;
 use crate::protocol::not_built;
 use crate::protocol::steps::{EditStep, NoteStep, SaveStep};
 use polylogue_model::annotation::values::{
-    self, Brief, Heading, Layout, Page, Slot, SlotForm, SlotMode, valid_page_name,
+    self, Brief, Heading, Layout, Page, Slot, SlotForm, valid_page_name,
 };
 use polylogue_model::annotation::{
     Annotation, AnnotationKind, AnnotationPatch, Change, LinkRole, NewAnnotation, NewAnnotationLink,
 };
 use polylogue_model::page::{
-    OrderKey, PlacedSlot, SlotBody, headings_titled, order_suffix, page_reference, page_statement,
-    position_at_end, slot_reference, slot_statement, write_id,
+    Append, Destination, Display, Items, PlacedSlot, SlotBody, default_page, page_reference,
+    page_statement, write_id,
 };
-use polylogue_model::user::UserWrite;
+use polylogue_model::user::{StepWrite, UserWrite};
 use polylogue_model::{Reference, RevisionReference};
-use polylogue_store::{Reader, StoreError, annotations::StoredPage};
+use polylogue_store::{Reader, annotations::StoredPage};
 pub(crate) use read::read;
-use std::collections::VecDeque;
 
 /// The page a line selects, when its selection is one `page:` reference.
 pub(crate) fn selected(selection: &Selection) -> Result<Option<&RevisionReference>, Failure> {
@@ -118,40 +117,6 @@ fn named<T: polylogue_model::StoredName>(option: &str, value: &str) -> Result<T,
         .ok_or_else(|| Failure::bad_value(format!("--{option} {value:?} is not one of its values")))
 }
 
-/// A page write is computed from the page as it stands (the heading a
-/// section names, the last position under it), so a retried step submits the
-/// write its first run accepted instead of computing another.
-fn submit(
-    call: &Call<'_>,
-    statements: impl Fn(
-        &Reader<'_>,
-        Option<PreviousPageWrite<'_>>,
-    ) -> Result<Vec<NewAnnotation>, Failure>,
-) -> Result<StepDone, Failure> {
-    write_once(call, |reader, previous| {
-        let previous = match previous {
-            Some(PreviousWrite {
-                write: UserWrite::Assert { annotations },
-                written,
-            }) => Some(PreviousPageWrite {
-                annotations,
-                written,
-            }),
-            Some(_) => return Err(unproved_receipt(call)),
-            None => None,
-        };
-        Ok(UserWrite::Assert {
-            annotations: statements(reader, previous)?,
-        })
-    })
-}
-
-#[derive(Clone, Copy)]
-struct PreviousPageWrite<'a> {
-    annotations: &'a [NewAnnotation],
-    written: &'a [Reference],
-}
-
 /// `note TITLE --as page` on `page:NAME`: the page record. It revises the
 /// current page of that name, and otherwise makes the page.
 pub(crate) fn write_record(
@@ -159,8 +124,10 @@ pub(crate) fn write_record(
     page: &RevisionReference,
     call: &Call<'_>,
 ) -> Result<StepDone, Failure> {
-    submit(call, |reader, previous| {
-        Ok(vec![record_statement(step, page, reader, previous, call)?])
+    write_once(call, |reader, previous| {
+        Ok(UserWrite::Assert {
+            annotations: vec![record_statement(step, page, reader, previous, call)?],
+        })
     })
 }
 
@@ -168,7 +135,7 @@ fn record_statement(
     step: &NoteStep,
     page: &RevisionReference,
     reader: &Reader<'_>,
-    previous: Option<PreviousPageWrite<'_>>,
+    previous: Option<PreviousWrite<'_>>,
     call: &Call<'_>,
 ) -> Result<NewAnnotation, Failure> {
     let NoteStep {
@@ -223,7 +190,7 @@ fn record_statement(
     // rename, and the name of a withdrawn page, are free: a page record on
     // one makes another page, never a rename back or a restore. A withdrawn
     // page named by its root is that page, which takes no writes.
-    let current = match previous.filter(|previous| !previous.written.is_empty()) {
+    let current = match previous {
         Some(previous) => recorded_page_base(reader, page, previous, call)?,
         None => match named_page(reader, page)? {
             Some(found) if found.current.is_none() && found.root == page.root => {
@@ -240,6 +207,7 @@ fn record_statement(
         params: None,
         brief: brief.unwrap_or(Brief::Contents),
     };
+    let base = current.as_ref().map(|row| row.fact.reference());
     let (name, value) = match current {
         Some(current) => {
             // A record this build cannot read is replaced whole.
@@ -257,6 +225,19 @@ fn record_statement(
         None => (new_name(page)?.to_owned(), fresh()),
     };
     let mut statement = page_statement(&name, &value);
+    // A live retitle inherits fields from this exact base. An unsealed
+    // historical assertion may have recorded only the implicit revision.
+    if let Some(reference) = base
+        && previous.is_none_or(|previous| {
+            matches!(previous.write, UserWrite::Assert { annotations }
+                if annotations.first().and_then(|statement| statement_link(statement, LinkRole::Revises)).is_some())
+        })
+    {
+        statement.links.push(NewAnnotationLink {
+            role: LinkRole::Revises,
+            reference,
+        });
+    }
     for text in scope {
         statement.links.push(NewAnnotationLink {
             role: LinkRole::Scope,
@@ -271,7 +252,7 @@ fn record_statement(
 fn recorded_page_base(
     reader: &Reader<'_>,
     selected: &RevisionReference,
-    previous: PreviousPageWrite<'_>,
+    previous: PreviousWrite<'_>,
     call: &Call<'_>,
 ) -> Result<Option<Annotation>, Failure> {
     let [Reference::Annotation(written)] = previous.written else {
@@ -327,255 +308,128 @@ fn recorded_name(reader: &Reader<'_>, name: &str, page: &Annotation) -> Result<b
         && (page.fact.root == name || reader.page_name_has_unique_root(name, &page.fact.root)?))
 }
 
-/// Where one request's slots go: the page (made by this request when no
-/// page has the name), the heading they sit under (made when no heading has
-/// the section's title) and the positions after what is already there.
-struct Place {
-    request: String,
-    /// How many statements the request writes; a statement's ID follows
-    /// from it.
-    total: usize,
-    /// The page record and the section heading this request makes, which
-    /// are written before its own statements.
-    made: Vec<NewAnnotation>,
-    page: String,
-    parent: Option<String>,
-    slots: Vec<PlacedSlot>,
-    last: Option<OrderKey>,
-    positions: VecDeque<OrderKey>,
+/// Bind an existing destination by root. Only an absent name permits
+/// creation. The writer chooses the heading and order under its transaction.
+fn append(
+    call: &Call<'_>,
+    page: &RevisionReference,
+    section: Option<&str>,
+    items: impl Fn(&Reader<'_>, Option<&[NewAnnotation]>) -> Result<Items, Failure>,
+) -> Result<StepDone, Failure> {
+    if section.is_some_and(|title| title.trim().is_empty()) {
+        return Err(Failure::bad_value("--section needs a heading's title"));
+    }
+    write_once(call, |reader, previous| {
+        if let Some(previous) = previous {
+            let UserWrite::Assert { annotations } = previous.write else {
+                return Err(unproved_receipt(call));
+            };
+            let items = items(reader, Some(annotations))?;
+            return recorded_append(reader, call, page, section, items, annotations)
+                .map(StepWrite::Ready);
+        }
+        let destination = match stored(reader, page)? {
+            Some(found) => Destination::Existing(found.root),
+            None => Destination::Ensure(new_name(page)?.to_owned()),
+        };
+        Ok(StepWrite::Append(Append {
+            destination,
+            section: section.map(str::to_owned),
+            items: items(reader, None)?,
+        }))
+    })
 }
 
-impl Place {
-    /// The place for `own` statements on `page`, under the heading titled
-    /// `section` when one is named.
-    fn new(
-        reader: &Reader<'_>,
-        call: &Call<'_>,
-        page: &RevisionReference,
-        section: Option<&str>,
-        own: usize,
-        previous: Option<PreviousPageWrite<'_>>,
-    ) -> Result<Self, Failure> {
-        if let Some(previous) = previous {
-            return Self::from_recorded(reader, call, page, section, own, previous.annotations);
-        }
-        let found = stored(reader, page)?;
-        let slots = match &found {
-            // A slot this build cannot read is no heading and holds no
-            // position a new slot must follow.
-            Some(found) => reader
-                .page_slots(&found.root)?
-                .into_iter()
-                .filter_map(|slot| PlacedSlot::new(slot).ok())
-                .collect(),
-            None => Vec::new(),
-        };
-        let heading = match section {
-            None => None,
-            Some(title) if title.trim().is_empty() => {
-                return Err(Failure::bad_value("--section needs a heading's title"));
-            }
-            Some(title) => Some(match headings_titled(&slots, title).as_slice() {
-                [] => None,
-                [heading] => Some(heading.root().to_owned()),
-                headings => {
-                    return Err(StoreError::Ambiguous {
-                        reference: format!("section {title:?} of {}", printed(page)),
-                        candidates: headings
-                            .iter()
-                            .map(|heading| heading.reference().to_string())
-                            .collect(),
-                    }
-                    .into());
-                }
-            }),
-        };
-        let makes_page = found.is_none();
-        let makes_heading = matches!(heading, Some(None));
-        let mut place = Self {
-            request: call.request_id.into(),
-            total: usize::from(makes_page) + usize::from(makes_heading) + own,
-            made: Vec::new(),
-            page: String::new(),
-            parent: None,
-            slots,
-            last: None,
-            positions: VecDeque::new(),
-        };
-        place.page = match found {
-            Some(found) => found.root,
-            // A page that does not exist is made with its name as its title.
-            None => {
-                let name = new_name(page)?;
-                place.made.push(new_page_statement(name));
-                place.id(1)
-            }
-        };
-        place.parent = match heading {
-            None => None,
-            Some(Some(root)) => Some(root),
-            // A title no heading has makes the section at the end of the page.
-            Some(None) => {
-                let statement = place.slot(
-                    SlotBody::Heading(&Heading {
-                        text: section.unwrap_or_default().into(),
-                        level: 2,
-                    }),
-                    Shown::default(),
-                );
-                place.made.push(statement);
-                place.last = None;
-                Some(place.id(place.made.len()))
-            }
-        };
-        Ok(place)
+/// Unsealed history must prove the selected Page, optional heading and
+/// every submitted body using only the positions the child recorded.
+fn recorded_append(
+    reader: &Reader<'_>,
+    call: &Call<'_>,
+    page: &RevisionReference,
+    section: Option<&str>,
+    items: Items,
+    statements: &[NewAnnotation],
+) -> Result<UserWrite, Failure> {
+    let conflict = || unproved_receipt(call);
+    if page.revision.is_some() {
+        return Err(conflict());
     }
-
-    /// Reconstruct an older placement from the exact recorded coordinates.
-    /// The destination and section must independently match the command;
-    /// the writer builds the slot bodies again from the incoming step.
-    fn from_recorded(
-        reader: &Reader<'_>,
-        call: &Call<'_>,
-        page: &RevisionReference,
-        section: Option<&str>,
-        own: usize,
-        statements: &[NewAnnotation],
-    ) -> Result<Self, Failure> {
-        let conflict = || unproved_receipt(call);
-        if page.revision.is_some() {
+    let prefix_len = statements
+        .len()
+        .checked_sub(items.count())
+        .ok_or_else(conflict)?;
+    let (mut prefix, own) = statements.split_at(prefix_len);
+    let first = own.last().ok_or_else(conflict)?;
+    let Some(Reference::Page(destination)) = statement_link(first, LinkRole::SlotOf) else {
+        return Err(conflict());
+    };
+    if destination.revision.is_some() {
+        return Err(conflict());
+    }
+    let id = |n| write_id(call.request_id, n, statements.len());
+    let mut annotations = Vec::with_capacity(statements.len());
+    if prefix
+        .first()
+        .is_some_and(|ann| ann.kind == AnnotationKind::Page)
+    {
+        if destination.root != id(1) {
             return Err(conflict());
         }
-        let prefix_len = statements.len().checked_sub(own).ok_or_else(conflict)?;
-        let (mut prefix, own) = statements.split_at(prefix_len);
-        let first = own
-            .iter()
-            .find(|ann| ann.kind == AnnotationKind::Slot)
-            .ok_or_else(conflict)?;
-        let Some(Reference::Page(destination)) = statement_link(first, LinkRole::SlotOf) else {
-            return Err(conflict());
-        };
-        if destination.revision.is_some() {
-            return Err(conflict());
-        }
-        let recorded = slot_value(first).ok_or_else(conflict)?;
-        let mut place = Self {
-            request: call.request_id.into(),
-            total: statements.len(),
-            made: Vec::new(),
-            page: destination.root.clone(),
-            parent: None,
-            slots: Vec::new(),
-            last: None,
-            positions: own
-                .iter()
-                .filter(|ann| ann.kind == AnnotationKind::Slot)
-                .map(|ann| {
-                    slot_value(ann)
-                        .map(|slot| slot.position)
-                        .ok_or_else(conflict)
-                })
-                .collect::<Result<_, _>>()?,
-        };
-        if prefix
-            .first()
-            .is_some_and(|ann| ann.kind == AnnotationKind::Page)
-        {
-            if place.page != place.id(1) {
+        annotations.push(default_page(new_name(page)?));
+        prefix = &prefix[1..];
+    } else if !recorded_target(reader, page, destination)? {
+        return Err(conflict());
+    }
+    let parent = match (
+        prefix,
+        section,
+        slot_value(first).ok_or_else(conflict)?.parent,
+    ) {
+        ([], None, None) => None,
+        ([], Some(title), Some(Reference::Annotation(parent))) => {
+            if !recorded_heading(reader, &parent.root, destination, title)? {
                 return Err(conflict());
             }
-            place.made.push(new_page_statement(new_name(page)?));
-            prefix = &prefix[1..];
-        } else if !recorded_target(reader, page, destination)? {
-            return Err(conflict());
+            Some(parent.root)
         }
-        match (prefix, section, recorded.parent) {
-            ([], None, None) => {}
-            ([], Some(title), Some(Reference::Annotation(parent))) => {
-                if !recorded_heading(reader, &parent.root, destination, title)? {
-                    return Err(conflict());
-                }
-                place.parent = Some(parent.root);
-            }
-            ([heading], Some(title), Some(Reference::Annotation(parent)))
-                if parent.root == place.id(place.made.len() + 1) =>
-            {
-                let position = slot_value(heading).ok_or_else(conflict)?.position;
-                place.positions.push_front(position);
-                let heading = place.slot(
-                    SlotBody::Heading(&Heading {
-                        text: title.into(),
-                        level: 2,
-                    }),
-                    Shown::default(),
-                );
-                place.made.push(heading);
-                place.last = None;
-                place.parent = Some(parent.root);
-            }
-            _ => return Err(conflict()),
+        ([heading], Some(title), Some(Reference::Annotation(parent)))
+            if parent.root == id(prefix_len) =>
+        {
+            annotations.push(Display::default().slot(
+                &destination.root,
+                None,
+                slot_value(heading).ok_or_else(conflict)?.position,
+                None,
+                SlotBody::Heading(&Heading {
+                    text: title.into(),
+                    level: 2,
+                }),
+            ));
+            Some(parent.root)
         }
-        Ok(place)
-    }
-
-    /// The ID the request's `n`-th statement takes.
-    fn id(&self, n: usize) -> String {
-        write_id(&self.request, n, self.total)
-    }
-
-    /// The ID of the request's `n`-th own statement, after those it makes.
-    fn own_id(&self, n: usize) -> String {
-        self.id(self.made.len() + n)
-    }
-
-    /// A slot after every slot under the place's heading.
-    fn slot(&mut self, body: SlotBody<'_>, shown: Shown) -> NewAnnotation {
-        let position = self.positions.pop_front().unwrap_or_else(|| {
-            position_at_end(
-                &self.slots,
-                self.parent.as_deref(),
-                self.last.as_ref(),
-                order_suffix(&self.request),
-            )
-        });
-        self.last = Some(position.clone());
-        let number = |value: Option<i64>| value.map(serde_json::Number::from);
-        slot_statement(
-            &self.page,
-            Slot {
-                parent: self.parent.as_deref().map(slot_reference),
-                position,
-                mode: shown.mode.unwrap_or(SlotMode::Current),
-                form: shown.form,
-                heading: None,
-                query: None,
-                caption: None,
-                x: number(shown.x),
-                y: number(shown.y),
-                w: number(shown.w),
-                h: number(shown.h),
-            },
-            body,
-        )
-    }
-
-    fn statements(self, own: Vec<NewAnnotation>) -> Vec<NewAnnotation> {
-        debug_assert_eq!(self.made.len() + own.len(), self.total);
-        self.made.into_iter().chain(own).collect()
-    }
-}
-
-fn new_page_statement(name: &str) -> NewAnnotation {
-    page_statement(
-        name,
-        &Page {
-            title: name.into(),
-            layout: Layout::Linear,
-            template: None,
-            params: None,
-            brief: Brief::Contents,
-        },
-    )
+        _ => return Err(conflict()),
+    };
+    let slot_count = if matches!(items, Items::Note(_)) {
+        1
+    } else {
+        items.count()
+    };
+    let mut positions = own[own.len() - slot_count..]
+        .iter()
+        .map(|ann| {
+            slot_value(ann)
+                .map(|slot| slot.position)
+                .ok_or_else(conflict)
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter();
+    annotations.extend(items.statements(
+        &destination.root,
+        parent.as_deref(),
+        &id(prefix_len + 1),
+        || positions.next().expect("one archived position per slot"),
+    ));
+    Ok(UserWrite::Assert { annotations })
 }
 
 fn statement_link(statement: &NewAnnotation, role: LinkRole) -> Option<&Reference> {
@@ -629,17 +483,6 @@ fn recorded_heading(
         .any(|edition| edition.fact.root != id && titled(edition)))
 }
 
-/// How a new slot shows what it holds.
-#[derive(Default)]
-struct Shown {
-    mode: Option<SlotMode>,
-    form: Option<SlotForm>,
-    x: Option<i64>,
-    y: Option<i64>,
-    w: Option<i64>,
-    h: Option<i64>,
-}
-
 /// `note TITLE --as heading` on a page: a heading slot, under the heading
 /// `--section` names or at the top of the page.
 pub(crate) fn write_heading(
@@ -658,16 +501,11 @@ pub(crate) fn write_heading(
             "--layout and --brief belong to note --as page",
         ));
     }
-    submit(call, |reader, previous| {
-        let mut place = Place::new(reader, call, page, step.section.as_deref(), 1, previous)?;
-        let heading = place.slot(
-            SlotBody::Heading(&Heading {
-                text: step.text.clone(),
-                level,
-            }),
-            Shown::default(),
-        );
-        Ok(place.statements(vec![heading]))
+    append(call, page, step.section.as_deref(), |_, _| {
+        Ok(Items::Heading(Heading {
+            text: step.text.clone(),
+            level,
+        }))
     })
 }
 
@@ -679,19 +517,8 @@ pub(crate) fn write_note(
     page: &RevisionReference,
     call: &Call<'_>,
 ) -> Result<StepDone, Failure> {
-    submit(call, |reader, previous| {
-        let mut place = Place::new(reader, call, page, Some(section), 2, previous)?;
-        let mut note = note.clone();
-        let home = page_reference(&place.page);
-        for role in [LinkRole::About, LinkRole::Scope] {
-            note.links.push(NewAnnotationLink {
-                role,
-                reference: home.clone(),
-            });
-        }
-        let note_reference = slot_reference(&place.own_id(1));
-        let slot = place.slot(SlotBody::for_reference(&note_reference), Shown::default());
-        Ok(place.statements(vec![note, slot]))
+    append(call, page, Some(section), |_, _| {
+        Ok(Items::Note(note.clone()))
     })
 }
 
@@ -786,9 +613,8 @@ pub(crate) fn save(
             "save page:NAME places rows on a page; --watch, --hold, --notify and --denominator belong to a saved query",
         ));
     }
-    let shown = |form| Shown {
-        mode: step.fixed.then_some(SlotMode::Fixed),
-        form,
+    let display = || Display {
+        fixed: step.fixed,
         x: step.x,
         y: step.y,
         w: step.w,
@@ -816,10 +642,8 @@ pub(crate) fn save(
             },
             step.form.as_deref(),
         )?;
-        return submit(call, |reader, previous| {
-            let mut place = Place::new(reader, call, &page, step.section.as_deref(), 1, previous)?;
-            let slot = place.slot(SlotBody::Live(&question), shown(form));
-            Ok(place.statements(vec![slot]))
+        return append(call, &page, step.section.as_deref(), |_, _| {
+            Ok(Items::Live(question.clone(), form, display()))
         });
     }
     let rows = match selection.references() {
@@ -830,17 +654,16 @@ pub(crate) fn save(
             ));
         }
     };
-    submit(call, |reader, previous| {
-        let mut place = Place::new(
-            reader,
-            call,
-            &page,
-            step.section.as_deref(),
-            rows.len(),
-            previous,
-        )?;
-        let previous_slots =
-            previous.map(|old| &old.annotations[old.annotations.len() - rows.len()..]);
+    append(call, &page, step.section.as_deref(), |reader, previous| {
+        let previous_slots = previous
+            .map(|annotations| {
+                let start = annotations
+                    .len()
+                    .checked_sub(rows.len())
+                    .ok_or_else(|| unproved_receipt(call))?;
+                Ok::<_, Failure>(&annotations[start..])
+            })
+            .transpose()?;
         let targets = rows
             .iter()
             .enumerate()
@@ -856,14 +679,11 @@ pub(crate) fn save(
                         old.clone()
                     }
                 };
-                Ok((form_of(&target, step.form.as_deref())?, target))
+                let form = form_of(&target, step.form.as_deref())?;
+                Ok((target, form))
             })
             .collect::<Result<Vec<_>, Failure>>()?;
-        let slots = targets
-            .into_iter()
-            .map(|(form, target)| place.slot(SlotBody::for_reference(&target), shown(form)))
-            .collect();
-        Ok(place.statements(slots))
+        Ok(Items::Rows(targets, display()))
     })
 }
 

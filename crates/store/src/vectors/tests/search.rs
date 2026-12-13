@@ -447,7 +447,9 @@ fn provider_totals_follow_committed_calls_across_handles_without_rescanning_hist
     assert_eq!(old.sent(0).unwrap()[0].tokens, 10000);
     assert_eq!(writer.sent(0).unwrap(), std::slice::from_ref(&expected));
     // A cold read after reopening derives the same totals from the archive.
-    let cold = Vectors::snapshot(&archive.reopened(), 256).unwrap();
+    drop((latest, old, other, writer, archive, _lock));
+    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let cold = Vectors::snapshot(&archive, 256).unwrap();
     assert_eq!(cold.sent(0).unwrap(), [expected]);
 }
 

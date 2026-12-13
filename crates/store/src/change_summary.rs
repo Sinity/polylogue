@@ -1,15 +1,18 @@
 //! What one index transaction changed in the rows sessions show. The code
 //! that writes a message, event or link row records it here before it
 //! changes the row. When the transaction ends, each session it touched is
-//! marked pending for its summaries from the earliest row key its changes
-//! reached ([`ChangeSummary::mark_due`]). A summary lives for one
-//! transaction and is never stored; nothing here is a value of a session.
+//! published with its transcript and marked pending for delayed summaries
+//! from the earliest row reached ([`ChangeSummary::mark_pending`]). It lives for one
+//! transaction and is never stored.
 use crate::summary::Key;
+use crate::summary::lines::ProjectedEntries;
 use crate::{ConnExt as _, Result};
+use polylogue_model::read::IndexEntry;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Default)]
 pub(crate) struct ChangeSummary {
     changed: RefCell<ChangedMessages>,
     /// The activity time of the newest chain the transaction parsed
@@ -18,11 +21,30 @@ pub(crate) struct ChangeSummary {
     observed_at: std::cell::Cell<Option<i64>>,
 }
 
-/// A message as it was before the transaction changed it.
-struct MessageBefore {
+/// Inputs to placement and the active path, observed on both sides of a change.
+struct MessagePosition {
     session: i64,
     parent: Option<String>,
     key: Key,
+    statement: i64,
+}
+
+impl MessagePosition {
+    const SELECT: &'static str = "SELECT session_pk,parent_id,session_order,id,statement_pk
+                                   FROM message WHERE pk=?1";
+
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            session: row.get(0)?,
+            parent: row.get(1)?,
+            key: Key::message(&row.get::<_, Vec<u8>>(2)?, &row.get::<_, String>(3)?),
+            statement: row.get(4)?,
+        })
+    }
+
+    fn parent(&self) -> (i64, Option<&str>) {
+        (self.session, self.parent.as_deref())
+    }
 }
 
 struct EventPosition {
@@ -52,7 +74,11 @@ struct ChangedMessages {
     /// Messages whose row, blocks, place, parses or visibility changed,
     /// with the session, parent and place each had before the change (none
     /// for a new one).
-    messages: BTreeMap<i64, Option<MessageBefore>>,
+    messages: BTreeMap<i64, Option<MessagePosition>>,
+    /// One header and one entry per projected block in this transaction.
+    /// Layout consumes them by unique shown ID. Hidden rows drop with the
+    /// change set. No message bodies or unselected statements are retained.
+    projected: ProjectedEntries,
     /// Events whose row changed, with the session and row key each had
     /// before.
     events: BTreeMap<i64, Option<EventPosition>>,
@@ -78,12 +104,29 @@ struct ChangedMessages {
 }
 
 impl ChangeSummary {
-    /// Starts the summary of a transaction.
-    pub(crate) fn start(_conn: &Connection) -> Result<Self> {
-        Ok(Self {
-            changed: RefCell::default(),
-            observed_at: std::cell::Cell::new(None),
-        })
+    /// Keep the first position observed before any successful unit changed
+    /// a row. A later unit may already see an intermediate position.
+    pub(crate) fn merge(&mut self, unit: Self) {
+        self.observed(unit.observed_at.get());
+        let into = self.changed.get_mut();
+        let unit = unit.changed.into_inner();
+        for (pk, before) in unit.messages {
+            into.messages.entry(pk).or_insert(before);
+        }
+        into.projected.extend(unit.projected);
+        for (pk, before) in unit.events {
+            into.events.entry(pk).or_insert(before);
+        }
+        for (id, before) in unit.link_children {
+            into.link_children.entry(id).or_insert(before);
+        }
+        into.sessions.extend(unit.sessions);
+        into.whole.extend(unit.whole);
+        into.newly_stated.extend(unit.newly_stated);
+        into.inserted.extend(unit.inserted);
+        into.reached.extend(unit.reached);
+        into.inserted_events.extend(unit.inserted_events);
+        into.linked_sessions_changed |= unit.linked_sessions_changed;
     }
 
     /// Records a message before its row changes or is inserted, or one the
@@ -94,23 +137,23 @@ impl ChangeSummary {
             return Ok(());
         }
         let before = conn
-            .prepare_cached(
-                "SELECT session_pk, parent_id, session_order, id
-                 FROM message WHERE pk = ?1",
-            )?
-            .query_row([pk], |row| {
-                Ok(MessageBefore {
-                    session: row.get(0)?,
-                    parent: row.get(1)?,
-                    key: Key::message(&row.get::<_, Vec<u8>>(2)?, &row.get::<_, String>(3)?),
-                })
-            })
+            .prepare_cached(MessagePosition::SELECT)?
+            .query_row([pk], MessagePosition::read)
             .optional()?;
         if let Some(before) = &before {
             self.session(before.session);
         }
         self.changed.borrow_mut().messages.insert(pk, before);
         Ok(())
+    }
+
+    /// Composition binds each destination after resolving aliases and donors.
+    /// A later binding replaces the first even if its row number changed.
+    pub(crate) fn projected_message(&self, id: &str, entries: Vec<IndexEntry>) {
+        self.changed
+            .borrow_mut()
+            .projected
+            .insert(id.to_owned(), entries.into_boxed_slice());
     }
 
     /// Records the activity time of a chain the transaction parsed.
@@ -258,7 +301,7 @@ impl ChangeSummary {
     /// branch point, so the parent's key is reached too when the parent
     /// has more than one reply or the reply existed before.
     pub(crate) fn mark_pending(&self, conn: &Connection, counter: i64) -> Result<()> {
-        let changed = self.changed.borrow();
+        let mut changed = self.changed.borrow_mut();
         if changed.linked_sessions_changed {
             crate::meta_set(
                 conn,
@@ -286,9 +329,7 @@ impl ChangeSummary {
         for &session in &changed.whole {
             lower(session, Key::start());
         }
-        let mut message_now = conn.prepare_cached(
-            "SELECT session_pk, session_order, id, parent_id FROM message WHERE pk = ?1",
-        )?;
+        let mut message_now = conn.prepare_cached(MessagePosition::SELECT)?;
         let mut parent = conn.prepare_cached(
             "SELECT p.session_order, p.id,
                     (SELECT count(*) FROM (SELECT 1 FROM message c INDEXED BY message_parent
@@ -307,21 +348,21 @@ impl ChangeSummary {
         };
         for (&pk, before) in &changed.messages {
             let after = message_now
-                .query_row([pk], |row| {
-                    <(i64, Vec<u8>, String, Option<String>)>::try_from(row)
-                })
+                .query_row([pk], MessagePosition::read)
                 .optional()?;
-            let old_parent = before.as_ref().map(|b| (b.session, b.parent.as_deref()));
-            let new_parent = after
-                .as_ref()
-                .map(|(session, _, _, parent)| (*session, parent.as_deref()));
-            if old_parent != new_parent {
+            let old_parent = before.as_ref().map(MessagePosition::parent);
+            let new_parent = after.as_ref().map(MessagePosition::parent);
+            // A Hermes marker leaves a snapshot-only message unclassified.
+            // Equal bodies and unchanged parents can still switch source.
+            if old_parent != new_parent
+                || before.as_ref().map(|m| m.statement) != after.as_ref().map(|m| m.statement)
+            {
                 active_path.extend(old_parent.into_iter().chain(new_parent).map(|(pk, _)| pk));
             }
             // Another session's walk reads a row by its ID: a row that
             // arrives, goes, moves, takes another parent or another name.
             let before_id = before.as_ref().and_then(|b| b.key.message_id());
-            let after_id = after.as_ref().map(|(_, _, id, _)| id.as_str());
+            let after_id = after.as_ref().and_then(|m| m.key.message_id());
             if old_parent != new_parent || before_id != after_id {
                 for id in before_id.into_iter().chain(after_id) {
                     walked_through.insert(id.to_owned());
@@ -336,9 +377,15 @@ impl ChangeSummary {
                     lower(before.session, key);
                 }
             }
-            if let Some((session, order, id, parent)) = after {
+            if let Some(MessagePosition {
+                session,
+                parent,
+                key,
+                ..
+            }) = after
+            {
                 duplicates.insert(session);
-                lower(session, Key::message(&order, &id));
+                lower(session, key);
                 if let Some(parent) = parent
                     && let Some(key) = parent_of(session, &parent, before.is_some())?
                 {
@@ -383,20 +430,20 @@ impl ChangeSummary {
                 }
             }
         }
-        let mut exists =
-            conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM session WHERE pk = ?1)")?;
         let mut stamp =
             conn.prepare_cached("UPDATE session SET commit_number = ?2 WHERE pk = ?1")?;
         for (session, from) in reach {
-            if !exists.query_row([session], |row| row.get::<_, bool>(0))? {
-                continue;
+            if stamp.execute(params![session, counter])? == 0 {
+                continue; // Composition withdrew the session.
             }
-            stamp.execute(params![session, counter])?;
-            let duplicates = duplicates.contains(&session);
-            let active_path = active_path.contains(&session);
-            if !from.is_start() && (duplicates || active_path) {
-                crate::summary::invalidate_marks(conn, session, duplicates, active_path)?;
-            }
+            let from = crate::summary::publish_transcript(
+                conn,
+                session,
+                from,
+                duplicates.contains(&session),
+                active_path.contains(&session),
+                &mut changed.projected,
+            )?;
             crate::summary::mark(conn, session, &from, self.observed_at.get())?;
         }
         Ok(())

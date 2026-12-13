@@ -1,6 +1,6 @@
 use super::*;
 use polylogue_model::bundle::ShownBlocks;
-use polylogue_model::read::EntryKind::{Call, Header, Other, Result as Output, Text};
+use polylogue_model::read::EntryKind::{Attachment, Call, Header, Other, Result as Output, Text};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 mod order;
 
@@ -34,24 +34,16 @@ fn selected(message: &Message, ordinals: &[u64]) -> (Message, ShownBlocks) {
 fn projected_batch(input: &str, message: Message, block_selection: ShownBlocks) -> Batch {
     let mut batch = batch(input, Route::Live, 0, vec![row(0, message)], &["s"]);
     batch.parse[0].output.messages[0].attributes.block_selection = Some(block_selection);
-    batch.parse[0].prepare();
     batch
 }
 
 fn write(w: &TestArchive, mut batch: Batch) {
     if matches!(batch.change, Change::First) {
         let bytes = vec![b' '; batch.length as usize];
-        let prepared = w.archive.prepare_bytes(bytes.as_slice()).unwrap();
         if batch.input.route.is_imported() {
-            batch.input.id = prepared.hash().to_string();
+            batch.input.id = polylogue_model::BlobHash::of(&bytes).to_string();
         }
-        let mut captured = batch.clone();
-        captured.parse.clear();
-        let stored = w.writer.store_bytes(prepared, captured).unwrap();
-        batch.input.id = stored.input;
-        batch.change = Change::Reparse {
-            chain: stored.chain,
-        };
+        batch = w.commit_source(batch, &bytes).unwrap();
     }
     batch.observation = None;
     w.writer.send(batch).unwrap();
@@ -87,15 +79,12 @@ fn sparse_original_positions_survive_reopen_and_streaming_reads() {
         "s",
         &[(None, Header), (Some(1), Call), (Some(3), Other)],
     );
-    let TestArchive {
-        writer,
-        _lock,
-        _dir,
-        ..
-    } = w;
+    let (writer, archive, _lock, _dir) = w.into_parts();
     drop(writer);
+    let root = archive.root.clone();
+    drop(archive);
     drop(_lock);
-    let (archive, _lock) = Archive::open_or_create(&_dir.path().join("archive")).unwrap();
+    let (archive, _lock) = Archive::open_or_create(&root).unwrap();
     let pool = ReadPool::open(&archive).unwrap();
     let reader = pool.reader().unwrap();
     assert_eq!(
@@ -119,8 +108,10 @@ fn sparse_original_positions_survive_reopen_and_streaming_reads() {
                  blocks: block_selection,
                  committed: _,
                  ordinal: _,
+                 inherited,
                  on_active_path: _,
              }| {
+                assert!(!inherited);
                 streamed.push((message, block_selection));
                 std::ops::ControlFlow::Continue(())
             },
@@ -178,7 +169,9 @@ fn compatible_partials_union_without_downgrading_full_or_pinned_readings() {
     assert_eq!(current(&w, &message.id), full);
     super::items::assert_entry_kinds(&w, "s", &all);
     let mut replay = projected_batch("second", second.0, second.1);
-    replay.change = Change::Reparse { chain: 1 };
+    replay.change = Change::Reparse {
+        chain: w.head(&replay.input.id).unwrap().chain,
+    };
     write(&w, replay);
     assert_eq!(current(&w, &message.id), full);
     super::items::assert_entry_kinds(&w, "s", &all);
@@ -266,7 +259,6 @@ fn sparse_parts_at_later_records_of_one_input_still_union() {
     );
     input.parse[0].output.messages[0].attributes.block_selection = Some(first.1);
     input.parse[0].output.messages[1].attributes.block_selection = Some(second.1);
-    input.parse[0].prepare();
     write(&w, input);
     assert_eq!(current(&w, &message.id), selected(&message, &[0, 1, 2, 3]));
 }
@@ -292,7 +284,8 @@ fn sparse_union_keeps_the_later_required_bytes() {
         .conn()
         .unwrap()
         .query_row(
-            "SELECT i.id FROM message m JOIN input_key i ON i.pk=m.input_pk",
+            "SELECT i.id FROM message m JOIN message_parse chosen ON chosen.pk=m.statement_pk
+             JOIN input_key i ON i.pk=chosen.input_pk",
             [],
             |row| row.get(0),
         )
@@ -363,6 +356,15 @@ fn sparse_unsigned_ordinals_are_not_renumbered_by_attachment_or_tool_reads() {
         reader.tool_outcomes(&message.id).unwrap()[0].0 as u64,
         ordinals[1]
     );
+    super::items::assert_entry_kinds(
+        &w,
+        "s",
+        &[
+            (None, Header),
+            (Some(ordinals[0]), Attachment),
+            (Some(ordinals[1]), Call),
+        ],
+    );
 }
 
 #[test]
@@ -379,32 +381,588 @@ fn complete_repeated_readings_do_not_reload_historical_message_bodies() {
             &["s"],
         ),
     );
-    let mut index = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
-    crate::source::attach(
-        &index,
-        &w.archive.paths,
-        &[crate::source::ArchiveSchema::Inputs],
-    )
-    .unwrap();
-    // Immediate: the writer may still be applying search entries, and a
-    // deferred transaction that read before its commit could not write.
-    let tx = index
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .unwrap();
-    tx.authorizer(Some(|context: AuthContext<'_>| match context.action {
-        AuthAction::Read {
-            table_name: "message_parse",
-            column_name: "body",
-        } => Authorization::Deny,
-        _ => Authorization::Allow,
-    }))
-    .unwrap();
-    let mut replay = batch("native", Route::Live, 0, vec![row(0, message)], &["s"]);
-    replay.change = Change::Reparse { chain: 1 };
-    assert_eq!(
-        write_test_rows(&tx, &replay, &replay.parse[0], 1, 2).unwrap(),
-        0
+    let mut replay = batch(
+        "native",
+        Route::Live,
+        0,
+        vec![row(0, message.clone())],
+        &["s"],
     );
-    tx.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+    replay.change = Change::Reparse {
+        chain: w.head("native").unwrap().chain,
+    };
+    let before = record();
+    w.store_reading(replay, None).unwrap();
+    let after = record();
+    assert_eq!(after.messages, before.messages);
+    assert_eq!(after.writer_decodes, before.writer_decodes);
+    assert_eq!(
+        after.message_reads.header_decodes,
+        before.message_reads.header_decodes
+    );
+    assert_eq!(
+        after.message_reads.full_values,
+        before.message_reads.full_values
+    );
+    assert_eq!(current(&w, &message.id).0, message);
+}
+
+#[test]
+fn replay_of_the_same_frame_still_replaces_text_and_placement() {
+    let w = test_archive();
+    let message = original();
+    let reading = |text, offset| {
+        let sibling = text_message("sibling", "s", Role::User, text, None);
+        batch(
+            "native",
+            Route::Live,
+            0,
+            vec![row(10, sibling), row(offset, message.clone())],
+            &["s"],
+        )
+    };
+    write(&w, reading("before", 20));
+    // Neither the dictionary text nor the source offset is in the frame.
+    let mut replay = reading("after", 5);
+    replay.change = Change::Reparse {
+        chain: w.head("native").unwrap().chain,
+    };
+    write(&w, replay);
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    assert_eq!(
+        reader.messages(&sid("s"), false).unwrap(),
+        [
+            message,
+            text_message("sibling", "s", Role::User, "after", None)
+        ]
+    );
+    assert_eq!(
+        reader
+            .query(
+                "SELECT source_start FROM message_parse ORDER BY position",
+                &[]
+            )
+            .unwrap(),
+        [
+            serde_json::json!({"source_start":5}),
+            serde_json::json!({"source_start":10})
+        ]
+    );
+}
+
+#[test]
+fn sparse_statement_text_uses_local_positions_and_rejects_broken_references() {
+    let w = test_archive();
+    let (part, selection) = selected(&original(), &[1, 2]);
+    write(
+        &w,
+        projected_batch("partial", part.clone(), selection.clone()),
+    );
+    let mut index = Connection::open(w.archive.index_db()).unwrap();
+    crate::content::register_group_body(&index).unwrap();
+    let (pk, text_id): (i64, i64) = index
+        .query_row(
+            "SELECT m.statement_pk,b.text_id FROM message m
+             JOIN block b ON b.message_pk=m.pk WHERE b.position=1",
+            [],
+            |r| <(_, _)>::try_from(r),
+        )
         .unwrap();
+    let mut reader = crate::content::Reader::with_group_cache();
+    let stored = crate::read::read_statement(&index, &mut reader, pk).unwrap();
+    assert_eq!(stored.message, part);
+    assert_eq!(stored.selection, selection);
+    assert_eq!(stored.text_ids, [None, Some(text_id)]);
+
+    // Source ordinal 2 is outside this two-block body. A dangling key
+    // must also fail, even after the reader has seen the valid group.
+    for change in [
+        "UPDATE message_parse SET text_keys=json_object('2',(SELECT text_id FROM block WHERE position=1))",
+        "UPDATE message_parse SET text_keys=json_object('bad',(SELECT text_id FROM block WHERE position=1))",
+        "UPDATE message_parse SET text_keys='{\"1\":-1}'",
+        "UPDATE message_parse SET text_keys='{\"1\":null}'",
+        "UPDATE text SET group_id=-1",
+        "UPDATE text SET start=-1",
+        "UPDATE text SET length=9223372036854775807",
+    ] {
+        let tx = index.transaction().unwrap();
+        tx.execute_batch("PRAGMA defer_foreign_keys=ON").unwrap();
+        tx.execute(change, []).unwrap();
+        assert!(
+            matches!(
+                crate::read::read_statement(&tx, &mut reader, pk),
+                Err(StoreError::StoredValue { .. })
+            ),
+            "{change}"
+        );
+    }
+}
+
+#[test]
+fn sparse_replacement_resolves_its_own_text_even_when_the_piece_matches() {
+    let w = test_archive();
+    let message = original();
+    let (part, selection) = selected(&message, &[0]);
+    let mut earlier = part.clone();
+    earlier.blocks[0] = Block::Text {
+        text: "earlier interpretation".into(),
+    };
+    write(&w, projected_batch("partial", earlier, selection.clone()));
+
+    // Only the dictionary text changes. The sparse version still names
+    // the original whole message, so its hash cannot prove text equality.
+    let mut replay = projected_batch("partial", part.clone(), selection.clone());
+    replay.change = Change::Reparse {
+        chain: w.head("partial").unwrap().chain,
+    };
+    write(&w, replay);
+    assert_eq!(current(&w, &message.id), (part, selection));
+    let (rest, selection) = selected(&message, &[1, 2, 3]);
+    write(&w, projected_batch("rest", rest, selection));
+    assert_eq!(current(&w, &message.id), selected(&message, &[0, 1, 2, 3]));
+}
+
+#[test]
+fn a_new_record_pointer_replaces_an_equal_length_piece_of_the_same_version() {
+    let w = test_archive();
+    let mut bytes = br#"{"a":"opaque","b":"opaque"}"#.to_vec();
+    bytes.resize(100, b' ');
+    let mut message = original();
+    message.blocks = vec![Block::Thinking {
+        text: None,
+        signature: Some("opaque".into()),
+        redacted: true,
+    }];
+    let reading = |pointer: &str| {
+        let mut claim = row(0, message.clone());
+        claim.end = bytes.len() as u64;
+        claim
+            .attributes
+            .stored_fields
+            .push(polylogue_model::StoredField {
+                block: Some(0),
+                field: "/signature".into(),
+                start: 0,
+                end: claim.end,
+                pointer: pointer.into(),
+            });
+        batch("native", Route::Live, 0, vec![claim], &["s"])
+    };
+    w.store_reading(reading("/a"), Some(&bytes)).unwrap();
+    let mut replay = reading("/b");
+    replay.change = Change::Reparse {
+        chain: w.head("native").unwrap().chain,
+    };
+    w.store_reading(replay, None).unwrap();
+    assert_eq!(current(&w, &message.id).0, message);
+
+    // Both pointers restore the same value. Inspect the exact selected
+    // statement before restoration to distinguish their source evidence.
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let conn = reader.conn().unwrap();
+    let pk = conn
+        .query_row("SELECT statement_pk FROM message", [], |r| r.get(0))
+        .unwrap();
+    let stored =
+        crate::read::read_statement(conn, &mut crate::content::Reader::default(), pk).unwrap();
+    let Block::Thinking {
+        signature: Some(marker),
+        ..
+    } = &stored.message.blocks[0]
+    else {
+        panic!("the selected statement lost the signature")
+    };
+    assert_eq!(crate::content::stored_at(marker), Some((0, 100, "/b")));
+}
+
+#[test]
+fn a_conflicting_partial_view_is_refused_inside_its_own_unit() {
+    let w = test_archive();
+    let message = original();
+    let part = |input, ordinals: &[u64], conflict| {
+        let (mut view, selection) = selected(&message, ordinals);
+        if conflict {
+            view.blocks[0] = Block::Text {
+                text: "different".into(),
+            };
+        }
+        w.commit_source(projected_batch(input, view, selection), &SOURCE_RECORD)
+            .unwrap()
+    };
+    let first = part("a", &[0], false);
+    let conflict = part("b", &[0], true);
+    let last = part("c", &[1, 2, 3], false);
+    w.writer.flush_rows().unwrap();
+    admit_unit(&w.writer, first).unwrap();
+    let refusal = admit_unit(&w.writer, conflict).unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains("partial message observations conflict"),
+        "{refusal}"
+    );
+    admit_unit(&w.writer, last).unwrap();
+    w.writer.flush_rows().unwrap();
+    assert_eq!(current(&w, &message.id), selected(&message, &[0, 1, 2, 3]));
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let sources = reader
+        .query(
+            "SELECT i.id FROM message_parse p JOIN input_key i ON i.pk=p.input_pk ORDER BY i.id",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        sources,
+        [serde_json::json!({"id":"a"}), serde_json::json!({"id":"c"})]
+    );
+}
+
+#[test]
+fn a_completed_sparse_union_does_not_admit_a_later_conflicting_view() {
+    let w = test_archive();
+    let message = original();
+    let (first, first_selection) = selected(&message, &[0]);
+    write(
+        &w,
+        projected_batch("a", first.clone(), first_selection.clone()),
+    );
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let pinned = pool.reader().unwrap();
+    let old_commit = pinned.message_commit(&message.id).unwrap();
+    let (rest, rest_selection) = selected(&message, &[1, 2, 3]);
+    let rest = w
+        .commit_source(projected_batch("b", rest, rest_selection), &SOURCE_RECORD)
+        .unwrap();
+    let mut conflicting = first.clone();
+    conflicting.blocks[0] = Block::Text {
+        text: "contradicts the first block".into(),
+    };
+    let conflicting = w
+        .commit_source(
+            projected_batch("z", conflicting, first_selection.clone()),
+            &SOURCE_RECORD,
+        )
+        .unwrap();
+    w.writer.flush_rows().unwrap();
+    admit_unit(&w.writer, rest).unwrap();
+    let refusal = admit_unit(&w.writer, conflicting).unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains("partial message observations conflict")
+    );
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+
+    assert_eq!(
+        pinned.message_with_block_selection(&message.id).unwrap(),
+        Some((first, first_selection))
+    );
+    assert_eq!(pinned.message_commit(&message.id).unwrap(), old_commit);
+    let reader = pool.reader().unwrap();
+    assert_eq!(
+        reader.message_with_block_selection(&message.id).unwrap(),
+        Some(selected(&message, &[0, 1, 2, 3]))
+    );
+    let conn = reader.conn().unwrap();
+    let completed = crate::source::committed_through(conn, "b", 1, 100).unwrap();
+    assert!(completed > old_commit);
+    assert_eq!(reader.message_commit(&message.id).unwrap(), completed);
+    assert_eq!(
+        reader
+            .query(
+                "SELECT i.id FROM message_parse p JOIN input_key i ON i.pk=p.input_pk ORDER BY i.id",
+                &[]
+            )
+            .unwrap(),
+        [serde_json::json!({"id":"a"}), serde_json::json!({"id":"b"})]
+    );
+}
+
+#[test]
+fn a_complete_witness_conflicts_with_a_sparse_view_in_either_arrival_order() {
+    let original = original();
+    let (mut partial, selection) = selected(&original, &[0]);
+    partial.blocks[0] = Block::Text {
+        text: "different block".into(),
+    };
+    let complete = |id| batch(id, Route::Live, 0, vec![row(0, original.clone())], &["s"]);
+    let sparse = |id| projected_batch(id, partial.clone(), selection.clone());
+    for complete_first in [true, false] {
+        let w = test_archive();
+        let (first, conflicting) = if complete_first {
+            (complete("a"), sparse("b"))
+        } else {
+            (sparse("a"), complete("b"))
+        };
+        write(&w, first);
+        let before = current(&w, &original.id);
+        let conflicting = w.commit_source(conflicting, &SOURCE_RECORD).unwrap();
+        w.writer.flush_rows().unwrap();
+
+        let refusal = admit_unit(&w.writer, conflicting).unwrap_err();
+        assert!(
+            refusal
+                .to_string()
+                .contains("partial message observations conflict")
+        );
+        assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+        assert_eq!(current(&w, &original.id), before);
+    }
+}
+
+#[test]
+fn a_retired_complete_witness_does_not_certify_reused_bytes() {
+    let w = test_archive();
+    let message = original();
+    let complete = |id, route, message| batch(id, route, 0, vec![row(0, message)], &["s"]);
+    let mut other = message.clone();
+    other.blocks[0] = Block::Text {
+        text: "earlier version".into(),
+    };
+    write(&w, complete("a", Route::Capture, other));
+    let commit = |part| w.commit_source(part, &SOURCE_RECORD).unwrap();
+    let witness = commit(complete("b", Route::Live, message.clone()));
+    let mut withdrawn = batch("b", Route::Live, 0, Vec::new(), &[]);
+    withdrawn.change = witness.change.clone();
+    withdrawn.observation = None;
+    withdrawn.parse[0].parse_version = "synthetic=2".into();
+    let (mut partial, selection) = selected(&message, &[0]);
+    partial.blocks[0] = Block::Text {
+        text: "conflicting block".into(),
+    };
+    let sparse = commit(projected_batch("c", partial.clone(), selection.clone()));
+    let complete_again = commit(complete("d", Route::Live, message.clone()));
+    w.writer.flush_rows().unwrap();
+
+    for part in [witness, withdrawn, sparse] {
+        admit_unit(&w.writer, part).unwrap();
+    }
+    let refusal = admit_unit(&w.writer, complete_again).unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains("partial message observations conflict")
+    );
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    assert_eq!(current(&w, &message.id), (partial, selection));
+}
+
+#[test]
+fn a_losing_sparse_version_still_refuses_late_overlap_and_rolls_back_its_unit() {
+    for restates in [false, true] {
+        let w = test_archive();
+        let losing = original();
+        let mut winner = losing.clone();
+        winner.blocks = vec![Block::Text {
+            text: "preferred".into(),
+        }];
+        write(
+            &w,
+            batch("main", Route::Live, 0, vec![row(0, winner.clone())], &["s"]),
+        );
+        for (source, ordinals) in [("a", &[0, 2][..]), ("b", &[1, 3][..])] {
+            let (part, selection) = selected(&losing, ordinals);
+            let mut read = projected_batch(source, part, selection);
+            read.input.route = Route::Capture;
+            read.parse[0].repeats_whole_conversations = restates;
+            write(&w, read);
+        }
+        assert_eq!(current(&w, &winner.id), selected(&winner, &[0]));
+
+        // The first overlap agrees. Only the last, structured block
+        // contradicts the already covered version.
+        let (mut part, selection) = selected(&losing, &[0, 3]);
+        part.blocks[1] = serde_json::from_value(serde_json::json!(
+            {"type":"other","type_name":"synthetic","data":{"exact":false}}
+        ))
+        .unwrap();
+        let mut late = row(40, part);
+        late.attributes.block_selection = Some(selection);
+        let sibling = text_message("sibling", "s", Role::User, "must roll back", None);
+        let mut bad = batch("z", Route::Capture, 0, vec![row(10, sibling), late], &["s"]);
+        bad.parse[0].repeats_whole_conversations = restates;
+        let bad = w.commit_source(bad, &SOURCE_RECORD).unwrap();
+        w.writer.flush_rows().unwrap();
+        let refusal = admit_unit(&w.writer, bad).unwrap_err();
+        assert!(
+            refusal
+                .to_string()
+                .contains("partial message observations conflict"),
+            "{refusal}"
+        );
+        assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+        assert_eq!(current(&w, &winner.id), selected(&winner, &[0]));
+        let pool = ReadPool::open(&w.archive).unwrap();
+        let reader = pool.reader().unwrap();
+        assert_eq!(
+            reader.query("SELECT i.id FROM message_parse p JOIN input_key i ON i.pk=p.input_pk ORDER BY i.id", &[]).unwrap(),
+            [serde_json::json!({"id":"a"}), serde_json::json!({"id":"b"}), serde_json::json!({"id":"main"})]
+        );
+        assert_eq!(
+            super::reparse::text_custody(&w),
+            serde_json::json!([{"texts":0,"wrong_owner_counts":0}])
+        );
+    }
+}
+
+/// Measure just the last supplier's admission and publication. Each
+/// earlier supplier already has a standing claim at the start of the window.
+fn sparse_publication(suppliers: usize, width: usize, distinct: bool) {
+    let w = test_archive();
+    let mut header = text_message("wide", "s", Role::Assistant, "", Some("end_turn"));
+    header.blocks.clear();
+    let mut full = header.clone();
+    full.blocks = (0..suppliers)
+        .map(|i| Block::Text {
+            text: format!("{i:08}{}", "x".repeat(width - 8)),
+        })
+        .collect();
+    let version = full.content_hash().unwrap();
+    let mut expected: Option<(Message, ShownBlocks)> = None;
+    for (i, block) in full.blocks.iter().enumerate() {
+        let mut part = header.clone();
+        part.blocks.push(block.clone());
+        let selection = if distinct {
+            let mut other = part.clone();
+            other.blocks.push(Block::Text {
+                text: "unobserved".into(),
+            });
+            ShownBlocks {
+                source_version: other.content_hash().unwrap(),
+                block_count: 2,
+                block_ordinals: vec![0],
+            }
+        } else {
+            ShownBlocks {
+                source_version: version,
+                block_count: suppliers as u64,
+                block_ordinals: vec![i as u64],
+            }
+        };
+        if distinct
+            && expected
+                .as_ref()
+                .is_none_or(|(_, best)| selection.source_version < best.source_version)
+        {
+            expected = Some((part.clone(), selection.clone()));
+        }
+        let source = format!("supplier-{i:03}");
+        let read = projected_batch(&source, part, selection);
+        if i + 1 < suppliers {
+            w.store_reading(read, Some(&SOURCE_RECORD)).unwrap();
+            continue;
+        }
+        let last = w.commit_source(read, &SOURCE_RECORD).unwrap();
+        assert!(w.writer.flush().unwrap().errors.is_empty());
+        let before = record();
+        let peak = super::whole_session_memory::peak_growth(|| {
+            w.store_reading(last, None).unwrap();
+            assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+        });
+        let after = record();
+        let versions = if distinct { suppliers } else { 1 };
+        let values = after.message_reads.full_values - before.message_reads.full_values;
+        eprintln!(
+            "suppliers={suppliers} versions={versions} bytes={} peak_bytes={peak} full_values={values} pages={} compose={:?}",
+            suppliers * width,
+            after.pages_written - before.pages_written,
+            after.compose - before.compose
+        );
+        assert_eq!(after.messages - before.messages, 1);
+        // At most one transient body per version plus the winner.
+        assert!(
+            values <= versions as u64 + 1,
+            "{values} full reads for {versions} versions"
+        );
+    }
+    let id = full.id.clone();
+    let expected = expected.unwrap_or_else(|| {
+        (
+            full,
+            ShownBlocks {
+                source_version: version,
+                block_count: suppliers as u64,
+                block_ordinals: (0..suppliers as u64).collect(),
+            },
+        )
+    });
+    assert_eq!(current(&w, &id), expected);
+    assert_eq!(
+        super::reparse::text_custody(&w),
+        serde_json::json!([{"texts":0,"wrong_owner_counts":0}])
+    );
+}
+
+#[test]
+fn sparse_publication_reads_by_version_instead_of_by_vote() {
+    for distinct in [false, true] {
+        sparse_publication(8, 64, distinct);
+    }
+}
+
+#[test]
+#[ignore = "writer heap and publication cost for 4 MiB of sparse evidence"]
+fn sparse_publication_cost() {
+    for distinct in [false, true] {
+        sparse_publication(64, 64 * 1024, distinct);
+    }
+}
+
+#[test]
+fn only_the_same_ordered_sparse_texts_can_lend_a_model() {
+    let w = test_archive();
+    let mut full = text_message("answer", "s", Role::Assistant, "start", Some("end_turn"));
+    full.blocks.push(Block::Text { text: "end".into() });
+    let mut donor = full.clone();
+    donor.model = Some("reported".into());
+    donor.usage.output = Some(42);
+    donor.blocks.push(original().blocks.remove(3));
+    let mut reversed = donor.clone();
+    reversed.blocks.swap(0, 1);
+    reversed.model = Some("wrong-order".into());
+
+    // Each donor disagrees on non-text content. The text exception
+    // permits model credit only, even when usage would otherwise be useful.
+    for (source, version, ordinal, route) in [
+        ("z", &full, 1, Route::Live),
+        ("a", &full, 0, Route::Live),
+        ("c", &reversed, 0, Route::Capture),
+        ("d", &reversed, 1, Route::Capture),
+        ("e", &reversed, 2, Route::Capture),
+        ("f", &donor, 1, Route::Recorded),
+        ("g", &donor, 2, Route::Recorded),
+    ] {
+        let (part, selection) = selected(version, &[ordinal]);
+        let mut read = projected_batch(source, part, selection);
+        read.input.route = route;
+        write(&w, read);
+    }
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let shown = || pool.reader().unwrap().messages(&sid("s"), false).unwrap();
+    assert_eq!(shown().as_slice(), std::slice::from_ref(&full));
+    let (part, selection) = selected(&donor, &[0]);
+    let mut read = projected_batch("h", part, selection);
+    read.input.route = Route::Recorded;
+    write(&w, read);
+    // The source still has its own header, including the absent model.
+    assert_eq!(current(&w, &full.id), selected(&full, &[0, 1]));
+    full.model = donor.model;
+    assert_eq!(shown(), [full]);
+    assert_eq!(
+        pool.reader()
+            .unwrap()
+            .query(
+                "SELECT c.id AS content, d.id AS donor, r.field_group
+             FROM message m JOIN message_parse chosen ON chosen.pk=m.statement_pk
+             JOIN input_key c ON c.pk=chosen.input_pk
+             JOIN message_route r ON r.message_pk=m.pk
+             JOIN message_parse p ON p.pk=r.statement_pk JOIN input_key d ON d.pk=p.input_pk",
+                &[]
+            )
+            .unwrap(),
+        [serde_json::json!({"content":"a", "donor":"f", "field_group":"model"})]
+    );
 }

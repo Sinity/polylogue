@@ -31,7 +31,7 @@ fn document_block_visitors_seek_original_ordinals_and_stop_before_corrupt_bodies
         },
     ]);
     w.store_reading(
-        doc_batch("lazy-source", original.clone(), true),
+        doc_batch("lazy-source", original.clone()),
         Some(&SOURCE_RECORD),
     )
     .unwrap();
@@ -96,7 +96,7 @@ fn document_block_visitors_seek_original_ordinals_and_stop_before_corrupt_bodies
     assert_eq!(reverse, middle);
 }
 
-pub(super) fn doc_batch(input: &str, doc: Document, prepared: bool) -> Batch {
+pub(super) fn doc_batch(input: &str, doc: Document) -> Batch {
     let mut batch = batch(input, Route::Capture, 0, Vec::new(), &[]);
     batch.input.format = "claude-ai".into();
     batch.parse[0].output.documents.push(DocumentRow {
@@ -105,22 +105,56 @@ pub(super) fn doc_batch(input: &str, doc: Document, prepared: bool) -> Batch {
         document: doc,
     });
     batch.parse[0].counts = counts(1);
-    if prepared {
-        batch.parse[0].prepare();
-    }
     batch
 }
 
 #[test]
-fn prepared_and_unprepared_documents_keep_values_and_source_versions_without_chat_rows() {
+fn a_joined_reset_releases_text_from_the_parse_it_replaces() {
+    let w = test_archive();
+    let original = document("project:morrow:doc:notes", "original", 1);
+    let stored = w
+        .store_reading(doc_batch("morrow", original.clone()), Some(&SOURCE_RECORD))
+        .unwrap();
+
+    let mut replacement = doc_batch(
+        "morrow",
+        document("project:morrow:doc:notes", "temporary", 2),
+    );
+    replacement = replacement.into_parsed(&stored);
+    replacement.parse[0].parse_version = "synthetic=2".into();
+    let mut empty = replacement.clone();
+    empty.parse[0].output.documents.clear();
+    empty.parse[0].counts = counts(0);
+    empty.parse[0].parse_version = "synthetic=3".into();
+    let replies = w
+        .writer
+        .store_group(
+            [replacement, empty]
+                .into_iter()
+                .map(|batch| crate::staging::PreparedBatch::new(batch, Vec::new()))
+                .collect(),
+        )
+        .unwrap();
+    assert_eq!(replies.len(), 2);
+    for reply in replies {
+        reply.unwrap();
+    }
+
+    let pool = ReadPool::open(&w.archive).unwrap();
+    assert_eq!(pool.reader().unwrap().document(&original.id).unwrap(), None);
+    assert_eq!(
+        super::reparse::text_custody(&w),
+        json!([{"texts":0,"wrong_owner_counts":0}])
+    );
+}
+
+#[test]
+fn documents_keep_values_and_source_versions_without_chat_rows() {
     let w = test_archive();
     let original = document("project:a:doc:native", "Exact document λ🙂\nsecond line", 1);
-    w.store_reading(
-        doc_batch("a", original.clone(), false),
-        Some(&SOURCE_RECORD),
-    )
-    .unwrap();
-    w.store_reading(doc_batch("b", original.clone(), true), Some(&SOURCE_RECORD))
+    w.store_reading(doc_batch("a", original.clone()), Some(&SOURCE_RECORD))
+        .unwrap();
+    w.store_reading(doc_batch("b", original.clone()), Some(&SOURCE_RECORD))
         .unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
     let pool = ReadPool::open(&w.archive).unwrap();
@@ -153,7 +187,7 @@ fn prepared_and_unprepared_documents_keep_values_and_source_versions_without_cha
     drop(reader);
     drop(pool);
     let changed = document("project:a:doc:native", "Changed supplied text", 2);
-    w.store_reading(doc_batch("c", changed.clone(), true), Some(&SOURCE_RECORD))
+    w.store_reading(doc_batch("c", changed.clone()), Some(&SOURCE_RECORD))
         .unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
     let pool = ReadPool::open(&w.archive).unwrap();
@@ -191,11 +225,7 @@ fn a_later_document_observation_without_a_sequence_does_not_lose_to_an_older_gua
         let versions = [earlier, first_projection, second_projection, later.clone()];
         for (index, version) in order.into_iter().enumerate() {
             w.store_reading(
-                doc_batch(
-                    &format!("capture-{version}"),
-                    versions[version].clone(),
-                    true,
-                ),
+                doc_batch(&format!("capture-{version}"), versions[version].clone()),
                 Some(&SOURCE_RECORD),
             )
             .unwrap();
@@ -239,7 +269,7 @@ fn documents_are_searched_by_their_own_content() {
         ("two", "project:a:doc:other", "an unrelated body", 2),
     ] {
         w.store_reading(
-            doc_batch(input, document(id, body, time), true),
+            doc_batch(input, document(id, body, time)),
             Some(&SOURCE_RECORD),
         )
         .unwrap();
@@ -284,9 +314,9 @@ fn equal_text_with_distinct_document_ids_keeps_both_records_and_shared_text() {
     let w = test_archive();
     let a = document("project:a:doc:a", "Shared supplied text", 0);
     let b = document("project:a:doc:b", "Shared supplied text", 0);
-    w.store_reading(doc_batch("one", a.clone(), true), Some(&SOURCE_RECORD))
+    w.store_reading(doc_batch("one", a.clone()), Some(&SOURCE_RECORD))
         .unwrap();
-    w.store_reading(doc_batch("two", b.clone(), true), Some(&SOURCE_RECORD))
+    w.store_reading(doc_batch("two", b.clone()), Some(&SOURCE_RECORD))
         .unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
     let pool = ReadPool::open(&w.archive).unwrap();
@@ -347,7 +377,7 @@ fn a_started_document_read_keeps_one_generation_after_rewrite_and_pool_close() {
     original.blocks.push(Block::Text {
         text: "old second block".into(),
     });
-    w.store_reading(doc_batch("a", original.clone(), true), Some(&SOURCE_RECORD))
+    w.store_reading(doc_batch("a", original.clone()), Some(&SOURCE_RECORD))
         .unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
     let pool = ReadPool::open(&w.archive).unwrap();
@@ -364,7 +394,7 @@ fn a_started_document_read_keeps_one_generation_after_rewrite_and_pool_close() {
                 changed.blocks = vec![Block::Text {
                     text: "new generation".into(),
                 }];
-                w.store_reading(doc_batch("b", changed, true), Some(&SOURCE_RECORD))
+                w.store_reading(doc_batch("b", changed), Some(&SOURCE_RECORD))
                     .unwrap();
                 assert!(w.writer.flush().unwrap().errors.is_empty());
             }
@@ -416,7 +446,7 @@ fn shared_message_document_text_keeps_vectors_after_both_sources_disappear() {
     .unwrap();
     let doc = document("kept", body, 1);
     w.store_reading(
-        doc_batch("document-input", doc.clone(), true),
+        doc_batch("document-input", doc.clone()),
         Some(&SOURCE_RECORD),
     )
     .unwrap();
@@ -437,7 +467,14 @@ fn shared_message_document_text_keeps_vectors_after_both_sources_disappear() {
         let mut gone = batch(input, Route::Capture, 0, vec![], &[]);
         gone.change = Change::Disappeared;
         gone.parse.clear();
-        w.writer.send(gone).unwrap();
+        w.writer
+            .archive()
+            .admit_group(vec![PreparedBatch::new(gone, vec![])])
+            .unwrap()
+            .outcome
+            .pop()
+            .unwrap()
+            .unwrap();
     }
     assert!(w.writer.flush().unwrap().errors.is_empty());
     let vectors = rusqlite::Connection::open(w.archive.paths.vectors_db()).unwrap();
@@ -454,14 +491,15 @@ fn shared_message_document_text_keeps_vectors_after_both_sources_disappear() {
 #[test]
 fn a_same_chain_document_cannot_override_a_newer_source_time() {
     let w = test_archive();
-    w.store_reading(
-        doc_batch("a", document("ordered", "newer source", 2000), true),
-        Some(&SOURCE_RECORD),
-    )
-    .unwrap();
+    let stored = w
+        .store_reading(
+            doc_batch("a", document("ordered", "newer source", 2000)),
+            Some(&SOURCE_RECORD),
+        )
+        .unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
-    let mut older = doc_batch("a", document("ordered", "older source", 1000), true);
-    older.change = Change::Reparse { chain: 1 };
+    let mut older = doc_batch("a", document("ordered", "older source", 1000));
+    older = older.into_parsed(&stored);
     older.parse[0].reset = false;
     // Planned from before the newer source was parsed: refused, and the
     // newer document stays.
@@ -487,18 +525,21 @@ fn a_same_chain_document_cannot_override_a_newer_source_time() {
 #[test]
 fn a_later_record_of_the_same_chain_can_supply_a_newer_document_time() {
     let w = test_archive();
-    w.store_reading(
-        doc_batch("a", document("ordered", "older", 1000), true),
-        Some(&SOURCE_RECORD),
-    )
-    .unwrap();
+    let stored = w
+        .store_reading(
+            doc_batch("a", document("ordered", "older", 1000)),
+            Some(&SOURCE_RECORD),
+        )
+        .unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
-    let mut newer = doc_batch("a", document("ordered", "newer", 2000), true);
-    newer.change = Change::Appended { from: 100 };
+    let mut newer = doc_batch("a", document("ordered", "newer", 2000));
+    newer.change = Change::Appended {
+        from: stored.length,
+    };
+    newer.length = stored.length + SOURCE_RECORD.len() as u64;
     newer.parse[0].reset = false;
-    newer.parse[0].start = 100;
-    newer.parse[0].parsed_upto = 200;
-    newer.length = 200;
+    newer.parse[0].start = stored.length;
+    newer.parse[0].parsed_upto = newer.length;
     newer.parse[0].output.documents[0].offset = 120;
     newer.parse[0].output.documents[0].end = 130;
     w.store_reading(newer, Some(&SOURCE_RECORD)).unwrap();
@@ -527,11 +568,11 @@ fn search_completion_leaves_later_rows_to_upkeep() {
 
     let w = test_archive();
     fault::clear();
-    let _release = ReleaseSearch;
+    let _release = crate::fault::ReleaseOnDrop;
     fault::arm("search.before_apply", "background", Action::Hold, 0, 1);
     let write = |name, text| {
         w.store_reading(
-            doc_batch(name, document(name, text, 1), true),
+            doc_batch(name, document(name, text, 1)),
             Some(&SOURCE_RECORD),
         )
         .unwrap();
@@ -627,14 +668,6 @@ fn search_matches(reader: &crate::Reader<'_>, word: &str) -> u64 {
         .unwrap()
 }
 
-struct ReleaseSearch;
-
-impl Drop for ReleaseSearch {
-    fn drop(&mut self) {
-        crate::fault::release();
-    }
-}
-
 /// If search stops after the FTS commit and before retiring pending work,
 /// the same generation has work to resume when opened again.
 #[test]
@@ -643,10 +676,10 @@ fn stopped_search_completion_replays_the_pending_entry_on_reopen() {
 
     let mut w = test_archive();
     fault::clear();
-    let _release = ReleaseSearch;
+    let _release = crate::fault::ReleaseOnDrop;
     fault::arm("search.read_queue", "background", Action::Fail, 0, 30);
     w.store_reading(
-        doc_batch("resumable", document("resumable", "dolphin", 1), true),
+        doc_batch("resumable", document("resumable", "dolphin", 1)),
         Some(&SOURCE_RECORD),
     )
     .unwrap();
@@ -673,12 +706,8 @@ fn stopped_search_completion_replays_the_pending_entry_on_reopen() {
 
     let root = w.archive.root.clone();
     w.writer.stop();
-    let TestArchive {
-        _dir,
-        _lock,
-        archive,
-        ..
-    } = w;
+    let (writer, archive, _lock, _dir) = w.into_parts();
+    drop(writer);
     drop(archive);
     drop(_lock);
     fault::clear();
@@ -712,13 +741,14 @@ fn superseded_search_entry(pause: &str) {
 
     let w = test_archive();
     fault::clear();
-    let _release = ReleaseSearch;
+    let _release = crate::fault::ReleaseOnDrop;
     fault::arm("search.read_queue", "background", Action::Fail, 0, u32::MAX);
-    w.store_reading(
-        doc_batch("changing", document("changing", "walrus", 1), true),
-        Some(&SOURCE_RECORD),
-    )
-    .unwrap();
+    let stored = w
+        .store_reading(
+            doc_batch("changing", document("changing", "walrus", 1)),
+            Some(&SOURCE_RECORD),
+        )
+        .unwrap();
     w.writer.flush_rows().unwrap();
 
     let (reply, finished) = sync_channel(1);
@@ -738,12 +768,14 @@ fn superseded_search_entry(pause: &str) {
         .unwrap();
     assert!(fault::wait_held_within(std::time::Duration::from_secs(30)));
 
-    let mut newer = doc_batch("changing", document("changing", "porpoise", 2), true);
-    newer.change = Change::Appended { from: 100 };
+    let mut newer = doc_batch("changing", document("changing", "porpoise", 2));
+    newer.change = Change::Appended {
+        from: stored.length,
+    };
+    newer.length = stored.length + SOURCE_RECORD.len() as u64;
     newer.parse[0].reset = false;
-    newer.parse[0].start = 100;
-    newer.parse[0].parsed_upto = 200;
-    newer.length = 200;
+    newer.parse[0].start = stored.length;
+    newer.parse[0].parsed_upto = newer.length;
     newer.parse[0].output.documents[0].offset = 120;
     newer.parse[0].output.documents[0].end = 130;
     w.store_reading(newer, Some(&SOURCE_RECORD)).unwrap();

@@ -160,10 +160,7 @@ fn fixture(changed: bool) -> Vec<Batch> {
 }
 
 fn write(w: &TestArchive, batches: impl IntoIterator<Item = Batch>) {
-    for mut b in batches {
-        for step in &mut b.parse {
-            step.prepare();
-        }
+    for b in batches {
         let bytes = (!matches!(b.change, Change::Reparse { .. })).then_some(
             if b.input.route.is_imported() {
                 EXPORT_RECORD.as_slice()
@@ -275,7 +272,12 @@ fn natural_rows(w: &TestArchive) -> Json {
     for (name, sql) in [
         (
             "sources",
-            "SELECT m.id,i.id AS input,s.chain,s.source_start,s.source_start+s.source_length AS source_end,(s.input_pk=m.input_pk AND s.chain=m.source_chain) AS shown,hex(s.hash) AS version FROM message_parse s JOIN message m ON m.id=s.message_id JOIN input_key i ON i.pk=s.input_pk ORDER BY m.id,i.id,s.chain",
+            "SELECT p.message_id,p.session_id,m.id AS member,i.id AS input,p.chain,p.source_start,
+                    p.source_start+p.source_length AS source_end,m.statement_pk IS p.pk AS shown,
+                    hex(p.hash) AS version
+             FROM message_parse p JOIN input_key i ON i.pk=p.input_pk
+             LEFT JOIN message m ON m.pk=p.message_pk
+             ORDER BY p.message_id,p.session_id,i.id,p.chain",
         ),
         (
             "order",
@@ -283,7 +285,14 @@ fn natural_rows(w: &TestArchive) -> Json {
         ),
         (
             "events",
-            "SELECT e.id,s.id AS session,e.kind,e.at,i.id AS input,e.source_chain,e.source_start,e.source_start+e.source_length AS source_end,(SELECT pl_text_at(pl_group_body(g.body,g.at,g.length),e.content_start+e.content_length,e.data_length) FROM content_group g WHERE g.id=e.content_group) AS data FROM event e LEFT JOIN session s ON s.pk=e.session_pk JOIN input_key i ON i.pk=e.input_pk ORDER BY e.id",
+            "SELECT e.id,s.id AS session,e.kind,e.at,i.id AS input,p.chain,p.event_id,p.session_id,
+                    p.source_start,p.source_start+p.source_length AS source_end,
+                    (SELECT pl_text_at(pl_group_body(g.body,g.at,g.length),
+                                       p.content_start+p.content_length,p.data_length)
+                     FROM content_group g WHERE g.id=p.content_group) AS data
+             FROM event e JOIN event_parse p ON p.pk=e.statement_pk
+             LEFT JOIN session s ON s.pk=e.session_pk JOIN input_key i ON i.pk=p.input_pk
+             ORDER BY e.id",
         ),
         (
             "links",
@@ -291,7 +300,10 @@ fn natural_rows(w: &TestArchive) -> Json {
         ),
         (
             "event_sources",
-            "SELECT s.event_id AS id,i.id AS input,s.chain,hex(s.hash) AS hash FROM event_parse s JOIN input_key i ON i.pk=s.input_pk ORDER BY s.event_id,i.id,s.chain",
+            "SELECT p.event_id AS id,p.session_id,p.position,p.after_message_id,p.source_start,
+                    p.source_length,i.id AS input,p.chain,hex(p.hash) AS hash
+             FROM event_parse p JOIN input_key i ON i.pk=p.input_pk
+             ORDER BY p.event_id,i.id,p.chain",
         ),
         (
             "link_sources",
@@ -317,7 +329,7 @@ fn replacing_each_chain_equals_a_fresh_build_and_plan_order_does_not_matter() {
     write(&reparsed, fixture(false));
     for mut b in fixture(true) {
         let mut parse = Replacement::new().unwrap();
-        parse.push(&mut b.parse[0]).unwrap();
+        parse.push(b.parse.remove(0)).unwrap();
         reparsed
             .writer
             .replace_chain(b.input, 1, b.length, parse)
@@ -370,7 +382,7 @@ fn retracting_the_winner_restores_complete_structured_payloads() {
     );
     let mut parse = Replacement::new().unwrap();
     parse
-        .push(&mut ParsePart::new(
+        .push(ParsePart::new(
             Output::default(),
             RecordCounts::default(),
             0..100,
@@ -494,7 +506,7 @@ fn a_later_reading_failure_rolls_back_retraction_and_prior_steps() {
     let mut b = fixture(true).remove(0);
     let mut parse = Replacement::new().unwrap();
     let mut later = b.parse[0].clone();
-    parse.push(&mut b.parse[0]).unwrap();
+    parse.push(b.parse.remove(0)).unwrap();
     later.output.push_event(Event {
         at_quality: polylogue_model::TimeQuality::Unknown,
         at_precision: None,
@@ -507,7 +519,7 @@ fn a_later_reading_failure_rolls_back_retraction_and_prior_steps() {
         data: Json::Null,
     });
 
-    parse.push(&mut later).unwrap();
+    parse.push(later).unwrap();
     assert!(w.writer.replace_chain(b.input, 1, b.length, parse).is_err());
     assert_eq!(natural_rows(&w), before);
 }
@@ -522,8 +534,8 @@ fn a_replacement_of_two_parser_versions_or_short_of_its_source_changes_nothing()
     let mut parse = Replacement::new().unwrap();
     let mut later = b.parse[0].clone();
     later.parse_version.push_str("-next");
-    parse.push(&mut b.parse[0]).unwrap();
-    parse.push(&mut later).unwrap();
+    parse.push(b.parse.remove(0)).unwrap();
+    parse.push(later).unwrap();
     let refused = w
         .writer
         .replace_chain(b.input, 1, b.length, parse)
@@ -537,7 +549,7 @@ fn a_replacement_of_two_parser_versions_or_short_of_its_source_changes_nothing()
     let mut b = fixture(true).remove(0);
     let mut parse = Replacement::new().unwrap();
     b.parse[0].at_end = false;
-    parse.push(&mut b.parse[0]).unwrap();
+    parse.push(b.parse.remove(0)).unwrap();
     let refused = w
         .writer
         .replace_chain(b.input, 1, b.length, parse)
@@ -575,7 +587,7 @@ fn a_chain_reading_preserves_deep_structured_values() {
     }];
     let mut b = batch("a", Route::Live, 0, vec![row(1, message.clone())], &["s"]);
     let mut parse = Replacement::new().unwrap();
-    parse.push(&mut b.parse[0]).unwrap();
+    parse.push(b.parse.remove(0)).unwrap();
     w.writer.replace_chain(b.input, 1, b.length, parse).unwrap();
     let reads = ReadPool::open(&w.archive).unwrap();
     assert_eq!(
@@ -764,9 +776,9 @@ fn a_session_stated_later_in_a_reading_is_not_removed_mid_transaction() {
     let mut parse = Replacement::new().unwrap();
     let mut prefix = ParsePart::new(Output::default(), RecordCounts::default(), 0..0, false);
     prefix.parse_version = original.parse[0].parse_version.clone();
-    parse.push(&mut prefix).unwrap();
+    parse.push(prefix).unwrap();
     let mut replacement = original;
-    parse.push(&mut replacement.parse[0]).unwrap();
+    parse.push(replacement.parse.remove(0)).unwrap();
     w.writer
         .replace_chain(replacement.input, 1, replacement.length, parse)
         .unwrap();
@@ -819,7 +831,7 @@ fn changing_a_shared_event_marks_the_old_and_restored_sessions() {
     assert!(moved > before);
     let mut parse = Replacement::new().unwrap();
     parse
-        .push(&mut ParsePart::new(
+        .push(ParsePart::new(
             Output::default(),
             RecordCounts::default(),
             0..100,
@@ -1000,7 +1012,7 @@ fn events_follow_late_moved_and_removed_messages_without_changing_their_own_posi
     assert!(changed() > before);
     messages.parse[0].output.messages[0].offset = 50;
     let mut parse = Replacement::new().unwrap();
-    parse.push(&mut messages.parse[0]).unwrap();
+    parse.push(messages.parse[0].clone()).unwrap();
     let before = changed();
     w.writer
         .replace_chain(messages.input.clone(), 1, 100, parse)
@@ -1016,7 +1028,7 @@ fn events_follow_late_moved_and_removed_messages_without_changing_their_own_posi
     assert!(changed() > before);
     let mut parse = Replacement::new().unwrap();
     parse
-        .push(&mut ParsePart::new(
+        .push(ParsePart::new(
             Output::default(),
             RecordCounts::default(),
             0..100,
@@ -1079,7 +1091,7 @@ fn messages_without_session_facts_show_a_transcript_in_either_reparse_order() {
         }
         events.parse[0].output.events[0].event.range = Some((2, 3));
         let mut parse = Replacement::new().unwrap();
-        parse.push(&mut events.parse[0]).unwrap();
+        parse.push(events.parse.remove(0)).unwrap();
         w.writer.replace_chain(events.input, 1, 100, parse).unwrap();
         w.writer.summarize().unwrap();
         if !messages_first {
@@ -1148,7 +1160,7 @@ fn status_lists_capture_faults_by_kind() {
 
     let mut parse = Replacement::new().unwrap();
     parse
-        .push(&mut ParsePart::new(
+        .push(ParsePart::new(
             Output::default(),
             RecordCounts::default(),
             0..100,
@@ -1213,9 +1225,6 @@ fn status_totals_equal_a_recount_across_imports_reparses_and_retractions() {
             .counts
             .add("progress", &RecordOutcome::skipped("display only"));
         b.parse[0].counts.unread("user", "extra");
-        for step in &mut b.parse {
-            step.prepare();
-        }
         let bytes = if b.input.route.is_imported() {
             EXPORT_RECORD.as_slice()
         } else {
@@ -1248,7 +1257,6 @@ fn status_totals_equal_a_recount_across_imports_reparses_and_retractions() {
     append.parse[0]
         .counts
         .add("progress", &RecordOutcome::skipped("display only"));
-    append.parse[0].prepare();
     w.store_reading(append, Some(&SOURCE_RECORD)).unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
     assert_totals(&w, &[("done", 2), ("no_parser", 2)], 4);
@@ -1257,7 +1265,7 @@ fn status_totals_equal_a_recount_across_imports_reparses_and_retractions() {
     for mut b in fixture(true) {
         if b.input.id == "a-main-file" {
             let mut stale = Replacement::new().unwrap();
-            stale.push(&mut b.parse[0].clone()).unwrap();
+            stale.push(b.parse[0].clone()).unwrap();
             assert!(matches!(
                 w.writer.replace_chain(b.input.clone(), 1, b.length, stale),
                 Err(crate::StoreError::SourceChanged(_))
@@ -1277,7 +1285,7 @@ fn status_totals_equal_a_recount_across_imports_reparses_and_retractions() {
             b.parse.push(tail);
         }
         let mut parse = Replacement::new().unwrap();
-        for step in &mut b.parse {
+        for step in b.parse {
             parse.push(step).unwrap();
         }
         w.writer.replace_chain(b.input, 1, b.length, parse).unwrap();
@@ -1301,22 +1309,21 @@ pub(super) fn text_custody(w: &TestArchive) -> Json {
     let r = pool.reader().unwrap();
     json!(
         r.query(
-            // A text stays while a block row names it or a statement kept
-            // apart from block rows lists it, and its count is of the latter.
+            // A text stays while a displayed block names it or a retained
+            // statement lists it. Each statement owns one hold per text.
             "WITH owners AS (
-               SELECT DISTINCT p.input_pk,p.chain,p.message_id,0 AS document,k.value AS id
-               FROM message_other_parse p CROSS JOIN json_each(p.text_keys) k
+               SELECT DISTINCT p.input_pk,p.chain,p.message_id,p.session_id,0 AS kind,k.value AS id
+               FROM message_parse p CROSS JOIN json_each(p.text_keys) k
                UNION ALL
-               SELECT DISTINCT p.input_pk,p.source_chain,p.id,0,k.value
-               FROM message p CROSS JOIN json_each(p.text_keys) k
-               UNION ALL
-               SELECT DISTINCT p.input_pk,p.chain,p.document_id,1,k.value
+               SELECT DISTINCT p.input_pk,p.chain,p.document_id,'',1,k.value
                FROM document_parse p CROSS JOIN json_each(p.text_keys) k
              ), held AS (SELECT id,count(*) AS n FROM owners GROUP BY id)
              SELECT (SELECT count(*) FROM text t WHERE t.id NOT IN (SELECT id FROM held)
                          AND NOT EXISTS(SELECT 1 FROM block b WHERE b.text_id=t.id)) AS texts,
-                    (SELECT count(*) FROM text t LEFT JOIN held ON held.id=t.id
-                         WHERE t.parse_holds IS NOT coalesce(held.n,0)) AS wrong_owner_counts",
+                    ((SELECT count(*) FROM text t LEFT JOIN held ON held.id=t.id
+                         WHERE t.parse_holds IS NOT coalesce(held.n,0))
+                     + (SELECT count(*) FROM held WHERE NOT EXISTS(SELECT 1 FROM text WHERE id=held.id))
+                    ) AS wrong_owner_counts",
             &[]
         )
         .unwrap()
@@ -1336,9 +1343,6 @@ fn no_unreferenced_versions_after_each_operation() {
             let blocks = &mut b.parse[0].output.messages[0].message.blocks;
             blocks.push(blocks[0].clone());
         }
-        for step in &mut b.parse {
-            step.prepare();
-        }
         let bytes = if b.input.route.is_imported() {
             EXPORT_RECORD.as_slice()
         } else {
@@ -1351,7 +1355,7 @@ fn no_unreferenced_versions_after_each_operation() {
     }
     for mut b in fixture(true) {
         let mut parse = Replacement::new().unwrap();
-        parse.push(&mut b.parse[0]).unwrap();
+        parse.push(b.parse.remove(0)).unwrap();
         w.writer.replace_chain(b.input, 1, b.length, parse).unwrap();
         assert_eq!(text_custody(&w), none);
     }
@@ -1379,6 +1383,10 @@ fn a_rewrite_back_to_an_earlier_chain_shows_that_chain_again() {
     assert_eq!(stored.chain, 2);
     assert!(w.writer.flush().unwrap().errors.is_empty());
     assert_eq!(texts(&w, "s"), ["second"]);
+    assert_eq!(
+        text_custody(&w),
+        json!([{"texts":0,"wrong_owner_counts":0}])
+    );
     // The file is saved back to its first bytes: a revision of chain 1, with
     // nothing to parse.
     let mut back = batch("file", Route::Live, 0, vec![], &["s"]);
@@ -1389,6 +1397,10 @@ fn a_rewrite_back_to_an_earlier_chain_shows_that_chain_again() {
     assert!(w.writer.flush().unwrap().errors.is_empty());
     w.writer.summarize().unwrap();
     assert_eq!(texts(&w, "s"), ["first"]);
+    assert_eq!(
+        text_custody(&w),
+        json!([{"texts":0,"wrong_owner_counts":0}])
+    );
 }
 
 /// A file that states no session facts, a message, and an event about the

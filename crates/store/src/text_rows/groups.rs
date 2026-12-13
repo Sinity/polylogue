@@ -83,29 +83,21 @@ impl PreparedTexts {
             group: &self.groups[text.group],
         })
     }
-}
 
-/// The stored form of prepared texts in a staged step file.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct StoredTexts(Vec<([u8; 32], PreparedText)>, Vec<Group>);
-
-impl serde::Serialize for PreparedTexts {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        let texts = self.texts.iter().map(|(h, t)| (*h, t.clone())).collect();
-        StoredTexts(texts, self.groups.clone()).serialize(serializer)
+    pub(crate) fn locations(&self) -> impl Iterator<Item = (&[u8; 32], &PreparedText)> {
+        self.texts.iter()
     }
-}
 
-impl<'de> serde::Deserialize<'de> for PreparedTexts {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        let StoredTexts(texts, groups) = StoredTexts::deserialize(deserializer)?;
+    pub(crate) fn groups(&self) -> &[Group] {
+        &self.groups
+    }
+
+    pub(crate) fn from_staged(
+        texts: Vec<([u8; 32], PreparedText)>,
+        groups: Vec<Group>,
+    ) -> Result<Self> {
         if texts.iter().any(|(_, text)| text.group >= groups.len()) {
-            return Err(serde::de::Error::custom("a prepared text names no group"));
+            return Err(StoreError::internal("a prepared text names no group"));
         }
         Ok(Self {
             texts: texts.into_iter().collect(),

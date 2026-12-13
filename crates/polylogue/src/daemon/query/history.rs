@@ -72,7 +72,7 @@ impl<'a> RecordedQuery<'a> {
             accepted,
         )?;
         Ok(Self::from_binding(
-            call,
+            call.daemon,
             ask,
             plan.query_object()?,
             binding,
@@ -81,7 +81,7 @@ impl<'a> RecordedQuery<'a> {
     }
 
     pub(in crate::daemon) fn from_binding(
-        call: &Call<'a>,
+        daemon: &'a crate::daemon::service::Daemon,
         ask: &QueryRequest<'_>,
         object: QueryObject,
         binding: ExecutionBinding,
@@ -99,7 +99,7 @@ impl<'a> RecordedQuery<'a> {
             },
         };
         Self {
-            daemon: call.daemon,
+            daemon,
             context: ask.context.clone(),
             object,
             run,
@@ -209,9 +209,7 @@ pub(super) fn rerun_inputs(
         ask.page_size,
     );
     options.origins.clone_from(&current_options.origins);
-    options
-        .provider_catalog
-        .clone_from(&current_options.provider_catalog);
+    options.conversation_session = current_options.conversation_session;
     Ok((
         polylogue_query::plan::rerun_binding(&binding.replay)?,
         options,

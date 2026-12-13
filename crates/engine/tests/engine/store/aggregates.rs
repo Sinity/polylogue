@@ -36,12 +36,9 @@ fn pending_counts_the_sessions_stored_before_their_summary_and_none_after() {
         let background = engine.writer().pause_summary_for_test();
         let requested = engine.writer().pause_requested_summary_for_test();
         let import = scope.spawn(|| morrow.import_exports(&mut engine));
-        // #8's 4 messages and all 8 of #7's, once both exports are in:
-        // which of them are on the active path is itself a summary, and a
-        // message whose path is not known yet counts (docs/query.md,
-        // defaults). Once computed, #7's abandoned branch of 2 leaves the
-        // count.
-        let expected = [json!({"sum_messages": 82, "unknown_messages": 0, "pending_messages": 2})];
+        // #8 contributes four messages and #7 contributes six. Its two
+        // abandoned messages are already off the active path at commit.
+        let expected = [json!({"sum_messages": 80, "unknown_messages": 0, "pending_messages": 2})];
         let started = std::time::Instant::now();
         loop {
             let found = rows(&pool.reader().unwrap(), SUM, &[]);

@@ -203,11 +203,15 @@ fn copied_history_stays_in_its_original_session() {
     assert_eq!(out.messages[1].message.session.native().as_str(), "s2");
     assert!(out.links.is_empty());
     assert_eq!(
-        out.prefix_copies,
-        [polylogue_model::PrefixCopy {
-            explicit_members: false,
-            parent: session_id("s1").unwrap(),
-            child: session_id("s2").unwrap(),
+        out.copies,
+        [CopyObservation::Source {
+            run: CopyRun {
+                parent: session_id("s1").unwrap(),
+                child: session_id("s2").unwrap(),
+                mode: CopyMode::FromChain,
+                source: None,
+            },
+            expected_members: None,
         }]
     );
 }
@@ -1098,34 +1102,26 @@ fn fork_records_copy_the_named_parent_messages() {
                 ("fork", "fork-u", Some("root-a")),
             ]
         );
-        let copies: Vec<_> = steps
-            .iter()
-            .flat_map(|step| &step.output.prefix_copies)
-            .collect();
-        let copy = polylogue_model::PrefixCopy {
+        let run = CopyRun {
             parent: session_id("root").unwrap(),
             child: session_id("fork").unwrap(),
-            explicit_members: true,
+            mode: CopyMode::Listed,
+            source: None,
         };
-        assert!(!copies.is_empty());
-        assert!(copies.into_iter().all(|stated| *stated == copy));
-        let members: Vec<_> = steps
+        let copies: Vec<_> = steps
             .iter()
-            .flat_map(|step| &step.output.prefix_members)
-            .map(|member| {
-                (
-                    &member.parent,
-                    &member.child,
-                    member.message.native().as_str(),
-                )
-            })
+            .flat_map(|step| step.output.copies.iter().cloned())
             .collect();
         assert_eq!(
-            members,
-            [
-                (&copy.parent, &copy.child, "root-u"),
-                (&copy.parent, &copy.child, "root-a"),
-            ]
+            copies,
+            [("root-u", 0), ("root-a", jsonl(&records[..1]).len() as u64)].map(|(name, offset)| {
+                CopyObservation::Member {
+                    run: run.clone(),
+                    message: message_id(name).unwrap(),
+                    position: [offset, 0],
+                    agreeing_blocks: None,
+                }
+            })
         );
     });
 }

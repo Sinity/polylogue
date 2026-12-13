@@ -265,10 +265,6 @@ impl<C: Send + Sync + 'static> Shell<C> {
         })
     }
 
-    pub(crate) fn context(&self) -> &C {
-        &self.context
-    }
-
     fn state(&self) -> MutexGuard<'_, State<C>> {
         locked(&self.state)
     }
@@ -564,8 +560,7 @@ impl<C: Send + Sync + 'static> Shell<C> {
         true
     }
 
-    /// Whether nothing runs, waits or is held: no part is coming to a
-    /// writer.
+    #[cfg(all(test, feature = "faults"))]
     pub(crate) fn idle(&self) -> bool {
         self.state().policy.idle()
     }

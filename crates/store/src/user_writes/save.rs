@@ -92,8 +92,9 @@ pub(super) fn apply(
     save: &polylogue_model::user::Save,
     context: WriteContext<'_>,
     resolve: &mut SavedResolver<'_>,
-) -> Result<SaveReport> {
+) -> Result<(SaveReport, polylogue_model::authored::SavedResult)> {
     let request = context.request;
+    let counter = context.counter;
     if save.name.is_none() && save.watch.is_some() {
         return Err(Reason::WatchNeedsName {}.into());
     }
@@ -106,13 +107,11 @@ pub(super) fn apply(
     {
         return Err(Reason::WatchDuration { text: hold.clone() }.into());
     }
-    let rows = crate::selection::decode_saved_result_body(&request.id, &save.rows_json)?
-        .rows
-        .len() as u64;
     let mut statements = Vec::new();
     let mut saved_part = None;
     let mut watch_part = None;
     let mut saved_position = None;
+    let mut resolved = None;
     let mut watch_position = None;
     if let Some(name) = &save.name {
         if !polylogue_model::annotation::policy::valid_saved_name(name) {
@@ -170,9 +169,10 @@ pub(super) fn apply(
             statements.push(statement(
                 AnnotationKind::SavedQuery,
                 name,
-                serde_json::to_value(value)?,
+                serde_json::to_value(&value)?,
                 previous.as_ref(),
             ));
+            resolved = Some(value);
         }
         saved_part = Some(SavedPart {
             id: previous
@@ -234,7 +234,17 @@ pub(super) fn apply(
         }
     }
     if !statements.is_empty() {
-        let parts = crate::annotations::write_parts_preparing(conn, &statements, context, resolve)?;
+        // Rebinding here could see a denominator that was not yet defined
+        // when the question was accepted. Check the exact value we supplied.
+        let parts =
+            crate::annotations::write_parts_preparing(conn, &statements, context, &mut |input| {
+                match input {
+                    SavedInput::Stored { value, .. } if resolved.as_ref() == Some(value) => {
+                        Ok(value.clone())
+                    }
+                    _ => Err(StoreError::internal("Save changed its resolved definition")),
+                }
+            })?;
         if parts.len() != statements.len() {
             return Err(StoreError::internal(
                 "Save did not accept every requested part",
@@ -253,31 +263,32 @@ pub(super) fn apply(
             part.new_rule = !parts[index].repeat;
         }
     }
-    crate::authored_records::insert_saved_result(
-        conn,
-        &polylogue_model::authored::SavedResult {
-            id: request.id.clone(),
-            name: save.name.clone(),
-            query: save.query.clone(),
-            ran_at: request.at,
-            read_position: save.read_position.clone(),
-            rows_json: save.rows_json.clone(),
+    let kept = polylogue_model::authored::SavedResult {
+        id: request.id.clone(),
+        name: save.name.clone(),
+        query: save.query.clone(),
+        ran_at: polylogue_model::Timestamp::from_unix_ms(request.at.unix_ms())
+            .expect("a stored millisecond timestamp remains representable"),
+        read_position: save.read_position.clone(),
+        rows_json: save.rows_json.clone(),
+    };
+    let rows = crate::authored_records::insert_saved_result(conn, &kept, counter)?;
+    Ok((
+        SaveReport {
+            request: request.id.clone(),
+            saved: saved_part,
+            saved_rows: SavedResultSummary {
+                result: polylogue_model::Reference::Result {
+                    id: request.id.clone(),
+                    row: None,
+                }
+                .to_string(),
+                rows,
+                at: request.at,
+            },
+            watch: watch_part,
+            repeat: false,
         },
-        context.counter,
-    )?;
-    Ok(SaveReport {
-        request: request.id.clone(),
-        saved: saved_part,
-        saved_rows: SavedResultSummary {
-            result: polylogue_model::Reference::Result {
-                id: request.id.clone(),
-                row: None,
-            }
-            .to_string(),
-            rows,
-            at: request.at,
-        },
-        watch: watch_part,
-        repeat: false,
-    })
+        kept,
+    ))
 }

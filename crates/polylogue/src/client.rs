@@ -3,7 +3,7 @@
 //! frames: zero or more events, then one `answer`. A reply that ends
 //! without its answer is reported as the daemon having gone away.
 use command_surface::{Answer, SseDecoder, SseEvent};
-use polylogue_store::Archive;
+use polylogue_store::paths::HomePaths;
 use serde_json::Value;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -23,14 +23,14 @@ pub(crate) fn is_down(e: &io::Error) -> bool {
 /// directory, and the archive whose lock says a daemon is still opening it.
 #[derive(Clone, Debug)]
 pub struct Address {
-    pub archive: Archive,
+    pub archive: HomePaths,
     pub socket: PathBuf,
 }
 
 impl Address {
     pub fn of(paths: &crate::config::Paths, archive: &Path) -> Self {
         Self {
-            archive: Archive::at(archive),
+            archive: HomePaths::of(archive),
             socket: paths.socket(archive),
         }
     }
@@ -39,14 +39,21 @@ impl Address {
 #[cfg(test)]
 impl Address {
     /// The address of a fixture daemon started with `Config::for_test`.
-    pub(crate) fn for_test(archive: &Archive) -> Self {
+    pub(crate) fn for_test(archive: &HomePaths) -> Self {
         Self {
             archive: archive.clone(),
-            socket: crate::config::test_runtime(&archive.root)
+            socket: crate::config::test_runtime(archive.home())
                 .join("polylogue")
-                .join(crate::runtime_dir::archive_path_hash(&archive.root))
+                .join(crate::runtime_dir::archive_path_hash(archive.home()))
                 .join("daemon.sock"),
         }
+    }
+}
+
+fn connect_before(path: &Path, until: Option<Instant>) -> io::Result<UnixStream> {
+    match until {
+        Some(deadline) => crate::socket::connect_until(path, deadline),
+        None => crate::socket::connect(path),
     }
 }
 
@@ -68,7 +75,7 @@ pub(crate) fn wait_for_socket(
         crate::config::create_private_dir(directory)?;
     }
     let watch = crate::socket::Watch::new(path)?;
-    watch.add_lock(&daemon.archive.root)?;
+    watch.add_lock(daemon.archive.home())?;
     // Taken before the first look at whether the caller hung up, so a hang-up
     // after that look wakes the poll.
     let woken = hang_up.map(Connection::wake).transpose()?;
@@ -82,7 +89,7 @@ pub(crate) fn wait_for_socket(
         if hang_up.is_some_and(Connection::hung_up) {
             return Err(withdrawn());
         }
-        let last_error = match crate::socket::connect(path) {
+        let last_error = match connect_before(path, until) {
             Ok(socket) => return Ok(socket),
             Err(error) if is_down(&error) && daemon.archive.lock_held() => error.kind(),
             Err(error) => return Err(error),
@@ -180,7 +187,7 @@ pub(crate) fn connection_deadline(
 /// and a successful display can acknowledge the answer on the same socket.
 #[derive(Default)]
 pub(crate) struct Connection {
-    socket: OnceLock<UnixStream>,
+    socket: OnceLock<(UnixStream, Option<Instant>)>,
     /// The reply on this socket, shared by every step of a streamed line.
     reply: OnceLock<String>,
     done: std::sync::atomic::AtomicBool,
@@ -205,8 +212,12 @@ impl Connection {
         })
         .expect("display acknowledgement serializes");
         line.push(b'\n');
-        if let Some(mut socket) = self.socket.get()
-            && let Err(error) = socket.write_all(&line)
+        if let Some((socket, until)) = self.socket.get()
+            && let Err(error) = crate::socket::send_until(
+                socket,
+                &line,
+                until.unwrap_or_else(|| Instant::now() + crate::daemon::service::STOP_WAIT),
+            )
         {
             eprintln!("polylogue: could not acknowledge display: {error}");
         }
@@ -229,7 +240,7 @@ impl Connection {
         if let Some((_, signal)) = self.woken.get() {
             let _ = signal.shutdown(std::net::Shutdown::Write);
         }
-        if let Some(connection) = self.socket.get() {
+        if let Some((connection, _)) = self.socket.get() {
             let _ = connection.shutdown(std::net::Shutdown::Both);
         }
     }
@@ -247,9 +258,9 @@ impl Connection {
         Ok(self.woken.get().expect("set above").0.as_fd())
     }
 
-    fn watch(&self, connection: &UnixStream) -> io::Result<()> {
+    fn watch(&self, connection: &UnixStream, until: Option<Instant>) -> io::Result<()> {
         self.socket
-            .set(connection.try_clone()?)
+            .set((connection.try_clone()?, until))
             .map_err(|_| io::Error::other("the exchange already has a socket"))?;
         if self.hung_up() {
             let _ = connection.shutdown(std::net::Shutdown::Both);
@@ -286,16 +297,8 @@ impl<'a> Exchange<'a> {
         }
     }
 
-    /// Sends the request on `socket` and reads its reply: each event goes to
-    /// `event`, which ends the call early by returning `true`; then the
-    /// answer. `None` when `event` ended it.
-    pub(crate) fn on(
-        &self,
-        socket: UnixStream,
-        event: impl FnMut(SseEvent) -> io::Result<bool>,
-    ) -> io::Result<Option<Answer<Value>>> {
-        // The line first: its protocol identity is computed once per process,
-        // and that is not the daemon's time to answer.
+    fn request_line(&self, until: Option<Instant>) -> io::Result<Vec<u8>> {
+        check_deadline(until)?;
         let outgoing = crate::protocol::wire::OutgoingRequest::new(
             self.request,
             self.caller.clone(),
@@ -303,15 +306,28 @@ impl<'a> Exchange<'a> {
         );
         let mut line = serde_json::to_vec(&outgoing).map_err(io::Error::other)?;
         line.push(b'\n');
-        let until = self
-            .budget
-            .and_then(|budget| Instant::now().checked_add(budget));
+        Ok(line)
+    }
+
+    /// Sends the request on `socket` and reads its reply: each event goes to
+    /// `event`, which ends the call early by returning `true`; then the
+    /// answer. `None` when `event` ended it.
+    fn on(
+        &self,
+        socket: UnixStream,
+        line: &[u8],
+        until: Option<Instant>,
+        event: impl FnMut(SseEvent) -> io::Result<bool>,
+    ) -> io::Result<Option<Answer<Value>>> {
         if let Some(hang_up) = self.connection {
-            hang_up.watch(&socket)?;
+            hang_up.watch(&socket, until)?;
         }
         let mut socket = socket;
-        socket.set_write_timeout(self.budget)?;
-        socket.write_all(&line)?;
+        if let Some(deadline) = until {
+            crate::socket::send_until(&socket, line, deadline)?;
+        } else {
+            socket.write_all(line)?;
+        }
         let reply = receive_reply(&mut socket, until, self.connection, event);
         // After the caller hangs up, the connection ends without its answer
         // because of the caller, not the daemon.
@@ -340,11 +356,25 @@ impl<'a> Exchange<'a> {
         }
     }
 
+    fn deadline(&self) -> Option<Instant> {
+        let now = Instant::now();
+        let budget = self.budget.and_then(|budget| now.checked_add(budget));
+        let parent = self
+            .parent_deadline_ms
+            .and_then(|deadline| now.checked_add(crate::daemon::execution::remaining(deadline)));
+        budget.into_iter().chain(parent).min()
+    }
+
     /// Connects to `socket` at once, without waiting for a daemon that is
     /// still starting, and takes the one answer.
     pub(crate) fn call(&self, socket: &Path) -> io::Result<Answer<Value>> {
-        let answer = crate::socket::connect(socket).and_then(|connection| {
-            self.on(connection, refuse_events)
+        self.call_before(socket, self.deadline())
+    }
+
+    fn call_before(&self, socket: &Path, until: Option<Instant>) -> io::Result<Answer<Value>> {
+        let answer = self.request_line(until).and_then(|line| {
+            let connection = connect_before(socket, until)?;
+            self.on(connection, &line, until, refuse_events)
                 .map(|answer| answer.expect("a call without events runs to its answer"))
         });
         answer_down(socket, answer)
@@ -352,13 +382,10 @@ impl<'a> Exchange<'a> {
 
     /// Connects once the archive's daemon listens, waiting for one still
     /// opening the archive within the budget.
-    pub(crate) fn connect(&self, daemon: &Address) -> io::Result<UnixStream> {
-        let deadline = self.budget.map(crate::daemon::execution::deadline);
-        match crate::socket::connect(&daemon.socket) {
+    fn connect(&self, daemon: &Address, until: Option<Instant>) -> io::Result<UnixStream> {
+        match connect_before(&daemon.socket, until) {
             Err(error) if is_down(&error) && daemon.archive.lock_held() => {
                 eprintln!("polylogue: waiting for the daemon to finish opening the archive");
-                let until = deadline
-                    .map(|deadline| Instant::now() + crate::daemon::execution::remaining(deadline));
                 wait_for_socket(daemon, until, self.connection)
             }
             result => result,
@@ -368,8 +395,10 @@ impl<'a> Exchange<'a> {
     /// [`Exchange::connect`], then the one answer; a deadline that passes,
     /// starting or answering, is the deadline failure.
     pub(crate) fn call_ready(&self, daemon: &Address) -> io::Result<Answer<Value>> {
-        let answer = self.connect(daemon).and_then(|connection| {
-            self.on(connection, refuse_events)
+        let until = self.deadline();
+        let answer = self.request_line(until).and_then(|line| {
+            let connection = self.connect(daemon, until)?;
+            self.on(connection, &line, until, refuse_events)
                 .map(|answer| answer.expect("a call without events runs to its answer"))
         });
         match answer {
@@ -406,7 +435,7 @@ fn answer_down(socket: &Path, answer: io::Result<Answer<Value>>) -> io::Result<A
     }
 }
 
-fn answer_with_deadline(answer: io::Result<Answer<Value>>) -> io::Result<Answer<Value>> {
+pub(crate) fn answer_with_deadline(answer: io::Result<Answer<Value>>) -> io::Result<Answer<Value>> {
     match answer {
         Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(Answer::error(
             crate::protocol::failure(polylogue_model::Code::DeadlineExceeded, error.to_string()),
@@ -444,6 +473,7 @@ fn receive_reply(
     loop {
         input.wait_until(until)?;
         let count = input.read(&mut bytes)?;
+        check_deadline(until)?;
         if count == 0 {
             return Ok(Some(gone()));
         }
@@ -461,14 +491,23 @@ fn receive_reply(
                 connection.reply.get_or_init(|| id.clone());
             }
             if frame.event == crate::protocol::stream::ANSWER_EVENT {
-                return serde_json::from_str(&frame.data)
-                    .map(Some)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
+                let answer = serde_json::from_str(&frame.data)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                check_deadline(until)?;
+                return Ok(Some(answer));
             }
             if event(frame)? {
                 return Ok(None);
             }
         }
+    }
+}
+
+fn check_deadline(until: Option<Instant>) -> io::Result<()> {
+    if until.is_some_and(|until| Instant::now() >= until) {
+        Err(io::ErrorKind::TimedOut.into())
+    } else {
+        Ok(())
     }
 }
 
@@ -515,17 +554,32 @@ pub fn call(
     answer_with_deadline(Exchange::new(request).call(socket))
 }
 
-/// A hook uses the existing daemon only; its budget covers the entire exchange.
+/// A finite call to the existing daemon, without waiting for it to open.
 pub(crate) fn call_with_budget(
     socket: &Path,
     request: &command_surface::RunnableRequest,
     budget: Duration,
 ) -> io::Result<Answer<Value>> {
+    let until = Instant::now()
+        .checked_add(budget)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    call_before(socket, request, until)
+}
+
+/// A hook's existing deadline bounds request encoding, connection and reply.
+pub(crate) fn call_before(
+    socket: &Path,
+    request: &command_surface::RunnableRequest,
+    until: Instant,
+) -> io::Result<Answer<Value>> {
     Exchange {
-        budget: Some(budget),
-        ..Exchange::new(request)
+        request,
+        caller: this_process(),
+        parent_deadline_ms: None,
+        budget: None,
+        connection: None,
     }
-    .call(socket)
+    .call_before(socket, Some(until))
 }
 
 /// The archive's daemon, or the runtime socket used by managed MCP.
@@ -596,8 +650,10 @@ impl Exchange<'_> {
         daemon: &Address,
         event: impl FnMut(SseEvent) -> io::Result<bool>,
     ) -> io::Result<Option<Answer<Value>>> {
-        match self.connect(daemon) {
-            Ok(connection) => self.on(connection, event),
+        let until = self.deadline();
+        let line = self.request_line(until)?;
+        match self.connect(daemon, until) {
+            Ok(connection) => self.on(connection, &line, until, event),
             Err(error) => answer_down(&daemon.socket, Err(error)).map(Some),
         }
     }

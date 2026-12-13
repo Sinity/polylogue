@@ -134,6 +134,64 @@ fn saved_acceptance_keeps_objects_and_dependencies() {
 }
 
 #[test]
+fn a_dependent_definition_uses_the_actual_implicitly_revised_family() {
+    let archive = test_archive();
+    let write = |request| {
+        archive
+            .writer
+            .archive()
+            .user(crate::writer::CheckedRequest {
+                request,
+                scope: None,
+                preparation: Some(context()),
+                parent: None,
+            })
+            .unwrap()
+    };
+    write(save("original", "alpha", "messages"));
+    let mut expected = bindings();
+    let replacement = plan("sessions", &expected);
+    expected
+        .add_saved("alpha", &replacement, "original", "replace.1")
+        .unwrap();
+    let dependent = plan("query:alpha", &expected);
+    write(request(
+        "replace",
+        UserWrite::Assert {
+            annotations: vec![
+                definition("alpha", "sessions", &replacement),
+                definition("beta", "query:alpha", &dependent),
+            ],
+        },
+    ));
+    let reads = ReadPool::open(&archive.archive).unwrap();
+    let reader = reads.reader().unwrap();
+    let conn = reader.conn().unwrap();
+    let names = crate::annotations::saved_query_snapshot(conn, ["alpha", "beta"]).unwrap();
+    assert_eq!(names.definitions["alpha"].len(), 1);
+    assert_eq!(
+        names.definitions["alpha"][0].reference,
+        polylogue_model::RevisionReference::exact("original".into(), "replace.1".into())
+    );
+    assert_eq!(
+        names.definitions["beta"][0].value.hash,
+        BlobHash(dependent.query_id().0)
+    );
+    let receipt = crate::authored_records::stored_request(conn, "replace")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        receipt
+            .effect
+            .annotations
+            .iter()
+            .map(|fact| fact.id.as_str())
+            .collect::<Vec<_>>(),
+        ["replace.1", "replace.2"]
+    );
+}
+
+#[test]
 fn invalid_saved_batch_acks_no_objects_and_sends_no_assertions() {
     let archive = test_archive();
     let alpha = plan("sessions", &bindings());

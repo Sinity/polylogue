@@ -43,8 +43,14 @@ impl Engine {
     ) -> Result<Option<crate::parse::Pending>, EngineError> {
         let size = captured.prepared.len();
         let hash = captured.prepared.hash();
-        let batch = self.import_batch(path, origin, captured.member, facts, hash, size);
-        let stored = match self.writer.store_bytes(captured.prepared, batch) {
+        let batch =
+            self.file_import()
+                .import_batch(path, origin, captured.member, facts, hash, size);
+        let mut admitted = self
+            .writer
+            .archive()
+            .admit_group(vec![PreparedBatch::new(batch, vec![captured.prepared])])?;
+        let stored = match admitted.outcome.pop().expect("one import outcome") {
             Ok(stored) => stored,
             Err(error) => {
                 report
@@ -83,7 +89,7 @@ impl Engine {
     /// Lets catch-up discover and parse the archive's pending chains.
     pub(crate) fn finish_catch_up(&mut self, report: &mut Report) -> Result<(), EngineError> {
         self.drive_catch_up(report, None, |engine| {
-            engine.catch_up.walked() && engine.catch_up.quiet()
+            Ok(engine.catch_up.walked() && engine.catch_up.quiet())
         })?;
         self.flush(report)
     }
@@ -257,10 +263,7 @@ fn reimport_replaces_the_parse_written_by_an_older_parser() {
     batch.parse.push(part);
     for result in engine
         .writer
-        .store_group(vec![PreparedBatch {
-            batch,
-            files: Vec::new(),
-        }])
+        .store_group(vec![PreparedBatch::new(batch, Vec::new())])
         .unwrap()
     {
         result.unwrap();
@@ -782,7 +785,7 @@ fn restart_parses_a_registered_import_again_after_the_original_is_deleted() {
 
 /// Messages whose shown reading is an imported copy of a tool's file.
 const SHOWN_FROM_COPY: &str = "SELECT count(*) AS n FROM message m JOIN message_parse s
-    ON s.message_id = m.id AND s.input_pk = m.input_pk AND s.chain = m.source_chain
+    ON s.pk=m.statement_pk
     WHERE s.route = 'copy'";
 
 #[test]
@@ -837,6 +840,7 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
             .map(|(path, text)| {
                 let captured = StagedImport::stream(&engine.archive, text.as_bytes()).unwrap();
                 ImportItem {
+                    classification: None,
                     path: PathBuf::from(path),
                     origin,
                     facts: None,
@@ -849,7 +853,8 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
     let mut report = ImportReport::default();
     for item in group(&reference) {
         reference
-            .store_import_group(vec![item], &[1], &mut report, &mut None)
+            .file_import()
+            .store_import_groups(vec![(0, item)], &mut report)
             .unwrap();
     }
     reference.finish_catch_up(&mut report.work).unwrap();
@@ -865,7 +870,8 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
         }
         let mut report = ImportReport::default();
         receiver
-            .store_import_group(items, &[1, 1], &mut report, &mut None)
+            .file_import()
+            .store_import_groups(items.into_iter().enumerate().collect(), &mut report)
             .unwrap();
         receiver.finish_catch_up(&mut report.work).unwrap();
         assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
@@ -879,6 +885,7 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
 }
 
 mod browser_files;
+mod browser_receipt;
 mod rebuilt;
 
 mod assets;

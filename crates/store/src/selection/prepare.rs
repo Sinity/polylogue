@@ -1,47 +1,51 @@
-//! One binder serves pinned reads and accepting original/scratch views.
+//! One binder serves pinned reads and accepting original and authored views.
 use super::*;
 use polylogue_query::{Bindings, SavedQuery, SavedQueryBody};
 use rusqlite::Connection;
 use std::collections::BTreeSet;
 
-/// Query objects prepared by the writer's one ordered preflight. They are
-/// neither confirmed nor queued; final acceptance never supplies them.
+/// Immutable questions defined by the authored prefix of this request.
 #[derive(Default)]
 pub(crate) struct ProvisionalQueries {
     objects: BTreeMap<String, polylogue_model::query_objects::QueryObject>,
 }
 impl ProvisionalQueries {
-    pub(crate) fn record(&mut self, plan: &Plan) -> Result<(), SelectionError> {
+    pub(crate) fn record(&mut self, plan: &Plan) -> Result<(), StoreError> {
         let object = plan.query_object()?;
         if self
             .objects
             .get(&object.id.to_string())
             .is_some_and(|old| !crate::query_objects::equivalent(old, &object))
         {
-            return Err(StoreError::Conflict(format!("query:{}", object.id)).into());
+            return Err(StoreError::Conflict(format!("query:{}", object.id)));
         }
         self.objects.entry(object.id.to_string()).or_insert(object);
         Ok(())
     }
-    /// The one prepared query whose id starts with `prefix`; two are
-    /// ambiguous, as they are among stored queries.
-    fn by_prefix(&self, prefix: &str) -> Result<Option<QueryId>, QueryError> {
-        let matching: Vec<QueryId> = self
-            .objects
-            .values()
-            .filter(|object| object.id.to_string().starts_with(prefix))
-            .map(|object| object.id)
-            .collect();
-        match matching.as_slice() {
-            [] => Ok(None),
-            [only] => Ok(Some(*only)),
-            _ => Err(QueryError::Ambiguous {
-                what: format!("query:{prefix}"),
-                candidates: matching.iter().map(ToString::to_string).collect(),
-            }),
+    /// Uniqueness is over the union at the supplying cut. The same full
+    /// identity can be present both on disk and in this request.
+    fn by_prefix(
+        &self,
+        prefix: &str,
+        stored: Option<QueryId>,
+    ) -> Result<Option<QueryId>, QueryError> {
+        let mut found = stored;
+        for (key, object) in self.objects.range(prefix.to_owned()..) {
+            if !key.starts_with(prefix) {
+                break;
+            }
+            if let Some(other) = found
+                && other != object.id
+            {
+                return Err(QueryError::Ambiguous {
+                    what: format!("query:{prefix}"),
+                    candidates: vec![other.to_string(), object.id.to_string()],
+                });
+            }
+            found = Some(object.id);
         }
+        Ok(found)
     }
-    /// The prepared body held by this preflight; reading it persists nothing.
     pub(crate) fn object(
         &self,
         id: QueryId,
@@ -57,14 +61,14 @@ impl ProvisionalQueries {
 
 /// The caller owns both pinned snapshots and their source/scope guards. Typed
 /// references resolve only in `original`; authored metadata comes only from
-/// `authored`, including pending scratch effects. No execution clock is needed.
+/// `authored`, including earlier uncommitted effects. No execution clock is needed.
 pub(crate) fn prepare_query_plan_on(
     original: &Connection,
     authored: &Connection,
     text: &str,
     supplied: &Bindings,
     provisional: Option<&ProvisionalQueries>,
-) -> Result<Plan, SelectionError> {
+) -> Result<Plan, StoreError> {
     if original.is_autocommit() || authored.is_autocommit() {
         return Err(QueryError::Unavailable {
             reason: "query preparation requires pinned original and authored views".into(),
@@ -73,13 +77,13 @@ pub(crate) fn prepare_query_plan_on(
     }
     if let Ok(Reference::Run(id)) = Reference::parse(text) {
         let run = crate::query_objects::lookup_run(original, &id)?.ok_or_else(|| {
-            SelectionError::invalid(
+            StoreError::selection(
                 polylogue_model::Code::NotFound,
                 format!("no saved run {id}"),
             )
         })?;
         let query_id = run.query_id.ok_or_else(|| {
-            SelectionError::invalid(
+            StoreError::selection(
                 polylogue_model::Code::BadRequest,
                 "this run read an object and has no query to run again",
             )
@@ -93,10 +97,16 @@ pub(crate) fn prepare_query_plan_on(
         // and private reading marks with this invocation's execution options.
         return Ok(polylogue_query::plan::rerun(&object)?);
     }
-    let bindings = named_definitions(original, authored, text, &supplied.origins, provisional)?;
+    let (parsed, bindings) =
+        named_definitions(original, authored, text, &supplied.origins, provisional)?;
     // `self` stays in the query: the compiler binds it to the calling
     // session of each execution, so a saved query follows whoever runs it.
-    Ok(polylogue_query::plan::prepare(text, &bindings, |_| Ok(()))?)
+    Ok(polylogue_query::plan::prepare_parsed(
+        text,
+        parsed,
+        &bindings,
+        |_| Ok(()),
+    )?)
 }
 
 /// The definitions a query names, and only those: its saved names with
@@ -110,7 +120,7 @@ pub(crate) fn named_definitions(
     text: &str,
     origins: &[String],
     provisional: Option<&ProvisionalQueries>,
-) -> Result<Bindings, SelectionError> {
+) -> crate::Result<(polylogue_query::ast::Query, Bindings)> {
     let mut bindings = Bindings {
         origins: origins.to_vec(),
         ..Default::default()
@@ -129,10 +139,7 @@ pub(crate) fn named_definitions(
                     .iter()
                     .map(String::as_str),
             )?;
-            match polylogue_query::parse::with_catalog(text, &bindings.catalog()) {
-                Ok(parsed) => parsed,
-                Err(_) => return Ok(bindings),
-            }
+            polylogue_query::parse::with_catalog(text, &bindings.catalog())?
         }
     };
     let names: BTreeSet<String> = polylogue_query::plan::referenced_saved_names(&parsed)
@@ -183,12 +190,9 @@ pub(crate) fn named_definitions(
             continue;
         }
         let stored = crate::query_objects::query_object_on(original, name)?.map(|found| found.id);
-        let found = match stored {
-            Some(found) => Some(found),
-            None => match provisional {
-                Some(prepared) => prepared.by_prefix(name)?,
-                None => None,
-            },
+        let found = match provisional {
+            Some(prepared) => prepared.by_prefix(name, stored)?,
+            None => stored,
         }
         .ok_or_else(|| QueryError::Unavailable {
             reason: format!("saved query:{name} is unavailable"),
@@ -235,7 +239,7 @@ pub(crate) fn named_definitions(
     }
     (bindings.saved_results, bindings.saved_result_names) =
         named_saved_result_bindings(authored, saved_results.iter().map(String::as_str))?;
-    Ok(bindings)
+    Ok((parsed, bindings))
 }
 
 /// Merge definitions, keeping the ones already bound.
@@ -295,7 +299,7 @@ fn saved_queries_from(
     conn: &Connection,
     provisional: Option<&ProvisionalQueries>,
     definitions: BTreeMap<String, Vec<crate::annotations::CurrentSavedDefinition>>,
-) -> Result<BTreeMap<String, Vec<SavedQuery>>, SelectionError> {
+) -> Result<BTreeMap<String, Vec<SavedQuery>>, StoreError> {
     let mut saved = BTreeMap::<String, Vec<SavedQuery>>::new();
     for (name, definitions) in definitions {
         for definition in definitions {
@@ -306,13 +310,13 @@ fn saved_queries_from(
                 .as_deref()
                 .map(|reference| {
                     polylogue_query::plan::query_id_from_reference(reference)
-                        .map_err(SelectionError::from)
+                        .map_err(StoreError::from)
                 })
                 .transpose()?;
             let mut value = SavedQuery {
                 text: definition.value.text,
                 revision: definition.reference.revision.clone().ok_or_else(|| {
-                    SelectionError::invalid(
+                    StoreError::selection(
                         polylogue_model::Code::Store,
                         "saved definition does not name a revision",
                     )
@@ -332,10 +336,12 @@ fn saved_queries_from(
                         keep_missing(&mut saved, saved_nodes);
                     }
                     Ok(None) => {}
-                    Err(SelectionError::Store(error))
+                    Err(error)
                         if !matches!(
                             error,
                             StoreError::NotFound(_)
+                                | StoreError::Query(_)
+                                | StoreError::Selection { .. }
                                 | StoreError::Invalid(_)
                                 | StoreError::Refused(_)
                                 | StoreError::Internal(_)
@@ -344,7 +350,7 @@ fn saved_queries_from(
                                 | StoreError::Ambiguous { .. }
                         ) =>
                     {
-                        return Err(error.into());
+                        return Err(error);
                     }
                     Err(error) => {
                         value.body = SavedQueryBody::Unavailable {
@@ -361,13 +367,13 @@ fn saved_queries_from(
 }
 
 /// Shared stored-body resolver for named annotations and explicit typed hashes.
-/// Provisional input stays private to the writer's preflight.
+/// Only the authored writer sees definitions pending in the current request.
 fn stored_bindings(
     original: &Connection,
     authored: &Connection,
     provisional: Option<&ProvisionalQueries>,
     hash: QueryId,
-) -> Result<Option<BTreeMap<String, Vec<SavedQuery>>>, SelectionError> {
+) -> Result<Option<BTreeMap<String, Vec<SavedQuery>>>, StoreError> {
     let object = crate::query_objects::query_object_on(original, &hash.to_string())?
         .or_else(|| provisional.and_then(|prepared| prepared.object(hash).cloned()));
     let Some(object) = object else {

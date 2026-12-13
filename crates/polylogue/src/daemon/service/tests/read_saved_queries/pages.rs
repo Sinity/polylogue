@@ -27,48 +27,15 @@ fn next(d: &Daemon, request: &RunnableRequest) -> ReadPage {
     crate::test_answers::read(Call::from_request(request).answer(d))
 }
 fn joined(pages: &[ReadPage]) -> Vec<ReadItem> {
-    let mut items = Vec::new();
-    let mut pending = String::new();
-    let mut hash = None;
+    let mut items = polylogue_testkit::read::Items::default();
     for page in pages {
         assert!(
             serde_json::to_vec(&page.document).unwrap().len() <= PageBudget::default().bytes.get()
         );
         assert!(serde_json::to_vec(&page.document.header).unwrap().len() < 1024);
-        for item in &page.document.items {
-            if let ItemKind::Fragment {
-                text,
-                position,
-                until,
-                total,
-            } = &item.kind
-            {
-                assert_eq!(position.character as usize, pending.chars().count());
-                if let Some(expected) = hash {
-                    assert_eq!(position.item_hash, expected)
-                } else {
-                    hash = Some(position.item_hash)
-                }
-                pending.push_str(text);
-                assert_eq!(*until as usize, pending.chars().count());
-                if until == total {
-                    let complete: ReadItem = serde_json::from_str(&pending).unwrap();
-                    assert_eq!(
-                        polylogue_model::BlobHash::of(&serde_json::to_vec(&complete).unwrap()),
-                        hash.unwrap()
-                    );
-                    items.push(complete);
-                    pending.clear();
-                    hash = None;
-                }
-            } else {
-                assert!(pending.is_empty(), "no item may interrupt a fragment");
-                items.push(item.clone());
-            }
-        }
+        items.extend(&page.document.items);
     }
-    assert!(pending.is_empty());
-    items
+    items.finish()
 }
 fn projected(items: Vec<ReadItem>, template: &ReadPage) -> ReadPage {
     let mut page = template.clone();

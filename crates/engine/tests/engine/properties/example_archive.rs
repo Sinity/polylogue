@@ -2,7 +2,7 @@
 //! import (`polylogue-testkit`).
 
 use polylogue_engine::Config;
-use polylogue_store::{Archive, SqlValue};
+use polylogue_store::SqlValue;
 use polylogue_testkit::{Morrow, MorrowSet, session};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -236,7 +236,9 @@ fn a_corrupt_blob_fails_its_read() {
         w.file(".claude/projects/-home-op-morrow/7f3a2c10-0002-4000-8000-000000000002.jsonl");
     let bytes = fs::read(&file).unwrap();
     assert_eq!(w.stored_bytes(&file).unwrap(), bytes);
-    let archive = rusqlite::Connection::open(Archive::at(&w.root).paths().inputs_db()).unwrap();
+    let archive =
+        rusqlite::Connection::open(polylogue_store::paths::HomePaths::of(&w.root).inputs_db())
+            .unwrap();
     let descriptors: Vec<Vec<u8>> = archive
         .prepare(
             "SELECT DISTINCT b.location FROM extent e JOIN blob b ON b.hash=e.blob
@@ -251,8 +253,7 @@ fn a_corrupt_blob_fails_its_read() {
         .unwrap();
     let extent =
         hashed_blobs::Extent::decode(descriptors.first().expect("stored blob extent")).unwrap();
-    let path = Archive::at(&w.root)
-        .paths()
+    let path = polylogue_store::paths::HomePaths::of(&w.root)
         .archive_dir()
         .join(&extent.segment);
     use std::os::unix::fs::FileExt;
@@ -383,7 +384,7 @@ fn appended_steps_reassemble_exactly() {
 fn a_rebuild_leaves_one_index() {
     let w = Morrow::build(MorrowSet::Main);
     let before = w.view();
-    let index = Archive::at(&w.root).index_db();
+    let index = polylogue_store::paths::HomePaths::of(&w.root).index_db();
     fs::remove_file(&index).unwrap();
     w.run_until_idle();
     let counts = |w: &Morrow| -> Vec<i64> {

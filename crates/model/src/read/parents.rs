@@ -1,5 +1,5 @@
 //! Lineage issues retain their recorded references without choosing a parent.
-use crate::{MessageId, SessionId};
+use crate::{CopyRun, MessageId, PrefixSource, SessionId};
 use serde::{Deserialize, Serialize};
 
 #[derive(
@@ -11,11 +11,17 @@ pub enum ParentIssue {
     Cycle { session: SessionId },
     #[error("parent {parent} of {child} is not available")]
     MissingParent { child: SessionId, parent: SessionId },
-    #[error("copied message {message} from {parent} is not available for {child}")]
+    #[error("copied message {message} from {} is not available for {} at {position:?}", .run.parent, .run.child)]
     MissingCopiedMessage {
-        child: SessionId,
-        parent: SessionId,
+        run: Box<CopyRun<PrefixSource>>,
         message: MessageId,
+        position: [u64; 2],
+    },
+    #[error("copy from {} to {} has {available} of {expected} recorded members ({} in {} chain {})", .run.parent, .run.child, .run.mode.as_str(), .run.source.input, .run.source.chain)]
+    IncompleteCopy {
+        run: Box<CopyRun<PrefixSource>>,
+        expected: u64,
+        available: u64,
     },
     #[error("parent ID {parent} of {child} is invalid")]
     InvalidParent { child: SessionId, parent: String },

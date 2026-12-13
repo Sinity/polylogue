@@ -44,7 +44,7 @@ fn special_fields_and_read_time_values_have_a_compile_rule() {
     }
 }
 
-/// SQL and the in-memory map of sessions by directory use the same model through time boundaries.
+/// SQL and directory reads use the same model through time boundaries.
 #[test]
 fn active_live_state_agrees_with_the_sql_rule() {
     use polylogue_model::live::{

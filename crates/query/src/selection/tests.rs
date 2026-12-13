@@ -308,7 +308,7 @@ fn stages_after_the_selection_split_at_the_first_relation() {
         (s.stages_from, s.relations_from, s.measured),
         (0, None, true)
     );
-    // A measure after a relational stage measures that relation.
+    // A window changes the measured relation, while its input still includes hidden sessions.
     let s = selection("sessions where repo:x | limit 3 | measure cost");
-    assert_eq!((s.relations_from, s.measured), (Some(0), false));
+    assert_eq!((s.relations_from, s.measured), (Some(0), true));
 }

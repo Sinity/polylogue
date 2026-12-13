@@ -35,10 +35,19 @@ fn card(label: &str, figure: &str, detail: &str) -> String {
 /// A section of Home: its heading, what its answer says beside the rows
 /// (a failure stays in its own section), its rows and its command line.
 /// `always` shows the section when it has no rows.
-fn section(title: &str, query: &str, listed: &Listed<'_>, always: bool) -> String {
+fn section(title: &str, listed: &Listed<'_>, always: bool) -> String {
     let reply = listed.answer.value().map(|value| &value["reply"]);
     let rows = reply.and_then(|reply| reply["rows"].as_array());
-    if !always && rows.is_some_and(Vec::is_empty) {
+    if !always
+        && rows.is_some_and(Vec::is_empty)
+        && reply.is_none_or(|data| data["navigation"]["next"].is_null())
+        && matches!(
+            listed.answer.outcome,
+            command_surface::Outcome::Ok(_) | command_surface::Outcome::Empty(_)
+        )
+        && listed.answer.envelope.notes.is_empty()
+        && listed.answer.envelope.next.is_empty()
+    {
         return String::new();
     }
     let mut body = format!(
@@ -48,7 +57,7 @@ fn section(title: &str, query: &str, listed: &Listed<'_>, always: bool) -> Strin
     );
     if let Some(reply) = reply {
         body.push_str(&rows_or_none(reply));
-        body.push_str(&next_results(query, Some(RECENT_SESSIONS), reply));
+        body.push_str(&search::section_links(reply));
     }
     let _ = write!(
         body,
@@ -137,9 +146,9 @@ pub fn home(
             esc(error)
         );
     }
-    body.push_str(&section("Waiting on you", WAITING, waiting, false));
-    body.push_str(&section("Running", RUNNING, running, false));
-    body.push_str(&section("Recent sessions", RECENT, recent, true));
+    body.push_str(&section("Waiting on you", waiting, false));
+    body.push_str(&section("Running", running, false));
+    body.push_str(&section("Recent sessions", recent, true));
     if let Some(origins) = status["origins"].as_array().filter(|rows| !rows.is_empty()) {
         body.push_str("<section class=\"home-section\"><h2>Sources</h2><div class=\"table-scroll\"><table class=\"results\"><thead><tr><th>origin</th><th>sessions</th><th>latest activity</th></tr></thead><tbody>");
         for origin in origins {

@@ -1,10 +1,9 @@
 //! The index's table groups. Each group's identity is its normalized SQL and
 //! its rule version, kept in meta `group_versions`. Opening compares them
 //! and drops and recreates a group whose identity differs, with the groups
-//! that depend on it, queueing their recompute in meta `recompute_queue`;
-//! a changed `base` or `parse` group starts an empty index instead.
-//! A stored index is never converted in place: what a group holds is
-//! computed again from the archive.
+//! that depend on it, queueing their recompute in meta `recompute_queue`.
+//! A changed `base` or `parse` group starts an empty generation. Ordinary
+//! catch-up fills it from admitted originals before publication.
 //!
 //! The session rows are in the `parse` group: the row of a message or event
 //! holds the statement it is shown from, so the rows cannot be made again
@@ -23,13 +22,11 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const BASE_VERSION: u32 = 1;
 /// `writer/parses.rs`, `content.rs`, `writer/compose.rs`, `writer/session_rows.rs`:
 /// the layout of parse rows and content groups, and how session rows are
-/// composed from them. A parser change for one origin moves that origin's
-/// parser version instead.
-pub const PARSE_ROWS_VERSION: u32 = 8;
+/// composed, including active paths, duplicates and transcript layout.
+/// A change to a single parser moves its origin's version instead.
+pub const PARSE_ROWS_VERSION: u32 = 11;
 /// `summary.rs`: the summary tables; each session summary keeps its own version there.
-pub const SUMMARY_TABLES_VERSION: u32 = 1;
-/// `summary/active_path.rs`: what a session's active path read outside its rows.
-pub const ACTIVE_PATH_VERSION: u32 = 1;
+pub const SUMMARY_TABLES_VERSION: u32 = 3;
 /// `summary/live.rs`: what live events make of running sessions.
 pub const LIVE_VERSION: u32 = 1;
 /// `writer/capture.rs`: what catch-up takes from inputs.db rows and paths.
@@ -58,11 +55,11 @@ pub const GROUPS: &[Group] = &[
         sql: concat!(
             include_str!("index/parse.sql"),
             "\n",
-            include_str!("index/parse_text_holds.sql"),
-            "\n",
             include_str!("index/field_shape.sql"),
             "\n",
-            include_str!("index/session.sql")
+            include_str!("index/session.sql"),
+            "\n",
+            include_str!("index/parse_text_holds.sql")
         ),
         rule: PARSE_ROWS_VERSION,
         depends_on: &["base"],
@@ -71,12 +68,6 @@ pub const GROUPS: &[Group] = &[
         name: "summary",
         sql: include_str!("index/summary.sql"),
         rule: SUMMARY_TABLES_VERSION,
-        depends_on: &["parse"],
-    },
-    Group {
-        name: "active_path",
-        sql: include_str!("index/active_path.sql"),
-        rule: ACTIVE_PATH_VERSION,
         depends_on: &["parse"],
     },
     Group {

@@ -94,7 +94,7 @@ macro_rules! polylogue_field_declarations {
             QueriesSavedResult = f(Queries,"saved_result",Match,"")
                 => Rule::NONE.sql("(SELECT 'result:'||k.id FROM authored.saved_result k WHERE k.name={r}.name ORDER BY k.id DESC LIMIT 1)"),
             QueriesWatched = f(Queries,"watched",Bool,"")
-                => Rule::NONE.sql("EXISTS(SELECT 1 FROM authored.annotation w JOIN authored.annotation_current ws ON ws.id=w.id AND ws.state='current' WHERE w.kind='notice_rule' AND w.key={r}.name)"),
+                => Rule::NONE.sql("EXISTS(SELECT 1 FROM authored.annotation w JOIN authored.revision_standing ws ON ws.kind='annotation' AND ws.id=w.id AND ws.state='current' WHERE w.kind='notice_rule' AND w.key={r}.name)"),
             QueriesSince = sp(Queries,"since","Time of this row") => Rule::NONE.custom(custom::since),
             QueriesUntil = sp(Queries,"until","Time of this row") => Rule::NONE.custom(custom::until),
             RunsId = f(Runs,"id",Prefix,"") => Rule::NONE.sql("'run:'||{r}.id"),
@@ -210,8 +210,6 @@ macro_rules! polylogue_field_declarations {
                 => Rule::NONE.sql(super::units::import_job_count!("unchanged")),
             ImportJobsFailed = f(ImportJobs,"failed",Number,"conversations that could not be captured")
                 => Rule::NONE.sql(super::units::import_job_count!("failed")),
-            ImportJobsPosition = f(ImportJobs,"position",Match,"where in the provider's list the next claim continues")
-                => Rule::NONE.sql(super::units::IMPORT_JOB_POSITION),
             ImportJobsDetail = f(ImportJobs,"detail",Substring,"the latest event's detail")
                 => Rule::NONE.sql(super::units::import_job_count!("detail")),
             ImportJobsCreatedAt = f(ImportJobs,"created_at",Time,"when the job was started")
@@ -771,22 +769,22 @@ macro_rules! polylogue_field_declarations {
                 )
                 => Rule::NONE.custom(custom::until),
             SessionsMessages = f(Sessions, "messages", Number, "own messages")
-                => Rule::NONE.sql_fn(|a| session_sql::count(&a.s,"message_count")),
+                => Rule::NONE.summary(Expr::Count("message_count")),
             SessionsHumanPrompts = f(Sessions, "human_prompts", Number, "own prose prompts")
-                => Rule::NONE.sql_fn(|a| session_sql::count(&a.s,"human_prompt_count")),
+                => Rule::NONE.summary(Expr::Count("human_prompt_count")),
             SessionsHumanCommands = f(Sessions, "human_commands", Number, "own typed commands")
-                => Rule::NONE.sql_fn(|a| session_sql::count(&a.s,"human_command_count")),
+                => Rule::NONE.summary(Expr::Count("human_command_count")),
             SessionsWords = f(Sessions, "words", Number, "words in own prose")
-                => Rule::NONE.sql_fn(|a| session_sql::count(&a.s,"word_count")),
+                => Rule::NONE.summary(Expr::Count("word_count")),
             SessionsToolCalls = f(Sessions, "tool_calls", Number, "own tool calls")
-                => Rule::NONE.sql_fn(|a| session_sql::count(&a.s,"tool_call_count")),
+                => Rule::NONE.summary(Expr::Count("tool_call_count")),
             SessionsErrors = f(
                     Sessions,
                     "errors",
                     Number,
                     "own tool calls with outcome error",
                 )
-                => Rule::NONE.sql_fn(|a| session_sql::count(&a.s,"error_count")),
+                => Rule::NONE.summary(Expr::Count("error_count")),
             SessionsInputTokens = f(Sessions, "input_tokens", Number, "summed over own model responses; unknown when none reports it")
                 => Rule::NONE.sql_fn(sessions_input_tokens),
             SessionsOutputTokens = f(
@@ -830,35 +828,35 @@ macro_rules! polylogue_field_declarations {
                     Duration,
                     "Elapsed time between first and last own recorded time",
                 )
-                => Rule::NONE.sql_fn(|a| session_sql::span(&a.s,"wall_ms")),
+                => Rule::NONE.summary(Expr::Span("wall_ms")),
             SessionsClusteredTime = f(
                     Sessions,
                     "clustered_time",
                     Duration,
                     "Union of consecutive message gaps at most 5 minutes, extended across paired tools",
                 )
-                => Rule::NONE.sql_fn(|a| session_sql::span(&a.s,"clustered_ms")),
+                => Rule::NONE.summary(Expr::Span("clustered_ms")),
             SessionsToolTime = f(
                     Sessions,
                     "tool_time",
                     Duration,
                     "Sum of strictly positive paired tool intervals; untimed calls counted separately",
                 )
-                => Rule::NONE.sql_fn(|a| session_sql::span(&a.s,"tool_sum_ms")),
+                => Rule::NONE.summary(Expr::Span("tool_sum_ms")),
             SessionsToolTimeUnion = f(
                     Sessions,
                     "tool_time_union",
                     Duration,
                     "Union of strictly positive paired tool intervals",
                 )
-                => Rule::NONE.sql_fn(|a| session_sql::span(&a.s,"tool_union_ms")),
+                => Rule::NONE.summary(Expr::Span("tool_union_ms")),
             SessionsToolUntimed = f(
                     Sessions,
                     "tool_untimed",
                     Number,
                     "Own tool calls whose durations are unknown; shown beside tool-time sums",
                 )
-                => Rule::NONE.sql_fn(|a| session_sql::span(&a.s,"tool_untimed")),
+                => Rule::NONE.summary(Expr::Span("tool_untimed")),
             SessionsEndsWith = f(
                     Sessions,
                     "ends_with",
@@ -866,14 +864,14 @@ macro_rules! polylogue_field_declarations {
                     "Kind of the last recorded own item",
                 )
                 .stored_unknown("unknown")
-                => Rule::NONE.sql_fn(|a| session_sql::span(&a.s,"ends_with")),
+                => Rule::NONE.summary(Expr::Span("ends_with")),
             SessionsLastStopReason = f(
                     Sessions,
                     "last_stop_reason",
                     Match,
                     "Last model stop reason as recorded",
                 )
-                => Rule::NONE.sql_fn(|a| session_sql::span(&a.s,"last_stop_reason")),
+                => Rule::NONE.summary(Expr::Span("last_stop_reason")),
             SessionsTimeSource = f(
                     Sessions,
                     "time_source",
@@ -881,34 +879,34 @@ macro_rules! polylogue_field_declarations {
                     "Messages, or events when there are no messages",
                 )
                 .stored_unknown("absent")
-                => Rule::NONE.sql_fn(|a| session_sql::span(&a.s,"time_source")),
+                => Rule::NONE.summary(Expr::Span("time_source")),
             SessionsWaitingModel = f(
                     Sessions,
                     "waiting_model",
                     Duration,
                     "Wall time waiting for the model",
                 )
-                => Rule::NONE.sql_fn(|a| format!("(SELECT ms FROM session_party_time st WHERE st.session_pk={s}.pk AND st.party='model' AND st.key='' AND {})",session_sql::current(&a.s,"session_span"),s=a.s)),
+                => Rule::NONE.summary(Expr::Waiting("model")),
             SessionsWaitingHuman = f(
                     Sessions,
                     "waiting_human",
                     Duration,
                     "Wall time waiting for the human",
                 )
-                => Rule::NONE.sql_fn(|a| format!("(SELECT ms FROM session_party_time st WHERE st.session_pk={s}.pk AND st.party='human' AND st.key='' AND {})",session_sql::current(&a.s,"session_span"),s=a.s)),
+                => Rule::NONE.summary(Expr::Waiting("human")),
             SessionsHumanWords = f(Sessions, "human_words", Number, "Own human words")
-                => Rule::NONE.sql_fn(|a| session_sql::count(&a.s,"human_word_count")),
+                => Rule::NONE.summary(Expr::Count("human_word_count")),
             SessionsModelWords = f(Sessions, "model_words", Number, "Own model words")
-                => Rule::NONE.sql_fn(|a| session_sql::count(&a.s,"model_word_count")),
+                => Rule::NONE.summary(Expr::Count("model_word_count")),
             SessionsThinkingMessages = f(
                     Sessions,
                     "thinking_messages",
                     Number,
                     "Own thinking messages",
                 )
-                => Rule::NONE.sql_fn(|a| session_sql::count(&a.s,"thinking_count")),
+                => Rule::NONE.summary(Expr::Count("thinking_count")),
             SessionsCompactions = f(Sessions, "compactions", Number, "Own compactions")
-                => Rule::NONE.sql_fn(|a| session_sql::count(&a.s,"compaction_count")),
+                => Rule::NONE.summary(Expr::Count("compaction_count")),
             SessionsSimilar = sp(Sessions, "similar", "semantic similarity (a ranking)")
                 => Rule::NONE.custom(custom::near),
             SessionsOutput = sp(Sessions, "output", "words in tool output") => Rule::NONE.custom(custom::output),
@@ -1158,13 +1156,13 @@ macro_rules! polylogue_field_declarations {
                 ).origins()
                 => Rule::NONE.sql("COALESCE({s}.origin,{r}i.origin)"),
             EventsData = f(Events, "data", Substring, "the observation payload").json()
-                => Rule::NONE.sql(DATA_SQL),
+                => Rule::NONE.sql(EVENT_DATA_SQL),
             EventsSourceChain = f(Events, "source_chain", Number, "the source revision chain")
-                => Rule::NONE.sql("{r}.source_chain"),
+                => Rule::NONE.sql("{r}p.chain"),
             EventsSourceStart = f(Events, "source_start", Number, "record byte start")
-                => Rule::NONE.sql("{r}.source_start"),
+                => Rule::NONE.sql("{r}p.source_start"),
             EventsSourceEnd = f(Events, "source_end", Number, "record byte end")
-                => Rule::NONE.sql("({r}.source_start + {r}.source_length)"),
+                => Rule::NONE.sql("({r}p.source_start + {r}p.source_length)"),
             EventsKind = f(
                     Events,
                     "kind",
@@ -1198,7 +1196,7 @@ macro_rules! polylogue_field_declarations {
             SessionLinksReason = v(SessionLinks, "reason", LINK_REASON_NAMES, "why the sessions reference each other")
                 => Rule::NONE.sql("{r}.reason"),
             SessionLinksCopiesPrefix = f(SessionLinks, "copies_prefix", Bool, "the child holds a copy of the parent's prefix")
-                => Rule::NONE.sql("({r}.copies_prefix OR EXISTS(SELECT 1 FROM shared_prefix {r}x WHERE {r}x.parent_id = {r}.parent_id AND {r}x.child_id = {r}.child_id))"),
+                => Rule::NONE.sql("{r}.copies_prefix"),
             SessionLinksParent = sp(SessionLinks, "parent", "the parent session").reference(Sessions)
                 => Rule::NONE.custom(custom::link_parent).sql("{r}.parent_id"),
             SessionLinksChild = sp(SessionLinks, "child", "the child session").reference(Sessions)

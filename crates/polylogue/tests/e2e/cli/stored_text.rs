@@ -280,7 +280,7 @@ fn indexed_tool_result_pages_reconstruct_the_pair_once() {
             );
             assert!(raw.status.success(), "{raw:?}");
             let mut shown = read_page(json(&raw));
-            let mut items = super::read_current::Items::default();
+            let mut items = Items::default();
             let mut cursors = std::collections::BTreeSet::new();
             let mut pages = 0usize;
             loop {
@@ -289,14 +289,14 @@ fn indexed_tool_result_pages_reconstruct_the_pair_once() {
                     pages <= output.len() + input.to_string().len(),
                     "finite source must advance"
                 );
-                items.push(&shown);
+                items.extend(&shown.document.items);
                 let Some(next) = &shown.document.footer.next else {
                     break;
                 };
                 assert!(cursors.insert(serde_json::to_string(next).unwrap()));
                 shown = followed_page(fixture, next);
             }
-            let values = items.into_values();
+            let values = items.finish();
             let calls: Vec<_> = values
                 .iter()
                 .filter_map(|item| match &item.kind {

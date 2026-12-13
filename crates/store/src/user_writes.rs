@@ -1,9 +1,7 @@
-//! Writes people and agents make to `archive.db`: annotations (tags, notes,
-//! judgments and the rest) and their withdrawals, seen marks, saved
-//! queries, signals, alternates, chat actions, import jobs, context
-//! deliveries and their events, and settings. They go through the one writer
-//! thread like everything else, each in its own small transaction, so a write
-//! never waits behind a first build for longer than one group.
+//! The authored writer applies each new request in one transaction. An
+//! assertion can refer to earlier assertions in the same request. Immutable
+//! questions needed by these facts go to the independent query writer before
+//! the authored transaction commits.
 //!
 //! Every write carries a client request ID. The same ID with the same
 //! intent writes nothing and returns what the first write created; the
@@ -11,7 +9,7 @@
 
 mod save;
 use crate::{Result, StoreError};
-use rusqlite::params;
+use polylogue_model::authored::{AuthoredEffect, PreparedRequest};
 
 use polylogue_model::user::{UserOutcome, UserRequest, UserWrite};
 
@@ -90,17 +88,17 @@ impl WriteResult {
     }
 }
 
-/// Product catalog captured by trusted acceptance, outside the serialized
-/// request and its retry identity. Saved/kept bindings come from the snapshot.
-/// Who authored a request and whether its actions may run on this host stay
-/// separate from this catalog.
+/// Trusted inputs prepared outside the serialized request and its retry
+/// identity. A client cannot supply the proof of a stored browser frame.
 #[derive(Debug, Clone)]
 pub struct PreparationContext {
     bindings: polylogue_query::Bindings,
+    pub(crate) submission: Option<crate::chat_actions::VerifiedSubmission>,
 }
 impl PreparationContext {
     pub fn new(origins: Vec<String>) -> Self {
         Self {
+            submission: None,
             bindings: polylogue_query::Bindings {
                 origins,
                 ..Default::default()
@@ -113,23 +111,16 @@ impl PreparationContext {
 }
 
 pub(crate) struct Preparation<'a> {
-    pub context: Option<&'a PreparationContext>,
-    pub provisional: Option<&'a mut crate::selection::ProvisionalQueries>,
+    pub reused_page: Option<&'a str>,
+    pub submission: Option<&'a crate::chat_actions::VerifiedSubmission>,
+    pub saved: Option<crate::annotations::SavedPreparation<'a>>,
 }
 impl<'a> Preparation<'a> {
-    pub(crate) fn plain(context: Option<&'a PreparationContext>) -> Self {
+    pub(crate) fn plain(saved: Option<crate::annotations::SavedPreparation<'a>>) -> Self {
         Self {
-            context,
-            provisional: None,
-        }
-    }
-    pub(crate) fn preflight(
-        context: Option<&'a PreparationContext>,
-        provisional: &'a mut crate::selection::ProvisionalQueries,
-    ) -> Self {
-        Self {
-            context,
-            provisional: Some(provisional),
+            reused_page: None,
+            submission: None,
+            saved,
         }
     }
 }
@@ -137,6 +128,220 @@ impl<'a> Preparation<'a> {
 /// A new UUIDv7 for a request.
 pub fn new_request_id() -> String {
     uuid::Uuid::now_v7().to_string()
+}
+
+/// Only the authored writer may turn one of these selections into payloads.
+/// `Begin` spends an external attempt, including one whose reply is lost.
+pub enum Mailbox {
+    Mail {
+        anchor: Option<String>,
+    },
+    Standing {
+        tool: String,
+        input: serde_json::Value,
+    },
+    Close {
+        expected: Vec<String>,
+        reason: polylogue_model::delivery::NotSentReason,
+    },
+    BeginInbox {
+        id: String,
+        anchor: Option<String>,
+    },
+    BeginResume {
+        id: String,
+    },
+    Transfer {
+        id: String,
+    },
+}
+
+pub struct MailRequest {
+    pub session: polylogue_model::SessionId,
+    pub action: Mailbox,
+}
+
+#[derive(Default)]
+pub struct Taken {
+    pub mail: Vec<(String, String)>,
+    pub permission: Option<(String, bool, Option<String>)>,
+    pub changed: Vec<String>,
+    pub still_pending: bool,
+}
+
+pub struct TranscriptWatch {
+    pub session: String,
+    pub delivery: String,
+    pub channel: String,
+    pub anchor: String,
+}
+
+// Only an explicit hook route can take mail. The first irreversible
+// attempt spends the delivery even if all it established was uncertainty.
+const AVAILABLE: &str = "d.execution='live' AND d.recipient_kind='session'
+    AND NOT EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery=d.id
+                    AND e.outcome NOT IN ('used','routed'))";
+const QUEUED: &str = "d.channel='resume' AND d.event='message'
+    AND EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery=d.id
+                AND e.outcome='routed' AND e.channel='resume')
+    AND NOT EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery=d.id
+                AND e.outcome='routed' AND e.channel='hook')";
+const MAIL: &str = "d.event IN ('message','notice') AND
+    (d.channel='hook' OR (d.channel='resume' AND EXISTS (
+        SELECT 1 FROM authored.delivery_event e WHERE e.delivery=d.id
+        AND e.outcome='routed' AND e.channel='hook')))";
+
+/// Read only IDs for settlement. The writer rechecks eligibility under
+/// its write lock and never closes a newer admission.
+pub(crate) fn pending(
+    conn: &rusqlite::Connection,
+    resumes: bool,
+    sessions: Option<&[polylogue_model::SessionId]>,
+) -> Result<Vec<(String, String)>> {
+    let route = if resumes { QUEUED } else { MAIL };
+    let scope = if sessions.is_some() {
+        "d.recipient_id IN (SELECT value FROM json_each(?1))"
+    } else {
+        "d.recipient_id IS NOT NULL AND ?1 IS NULL"
+    };
+    let names = sessions
+        .map(|ids| serde_json::to_string(&ids.iter().map(ToString::to_string).collect::<Vec<_>>()))
+        .transpose()?;
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT d.recipient_id,d.id FROM authored.delivery d WHERE {AVAILABLE} AND {route}
+         AND {scope} ORDER BY d.recipient_id,d.at,d.id"
+    ))?;
+    Ok(stmt
+        .query_map([names], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+impl MailRequest {
+    pub(crate) fn select(&self, conn: &rusqlite::Connection) -> Result<Taken> {
+        let session = self.session.to_string();
+        let mut taken = Taken::default();
+        match &self.action {
+            Mailbox::Standing { tool, input } => {
+                let mut stmt = conn.prepare_cached(&format!(
+                    "SELECT d.id,d.control FROM authored.delivery d WHERE d.recipient_id=?1
+                     AND d.event='control' AND d.channel='hook' AND {AVAILABLE} ORDER BY d.at,d.id"
+                ))?;
+                let mut rows = stmt.query([&session])?;
+                while let Some(row) = rows.next()? {
+                    if let polylogue_model::delivery::Control::Answer {
+                        standing: true,
+                        approve,
+                        text,
+                        tool: Some(asked),
+                        input: value,
+                        ..
+                    } = serde_json::from_str(&row.get::<_, String>(1)?)?
+                        && asked == *tool
+                        && value == *input
+                    {
+                        let id: String = row.get(0)?;
+                        taken.changed.push(id.clone());
+                        taken.permission = Some((id, approve, text));
+                        break;
+                    }
+                }
+            }
+            Mailbox::Mail { .. } | Mailbox::Close { .. } => {
+                let expected = match &self.action {
+                    Mailbox::Close { expected, .. } => {
+                        Some(expected.iter().collect::<std::collections::BTreeSet<_>>())
+                    }
+                    _ => None,
+                };
+                let body = if expected.is_some() { "NULL" } else { "d.body" };
+                let mut stmt = conn.prepare_cached(&format!(
+                    "SELECT d.id,{body} FROM authored.delivery d WHERE d.recipient_id=?1 AND {AVAILABLE}
+                     AND {MAIL} ORDER BY d.at,d.id"
+                ))?;
+                let mut rows = stmt.query([&session])?;
+                while let Some(row) = rows.next()? {
+                    let id: String = row.get(0)?;
+                    if let Some(expected) = &expected {
+                        if !expected.contains(&id) {
+                            taken.still_pending = true;
+                            continue;
+                        }
+                    } else {
+                        taken.mail.push((
+                            id.clone(),
+                            crate::encoding::unpack_text(&row.get::<_, Vec<u8>>(1)?)?,
+                        ));
+                    }
+                    taken.changed.push(id);
+                }
+            }
+            Mailbox::BeginInbox { id, .. }
+            | Mailbox::BeginResume { id }
+            | Mailbox::Transfer { id } => {
+                let route = if matches!(self.action, Mailbox::BeginInbox { .. }) {
+                    "d.channel='inbox' AND d.event='message'"
+                } else {
+                    QUEUED
+                };
+                if !conn
+                    .prepare_cached(&format!(
+                        "SELECT 1 FROM authored.delivery d WHERE d.recipient_id=?1 AND d.id=?2
+                     AND {AVAILABLE} AND {route}"
+                    ))?
+                    .exists([&session, id])?
+                {
+                    return Err(StoreError::Conflict(id.clone()));
+                }
+                taken.changed.push(id.clone());
+            }
+        }
+        Ok(taken)
+    }
+
+    pub(crate) fn facts(&self) -> Vec<polylogue_model::authored::DeliveryFacts> {
+        use polylogue_model::{DeliveryOutcome, authored::DeliveryFacts, live::channel::Channel};
+        let (channel, detail, anchor) = match &self.action {
+            Mailbox::Close { reason, .. } => {
+                return vec![DeliveryFacts::not_sent(reason.clone(), None)];
+            }
+            Mailbox::Transfer { .. } => {
+                return vec![DeliveryFacts::new(
+                    DeliveryOutcome::Routed,
+                    Some(Channel::Hook),
+                    "unstarted resume transferred to the session hook",
+                )];
+            }
+            Mailbox::BeginResume { .. } => (Channel::Resume, "resume launch claimed", None),
+            Mailbox::BeginInbox { anchor, .. } => (
+                Channel::Inbox,
+                "inbox submission claimed, with no acknowledgement",
+                anchor.as_ref(),
+            ),
+            Mailbox::Mail { anchor } => (
+                Channel::Hook,
+                "claimed by the session's hook; its receipt has not arrived",
+                anchor.as_ref(),
+            ),
+            Mailbox::Standing { .. } => (
+                Channel::Hook,
+                "permission claimed by the session's hook",
+                None,
+            ),
+        };
+        let mut events = vec![DeliveryFacts::new(
+            DeliveryOutcome::Unknown,
+            Some(channel),
+            detail,
+        )];
+        if let Some(anchor) = anchor {
+            events.push(DeliveryFacts::new(
+                DeliveryOutcome::Tracking,
+                Some(channel),
+                anchor,
+            ));
+        }
+        events
+    }
 }
 
 /// These deliveries already carry their complete body. They need no authored
@@ -190,7 +395,7 @@ pub(crate) fn prepare_delivery(
     })
 }
 
-/// Applies one request in `tx`, which the writer commits. `seq` is the
+/// Applies one new request in `tx`, which the writer commits. `seq` is the
 /// authored.db commit number of this transaction; `original` is the
 /// preparation connection (the index with inputs.db, authored.db and
 /// queries.db attached read-only) the request's references resolve against.
@@ -201,11 +406,6 @@ pub(crate) fn apply_resolving(
     seq: i64,
     preparation: Preparation<'_>,
 ) -> Result<WriteResult> {
-    if let Some(known) = crate::authored_records::known_request(tx, r)? {
-        let mut outcome = known.outcome.clone();
-        outcome.repeat = true;
-        return WriteResult::recorded(&known, outcome);
-    }
     let advancing_seen = if let UserWrite::MarkSeen { marks } = &r.write {
         let marks = crate::annotations::seen::advancing(
             tx,
@@ -238,18 +438,6 @@ pub(crate) fn apply_resolving(
             already: Vec::new(),
         });
     }
-    let hash = crate::authored_records::request_hash(r)?;
-    tx.execute(
-        "INSERT INTO authored.request(id, content_hash, created_at, request, commit_number)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![
-            r.id,
-            &hash[..],
-            r.at.unix_ms(),
-            crate::encoding::pack_text(&serde_json::to_string(r)?)?,
-            seq
-        ],
-    )?;
     let at = r.at.unix_ms();
     let mode = polylogue_model::settings::SettingMode::Standalone;
     let hash = |reference: &polylogue_model::Reference| match reference {
@@ -273,14 +461,26 @@ pub(crate) fn apply_resolving(
     let quote = |reference: &polylogue_model::Reference| {
         crate::reference::link_quote(original, tx, reference)
     };
-    let mut saved = crate::annotations::SavedPreparation::new(original, tx, r, preparation);
-    let mut resolve_saved = |input: crate::annotations::SavedInput<'_>| saved.resolve(input);
+    let reused_page = preparation.reused_page;
+    let mut effect = AuthoredEffect::default();
+    let mut saved = preparation.saved;
+    let mut resolve_saved = |input: crate::annotations::SavedInput<'_>| {
+        saved
+            .as_mut()
+            .ok_or_else(|| StoreError::ReferenceUnavailable {
+                reference: format!("request:{}", r.id),
+                reason: "trusted saved-query preparation context is missing".into(),
+            })?
+            .resolve(input)
+    };
     let context = crate::annotations::WriteContext {
         request: r,
         counter: seq,
         hash: &hash,
         quote: &quote,
         mode,
+        facts: &mut effect.annotations,
+        reused_page,
     };
     let mut save_outcomes = None;
     let outcome = match &r.write {
@@ -310,7 +510,9 @@ pub(crate) fn apply_resolving(
         }
 
         UserWrite::Save(selected) => {
-            save_outcomes = Some(save::apply(tx, selected, context, &mut resolve_saved)?);
+            let (report, kept) = save::apply(tx, selected, context, &mut resolve_saved)?;
+            save_outcomes = Some(report);
+            effect.saved_rows.push(kept);
             Ok(UserOutcome {
                 id: r.id.clone(),
                 repeat: false,
@@ -451,31 +653,14 @@ pub(crate) fn apply_resolving(
             })
         }
         UserWrite::ChatClaim { by } => Ok(UserOutcome {
-            id: crate::chat_actions::claim(tx, by, at, seq, &r.id)?,
+            id: crate::chat_actions::claim(tx, by, seq, r)?,
             repeat: false,
         }),
-        UserWrite::ChatReport {
-            action,
-            by,
-            outcome,
-            phase,
-            detail,
-            receipt,
-        } => {
-            crate::chat_actions::report(
-                tx,
-                crate::chat_actions::ChatEventReport {
-                    id: action,
-                    by: Some(by),
-                    kind: outcome,
-                    phase,
-                    detail: detail.as_deref(),
-                    receipt: receipt.as_ref(),
-                    at,
-                    seq,
-                    request: &r.id,
-                },
-            )?;
+        UserWrite::HistoricalChatReport { .. } => {
+            return Err(StoreError::ChatAction("unknown_report"));
+        }
+        UserWrite::ChatUpdate { action, .. } => {
+            crate::chat_actions::report(tx, r, seq, preparation.submission)?;
             Ok(UserOutcome {
                 id: action.clone(),
                 repeat: false,
@@ -562,40 +747,33 @@ pub(crate) fn apply_resolving(
             crate::annotations::write_preparing(tx, &[statement], context, &mut resolve_saved)
         }
     }?;
-    let effect = if matches!(r.write, UserWrite::ResolveLine { .. })
-        || matches!(&r.write,UserWrite::AssertQuery {resolved,..} if resolved.is_empty())
-    {
-        polylogue_model::authored::AuthoredEffect::default()
-    } else {
-        crate::authored_records::capture(tx, r, seq)?
-    };
-    let accepted = save_outcomes.as_ref().map(|outcomes| {
-        let mut accepted = r.clone();
-        if let UserWrite::Save(save) = &mut accepted.write {
-            save.outcomes = Some(outcomes.clone());
-        }
-        accepted
-    });
-    let accepted = accepted.as_ref().unwrap_or(r);
-    tx.execute(
-        "UPDATE authored.request SET outcome=?2,effect=?3,request=?4 WHERE id=?1",
-        params![
-            r.id,
-            crate::authored_records::pack(&outcome)?,
-            crate::authored_records::pack(&effect)?,
-            crate::authored_records::pack(accepted)?,
-        ],
-    )?;
-    Ok(WriteResult {
+    // Portable receipts have always ordered the facts by ID. Per-part
+    // outcomes above use placement order, including skipped positions.
+    effect.annotations.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    if !matches!(
+        r.write,
+        UserWrite::ResolveLine { .. }
+            | UserWrite::Assert { .. }
+            | UserWrite::AssertQuery { .. }
+            | UserWrite::Save(_)
+            | UserWrite::ReviseAnnotations { .. }
+            | UserWrite::WithdrawAnnotations { .. }
+            | UserWrite::SetSetting { .. }
+            | UserWrite::MarkSeen { .. }
+    ) {
+        effect = crate::authored_records::capture(tx, r, seq)?;
+    }
+    let mut accepted = r.clone();
+    if let UserWrite::Save(save) = &mut accepted.write {
+        save.outcomes = save_outcomes;
+    }
+    let prepared = PreparedRequest {
+        request: accepted,
         outcome,
-        save: save_outcomes,
-        already: WriteResult::already(accepted, &effect),
-        written: if matches!(r.write, UserWrite::MarkSeen { .. }) {
-            Vec::new()
-        } else {
-            WriteResult::references(&effect)
-        },
-    })
+        effect,
+    };
+    crate::authored_records::insert_request(tx, &prepared, seq)?;
+    WriteResult::recorded(&prepared, prepared.outcome.clone())
 }
 
 #[cfg(test)]

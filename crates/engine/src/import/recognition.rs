@@ -37,7 +37,7 @@ pub(super) fn declared(
     file.rewind()?;
     let bytes = read_head(&mut *file)?;
     rewind_past_byte_order_mark(file)?;
-    if polylogue_sources::polylogue_bundle::manifest(&mut *file).is_ok() {
+    if polylogue_sources::polylogue_bundle::manifest(&mut *file).is_some() {
         file.rewind()?;
         return Ok(polylogue_sources::origin::by_name(
             polylogue_sources::polylogue_bundle::ORIGIN,

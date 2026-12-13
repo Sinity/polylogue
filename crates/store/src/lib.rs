@@ -99,17 +99,14 @@ pub mod writer;
 pub use archive::{Archive, ArchiveLock};
 pub use blobs::{Change, Chunk, FileFacts, NewBlob};
 pub use context::{
-    DeliveryRow, Neighbour, OpenItems, Passage, PendingAct, Prompt, SessionSummary, StandingAnswer,
-    StartedSession,
+    DeliveryRow, Neighbour, OpenItems, Passage, Prompt, SessionSummary, StartedSession,
 };
 pub use read::{
-    CaptureFault, CaptureFaultCategory, CapturedSession, ChainCensus, ConnectionClass, KnownInput,
-    LatestChain, OrderKey, Page, ParserContract, PendingChain, ReadPool, Reader, SqlValue, Status,
-    scope::ReadScopeToken,
+    CaptureFault, CaptureFaultCategory, CapturedSession, ChainCensus, ConnectionClass,
+    ImportedInput, KnownInput, LatestChain, OrderKey, Page, ParserContract, PendingChain, ReadPool,
+    Reader, SqlValue, Status, scope::ReadScopeToken,
 };
-pub use sessions_by_directory::{
-    NearbySession, OpenBead, ScopeChanges, ScopeSession, ScopedLiveSession, SessionsByDirectory,
-};
+pub use sessions_by_directory::{NearbySession, OpenBead, ScopeSession, ScopedLiveSession};
 pub use writer::{
     ArchiveWriteWork, Batch, ContainerDirectory, DatabaseLog, ImportMember, InContainer, InFlight,
     InputKey, Observation, ParsePart, WriteReport, Writer, WriterSender,
@@ -246,18 +243,6 @@ pub enum StoreError {
     /// A state no request can cause: a broken invariant in Polylogue.
     #[error("{0}; this is a Polylogue bug; report it with the request ID")]
     Internal(String),
-    /// A batch's bytes were stored and its parsed rows refused, for a cause
-    /// that writing them again would meet again: the bytes are in
-    /// `stored`'s chain, the parse of them is not. `cause` is the
-    /// refusal's own: only a `Content` one (the parser's reading of these
-    /// bytes) stands as the chain's failure; a stale or inconsistent step
-    /// (`Request`, `Bug`) leaves the chain pending.
-    #[error("{reason}")]
-    RowsRefused {
-        stored: staging::StoredInput,
-        reason: String,
-        cause: polylogue_model::Cause,
-    },
     /// A value in the archive that this build cannot read back: corrupt or
     /// unrecognized stored data, never the caller's request.
     #[error("{}", stored_value_text(*.column, .reason))]
@@ -391,7 +376,6 @@ impl StoreError {
             Self::Invalid(_) => Code::BadRequest,
             Self::Refused(reason) => reason.code(),
             Self::Internal(_) => Code::Internal,
-            Self::RowsRefused { .. } => Code::Import,
             Self::StoredValue { .. } => Code::Store,
             Self::Query(error) => error.kind(),
             Self::ReferenceUnavailable { .. } => Code::NotYetAvailable,
@@ -440,7 +424,6 @@ impl polylogue_model::HasCause for StoreError {
             Self::Invalid(_) => Cause::Request,
             Self::Refused(_) => Cause::Request,
             Self::Internal(_) => Cause::Bug,
-            Self::RowsRefused { cause, .. } => *cause,
             Self::StoredValue { .. } => Cause::StoredData,
             Self::Query(_) => Cause::Request,
             Self::ReferenceUnavailable { .. } => Cause::Transient,
@@ -484,13 +467,17 @@ fn bundle_code(issue: &polylogue_model::bundle::BundleError) -> polylogue_model:
         | BundleError::TextFragment(_)
         | BundleError::WrongFormat(_)
         | BundleError::UnsupportedVersion { .. }
-        | BundleError::InvalidQuery
+        | BundleError::InvalidFixedSelection
+        | BundleError::SelectionIdentityMismatch
+        | BundleError::SelectionEncoding(_)
         | BundleError::InvalidPosition
         | BundleError::BlobFlagMismatch
         | BundleError::ReadOptions(_)
         | BundleError::InvalidPath
         | BundleError::ReferenceMismatch
         | BundleError::InvalidLink(_)
+        | BundleError::InvalidCopy
+        | BundleError::InvalidMessagePlacement
         | BundleError::InvalidBlockSelection
         | BundleError::InvalidInjectionEvidence
         | BundleError::InvalidAttachmentBinding

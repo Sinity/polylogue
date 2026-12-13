@@ -79,7 +79,7 @@ pub fn referenced_saved_names(query: &Query) -> Vec<String> {
             }
             Ok(())
         },
-        &mut |condition| {
+        &mut |condition, _| {
             if let ConditionKind::Saved { name, .. } = &condition.kind {
                 names.borrow_mut().insert(name.clone());
             }
@@ -108,7 +108,7 @@ pub fn referenced_saved_results(query: &Query) -> Vec<String> {
             }
             Ok(())
         },
-        &mut |_| Ok(()),
+        &mut |_, _| Ok(()),
     )
     .expect("collecting typed saved result references is infallible");
     ids.into_inner().into_iter().collect()
@@ -147,7 +147,7 @@ fn sources(query: &Query) -> Result<Vec<(Source, OutputSource)>, QueryError> {
             sources.push((query.source.clone(), key));
             Ok(())
         },
-        &mut |_| Ok(()),
+        &mut |_, _| Ok(()),
     )?;
     Ok(sources)
 }
@@ -222,7 +222,7 @@ fn edges(query: &Query, catalog: &Catalog) -> Result<Vec<QueryEdge>, QueryError>
             }
             Ok(())
         },
-        &mut |condition| {
+        &mut |condition, _| {
             match &condition.kind {
                 ConditionKind::Saved { name, .. } => output.borrow_mut().push(QueryEdge::Saved {
                     query: parse_id(name)?,
@@ -291,7 +291,7 @@ pub(super) fn from_plan(plan: &Plan) -> Result<QueryObject, QueryError> {
             let query_id = inline_identity(query, catalog)?;
             add_inline_definition(query, query_id, catalog, &mut saved_definitions)
         },
-        &mut |_| Ok(()),
+        &mut |_, _| Ok(()),
     )?;
     saved_definitions.sort_by_key(|node| node.query_id.to_string());
     saved_definitions.dedup_by_key(|node| node.query_id);
@@ -689,7 +689,7 @@ pub fn rerun_binding(
                 }
                 add_inline_definition(query, query_id, &catalog, &mut definitions)
             },
-            &mut |_| Ok(()),
+            &mut |_, _| Ok(()),
         )?;
     }
     let edges = edges(&binding.bound_ast, &catalog)?;
@@ -738,12 +738,26 @@ pub fn rerun(object: &QueryObject) -> Result<Plan, QueryError> {
     let mut query = object.query.clone();
     diagnostics::clear_spans(&mut query);
     query_language::format::canonicalize(&mut query, &catalog).map_err(language)?;
-    let original = crate::reads::bind(&query, &catalog).map_err(language)?;
+    let mut splices_saved_source = false;
+    walk(
+        &mut query,
+        &mut |query| {
+            splices_saved_source |= matches!(query.source, Source::Saved { .. });
+            Ok(())
+        },
+        &mut |_, _| Ok(()),
+    )?;
+    let original = Arc::new(crate::reads::bind(&query, &catalog).map_err(language)?);
     let text = crate::reads::render_bound(&original, &catalog).map_err(language)?;
     let bindings = rerun_bindings(object, &catalog, false)?;
     let mut diagnostics = Diagnostics::new(&text);
-    let expanded = expand_bound(original.query(), &catalog, &bindings, &mut diagnostics)?;
-    let expanded_text = crate::reads::render_bound(&expanded, &catalog).map_err(language)?;
+    let (expanded, expanded_text) = if splices_saved_source {
+        let expanded = expand_bound(original.query(), &catalog, &bindings, &mut diagnostics)?;
+        let presentation = crate::reads::render_bound(&expanded, &catalog).map_err(language)?;
+        (Arc::new(expanded), presentation)
+    } else {
+        (original.clone(), text.clone())
+    };
     Ok(Plan {
         saved_object: Some(object.clone()),
         original,

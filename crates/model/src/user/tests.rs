@@ -203,3 +203,18 @@ fn later_claim_keeps_the_first_sender() {
         Some("tab-a")
     );
 }
+
+#[test]
+fn chat_update_is_a_typed_decision_and_keeps_accepted_history_intact() {
+    for invalid in [
+        serde_json::json!({"outcome":"renew","phase":"sending"}),
+        serde_json::json!({"outcome":"submitted","conversation":"conversation","turn":"turn"}),
+        serde_json::json!({"outcome":"begin_submit","binding":{"tab":4,"document":"doc"}}),
+        serde_json::json!({"outcome":"failed_before_transfer","reason":"submitted","detail":""}),
+    ] {
+        assert!(serde_json::from_value::<ChatUpdate>(invalid).is_err());
+    }
+    let original = serde_json::json!({"write":"chat_report","action":"a","by":"profile","outcome":"progress","phase":"sending"});
+    let accepted = serde_json::from_value::<UserWrite>(original.clone()).unwrap();
+    assert_eq!(serde_json::to_value(accepted.intent()).unwrap(), original);
+}

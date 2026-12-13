@@ -275,24 +275,21 @@ fn write(
     range: std::ops::Range<usize>,
     stored: &mut Vec<(usize, u64)>,
 ) {
-    let start = w.offset();
-    let at: Vec<(usize, u64)> = range
-        .clone()
-        .map(|i| (i, start + (i - range.start) as u64))
-        .collect();
-    w.write_output(
-        INPUT,
-        "claude-code",
-        PATH,
-        output(records, &at),
-        range.len() as u64,
-    );
-    stored.extend(at);
+    w.append_output(INPUT, "claude-code", PATH, range.len() as u64, |start| {
+        let at: Vec<_> = range
+            .enumerate()
+            .map(|(n, i)| (i, start + n as u64))
+            .collect();
+        let part = output(records, &at);
+        stored.extend(at);
+        part
+    });
 }
 
 /// Parses the stored input again, whole, into the same records.
 fn reparse(w: &WriterArchive, records: &[Record], stored: &[(usize, u64)]) {
-    let length = w.offset();
+    let head = w.head(INPUT).unwrap();
+    let length = head.stored;
     let mut counts = RecordCounts {
         records: records.len() as u64,
         ..RecordCounts::default()
@@ -303,7 +300,7 @@ fn reparse(w: &WriterArchive, records: &[Record], stored: &[(usize, u64)]) {
     let mut step = ParsePart::new(output(records, stored), counts, 0..length, true);
     step.parse_version = "synthetic=1".into();
     let mut replacement = Replacement::new().unwrap();
-    replacement.push(&mut step).unwrap();
+    replacement.push(step).unwrap();
     w.writer
         .replace_chain(
             InputKey {
@@ -311,7 +308,7 @@ fn reparse(w: &WriterArchive, records: &[Record], stored: &[(usize, u64)]) {
                 format: "claude-code".into(),
                 route: polylogue_model::Route::Live,
             },
-            1,
+            head.chain,
             length,
             replacement,
         )
@@ -328,7 +325,7 @@ fn summaries(w: &WriterArchive) -> Json {
             "SELECT id, title, prompt_title, kind, started_at, last_active_at, message_count,
                     human_prompt_count, human_command_count, word_count, human_word_count,
                     model_word_count, thinking_count, compaction_count, tool_call_count,
-                    error_count, live_facts, live_last_at, has_transcript
+                    error_count, tool_error_counts, live_facts, live_last_at, has_transcript
              FROM session ORDER BY id",
         ),
         (
@@ -348,13 +345,7 @@ fn summaries(w: &WriterArchive) -> Json {
         (
             "values",
             "SELECT s.id, field, value, count FROM session_field_count v JOIN session s ON s.pk = v.session_pk
-             WHERE count > 0 ORDER BY s.id, field, value",
-        ),
-        (
-            "first_prompt",
-            "SELECT s.id, m.id AS message FROM session_first_prompt f
-             JOIN session s ON s.pk = f.session_pk LEFT JOIN message m ON m.pk = f.message_pk
-             ORDER BY s.id",
+             ORDER BY s.id, field, value",
         ),
         (
             "calls",

@@ -68,6 +68,7 @@ pub(crate) fn line<T: Debug>(answer: Answer<T>) -> T {
 #[track_caller]
 pub(crate) fn step(answer: Answer<serde_json::Value>) -> crate::protocol::line::StepAnswer {
     use crate::protocol::line::{LineAnswer, StepOutcome};
+    assert!(!answer.is_error(), "expected a successful step: {answer:?}");
     let line: LineAnswer = serde_json::from_value(
         answer
             .value()
@@ -111,16 +112,18 @@ pub(crate) fn read(answer: Answer<serde_json::Value>) -> polylogue_model::read::
 #[track_caller]
 pub(crate) fn refusal(answer: Answer<serde_json::Value>) -> command_surface::Failure {
     use crate::protocol::line::{LineAnswer, StepOutcome};
-    if let command_surface::Outcome::Error(error) = &answer.outcome {
-        return error.clone();
+    if let Some(value) = answer.value() {
+        let LineAnswer::Steps(steps) = serde_json::from_value(value.clone()).unwrap() else {
+            panic!("expected refused steps: {answer:?}")
+        };
+        assert_eq!(steps.steps.len(), 1, "{answer:?}");
+        assert!(
+            matches!(steps.steps[0].outcome, StepOutcome::Failed { .. }),
+            "{answer:?}"
+        );
     }
-    let line: LineAnswer = serde_json::from_value(answer.value().unwrap().clone()).unwrap();
-    let LineAnswer::Steps(mut steps) = line else {
-        panic!("expected refused steps: {answer:?}")
-    };
-    assert_eq!(steps.steps.len(), 1, "{answer:?}");
-    match steps.steps.remove(0).outcome {
-        StepOutcome::Failed { error } => error,
-        other => panic!("expected a refused read: {other:?}"),
-    }
+    answer
+        .failure()
+        .unwrap_or_else(|| panic!("expected refusal: {answer:?}"))
+        .clone()
 }

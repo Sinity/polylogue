@@ -31,7 +31,7 @@ use polylogue_model::JsonExt as _;
 use polylogue_model::SessionId;
 use polylogue_sources::Support;
 use polylogue_sources::origin::by_name;
-use polylogue_store::Archive;
+use polylogue_store::paths::HomePaths;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -319,15 +319,60 @@ impl HookNoAnswer {
     }
 }
 
+/// The hook keeps the actual cutoff and sends the matching allowance to the daemon.
+#[derive(Clone, Copy)]
+struct HookDeadline {
+    until: Instant,
+    allowance: Duration,
+}
+
+impl HookDeadline {
+    fn before(until: Instant) -> Self {
+        Self {
+            until,
+            allowance: until.saturating_duration_since(Instant::now()),
+        }
+    }
+
+    fn capped(until: Instant, cap: Duration) -> Self {
+        let now = Instant::now();
+        let until = until.min(now + cap);
+        Self {
+            until,
+            allowance: until.saturating_duration_since(now),
+        }
+    }
+
+    fn after(allowance: Duration) -> Self {
+        Self {
+            until: Instant::now() + allowance,
+            allowance,
+        }
+    }
+
+    fn request(
+        self,
+        operation: &str,
+        arguments: Value,
+        request_id: String,
+    ) -> command_surface::RunnableRequest {
+        let mut request = command_surface::RunnableRequest::new(operation, arguments, request_id);
+        request.deadline = command_surface::Deadline::Milliseconds(
+            u64::try_from(self.allowance.as_millis()).unwrap_or(u64::MAX),
+        );
+        request
+    }
+}
+
 /// One exchange with the daemon on `socket`, its budget covering all of it.
 /// An answer that carries a failure is that failure.
-pub(crate) fn exchange(
+fn exchange(
     socket: &Path,
     request: &command_surface::RunnableRequest,
-    budget: Duration,
+    deadline: HookDeadline,
 ) -> Result<Value, HookNoAnswer> {
-    let answer = crate::client::call_with_budget(socket, request, budget)
-        .map_err(|error| HookNoAnswer::of(error, budget))?;
+    let answer = crate::client::call_before(socket, request, deadline.until)
+        .map_err(|error| HookNoAnswer::of(error, deadline.allowance))?;
     crate::protocol::into_value(answer).map_err(|failure| {
         if failure.code.as_deref() == Some(polylogue_model::Code::NotRunning.as_str()) {
             HookNoAnswer::NotRunning(failure)
@@ -343,16 +388,13 @@ fn ask_daemon(
     operation: &str,
     arguments: Value,
     request_id: String,
-    budget: Duration,
+    deadline: HookDeadline,
 ) -> Result<Value, HookNoAnswer> {
-    let mut request = command_surface::RunnableRequest::new(operation, arguments, request_id);
-    request.deadline = command_surface::Deadline::Milliseconds(
-        u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
-    );
+    let request = deadline.request(operation, arguments, request_id);
     exchange(
         &startup.config.paths.socket(&startup.config.archive),
         &request,
-        budget,
+        deadline,
     )
 }
 
@@ -617,28 +659,17 @@ fn ask_for_context(
     arguments: Value,
     request_id: String,
     budget_tokens: Option<u32>,
-    allowance: Duration,
+    deadline: HookDeadline,
 ) -> Result<Value, HookNoAnswer> {
-    let request = command_surface::Request {
-        operation: operation.into(),
-        arguments,
-        request_id,
-        deadline: command_surface::Deadline::Milliseconds(
-            u64::try_from(allowance.as_millis()).unwrap_or(u64::MAX),
-        ),
-        budget_tokens: budget_tokens.map_or(
-            command_surface::TokenBudget::Default,
-            command_surface::TokenBudget::Tokens,
-        ),
-        cursor: None,
-        fresh: false,
-        format: Default::default(),
-    };
-    let archive = Archive::at(&startup.config.archive);
+    let mut request = deadline.request(operation, arguments, request_id);
+    if let Some(tokens) = budget_tokens {
+        request.budget_tokens = command_surface::TokenBudget::Tokens(tokens);
+    }
+    let archive = HomePaths::of(&startup.config.archive);
     let socket = startup.config.paths.socket(&startup.config.archive);
-    exchange(&socket, &request, allowance).map_err(|cause| {
-        if matches!(cause, HookNoAnswer::NotRunning(_)) && !archive.paths.archive_json().is_file() {
-            HookNoAnswer::ArchiveUnavailable(archive.root.clone())
+    exchange(&socket, &request, deadline).map_err(|cause| {
+        if matches!(cause, HookNoAnswer::NotRunning(_)) && !archive.archive_json().is_file() {
+            HookNoAnswer::ArchiveUnavailable(archive.home().to_path_buf())
         } else {
             cause
         }
@@ -654,8 +685,8 @@ fn advisory(
     session: &SessionId,
     until: Instant,
 ) -> Option<Context> {
-    let remaining = until.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
+    let deadline = HookDeadline::capped(until, crate::advisory::BUDGET);
+    if deadline.allowance.is_zero() {
         return None;
     }
     let request_id = match request_id(startup.client.clock.now()) {
@@ -671,7 +702,7 @@ fn advisory(
         json!({"prompt": prompt, "cwd": cwd, "session": session}),
         request_id,
         None,
-        remaining.min(crate::advisory::BUDGET),
+        deadline,
     )
     .and_then(|data| {
         serde_json::from_value::<crate::brief::BriefReply>(data)
@@ -743,8 +774,8 @@ fn context(
             "steps": [{"verb": "brief", "mentions": sessions, "for": for_session}],
         }),
     };
-    let remaining = until.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
+    let deadline = HookDeadline::before(until);
+    if deadline.allowance.is_zero() {
         unavailable("timeout", TIMEOUT_NOTICE.into());
         return Some(Context::timed_out());
     }
@@ -754,7 +785,7 @@ fn context(
         arguments,
         request_id.clone(),
         budget_tokens,
-        remaining,
+        deadline,
     )
     .and_then(brief_of);
     let answer = match answer {
@@ -810,6 +841,7 @@ fn brief_of(data: Value) -> Result<crate::brief::BriefReply, HookNoAnswer> {
 /// its record for context prepared for this hook, which is recorded only
 /// now.
 fn delivered(startup: &Startup, receipt: &Receipt, budget: Duration) {
+    let deadline = HookDeadline::after(budget);
     let accepted = request_id(startup.client.clock.now())
         .map_err(HookNoAnswer::Exchange)
         .and_then(|request_id| {
@@ -827,7 +859,7 @@ fn delivered(startup: &Startup, receipt: &Receipt, budget: Duration) {
                 "internal delivery-event",
                 arguments,
                 request_id,
-                budget,
+                deadline,
             )
         });
     if let Err(cause) = accepted {
@@ -1068,12 +1100,25 @@ fn run_event(
         && event == "PermissionRequest"
         && let Some(asking) = event_session(EventUse::StandingAnswer, harness, &payload, startup)
     {
-        permission(startup, &asking, &payload, until);
+        permission(startup, &asking, &payload, &invocation, until);
         return ExitCode::SUCCESS;
     }
     let addressee = event_session(EventUse::Context, harness, &payload, startup);
-    if let Some(addressee) = &addressee {
-        in_conversation(startup, addressee);
+    let dir = crate::mailbox::dir(&startup.config.paths, &startup.config.archive);
+    if harness == Harness::ClaudeCode
+        && let Some(session) = &addressee
+        && crate::mailbox::raised(&crate::mailbox::observing(&dir), session)
+        && Instant::now() < until
+    {
+        // This hook cannot infer inclusion from its own output. Wait for
+        // the daemon to publish any new independent transcript evidence.
+        let _ = ask_daemon(
+            startup,
+            "internal mail-claim",
+            json!({"session":session,"observe_only":true}),
+            polylogue_store::user_writes::new_request_id(),
+            HookDeadline::before(until),
+        );
     }
     if startup.hook.capture_only {
         return ExitCode::SUCCESS;
@@ -1087,22 +1132,19 @@ fn run_event(
         observed: &observed,
         startup,
     };
-    let transcript = addressee_transcript(harness, &payload);
-    let transcript_end = transcript
-        .as_deref()
-        .map(|path| std::fs::metadata(path).map_or(0, |m| m.len()));
-    // Messages and notices waiting in the mailbox: one `stat`, and a claim
-    // only when the flag is up. Never before a tool runs.
     let mail = addressee
         .as_ref()
         .filter(|_| accepts_mail(harness, event))
-        .filter(|s| {
-            crate::mailbox::raised(
-                &crate::mailbox::dir(&startup.config.paths, &startup.config.archive),
+        .filter(|s| crate::mailbox::raised(&dir, s))
+        .and_then(|s| {
+            claim(
+                startup,
                 s,
+                addressee_transcript(harness, &payload),
+                &invocation,
+                until,
             )
-        })
-        .and_then(|s| claim(startup, s, until));
+        });
     let responded = respond(harness, event, &payload, startup, until);
     let mut receipts: Vec<Receipt> = Vec::new();
     let mut texts: Vec<String> = Vec::new();
@@ -1138,26 +1180,6 @@ fn run_event(
         for receipt in &receipts {
             delivered(startup, receipt, DELIVERED_BUDGET);
         }
-        if let (Some((claimed, _)), Some(addressee), Some(transcript), Some(offset)) =
-            (&mail, &addressee, transcript, transcript_end)
-        {
-            let noted = crate::mailbox::update_handed_over(
-                &crate::mailbox::dir(&startup.config.paths, &startup.config.archive),
-                addressee,
-                true,
-                |mut entries| {
-                    entries.push(crate::mailbox::HandedOver {
-                        transcript,
-                        offset,
-                        deliveries: claimed.clone(),
-                    });
-                    (entries, ())
-                },
-            );
-            if let Err(error) = noted {
-                report("could not note the handed-over messages", &error);
-            }
-        }
     }
     ExitCode::SUCCESS
 }
@@ -1166,7 +1188,7 @@ fn run_event(
 /// `transcript_path` for the main conversation; for a subagent (`agent_id`),
 /// its own file beside it, `<session>/subagents/agent-<id>.jsonl`, or under
 /// a workflow's directory there once it appears
-/// ([`handed_over::located`]). Other harnesses name none.
+/// (resolved by the observer). Other harnesses name none.
 fn addressee_transcript(harness: Harness, payload: &Value) -> Option<PathBuf> {
     if harness != Harness::ClaudeCode {
         return None;
@@ -1179,12 +1201,11 @@ fn addressee_transcript(harness: Harness, payload: &Value) -> Option<PathBuf> {
     let Some(agent) = payload["agent_id"].as_str().filter(|id| !id.is_empty()) else {
         return Some(main);
     };
-    Some(handed_over::located(
-        &main
-            .with_extension("")
+    Some(
+        main.with_extension("")
             .join("subagents")
             .join(format!("agent-{agent}.jsonl")),
-    ))
+    )
 }
 
 /// Whether the harness process `process` has run Polylogue's hook: its
@@ -1192,48 +1213,6 @@ fn addressee_transcript(harness: Harness, payload: &Value) -> Option<PathBuf> {
 pub(crate) fn ran_in(spool: &Path, process: &polylogue_model::live::ProcessIdentity) -> bool {
     let key = spool::ProcessKey::from_identity(process.pid, Some(process));
     std::fs::metadata(spool::path(spool, &key)).is_ok_and(|meta| meta.len() > 0)
-}
-
-/// Records `in_conversation` for each delivery this session's hook handed
-/// over that its own transcript now shows ([`handed_over::settle`]).
-fn in_conversation(startup: &Startup, session: &SessionId) {
-    let dir = crate::mailbox::dir(&startup.config.paths, &startup.config.archive);
-    let settled = crate::mailbox::update_handed_over(&dir, session, false, |entries| {
-        let settled = handed_over::settle(entries, handed_over::transcript_after, |id| {
-            receipt(
-                startup,
-                id,
-                DeliveryOutcome::InConversation,
-                "in the recipient's transcript",
-            )
-        });
-        (settled.kept, ())
-    });
-    if let Err(error) = settled {
-        report("could not read the handed-over messages", &error);
-    }
-}
-
-/// Hands the daemon one outcome of a delivery; `true` once it took it.
-fn receipt(startup: &Startup, delivery: &str, outcome: DeliveryOutcome, detail: &str) -> bool {
-    let sent = request_id(startup.client.clock.now())
-        .map_err(HookNoAnswer::Exchange)
-        .and_then(|request_id| {
-            ask_daemon(
-                startup,
-                "internal delivery-event",
-                json!({ "delivery": delivery, "outcome": outcome, "detail": detail }),
-                request_id,
-                DELIVERED_BUDGET,
-            )
-        });
-    if let Err(cause) = &sent {
-        report(
-            &format!("could not hand delivery outcome {delivery} to the daemon"),
-            cause,
-        );
-    }
-    sent.is_ok()
 }
 
 /// The events at which a harness accepts context between steps: after a
@@ -1245,14 +1224,23 @@ fn accepts_mail(harness: Harness, event: &str) -> bool {
 
 /// Takes the session's pending messages and notices from the daemon: their
 /// delivery IDs and their texts joined.
-fn claim(startup: &Startup, session: &SessionId, until: Instant) -> Option<(Vec<String>, String)> {
-    let remaining = until.checked_duration_since(Instant::now())?;
+fn claim(
+    startup: &Startup,
+    session: &SessionId,
+    transcript: Option<PathBuf>,
+    invocation: &str,
+    until: Instant,
+) -> Option<(Vec<String>, String)> {
+    let deadline = HookDeadline::before(until);
+    if deadline.allowance.is_zero() {
+        return None;
+    }
     let data = match ask_daemon(
         startup,
         "internal mail-claim",
-        json!({ "session": session }),
-        polylogue_store::user_writes::new_request_id(),
-        remaining,
+        json!({ "session": session, "transcript":transcript }),
+        invocation.to_owned(),
+        deadline,
     ) {
         Ok(data) => data,
         Err(cause) => {
@@ -1272,20 +1260,32 @@ fn claim(startup: &Startup, session: &SessionId, until: Instant) -> Option<(Vec<
 /// Claude Code's synchronous permission hook: a decision given ahead for
 /// the same tool and input is returned at once; with none, nothing is
 /// printed and the harness shows its own prompt.
-fn permission(startup: &Startup, session: &SessionId, payload: &Value, until: Instant) {
-    let Some(remaining) = until.checked_duration_since(Instant::now()) else {
+fn permission(
+    startup: &Startup,
+    session: &SessionId,
+    payload: &Value,
+    invocation: &str,
+    until: Instant,
+) {
+    let deadline = HookDeadline::before(until);
+    if deadline.allowance.is_zero() {
         return;
-    };
+    }
+    if payload.get("tool_input").is_none()
+        || payload["tool_name"].as_str().is_none_or(str::is_empty)
+    {
+        return;
+    }
     let data = match ask_daemon(
         startup,
         "internal permission",
         json!({
             "session": session,
-            "tool": payload["tool_name"].as_str().unwrap_or(""),
+            "tool": payload["tool_name"],
             "input": payload["tool_input"],
         }),
-        polylogue_store::user_writes::new_request_id(),
-        remaining,
+        invocation.to_owned(),
+        deadline,
     ) {
         Ok(data) => data,
         Err(cause) => {

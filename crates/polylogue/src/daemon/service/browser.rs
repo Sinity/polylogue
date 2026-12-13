@@ -14,7 +14,9 @@ use crate::protocol::browser as protocol;
 use base64::Engine as _;
 use command_surface::{Answer, TextStyle};
 use polylogue_model::authored::RunsHere;
-use polylogue_model::user::{ImportJobStatus, UserOutcome, UserWrite};
+use polylogue_model::user::{
+    ChatClaim as Claim, ChatUpdate, ImportJobStatus, UserOutcome, UserWrite,
+};
 use polylogue_model::{MessageId, Reference};
 use polylogue_reading::operation::Invocation;
 use polylogue_store::{Reader, StoreError, user_writes};
@@ -59,12 +61,17 @@ fn apply(
         request_id.map_or_else(user_writes::new_request_id, str::to_owned),
         write,
     );
+    let preparation = user_writes::PreparationContext::for_submission(
+        &d.state_dir.join(polylogue_sources::browser_capture::ORIGIN),
+        &request,
+    )
+    .map_err(|error| refused(&error))?;
     let result = writes
         .archive()
         .user(polylogue_store::writer::CheckedRequest {
             request,
             scope: None,
-            preparation: None,
+            preparation,
             parent: invocation.parent_lifetime(),
         });
     match result {
@@ -81,11 +88,28 @@ pub(super) fn chat_then_view(
     write: UserWrite,
     request_id: Option<&str>,
 ) -> Answer<protocol::ChatAnswer> {
+    let grant = match &write {
+        UserWrite::ChatClaim { by } => request_id.map(|generation| protocol::ChatGrant::Prepare {
+            claim: Claim {
+                by: by.clone(),
+                generation: generation.into(),
+            },
+        }),
+        UserWrite::ChatUpdate { claim, update, .. } => match update.as_ref() {
+            ChatUpdate::BeginSubmit { binding } => Some(protocol::ChatGrant::Submit {
+                claim: claim.clone(),
+                binding: binding.clone(),
+            }),
+            _ => None,
+        },
+        _ => None,
+    };
     let outcome = match apply(d, invocation, write, request_id) {
         Ok(Some(outcome)) => outcome,
         Ok(None) => {
             return Answer::ok(protocol::ChatAnswer::Current(protocol::ChatCurrent {
                 enabled: None,
+                grant: None,
                 action: None,
             }));
         }
@@ -100,6 +124,7 @@ pub(super) fn chat_then_view(
             Ok(action) => {
                 let answer = Answer::ok(protocol::ChatAnswer::Current(protocol::ChatCurrent {
                     enabled: None,
+                    grant: if outcome.repeat { None } else { grant },
                     action: Some(Box::new(action)),
                 }));
                 if outcome.repeat && request_id.is_some() {
@@ -122,11 +147,16 @@ fn import_job_then_view(
     invocation: &Invocation,
     write: UserWrite,
 ) -> Answer<protocol::ImportJobAnswer> {
-    let outcome = match apply(d, invocation, write, None) {
+    let generation =
+        matches!(write, UserWrite::ImportJobClaim { .. }).then(user_writes::new_request_id);
+    let outcome = match apply(d, invocation, write, generation.as_deref()) {
         Ok(Some(outcome)) => outcome,
         Ok(None) => {
             return Answer::ok(protocol::ImportJobAnswer::Current(
-                protocol::ImportJobCurrent { job: None },
+                protocol::ImportJobCurrent {
+                    job: None,
+                    claim: None,
+                },
             ));
         }
         Err(failure) => return failure.answer(),
@@ -135,10 +165,18 @@ fn import_job_then_view(
         Ok(reader) => reader,
         Err(e) => return store_error(&e),
     };
+    let claim = match generation
+        .map(|id| reader.import_claim(&outcome.id, &id))
+        .transpose()
+    {
+        Ok(claim) => claim,
+        Err(e) => return refused(&e).answer(),
+    };
     match reader.current_import_job(&outcome.id) {
         Ok(Some(job)) => Answer::ok(protocol::ImportJobAnswer::Current(
             protocol::ImportJobCurrent {
                 job: Some(Box::new(import_job::view(&job, invocation.at.unix_ms()))),
+                claim,
             },
         )),
         Ok(None) => browser_refusal(actions::ChatActionRefusal(
@@ -290,6 +328,7 @@ fn import_job_answer(
 ) -> protocol::ImportJobAnswer {
     protocol::ImportJobAnswer::Current(protocol::ImportJobCurrent {
         job: Some(Box::new(import_job::view(job, now))),
+        claim: None,
     })
 }
 
@@ -306,15 +345,20 @@ pub(super) fn store_files(
     d: &Daemon,
     files: &[actions::ChatFile],
 ) -> Result<Vec<polylogue_model::user::ChatAttachment>, Failure> {
-    let writes = &d.writer();
     let mut attachments = Vec::with_capacity(files.len());
+    let mut bodies = Vec::with_capacity(files.len());
     for file in files {
-        let result = d
+        let body = d
             .archive
-            .prepare_blob(&file.bytes)
-            .and_then(|(new_blob, prepared)| writes.store_blob(new_blob, prepared));
-        attachments.push(actions::attachment(file, result.map_err(Failure::from)?));
+            .prepare_bytes(file.bytes.as_slice())
+            .map_err(Failure::from)?;
+        attachments.push(actions::attachment(file, body.hash()));
+        bodies.push(body);
     }
+    d.writer()
+        .archive()
+        .store_blobs(bodies)
+        .map_err(Failure::from)?;
     Ok(attachments)
 }
 
@@ -349,13 +393,13 @@ browser!(
         let on = enabled(call.invocation, &reader)?;
         drop(reader);
         if !on {
-            return Ok(Answer::ok(protocol::ChatAnswer::Current(protocol::ChatCurrent {enabled: Some(false), action: None})));
+            return Ok(Answer::ok(protocol::ChatAnswer::Current(protocol::ChatCurrent {enabled: Some(false), grant: None, action: None})));
         }
         chat_then_view(
             call.daemon,
             call.invocation,
             UserWrite::ChatClaim { by: a.by },
-            None,
+            Some(call.request_id),
         )
     }
 );
@@ -367,19 +411,15 @@ browser!(
     print::json,
     Policy::WRITE,
     |a, call| {
-        let update = a.update;
         chat_then_view(
             call.daemon,
             call.invocation,
-            UserWrite::ChatReport {
+            UserWrite::ChatUpdate {
                 action: a.id,
-                by: update.by,
-                outcome: update.outcome,
-                phase: update.phase,
-                detail: update.detail,
-                receipt: update.receipt,
+                claim: a.claim,
+                update: Box::new(a.update),
             },
-            None,
+            Some(call.request_id),
         )
     }
 );
@@ -403,7 +443,14 @@ browser!(
     Policy::READ,
     |a, call| {
         let reader = call.reader()?;
-        match reader.chat_attachment(&a.id, &a.attachment) {
+        match reader.chat_attachment(
+            &a.id,
+            &a.attachment,
+            &a.claim,
+            &call.invocation.authorship,
+            &call.invocation.machine,
+            call.invocation.at.unix_ms(),
+        ) {
             Ok((attachment, bytes)) => Answer::ok(protocol::ChatAttachmentBytes {
                 media_type: attachment.media_type,
                 bytes: base64::engine::general_purpose::STANDARD.encode(bytes),
@@ -444,7 +491,14 @@ browser!(
             UserWrite::ImportJobReport {
                 job: a.id,
                 by: a.by,
-                report: a.report,
+                report: polylogue_model::user::ImportJobReport {
+                    generation: a.report.generation,
+                    kind: a.report.kind,
+                    scope: a.report.scope,
+                    counts: a.report.counts,
+                    detail: a.report.detail,
+                    historical_position: None,
+                },
             },
         )
     }
@@ -493,42 +547,6 @@ browser!(
 );
 
 browser!(
-    StoredFiles,
-    protocol::StoredFiles,
-    protocol::StoredFilesAnswer,
-    print::json,
-    Policy::READ,
-    |a, call| {
-        let Some(session) =
-            polylogue_sources::browser_capture::session_for(&a.provider, &a.conversation)
-        else {
-            return Ok(Answer::ok(protocol::StoredFilesAnswer {
-                files: Vec::new(),
-                downloading: None,
-            }));
-        };
-        let reader = call.reader()?;
-        match reader.stored_files(&session) {
-            Ok(files) => match reader.downloading_files(&session) {
-                Ok(downloading) => Answer::ok(protocol::StoredFilesAnswer {
-                    files: files
-                        .into_iter()
-                        .map(|file| protocol::StoredFile {
-                            id: file.id,
-                            blob: file.blob,
-                            size: file.size,
-                        })
-                        .collect(),
-                    downloading: Some(downloading),
-                }),
-                Err(e) => store_error(&e),
-            },
-            Err(e) => store_error(&e),
-        }
-    }
-);
-
-browser!(
     ReaderUrl,
     protocol::ReaderUrl,
     protocol::ReaderAddress,
@@ -543,21 +561,6 @@ browser!(
         let url = crate::web::access::reader_url_in(&directory)
             .map_err(|_| Failure::refusal(polylogue_model::Reason::ReaderNotRunning {}))?;
         Answer::ok(protocol::ReaderAddress { url })
-    }
-);
-
-browser!(
-    CaptureFiles,
-    protocol::CaptureFiles,
-    serde_json::Value,
-    print::json,
-    Policy::READ,
-    |a, _call| {
-        polylogue_sources::browser_capture::files(a.capture.as_bytes())
-            .map(Answer::ok)
-            .map_err(|problem| {
-                Failure::refusal(polylogue_model::Reason::CaptureUnreadable { problem })
-            })?
     }
 );
 

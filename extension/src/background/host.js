@@ -58,15 +58,78 @@ export function exchange(runtime, message) {
     port.onMessage.addListener(onMessage);
     port.onDisconnect.addListener(onDisconnect);
     try {
-      const value = { ...message, version: 2 };
-      const bytes = new TextEncoder().encode(JSON.stringify(value));
-      if (bytes.length <= CHUNK_BYTES) port.postMessage(value);
-      else for (let at = 0; at < bytes.length; at += CHUNK_BYTES) {
-        port.postMessage({ version: 2, type: "part", sequence: at / CHUNK_BYTES,
-          data: encode(bytes.subarray(at, at + CHUNK_BYTES)), last: at + CHUNK_BYTES >= bytes.length });
-      }
+      post(port, message);
     } catch (error) { finish(error); }
   });
+}
+
+/** One native file transfer. The host grants one part at a time. */
+class FileUpload {
+  constructor(runtime) {
+    this.port = runtime.connectNative(HOST_NAME);
+    this.offset = 0;
+    this.checksum = new Uint8Array(32);
+    this.port.onMessage.addListener((frame) => {
+      if (frame.version !== 2 || !this.pending) return this.close();
+      this.pending.resolve(frame);
+      this.pending = null;
+    });
+    this.port.onDisconnect.addListener(() => this.close());
+  }
+
+  close() {
+    this.pending?.reject(new HostError("host_stopped"));
+    this.pending = null;
+    this.port.disconnect();
+  }
+
+  async send(message) {
+    const frame = await new Promise((resolve, reject) => {
+      this.pending = { resolve, reject };
+      post(this.port, message);
+    });
+    if (frame.type === "answer" && frame.answer?.outcome === "error") throw failure(frame.answer.error);
+    if (message.type === "finish") {
+      if (frame.type !== "answer" || frame.answer?.outcome !== "ok"
+        || frame.answer.value?.length !== this.offset || !frame.answer.value.digest) throw new HostError("host_answer_unreadable");
+      return frame.answer.value;
+    }
+    if (frame.type !== "ready" || frame.offset !== this.offset) throw new HostError("unexpected_file_offset");
+  }
+
+  async write(bytes) {
+    for (let at = 0; at < bytes.length; at += CHUNK_BYTES) {
+      const part = bytes.subarray(at, at + CHUNK_BYTES);
+      const block = new Uint8Array(32 + part.length);
+      block.set(this.checksum);
+      block.set(part, 32);
+      this.checksum = new Uint8Array(await crypto.subtle.digest("SHA-256", block));
+      const offset = this.offset;
+      this.offset += part.length;
+      await this.send({ type: "data", offset, data: encode(part) });
+    }
+  }
+
+  async finish() {
+    try { return await this.send({ type: "finish", offset: this.offset, checksum: encode(this.checksum) }); }
+    finally { this.close(); }
+  }
+}
+
+function failure(error) {
+  return error?.code ? new HostError(error.code, null, error.message, error.reason ?? null)
+    : new HostError("host_answer_unreadable");
+}
+
+function post(port, message) {
+  const value = { ...message, version: 2 };
+  if (message.type === "data") return port.postMessage(value);
+  const bytes = new TextEncoder().encode(JSON.stringify(value));
+  if (bytes.length <= CHUNK_BYTES) port.postMessage(value);
+  else for (let at = 0; at < bytes.length; at += CHUNK_BYTES) {
+    port.postMessage({ version: 2, type: "part", sequence: at / CHUNK_BYTES,
+      data: encode(bytes.subarray(at, at + CHUNK_BYTES)), last: at + CHUNK_BYTES >= bytes.length });
+  }
 }
 
 /** Messages accepted by the host. Operations use the daemon's names. */
@@ -75,11 +138,7 @@ export class Host {
 
   async message(message) {
     const answer = await exchange(this.runtime, message);
-    if (answer.outcome === "error") {
-      const failure = answer.error;
-      if (!failure?.code) throw new HostError("host_answer_unreadable");
-      throw new HostError(failure.code, null, failure.message, failure.reason ?? null);
-    }
+    if (answer.outcome === "error") throw failure(answer.error);
     if (!["ok", "empty", "degraded"].includes(answer.outcome) || !("value" in answer)) throw new HostError("host_answer_unreadable");
     return answer.value;
   }
@@ -93,6 +152,16 @@ export class Host {
   /** Stores the capture's exact JSON bytes; answers once they are synced. */
   async storeCapture(body) {
     return this.message({ type: "capture", capture: body instanceof Blob ? await body.text() : body });
+  }
+
+  inspect(receipt) { return this.message({ type: "inspect", receipt }); }
+
+  async file(result, id, length) {
+    const upload = new FileUpload(this.runtime);
+    try {
+      await upload.send({ type: "file", result, id, length });
+      return upload;
+    } catch (error) { upload.close(); throw error; }
   }
 
   spooled(provider, ids) { return this.message({ type: "spooled", provider, ids }); }

@@ -23,6 +23,7 @@ use crate::fields::ExpectedType as T;
 use crate::document::first_byte;
 use crate::document::{Sink, first_key, message_id, session_id, time_of};
 use crate::fields::{Fields, Rule};
+use crate::inline_bytes::{self, InlineDescriptor};
 use crate::parse::{DocumentParser, ExtractedBlob, MessageRow, Output, Parse};
 use crate::{RecordOutcome, Records};
 use polylogue_model::{
@@ -30,7 +31,7 @@ use polylogue_model::{
     DocumentRow, Event, IdKind, Json, Message, MessageId, NativeId, PromptKind, Role, Session,
     SessionId, SessionKind, TitleSource, ToolAction, ToolOutcome,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub const ORIGIN: &str = "claude-ai";
@@ -104,6 +105,33 @@ fn in_design_dir(path: &Path) -> bool {
 
 pub struct Export;
 
+fn activity_at(raw: &[u8]) -> Option<i64> {
+    // The conversation's update or create time, else the newest
+    // time of one of its messages.
+    #[derive(serde::Deserialize)]
+    struct Timed {
+        created_at: Option<Json>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Header {
+        updated_at: Option<Json>,
+        created_at: Option<Json>,
+        #[serde(default)]
+        chat_messages: Vec<Timed>,
+    }
+    let header = serde_json::from_slice::<Header>(raw).ok()?;
+    let at = header.updated_at.as_ref().and_then(time_of);
+    at.or_else(|| header.created_at.as_ref().and_then(time_of))
+        .or_else(|| {
+            header
+                .chat_messages
+                .iter()
+                .filter_map(|m| m.created_at.as_ref().and_then(time_of))
+                .max_by_key(|at| at.unix_ms())
+        })
+        .map(crate::time::SourceTime::unix_ms)
+}
+
 impl crate::export::ExportParser for Export {
     fn scan(
         &mut self,
@@ -112,37 +140,15 @@ impl crate::export::ExportParser for Export {
         item: &mut dyn crate::export::ItemSink,
     ) -> Result<crate::export::ScanStats, crate::export::ScanError> {
         crate::export::scan_array_or_object(reader, |range, raw| {
-            item.push(range, Vec::new(), None, raw.get().as_bytes())
+            item.push(
+                range,
+                crate::export::ItemOrder {
+                    newest_at: activity_at(raw.get().as_bytes()),
+                    ..Default::default()
+                },
+                raw.get().as_bytes(),
+            )
         })
-    }
-
-    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
-        |raw| {
-            // The conversation's update or create time, else the newest
-            // time of one of its messages.
-            #[derive(serde::Deserialize)]
-            struct Timed {
-                created_at: Option<Json>,
-            }
-            #[derive(serde::Deserialize)]
-            struct Header {
-                updated_at: Option<Json>,
-                created_at: Option<Json>,
-                #[serde(default)]
-                chat_messages: Vec<Timed>,
-            }
-            let header = serde_json::from_slice::<Header>(raw).ok()?;
-            let at = header.updated_at.as_ref().and_then(time_of);
-            at.or_else(|| header.created_at.as_ref().and_then(time_of))
-                .or_else(|| {
-                    header
-                        .chat_messages
-                        .iter()
-                        .filter_map(|m| m.created_at.as_ref().and_then(time_of))
-                        .max_by_key(|at| at.unix_ms())
-                })
-                .map(crate::time::SourceTime::unix_ms)
-        }
     }
 
     fn item(
@@ -381,8 +387,15 @@ pub(crate) fn conversation(conv: &Json, sink: &mut Sink<'_>) {
             .unwrap_or("?")
             .to_owned();
         sink.records.fields(&kind, m, &MESSAGE_FIELDS);
-        match message(&sid, position + 1, m, model.as_deref()) {
-            Ok((mut msg, id_kind)) => {
+        match message(
+            &sid,
+            position + 1,
+            m,
+            model.as_deref(),
+            &mut stated_messages,
+            &mut sink.out.blobs,
+        ) {
+            Ok((mut msg, id_kind, first_statement)) => {
                 // Summaries are readable messages; the boundary names that
                 // message and preserves the provider's replacement context.
                 if let Some(summary) = m
@@ -445,8 +458,7 @@ pub(crate) fn conversation(conv: &Json, sink: &mut Sink<'_>) {
                 }
                 // Compaction boundaries are separate observations. Each
                 // native message takes its first array statement.
-                if id_kind == IdKind::Content || stated_messages.insert(msg.id.clone()) {
-                    collect_inline(m, &mut sink.out.blobs);
+                if first_statement {
                     let offset = sink.position();
                     sink.out
                         .documents
@@ -498,7 +510,9 @@ fn message(
     position: u64,
     m: &Json,
     model: Option<&str>,
-) -> Result<(Message, IdKind), RecordOutcome> {
+    stated_messages: &mut HashSet<MessageId>,
+    blobs: &mut Vec<ExtractedBlob>,
+) -> Result<(Message, IdKind, bool), RecordOutcome> {
     let (role, prompt_kind, direction) = match m.str("sender").filter(|s| !s.is_empty()) {
         Some("human") => (
             Role::User,
@@ -509,37 +523,31 @@ fn message(
         Some(other) => return Err(RecordOutcome::unreadable(format!("unknown role {other}"))),
         None => return Err(RecordOutcome::unreadable("no sender")),
     };
+    let native = m
+        .str("uuid")
+        .filter(|s| !s.is_empty())
+        .map(|uuid| {
+            message_id(ORIGIN, uuid).ok_or_else(|| RecordOutcome::unreadable("unusable uuid"))
+        })
+        .transpose()?;
+    let first_statement = native
+        .as_ref()
+        .is_none_or(|id| stated_messages.insert(id.clone()));
     let mut blocks = Vec::new();
-    let content = m.array("content");
-    for (position, b) in content.into_iter().flatten().enumerate() {
-        if let Some(block) = content_block(b, direction) {
-            blocks.push(block);
-        }
-        if let Some(citations) = b
-            .get("citations")
-            .filter(|value| !value.is_null() && !value.as_array().is_some_and(Vec::is_empty))
-        {
-            blocks.push(Block::Other {
-                type_name: "citations".into(),
-                data: serde_json::json!({"block":position,"citations":citations}),
-            });
-        }
+    let mut media = InlineMedia::default();
+    if first_statement {
+        media.collect(m, blobs);
+        blocks = conversation_blocks(m, direction, &media);
     }
-    // Older exports carry only the flat text.
-    if content.is_none_or(|c| c.is_empty())
-        && let Some(text) = m.str("text").filter(|s| !s.is_empty()).map(str::to_owned)
-    {
-        blocks.push(Block::Text { text });
-    }
-    blocks.extend(attachments(m, direction));
-    let (id, id_kind) = match m.str("uuid").filter(|s| !s.is_empty()) {
-        Some(uuid) => (message_id(ORIGIN, uuid), IdKind::Native),
+    let (id, id_kind) = match native {
+        Some(id) => (id, IdKind::Native),
         None => (
-            crate::content_ids::named_blocks(sid, role, &mut blocks, position),
+            crate::content_ids::named_blocks(sid, role, &mut blocks, position)
+                .ok_or_else(|| RecordOutcome::unreadable("unusable uuid"))?,
             IdKind::Content,
         ),
     };
-    let id = id.ok_or_else(|| RecordOutcome::unreadable("unusable uuid"))?;
+    blobs.extend(media.blobs);
     let parent = m
         .str("parent_message_uuid")
         .filter(|s| !s.is_empty())
@@ -573,11 +581,46 @@ fn message(
                 .map(str::to_owned),
             reported_cost_usd: None,
             duration_ms: None,
-            attrs: content_attrs(m),
+            attrs: if first_statement {
+                content_attrs(m)
+            } else {
+                Default::default()
+            },
             production: Default::default(),
         };
-        (message, id_kind)
+        (message, id_kind, first_statement)
     })
+}
+
+fn conversation_blocks(
+    m: &Json,
+    direction: AttachmentDirection,
+    media: &InlineMedia,
+) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    let content = m.array("content");
+    for (position, b) in content.into_iter().flatten().enumerate() {
+        if let Some(block) = content_block(b, direction, media) {
+            blocks.push(block);
+        }
+        if let Some(citations) = b
+            .get("citations")
+            .filter(|value| !value.is_null() && !value.as_array().is_some_and(Vec::is_empty))
+        {
+            blocks.push(Block::Other {
+                type_name: "citations".into(),
+                data: serde_json::json!({"block":position,"citations":citations}),
+            });
+        }
+    }
+    // Older exports carry only the flat text.
+    if content.is_none_or(|c| c.is_empty())
+        && let Some(text) = m.str("text").filter(|s| !s.is_empty()).map(str::to_owned)
+    {
+        blocks.push(Block::Text { text });
+    }
+    blocks.extend(attachments(m, direction));
+    blocks
 }
 
 fn content_attrs(message: &Json) -> serde_json::Map<String, Json> {
@@ -617,7 +660,7 @@ fn content_details(parts: &[Json]) -> Vec<Json> {
 }
 
 /// One content block. Provider-only kinds remain structured index blocks.
-fn content_block(b: &Json, direction: AttachmentDirection) -> Option<Block> {
+fn content_block(b: &Json, direction: AttachmentDirection, media: &InlineMedia) -> Option<Block> {
     let kind = b.str("type").filter(|s| !s.is_empty()).unwrap_or("");
     Some(match kind {
         "text" | "voice_note" => Block::Text {
@@ -668,9 +711,9 @@ fn content_block(b: &Json, direction: AttachmentDirection) -> Option<Block> {
                 .and_then(Json::as_str)
                 .map(str::to_owned),
         },
-        "image" => Block::Image(media_attachment(b, direction)),
-        "document" => Block::File(media_attachment(b, direction)),
-        "tool_result" => tool_result(b, direction),
+        "image" => Block::Image(media_attachment(b, direction, media)),
+        "document" => Block::File(media_attachment(b, direction, media)),
+        "tool_result" => tool_result(b, direction, media),
 
         other => Block::Other {
             type_name: other.to_owned(),
@@ -679,20 +722,11 @@ fn content_block(b: &Json, direction: AttachmentDirection) -> Option<Block> {
     })
 }
 
-fn inline_bytes(block: &Json) -> Option<Result<Vec<u8>, polylogue_model::AttachmentFailure>> {
-    if !matches!(
-        block.str("type").filter(|s| !s.is_empty()),
-        Some("image" | "document")
-    ) || block.pointer("/source/type").and_then(Json::as_str) != Some("base64")
-    {
-        return None;
-    }
-    Some(crate::inline_bytes::decode_bytes(
-        block.pointer("/source/data").and_then(Json::as_str),
-    ))
-}
-
-fn media_attachment(block: &Json, direction: AttachmentDirection) -> Attachment {
+fn media_attachment(
+    block: &Json,
+    direction: AttachmentDirection,
+    media: &InlineMedia,
+) -> Attachment {
     let mut attachment = Attachment {
         name: block
             .str("name")
@@ -715,40 +749,49 @@ fn media_attachment(block: &Json, direction: AttachmentDirection) -> Attachment 
         direction,
         ..Attachment::default()
     };
-    match inline_bytes(block) {
-        Some(Ok(bytes)) => {
-            attachment.blob = Some(BlobHash::of(&bytes));
-            attachment.size = Some(bytes.len() as u64);
-        }
-        Some(Err(failure)) => attachment.failure = Some(failure),
-        None => {}
+    if let Some(decoded) = media.descriptors.get(&std::ptr::from_ref(block)) {
+        inline_bytes::describe(&mut attachment, *decoded);
     }
     attachment
 }
 
-fn collect_inline(value: &Json, blobs: &mut Vec<ExtractedBlob>) {
-    if let Some(Ok(bytes)) = inline_bytes(value) {
-        let hash = BlobHash::of(&bytes);
-        if !blobs.iter().any(|blob| blob.hash == hash) {
-            blobs.push(ExtractedBlob {
-                hash,
-                size: bytes.len() as u64,
-                bytes,
+/// Holds descriptors and new originals while one message is interpreted.
+/// Keys identify nodes in that borrowed JSON tree and are never dereferenced.
+#[derive(Default)]
+struct InlineMedia {
+    descriptors: HashMap<*const Json, InlineDescriptor>,
+    blobs: Vec<ExtractedBlob>,
+}
+
+impl InlineMedia {
+    fn collect(&mut self, value: &Json, kept: &[ExtractedBlob]) {
+        if matches!(value.str("type"), Some("image" | "document"))
+            && let Some(decoded) = value.get("source").and_then(inline_bytes::decode_anthropic)
+        {
+            let descriptor = decoded.map(|bytes| {
+                let hash = BlobHash::of(&bytes);
+                let size = bytes.len() as u64;
+                if !kept.iter().chain(&self.blobs).any(|blob| blob.hash == hash) {
+                    self.blobs.push(ExtractedBlob { hash, size, bytes });
+                }
+                (hash, size)
             });
+            self.descriptors
+                .insert(std::ptr::from_ref(value), descriptor);
         }
-    }
-    match value {
-        Json::Array(items) => {
-            for item in items {
-                collect_inline(item, blobs);
+        match value {
+            Json::Array(items) => {
+                for item in items {
+                    self.collect(item, kept);
+                }
             }
-        }
-        Json::Object(object) => {
-            for item in object.values() {
-                collect_inline(item, blobs);
+            Json::Object(object) => {
+                for item in object.values() {
+                    self.collect(item, kept);
+                }
             }
+            _ => {}
         }
-        _ => {}
     }
 }
 
@@ -762,7 +805,7 @@ fn action(tool: &str) -> ToolAction {
     }
 }
 
-fn tool_result(b: &Json, direction: AttachmentDirection) -> Block {
+fn tool_result(b: &Json, direction: AttachmentDirection, media: &InlineMedia) -> Block {
     let mut texts = Vec::new();
     let mut attachments = Vec::new();
     match b.get("content") {
@@ -780,7 +823,7 @@ fn tool_result(b: &Json, direction: AttachmentDirection) -> Block {
                         }
                     }
                     Some("image" | "document") => {
-                        attachments.push(media_attachment(item, direction))
+                        attachments.push(media_attachment(item, direction, media))
                     }
                     _ => {}
                 }
@@ -1026,20 +1069,23 @@ fn design_chat(chat: &Json, sink: &mut Sink<'_>) {
                 continue;
             }
         };
+        let mut media = InlineMedia::default();
+        media.collect(m, &sink.out.blobs);
         let body = m.get("content").unwrap_or(&Json::Null);
         let mut blocks = Vec::new();
         match body.get("content") {
             Some(Json::String(text)) if !text.is_empty() => {
                 blocks.push(Block::Text { text: text.clone() })
             }
-            Some(Json::Array(items)) => {
-                blocks.extend(items.iter().filter_map(|b| content_block(b, direction)))
-            }
+            Some(Json::Array(items)) => blocks.extend(
+                items
+                    .iter()
+                    .filter_map(|b| content_block(b, direction, &media)),
+            ),
             _ => {}
         }
-        collect_inline(m, &mut sink.out.blobs);
         for a in body.array("attachments").into_iter().flatten() {
-            let mut attachment = media_attachment(a, direction);
+            let mut attachment = media_attachment(a, direction, &media);
             attachment.source_id = a.str("id").filter(|id| !id.is_empty()).map(str::to_owned);
             attachment.name = attachment.name.or_else(|| {
                 a.str("file_name")
@@ -1088,6 +1134,7 @@ fn design_chat(chat: &Json, sink: &mut Sink<'_>) {
                 production: Default::default(),
             }
         };
+        sink.out.blobs.extend(media.blobs);
         sink.push_message(polylogue_model::IdKind::Native, message);
         sink.records.record(&role_name, &RecordOutcome::Used);
     }

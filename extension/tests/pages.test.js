@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ProviderScheduler } from "../src/background/provider.js";
 import { start } from "../src/background/main.js";
-import { chatActionInPage } from "../src/actions/chatgpt.js";
+import { attachmentInPage, chatActionInPage, observeInPage, submitInPage } from "../src/actions/chatgpt.js";
 import { PROVIDERS } from "../src/background/tabs.js";
 import { JSDOM } from "jsdom";
 import { event, fakeChrome, json, portPair, until } from "./support/fake_chrome.js";
@@ -88,6 +88,19 @@ describe("the ChatGPT page script", () => {
     expect(await window.polylogueProvider.currentConversation()).toEqual({ id: "tmp-1", temporary: true });
   });
 
+  it("observes a fresh workspace even on consecutive empty lists", async () => {
+    let account = "workspace-a";
+    const { window } = page("https://chatgpt.com/", ["content/chatgpt.js"], {
+      routes: {
+        [chatgptSession[0]]: () => [200, { accessToken: "token", account: { id: account } }],
+        "https://chatgpt.com/backend-api/conversations?": [200, { items: [] }],
+      },
+    });
+    expect((await window.polylogueProvider.list(null)).info.scope).toBe("workspace-a");
+    account = "workspace-b";
+    expect((await window.polylogueProvider.list(null)).info.scope).toBe("workspace-b");
+  });
+
   it("pages through the four partitions of the conversation list", async () => {
     const { window } = page("https://chatgpt.com/", ["content/chatgpt.js"], {
       routes: Object.fromEntries([chatgptSession,
@@ -138,13 +151,13 @@ describe("the ChatGPT page script", () => {
       ]),
     });
     const file = { id: "m1:sandbox:/mnt/data/report.md", message: "m1", name: "report.md", url: "sandbox:/mnt/data/report.md" };
-    const answer = await window.polylogueProvider.fetchFile(file, "c1");
+    const answer = await window.polylogueProvider.fetchFile(file, "c1", "acct");
     expect(answer.status).toBe(200);
-    expect(answer.info).toEqual({ name: "report.md", media_type: "text/markdown" });
+    expect(answer.info).toEqual({ scope: "acct", name: "report.md", media_type: "text/markdown" });
     expect(await answer.body.text()).toBe("# Report");
     expect(fetched.map((f) => f.href)).toContain(download);
     // A sandbox that expired answers with no download.
-    const gone = await window.polylogueProvider.fetchFile({ ...file, url: "sandbox:/mnt/data/old.zip" }, "c1");
+    const gone = await window.polylogueProvider.fetchFile({ ...file, url: "sandbox:/mnt/data/old.zip" }, "c1", "acct");
     expect(gone).toEqual({ status: 404, error: "chatgpt_http_404" });
   });
 
@@ -425,7 +438,7 @@ describe("the shared page script", () => {
     const stored = [];
     const chrome = fakeChrome({ tabs: [tab], operations: {
       capture: (bytes) => { stored.push(json(bytes)); return { json: { new: true } }; },
-      "internal capture-files": () => ({ json: { conversation: { provider: "chatgpt", id: "c1" }, files: [] } }),
+      inspect: () => ({ json: { conversation: { provider: "chatgpt", id: "c1" }, scope: "acct", files: [] } }),
       "internal conversations": () => ({ json: { daemon: "running", conversations: [{ id: "c1", state: "archived", messages: 2 }] } }),
     } });
     chrome.tabs.connect = () => {
@@ -574,11 +587,12 @@ describe("the in-page panel", () => {
   });
 });
 
-it.each(["message IDs", "search wrappers"])("confirms a new ChatGPT turn through the DOM with %s", async (layout) => {
+it.each(["message IDs", "search wrappers", "ambiguous IDs"])("reads one post-click ChatGPT turn from %s", async (layout) => {
   const prompt = (id) => layout === "message IDs"
     ? `<div data-message-author-role="user" data-message-id="${id}">Same text</div>`
     : `<div data-chatgpt-search-message-ids="${id}"><div data-user-message-bubble="true">Same text</div></div>`;
-  const { window, fetched } = page("https://chatgpt.com/c/c1", [], {
+  const { window, fetched } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js"], {
+    routes: Object.fromEntries([chatgptSession]),
     html: `<main><div id="messages">${prompt("old")}</div><div contenteditable="true" id="prompt-textarea"></div>
       <button class="composer-submit-button-color">Send</button></main>`,
   });
@@ -590,27 +604,81 @@ it.each(["message IDs", "search wrappers"])("confirms a new ChatGPT turn through
   window.document.querySelector("button").addEventListener("click", () => {
     sends++;
     window.document.getElementById("messages").insertAdjacentHTML("beforeend",
-      `<div data-message-author-role="assistant" data-message-id="echo" data-chatgpt-search-message-ids="echo">Same text</div>${prompt("new")}`);
+      `<div data-message-author-role="assistant" data-message-id="echo" data-chatgpt-search-message-ids="echo">Same text</div>${prompt("new")}`
+      + (layout === "ambiguous IDs" ? prompt("also-new") : ""));
   });
   try {
     const execute = window.eval(`(${chatActionInPage.toString()})`);
-    const result = await execute({ provider: "chatgpt", conversation: "c1", text: "Same text", submit: true }, "run");
-    expect(result).toMatchObject({ ok: true, outcome: "submitted", provider_turn_id: "new",
-      provider_evidence: { receipt_source: "provider_dom", conversation_read_status: 404 } });
+    const begin = window.eval(`(${attachmentInPage.toString()})`);
+    const commit = window.eval(`(${submitInPage.toString()})`);
+    const observe = window.eval(`(${observeInPage.toString()})`);
+    begin("a", "run", "begin");
+    const result = await execute({ id: "a", provider: "chatgpt", conversation: "c1", text: "Same text", submit: true }, "run");
+    expect(result.outcome).toBe("prepared");
+    expect(sends).toBe(0);
+    expect(observe("a", "run")).toBeUndefined();
+    await expect(commit("a", "other", null, "acct")).rejects.toThrow("chat_run_unavailable");
+    const clicked = commit("a", "run", null, "acct");
+    await expect(commit("a", "run", null, "acct")).rejects.toThrow("chat_run_unavailable");
+    expect(await clicked).toEqual({ status: 200 });
+    expect(observe("a", "other")).toBeNull();
+    expect(await observe("a", "run")).toEqual(layout === "ambiguous IDs" ? null
+      : { conversation: "c1", turn: "new", url: "https://chatgpt.com/c/c1", clickedAt: expect.any(Number) });
     expect(sends).toBe(1);
-    expect(fetched.map(({ href }) => href)).toEqual(Array(2).fill("https://chatgpt.com/backend-api/conversation/c1"));
+    expect(fetched.map(({ href }) => href)).toEqual([chatgptSession[0]]);
   } finally { window.close(); }
 });
 
-it("stops a MAIN-world action immediately on a retryable provider failure", async () => {
-  const { window, fetched } = page("https://chatgpt.com/c/c1", [], {
-    routes: { "https://chatgpt.com/backend-api/conversation/c1": [503, "", { "retry-after": "Thu, 01 Jan 2026 00:01:00 GMT" }] },
+it("rejects a replaced document or changed composer before and after granting", async () => {
+  const { window } = page("https://chatgpt.com/", ["content/chatgpt.js"], {
+    routes: Object.fromEntries([chatgptSession]),
+    html: '<main><div contenteditable="true" id="prompt-textarea"></div><button class="composer-submit-button-color">Send</button></main>',
   });
-  const execute = window.eval(`(${chatActionInPage.toString()})`);
-  const result = await execute({ provider: "chatgpt", conversation: "c1", text: "hello", model: "X", submit: true }, "run");
-  expect(result).toMatchObject({ ok: false, status: 503, retry_after: "Thu, 01 Jan 2026 00:01:00 GMT", submission_may_have_occurred: false });
-  expect(fetched).toHaveLength(1);
-  window.close();
+  const scope = () => window.polylogueProvider.actionScope({ action: "a", generation: "run", prepared: true });
+  const composer = window.document.querySelector("#prompt-textarea");
+  window.document.execCommand = (_method, _show, value) => { composer.textContent = value; return true; };
+  let sends = 0;
+  window.document.querySelector("button").addEventListener("click", () => sends++);
+  try {
+    expect((await scope()).error).toBe("chat_document_changed");
+    window.eval(`(${attachmentInPage.toString()})`)("a", "run", "begin");
+    const execute = window.eval(`(${chatActionInPage.toString()})`);
+    await execute({ id: "a", provider: "chatgpt", text: "hello", submit: true }, "run");
+    expect((await scope()).info.scope).toBe("acct");
+    composer.textContent = "another turn";
+    await expect(scope()).rejects.toThrow("prepared_composer_changed");
+    const commit = window.eval(`(${submitInPage.toString()})`);
+    expect(await commit("a", "run", null, "acct")).toMatchObject({ status: 409, error: "prepared_composer_changed" });
+    await expect(commit("a", "run", null, "acct")).rejects.toThrow("chat_run_unavailable");
+    expect(sends).toBe(0);
+  } finally { window.close(); }
+});
+
+it("checks fresh scope inside the one-shot document dispatch after a grant", async () => {
+  let account = "acct";
+  const { window } = page("https://chatgpt.com/", ["content/chatgpt.js"], {
+    routes: { [chatgptSession[0]]: () => [200, { accessToken: "synthetic", account: { id: account } }] },
+    html: '<main><div contenteditable="true" id="prompt-textarea"></div><button class="composer-submit-button-color">Send</button></main>',
+  });
+  const composer = window.document.querySelector("#prompt-textarea");
+  window.document.execCommand = (_method, _show, value) => { composer.textContent = value; return true; };
+  let sends = 0;
+  window.document.querySelector("button").addEventListener("click", () => sends++);
+  try {
+    window.eval(`(${attachmentInPage.toString()})`)("a", "run", "begin");
+    const prepare = window.eval(`(${chatActionInPage.toString()})`);
+    const commit = window.eval(`(${submitInPage.toString()})`);
+    const observe = window.eval(`(${observeInPage.toString()})`);
+    await prepare({ id: "a", provider: "chatgpt", text: "hello", submit: true }, "run");
+    const scope = await window.polylogueProvider.actionScope({ action: "a", generation: "run", prepared: true });
+    expect(scope.info.scope).toBe("acct");
+    account = "other";
+    expect(await commit("a", "run", null, scope.info.scope)).toMatchObject({ status: 409, error: "provider_scope_changed" });
+    account = "acct";
+    await expect(commit("a", "run", null, scope.info.scope)).rejects.toThrow("chat_run_unavailable");
+    expect(await observe("a", "run")).toBeNull();
+    expect(sends).toBe(0);
+  } finally { window.close(); }
 });
 
 it("refuses a requested effort on an account whose model switcher has no effort menu", async () => {
@@ -619,7 +687,7 @@ it("refuses a requested effort on an account whose model switcher has no effort 
   });
   const execute = window.eval(`(${chatActionInPage.toString()})`);
   const result = await execute({ provider: "chatgpt", conversation: null, text: "hello", model: "X", effort: "Extended", submit: false }, "run");
-  expect(result).toMatchObject({ ok: false, submission_may_have_occurred: false });
+  expect(result.ok).toBe(false);
   expect(result.detail).toContain("unsupported effort");
   window.close();
 });
@@ -659,4 +727,44 @@ it("has a page script and host permission for every host of every provider it re
   const hosts = Object.values(PROVIDERS).flatMap((site) => site.hosts.map((host) => `https://${host}/*`));
   expect([...hosts].sort()).toEqual([...scripted].sort());
   expect([...hosts].sort()).toEqual([...manifest.host_permissions].sort());
+});
+
+it.each([false, true])("checks scope again before publishing a streamed body (changed %s)", async (changed) => {
+  const url = "https://chatgpt.com/c/c1";
+  const bytes = "streamed".repeat(40000);
+  let account = "acct";
+  const { window } = page(url, ["content/chatgpt.js", "content/page.js"], {
+    routes: {
+      "https://chatgpt.com/api/auth/session": () => [200, { accessToken: "synthetic", account: { id: account } }],
+      "https://chatgpt.com/backend-api/conversation/c1": [200, { conversation_id: "c1", mapping: {} }],
+      "https://chatgpt.com/backend-api/files/f/download": [200, { download_url: "https://files.example.test/item" }],
+      "https://files.example.test/item": () => {
+        if (changed) account = "another";
+        return [200, bytes];
+      },
+    },
+  });
+  const chrome = fakeChrome({ tabs: [{ id: 1, url }], operations: {
+    capture: () => ({ json: { new: true } }),
+    inspect: () => ({ json: { conversation: { provider: "chatgpt", id: "c1" }, scope: "acct",
+      files: [{ id: "f", file_id: "f", slot: { field: "/parts/0" }, size: bytes.length }] } }),
+  } });
+  chrome.tabs.connect = () => {
+    const [worker, content] = portPair("polylogue");
+    window.chrome.runtime.onConnect.fire(content);
+    return worker;
+  };
+  try {
+    const extension = start(chrome, { indexedDB: new IDBFactory() });
+    const capture = await extension.capturer.capture(1, "chatgpt", { id: "c1" });
+    expect(capture.outcome).toBe("stored");
+    await extension.capturer.downloads();
+    const files = chrome.calls.filter((call) => call.type === "file");
+    expect(files).toHaveLength(changed ? 0 : 1);
+    if (!changed) {
+      expect(files[0].result.scope).toBe("acct");
+      expect(files[0].bytes.toString()).toBe(bytes);
+    }
+    expect(await extension.outbox.pending("chatgpt", "c1")).toHaveLength(changed ? 1 : 0);
+  } finally { window.close(); }
 });

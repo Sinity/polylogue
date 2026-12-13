@@ -1,8 +1,14 @@
 //! Portable readings over the domain records. Provider bytes stay
 //! in their archive; imported stated sources never become local byte extents.
 
-use crate::{Author, BlobHash, Document, Event, Link, Message, ReadPosition, Session, Timestamp};
+use crate::{
+    Author, BlobHash, Document, Event, Link, Message, ReadPosition, Reference, Session, Timestamp,
+};
+use crate::{CopyMode, CopyRun, PrefixSource};
 use serde::{Deserialize, Serialize};
+
+mod union;
+pub use union::BlockUnion;
 
 pub mod fragments;
 pub use fragments::{
@@ -11,15 +17,72 @@ pub use fragments::{
 };
 
 pub const FORMAT: &str = "polylogue-bundle";
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
+
+/// How the reader obtained its selected occurrences. Fixed occurrences keep
+/// their order and multiplicity, independent of deduplication of source records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SelectionProof {
+    Query {
+        query: BlobHash,
+    },
+    Fixed {
+        identity: BlobHash,
+        references: Vec<Reference>,
+    },
+    /// A prior query supplied no selected occurrences to this read step.
+    Empty {
+        query: BlobHash,
+    },
+}
+
+impl SelectionProof {
+    pub fn fixed(references: Vec<Reference>) -> Result<Self, BundleError> {
+        let identity = Self::fixed_identity(&references)?;
+        Ok(Self::Fixed {
+            identity,
+            references,
+        })
+    }
+
+    fn fixed_identity(references: &[Reference]) -> Result<BlobHash, BundleError> {
+        if references.is_empty()
+            || references
+                .iter()
+                .any(|reference| matches!(reference, Reference::Query { .. }))
+        {
+            return Err(BundleError::InvalidFixedSelection);
+        }
+        crate::query_objects::FixedReadPopulation::identity(references)
+            .map(|identity| BlobHash(identity.0))
+            .map_err(|e| BundleError::SelectionEncoding(e.to_string()))
+    }
+
+    pub fn validate(&self) -> Result<(), BundleError> {
+        if let Self::Fixed {
+            identity,
+            references,
+        } = self
+            && *identity != Self::fixed_identity(references)?
+        {
+            return Err(BundleError::SelectionIdentityMismatch);
+        }
+        Ok(())
+    }
+}
 
 /// One reader's immutable context. Streaming batches share this snapshot;
 /// delivery computes record counts without collecting the complete selection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReadSnapshot {
-    pub query: String,
-    pub query_text: String,
+    pub selection: SelectionProof,
+    /// The original selector, before resolution to an exact source or query.
+    pub selector: String,
+    /// A recorded read execution, separate from the objects it reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<crate::RunId>,
     pub ran_at: Timestamp,
     pub read_position: ReadPosition,
     /// The work the daemon had not finished when this was written.
@@ -40,8 +103,10 @@ pub struct ReadSnapshot {
 pub struct Manifest {
     pub format: String,
     pub version: u32,
-    pub query: String,
-    pub query_text: String,
+    pub selection: SelectionProof,
+    pub selector: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<crate::RunId>,
     pub ran_at: Timestamp,
     pub read_position: ReadPosition,
     /// The work the daemon had not finished when this was written.
@@ -75,12 +140,41 @@ pub struct Counts {
     #[serde(default)]
     pub runs: u64,
     pub annotations: u64,
+    /// Reserved zero counts in v3 manifests. Alternate revisions and parts
+    /// travel together in the immutable authored request.
     pub alternates: u64,
     pub alternate_parts: u64,
     pub text_fragments: u64,
     pub blobs: u64,
 }
 impl Counts {
+    /// Count one body record. The manifest describes the stream.
+    pub fn count_record(&mut self, record: &Record) -> Result<(), &'static str> {
+        let n = match record {
+            Record::Manifest(_) => return Err("manifest inside record stream"),
+            Record::Session(_) => &mut self.sessions,
+            Record::Message(_) => &mut self.messages,
+            Record::Document(_) => &mut self.documents,
+            Record::Event(_) => &mut self.events,
+            Record::Link(_) => &mut self.links,
+            Record::Authored(_) => &mut self.authored,
+            Record::Annotation(_) => &mut self.annotations,
+            Record::TextFragment(_) => &mut self.text_fragments,
+            Record::Blob(_) => &mut self.blobs,
+        };
+        *n = n.checked_add(1).ok_or("bundle count overflow")?;
+        Ok(())
+    }
+
+    /// A read can report received fragment evidence but cannot issue a
+    /// fragment as a new original.
+    pub fn count_output(&mut self, record: &Record) -> Result<(), &'static str> {
+        if matches!(record, Record::TextFragment(_)) {
+            return Err("text fragment records are import-only");
+        }
+        self.count_record(record)
+    }
+
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
@@ -139,9 +233,19 @@ pub struct SessionRecord {
     pub reference: String,
     pub commit: u64,
     pub session: Session,
-    /// Physical copied history is preserved without inventing provider links.
+    /// Sources exist independently of the selected messages and provider links.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub copied_prefixes: Vec<crate::SessionId>,
+    pub copy_sources: Vec<CopyDeclaration>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CopyDeclaration {
+    pub run: CopyRun<PrefixSource>,
+    /// Number of witnesses known in the original reading, including any the
+    /// bundle did not select. Zero can record a genuinely empty list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_members: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -152,6 +256,9 @@ pub struct MessageRecord {
     /// Immutable admission of the selected source body; metadata sidecars
     /// are covered by the enclosing read snapshot's `missing` list.
     pub commit: u64,
+    /// Physical session of the projected message and its order. The
+    /// selected source body can have been stated in another session.
+    pub owner: crate::SessionId,
     /// Snapshot ordinal over the canonical, unfiltered physical session's full
     /// display order, including native ordering ties. Subsets never renumber it;
     /// it is independent of native counters, commit order and local byte extents.
@@ -179,11 +286,12 @@ pub struct MessageRecord {
 )]
 #[serde(deny_unknown_fields)]
 pub struct CopiedFor {
-    /// The observed parent claim survives conflicting canonical ownership.
-    pub parent: crate::SessionId,
-    pub child: crate::SessionId,
-    pub source: crate::PrefixSource,
+    pub run: CopyRun<PrefixSource>,
     pub position: [u64; 2],
+    /// Digest of the selected block layout for which a restatement proved
+    /// agreement. A witness is never itself a message statement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agreeing_blocks: Option<BlobHash>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -202,6 +310,9 @@ pub struct LinkRecord {
     pub reference: String,
     pub commit: u64,
     pub link: Link,
+    /// The copy hint on the recorded link, distinct from the effective value
+    /// shown in `link.copies_prefix` when other sources observe copies.
+    pub recorded_copy: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -210,28 +321,6 @@ pub struct BlobRecord {
     #[serde(rename = "ref")]
     pub reference: String,
     pub file: FileDescriptor,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct AlternateRecord {
-    #[serde(rename = "ref")]
-    pub reference: String,
-    pub commit: u64,
-    pub alternate: crate::Alternate,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub imports: Vec<crate::authored::ImportAttribution>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct AlternatePartRecord {
-    #[serde(rename = "ref")]
-    pub reference: String,
-    pub commit: u64,
-    pub part: crate::AlternatePart,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub imports: Vec<crate::authored::ImportAttribution>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -261,8 +350,7 @@ pub enum Record {
     Document(DocumentRecord),
     Authored(Box<AuthoredRecord>),
     Annotation(Box<crate::annotation::AnnotationRecord>),
-    Alternate(AlternateRecord),
-    AlternatePart(AlternatePartRecord),
+    /// A received source observation retained with the original bundle.
     TextFragment(Box<TextFragmentRecord>),
     Blob(BlobRecord),
 }
@@ -278,8 +366,6 @@ impl Record {
             Self::Document(r) => &r.reference,
             Self::Authored(r) => &r.reference,
             Self::Annotation(r) => &r.reference,
-            Self::Alternate(r) => &r.reference,
-            Self::AlternatePart(r) => &r.reference,
             Self::TextFragment(r) => &r.reference,
             Self::Blob(r) => &r.reference,
         })
@@ -294,8 +380,6 @@ impl Record {
             Self::Link(r) => r.commit,
             Self::Document(r) => r.commit,
             Self::Authored(r) => r.commit,
-            Self::Alternate(r) => r.commit,
-            Self::AlternatePart(r) => r.commit,
             Self::TextFragment(r) => r.commit,
         })
     }
@@ -321,27 +405,6 @@ impl Record {
                 r.annotation
                     .validate()
                     .map_err(|error| BundleError::Annotation(error.to_string()))?;
-                Ok(())
-            }
-            Self::Alternate(r) => {
-                let printed = crate::Reference::Alternate {
-                    revision: crate::RevisionReference::exact(
-                        r.alternate.root.clone(),
-                        r.alternate.id.clone(),
-                    ),
-                    part: None,
-                };
-                if r.reference != printed.to_string() {
-                    return Err(BundleError::ReferenceMismatch);
-                }
-                Ok(())
-            }
-            Self::AlternatePart(r) => {
-                // Matching root/revision and part ordinals is a staged package
-                // relation: a part need not follow its header in the stream.
-                if r.part.alternate.is_empty() || r.reference.is_empty() {
-                    return Err(BundleError::ReferenceMismatch);
-                }
                 Ok(())
             }
             Self::TextFragment(r) => r.validate().map_err(BundleError::from),
@@ -407,8 +470,12 @@ pub enum BundleError {
         "Polylogue bundle version {found} is unsupported; this build reads only version {VERSION}"
     )]
     UnsupportedVersion { found: u32 },
-    #[error("bundle query reference must be query: followed by its full BLAKE3 hash")]
-    InvalidQuery,
+    #[error("a fixed read requires at least one reference and cannot contain a query")]
+    InvalidFixedSelection,
+    #[error("fixed read identity does not match its ordered references")]
+    SelectionIdentityMismatch,
+    #[error("cannot encode a fixed read population: {0}")]
+    SelectionEncoding(String),
     #[error("bundle read position is invalid")]
     InvalidPosition,
     #[error("bundle declares blob records while with_blobs is false")]
@@ -421,6 +488,10 @@ pub enum BundleError {
     ReferenceMismatch,
     #[error("invalid session relationship: {0}")]
     InvalidLink(&'static str),
+    #[error("invalid copied history observation")]
+    InvalidCopy,
+    #[error("message placement and body must belong to the message's origin")]
+    InvalidMessagePlacement,
     #[error("block selection has invalid original block positions")]
     InvalidBlockSelection,
     #[error("hook injection does not match its source message or field")]
@@ -498,8 +569,9 @@ impl Manifest {
         Self {
             format: FORMAT.into(),
             version: VERSION,
-            query: snapshot.query,
-            query_text: snapshot.query_text,
+            selection: snapshot.selection,
+            selector: snapshot.selector,
+            execution: snapshot.execution,
             ran_at: snapshot.ran_at,
             read_position: snapshot.read_position,
             missing: snapshot.missing,
@@ -514,23 +586,19 @@ impl Manifest {
         }
     }
 
+    pub fn check_version(format: &str, version: u32) -> Result<(), BundleError> {
+        if format != FORMAT {
+            return Err(BundleError::WrongFormat(format.into()));
+        }
+        if version != VERSION {
+            return Err(BundleError::UnsupportedVersion { found: version });
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), BundleError> {
-        if self.format != FORMAT {
-            return Err(BundleError::WrongFormat(self.format.clone()));
-        }
-        if self.version != VERSION {
-            return Err(BundleError::UnsupportedVersion {
-                found: self.version,
-            });
-        }
-        if !crate::Reference::parse(&self.query)
-            .ok()
-            .is_some_and(|reference| {
-                reference.query_id().is_some() || matches!(reference, crate::Reference::Run(_))
-            })
-        {
-            return Err(BundleError::InvalidQuery);
-        }
+        Self::check_version(&self.format, self.version)?;
+        self.selection.validate()?;
         if self.read_position.index_instance.is_empty()
             || self.read_position.index < 0
             || self.read_position.inputs < 0
@@ -573,8 +641,22 @@ impl SessionRecord {
         self.session
             .time_accuracy()
             .validate(self.session.started)?;
+        for copy in &self.copy_sources {
+            validate_copy_run(&copy.run)?;
+            if copy.run.child != self.session.id {
+                return Err(BundleError::InvalidCopy);
+            }
+        }
         Ok(())
     }
+}
+
+fn validate_copy_run(run: &CopyRun<PrefixSource>) -> Result<(), BundleError> {
+    if run.parent == run.child || run.source.input.is_empty() || run.source.parse_version.is_empty()
+    {
+        return Err(BundleError::InvalidCopy);
+    }
+    Ok(())
 }
 
 impl MessageRecord {
@@ -582,8 +664,19 @@ impl MessageRecord {
         if self.reference != crate::Reference::Message(self.message.id.clone()).to_string() {
             return Err(BundleError::ReferenceMismatch);
         }
+        if self.owner.origin() != self.message.id.origin()
+            || self.message.session.origin() != self.message.id.origin()
+        {
+            return Err(BundleError::InvalidMessagePlacement);
+        }
         self.message.time_accuracy().validate(self.message.at)?;
         self.block_selection().validate(self.message.blocks.len())?;
+        for copy in &self.copied_for {
+            validate_copy_run(&copy.run)?;
+            if copy.agreeing_blocks.is_some() && copy.run.mode != CopyMode::Restated {
+                return Err(BundleError::InvalidCopy);
+            }
+        }
         for injection in &self.injections {
             injection.validate_for(&self.message.id, &self.block_selection())?;
         }
@@ -631,59 +724,6 @@ impl ShownBlocks {
     }
 }
 
-impl ShownBlocks {
-    /// Distinct source versions stay distinct. Compatible views of one
-    /// version union original positions; an overlap must contain equal blocks.
-    pub fn merge(
-        &self,
-        message: &Message,
-        other: &Self,
-        other_message: &Message,
-    ) -> Result<Option<(Message, Self)>, BundleError> {
-        self.validate(message.blocks.len())?;
-        other.validate(other_message.blocks.len())?;
-        if self.source_version != other.source_version {
-            return Ok(None);
-        }
-        let mut header = message.clone();
-        header.blocks.clear();
-        let mut other_header = other_message.clone();
-        other_header.blocks.clear();
-        if header != other_header || self.block_count != other.block_count {
-            return Err(BundleError::BlockSelectionConflict);
-        }
-        let mut blocks = std::collections::BTreeMap::new();
-        for (index, block) in self
-            .block_ordinals
-            .iter()
-            .zip(&message.blocks)
-            .chain(other.block_ordinals.iter().zip(&other_message.blocks))
-        {
-            if let Some(previous) = blocks.insert(*index, block.clone())
-                && previous != *block
-            {
-                return Err(BundleError::BlockSelectionConflict);
-            }
-        }
-        let ordinals = blocks.keys().copied().collect();
-        header.blocks = blocks.into_values().collect();
-        let selection = Self {
-            source_version: self.source_version,
-            block_count: self.block_count,
-            block_ordinals: ordinals,
-        };
-        if selection.block_ordinals.len() as u64 == selection.block_count
-            && header
-                .content_hash()
-                .map_err(|e| BundleError::CanonicalMessage(e.to_string()))?
-                != selection.source_version
-        {
-            return Err(BundleError::SourceVersionMismatch);
-        }
-        Ok(Some((header, selection)))
-    }
-}
-
 impl DocumentRecord {
     pub fn validate(&self) -> Result<(), BundleError> {
         if self.reference != format!("document:{}", self.document.id) {
@@ -702,6 +742,11 @@ impl LinkRecord {
     }
     pub fn validate(&self) -> Result<(), BundleError> {
         self.link.validate().map_err(BundleError::InvalidLink)?;
+        if self.recorded_copy && !self.link.copies_prefix {
+            return Err(BundleError::InvalidLink(
+                "the recorded copy hint must be effective",
+            ));
+        }
         if self.reference != Self::reference(&self.link) {
             return Err(BundleError::ReferenceMismatch);
         }

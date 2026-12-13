@@ -7,13 +7,13 @@ use polylogue_model::annotation::{
     AnnotationKind, AnnotationPatch, Change, LinkRole, NewAnnotation, NewAnnotationLink,
 };
 use polylogue_model::bundle::{
-    AuthoredRecord, Counts, Flags, Format, LinkRecord, Manifest, MessageRecord, ReadSnapshot,
-    Record, SessionRecord,
+    AuthoredRecord, CopyDeclaration, Counts, Flags, Format, LinkRecord, Manifest, MessageRecord,
+    ReadSnapshot, Record, SessionRecord,
 };
 use polylogue_model::user::NewChatAction;
 use polylogue_model::user::{Delivery, UserRequest, UserWrite};
 use polylogue_model::user::{ImportJobCounts, ImportJobReport, NewImportJob};
-use polylogue_model::{Author, DeliveryOutcome, Reference, Timestamp};
+use polylogue_model::{Author, CopyMode, CopyRun, DeliveryOutcome, Reference, Timestamp};
 use std::io::Write;
 
 /// The user-state tables, row by row, without commit numbers, which
@@ -29,7 +29,7 @@ const USER_STATE: &[(&str, &str)] = &[
         "id,root,kind,key,value,author,via,machine,created_at,valid_until",
     ),
     ("annotation_link", "annotation,role,ref,seen_hash,quote"),
-    ("annotation_current", "*"),
+    ("revision_standing", "*"),
     (
         "saved_result",
         "id, name, query, ran_at, read_position, unit, shape, columns_json, match_columns_json, output_json, row_identity, coverage_json, row_count",
@@ -145,7 +145,7 @@ fn export_file(w: &ClaudeHome, sessions: &[&str]) -> std::path::PathBuf {
         let id = SessionId::parse(id).unwrap();
         let session = reader.session(&id).unwrap().unwrap();
         records.push(Record::Session(SessionRecord {
-            copied_prefixes: reader.copied_prefixes(&id).unwrap(),
+            copy_sources: reader.copy_sources(&id).unwrap(),
             reference: format!("session:{id}"),
             commit: reader.session_commit(&id).unwrap().unwrap(),
             session,
@@ -159,6 +159,7 @@ fn export_file(w: &ClaudeHome, sessions: &[&str]) -> std::path::PathBuf {
             records.push(Record::Message(Box::new(MessageRecord {
                 reference: format!("message:{}", message.id),
                 commit: reader.message_commit(&message.id).unwrap().unwrap(),
+                owner: reader.message_session(&message.id).unwrap().unwrap(),
                 order: reader.message_order(&message.id).unwrap().unwrap(),
                 source_version: block_selection.source_version,
                 block_count: block_selection.block_count,
@@ -177,13 +178,21 @@ fn export_file(w: &ClaudeHome, sessions: &[&str]) -> std::path::PathBuf {
                 std::ops::ControlFlow::Continue(())
             })
             .unwrap();
-        for link in reader.links(&id).unwrap() {
+        let mut links = Vec::new();
+        reader
+            .visit_links(&id, 0, |link| {
+                links.push(link);
+                std::ops::ControlFlow::Continue(())
+            })
+            .unwrap();
+        for (link, recorded_copy) in links {
             let reference = LinkRecord::reference(&link);
             if seen_links.insert(reference.clone()) {
                 records.push(Record::Link(LinkRecord {
                     reference,
                     commit: reader.link_commit(&link).unwrap().unwrap(),
                     link,
+                    recorded_copy,
                 }));
                 counts.links += 1;
             }
@@ -214,8 +223,11 @@ fn export_file(w: &ClaudeHome, sessions: &[&str]) -> std::path::PathBuf {
     records.sort_by(|a, b| (a.commit(), a.reference()).cmp(&(b.commit(), b.reference())));
     let manifest = Manifest::from_snapshot(
         ReadSnapshot {
-            query: format!("query:{}", "0".repeat(64)),
-            query_text: "synthetic session and authored state".into(),
+            selection: polylogue_model::bundle::SelectionProof::Query {
+                query: polylogue_model::BlobHash([0; 32]),
+            },
+            execution: None,
+            selector: "synthetic session and authored state".into(),
             ran_at: Timestamp::from_unix_ms(1_790_000_000_000).unwrap(),
             read_position: reader.read_position().unwrap(),
             missing: Vec::new(),
@@ -363,13 +375,19 @@ fn an_export_imported_into_a_fresh_archive_gives_the_same_sessions_ids_and_user_
     let action = write(UserWrite::ChatClaim {
         by: "extension-1".into(),
     });
-    write(UserWrite::ChatReport {
+    write(UserWrite::ChatUpdate {
         action,
-        by: "extension-1".into(),
-        outcome: "drafted".into(),
-        phase: "composer".into(),
-        detail: None,
-        receipt: None,
+        claim: polylogue_model::user::ChatClaim {
+            by: "extension-1".into(),
+            generation: format!("0199d8a0-0000-7000-8000-{:012}", n.get()),
+        },
+        update: Box::new(polylogue_model::user::ChatUpdate::Drafted {
+            url: "https://chatgpt.com/".into(),
+            model: None,
+            effort: None,
+            project: None,
+            attachment_count: 0,
+        }),
     });
     write(UserWrite::ImportJobStart(NewImportJob {
         id: "0199d8a0-0000-7000-8000-00000000b001".into(),
@@ -380,21 +398,26 @@ fn an_export_imported_into_a_fresh_archive_gives_the_same_sessions_ids_and_user_
         by: "extension-1".into(),
         deferred: Vec::new(),
     });
-    write(UserWrite::ImportJobReport {
-        job,
-        by: "extension-1".into(),
-        report: ImportJobReport {
-            kind: "finished".into(),
-            position: None,
-            counts: ImportJobCounts {
-                listed: 2,
-                captured: 1,
-                unchanged: 1,
-                failed: 0,
+    let generation = format!("0199d8a0-0000-7000-8000-{:012}", n.get());
+    for kind in ["verified", "finished"] {
+        write(UserWrite::ImportJobReport {
+            job: job.clone(),
+            by: "extension-1".into(),
+            report: ImportJobReport {
+                kind: kind.into(),
+                generation: generation.clone(),
+                scope: Some("workspace-a".into()),
+                historical_position: None,
+                counts: ImportJobCounts {
+                    listed: 2,
+                    captured: 1,
+                    unchanged: 1,
+                    failed: 0,
+                },
+                detail: None,
             },
-            detail: None,
-        },
-    });
+        });
+    }
     write_note(
         AnnotationKind::Note,
         Author::Operator,
@@ -469,13 +492,142 @@ fn conflicting_forks_survive_bundle_export_and_import() {
 }
 
 #[test]
-fn copied_subset_survives_whole_parent_bundle_and_later_parent_import() {
-    fn conversation(id: &str, time: u64, messages: &[(&str, &str)]) -> serde_json::Value {
-        let mapping: serde_json::Map<String, serde_json::Value> = messages.iter().enumerate().map(|(i,(id,text))| {
-            (id.to_string(), serde_json::json!({"id":id,"parent":if i==0 {None}else{Some(messages[i-1].0)},"children":[],"message":{"id":id,"author":{"role":"user"},"content":{"content_type":"text","parts":[text]},"create_time":i+1}}))
-        }).collect();
-        serde_json::json!({"id":id,"create_time":time,"current_node":messages.last().map(|(id,_)|*id),"mapping":mapping})
+fn earlier_bundle_is_refused_by_version_before_admission() {
+    let original = ClaudeHome::new();
+    original.append(
+        "source.jsonl",
+        &user("prompt", "source", "synthetic prompt"),
+    );
+    let (mut source, _lock) = original.installed_engine(64 << 20);
+    assert!(source.run_until_idle().unwrap().errors.is_empty());
+    let path = export_file(&original, &["claude-code:source"]);
+    let bytes = fs::read_to_string(&path).unwrap();
+    let (header, records) = bytes.split_once('\n').unwrap();
+    let Record::Manifest(mut manifest) = serde_json::from_str(header).unwrap() else {
+        panic!("first record is the manifest")
+    };
+    manifest.version = 2;
+    let old = format!(
+        "{}\n{records}",
+        serde_json::to_string(&Record::Manifest(manifest)).unwrap()
+    );
+    fs::write(&path, &old).unwrap();
+
+    let restored = ClaudeHome::new();
+    let (mut target, _lock) = restored.installed_engine(64 << 20);
+    let report = target.import(std::slice::from_ref(&path)).unwrap();
+    assert!(report.imported.is_empty(), "{report:?}");
+    let [refusal] = report.refused.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert!(
+        refusal
+            .reason
+            .contains("Polylogue bundle version 2 is unsupported"),
+        "{refusal:?}"
+    );
+    assert_eq!(restored.count("SELECT count(*) AS n FROM input_key"), 0);
+    assert_eq!(fs::read_to_string(path).unwrap(), old);
+}
+
+fn chatgpt_conversation(id: &str, time: u64, messages: &[(&str, &str)]) -> serde_json::Value {
+    let mapping: serde_json::Map<_, _> = messages.iter().enumerate().map(|(i, &(id, text))| {
+        let parent = i.checked_sub(1).map(|prior| messages[prior].0);
+        (id.to_owned(), serde_json::json!({
+            "id": id, "parent": parent, "children": [],
+            "message": {"id": id, "author": {"role": "user"},
+                        "content": {"content_type": "text", "parts": [text]}, "create_time": i + 1}
+        }))
+    }).collect();
+    serde_json::json!({"id": id, "create_time": time, "current_node": messages.last().map(|&(id, _)| id), "mapping": mapping})
+}
+
+#[test]
+fn separate_chatgpt_acquisitions_round_trip_as_restatements() {
+    let original = ClaudeHome::new();
+    let (mut source, _source_lock) = original.installed_engine(64 << 20);
+    for (name, start, messages) in [
+        (
+            "owner",
+            1,
+            &[
+                ("shared", "shared prompt"),
+                ("tail", "owner's later prompt"),
+            ][..],
+        ),
+        ("restated", 2, &[("shared", "shared prompt")][..]),
+    ] {
+        let dir = original.dir.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("conversations.json");
+        fs::write(
+            &path,
+            serde_json::to_vec(&[chatgpt_conversation(name, start, messages)]).unwrap(),
+        )
+        .unwrap();
+        let report = source.import(&[path]).unwrap();
+        assert!(
+            report.refused.is_empty() && report.work.errors.is_empty(),
+            "{report:?}"
+        );
     }
+    let owner = SessionId::parse("chatgpt:owner").unwrap();
+    let child = SessionId::parse("chatgpt:restated").unwrap();
+    let shared = polylogue_model::MessageId::parse("chatgpt:shared").unwrap();
+    let read_observations = |archive: &ClaudeHome, phase| {
+        let pool = archive.reads();
+        let reader = pool.reader().unwrap();
+        assert!(reader.links(&child).unwrap().is_empty());
+        let shown = reader.messages(&child, true).unwrap();
+        assert_eq!(
+            shown.iter().map(|m| m.id.to_string()).collect::<Vec<_>>(),
+            ["chatgpt:shared"]
+        );
+        assert_eq!(
+            reader.message_session(&shared).unwrap().as_ref(),
+            Some(&owner),
+            "{phase}"
+        );
+        let (body, _) = reader
+            .message_with_block_selection(&shared)
+            .unwrap()
+            .unwrap();
+        assert_eq!(body.session, child, "{phase}: original body donor");
+        reader.copied_for(&shared).unwrap()
+    };
+    let expected = read_observations(&original, "original");
+    let [restatement] = expected.as_slice() else {
+        panic!("{expected:?}")
+    };
+    assert_eq!(restatement.run.mode, CopyMode::Restated);
+    assert_eq!(restatement.run.child, child);
+    assert_eq!(restatement.run.parent, owner);
+    assert!(restatement.agreeing_blocks.is_some());
+
+    let sessions = ["chatgpt:owner", "chatgpt:restated"];
+    let file = export_file(&original, &sessions);
+    let receiving = ClaudeHome::new();
+    let (mut target, _target_lock) = receiving.installed_engine(64 << 20);
+    let report = target.import(&[file]).unwrap();
+    assert!(
+        report.refused.is_empty() && report.work.errors.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(read_observations(&receiving, "restored"), expected);
+
+    let second = ClaudeHome::new();
+    let file = export_file(&receiving, &sessions);
+    let (mut target, _second_lock) = second.installed_engine(64 << 20);
+    let report = target.import(&[file]).unwrap();
+    assert!(
+        report.refused.is_empty() && report.work.errors.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(read_observations(&second, "second transfer"), expected);
+}
+
+#[test]
+fn copied_subset_survives_whole_parent_bundle_and_later_parent_import() {
     fn inherited(home: &ClaudeHome) -> Vec<String> {
         let pool = home.reads();
         let reader = pool.reader().unwrap();
@@ -500,7 +652,7 @@ fn copied_subset_survives_whole_parent_bundle_and_later_parent_import() {
     std::fs::write(
         &path,
         serde_json::to_vec(&vec![
-            conversation(
+            chatgpt_conversation(
                 "parent",
                 1,
                 &[
@@ -510,7 +662,7 @@ fn copied_subset_survives_whole_parent_bundle_and_later_parent_import() {
                     ("later", "later parent tail"),
                 ],
             ),
-            conversation(
+            chatgpt_conversation(
                 "child",
                 2,
                 &[("first", "first"), ("third", "third"), ("own", "own child")],
@@ -632,14 +784,18 @@ fn later_copy_annotations_preserve_declared_parent_without_expanding_earlier_bun
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         let copied_for = polylogue_model::bundle::CopiedFor {
-            parent: SessionId::parse(&format!("claude-code:{declared}")).unwrap(),
-            child: SessionId::parse("claude-code:child").unwrap(),
-            source: polylogue_model::PrefixSource {
-                input: "supplied-source-reading".into(),
-                chain: 3,
-                parse_version: "copy-reader=1".into(),
+            run: CopyRun {
+                parent: SessionId::parse(&format!("claude-code:{declared}")).unwrap(),
+                child: SessionId::parse("claude-code:child").unwrap(),
+                mode: CopyMode::Listed,
+                source: polylogue_model::PrefixSource {
+                    input: "supplied-source-reading".into(),
+                    chain: 3,
+                    parse_version: "copy-reader=1".into(),
+                },
             },
             position: [42, 7],
+            agreeing_blocks: None,
         };
         for record in &mut records {
             match record {
@@ -647,7 +803,10 @@ fn later_copy_annotations_preserve_declared_parent_without_expanding_earlier_bun
                     record.copied_for = vec![copied_for.clone()]
                 }
                 Record::Session(record) if record.session.id.native().as_str() == "child" => {
-                    record.copied_prefixes = vec![copied_for.parent.clone()]
+                    record.copy_sources = vec![CopyDeclaration {
+                        run: copied_for.run.clone(),
+                        expected_members: Some(1),
+                    }]
                 }
                 _ => {}
             }
@@ -674,7 +833,7 @@ fn later_copy_annotations_preserve_declared_parent_without_expanding_earlier_bun
             assert_eq!(expected.1, ["shared", "own"]);
         } else {
             assert!(
-                matches!(expected.0.issues.as_slice(),[polylogue_model::read::ParentIssue::MissingCopiedMessage {parent,..}] if parent==&copied_for.parent)
+                matches!(expected.0.issues.as_slice(), [polylogue_model::read::ParentIssue::MissingCopiedMessage {run, position: [42, 7], ..}] if run.as_ref() == &copied_for.run)
             );
             assert_eq!(expected.1, ["own"]);
         }

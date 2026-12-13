@@ -1,7 +1,7 @@
 //! Current bundle records, framed one record at a time.
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("polylogue-bundle", 1);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("polylogue-bundle", 2);
 /// The bundle record format, versioned where the model defines it.
 pub const FORMAT: crate::origin::ParserPart =
     crate::origin::ParserPart::new("bundle-format", polylogue_model::bundle::VERSION);
@@ -11,7 +11,10 @@ use crate::RecordOutcome;
 use crate::document::Sink;
 use crate::export::{ExportParser, ExportState, ItemSink, ScanError, ScanStats};
 use crate::parse::{Parse, ParseStep};
-use polylogue_model::bundle::{Manifest, Record};
+use polylogue_model::{
+    CopyObservation,
+    bundle::{Manifest, Record},
+};
 use std::ops::Range;
 use std::path::Path;
 
@@ -44,17 +47,36 @@ pub fn visit(
     Ok(stats)
 }
 
-pub fn manifest(reader: impl std::io::Read) -> Result<Manifest, String> {
-    let mut stream = serde_json::Deserializer::from_reader(std::io::BufReader::new(reader))
-        .into_iter::<Record>();
-    match stream.next() {
-        Some(Ok(Record::Manifest(manifest))) => {
-            manifest.validate().map_err(|error| error.to_string())?;
-            Ok(*manifest)
-        }
-        Some(Ok(_)) | None => Err("a Polylogue bundle starts with its manifest".into()),
-        Some(Err(error)) => Err(error.to_string()),
+/// Recognize the manifest envelope before decoding its versioned body.
+/// An unsupported or invalid primary remains a bundle refusal.
+pub fn manifest(reader: impl std::io::Read) -> Option<Result<Manifest, String>> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Envelope {
+        record: String,
+        data: Box<serde_json::value::RawValue>,
     }
+    #[derive(serde::Deserialize)]
+    struct Version {
+        format: String,
+        version: u32,
+    }
+    let mut stream = serde_json::Deserializer::from_reader(std::io::BufReader::new(reader))
+        .into_iter::<Envelope>();
+    let first = stream.next()?.ok()?;
+    if first.record != "manifest" {
+        return None;
+    }
+    Some((|| {
+        let header: Version =
+            serde_json::from_str(first.data.get()).map_err(|error| error.to_string())?;
+        Manifest::check_version(&header.format, header.version)
+            .map_err(|error| error.to_string())?;
+        let manifest: Manifest =
+            serde_json::from_str(first.data.get()).map_err(|error| error.to_string())?;
+        manifest.validate().map_err(|error| error.to_string())?;
+        Ok(manifest)
+    })())
 }
 pub fn recognize(_: &Path, head: &crate::document::Head<'_>) -> bool {
     let head = head.bytes;
@@ -115,34 +137,32 @@ pub fn open(_: &Path) -> Option<Parse> {
     Some(Parse::Export(Box::new(Bundle)))
 }
 struct Bundle;
-impl ExportParser for Bundle {
-    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
-        |raw| {
-            // Only the time is read; the rest of the record is skipped.
-            #[derive(serde::Deserialize)]
-            struct Timed {
-                at: Option<polylogue_model::Timestamp>,
-            }
-            #[derive(serde::Deserialize)]
-            struct Data {
-                message: Option<Timed>,
-                event: Option<Timed>,
-            }
-            #[derive(serde::Deserialize)]
-            struct Item {
-                record: String,
-                data: Data,
-            }
-            let item = serde_json::from_slice::<Item>(raw).ok()?;
-            let timed = match item.record.as_str() {
-                "message" => item.data.message,
-                "event" => item.data.event,
-                _ => None,
-            };
-            timed?.at.map(|at| at.unix_ms())
-        }
+fn activity_at(raw: &[u8]) -> Option<i64> {
+    // Only the time is read; the rest of the record is skipped.
+    #[derive(serde::Deserialize)]
+    struct Timed {
+        at: Option<polylogue_model::Timestamp>,
     }
+    #[derive(serde::Deserialize)]
+    struct Data {
+        message: Option<Timed>,
+        event: Option<Timed>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Item {
+        record: String,
+        data: Data,
+    }
+    let item = serde_json::from_slice::<Item>(raw).ok()?;
+    let timed = match item.record.as_str() {
+        "message" => item.data.message,
+        "event" => item.data.event,
+        _ => None,
+    };
+    timed?.at.map(|at| at.unix_ms())
+}
 
+impl ExportParser for Bundle {
     fn scan(
         &mut self,
         _: &str,
@@ -160,7 +180,15 @@ impl ExportParser for Bundle {
                     order.extend_from_slice(reference.as_bytes());
                 }
             }
-            item.push(range, order, None, raw)
+            item.push(
+                range,
+                crate::export::ItemOrder {
+                    sort: order,
+                    newest_at: activity_at(raw),
+                    replace: None,
+                },
+                raw,
+            )
         })
     }
     fn begin(&mut self, _: u64, _: Option<&[u8]>) -> Result<Option<ParseStep>, String> {
@@ -177,30 +205,24 @@ impl ExportParser for Bundle {
         let kind = match record {
             Record::Manifest(_) => "manifest",
             Record::Session(record) => {
-                sink.out
-                    .prefix_copies
-                    .extend(record.copied_prefixes.into_iter().map(|parent| {
-                        polylogue_model::PrefixCopy {
-                            explicit_members: true,
-                            parent,
-                            child: record.session.id.clone(),
-                        }
-                    }));
+                for copy in record.copy_sources {
+                    sink.out.copies.push(CopyObservation::Source {
+                        run: copy.run.map_source(Some),
+                        expected_members: copy.expected_members,
+                    });
+                }
                 sink.out.sessions.push(record.session);
                 "session"
             }
             Record::Message(record) => {
-                sink.out
-                    .prefix_members
-                    .extend(record.copied_for.into_iter().map(|copy| {
-                        polylogue_model::PrefixMember {
-                            parent: copy.parent,
-                            child: copy.child,
-                            message: record.message.id.clone(),
-                            source: Some(copy.source),
-                            position: copy.position,
-                        }
-                    }));
+                for copy in record.copied_for {
+                    sink.out.copies.push(CopyObservation::Member {
+                        run: copy.run.map_source(Some),
+                        message: record.message.id.clone(),
+                        position: copy.position,
+                        agreeing_blocks: copy.agreeing_blocks,
+                    });
+                }
                 sink.out.messages.push(polylogue_model::MessageRow {
                     response: None,
                     page_text: false,
@@ -209,6 +231,7 @@ impl ExportParser for Bundle {
                     end: at,
                     message: record.message,
                     attributes: polylogue_model::MessageAttributes {
+                        owner: Some(record.owner),
                         declared_injections: record
                             .injections
                             .into_iter()
@@ -253,20 +276,14 @@ impl ExportParser for Bundle {
                 "document"
             }
             Record::Link(record) => {
-                sink.out.links.push(record.link);
+                let mut link = record.link;
+                link.copies_prefix = record.recorded_copy;
+                sink.out.links.push(link);
                 "link"
             }
-            Record::Authored(_)
-            | Record::Annotation(_)
-            | Record::Alternate(_)
-            | Record::AlternatePart(_) => {
-                let kind = match record {
-                    Record::Alternate(_) => "alternate",
-                    Record::AlternatePart(_) => "alternate_part",
-                    _ => "authored",
-                };
+            Record::Authored(_) | Record::Annotation(_) => {
                 sink.records.record(
-                    kind,
+                    "authored",
                     &RecordOutcome::skipped("historical state restored by import"),
                 );
                 return Ok(());

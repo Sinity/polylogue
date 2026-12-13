@@ -17,7 +17,7 @@ impl Call {
     ) -> command_surface::Answer<serde_json::Value> {
         let mut output = crate::daemon::output::CollectedReply::default();
         let mut progress =
-            crate::daemon::handler::answer(daemon, &self.request(), &self.caller, &mut output);
+            crate::daemon::handler::answer(daemon, &self.request, &self.caller, &mut output);
         let answer = output.answer.unwrap();
         progress.acknowledge(daemon, crate::protocol::wire::Displayed::Answer);
         answer
@@ -655,7 +655,7 @@ fn only_the_acknowledged_step_moves_its_original_reader_at_the_page_snapshot() {
     .by_operator();
     let mut output = crate::daemon::output::CollectedReply::default();
     let mut progress =
-        crate::daemon::handler::answer(&d.daemon, &call.request(), &call.caller, &mut output);
+        crate::daemon::handler::answer(&d.daemon, &call.request, &call.caller, &mut output);
     let answer = output.answer.unwrap();
     let first: ReadPage = serde_json::from_value(
         answer.value().unwrap()["reply"]["steps"][0]["outcome"]["reply"]["reply"].clone(),
@@ -696,7 +696,7 @@ fn only_the_acknowledged_step_moves_its_original_reader_at_the_page_snapshot() {
 fn a_stream_refusal_keeps_only_the_reports_accepted_by_the_transport() {
     use crate::daemon::output::{CollectedReply, Output};
     use crate::protocol::wire::Displayed;
-    use command_surface::{Answer, FailureKind};
+    use command_surface::Answer;
     use serde_json::Value;
     use std::io;
 
@@ -710,8 +710,8 @@ fn a_stream_refusal_keeps_only_the_reports_accepted_by_the_transport() {
             self.0.events(frames)
         }
 
-        fn answer(&mut self, answer: Answer<Value>, inside: Option<FailureKind>) -> io::Result<()> {
-            self.0.answer(answer, inside)
+        fn answer(&mut self, answer: Answer<Value>) -> io::Result<()> {
+            self.0.answer(answer)
         }
     }
 
@@ -730,7 +730,7 @@ fn a_stream_refusal_keeps_only_the_reports_accepted_by_the_transport() {
     .channel(command_surface::Via::Cli);
     let mut output = FailingOutput::default();
     let mut progress =
-        crate::daemon::handler::answer(&d.daemon, &call.request(), &call.caller, &mut output);
+        crate::daemon::handler::answer(&d.daemon, &call.request, &call.caller, &mut output);
     let frames = command_surface::SseDecoder::new()
         .push(&output.0.events)
         .unwrap();

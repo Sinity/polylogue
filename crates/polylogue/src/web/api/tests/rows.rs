@@ -74,6 +74,18 @@ fn http_get_rows_refuses_write_step() {
             let command_surface::Outcome::Error(error) = answer.outcome else { panic!("GET write must refuse") };
             assert_eq!(error.message, message);
         }
+        let mixed = json!({
+            "selection":"session:claude-code:s1",
+            "steps":[{"verb":"read"}, {"verb":"note","text":"must not be written"}],
+        });
+        let url = format!("/api/v1/rows?arguments={}", web_shell::encode_url_component(&mixed.to_string()));
+        let (status, answer) = response(&daemon, axum::http::Method::GET, &url, Value::Null).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer:?}");
+        assert_eq!(answer.failure().unwrap().message, "use POST /api/v1/rows");
+        let (status, listed) = response(&daemon, axum::http::Method::GET,
+            "/api/v1/rows?selection=annotations%20where%20kind%3Anote", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{listed:?}");
+        assert!(listed.value().unwrap()["reply"]["rows"].as_array().unwrap().is_empty());
         let (status, answer) = response(&daemon, axum::http::Method::GET, "/api/v1/rows?selection=session%3Aclaude-code%3As1&steps=read&view=dialogue&around=1", Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{answer:?}");
         assert_eq!(answer.value().unwrap()["reply"]["steps"][0]["outcome"]["reply"]["kind"], "read");
@@ -157,66 +169,22 @@ fn http_failed_step_sets_status_and_keeps_prior_results() {
 
 #[test]
 fn http_get_cursor_continues_read() {
-    use polylogue_model::{
-        BlobHash,
-        read::{ItemKind, ReadItem, SelectionLocator},
-    };
+    use polylogue_model::read::ItemKind;
+    use polylogue_testkit::read::Items;
     let text = "Flat HTTP λ🙂 cursor. ".repeat(300);
     let daemon = crate::test_daemon::start(&text);
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let base = "/api/v1/rows?selection=session%3Aclaude-code%3As1&steps=read&budget=128";
         let mut uri = base.to_owned();
-        let mut partial =
-            std::collections::BTreeMap::<(SelectionLocator, u64, BlobHash), (String, u64)>::new();
-        let mut items = Vec::<ReadItem>::new();
+        let mut items = Items::default();
         let mut cursors = std::collections::BTreeSet::new();
         loop {
             let (status, answer) =
                 response(&daemon, axum::http::Method::GET, &uri, Value::Null).await;
             assert_eq!(status, StatusCode::OK, "{answer:?}");
-            let crate::protocol::line::LineAnswer::Steps(mut steps) =
-                serde_json::from_value(answer.value().unwrap().clone()).unwrap()
-            else {
-                panic!("read must return step replies")
-            };
-            let crate::protocol::line::StepOutcome::Done {
-                reply: crate::protocol::line::StepAnswer::Read(page),
-                ..
-            } = steps.steps.remove(0).outcome
-            else {
-                panic!("read step must finish")
-            };
+            let page = crate::test_answers::read(answer);
             assert!(!page.document.items.is_empty(), "a page must progress");
-            for item in page.document.items {
-                if let ItemKind::Fragment {
-                    text,
-                    position,
-                    until,
-                    total,
-                } = &item.kind
-                {
-                    let key = (position.selection, position.item, position.item_hash);
-                    let (encoded, characters) = partial.entry(key).or_default();
-                    assert_eq!(
-                        position.character, *characters,
-                        "fragment gap or duplicate prefix"
-                    );
-                    assert!(*until > *characters && *until <= *total);
-                    assert_eq!(*until - *characters, text.chars().count() as u64);
-                    encoded.push_str(text);
-                    *characters = *until;
-                    if until == total {
-                        let (encoded, _) = partial.remove(&key).unwrap();
-                        assert_eq!(BlobHash::of(encoded.as_bytes()), position.item_hash);
-                        let restored: ReadItem = serde_json::from_str(&encoded).unwrap();
-                        assert!(!items.contains(&restored), "duplicate reconstructed item");
-                        items.push(restored);
-                    }
-                } else {
-                    assert!(!items.contains(&item), "duplicate item");
-                    items.push(item);
-                }
-            }
+            items.extend(&page.document.items);
             let Some(next) = page.document.footer.next else {
                 break;
             };
@@ -228,8 +196,8 @@ fn http_get_cursor_continues_read() {
             uri = format!("{base}&cursor={}", web_shell::encode_url_component(cursor));
         }
         assert!(!cursors.is_empty(), "the read must span pages");
-        assert!(partial.is_empty(), "the read ended within an item");
         let actual: Vec<_> = items
+            .finish()
             .into_iter()
             .filter_map(|item| match item.kind {
                 ItemKind::Text { text } => Some(text),

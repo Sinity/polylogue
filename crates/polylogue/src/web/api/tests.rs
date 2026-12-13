@@ -458,3 +458,44 @@ fn ready_http_calls_preserve_absent_null_and_finite_deadlines() {
         );
     }
 }
+
+#[test]
+fn http_stream_ends_once_with_failed_and_skipped_reports() {
+    let daemon = crate::test_daemon::start("read before failure");
+    let web = web(&daemon);
+    let arguments = serde_json::json!({
+        "selection":"session:claude-code:s1",
+        "steps":[{"verb":"read","delivery":"stream"},
+                 {"verb":"read","show":["unknown-kind"]},{"verb":"read"}]
+    });
+    let response = get(
+        &web,
+        &format!(
+            "/api/v1/rows?arguments={}",
+            web_shell::encode_url_component(&arguments.to_string())
+        ),
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/event-stream"
+    );
+    let frames = command_surface::SseDecoder::new()
+        .push(&body(response))
+        .unwrap();
+    let names = frames
+        .iter()
+        .map(|frame| frame.event.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names.iter().filter(|name| **name == "answer").count(), 1);
+    assert!(
+        names.ends_with(&["complete", "steps", "answer"]),
+        "{names:?}"
+    );
+    let terminal: Answer<Value> = serde_json::from_str(&frames.last().unwrap().data).unwrap();
+    assert_eq!(terminal.exit_code(), 2);
+    assert!(terminal.failure().unwrap().message.contains("unknown-kind"));
+    let steps = &terminal.value().unwrap()["reply"]["steps"];
+    assert_eq!(steps[0]["outcome"]["status"], "failed");
+    assert_eq!(steps[1]["outcome"]["status"], "not_run");
+}

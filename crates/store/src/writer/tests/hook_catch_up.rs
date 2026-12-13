@@ -1,6 +1,6 @@
 //! Historical hook files share a session's summary work while their rows
-//! continue to arrive. Live changes and an explicit read still get current
-//! summaries (docs/measures.md, convergence).
+//! continue to arrive. Transcript reads see the committed rows immediately.
+//! Live changes and explicit summary requests can bypass the quiet window.
 use super::*;
 use crate::staging::PreparedBatch;
 use polylogue_model::read::{EntryKey, IndexEntry};
@@ -65,13 +65,18 @@ fn commit_hooks(w: &TestArchive, mut input: Batch) -> Batch {
     w.commit_source(input, &bytes).unwrap()
 }
 
-fn background(w: &TestArchive, input: Batch) {
+fn background(w: &TestArchive, input: Batch) -> String {
     let stored = commit_hooks(w, input);
+    let id = stored.input.id.clone();
     w.writer.send(stored).unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    id
 }
 
-fn write_summary(sender: &WriterSender, write: crate::summary::Write) -> Result<Vec<bool>> {
+fn write_summary(
+    sender: &WriterSender,
+    write: crate::summary::Write,
+) -> Result<crate::summary::Applied> {
     sender
         .index
         .ask(|reply| IndexWriterMessage::SummaryWrite(Box::new(write), false, reply))
@@ -80,14 +85,13 @@ fn write_summary(sender: &WriterSender, write: crate::summary::Write) -> Result<
 fn summaries(w: &TestArchive, waiting: bool) -> u64 {
     let read = crate::archive::open_read(&w.archive.index_db()).unwrap();
     let sender = w.writer.sender();
-    let done = crate::summary::Pass::active()
-        .unwrap()
+    let done = crate::summary::Pass::for_archive(&w.archive)
         .run(
             &read,
             &mut |write| write_summary(&sender, write),
             &|| false,
-            &Vec::new,
             waiting,
+            &mut || Ok(()),
         )
         .unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
@@ -105,17 +109,16 @@ fn waiting_since(w: &TestArchive) -> Option<i64> {
     .unwrap()
 }
 
-/// Put the scheduling clock at an exact boundary without sleeping. Only the
-/// paused worker's pending mark changes; the next input still goes through
-/// the real capture and index writers.
-fn set_waiting_since(w: &TestArchive, at: i64) {
+/// Place a pending mark at a deterministic settling boundary. Only the mark
+/// changes; the next input still goes through the capture and index writers.
+fn set_waiting_since(w: &TestArchive, session: &str, at: i64) {
     let index = Connection::open(w.archive.index_db()).unwrap();
     assert_eq!(
         index
             .execute(
                 "UPDATE summary_pending SET waiting_since = ?1
-                 WHERE session_pk = (SELECT pk FROM session WHERE id = 'claude-code:s')",
-                [at],
+                 WHERE session_pk = (SELECT pk FROM session WHERE id = ?2)",
+                params![at, session],
             )
             .unwrap(),
         1
@@ -128,7 +131,7 @@ fn entries(w: &TestArchive) -> Vec<IndexEntry> {
         .unwrap()
         .item_index(&sid("s"))
         .unwrap()
-        .expect("the summarized session")
+        .expect("the stored session")
         .entries
 }
 
@@ -160,7 +163,7 @@ fn historical_hook_files_share_a_summary_after_their_last_change() {
 
     for n in (0..HOOKS).rev() {
         if n + 1 < HOOKS {
-            set_waiting_since(&many, -1);
+            set_waiting_since(&many, "claude-code:s", -1);
         }
         background(&many, hooks(&format!("file-{n}"), [n]));
         assert!(
@@ -170,7 +173,7 @@ fn historical_hook_files_share_a_summary_after_their_last_change() {
         // The background worker leaves the session pending while that
         // write is still inside the settling window. A future boundary
         // makes this independent of how long the test machine takes.
-        set_waiting_since(&many, i64::MAX);
+        set_waiting_since(&many, "claude-code:s", i64::MAX);
         assert_eq!(summaries(&many, false), 0);
     }
     // A caller waiting for the result does not wait for the quiet window.
@@ -217,36 +220,78 @@ fn requested_summaries_and_live_hooks_do_not_wait_for_background_hooks() {
     let w = test_archive();
     let sender = w.writer.sender();
     let pause = sender.pause_summary_for_test();
-    opening(&w, 4);
+    w.store_reading(
+        batch(
+            "blocker",
+            Route::Live,
+            0,
+            vec![row(
+                0,
+                text_message("blocked", "blocker", Role::Assistant, "other work", None),
+            )],
+            &["blocker"],
+        ),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
     pause.wait().unwrap();
-    assert_eq!(summaries(&w, true), 1);
+    opening(&w, 4);
+    assert_eq!(summaries(&w, true), 2);
 
-    background(&w, hooks("old-hook", [0]));
+    let old = [background(&w, hooks("old-hook", [0]))];
     assert!(waiting_since(&w).is_some());
-    set_waiting_since(&w, i64::MAX);
+    set_waiting_since(&w, "claude-code:s", i64::MAX);
     assert_eq!(summaries(&w, false), 0);
 
-    let read = crate::archive::open_read(&w.archive.index_db()).unwrap();
-    let (reply, received) = sync_channel(1);
-    crate::summary::Pass::active()
-        .unwrap()
-        .answer(
-            &read,
-            &mut |write| write_summary(&sender, write),
-            &|| false,
-            vec![crate::summary::ask::SummaryRequest {
-                session: sid("s"),
-                reply,
-            }],
-        )
-        .unwrap();
-    assert!(received.try_recv().unwrap().unwrap());
-    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let mut unrelated = hooks("unrelated-hook", [3]);
+    unrelated.parse[0].output.events[0].event.session = Some(sid("blocker"));
+    let unrelated = [background(&w, unrelated)];
+    set_waiting_since(&w, "claude-code:blocker", i64::MAX);
+
+    let reads = ReadPool::open(&w.archive).unwrap();
+    let read = reads.reader().unwrap();
+    let layout = read.item_index(&sid("s")).unwrap().unwrap();
+    assert_eq!(
+        layout
+            .entries
+            .iter()
+            .map(|entry| entry.key.reference())
+            .collect::<Vec<_>>(),
+        [
+            "message:claude-code:m0",
+            "block:claude-code:m0#0",
+            "event:hook-0",
+            "message:claude-code:m1",
+            "block:claude-code:m1#0",
+            "message:claude-code:m2",
+            "block:claude-code:m2#0",
+            "message:claude-code:m3",
+            "block:claude-code:m3#0",
+        ]
+    );
+    drop(read);
+    assert_eq!(sender.summaries_pending().unwrap(), 2);
     assert_counts(&w, 4, 1);
-    assert_eq!(sender.summaries_pending().unwrap(), 0);
+
+    let read = reads.reader().unwrap();
+    let live = read.live_state("claude-code:s", 1_100).unwrap().unwrap();
+    assert!(live.summary_pending);
+    assert_eq!(live.facts.last_at, None);
+    assert_eq!(read.summarize_import(&old).unwrap(), 1);
+    let live = read.live_state("claude-code:s", 1_100).unwrap().unwrap();
+    assert!(!live.summary_pending);
+    assert_eq!(live.facts.last_at, Some(1_005));
+    assert_eq!(
+        read.import_inputs_with_pending_summaries(&unrelated)
+            .unwrap(),
+        BTreeSet::from(unrelated)
+    );
+    assert_eq!(sender.summaries_pending().unwrap(), 1);
+    drop(read);
 
     background(&w, hooks("another-old-hook", [1]));
-    set_waiting_since(&w, i64::MAX);
+    assert!(waiting_since(&w).is_some());
+    set_waiting_since(&w, "claude-code:s", i64::MAX);
     let mut live = hooks("live-hook", [2]);
     live.input.route = Route::Recorded;
     w.store_reading(live, Some(&SOURCE_RECORD)).unwrap();
@@ -260,10 +305,18 @@ fn requested_summaries_and_live_hooks_do_not_wait_for_background_hooks() {
     assert_eq!(
         entries(&w)
             .iter()
-            .filter(|entry| matches!(entry.key, EntryKey::Event { .. }))
-            .count(),
-        3
+            .filter_map(|entry| match &entry.key {
+                EntryKey::Event { event } => Some(event.as_str()),
+                EntryKey::Message { .. } => None,
+            })
+            .collect::<Vec<_>>(),
+        ["hook-0", "hook-1", "hook-2"]
     );
+    let read = reads.reader().unwrap();
+    let live = read.live_state("claude-code:s", 1_100).unwrap().unwrap();
+    assert!(!live.summary_pending);
+    assert_eq!(live.facts.last_at, Some(1_025));
+    assert_eq!(sender.summaries_pending().unwrap(), 1);
     pause.release();
 }
 
@@ -280,39 +333,22 @@ fn an_event_only_live_chain_keeps_its_first_wait_until_its_last_part() {
     first.parse[0].parsed_upto = 50;
     first.parse[0].at_end = false;
     let first = commit_hooks(&w, first);
-    for result in w
-        .writer
-        .store_group(vec![PreparedBatch {
-            batch: first,
-            files: Vec::new(),
-        }])
-        .unwrap()
-    {
-        result.unwrap();
-    }
+    let change = first.change.clone();
+    w.store_reading(first, None).unwrap();
     assert!(waiting_since(&w).is_some());
-    set_waiting_since(&w, -1);
+    set_waiting_since(&w, "claude-code:s", -1);
 
     for (from, through, at_end, event) in [(50, 75, false, 1), (75, 100, true, 2)] {
         let mut next = hooks("growing-hook", [event]);
         next.input.route = Route::Recorded;
-        next.change = Change::Reparse { chain: 1 };
+        next.change = change.clone();
         next.observation = None;
         next.parse[0].start = from;
         next.parse[0].parsed_upto = through;
         next.parse[0].at_end = at_end;
         next.parse[0].reset = false;
         next.parse[0].output.events[0].event.range = Some((from, from + 1));
-        for result in w
-            .writer
-            .store_group(vec![PreparedBatch {
-                batch: next,
-                files: Vec::new(),
-            }])
-            .unwrap()
-        {
-            result.unwrap();
-        }
+        w.store_reading(next, None).unwrap();
         assert_eq!(
             waiting_since(&w),
             if at_end { None } else { Some(-1) },
@@ -353,41 +389,25 @@ fn combined_live_and_background_groups_keep_each_sessions_summary_timing() {
     w.writer.finish_search().unwrap();
 
     let blocker = commit_hooks(&w, hooks("first-background", [0]));
-    let mut background = commit_hooks(&w, hooks("more-background", [1]));
+    let background = commit_hooks(&w, hooks("more-background", [1]));
     let mut live = hooks("mixed-live", [2]);
     live.input.route = Route::Recorded;
     live.parse[0].output.events[0].event.session = Some(sid("other"));
-    let mut live = commit_hooks(&w, live);
-    prepare_batches(&w.writer.sender.index, &mut [&mut background, &mut live]).unwrap();
+    let live = commit_hooks(&w, live);
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
 
-    struct Release;
-    impl Drop for Release {
-        fn drop(&mut self) {
-            fault::release();
-        }
-    }
     // Put both groups next to each other before the writer can take
     // either. Their rows are combined, but their summary timing differs.
     fault::arm("write.index_commit", "", Action::Hold, 0, 1);
-    let release = Release;
+    let release = fault::ReleaseOnDrop;
     sender.send(blocker).unwrap();
     assert!(fault::wait_held_within(Duration::from_secs(30)));
-    for (batch, held) in [(background, true), (live, false)] {
-        sender
-            .index
-            .send(IndexWriterMessage::Batch(capture::ParsedGroup {
-                batches: vec![batch],
-                atomic: false,
-                replay: true,
-                held,
-                sender_waits: false,
-                reply: capture::Reply::Nobody,
-                from_capture: None,
-            }))
-            .unwrap();
-    }
+    sender.send(background).unwrap();
+    let answer = sender
+        .enqueue_group(vec![PreparedBatch::new(live, vec![])], Waits::Reader)
+        .unwrap();
     drop(release);
+    answer.recv().unwrap().pop().unwrap().unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
     fault::clear();
 
@@ -416,19 +436,6 @@ fn combined_live_and_background_groups_keep_each_sessions_summary_timing() {
     pause.release();
 }
 
-fn foreground_rows(w: &TestArchive, input: Batch) {
-    for result in w
-        .writer
-        .store_group(vec![PreparedBatch {
-            batch: input,
-            files: Vec::new(),
-        }])
-        .unwrap()
-    {
-        result.unwrap();
-    }
-}
-
 #[test]
 fn background_hooks_do_not_restart_an_unfinished_live_sessions_wait() {
     let w = test_archive();
@@ -441,9 +448,9 @@ fn background_hooks_do_not_restart_an_unfinished_live_sessions_wait() {
     first.input.route = Route::Recorded;
     first.parse[0].parsed_upto = 50;
     first.parse[0].at_end = false;
-    foreground_rows(&w, w.commit_source(first, &SOURCE_RECORD).unwrap());
+    let stored = w.store_reading(first, Some(&SOURCE_RECORD)).unwrap();
     assert!(waiting_since(&w).is_some());
-    set_waiting_since(&w, -1);
+    set_waiting_since(&w, "claude-code:s", -1);
 
     background(&w, hooks("interleaved-background", [1]));
     assert_eq!(
@@ -454,14 +461,16 @@ fn background_hooks_do_not_restart_an_unfinished_live_sessions_wait() {
 
     let mut next = hooks("growing-live", [2]);
     next.input.route = Route::Recorded;
-    next.change = Change::Reparse { chain: 1 };
+    next.change = Change::Reparse {
+        chain: stored.chain,
+    };
     next.observation = None;
     next.parse[0].start = 50;
     next.parse[0].parsed_upto = 75;
     next.parse[0].at_end = false;
     next.parse[0].reset = false;
     next.parse[0].output.events[0].event.range = Some((50, 51));
-    foreground_rows(&w, next);
+    w.store_reading(next, None).unwrap();
     assert_eq!(
         waiting_since(&w),
         Some(-1),
@@ -497,7 +506,7 @@ fn a_completed_live_change_stays_ready_through_later_background_and_live_parts()
     growing.input.route = Route::Recorded;
     growing.parse[0].parsed_upto = 50;
     growing.parse[0].at_end = false;
-    foreground_rows(&w, w.commit_source(growing, &SOURCE_RECORD).unwrap());
+    w.store_reading(growing, Some(&SOURCE_RECORD)).unwrap();
     assert_eq!(
         waiting_since(&w),
         None,
@@ -539,7 +548,7 @@ fn a_finished_foreground_summary_releases_its_priority_for_background_hooks() {
         waiting_since(&w).is_some_and(|at| at >= 0),
         "a successful final summary releases foreground priority for the next pending cycle"
     );
-    set_waiting_since(&w, i64::MAX);
+    set_waiting_since(&w, "claude-code:s", i64::MAX);
     assert_eq!(summaries(&w, false), 0);
     assert_eq!(summaries(&w, true), 1);
     assert_counts(&w, 4, 3);

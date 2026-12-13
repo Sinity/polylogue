@@ -131,3 +131,195 @@ fn a_repeated_key_counts_its_earlier_value_as_unread() {
         2
     );
 }
+
+#[test]
+fn heterogeneous_records_share_shapes_but_keep_their_own_unread_paths() {
+    static DECLARED: Fields = Fields::new(
+        "other",
+        &[
+            ("type", Rule::Read(T::String)),
+            ("value", Rule::Read(T::StringOrNumber)),
+            ("attrs", Rule::Kept("metadata")),
+        ],
+    )
+    .shape(
+        &["attrs"],
+        &[crate::fields::KnownKinds {
+            path: "type",
+            values: &["known"],
+        }],
+    );
+    let rows = [
+        ("one", json!({"type":"new","value":null,"extra":[false,4]})),
+        (
+            "provider/known",
+            json!({"type":"known","value":1,"extra":"unknown"}),
+        ),
+        (
+            "two",
+            json!({"type":"other","attrs":{"a":[1,null]},"extra":null}),
+        ),
+        ("one", json!({"type":"new","value":"ok","attrs":{"b":true}})),
+        ("two", json!(false)),
+        ("one", json!({"value":[],"~/*[]":{}})),
+    ];
+    let mut records = Records::default();
+    records.set_wire_origin(Some("example"));
+    for (kind, value) in &rows {
+        records.fields(kind, value, &DECLARED);
+    }
+    assert_eq!(records.field_checks(), rows.len() as u64);
+    let expected = records.finish().unwrap();
+    assert_eq!(expected.unread_fields["one.extra[]"], 2);
+    assert_eq!(expected.unread_fields["two.extra"], 1);
+    let value = &expected.wire_shapes[r#"["example:other","/value"]"#];
+    assert_eq!(
+        value.types,
+        [
+            ("null".into(), 1),
+            ("string".into(), 1),
+            ("array".into(), 1)
+        ]
+        .into()
+    );
+    assert_eq!(
+        expected.wire_shapes[r#"["example:other","/type"]"#].unknown_kind_count,
+        3
+    );
+    assert_eq!(
+        expected.wire_shapes[r#"["example:known","/value"]"#].types["number"],
+        1
+    );
+    let mut reverse = Records::default();
+    reverse.set_wire_origin(Some("example"));
+    for (kind, value) in rows.iter().rev() {
+        reverse.fields(kind, value, &DECLARED);
+    }
+    assert_eq!(reverse.finish().unwrap(), expected);
+}
+
+#[test]
+fn shared_public_kinds_use_the_declaration_of_each_occurrence() {
+    use crate::fields::KnownKinds;
+    static FIRST: Fields = Fields::new("shared", &[("value", Rule::Read(T::Number))]).shape(
+        &["map"],
+        &[KnownKinds {
+            path: "mode",
+            values: &["a"],
+        }],
+    );
+    static SECOND: Fields = Fields::new("shared", &[("value", Rule::Read(T::String))]).shape(
+        &[],
+        &[KnownKinds {
+            path: "mode",
+            values: &["b"],
+        }],
+    );
+
+    let mut records = Records::default();
+    // The first declaration to observe a path can differ from the first
+    // declaration to observe the record kind.
+    records.fields("first", &json!({"mode":"a","map":{"x":1}}), &FIRST);
+    records.fields(
+        "second",
+        &json!({"mode":"b","map":{"y":2},"value":"ok"}),
+        &SECOND,
+    );
+    records.fields("first", &json!({"mode":"b","value":3}), &FIRST);
+    let counts = records.finish().unwrap();
+    let shapes = counts.wire_shapes;
+    assert_eq!(
+        shapes[r#"["shared","/value"]"#].expected,
+        ["null", "string"]
+    );
+    assert_eq!(shapes[r#"["shared","/mode"]"#].known_kinds, ["a"]);
+    assert_eq!(shapes[r#"["shared","/mode"]"#].unknown_kind_count, 1);
+    assert!(shapes[r#"["shared","/map"]"#].dynamic_map);
+    assert_eq!(shapes[r#"["shared","/map/*"]"#].unused_count, 1);
+    assert_eq!(shapes[r#"["shared","/map/y"]"#].unused_count, 1);
+    assert_eq!(counts.unread_fields["first.map.x"], 1);
+    assert_eq!(counts.unread_fields["second.map.y"], 1);
+}
+
+#[test]
+fn table_and_origin_belong_to_each_observation() {
+    let mut records = Records::default();
+    for (origin, table) in [
+        (Some("a"), "t"),
+        (Some("b"), "t"),
+        (None, "u"),
+        (Some("a"), "t"),
+        (None, "t"),
+    ] {
+        records.set_wire_origin(origin);
+        records.unknown_table("row", table, &json!({"x":1}));
+    }
+    let counts = records.finish().unwrap();
+    assert_eq!(counts.unread_fields["row.x"], 5);
+    for (kind, table, count) in [
+        ("a:row", "t", 2),
+        ("b:row", "t", 1),
+        ("row", "u", 1),
+        ("row", "t", 1),
+    ] {
+        let shape =
+            |path: &str| &counts.wire_shapes[&serde_json::to_string(&(kind, table, path)).unwrap()];
+        assert_eq!(shape("").table.as_deref(), Some(table));
+        assert_eq!(shape("").record_kind, kind);
+        assert_eq!(shape("").unknown_table_count, count);
+        assert_eq!(shape("/x").unknown_table_count, 0);
+        assert_eq!(shape("/x").unused_count, count);
+    }
+}
+
+#[test]
+fn fallback_uses_only_events_and_declarations_from_the_current_record() {
+    struct Lines;
+    impl crate::Parser for Lines {
+        type ParserState = usize;
+        fn kind(&self, _: &Json) -> String {
+            "item".into()
+        }
+        fn parse_record(
+            &self,
+            index: &mut usize,
+            _: crate::Record<'_>,
+            value: &Json,
+            out: &mut crate::Output,
+            records: &mut Records,
+        ) -> RecordOutcome {
+            *index += 1;
+            let data = match *index {
+                1 => value,
+                2 => &value["payload"],
+                3 => return RecordOutcome::Used,
+                _ => {
+                    records.fields("item", &value["payload"], &KNOWN);
+                    return RecordOutcome::Used;
+                }
+            };
+            out.push_event(serde_json::from_value(json!({"kind":"item","data":data})).unwrap());
+            RecordOutcome::Used
+        }
+    }
+
+    // Identical bytes can be kept whole, kept in part, unread, or explicitly
+    // accounted for. Reusing a scope must still suppress fallback each time.
+    let line = b"{\"type\":\"item\",\"payload\":{\"known\":1},\"extra\":true}\n";
+    let mut index = 0;
+    let step = crate::run(&Lines, &mut index, &line.repeat(5), 0).unwrap();
+    assert_eq!(index, 5);
+    assert_eq!(
+        step.counts.unread_fields,
+        BTreeMap::from([
+            ("item.extra".into(), 2),
+            ("item.payload.known".into(), 1),
+            ("item.type".into(), 1),
+        ])
+    );
+    let shapes = step.counts.wire_shapes;
+    for kind in ["event", "event_payload", "unread"] {
+        assert_eq!(shapes[&format!(r#"["{kind}",""]"#)].types["object"], 1);
+    }
+    assert_eq!(shapes[r#"["known","/known"]"#].types["number"], 2);
+}

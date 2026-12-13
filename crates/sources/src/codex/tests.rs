@@ -535,11 +535,15 @@ fn a_subagents_copied_history_is_stored_once_in_the_parent() {
     let settled = crate::chain_names::tests::settled(&[step]);
     let step = &settled[0];
     assert_eq!(
-        step.output.prefix_copies,
-        [polylogue_model::PrefixCopy {
-            parent: SessionId::parse(&format!("codex:{PARENT}")).unwrap(),
-            child: SessionId::parse(&format!("codex:{THREAD}")).unwrap(),
-            explicit_members: false,
+        step.output.copies,
+        [CopyObservation::Source {
+            run: CopyRun {
+                parent: SessionId::parse(&format!("codex:{PARENT}")).unwrap(),
+                child: SessionId::parse(&format!("codex:{THREAD}")).unwrap(),
+                mode: CopyMode::FromChain,
+                source: None,
+            },
+            expected_members: None,
         }]
     );
     let placed: Vec<_> = step
@@ -1595,5 +1599,36 @@ fn a_message_with_an_unknown_role_is_an_unreadable_record() {
             ),
             ("response_item/message: unknown role narrator".to_owned(), 1),
         ])
+    );
+}
+
+#[test]
+fn shared_item_bytes_take_their_time_and_span_from_each_envelope() {
+    let inner = "2026-03-01T09:00:00.123456Z";
+    let outer = "2026-03-01T10:00:00Z";
+    let item = json!({"type":"reasoning","timestamp":inner,"encrypted_content":"opaque"});
+    let input = jsonl(&[
+        json!({"type":"response_item","timestamp":outer,"payload":item}),
+        json!({"type":"response_item","timestamp":"invalid","payload":item}),
+        item,
+    ]);
+    let step = run(&rollout(), &mut ParserState::default(), &input, 0).unwrap();
+    assert_eq!(step.counts.used["response_item/reasoning"], 3);
+    let rows = step.output.messages;
+    assert_eq!(rows.len(), 3);
+    for (row, time) in rows.iter().zip([outer, inner, inner]) {
+        assert_eq!(
+            row.message.at,
+            polylogue_model::Timestamp::parse_rfc3339(time)
+        );
+        let field = &row.attributes.stored_fields[0];
+        assert_eq!((field.start, field.end), (row.offset, row.end));
+        let bytes = &input[field.start as usize..field.end as usize];
+        let record: Json = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(record.pointer(&field.pointer), Some(&json!("opaque")));
+    }
+    assert!(
+        rows.windows(2)
+            .all(|pair| pair[0].end + 1 == pair[1].offset)
     );
 }

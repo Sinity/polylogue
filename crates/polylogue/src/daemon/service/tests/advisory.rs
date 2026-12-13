@@ -6,7 +6,6 @@ use polylogue_model::{
     annotation::{AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink},
     authorship::{Authorship, Channel},
 };
-use polylogue_store::fault::{self, Action};
 use polylogue_store::read::limit::ReadLimit;
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
@@ -28,6 +27,7 @@ fn call_with_limit(w: &TestDaemon, id: &str, session: &str, limit: &ReadLimit) -
         session: SessionId::parse(session).unwrap(),
     };
     let answer = limit.scope(|| {
+        let pending = w.daemon.writer().archive().pending_deliveries();
         super::super::context(
             &w.daemon,
             id.into(),
@@ -35,6 +35,11 @@ fn call_with_limit(w: &TestDaemon, id: &str, session: &str, limit: &ReadLimit) -
             true,
             Default::default(),
             &operation,
+            super::super::ContextRead {
+                reader: w.daemon.reads.reader().unwrap(),
+                pending: &pending,
+                reserve: None,
+            },
         )
     });
     assert!(
@@ -47,70 +52,6 @@ fn call_with_limit(w: &TestDaemon, id: &str, session: &str, limit: &ReadLimit) -
 fn call(w: &TestDaemon, id: &str, session: &str) -> Value {
     let limit = ReadLimit::new(std::time::Duration::from_secs(5), Default::default());
     call_with_limit(w, id, session, &limit)
-}
-
-fn positive(w: &TestDaemon, id: &str, session: &str) -> Value {
-    let limit = ReadLimit::new(std::time::Duration::from_secs(5), Default::default());
-    loop {
-        limit
-            .check()
-            .expect("positive advisory fixture budget expired");
-        let answer = call_with_limit(w, id, session, &limit);
-        if answer["delivery"] == id {
-            return answer;
-        }
-        assert_eq!(answer["delivery"], Value::Null);
-        assert_eq!(answer["prepared"]["empty"], true);
-        // A commit can still be changing the scope. Wait for its lock
-        // before another positive attempt.
-        w.daemon
-            .scope
-            .read(limit.deadline(), |_| ())
-            .expect("fixture scope is loaded");
-        limit
-            .check()
-            .expect("positive advisory fixture budget expired");
-        std::thread::yield_now();
-    }
-}
-
-#[test]
-fn advisory_brief_reports_an_unreadable_scope_index() {
-    let (w, _) = fixture();
-    fault::arm("scope_index.apply", "", Action::Hold, 0, 1);
-    let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        statement(
-            &w,
-            "locked-file",
-            AnnotationKind::Decision,
-            "file:src/parser.rs@fixture-commit",
-            Some("cwd:/synthetic/repo"),
-            true,
-        );
-        fault::wait_held();
-        call(&w, "busy-scope", "codex:advisory-test")
-    }));
-    fault::release();
-    let answer = answer.unwrap();
-    assert_eq!(answer["delivery"], Value::Null);
-    assert_eq!(answer["prepared"]["empty"], true);
-    assert_eq!(
-        answer["prepared"]["left_out"],
-        json!([{"item": "advisories", "reason": "scope index could not be read"}])
-    );
-    assert!(
-        w.daemon
-            .reads
-            .reader()
-            .unwrap()
-            .delivery("busy-scope")
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(
-        positive(&w, "after-scope-change", "codex:advisory-test")["delivery"],
-        "after-scope-change"
-    );
 }
 
 #[test]
@@ -136,7 +77,7 @@ fn advisory_cooldown_and_once_pair_history_have_distinct_lifetimes() {
     );
     // Warm the real selection without preparing a delivery or reserving cooldown.
     assert!(!selected(&w, "Inspect src/parser.rs", CWD).empty);
-    let first = positive(&w, "first-advisory", "codex:advisory-test");
+    let first = call(&w, "first-advisory", "codex:advisory-test");
     assert_eq!(first["delivery"], "first-advisory");
     assert_eq!(
         first["prepared"]["text"].as_str().unwrap().lines().count(),
@@ -204,7 +145,7 @@ fn advisory_cooldown_and_once_pair_history_have_distinct_lifetimes() {
     assert_eq!(row.events, ["delivered"]);
     assert_eq!(row.event, polylogue_model::DeliveryEvent::Advice);
     assert_eq!(
-        positive(&w, "different-prefix-recipient", "codex:advisory")["delivery"],
+        call(&w, "different-prefix-recipient", "codex:advisory")["delivery"],
         "different-prefix-recipient",
         "a different identity is not a prefix alias of the original recipient"
     );
@@ -225,7 +166,7 @@ fn advisory_cooldown_and_once_pair_history_have_distinct_lifetimes() {
     );
     assert!(!selected(&w, "Inspect src/parser.rs", CWD).empty);
     assert_eq!(
-        positive(&w, "after-cooldown", "codex:advisory-test")["delivery"],
+        call(&w, "after-cooldown", "codex:advisory-test")["delivery"],
         "after-cooldown"
     );
 }
@@ -244,7 +185,7 @@ fn advisory_records_its_delivery() {
         Some("cwd:/synthetic/repo"),
         true,
     );
-    let advisory = positive(&w, "recorded-advisory", "codex:advisory-recorded");
+    let advisory = call(&w, "recorded-advisory", "codex:advisory-recorded");
     let count = |w: &TestDaemon| {
         let request = crate::test_daemon::Call::new(
             "rows",
@@ -329,33 +270,22 @@ fn an_advisory_store_failure_is_reported() {
         1,
     );
     let limit = ReadLimit::new(std::time::Duration::from_secs(5), Default::default());
-    // A commit can still be changing the scope, which answers empty before
-    // the candidate is read; ask again until the armed read is reached.
-    let answer = loop {
-        let answer = limit.scope(|| {
-            super::super::context(
-                &w.daemon,
-                "advisory-store-failure".into(),
-                &ask,
-                true,
-                Default::default(),
-                &operation,
-            )
-        });
-        if answer.failure().is_some() {
-            break answer;
-        }
-        assert_eq!(
-            serde_json::to_value(crate::test_answers::ok(answer)).unwrap()["prepared"]["empty"],
-            true
-        );
-        w.daemon
-            .scope
-            .read(limit.deadline(), |_| ())
-            .expect("fixture scope is loaded");
-        limit.check().expect("the armed read was never reached");
-        std::thread::yield_now();
-    };
+    let answer = limit.scope(|| {
+        let pending = w.daemon.writer().archive().pending_deliveries();
+        super::super::context(
+            &w.daemon,
+            "advisory-store-failure".into(),
+            &ask,
+            true,
+            Default::default(),
+            &operation,
+            super::super::ContextRead {
+                reader: w.daemon.reads.reader().unwrap(),
+                pending: &pending,
+                reserve: None,
+            },
+        )
+    });
     let failure = answer.failure().expect("a store failure is not silence");
     assert_eq!(failure.code.as_deref(), Some("io"));
     assert!(

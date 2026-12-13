@@ -39,6 +39,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError},
     },
     thread,
     time::{Duration, Instant},
@@ -120,6 +121,10 @@ pub struct ReparseArgs {
     /// version moves. Repeat for several; by default every chain is.
     #[arg(long = "origin", value_parser = origin_name)]
     pub origins: Vec<String>,
+    /// Measure a release upgrade from the copied index's actual parser
+    /// versions and schema. The binary alone determines what needs work.
+    #[arg(long, conflicts_with = "origins")]
+    pub upgrade: bool,
     #[command(flatten)]
     pub cold: ColdArgs,
 }
@@ -145,8 +150,8 @@ pub enum Start<'a> {
     Sample,
     /// A kept archive's stored record without its index.
     StoredRecord(&'a ReindexArgs),
-    /// A kept archive with its index, its chains marked as parsed by
-    /// another parser.
+    /// A kept archive with its index, optionally with selected parser
+    /// versions invalidated to measure replacement at the same revision.
     ParsedAgain(&'a ReparseArgs),
 }
 
@@ -1049,18 +1054,14 @@ impl ReadTiming {
 
 /// Reads at a fixed rate: a listing, a read of its first session, a search
 /// for a title word (or "test" without one), in turn.
-fn read_load(
-    client: Client,
-    per_minute: u32,
-    stop: Arc<AtomicBool>,
-    timings: Arc<Mutex<Vec<ReadTiming>>>,
-) {
+fn read_load(client: Client, per_minute: u32, until: Receiver<()>) -> Vec<ReadTiming> {
+    let mut timings = Vec::new();
     let interval = Duration::from_secs_f64(60.0 / f64::from(per_minute));
     let mut session: Option<(String, Option<String>)> = None;
-    let mut turn = 0usize;
-    while !stop.load(Ordering::Relaxed) {
+    let mut delay = Duration::ZERO;
+    while let Err(RecvTimeoutError::Timeout) = until.recv_timeout(delay) {
         let began = Instant::now();
-        let (class, reply) = match (turn % 3, &session) {
+        let (class, reply) = match (timings.len() % 3, &session) {
             (1, Some((id, _))) => (
                 "read",
                 client.request(&[format!("session:{id}").as_str(), "read", "--budget", "4000"]),
@@ -1093,15 +1094,10 @@ fn read_load(
                 ("list", reply)
             }
         };
-        timings
-            .lock()
-            .expect("read timings")
-            .push(ReadTiming::from_reply(class, reply));
-        turn += 1;
-        if let Some(rest) = interval.checked_sub(began.elapsed()) {
-            thread::sleep(rest);
-        }
+        timings.push(ReadTiming::from_reply(class, reply));
+        delay = interval.saturating_sub(began.elapsed());
     }
+    timings
 }
 
 /// Read latency figures by class: p50, p95 and largest.
@@ -1268,8 +1264,14 @@ pub fn run(
     let capture_sample = from_sample.then_some(&sample);
     let mut run = Run::prepare(workload, capture_sample, &out, binary, limits, wrapper)?;
     // A reindex and a reparse start from stored originals alone, including
-    // stored exports; a reparse keeps the index they were parsed into, every
-    // chain marked as parsed by another parser.
+    // stored exports. A reparse keeps the index they were parsed into.
+    let reparse = match start {
+        Start::ParsedAgain(from) => Some(json!({
+            "mode": if from.upgrade { "release_upgrade" } else { "forced_version_change" },
+            "origins": from.origins,
+        })),
+        _ => None,
+    };
     let mut removed_index = Vec::new();
     let mut reparsed_chains = None;
     let external_index = match start {
@@ -1292,10 +1294,12 @@ pub fn run(
                     .as_deref()
                     .map(|root| (root, run.id.as_str())),
             )?;
-            reparsed_chains = Some(mark_parsed_by_another_parser(
-                &run.archive.join("index/index.db"),
-                &from.origins,
-            )?);
+            if !from.upgrade {
+                reparsed_chains = Some(mark_parsed_by_another_parser(
+                    &run.archive.join("index/index.db"),
+                    &from.origins,
+                )?);
+            }
             index
         }
     };
@@ -1350,11 +1354,11 @@ pub fn run(
         );
         thread::spawn(move || import_all(client, exports, started, stop, imports, done))
     });
-    let reads = Arc::new(Mutex::new(Vec::new()));
+    let (finish_reads, until) = mpsc::channel();
     let reader = (args.reads_per_minute > 0).then(|| {
-        let (client, stop, reads) = (run.client.clone(), stop.clone(), reads.clone());
+        let client = run.client.clone();
         let per_minute = args.reads_per_minute;
-        thread::spawn(move || read_load(client, per_minute, stop, reads))
+        thread::spawn(move || read_load(client, per_minute, until))
     });
     let mut progress =
         fs::File::create(run.dir.join("progress.jsonl")).map_err(|e| e.to_string())?;
@@ -1442,8 +1446,12 @@ pub fn run(
         }
     };
     let end_seconds = started.elapsed().as_secs_f64();
-    let log_mark = daemon::log_length(&run.log);
     stop.store(true, Ordering::Relaxed);
+    // Close the measurement window before requesting shutdown. Finish any
+    // probe already in flight on the serving daemon and keep its result.
+    drop(finish_reads);
+    let timings = reader.map(thread::JoinHandle::join).transpose();
+    let log_mark = daemon::log_length(&run.log);
     unit_pressure = unit_pressure.add(unit.pressure().unwrap_or_default());
     memory_now = unit.memory_events().unwrap_or(memory_now);
     accounting = accounting.add(unit.finish(pid, Duration::from_secs(600)));
@@ -1453,9 +1461,12 @@ pub fn run(
     let accounted_seconds = started.elapsed().as_secs_f64();
     let others = host_after.others(host_before, accounting, accounted_seconds);
     let quiet = daemon::quiet(&others);
-    for worker in [importer, reader].into_iter().flatten() {
+    if let Some(worker) = importer {
         let _ = worker.join();
     }
+    let timings = timings
+        .map_err(|_| "read load panicked")?
+        .unwrap_or_default();
     let load = load.finish()?;
     let imports_done = *imports_done.lock().expect("import end");
     let imports = imports.lock().expect("import log").clone();
@@ -1607,7 +1618,7 @@ pub fn run(
             restart["spent_getting_back"]["read_bytes"].as_f64(),
         );
     }
-    let reads = read_figures(&mut figures, &reads.lock().expect("read timings"));
+    let reads = read_figures(&mut figures, &timings);
     let time_left = time_left_check(&observations, converged);
     for (point, check) in time_left["at"].as_object().into_iter().flatten() {
         figures.time(
@@ -1616,16 +1627,20 @@ pub fn run(
         );
     }
     figures.time("wall_seconds", Some(converged.unwrap_or(end_seconds)));
+    let mut conditions = run.conditions(json!({
+        "poll_seconds": args.poll_seconds, "reads_per_minute": args.reads_per_minute,
+        "index_root": args.index_root,
+        "stops": stops.iter().map(ToString::to_string).collect::<Vec<_>>(),
+    }));
+    if let Some(reparse) = reparse {
+        conditions["reparse"] = reparse;
+    }
     let results = Results {
         workload,
         run: run.id.clone(),
         binary: binary_json,
         sample: sample.to_json(),
-        conditions: run.conditions(json!({
-            "poll_seconds": args.poll_seconds, "reads_per_minute": args.reads_per_minute,
-            "index_root": args.index_root,
-            "stops": stops.iter().map(ToString::to_string).collect::<Vec<_>>(),
-        })),
+        conditions,
         outcome: outcome.into(),
         quiet: Some(quiet),
         figures,

@@ -98,6 +98,9 @@ fn a_failure_after_a_build_range_leaves_a_diagnosis_at_the_committed_cursor() {
     // Commit one complete line before the next parser call fails.
     fault::arm("parse", "scratch-failure.jsonl", Action::Panic, 1, 1);
     let (mut engine, _lock) = w.engine(first.len() as u64);
+    // Replay only the retained range. Capturing the disappearance here
+    // would invalidate this parse and consume the fault on a stale attempt.
+    engine.config.captures = false;
     let pass = engine.run_until_idle().unwrap();
     assert_eq!(pass.errors.len(), 1, "{:?}", pass.errors);
     assert!(pass.errors[0].to_string().contains("panicked"));
@@ -115,6 +118,9 @@ fn a_failure_after_a_build_range_leaves_a_diagnosis_at_the_committed_cursor() {
     // The one-shot fault is gone, but this version's failed attempt is
     // already recorded. An idle pass should not try it again.
     fault::clear();
+    // Let acquisition record the missing file. Its bytes and the parser
+    // version have not changed, so the committed diagnosis still holds.
+    engine.config.captures = true;
     let idle = engine.run_until_idle().unwrap();
     assert!(idle.errors.is_empty(), "{:?}", idle.errors);
     assert_eq!(idle.bytes_read, 0);

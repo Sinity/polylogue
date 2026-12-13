@@ -30,7 +30,9 @@
 //! Its output is versioned by [`crate::content_ids::PART`].
 
 use crate::content_ids;
-use polylogue_model::{Alias, IdKind, Json, MessageId, MessageRow, Output, SessionId};
+use polylogue_model::{
+    Alias, CopyObservation, IdKind, Json, MessageId, MessageRow, Output, SessionId,
+};
 use std::collections::{HashMap, HashSet};
 
 /// The rows a chain's parse already holds before the step being settled.
@@ -218,27 +220,24 @@ impl<B: EarlierRows> ChainNames<B> {
         let entry = |new: bool| if new { ENTRY_BYTES } else { 0 };
         for row in &out.messages {
             let mut new_session = false;
-            let opened = self
-                .opened
-                .entry(row.message.session.clone())
-                .or_insert_with(|| {
-                    new_session = true;
-                    (row.offset, row.message.id.clone())
-                });
+            let opened = self.opened.entry(row.session().clone()).or_insert_with(|| {
+                new_session = true;
+                (row.offset, row.message.id.clone())
+            });
             if row.offset >= opened.0 {
                 *opened = (row.offset, row.message.id.clone());
             }
             self.held += entry(new_session);
             let new = self
                 .sessions
-                .insert(row.message.id.clone(), row.message.session.clone())
+                .insert(row.message.id.clone(), row.session().clone())
                 .is_none();
             self.held += entry(new);
             if let Some(key) = &row.response {
                 self.held += row_bytes(row);
                 if let Some(replaced) = self
                     .responses
-                    .insert((row.message.session.clone(), key.clone()), row.clone())
+                    .insert((row.session().clone(), key.clone()), row.clone())
                 {
                     self.held -= row_bytes(&replaced);
                 }
@@ -347,7 +346,14 @@ fn settle_from<E>(
     let written = number_content(out, &written, earlier, start)?;
     let mut seen = std::collections::HashSet::new();
     out.links.retain(|link| seen.insert(link.clone()));
-    dedup(&mut out.prefix_copies);
+    let mut declared = HashSet::new();
+    out.copies.retain(|copy| match copy {
+        CopyObservation::Source {
+            run,
+            expected_members,
+        } => declared.insert((run.clone(), *expected_members)),
+        CopyObservation::Member { .. } => true,
+    });
     Ok(written)
 }
 
@@ -481,8 +487,12 @@ fn number_content<E>(
             rename(at)?;
         }
     }
-    for member in &mut out.prefix_members {
-        rename(&mut member.message)?;
+    for copy in &mut out.copies {
+        if let CopyObservation::Member { run, message, .. } = copy
+            && run.source.is_none()
+        {
+            rename(message)?;
+        }
     }
     for alias in &mut out.aliases {
         if let Some(target) = &mut alias.target {
@@ -625,12 +635,12 @@ fn join<E>(
                 if let Some(parent) = row.message.parent.take() {
                     row.message.parent = resolve(&names, earlier, parent)?;
                 }
-                sessions.insert(row.message.id.clone(), row.message.session.clone());
+                sessions.insert(row.message.id.clone(), row.session().clone());
                 let Some(key) = row.response.clone() else {
-                    opened.insert(row.message.session.clone(), row.message.id.clone());
+                    opened.insert(row.session().clone(), row.message.id.clone());
                     continue;
                 };
-                let response = (row.message.session.clone(), key);
+                let response = (row.session().clone(), key);
                 let alias = if let Some(&first) = open.get(&response) {
                     removed[index] = true;
                     let part = out.messages[index].clone();
@@ -652,7 +662,7 @@ fn join<E>(
                 } else {
                     open.insert(response, index);
                     let row = &out.messages[index];
-                    opened.insert(row.message.session.clone(), row.message.id.clone());
+                    opened.insert(row.session().clone(), row.message.id.clone());
                     continue;
                 };
                 reordered = true;
@@ -746,16 +756,6 @@ fn remove_messages(out: &mut Output, removed: &[bool]) {
         .collect();
     kept.sort_by_key(|row| row.offset);
     out.messages = kept;
-}
-
-fn dedup<T: PartialEq>(items: &mut Vec<T>) {
-    let mut kept: Vec<T> = Vec::with_capacity(items.len());
-    for item in items.drain(..) {
-        if !kept.contains(&item) {
-            kept.push(item);
-        }
-    }
-    *items = kept;
 }
 
 #[cfg(test)]

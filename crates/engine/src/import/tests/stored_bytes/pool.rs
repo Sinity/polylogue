@@ -119,7 +119,14 @@ fn an_index_being_replaced_follows_the_archive_and_then_serves() {
     let bytes = image_record("image", "archived-only", "from the archive", &encoded);
     let prepared = serving.archive.prepare_bytes(bytes.as_bytes()).unwrap();
     let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
-    let batch = serving.import_batch(&path, origin, None, None, prepared.hash(), prepared.len());
+    let batch = serving.file_import().import_batch(
+        &path,
+        origin,
+        None,
+        None,
+        prepared.hash(),
+        prepared.len(),
+    );
     serving.writer.store_bytes(prepared, batch).unwrap();
     let hash = polylogue_model::BlobHash::of(&decoded);
     assert_catalogued(&serving, &hashed_blobs::Hash(hash.0), false);

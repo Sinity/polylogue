@@ -537,6 +537,7 @@ pub static TOOLS: &[Tool] = &[
             at("tmp/*/chats/session-*.json", SideKind::SessionFile),
             at("tmp/*/chats/session-*.jsonl", SideKind::SessionFile),
             at("tmp/*/chats/*/*.json", SideKind::SessionFile),
+            at("tmp/*/chats/*/*.jsonl", SideKind::SessionFile),
             at("tmp/*/tool-outputs/session-*/*", SideKind::ToolOutput),
             at("tmp/*/logs.json", SideKind::PromptHistory),
             at("history/**", SideKind::FileHistory),

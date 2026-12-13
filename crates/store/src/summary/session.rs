@@ -3,9 +3,9 @@
 //! every input states about it (`session_parse`), by rules that depend on
 //! the records and their times, never on which input arrived first:
 //!
-//! - an input's time is the span of the messages it holds for the session
-//!   (`message_parse`); an input with none has no time and sorts after
-//!   every timed one;
+//! - an input's time is the displayed time span of the session's messages
+//!   with a statement associated to them from that input; an input with
+//!   none has no time and sorts after every timed one;
 //! - kind: the earliest input's (a resumed or copied session's later files
 //!   restate the kind the first one recorded); Hermes' state database states
 //!   the kind where a snapshot does not;

@@ -27,9 +27,10 @@ use crate::{EngineError, Report, parser_versions};
 use polylogue_model::Failure;
 use polylogue_store::archive::writer::Position;
 use polylogue_store::read::OrderKey;
+use polylogue_store::writer::PublicationOutcome;
 use polylogue_store::{ReadPool, WriterSender};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -40,40 +41,54 @@ const PAGE_INPUTS_PER_WORKER: usize = 4;
 /// waits before it is read again.
 use crate::retry::RETRY_AFTER;
 
-/// Break ties in worker rank by descending input ID, then the current
-/// chain before older ones.
-type Place = (Rank, Reverse<String>, bool, Reverse<i64>);
+/// Only one chain of an input is eligible at once. The discovery
+/// query orders its siblings, current first, then newest chain first.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Place {
+    rank: Rank,
+    input: Reverse<String>,
+}
 
 fn place(chain: &Pending) -> Place {
-    (
-        chain.rank(),
-        Reverse(chain.input.id.clone()),
-        !chain.current,
-        Reverse(chain.chain),
-    )
+    Place {
+        rank: chain.rank(),
+        input: Reverse(chain.input.id.clone()),
+    }
+}
+
+/// Only the front of an idle input's plan may appear in the ready order.
+/// An archive change while leased supersedes the plan on release.
+#[derive(Default)]
+struct InputWork {
+    plan: VecDeque<Pending>,
+    lease: Lease,
+    /// True if only the walk requested a new plan.
+    after: Option<bool>,
+}
+
+#[derive(Default)]
+enum Lease {
+    #[default]
+    Idle,
+    Parsing,
+    /// Terminal admission may arrive before or after the worker's reply.
+    /// Both it and the outer publication are part of this input's lease.
+    Publishing(Box<Parsed>),
 }
 
 pub(crate) struct CatchUp {
     pub(crate) writer: WriterSender,
     pub(crate) reads: Arc<ReadPool>,
-    blobs: Arc<polylogue_store::blobs::Blobs>,
+    pub(crate) wake: crossbeam_channel::Sender<()>,
     chunk: u64,
-    /// Chains read as pending and not yet handed to a worker.
-    ready: BTreeMap<Place, Pending>,
-    /// Inputs a parse is in flight for.
-    in_flight: HashSet<String>,
-    /// Inputs the archive committed again while their parse was in flight:
-    /// their chains are judged when it ends, from the state it leaves. True
-    /// for one that only the walk found, whose chains stay the walk's.
-    read_after: HashMap<String, bool>,
-    /// Inputs whose last parse the writer has taken and may not have
-    /// committed: their chains are judged after a commit.
-    uncommitted: HashSet<String>,
+    ready: BTreeSet<Place>,
+    inputs: HashMap<String, InputWork>,
+    stopping: bool,
     walk: Walk,
     /// The inputs commit number whose inputs have all been looked at.
     looked_through: u64,
     /// Chains whose parse failed for a cause other than their bytes.
-    pub(crate) retries: Retries<(String, i64)>,
+    pub(crate) retries: Retries<(String, i64, Option<polylogue_store::assets::Sidecar>)>,
     results: (
         crossbeam_channel::Sender<Outcome>,
         crossbeam_channel::Receiver<Outcome>,
@@ -99,20 +114,20 @@ enum Walk {
 impl CatchUp {
     pub(crate) fn new(
         writer: WriterSender,
-        blobs: Arc<polylogue_store::blobs::Blobs>,
         read_memory: u64,
         chunk: u64,
+        wake: crossbeam_channel::Sender<()>,
     ) -> Result<Self, EngineError> {
+        writer.wake_catch_up(wake.clone());
         let through = writer.archive().committed_position();
         Ok(Self {
             reads: Arc::new(writer.read_pool(1, read_memory)?),
             writer,
-            blobs,
             chunk,
-            ready: BTreeMap::new(),
-            in_flight: HashSet::new(),
-            read_after: HashMap::new(),
-            uncommitted: HashSet::new(),
+            wake,
+            ready: BTreeSet::new(),
+            inputs: HashMap::new(),
+            stopping: false,
             walk: Walk::Wanted(through),
             looked_through: 0,
             retries: Retries::default(),
@@ -143,15 +158,19 @@ impl CatchUp {
     /// Judges the chains of `input` at a later step, as the walk's when
     /// `walked` and nothing else asked for it.
     fn read_later(&mut self, input: String, walked: bool) {
-        self.read_after
-            .entry(input)
-            .and_modify(|later| *later &= walked)
-            .or_insert(walked);
+        let work = self.inputs.entry(input).or_default();
+        let mut walked = walked && work.after.unwrap_or(true);
+        if let Some(front) = work.plan.front() {
+            walked &= front.walked;
+            self.ready.remove(&place(front));
+        }
+        work.after = Some(walked);
+        work.plan.clear();
     }
 
     /// Reads now the chains that wait to be tried again.
     pub(crate) fn retry_now(&mut self) {
-        for (input, _) in self.retries.due(Instant::now() + RETRY_AFTER) {
+        for (input, ..) in self.retries.due(Instant::now() + RETRY_AFTER) {
             self.read_later(input, false);
         }
     }
@@ -165,9 +184,7 @@ impl CatchUp {
     /// archive commit has been looked at. The walk may still have pages to
     /// read ([`Self::walked`]).
     pub(crate) fn quiet(&self) -> bool {
-        self.ready.is_empty()
-            && self.in_flight.is_empty()
-            && self.read_after.is_empty()
+        self.inputs.is_empty()
             && (matches!(self.walk, Walk::Wanted(_))
                 || self.looked_through >= self.writer.archive().committed_position().inputs)
     }
@@ -185,91 +202,51 @@ impl CatchUp {
         self.walked() && self.quiet() && self.looked_through >= inputs
     }
 
-    /// Whether a chain of one of `inputs`, committed through `position`,
-    /// may still be pending: not looked at yet, read as pending or being
-    /// parsed.
-    pub(crate) fn behind(&self, inputs: &HashSet<String>, position: u64) -> bool {
-        matches!(self.walk, Walk::Wanted(_))
-            || self.looked_through < position
-            || inputs
-                .iter()
-                .any(|input| self.in_flight.contains(input) || self.read_after.contains_key(input))
-            || self
-                .ready
-                .values()
-                .any(|chain| inputs.contains(&chain.input.id))
+    /// The archive frontier accepted for discovery. Read the actual chain
+    /// states to establish visibility of any particular import.
+    pub(crate) fn looked_through(&self) -> u64 {
+        self.looked_through
     }
 
     /// Commits what the writer has taken, so a read sees it.
     pub(crate) fn commit(&mut self, report: &mut Report) -> Result<(), EngineError> {
         let _doing = polylogue_store::activity::doing("waiting for the writer");
         let written = self.writer.flush_rows()?;
-        self.uncommitted.clear();
         report.record_writes(written);
+        self.take_results(self.stopping, report)?;
         Ok(())
     }
 
     /// Takes the parses that ended, reads what is pending and hands it to
-    /// free workers. Never waits for a worker; a read of the index's state
-    /// waits for the writer only when that state may not be committed.
+    /// free workers. Publication is observed without waiting on a writer.
     /// With `hold_walk`, chains the walk found wait and the walk reads no
     /// further: a new index is being built that will hold their parses, so
-    /// parsing them into this one would be work thrown away. `went_idle`
-    /// when the pool has just become idle.
+    /// parsing them into this one would be work thrown away.
     pub(crate) fn step(
         &mut self,
         pool: &Pool,
         hold_walk: bool,
         stopping: bool,
-        went_idle: bool,
         report: &mut Report,
         phases: &mut Phases,
     ) -> Result<(), EngineError> {
-        while let Ok(outcome) = self.results.1.try_recv() {
-            match outcome {
-                Outcome::Parsed(parsed) => self.ended(*parsed, stopping, report),
-                Outcome::Lost {
-                    input,
-                    chain,
-                    subject,
-                    panic,
-                } => {
-                    // Nothing is known of what the parse did: the chain is
-                    // judged again, and what failed is shown meanwhile.
-                    self.in_flight.remove(&input);
-                    self.uncommitted.insert(input.clone());
-                    let failure =
-                        Failure::bug(subject, format!("ending its parse panicked: {panic}"));
-                    report.errors.push(failure.clone());
-                    self.retries.failed(
-                        (input, chain),
-                        failure,
-                        Some(Instant::now() + RETRY_AFTER),
-                    );
-                }
-            }
+        self.stopping = stopping;
+        let finished = self.take_results(stopping, report)?;
+        if stopping {
+            return Ok(());
         }
-        for (input, _) in self.retries.due(Instant::now()) {
+        for (input, ..) in self.retries.due(Instant::now()) {
             self.read_later(input, false);
         }
-        self.begin_walk(report)?;
-        self.read_set_aside(report)?;
-        self.read_committed(report)?;
+        self.begin_walk()?;
+        self.read_committed()?;
+        self.read_set_aside()?;
         if !hold_walk {
-            self.read_walk(pool.workers(), report, phases)?;
+            self.read_walk(pool.workers(), phases)?;
         }
-        // Nothing more is coming to the writer: its open batch commits now
-        // rather than after its idle wait. A task waiting for room is not
-        // such a case: the writer makes room by taking in what it holds,
-        // which needs no commit, and ending its batch there would compose
-        // the sessions it names again at every part.
-        if went_idle {
-            self.writer.nothing_coming();
-        }
-        // At a stop nothing is handed to the workers: a chain taken out
-        // of the ready ones would be in nobody's hands.
-        if !stopping {
-            self.dispatch(pool, hold_walk)?;
+        self.dispatch(pool, hold_walk)?;
+        if finished && self.ready.is_empty() {
+            self.finish_batch();
         }
         if matches!(self.walk, Walk::Reading { read: true, .. }) && self.quiet() {
             self.walk = Walk::Done;
@@ -280,18 +257,30 @@ impl CatchUp {
         Ok(())
     }
 
+    /// A worker queue can drain between pages. Check this index's
+    /// leases after dispatch: even a parse waiting for room can send
+    /// another part. A yielded parser, however, needs the writer to
+    /// publish its checkpoint before it can resume.
+    fn finish_batch(&self) {
+        let mut resumes = false;
+        for work in self.inputs.values() {
+            match &work.lease {
+                Lease::Idle | Lease::Parsing => return,
+                Lease::Publishing(parsed) => resumes |= matches!(parsed.end, End::Yielded),
+            }
+        }
+        self.writer.parses_drained(resumes);
+    }
+
     /// Starts the walk once the index has taken in the commits through its
     /// cutoff: the order it walks in is the index's.
-    fn begin_walk(&mut self, report: &mut Report) -> Result<(), EngineError> {
+    fn begin_walk(&mut self) -> Result<(), EngineError> {
         let Walk::Wanted(through) = self.walk else {
             return Ok(());
         };
         if !self.writer.followed_position().index_covers(&through) {
             return Ok(());
         }
-        // Export associations come from stored observations and sidecars:
-        // the index has them before it parses a message that names one.
-        crate::import::assets::refresh(&self.reads, &self.writer, &self.blobs, &mut report.errors)?;
         let through = through.inputs;
         self.looked_through = self.looked_through.max(through);
         self.walk = Walk::Reading {
@@ -315,7 +304,7 @@ impl CatchUp {
 
     /// The inputs the archive committed since the last look, once the
     /// index has taken those commits in.
-    fn read_committed(&mut self, report: &mut Report) -> Result<(), EngineError> {
+    fn read_committed(&mut self) -> Result<(), EngineError> {
         if matches!(self.walk, Walk::Wanted(_)) {
             return Ok(());
         }
@@ -327,106 +316,74 @@ impl CatchUp {
             .reads
             .reader()?
             .captured_inputs_between(self.looked_through, committed)?;
+        self.judge(inputs);
         self.looked_through = committed;
-        self.read_inputs(inputs, false, report)
+        Ok(())
     }
 
-    /// The inputs set aside while a parse of theirs was in flight, once it
-    /// is not, and those whose retry is due.
-    fn read_set_aside(&mut self, report: &mut Report) -> Result<(), EngineError> {
-        if self.read_after.is_empty() {
-            return Ok(());
-        }
-        let (inputs, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.read_after)
-            .into_iter()
-            .partition(|(input, _)| !self.in_flight.contains(input));
-        self.read_after.extend(later);
-        let (walked, committed): (Vec<_>, Vec<_>) =
-            inputs.into_iter().partition(|(_, walked)| *walked);
-        self.read_inputs(
-            committed.into_iter().map(|(input, _)| input).collect(),
-            false,
-            report,
-        )?;
-        self.read_inputs(
-            walked.into_iter().map(|(input, _)| input).collect(),
-            true,
-            report,
-        )
-    }
-
-    /// Judges the chains of `inputs` from one read. An input a parse is in
-    /// flight for is read when that parse has ended, and one whose last
-    /// parse may not be committed after a commit: a chain is never read as
-    /// pending from a state that is about to change.
-    fn read_inputs(
-        &mut self,
-        mut inputs: Vec<String>,
-        walked: bool,
-        report: &mut Report,
-    ) -> Result<(), EngineError> {
-        inputs.retain(|input| {
-            let in_flight = self.in_flight.contains(input);
-            if in_flight {
-                self.read_after
-                    .entry(input.clone())
-                    .and_modify(|later| *later &= walked)
-                    .or_insert(walked);
-            }
-            !in_flight
-        });
-        if inputs.is_empty() {
-            return Ok(());
-        }
-        if inputs.iter().any(|input| self.uncommitted.contains(input)) {
-            self.commit(report)?;
-        }
-        let ids: Vec<&str> = inputs.iter().map(String::as_str).collect();
-        let reader = self.reads.reader()?;
-        let mut pending = Vec::new();
-        for ids in ids.chunks(128) {
-            pending.extend(reader.pending_chains_for(ids, parser_versions(), u64::MAX >> 1)?);
-        }
-        drop(reader);
-        let read: HashSet<&str> = inputs.iter().map(String::as_str).collect();
-        // A chain read again replaces what was read of it before, and one
-        // no longer pending is no longer failing.
-        self.ready
-            .retain(|_, chain| !read.contains(chain.input.id.as_str()));
-        let failing: Vec<_> = self
-            .retries
-            .keys()
-            .filter(|(input, chain)| {
-                read.contains(input.as_str())
-                    && !pending
-                        .iter()
-                        .any(|pending| pending.input == *input && pending.chain == *chain)
-            })
-            .cloned()
+    /// Refresh only invalidated plans. An input in flight keeps its
+    /// request, including its priority, until the outcome is known.
+    fn read_set_aside(&mut self) -> Result<(), EngineError> {
+        let requested: Vec<_> = self
+            .inputs
+            .iter()
+            .filter(|(_, work)| matches!(work.lease, Lease::Idle) && work.after.is_some())
+            .map(|(input, _)| input.clone())
             .collect();
-        for chain in failing {
-            self.retries.ended(&chain);
-        }
-        let now = Instant::now();
-        for chain in pending {
-            // A chain that failed waits for its time, whatever names it.
-            if self.retries.waits(&(chain.input.clone(), chain.chain), now) {
-                continue;
+        for ids in requested.chunks(128) {
+            let reader = self.reads.reader()?;
+            let keys: Vec<_> = ids.iter().map(String::as_str).collect();
+            let pending = reader.pending_chains_for(&keys, parser_versions(), i64::MAX as u64)?;
+            let mut plans = HashMap::<String, VecDeque<Pending>>::new();
+            let now = Instant::now();
+            let mut due = HashSet::new();
+            for chain in pending {
+                let key = (chain.input.clone(), chain.chain, chain.sidecar.clone());
+                let waiting = self.retries.waits(&key, now);
+                due.insert(key);
+                let walked = self.inputs[&chain.input].after.expect("requested");
+                if !waiting && let Some(mut chain) = Pending::of(chain, walked, self.chunk) {
+                    chain.plan(&reader)?;
+                    plans
+                        .entry(chain.input.id.clone())
+                        .or_default()
+                        .push_back(chain);
+                }
             }
-            if let Some(chain) = Pending::of(chain, walked, self.chunk) {
-                self.ready.insert(place(&chain), chain);
+            drop(reader);
+            let cleared: Vec<_> = self
+                .retries
+                .keys()
+                .filter(|key| ids.contains(&key.0) && !due.contains(*key))
+                .cloned()
+                .collect();
+            for key in cleared {
+                self.retries.ended(&key);
+            }
+            for input in ids {
+                let work = self.inputs.get_mut(input).expect("requested");
+                work.after = None;
+                work.plan = plans.remove(input).unwrap_or_default();
+                self.release(input);
             }
         }
         Ok(())
     }
 
+    fn release(&mut self, input: &str) {
+        let work = self.inputs.get_mut(input).expect("leased input");
+        work.lease = Lease::Idle;
+        if work.after.is_none() {
+            if let Some(next) = work.plan.front() {
+                self.ready.insert(place(next));
+            } else {
+                self.inputs.remove(input);
+            }
+        }
+    }
+
     /// Reads the walk's next pages while the workers could take more.
-    fn read_walk(
-        &mut self,
-        workers: usize,
-        report: &mut Report,
-        phases: &mut Phases,
-    ) -> Result<(), EngineError> {
+    fn read_walk(&mut self, workers: usize, phases: &mut Phases) -> Result<(), EngineError> {
         let page = (workers * PAGE_INPUTS_PER_WORKER).max(PAGE_INPUTS_PER_WORKER);
         while self.ready.len() < page {
             let Walk::Reading {
@@ -445,8 +402,6 @@ impl CatchUp {
             phases.enter("parsing stored files");
             let reader = self.reads.reader()?;
             let page = reader.pending_chains(parser_versions(), after.as_ref(), *through, page)?;
-            *read = page.next.is_none();
-            *after = page.next;
             if let Some(reached) = page
                 .chains
                 .last()
@@ -455,117 +410,189 @@ impl CatchUp {
             {
                 stage.reached(reached);
             }
-            let chains = page.chains;
-            drop(reader);
-            let mut again = HashSet::new();
-            for chain in chains {
-                if self.in_flight.contains(&chain.input) || self.uncommitted.contains(&chain.input)
-                {
-                    // Its state is about to change: it is read again.
-                    again.insert(chain.input);
-                } else if let Some(chain) = Pending::of(chain, true, self.chunk) {
-                    // A chain the archive committed meanwhile keeps its
-                    // place before the walk's.
-                    let known = self.ready.values().any(|ready| {
-                        ready.input.id == chain.input.id && ready.chain == chain.chain
-                    });
-                    if !known {
-                        stage.add(1);
-                        self.ready.insert(place(&chain), chain);
+            let mut plans = HashMap::<String, VecDeque<Pending>>::new();
+            let now = Instant::now();
+            for chain in page.chains {
+                if let Some(work) = self.inputs.get_mut(&chain.input) {
+                    // A live plan covers the entire history. A new walk
+                    // racing a lease must reconsider it once it publishes.
+                    if !matches!(work.lease, Lease::Idle) {
+                        work.after.get_or_insert(true);
                     }
+                    continue;
+                }
+                if !self.retries.waits(
+                    &(chain.input.clone(), chain.chain, chain.sidecar.clone()),
+                    now,
+                ) && let Some(mut chain) = Pending::of(chain, true, self.chunk)
+                {
+                    chain.plan(&reader)?;
+                    plans
+                        .entry(chain.input.id.clone())
+                        .or_default()
+                        .push_back(chain);
                 }
             }
-            self.read_inputs(again.into_iter().collect(), true, report)?;
+            for (input, plan) in plans {
+                stage.add(plan.len() as u64);
+                self.ready.insert(place(&plan[0]));
+                self.inputs.insert(
+                    input,
+                    InputWork {
+                        plan,
+                        ..Default::default()
+                    },
+                );
+            }
+            *read = page.next.is_none();
+            *after = page.next;
         }
         Ok(())
     }
 
-    /// Hands pending chains to the pool in their order, one chain of an
-    /// input at a time, while a worker will reach them soon.
     fn dispatch(&mut self, pool: &Pool, hold_walk: bool) -> Result<(), EngineError> {
-        let free: Vec<Place> = self
-            .ready
-            .iter()
-            .filter(|(_, chain)| !(hold_walk && chain.walked))
-            .filter(|(_, chain)| !self.in_flight.contains(&chain.input.id))
-            .map(|(place, _)| place.clone())
-            .collect();
-        for place in free {
-            let chain = &self.ready[&place];
-            if self.in_flight.contains(&chain.input.id) {
-                continue;
+        let mut cursor = None;
+        loop {
+            use std::ops::Bound::{Excluded, Unbounded};
+            let next = match &cursor {
+                None => self.ready.first(),
+                Some(previous) => self
+                    .ready
+                    .range::<Place, _>((Excluded(previous), Unbounded))
+                    .next(),
+            };
+            let Some(key) = next.cloned() else { break };
+            let input = &key.input.0;
+            let work = self.inputs.get_mut(input).expect("ready input");
+            let chain = work.plan.front_mut().expect("ready chain");
+            if hold_walk && chain.walked {
+                break;
             }
             if !pool.has_room(chain.kind(), chain.rank())? {
-                // A chain of another kind may still be queued.
+                cursor = Some(key);
                 continue;
             }
-            let mut chain = self.ready.remove(&place).expect("a ready chain");
-            let input = chain.input.id.clone();
-            if !chain.go_on_from(&self.reads)? {
-                // The chain's state is not the one it was read as pending
-                // from: it is judged again.
-                self.read_later(input, chain.walked);
+            // Leave the ready key intact on a read error.
+            let current = chain.go_on_from(&self.reads)?;
+            self.ready.remove(&key);
+            if !current {
+                work.after = Some(chain.walked);
+                work.plan.clear();
+                let _ = self.wake.try_send(());
                 continue;
             }
-            // Dropped only at a stop, where the chain stays pending by its
-            // state for the next start.
+            let chain = work.plan.pop_front().expect("ready chain");
+            work.lease = Lease::Parsing;
             pool.submit(chain.task(self.writer.clone(), self.results.0.clone()));
-            self.in_flight.insert(input);
         }
         Ok(())
     }
 
-    /// A parse ended.
-    fn ended(&mut self, parsed: Parsed, stopping: bool, report: &mut Report) {
-        let Parsed {
-            chain,
-            end,
-            bytes_read,
-            messages,
-            ..
-        } = parsed;
-        let input = chain.input.id.clone();
-        self.in_flight.remove(&input);
-        report.bytes_read += bytes_read;
-        report.messages_written += messages;
-        let failing = (input.clone(), chain.chain);
-        // What the walk hands over nobody waits for: it may still be in
-        // the writer's open batch.
-        if chain.walked {
-            self.uncommitted.insert(input.clone());
+    /// Whether any parse returned on this turn.
+    fn take_results(&mut self, stopping: bool, report: &mut Report) -> Result<bool, EngineError> {
+        let mut finished = false;
+        while let Ok(outcome) = self.results.1.try_recv() {
+            finished = true;
+            match outcome {
+                Outcome::Parsed(parsed) => {
+                    report.bytes_read += parsed.bytes_read;
+                    let work = self
+                        .inputs
+                        .get_mut(&parsed.chain.input.id)
+                        .expect("leased input");
+                    work.lease = Lease::Publishing(parsed);
+                }
+                Outcome::Lost {
+                    input,
+                    chain,
+                    sidecar,
+                    subject,
+                    panic,
+                } => {
+                    let failure =
+                        Failure::bug(subject, format!("ending its parse panicked: {panic}"));
+                    report.errors.push(failure.clone());
+                    self.retries.failed(
+                        (input.clone(), chain, sidecar),
+                        failure,
+                        Some(Instant::now() + RETRY_AFTER),
+                    );
+                    self.release(&input);
+                }
+            }
         }
-        match end {
+        let mut resolved = Vec::new();
+        for (input, work) in &mut self.inputs {
+            if let Lease::Publishing(parsed) = &mut work.lease
+                && parsed.advance(false)
+                && parsed
+                    .chain
+                    .receipt()
+                    .is_none_or(|receipt| receipt.outcome().is_some())
+            {
+                resolved.push(input.clone());
+            }
+        }
+        for input in resolved {
+            let work = self.inputs.get_mut(&input).expect("publishing input");
+            let Lease::Publishing(done) = std::mem::take(&mut work.lease) else {
+                unreachable!("selected a resolved lease");
+            };
+            match done.chain.receipt().and_then(|receipt| receipt.outcome()) {
+                None | Some(PublicationOutcome::Visible) => {
+                    self.ended(&input, *done, stopping, report)
+                }
+                Some(PublicationOutcome::RolledBack(failure)) => {
+                    if !stopping {
+                        self.retries.failed(
+                            (input.clone(), done.chain.chain, done.chain.sidecar.clone()),
+                            failure.clone().doing(&done.chain.subject()),
+                            Some(Instant::now() + RETRY_AFTER),
+                        );
+                    }
+                    self.release(&input);
+                }
+                Some(PublicationOutcome::Unknown) => {
+                    self.read_later(input, done.chain.walked);
+                    return Err(polylogue_store::StoreError::WriterGone.into());
+                }
+            }
+        }
+        Ok(finished)
+    }
+
+    fn ended(&mut self, input: &str, done: Parsed, stopping: bool, report: &mut Report) {
+        report.messages_written += done.messages;
+        let failing = (
+            input.to_owned(),
+            done.chain.chain,
+            done.chain.sidecar.clone(),
+        );
+        match done.end {
             End::Done => self.retries.ended(&failing),
-            End::Stopped | End::Refused => {
-                self.uncommitted.insert(input.clone());
+            End::Stopped | End::Refused | End::Yielded => {
                 if !stopping {
-                    // A chain the walk found stays the walk's: its parts
-                    // go on into the writer's open batch.
-                    self.read_later(input, chain.walked);
+                    self.read_later(input.to_owned(), done.chain.walked);
                 }
             }
             End::Content { failure, recorded } => {
-                let failure = Failure::new(chain.subject(), &failure);
+                let failure = Failure::new(done.chain.subject(), &failure);
                 report.errors.push(failure.clone());
                 if recorded {
                     self.retries.ended(&failing);
                 } else {
-                    // The failure could not be made the chain's state (the
-                    // write of it failed, or a re-parse was refused): the
-                    // parse the chain has stands, and the chain is tried
-                    // again, since what kept it from being recorded may
-                    // pass.
                     self.retries
                         .failed(failing, failure, Some(Instant::now() + RETRY_AFTER));
                 }
             }
             End::Failed(error) => {
-                let failure = Failure::new(chain.subject(), &error);
+                let failure = Failure::new(done.chain.subject(), &error);
                 report.errors.push(failure.clone());
                 self.retries
                     .failed(failing, failure, Some(Instant::now() + RETRY_AFTER));
             }
         }
+        self.release(input);
     }
 }
 

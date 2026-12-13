@@ -13,15 +13,19 @@ use crate::{
     selection::{Selection, contains_order, top_level_refs},
 };
 use query_language::{
+    bind::BoundQuery,
     catalog::NaturalMatch,
     scope::{NodePath, Scope, Typing},
 };
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct QueryBinding {
     /// The query as the shared binder bound it, read by position for its
     /// source, stages, fields, groups and aggregates.
-    pub query: Query,
+    syntax: Syntax,
+    /// Shared field declarations at this query's output boundary.
+    output: Option<Scope>,
     /// What a unit source selects; `None` for a saved result.
     pub selection: Option<Selection>,
     /// A source condition holding an order condition, read over the
@@ -30,6 +34,34 @@ pub struct QueryBinding {
     /// What each transform needs bound when it is lowered as a relation
     /// stage, by its index.
     pub stages: Vec<TransformBinding>,
+}
+
+/// The exact shared root, or syntax owned by an independently bound operand.
+#[derive(Clone)]
+enum Syntax {
+    Shared(Arc<BoundQuery>),
+    Owned(Arc<Query>),
+}
+
+impl Syntax {
+    fn query(&self) -> &Query {
+        match self {
+            Self::Shared(bound) => bound.query(),
+            Self::Owned(query) => query,
+        }
+    }
+}
+
+impl std::fmt::Debug for Syntax {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.query(), f)
+    }
+}
+
+impl PartialEq for Syntax {
+    fn eq(&self, other: &Self) -> bool {
+        self.query() == other.query()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -217,13 +249,43 @@ impl QueryBinding {
     /// `query` bound to Polylogue's units, fields and stages; `typing` is
     /// the shared binder's scopes and operand types for it, when the shared
     /// binder bound it.
-    pub fn of(
+    pub(crate) fn of(
         query: Query,
-        typing: Option<TypingAt<'_>>,
+        typing: TypingAt<'_>,
         binder: &Binder<'_>,
-    ) -> Result<QueryBinding, QueryError> {
-        let typing = typing.as_ref();
-        let selection = Selection::of(&query, binder, typing)?;
+    ) -> Result<Self, QueryError> {
+        Self::bind(Syntax::Owned(Arc::new(query)), typing, binder)
+    }
+
+    pub(crate) fn of_bound(
+        bound: &Arc<BoundQuery>,
+        binder: &Binder<'_>,
+    ) -> Result<Self, QueryError> {
+        Self::bind(
+            Syntax::Shared(bound.clone()),
+            TypingAt {
+                typing: bound.typing(),
+                base: NodePath::default(),
+            },
+            binder,
+        )
+    }
+
+    pub fn query(&self) -> &Query {
+        self.syntax.query()
+    }
+
+    pub fn output_field(&self, name: &str) -> Option<query_language::catalog::Field> {
+        self.output
+            .as_ref()?
+            .field(name)
+            .map(crate::compile::schema::output_field)
+    }
+
+    fn bind(syntax: Syntax, typing: TypingAt<'_>, binder: &Binder<'_>) -> Result<Self, QueryError> {
+        let query = syntax.query();
+        let typing = Some(&typing);
+        let selection = Selection::of(query, binder, typing)?;
         let scope = typing.and_then(TypingAt::query);
         let (first, mut unit) = match (&selection, &query.source) {
             (Some(selection), _) => (selection.relations_from, Some(selection.unit)),
@@ -335,8 +397,16 @@ impl QueryBinding {
                 }
             };
         }
+        let output = scope.map(|scope| {
+            scope
+                .transforms
+                .last()
+                .map_or(&scope.source, |stage| &stage.after)
+                .clone()
+        });
         Ok(QueryBinding {
-            query,
+            syntax,
+            output,
             selection,
             source_condition,
             stages,
@@ -384,7 +454,7 @@ fn unit_rows(
 }
 
 /// The top-level `exists` and `seq` conditions, which `| matches` reads.
-fn match_patterns(condition: &Condition) -> Vec<&Condition> {
+pub(crate) fn match_patterns(condition: &Condition) -> Vec<&Condition> {
     top_level_refs(condition)
         .into_iter()
         .filter(|condition| {

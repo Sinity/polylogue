@@ -67,7 +67,8 @@ fn trace_maps_a_record_across_every_stored_extent() {
     let index = Connection::open(archive.archive.index_db()).unwrap();
     index
         .execute(
-            "UPDATE message SET source_start=1,source_length=2 WHERE id='claude-code:trace-p1'",
+            "UPDATE message_parse SET source_start=1,source_length=2
+             WHERE pk=(SELECT statement_pk FROM message WHERE id='claude-code:trace-p1')",
             [],
         )
         .unwrap();
@@ -78,7 +79,7 @@ fn trace_maps_a_record_across_every_stored_extent() {
         .unwrap()
         .unwrap();
     assert!(
-        matches!(&card.chain[1],TraceStep::InputRecord{input,chain:1,start:1,end:3,route:Route::Live,shown:true} if input=="input-trace")
+        matches!(&card.chain[1],TraceStep::InputRecord{input,chain:1,start:1,end:3,route:Route::Live,shown:true,..} if input=="input-trace")
     );
     let extents: Vec<_> = card
         .chain
@@ -113,7 +114,8 @@ fn trace_states_a_record_beyond_the_reader_checkpoint() {
     let index = Connection::open(archive.archive.index_db()).unwrap();
     index
         .execute(
-            "UPDATE message SET source_start=1,source_length=2 WHERE id='claude-code:trace-p1'",
+            "UPDATE message_parse SET source_start=1,source_length=2
+             WHERE pk=(SELECT statement_pk FROM message WHERE id='claude-code:trace-p1')",
             [],
         )
         .unwrap();
@@ -160,7 +162,8 @@ fn trace_preserves_missing_range_and_checks_block_span_and_call_identity() {
     let index = Connection::open(archive.archive.index_db()).unwrap();
     index
         .execute(
-            "UPDATE message SET source_length=0 WHERE id='claude-code:trace-p1'",
+            "UPDATE message_parse SET source_length=0
+             WHERE pk=(SELECT statement_pk FROM message WHERE id='claude-code:trace-p1')",
             [],
         )
         .unwrap();
@@ -257,7 +260,8 @@ fn trace_states_when_the_reader_checkpoint_stops_before_the_record() {
     let index = Connection::open(archive.archive.index_db()).unwrap();
     index
         .execute(
-            "UPDATE message SET source_start=1,source_length=2 WHERE id='claude-code:trace-p1'",
+            "UPDATE message_parse SET source_start=1,source_length=2
+             WHERE pk=(SELECT statement_pk FROM message WHERE id='claude-code:trace-p1')",
             [],
         )
         .unwrap();
@@ -281,11 +285,12 @@ fn trace_reads_the_statements_of_its_message_and_no_other() {
 
     let mut archive = WriterArchive::new();
     for session in ["trace", "copy", "shared", "other"] {
+        let name = if session == "copy" { "local" } else { "answer" };
         archive.write(
             session,
             vec![message_in(
                 &format!("claude-code:{session}"),
-                &format!("claude-code:{session}~answer"),
+                &format!("claude-code:{session}~{name}"),
                 Role::Assistant,
                 1,
                 vec![Block::Text {
@@ -297,15 +302,19 @@ fn trace_reads_the_statements_of_its_message_and_no_other() {
     let index = crate::archive::open_write(&archive.archive.index_db(), 64).unwrap();
     index
         .execute_batch(
-            // The copy's statement of the message stands beside its row.
-            "INSERT INTO message_other_parse(input_pk,chain,message_id,session_id,source_start,source_length,
+            // The copy states the traced message under its own source coordinates.
+            "INSERT INTO message_parse(input_pk,chain,message_id,session_id,source_start,source_length,
                 position,record_position,route,finish_state,id_kind,hash,content_group,content_start,
-                content_length,message_pk)
-             SELECT c.input_pk,c.source_chain,c.id,'claude-code:copy',c.source_start,c.source_length,
-                c.position,c.record_position,'copy',c.finish_state,c.id_kind,c.version_hash,
-                c.content_group,c.content_start,c.content_length,
+                content_length,text_keys,block_shape,message_pk)
+             SELECT p.input_pk,p.chain,'claude-code:copy~answer',p.session_id,p.source_start,p.source_length,
+                p.position,p.record_position,'copy',p.finish_state,p.id_kind,p.hash,
+                p.content_group,p.content_start,p.content_length,p.text_keys,p.block_shape,
                 (SELECT pk FROM message WHERE id='claude-code:trace~answer')
-             FROM message c WHERE c.id='claude-code:copy~answer';",
+             FROM message m JOIN message_parse p ON p.pk=m.statement_pk
+             WHERE m.id='claude-code:copy~local';
+             INSERT INTO message_route(message_pk,field_group,statement_pk)
+             SELECT p.message_pk,'model',p.pk FROM message_parse p
+             WHERE p.message_id='claude-code:copy~answer';",
         )
         .unwrap();
     let pool = archive.reads().unwrap();
@@ -317,6 +326,11 @@ fn trace_reads_the_statements_of_its_message_and_no_other() {
             source_end: 1,
             route: Route::Live,
             shown: true,
+            stated_message: MessageId::parse("claude-code:trace~answer").unwrap(),
+            stated_session: SessionId::parse("claude-code:trace").unwrap(),
+            renamed: false,
+            sparse: false,
+            field_groups: Json(vec![]),
         },
         TraceSource {
             input: "input-copy".into(),
@@ -325,6 +339,11 @@ fn trace_reads_the_statements_of_its_message_and_no_other() {
             source_end: 1,
             route: Route::Copy,
             shown: false,
+            stated_message: MessageId::parse("claude-code:copy~answer").unwrap(),
+            stated_session: SessionId::parse("claude-code:copy").unwrap(),
+            renamed: true,
+            sparse: false,
+            field_groups: Json(vec![FieldGroup::Model]),
         },
     ];
     let measure = || {
@@ -343,14 +362,15 @@ fn trace_reads_the_statements_of_its_message_and_no_other() {
     index
         .execute_batch(
             "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2000)
-             INSERT INTO message_other_parse(
-                input_pk,chain,message_id,session_id,source_start,source_length,position,
-                record_position,route,finish_state,id_kind,hash,block_shape,content_group,content_start,content_length
+             INSERT INTO message_parse(
+                input_pk,chain,message_id,session_id,source_start,source_length,position,record_position,
+                route,finish_state,id_kind,hash,block_shape,content_group,content_start,content_length,text_keys
              )
-             SELECT p.input_pk,p.source_chain,'claude-code:unrelated-'||x,'claude-code:other',p.source_start,
-                p.source_length,p.position,p.record_position,p.route,p.finish_state,p.id_kind,p.version_hash,
-                p.block_shape,p.content_group,p.content_start,p.content_length
-             FROM n CROSS JOIN message p WHERE p.id='claude-code:other~answer';",
+             SELECT p.input_pk,p.chain,'claude-code:unrelated-'||x,p.session_id,p.source_start,
+                p.source_length,p.position,p.record_position,p.route,p.finish_state,p.id_kind,p.hash,
+                p.block_shape,p.content_group,p.content_start,p.content_length,p.text_keys
+             FROM n CROSS JOIN message m JOIN message_parse p ON p.pk=m.statement_pk
+             WHERE m.id='claude-code:other~answer';",
         )
         .unwrap();
     let after = measure();

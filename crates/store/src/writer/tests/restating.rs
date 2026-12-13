@@ -42,7 +42,7 @@ fn active(w: &TestArchive) -> Vec<Json> {
 }
 
 #[test]
-fn a_replaced_chain_recomputes_the_marks_of_its_session() {
+fn a_replaced_chain_recomputes_only_the_marks_its_changes_affect() {
     let w = test_archive();
     let mut messages = restating("messages", 0, &[("a", "A"), ("b", "B"), ("c", "C")]);
     messages.parse[0].output.messages[1].message.parent =
@@ -70,7 +70,7 @@ fn a_replaced_chain_recomputes_the_marks_of_its_session() {
     let marker = event("active_leaf", Some("claude-code:b"), 1);
     let replace = |batch: &Batch, chain| {
         let mut replacement = Replacement::new().unwrap();
-        replacement.push(&mut batch.parse[0].clone()).unwrap();
+        replacement.push(batch.parse[0].clone()).unwrap();
         w.writer
             .replace_chain(batch.input.clone(), chain, batch.length, replacement)
             .unwrap();
@@ -94,13 +94,11 @@ fn a_replaced_chain_recomputes_the_marks_of_its_session() {
     assert_eq!(path(), [Some(1), Some(1), Some(0)]);
     conn.execute_batch(
         "CREATE TABLE recomputed_marks(name TEXT NOT NULL);
-         CREATE TRIGGER inserted_mark AFTER INSERT ON summary_state
-         WHEN new.name IN ('duplicates','active_path') BEGIN
-           INSERT INTO recomputed_marks(name) VALUES (new.name);
+         CREATE TRIGGER path_mark AFTER UPDATE OF on_active_path ON message BEGIN
+           INSERT INTO recomputed_marks(name) VALUES ('active_path');
          END;
-         CREATE TRIGGER updated_mark AFTER UPDATE OF version ON summary_state
-         WHEN new.name IN ('duplicates','active_path') BEGIN
-           INSERT INTO recomputed_marks(name) VALUES (new.name);
+         CREATE TRIGGER duplicate_mark AFTER UPDATE OF duplicate_of ON message BEGIN
+           INSERT INTO recomputed_marks(name) VALUES ('duplicates');
          END;",
     )
     .unwrap();
@@ -119,10 +117,8 @@ fn a_replaced_chain_recomputes_the_marks_of_its_session() {
         conn.query_row("SELECT count(*) FROM recomputed_marks", [], |row| row
             .get::<_, i64>(0))
             .unwrap(),
-        // A replaced chain's sessions are summarized again from their first
-        // row, whichever of its statements changed: the marks of repeated
-        // messages and of the active path are both computed again.
-        2
+        // A hook timestamp affects neither repeated messages nor the path.
+        0
     );
     assert_eq!(path(), [Some(1), Some(1), Some(0)]);
 
@@ -136,7 +132,16 @@ fn a_replaced_chain_recomputes_the_marks_of_its_session() {
             |row| row.get::<_, i64>(0)
         )
         .unwrap(),
-        2
+        3
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM recomputed_marks WHERE name='duplicates'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
     );
 
     hooks.parse[0].output.push_event(marker);
@@ -151,8 +156,8 @@ fn a_replaced_chain_recomputes_the_marks_of_its_session() {
 // A complete reparse orders its collected observations by their source records.
 fn replace_observations(w: &TestArchive, observations: &std::collections::BTreeMap<u64, Batch>) {
     let mut replacement = Replacement::new().unwrap();
-    for mut b in observations.values().cloned() {
-        replacement.push(&mut b.parse[0]).unwrap();
+    for b in observations.values() {
+        replacement.push(b.parse[0].clone()).unwrap();
     }
     w.writer
         .replace_chain(
@@ -337,7 +342,7 @@ fn empty_and_nonempty_path_markers_replace_each_other_in_both_replay_orders() {
 }
 
 #[test]
-fn absent_or_malformed_leaf_is_unknown_and_rule_upgrade_rederives_an_empty_path() {
+fn absent_or_malformed_leaf_is_unknown_and_an_explicit_empty_path_applies_immediately() {
     for invalid in [
         None,
         Some(("active_leaf", None)),
@@ -382,23 +387,9 @@ fn absent_or_malformed_leaf_is_unknown_and_rule_upgrade_rederives_an_empty_path(
             data: Json::Null,
         });
         w.store_reading(b, Some(&SOURCE_RECORD)).unwrap();
+        assert_eq!(activity(), 0);
         w.writer.summarize().unwrap();
         assert_eq!(activity(), 0);
-        let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
-        // As after a rule change: the last pass derived at the earlier version.
-        conn.execute_batch("UPDATE message SET on_active_path=NULL; UPDATE summary_state SET version='6' WHERE name='active_path'; UPDATE meta SET value=json_set(value,'$.active_path','6') WHERE key='summary_versions';").unwrap();
-        w.writer.summarize().unwrap();
-        assert_eq!(activity(), 0);
-        assert_eq!(
-            pool.reader()
-                .unwrap()
-                .query(
-                    "SELECT version FROM summary_state WHERE name='active_path'",
-                    &[]
-                )
-                .unwrap()[0]["version"],
-            "7"
-        );
     }
 }
 
@@ -492,7 +483,7 @@ fn a_replacement_dropped_without_its_end_changes_nothing() {
     };
     let (mut replacement, committed) = Replacement::of(&w.writer.sender(), input, 1, 300).unwrap();
     let mut b = restating("a", 0, &[("a", "A")]);
-    replacement.part(b.parse.remove(0)).unwrap();
+    replacement.push(b.parse.remove(0)).unwrap();
     drop(replacement);
     assert!(committed.recv().is_err());
     w.writer.flush().unwrap();

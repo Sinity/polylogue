@@ -106,18 +106,9 @@ impl From<polylogue_store::StoreError> for Failure {
     }
 }
 
-impl From<polylogue_store::selection::SelectionError> for Failure {
-    fn from(error: polylogue_store::selection::SelectionError) -> Self {
-        Self::from(error.into_store_error())
-    }
-}
-
 impl From<query_language::Error> for Failure {
     fn from(error: query_language::Error) -> Self {
-        Self::from(polylogue_store::query::QueryError::Language {
-            diagnostic: error.to_string(),
-            error: Box::new(error),
-        })
+        Self::from(polylogue_store::StoreError::from(error))
     }
 }
 
@@ -154,7 +145,6 @@ impl From<polylogue_reading::Error> for Failure {
         use polylogue_reading::Error;
         match error {
             Error::Store(error) => Self::from(error),
-            Error::Selection(error) => Self::from(error),
             Error::Operation(error) => Self::from(error),
             Error::BadRequest(reason) => Self::refusal(reason),
             error => {

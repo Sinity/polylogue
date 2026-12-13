@@ -7,11 +7,9 @@
 //!
 //! The two share the archive and a pool of workers. [`catch_up`] never
 //! reads a source, and is told only that the archive committed.
-//! [`capture`] reads the serving index in three places, listed in
-//! docs/architecture.md (One path): what a tool database's rows are
-//! compared with, where a rollout's parse stands when its local references
-//! are collected again after a restart, and the directories the indexed
-//! sessions name. What is pending is computed
+//! [`capture`] hands originals to the archive independently of the
+//! selected index. It keeps selected readers for derived facts such as
+//! the directories indexed sessions name. What is pending is computed
 //! from the archive and the index each time it is needed, by the comparison
 //! `status` reports, so there is no repair path and nothing to resume: a
 //! restart reads the difference again. [`parse`] is the one way stored
@@ -53,6 +51,7 @@ pub mod collectors;
 mod databases;
 mod file_capture;
 mod import;
+pub use import::{AcceptedImport, FileImport, ReceivedFiles};
 mod retry;
 mod source_read;
 
@@ -656,6 +655,16 @@ pub struct ImportClassification {
     pub origin: Option<String>,
     pub class: String,
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted: Option<ImportMemberReceipt>,
+}
+
+/// Custody of one classified member, independent of its derived rows.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct ImportMemberReceipt {
+    pub input: String,
+    pub chain: i64,
+    pub bytes: u64,
 }
 
 /// The entry's original position in its container, including when names repeat.
@@ -738,27 +747,14 @@ pub struct UserStateReport {
     pub present: u64,
 }
 
-/// Runtime import failures retain typed store errors for the accepting
-/// transport's shared error classifier, including changes of access scope.
-#[derive(Debug)]
-pub enum ImportFailure {
-    Parent(polylogue_store::StoreError),
-    Import(EngineError),
-}
-
 /// Messages the loop thread waits on.
 pub enum LoopMsg {
     /// Something changed under a watched location.
     Changed,
-    Import {
-        paths: Vec<PathBuf>,
-        /// The declared structure the paths are read as.
-        format: Option<String>,
-        dry_run: bool,
-        authorship: polylogue_model::authorship::Authorship,
-        parent: Option<Arc<polylogue_store::writer::ParentLifetime>>,
-        reply: SyncSender<Result<ImportReport, ImportFailure>>,
-    },
+    /// Wake the scheduler for a group the inputs writer has already accepted.
+    Received(ReceivedFiles),
+    /// Account for work performed by one file import outside the loop.
+    ImportWork(Box<Report>),
     AssistantEvent {
         frame: Box<polylogue_sources::assistant::Frame>,
         author: polylogue_model::authorship::Authorship,
@@ -813,8 +809,6 @@ pub struct Engine {
     /// waits.
     recomputing: bool,
     recompute_stage: Option<polylogue_store::activity::StageHandle>,
-    /// The pool was idle when the loop last looked.
-    pool_idle: bool,
 }
 
 impl Engine {
@@ -852,16 +846,11 @@ impl Engine {
                 blobs: Arc::clone(&blobs),
                 chunk: config.chunk,
                 read_memory,
-                serving: std::sync::RwLock::new(writer.sender()),
+                originals: writer.archive().clone(),
             },
-            answer,
+            answer.clone(),
         );
-        let catch_up = catch_up::CatchUp::new(
-            writer.sender(),
-            Arc::clone(&blobs),
-            read_memory,
-            config.chunk,
-        )?;
+        let catch_up = catch_up::CatchUp::new(writer.sender(), read_memory, config.chunk, answer)?;
         pool.lend_to(&catch_up.writer);
         let reads = Arc::clone(&catch_up.reads);
         Ok(Self {
@@ -889,12 +878,7 @@ impl Engine {
             collect_indexes: true,
             recomputing: true,
             recompute_stage: None,
-            pool_idle: true,
         })
-    }
-
-    fn observation(&self, path: &Path, facts: Option<FileFacts>) -> Observation {
-        self.capture.observation(path, facts)
     }
 }
 
@@ -927,7 +911,7 @@ impl Engine {
             blobs: Arc::clone(&self.blobs),
             chunk: self.config.chunk,
             read_memory: self.config.reader_memory_per_connection().unwrap(),
-            serving: std::sync::RwLock::new(self.writer.sender()),
+            originals: self.writer.archive().clone(),
         }
     }
 

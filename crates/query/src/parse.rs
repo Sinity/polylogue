@@ -141,7 +141,7 @@ fn sinex_local_error(
             .map(|kind| query_language::catalog::ReferenceForm::prefix(format!("{kind}:"))),
     );
     let mut query = query_language::parse::parse(text, &diagnostic).ok()?;
-    crate::plan::walk(&mut query, &mut |_| Ok(()), &mut |condition| {
+    crate::plan::walk(&mut query, &mut |_| Ok(()), &mut |condition, _| {
         if condition.span.start == position
             && let ConditionKind::Reference { reference } = &condition.kind
             && let Err(error @ polylogue_model::ReferenceError::SinexLocal { .. }) =

@@ -1,7 +1,7 @@
 use super::*;
 use crate::staging::PreparedBatch;
 use crate::writer::{InFlight, InputKey};
-use crate::{Archive, Change, ContainerDirectory, ImportMember, NewBlob, Observation, Writer};
+use crate::{Archive, Change, ContainerDirectory, ImportMember, Observation, Writer};
 use polylogue_model::BlobHash;
 use std::sync::Arc;
 
@@ -34,11 +34,22 @@ fn stage(
     member: &str,
     zip: Option<InContainer>,
 ) -> PreparedBatch {
+    stage_as(archive, body, import_id, member, zip, "export-file")
+}
+
+fn stage_as(
+    archive: &Archive,
+    body: &[u8],
+    import_id: &str,
+    member: &str,
+    zip: Option<InContainer>,
+    format: &str,
+) -> PreparedBatch {
     let prepared = archive.prepare_bytes(body).unwrap();
     let batch = Batch {
         input: InputKey {
             id: prepared.hash().to_string(),
-            format: "export-file".into(),
+            format: format.into(),
             route: polylogue_model::Route::Export,
         },
         change: Change::First,
@@ -52,25 +63,23 @@ fn stage(
             container: zip,
             database: None,
             import: Some(ImportMember {
+                not_expanded: None,
                 version: 1,
                 import_id: import_id.into(),
                 member: member.into(),
-                format: Some("export-file".into()),
+                format: Some(format.into()),
                 authorship: None,
             }),
         }),
         continues: false,
-        new_blob: Some(NewBlob::whole(prepared.hash(), prepared.len())),
+        new_blob: None,
         blobs: vec![],
         length: prepared.len(),
         parse: vec![],
         capture_read: None,
         release: InFlight::default(),
     };
-    PreparedBatch {
-        batch,
-        files: vec![prepared],
-    }
+    PreparedBatch::new(batch, vec![prepared])
 }
 
 fn linked(archive: &Archive, import_id: &str, duplicates: bool) -> Vec<PreparedBatch> {
@@ -148,14 +157,13 @@ fn a_containers_directory_entries_are_recorded_without_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
     let writer = Writer::start(&archive).unwrap();
-    let mut member = stage(&archive, MEMBER, "one", "first.dat", None);
     let mut place = in_zip(ORIGINAL, 1, "folder/first.dat");
     place.directories = vec![ContainerDirectory {
         position: 0,
         path_bytes: b"folder/".to_vec(),
         modified_at: Some(1),
     }];
-    member.batch.observation.as_mut().unwrap().container = Some(place);
+    let member = stage(&archive, MEMBER, "one", "first.dat", Some(place));
     let outcomes = writer.store_group(vec![member]).unwrap();
     assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
     let db = crate::archive::open_read(&archive.paths.inputs_db()).unwrap();
@@ -202,12 +210,19 @@ fn a_container_in_one_import_can_be_a_real_member_in_another() {
     let results = writer.store_group(group).unwrap();
     assert!(results.iter().all(Result::is_ok), "{results:?}");
     let pool = crate::ReadPool::open(&archive).unwrap();
-    let (members, _) = pool.reader().unwrap().unindexed_import_members().unwrap();
-    let mut names: Vec<_> = members
-        .into_iter()
-        .map(|member| member.membership.member)
-        .collect();
-    names.sort();
+    writer
+        .followed(writer.archive().committed_position(), None)
+        .unwrap();
+    let reader = pool.reader().unwrap();
+    let names = reader
+        .conn()
+        .unwrap()
+        .prepare("SELECT member FROM import_member ORDER BY member")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
     assert_eq!(names, ["file-Native.dat", "first.dat"]);
 }
 
@@ -220,22 +235,22 @@ fn historical_observation_requires_the_stored_revision_point_and_has_no_new_byte
         .store_group(vec![stage(&archive, ORIGINAL, "one", "source", None)])
         .unwrap();
     assert!(result[0].is_ok());
-    let mut observed = stage(&archive, ORIGINAL, "two", "copy", None);
-    observed.batch.change = Change::Observed {
+    let mut observed = stage(&archive, ORIGINAL, "two", "copy", None).into_batch();
+    observed.change = Change::Observed {
         revision: 1,
         chain: 1,
     };
-    observed.batch.new_blob = None;
-    observed.files.clear();
+    observed.new_blob = None;
+    let observed = PreparedBatch::new(observed, Vec::new());
     let result = writer.store_group(vec![observed]).unwrap();
     assert!(result[0].as_ref().unwrap().stored.already_stored);
-    let mut wrong = stage(&archive, ORIGINAL, "three", "wrong", None);
-    wrong.batch.change = Change::Observed {
+    let mut wrong = stage(&archive, ORIGINAL, "three", "wrong", None).into_batch();
+    wrong.change = Change::Observed {
         revision: 1,
         chain: 2,
     };
-    wrong.batch.new_blob = None;
-    wrong.files.clear();
+    wrong.new_blob = None;
+    let wrong = PreparedBatch::new(wrong, Vec::new());
     let result = writer.store_group(vec![wrong]).unwrap();
     assert!(matches!(
         &result[0],
@@ -263,4 +278,165 @@ fn historical_observation_requires_the_stored_revision_point_and_has_no_new_byte
             .unwrap(),
         2
     );
+}
+
+#[test]
+fn a_standalone_file_has_no_member_and_only_one_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let writer = Writer::start(&archive).unwrap();
+    for _ in 0..2 {
+        let mut item = stage(&archive, MEMBER, "unused", "standalone", None);
+        item.batch_mut().observation.as_mut().unwrap().import = None;
+        let answers = writer.archive().admit_group(vec![item]).unwrap();
+        answers.outcome.into_iter().next().unwrap().unwrap();
+    }
+    let db = crate::archive::open_read(&archive.paths.inputs_db()).unwrap();
+    let (count, membership): (i64, i64) = db
+        .query_row(
+            "SELECT count(*),count(json_type(details_json,'$.import')) FROM observation",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((count, membership), (1, 0));
+}
+
+#[test]
+fn parallel_admissions_write_one_receipt_per_equal_occurrence() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let writer = Writer::start(&archive).unwrap();
+    let left = writer.sender();
+    let right = writer.sender();
+    let group = || {
+        [0, 1]
+            .map(|position| {
+                stage(
+                    &archive,
+                    MEMBER,
+                    "parallel",
+                    "same.dat",
+                    Some(in_zip(ORIGINAL, position, "same.dat")),
+                )
+            })
+            .into()
+    };
+    let first = group();
+    let second = group();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let submit = |sender: crate::WriterSender, prepared| {
+            barrier.wait();
+            let results = sender.archive().admit_group(prepared).unwrap();
+            assert_eq!(results.outcome.len(), 2);
+            assert!(results.outcome.iter().all(Result::is_ok), "{results:?}");
+        };
+        let other = scope.spawn(move || submit(left, first));
+        submit(right, second);
+        other.join().unwrap();
+    });
+    let db = crate::archive::open_read(&archive.paths.inputs_db()).unwrap();
+    let positions: Vec<i64> = db
+        .prepare(
+            "SELECT json_extract(details_json,'$.import_container[0][1]') AS position
+             FROM observation ORDER BY position",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(positions, [0, 1]);
+}
+
+#[test]
+fn incompatible_formats_conflict_inside_one_package_and_after_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let writer = Writer::start(&archive).unwrap();
+    let first = || stage_as(&archive, MEMBER, "one", "same.dat", None, "claude-code");
+    let competing = || stage_as(&archive, MEMBER, "one", "same.dat", None, "codex");
+    for prepared in [vec![first(), competing()], vec![competing()]] {
+        let outcomes = writer.store_group(prepared).unwrap();
+        assert!(
+            outcomes.iter().all(|outcome| outcome
+                .as_ref()
+                .is_err_and(|error| error.code() == polylogue_model::Code::Conflict)),
+            "{outcomes:?}"
+        );
+        let accepted = writer.store_group(vec![first()]).unwrap();
+        assert!(accepted[0].is_ok(), "{accepted:?}");
+    }
+    let db = crate::archive::open_read(&archive.paths.inputs_db()).unwrap();
+    let formats: Vec<String> = db
+        .prepare("SELECT json_extract(details_json,'$.import_format') FROM observation")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(formats, ["claude-code"]);
+}
+
+#[test]
+fn old_ambiguous_positions_keep_their_ids_when_a_new_read_binds_each_position() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let group = || {
+        let nested = b"synthetic identical inner archive";
+        let nested_member = |position| {
+            let mut place = in_zip(nested, 0, "same.dat");
+            place.member_count = 1;
+            let mut outer = in_zip(ORIGINAL, position, "same.zip");
+            outer.kind = "container".into();
+            place.within = Some(Box::new(outer));
+            stage(&archive, MEMBER, "nested", "same.dat", Some(place))
+        };
+        vec![nested_member(0), nested_member(1)]
+    };
+    {
+        let writer = Writer::start(&archive).unwrap();
+        assert!(
+            writer
+                .store_group(group())
+                .unwrap()
+                .iter()
+                .all(Result::is_ok)
+        );
+    }
+    let db = rusqlite::Connection::open(archive.paths.inputs_db()).unwrap();
+    db.execute(
+        "UPDATE observation SET details_json=json_remove(details_json,'$.import_container')",
+        [],
+    )
+    .unwrap();
+    let receipts = || {
+        db.prepare(
+            "SELECT id, json_type(details_json,'$.import_container') FROM observation ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    };
+    let original = receipts();
+    assert_eq!(original.len(), 2);
+    let writer = Writer::start(&archive).unwrap();
+    for _ in 0..2 {
+        assert!(
+            writer
+                .store_group(group())
+                .unwrap()
+                .iter()
+                .all(Result::is_ok)
+        );
+    }
+    let current = receipts();
+    assert_eq!(&current[..2], original.as_slice());
+    assert_eq!(current.len(), 4);
+    assert!(current[2..].iter().all(|(_, place)| place.is_some()));
 }

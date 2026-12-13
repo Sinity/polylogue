@@ -27,8 +27,8 @@ pub struct ResolvedDefinition {
 #[derive(Clone, Debug)]
 pub struct Plan {
     saved_object: Option<polylogue_model::query_objects::QueryObject>,
-    original: BoundQuery,
-    expanded: BoundQuery,
+    original: Arc<BoundQuery>,
+    expanded: Arc<BoundQuery>,
     expanded_text: String,
     diagnostics: Diagnostics,
     text: String,
@@ -46,57 +46,6 @@ impl Plan {
         crate::compile::schema::bound_output_metadata(&self.expanded, &self.catalog)
             .map(|(produced, _)| produced)
     }
-    /// Declarations of the physical columns this producer emits.
-    pub fn output_schema_for_columns(
-        &self,
-        columns: &[crate::Column],
-    ) -> Result<query_language::catalog::OutputSchema, QueryError> {
-        use query_language::catalog::{Field, FieldKind};
-        let (mut produced, scope) =
-            crate::compile::schema::bound_output_metadata(&self.expanded, &self.catalog)?;
-        let mut fields = Vec::with_capacity(columns.len());
-        for column in columns {
-            let mut field = produced
-                .fields
-                .iter()
-                .find(|field| field.name == column.name)
-                .or_else(|| scope.fields.iter().find(|field| field.name == column.name))
-                .or_else(|| {
-                    let mut candidates = scope
-                        .fields
-                        .iter()
-                        .filter(|field| column_name(&field.name) == column.name);
-                    let field = candidates.next()?;
-                    candidates.next().is_none().then_some(field)
-                })
-                .cloned();
-            if field.is_none() && column.kind != crate::ColKind::Text {
-                field = Some(Field {
-                    kind: crate::compile::source::column_kind(column.kind),
-                    ..Field::default()
-                });
-            }
-            let mut field = field.ok_or_else(|| QueryError::Unavailable {
-                reason: format!(
-                    "producer has no logical declaration for column {:?}",
-                    column.name
-                ),
-            })?;
-            field.name = column.name.clone();
-            if column.reference.is_some() {
-                // The producer's column fixes the reference target. Filter-only
-                // catalog matching rules need not describe its emitted value.
-                field.kind = FieldKind::Reference;
-                field.unit = column.reference.map(|reference| reference.unit().into());
-            }
-            fields.push(field);
-        }
-        produced.fields = fields;
-        produced.main_time = produced
-            .main_time
-            .filter(|name| produced.fields.iter().any(|field| &field.name == name));
-        Ok(produced)
-    }
     /// Queryable fields of this resolved relation, separate from columns.
     pub fn relation_scope(&self) -> Result<query_language::catalog::OutputSchema, QueryError> {
         let produced = self.output_schema()?;
@@ -109,31 +58,63 @@ impl Plan {
         objects::from_plan(self)
     }
     /// The expanded query bound whole for one execution: times resolved
-    /// against its clock, its columns, origins and provider catalog.
+    /// against its clock, its columns, origins and conversation resolver.
     pub fn bound(
         &self,
+        options: &crate::Options,
+    ) -> Result<crate::bound::QueryBinding, QueryError> {
+        self.bind_execution(&self.expanded, options)
+    }
+
+    /// The optional match output belongs to this exact expanded question.
+    /// Appending a stage changes positional typing, so bind that tree anew.
+    pub fn match_rows(
+        &self,
+        options: &crate::Options,
+    ) -> Result<Option<crate::bound::QueryBinding>, QueryError> {
+        let query = self.expanded.query();
+        let Source::Unit {
+            condition: Some(condition),
+            ..
+        } = &query.source
+        else {
+            return Ok(None);
+        };
+        if !query.transforms.is_empty()
+            || !query.attach.is_empty()
+            || crate::bound::match_patterns(condition).len() != 1
+        {
+            return Ok(None);
+        }
+        let mut query = query.clone();
+        query.transforms.push(Transform {
+            kind: TransformKind::Matches,
+            span: Span::default(),
+        });
+        let bound = crate::reads::bind(&query, &self.catalog).map_err(|error| {
+            self.locate_diagnostic(QueryError::language(error, self.diagnostic_text()))
+        })?;
+        self.bind_execution(&Arc::new(bound), options).map(Some)
+    }
+
+    fn bind_execution(
+        &self,
+        bound: &Arc<BoundQuery>,
         options: &crate::Options,
     ) -> Result<crate::bound::QueryBinding, QueryError> {
         let binder = crate::filter::Binder {
             text: self.diagnostic_text(),
             origins: &options.origins,
             clock: &options.clock,
-            provider_catalog: options.provider_catalog.as_deref(),
+            conversation_session: options.conversation_session,
             saved: &self.bindings.saved,
             catalog: &self.catalog,
             expanding: &[],
             fields: &options.fields,
             saved_results: &self.bindings.saved_results,
         };
-        crate::bound::QueryBinding::of(
-            self.expanded.query().clone(),
-            Some(crate::bound::TypingAt {
-                typing: self.expanded.typing(),
-                base: Default::default(),
-            }),
-            &binder,
-        )
-        .map_err(|error| self.locate_diagnostic(error))
+        crate::bound::QueryBinding::of_bound(bound, &binder)
+            .map_err(|error| self.locate_diagnostic(error))
     }
     pub fn expanded_query(&self) -> &BoundQuery {
         &self.expanded
@@ -201,17 +182,29 @@ pub fn prepare(
     options: &Bindings,
     mut resolve: impl FnMut(&mut ConditionKind) -> Result<(), QueryError>,
 ) -> Result<Plan, QueryError> {
-    prepare_inner(text, options, &mut resolve, &mut Vec::new())
+    let query = crate::parse::with_catalog(text, &options.catalog())?;
+    prepare_parsed(text, query, options, &mut resolve)
+}
+
+/// Bind the syntax whose names were resolved on the supplying snapshot.
+/// Keep the original text for diagnostics, including inside saved definitions.
+pub fn prepare_parsed(
+    text: &str,
+    query: Query,
+    options: &Bindings,
+    mut resolve: impl FnMut(&mut ConditionKind) -> Result<(), QueryError>,
+) -> Result<Plan, QueryError> {
+    prepare_inner(text, query, options, &mut resolve, &mut Vec::new())
 }
 fn prepare_inner(
     text: &str,
+    mut query: Query,
     options: &Bindings,
     resolve: &mut impl FnMut(&mut ConditionKind) -> Result<(), QueryError>,
     stack: &mut Vec<String>,
 ) -> Result<Plan, QueryError> {
     query_language::depth::deeper(|| {
         let mut catalog = options.catalog();
-        let mut query = crate::parse::with_catalog(text, &catalog)?;
         let written = query.clone();
         walk(
             &mut query,
@@ -224,7 +217,7 @@ fn prepare_inner(
                 }
                 Ok(())
             },
-            &mut |_| Ok(()),
+            &mut |_, _| Ok(()),
         )?;
         let mut definitions = Vec::new();
         let mut saved_definitions: Vec<polylogue_model::query_objects::SavedQueryDefinition> =
@@ -239,6 +232,9 @@ fn prepare_inner(
                 } = &query.source
                 {
                     splices_saved_source = true;
+                    if catalog.source_output(&query.source).is_some() {
+                        return Ok(());
+                    }
                     let mut source = query.clone();
                     source.transforms.clear();
                     source.attach.clear();
@@ -251,15 +247,13 @@ fn prepare_inner(
                         name: name.clone(),
                         arguments: arguments.clone(),
                     };
-                    if catalog.source_output(&query.source).is_none() {
-                        Arc::make_mut(&mut catalog)
-                            .source_outputs
-                            .push(SourceOutput { source, schema });
-                    }
+                    Arc::make_mut(&mut catalog)
+                        .source_outputs
+                        .push(SourceOutput { source, schema });
                 }
                 Ok(())
             },
-            &mut |_| Ok(()),
+            &mut |_, _| Ok(()),
         )?;
         normalize_references(&mut query, &options.origins)?;
 
@@ -267,7 +261,7 @@ fn prepare_inner(
             crate::reads::bind(&query, &catalog).map_err(|e| QueryError::language(e, text))?;
         let (mut query, typing) = bound.into_parts();
         values::normalize(&mut query, &typing)?;
-        walk(&mut query, &mut |_| Ok(()), &mut |condition| {
+        walk(&mut query, &mut |_| Ok(()), &mut |condition, _| {
             resolve(&mut condition.kind)
         })?;
         normalize_references(&mut query, &options.origins)?;
@@ -276,8 +270,9 @@ fn prepare_inner(
         // spans of the text the caller wrote, where refusals are placed.
         query_language::format::canonicalize(&mut query, &catalog)
             .map_err(|e| QueryError::language(e, text))?;
-        let original =
-            crate::reads::bind(&query, &catalog).map_err(|e| QueryError::language(e, text))?;
+        let original = Arc::new(
+            crate::reads::bind(&query, &catalog).map_err(|e| QueryError::language(e, text))?,
+        );
         values::check(&mut original.query().clone(), original.typing())?;
         let original_text = text.to_owned();
         let mut identity = original.query().clone();
@@ -312,7 +307,9 @@ fn prepare_inner(
                 continue;
             }
             stack.push(name.clone());
-            let nested = prepare_inner(definition.executable_text()?, options, resolve, stack)?;
+            let body = definition.executable_text()?;
+            let syntax = crate::parse::with_catalog(body, &options.catalog())?;
+            let nested = prepare_inner(body, syntax, options, resolve, stack)?;
             stack.pop();
             if nested.query_id != definition.hash {
                 return Err(QueryError::invalid(format!(
@@ -356,7 +353,7 @@ fn prepare_inner(
                 }
                 Ok(())
             },
-            &mut |condition| {
+            &mut |condition, _| {
                 if let ConditionKind::Saved { name, .. } = &mut condition.kind {
                     *name = identities[name].to_string();
                 }
@@ -385,7 +382,7 @@ fn prepare_inner(
             let expanded = expand_bound(original.query(), &catalog, options, &mut diagnostics)?;
             let presentation = crate::reads::render_bound(&expanded, &catalog)
                 .map_err(|error| QueryError::language(error, text))?;
-            (expanded, presentation)
+            (Arc::new(expanded), presentation)
         } else {
             (original.clone(), original_text)
         };
@@ -433,41 +430,120 @@ fn expand_bound(
         .map_err(|error| diagnostics.locate(QueryError::language(error, &diagnostics.text)))
 }
 
+/// Names explicitly supplied by the question. Text matches, aliases and
+/// unrelated literals never become addresses, even if they look like IDs.
+/// The caller owns the decoded tree, so traversal needs no second copy.
+pub fn named_references(mut query: Query) -> Vec<polylogue_model::Reference> {
+    use crate::fields::{self, FieldId};
+    use polylogue_model::{MessageId, Reference, SessionId};
+
+    fn collect(value: &Value, target: Option<Unit>, names: &mut Vec<Reference>) {
+        match value {
+            Value::Set { values } => {
+                for member in values {
+                    collect(member, target, names);
+                }
+            }
+            Value::Scalar { text, .. } => {
+                let name = match target {
+                    Some(Unit::Sessions) => SessionId::parse(text).ok().map(Reference::Session),
+                    Some(Unit::Messages) => MessageId::parse(text).ok().map(Reference::Message),
+                    _ => Reference::parse(text).ok(),
+                };
+                names.extend(name);
+            }
+            _ => {}
+        }
+    }
+
+    let mut names = Vec::new();
+    walk(&mut query, &mut |_| Ok(()), &mut |condition, scope| {
+        let (field, value) = match &condition.kind {
+            ConditionKind::Reference { reference } => {
+                names.extend(Reference::parse(reference).ok());
+                return Ok(());
+            }
+            ConditionKind::Match { field, value } => (field, value),
+            ConditionKind::Compare {
+                left: Expression::Field { name: field },
+                op: Op::Eq | Op::Ne,
+                right: Expression::Value { value },
+            }
+            | ConditionKind::Compare {
+                left: Expression::Value { value },
+                op: Op::Eq | Op::Ne,
+                right: Expression::Field { name: field },
+            } => (field, value),
+            _ => return Ok(()),
+        };
+        let Some(unit) = scope.and_then(Unit::from_name) else {
+            return Ok(());
+        };
+        let id = fields::lookup_with_session(unit, field);
+        let target = match id {
+            Some(FieldId::SessionsParent | FieldId::ToolCallsChild) => Some(Unit::Sessions),
+            _ => fields::reference_target(unit, field),
+        };
+        if matches!(target, Some(Unit::Sessions | Unit::Messages))
+            || id.is_some_and(|id| id.declaration().reference_argument)
+        {
+            collect(value, target, &mut names);
+        }
+        Ok(())
+    })
+    .expect("collecting explicit references is infallible");
+    names
+}
+
 pub(crate) fn walk(
     query: &mut Query,
     on_query: &mut impl FnMut(&mut Query) -> Result<(), QueryError>,
-    on_condition: &mut impl FnMut(&mut Condition) -> Result<(), QueryError>,
+    on_condition: &mut impl FnMut(&mut Condition, Option<&str>) -> Result<(), QueryError>,
 ) -> Result<(), QueryError> {
     query_language::depth::deeper(|| {
         on_query(query)?;
-        match &mut query.source {
-            Source::Unit { condition, .. }
-            | Source::Saved { condition, .. }
-            | Source::Result { condition, .. } => {
-                if let Some(c) = condition {
-                    visit_condition(c, on_query, on_condition)?;
-                }
-            }
+        let (mut scope, condition) = match &mut query.source {
+            Source::Unit {
+                unit, condition, ..
+            } => (Some(unit.as_str()), condition),
+            Source::Saved { condition, .. } | Source::Result { condition, .. } => (None, condition),
+        };
+        if let Some(c) = condition {
+            visit_condition(c, scope, on_query, on_condition)?;
         }
         for attachment in &mut query.attach {
             for window in &mut attachment.windows {
                 if let Window::Where(c) = window {
-                    visit_condition(c, on_query, on_condition)?;
+                    visit_condition(c, Some(&attachment.unit), on_query, on_condition)?;
                 }
             }
         }
         for stage in &mut query.transforms {
             match &mut stage.kind {
-                TransformKind::Where { condition: c }
-                | TransformKind::Scope {
-                    condition: Some(c), ..
-                } => visit_condition(c, on_query, on_condition)?,
+                TransformKind::Where { condition } => {
+                    visit_condition(condition, scope, on_query, on_condition)?
+                }
+                TransformKind::Scope { unit, condition } => {
+                    scope = Some(unit);
+                    if let Some(c) = condition {
+                        visit_condition(c, scope, on_query, on_condition)?;
+                    }
+                }
                 TransformKind::Combine { query, .. }
                 | TransformKind::Join { query, .. }
-                | TransformKind::Diff { query } => walk(query, on_query, on_condition)?,
-                TransformKind::Extension { arguments, .. } => {
-                    visit_extensions(arguments, on_query, on_condition)?
+                | TransformKind::Diff { query } => {
+                    walk(query, on_query, on_condition)?;
+                    scope = None;
                 }
+                TransformKind::Extension { arguments, .. } => {
+                    visit_extensions(arguments, scope, on_query, on_condition)?;
+                    scope = None;
+                }
+                // Projected columns may shadow any name on the source unit.
+                TransformKind::Fields { .. }
+                | TransformKind::Group { .. }
+                | TransformKind::Aggregate { .. }
+                | TransformKind::Matches => scope = None,
                 _ => {}
             }
         }
@@ -476,33 +552,40 @@ pub(crate) fn walk(
 }
 fn visit_condition(
     c: &mut Condition,
+    scope: Option<&str>,
     on_query: &mut impl FnMut(&mut Query) -> Result<(), QueryError>,
-    on_condition: &mut impl FnMut(&mut Condition) -> Result<(), QueryError>,
+    on_condition: &mut impl FnMut(&mut Condition, Option<&str>) -> Result<(), QueryError>,
 ) -> Result<(), QueryError> {
     query_language::depth::deeper(|| {
-        on_condition(c)?;
+        on_condition(c, scope)?;
         match &mut c.kind {
-            ConditionKind::And { conditions }
-            | ConditionKind::Or { conditions }
-            | ConditionKind::Sequence {
-                steps: conditions, ..
-            } => {
+            ConditionKind::And { conditions } | ConditionKind::Or { conditions } => {
                 for c in conditions {
-                    visit_condition(c, on_query, on_condition)?;
+                    visit_condition(c, scope, on_query, on_condition)?;
                 }
             }
-            ConditionKind::Not { condition: c }
-            | ConditionKind::Exists {
-                condition: Some(c), ..
+            ConditionKind::Sequence { unit, steps, .. } => {
+                for c in steps {
+                    visit_condition(c, Some(unit), on_query, on_condition)?;
+                }
+            }
+            ConditionKind::Not { condition: c } => {
+                visit_condition(c, scope, on_query, on_condition)?
+            }
+            ConditionKind::Exists {
+                unit,
+                condition: Some(c),
             }
             | ConditionKind::Count {
-                condition: Some(c), ..
-            } => visit_condition(c, on_query, on_condition)?,
+                unit,
+                condition: Some(c),
+                ..
+            } => visit_condition(c, Some(unit), on_query, on_condition)?,
             ConditionKind::In { query, .. } | ConditionKind::Order { query, .. } => {
                 walk(query, on_query, on_condition)?
             }
             ConditionKind::Extension { arguments, .. } => {
-                visit_extensions(arguments, on_query, on_condition)?
+                visit_extensions(arguments, scope, on_query, on_condition)?
             }
             _ => {}
         }
@@ -511,18 +594,19 @@ fn visit_condition(
 }
 fn visit_extensions(
     arguments: &mut [ExtensionArgument],
+    scope: Option<&str>,
     on_query: &mut impl FnMut(&mut Query) -> Result<(), QueryError>,
-    on_condition: &mut impl FnMut(&mut Condition) -> Result<(), QueryError>,
+    on_condition: &mut impl FnMut(&mut Condition, Option<&str>) -> Result<(), QueryError>,
 ) -> Result<(), QueryError> {
     query_language::depth::deeper(|| {
         for argument in arguments {
             match argument {
                 ExtensionArgument::Query(query) => walk(query, on_query, on_condition)?,
                 ExtensionArgument::Condition(condition) => {
-                    visit_condition(condition, on_query, on_condition)?
+                    visit_condition(condition, scope, on_query, on_condition)?
                 }
                 ExtensionArgument::Optional(arguments) | ExtensionArgument::List(arguments) => {
-                    visit_extensions(arguments, on_query, on_condition)?
+                    visit_extensions(arguments, scope, on_query, on_condition)?
                 }
                 _ => {}
             }
@@ -532,7 +616,7 @@ fn visit_extensions(
 }
 
 fn normalize_references(query: &mut Query, origins: &[String]) -> Result<(), QueryError> {
-    walk(query, &mut |_| Ok(()), &mut |condition| {
+    walk(query, &mut |_| Ok(()), &mut |condition, _| {
         let ConditionKind::Reference { reference: text } = &condition.kind else {
             return Ok(());
         };

@@ -26,6 +26,7 @@ fn request_snapshots_keep_new_messages_and_repeat_a_shared_prefix_once() {
     let step =
         crate::export::fixture::parse(&mut open(Path::new(HISTORY)).unwrap(), bytes).unwrap();
     assert_eq!(step.output.sessions.len(), 1);
+    assert!(step.output.copies.is_empty());
     assert_eq!(
         step.output
             .messages

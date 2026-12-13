@@ -67,17 +67,16 @@ impl Test {
             |bytes, observation| {
                 let first = length == 0;
                 length += bytes.len() as u64;
-                let (new_blob, files) = if bytes.is_empty() {
-                    (None, vec![])
+                let files = if bytes.is_empty() {
+                    Vec::new()
                 } else {
-                    let (blob, file) = archive.prepare_blob(&bytes)?;
-                    (Some(blob), file.into_iter().collect())
+                    vec![archive.prepare_bytes(bytes.as_slice())?]
                 };
                 let batch = Batch {
                     input: input.clone(),
                     change: if first {
                         Change::First
-                    } else if new_blob.is_some() {
+                    } else if !bytes.is_empty() {
                         Change::Appended {
                             from: length - bytes.len() as u64,
                         }
@@ -86,14 +85,14 @@ impl Test {
                     },
                     observation: Some(observation.clone()),
                     continues: false,
-                    new_blob,
+                    new_blob: None,
                     blobs: vec![],
                     length,
                     parse: Vec::new(),
                     capture_read: None,
                     release: Default::default(),
                 };
-                for done in writer.store_group(vec![PreparedBatch { batch, files }])? {
+                for done in writer.store_group(vec![PreparedBatch::new(batch, files)])? {
                     done?;
                 }
                 Ok(())
@@ -107,7 +106,7 @@ impl Test {
     /// Appends `bytes` to the stored chain as they are, as a write that
     /// stopped inside a record would have left them.
     fn append_raw(&mut self, bytes: &[u8]) {
-        let (blob, file) = self.archive.prepare_blob(bytes).unwrap();
+        let file = self.archive.prepare_bytes(bytes).unwrap();
         let from = self.length;
         self.length += bytes.len() as u64;
         let batch = Batch {
@@ -115,7 +114,7 @@ impl Test {
             change: Change::Appended { from },
             observation: None,
             continues: false,
-            new_blob: Some(blob),
+            new_blob: None,
             blobs: vec![],
             length: self.length,
             parse: Vec::new(),
@@ -124,10 +123,7 @@ impl Test {
         };
         for done in self
             .writer
-            .store_group(vec![PreparedBatch {
-                batch,
-                files: file.into_iter().collect(),
-            }])
+            .store_group(vec![PreparedBatch::new(batch, vec![file])])
             .unwrap()
         {
             done.unwrap();
@@ -410,7 +406,7 @@ fn a_stopped_read_needs_no_archive_and_can_be_retried() {
     reader.stop_when(std::sync::Arc::clone(&stop));
     let result = reader.recall(
         &t.db,
-        &Archive::at(&t.dir.path().join("absent")),
+        &Archive::with_paths(crate::paths::HomePaths::of(&t.dir.path().join("absent"))),
         &t.input,
         &t.observation,
     );

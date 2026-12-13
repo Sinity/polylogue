@@ -46,18 +46,13 @@ pub enum Again {
     OriginWaiting(String),
 }
 
-/// The chains made pending by [`Again::Origin`]: no parser version is empty.
-const AGAIN: &str = "";
-
 impl IndexWriterThread {
     pub(super) fn again(&mut self, again: &Again) -> Result<u64> {
         let of_origin = "input_pk IN (SELECT pk FROM input_key WHERE origin = ?1)";
         if let Again::OriginWaiting(origin) = again {
             return Ok(self.index.query_row(
-                &format!(
-                    "SELECT count(*) FROM parse_state WHERE parser_version = ?2 AND {of_origin}"
-                ),
-                params![origin, AGAIN],
+                &format!("SELECT count(*) FROM parse_state WHERE force_reparse=1 AND {of_origin}"),
+                [origin],
                 |row| row.get::<_, i64>(0),
             )? as u64);
         }
@@ -70,8 +65,8 @@ impl IndexWriterThread {
                 0
             }
             Again::Origin(origin) => tx.execute(
-                &format!("UPDATE parse_state SET parser_version = ?2 WHERE {of_origin}"),
-                params![origin, AGAIN],
+                &format!("UPDATE parse_state SET force_reparse=1 WHERE {of_origin}"),
+                [origin],
             )? as u64,
             Again::OriginWaiting(_) => unreachable!("answered above"),
         };
@@ -93,20 +88,20 @@ impl IndexWriterThread {
             return Ok(None);
         };
         let budget = budget.max(1);
-        let tx = self
-            .index
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::unit::Unit::begin(&self.index)?;
         bump_counter(&tx)?;
         let cursor: Option<String> = crate::meta_get(&tx, CURSOR_KEY)?;
         let (finished, progress) = match group.as_str() {
             "summary" => (true, mark_every_session(&tx, None)?),
-            "active_path" => (
-                true,
-                mark_every_session(&tx, Some(SESSIONS_WITH_A_PATH_MARKER))?,
-            ),
             "live" => (true, replay_live(&tx)?),
-            "capture_facts" => retake_capture_facts(&tx, cursor.as_deref(), budget)?,
-            "search" => (true, crate::search::files::refill(&tx)?),
+            "capture_facts" => {
+                self.consult(&tx, &tx, ArchiveSchema::Inputs)?;
+                retake_capture_facts(&tx, cursor.as_deref(), budget)?
+            }
+            "search" => {
+                self.consult(&tx, &tx, ArchiveSchema::Authored)?;
+                (true, crate::search::files::refill(&tx)?)
+            }
             // `parse` is never recreated in place: a changed `parse` group
             // starts an empty index, which catch-up fills.
             _ => (true, 0),
@@ -136,25 +131,29 @@ impl IndexWriterThread {
 /// is the most recent has changed. Every session they name is composed
 /// whole, and each input's place in the catch-up order is taken from its
 /// most recent chain.
-pub(crate) fn recompose_inputs(tx: &Connection, counter: i64, input_pks: &[i64]) -> Result<()> {
-    let changes = crate::change_summary::ChangeSummary::start(tx)?;
+pub(crate) fn recompose_inputs(
+    tx: &Connection,
+    counter: i64,
+    input_pks: &[i64],
+    catalog: &polylogue_model::Catalog,
+) -> Result<()> {
+    let changes = crate::change_summary::ChangeSummary::default();
     let mut touched = parses::ChangedNames::default();
     for pk in input_pks {
-        super::statements::Named::read(tx, &changes, super::statements::Scope::Input(*pk))?
-            .changed(tx, &mut touched)?;
+        super::statements::Scope::Input(*pk).affect(tx, &changes, &mut touched)?;
     }
     session_rows::compose(
         &session_rows::Context {
             tx,
             counter,
             changes: &changes,
+            catalog,
         },
         touched,
-        &std::collections::BTreeSet::new(),
     )?;
     for pk in input_pks {
         let input: String = tx.scalar("SELECT id FROM input_key WHERE pk = ?1", [pk])?;
-        capture::take_in_stated_activity(tx, &input)?;
+        capture::take_in_stated_activity(tx, tx, &input)?;
     }
     rows::finish_summaries(tx, &changes, counter)
 }
@@ -173,11 +172,6 @@ fn mark_every_session(tx: &Connection, only: Option<&str>) -> Result<u64> {
     )?;
     Ok(marked as u64)
 }
-
-/// The sessions whose active path is computed: those with a path marker.
-const SESSIONS_WITH_A_PATH_MARKER: &str =
-    "pk IN (SELECT session_pk FROM event INDEXED BY event_path_marker
-     WHERE kind IN ('active_leaf','active_path_empty','active_path_unknown'))";
 
 /// The live group: the live facts of every session that had some are
 /// cleared and the session's folds run again from its first row, which

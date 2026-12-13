@@ -1,8 +1,6 @@
-//! The stored current-revision index. `annotation_current` holds, for every annotation
-//! revision, its one [`Standing`] by the shared descendant rule. Writes recompute exactly the roots they can affect in the
-//! writing transaction, so the index always equals the rule over the links;
-//! reads only look it up.
-use super::{StoredLinks, currency_error, exact};
+//! Derived standing for both authored namespaces. The writer publishes
+//! changes with their immutable facts. Reads seek by kind and ID or family.
+use super::{Entity, StoredLinks, currency_error, native};
 use crate::row::Columns as _;
 use crate::{Reader, Result};
 use authored::Currency;
@@ -27,7 +25,7 @@ impl FamilyState {
 }
 
 polylogue_model::stored_names! {
-    /// A revision's place in its family, as `annotation_current.state` stores it.
+    /// A revision's place in its family, as `revision_standing.state` stores it.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Standing {
         /// Not withdrawn, and no later revision that is not withdrawn revises it.
@@ -67,52 +65,107 @@ impl RevisionState {
     }
 }
 
-/// Recomputes `annotation_current` for `roots` from the stored links. The caller
-/// owns the writing transaction.
-pub(crate) fn recompute(conn: &Connection, roots: BTreeSet<String>) -> Result<()> {
+/// Visit each dirty family once. A missing predecessor can name a
+/// family without any stored revisions. It contributes no standing row.
+fn standings(
+    conn: &Connection,
+    roots: BTreeSet<String>,
+    mut visit: impl FnMut(Entity, &str, &str, Standing) -> Result<()>,
+) -> Result<()> {
     let mut links = StoredLinks::new(conn)?;
-    let mut states = Vec::with_capacity(roots.len());
-    {
-        let mut graph = Currency::new(&mut links);
-        for root in &roots {
-            states.push(graph.root_state(root).map_err(currency_error)?);
-        }
-    }
-    // Every root's old rows go first: a revision that moved between two of
-    // the roots must not meet its old row.
-    for state in &states {
-        conn.execute(
-            "DELETE FROM authored.annotation_current WHERE root=?1",
-            [&state.root],
-        )?;
-    }
-    for state in states {
-        for revision in &state.revisions {
-            conn.execute(
-                "INSERT INTO authored.annotation_current(id,root,state) VALUES(?1,?2,?3)",
-                params![
-                    revision.revision.rev,
-                    state.root,
-                    Standing::of(revision.current, revision.withdrawn)?.as_str()
-                ],
+    let mut graph = Currency::new(&mut links);
+    for key in roots {
+        let (entity, root) = Entity::split(&key);
+        for state in graph.root_state(&key).map_err(currency_error)?.revisions {
+            visit(
+                entity,
+                root,
+                native(&state.revision.rev),
+                Standing::of(state.current, state.withdrawn)?,
             )?;
         }
     }
     Ok(())
 }
 
-pub(crate) fn stored_heads(conn: &Connection, root: &str) -> Result<Vec<Reference>> {
-    let mut statement = conn.prepare_cached(
-        "SELECT id FROM authored.annotation_current WHERE root=?1 AND state='current' ORDER BY id",
+/// Admitted revisions are immutable. A standing can change but its owner
+/// never disappears or moves. Leave unchanged rows and their indexes alone.
+pub(crate) fn recompute(conn: &Connection, roots: BTreeSet<String>) -> Result<()> {
+    if roots.is_empty() {
+        return Ok(());
+    }
+    let mut write = conn.prepare_cached(
+        "INSERT INTO authored.revision_standing(kind,id,root,state) VALUES(?1,?2,?3,?4)
+         ON CONFLICT(kind,id) DO UPDATE SET state=excluded.state
+         WHERE revision_standing.state<>excluded.state",
     )?;
-    Ok(statement
-        .query_map([root], |row| Ok(exact(root, &row.get::<_, String>(0)?)))?
+    standings(conn, roots, |entity, root, id, state| {
+        write.execute(params![entity.name(), id, root, state.as_str()])?;
+        Ok(())
+    })
+}
+
+/// Format 6 copied the previous annotation answers in the same transaction.
+/// Prove equality in both directions before indexing the alternate families.
+/// A contradiction rolls back the whole opening transaction, including DDL.
+pub(crate) fn convert(conn: &Connection, _schema: &str) -> Result<()> {
+    let roots = conn
+        .prepare("SELECT DISTINCT root FROM authored.annotation")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .map(|root| root.map(|root| Entity::Annotation.key(&root)))
+        .collect::<rusqlite::Result<_>>()?;
+    let mut previous = conn.prepare(
+        "SELECT 1 FROM authored.revision_standing
+         WHERE kind='annotation' AND id=?1 AND root=?2 AND state=?3",
+    )?;
+    let mut remaining: i64 = conn.query_row(
+        "SELECT count(*) FROM authored.revision_standing WHERE kind='annotation'",
+        [],
+        |row| row.get(0),
+    )?;
+    standings(conn, roots, |entity, root, id, state| {
+        if !previous.exists(params![id, root, state.as_str()])? {
+            return Err(crate::StoreError::stored_data(format!(
+                "stored standing disagrees for {}",
+                entity.reference(root, Some(id))
+            )));
+        }
+        remaining -= 1;
+        Ok(())
+    })?;
+    if remaining != 0 {
+        return Err(crate::StoreError::stored_data(
+            "standing without an annotation",
+        ));
+    }
+    crate::alternates::index_existing(conn)
+}
+
+pub(crate) fn head_ids(conn: &Connection, entity: Entity, root: &str) -> Result<Vec<String>> {
+    let mut heads = conn.prepare_cached(
+        "SELECT id FROM authored.revision_standing WHERE kind=?1 AND root=?2 AND state='current' ORDER BY id",
+    )?;
+    Ok(heads
+        .query_map(params![entity.name(), root], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn stored_heads(
+    conn: &Connection,
+    entity: Entity,
+    root: &str,
+) -> Result<Vec<Reference>> {
+    Ok(head_ids(conn, entity, root)?
+        .into_iter()
+        .map(|id| entity.reference(root, Some(&id)))
+        .collect())
 }
 
 fn family(conn: &Connection, root: &str) -> Result<Option<FamilyState>> {
     let present = conn
-        .prepare_cached("SELECT 1 FROM authored.annotation_current WHERE root=?1 LIMIT 1")?
+        .prepare_cached(
+            "SELECT 1 FROM authored.revision_standing WHERE kind='annotation' AND root=?1 LIMIT 1",
+        )?
         .exists([root])?;
     if !present {
         return Ok(None);
@@ -122,7 +175,7 @@ fn family(conn: &Connection, root: &str) -> Result<Option<FamilyState>> {
             root: root.into(),
             revision: None,
         }),
-        heads: stored_heads(conn, root)?,
+        heads: stored_heads(conn, Entity::Annotation, root)?,
     }))
 }
 
@@ -157,7 +210,11 @@ pub(crate) fn prepare_history(conn: &Connection, cutoff: i64) -> Result<()> {
     let mut graph = Currency::new(&mut links);
     let mut rows = Vec::new();
     for root in roots {
-        for revision in graph.root_state(&root).map_err(currency_error)?.revisions {
+        for revision in graph
+            .root_state(&Entity::Annotation.key(&root))
+            .map_err(currency_error)?
+            .revisions
+        {
             rows.push((revision.revision, revision.current));
         }
     }
@@ -165,7 +222,7 @@ pub(crate) fn prepare_history(conn: &Connection, cutoff: i64) -> Result<()> {
     for (revision, current) in rows {
         conn.execute(
             "INSERT OR REPLACE INTO temp.annotation_history(cutoff,id,root,current) VALUES(?1,?2,?3,?4)",
-            params![cutoff, revision.rev, revision.root, current],
+            params![cutoff, native(&revision.rev), native(&revision.root), current],
         )?;
     }
     Ok(())
@@ -194,7 +251,7 @@ impl Reader<'_> {
         let conn = self.conn()?;
         let state = conn
             .query_row(
-                "SELECT r.state FROM authored.annotation_current r WHERE r.id=?1 AND r.root=?2",
+                "SELECT r.state FROM authored.revision_standing r WHERE r.kind='annotation' AND r.id=?1 AND r.root=?2",
                 params![id, revision.root],
                 |row| {
                     Ok(RevisionState {

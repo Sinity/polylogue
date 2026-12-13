@@ -1,6 +1,6 @@
 use super::*;
 use crate::parse::{Parse, ParseStep};
-use polylogue_model::{Block, Message, Role, Session};
+use polylogue_model::{Block, CopyMode, CopyRun, Message, PrefixSource, Role, Session};
 use proptest::prelude::*;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -88,7 +88,7 @@ fn parsed(steps: &[ParseStep]) -> Parsed {
         for link in &out.links {
             parsed.links.insert(serde_json::to_string(link).unwrap());
         }
-        for copy in &out.prefix_copies {
+        for copy in &out.copies {
             parsed.copies.insert(serde_json::to_string(copy).unwrap());
         }
         for update in &out.background {
@@ -458,6 +458,50 @@ fn a_reference_to_a_content_named_message_follows_its_number() {
     let parent = steps[1].output.messages[0].message.parent.clone().unwrap();
     assert_eq!(parent, steps[0].output.messages[1].message.id);
     assert!(parent.native().as_str().ends_with("-1"));
+}
+
+#[test]
+fn copy_members_rebind_only_in_their_original_reading() {
+    let original = content_row("A", 5);
+    let written = original.message.id.clone();
+    let mut observed = step_of(Vec::new());
+    let run = CopyRun {
+        parent: session(),
+        child: SessionId::parse("grok-cli:copy").unwrap(),
+        source: None,
+        mode: CopyMode::Listed,
+    };
+    let member = |run, position| CopyObservation::Member {
+        run,
+        message: written.clone(),
+        position,
+        agreeing_blocks: None,
+    };
+    let transport = member(
+        run.clone().map_source(|_| {
+            Some(PrefixSource {
+                input: "other-reading".into(),
+                chain: 1,
+                parse_version: "fixture=1".into(),
+            })
+        }),
+        [7, 3],
+    );
+    observed.output.copies = vec![member(run.clone(), [10, 0]), transport.clone()];
+
+    let steps = settled(&[step_of(vec![content_row("A", 0), original]), observed]);
+    assert_eq!(
+        steps[1].output.copies,
+        [
+            CopyObservation::Member {
+                run,
+                message: steps[0].output.messages[1].message.id.clone(),
+                position: [10, 0],
+                agreeing_blocks: None,
+            },
+            transport,
+        ]
+    );
 }
 
 #[test]

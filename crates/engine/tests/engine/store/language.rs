@@ -35,7 +35,7 @@ use polylogue_store::fixture::query_archives::*;
 use polylogue_store::fixture::writer::{WriterArchive, event, link, result_block};
 use polylogue_store::query::execute::{attach, present, snippets};
 use polylogue_store::query::{Options, QueryError, Shape};
-use polylogue_store::selection::{NearFn, SelectionError};
+use polylogue_store::{StoreError, selection::NearFn};
 use query_language::time::{Clock, DaySetting};
 use serde_json::{Value, json};
 
@@ -114,10 +114,9 @@ impl Failure {
     }
 }
 
-impl From<SelectionError> for Failure {
-    fn from(error: SelectionError) -> Self {
-        use polylogue_store::StoreError;
-        match error.into_store_error() {
+impl From<StoreError> for Failure {
+    fn from(error: StoreError) -> Self {
+        match error {
             StoreError::Query(error) => {
                 let position = match &error {
                     QueryError::Language { error, .. } => Some(error.position),
@@ -162,7 +161,7 @@ impl From<SelectionError> for Failure {
 }
 
 /// The options the daemon runs a request under: every origin, the
-/// provider catalog, the request's clock, caller, columns and ranking, and
+/// conversation resolver, the request's clock, caller, columns and ranking, and
 /// the request's author as the reader of seen marks.
 pub fn options(request: &QueryRequest<'_>) -> Options {
     Options {
@@ -180,7 +179,7 @@ pub fn options(request: &QueryRequest<'_>) -> Options {
         saved: Default::default(),
         saved_results: Default::default(),
         fields: request.fields.to_vec(),
-        provider_catalog: Some(polylogue_sources::origin::conversation_catalog()),
+        conversation_session: Some(polylogue_sources::origin::conversation_query_session),
     }
 }
 
@@ -227,7 +226,7 @@ pub fn run(reader: &Reader<'_>, request: QueryRequest<'_>) -> Result<Value, Fail
         for row in &mut rows {
             present(&program, row)?;
         }
-        Ok::<_, SelectionError>((rows, next))
+        Ok::<_, StoreError>((rows, next))
     })?;
     let count = || reader.query_count(&program);
     let counts = match &similarity {
@@ -247,7 +246,7 @@ pub fn run(reader: &Reader<'_>, request: QueryRequest<'_>) -> Result<Value, Fail
     } else {
         "rows"
     };
-    let position = reader.read_position().map_err(SelectionError::from)?;
+    let position = reader.read_position()?;
     Ok(json!({
         "unit": if program.shape == Shape::Matches { "matches" } else { program.unit.name() },
         "shape": program.shape,

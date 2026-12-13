@@ -350,11 +350,11 @@ impl<'a> Compiler<'a> {
             }
         };
         let order = self.default_order(&sc, None).join(", ");
-        let n = self.params.len() + 1;
+        let n = self.parameter_count() + 1;
         if child.fields.is_empty() {
             // No field list attaches the unit's own columns.
             let (_, own) = row_columns(unit, &sc.a, self.opts.clock.now.as_millisecond());
-            for (name, expression, kind, reference) in own {
+            for (name, expression, kind, reference, _) in own {
                 select.push(format!("{expression} AS {}", column_sql(&name)));
                 columns.push(Column {
                     name,
@@ -382,7 +382,7 @@ impl<'a> Compiler<'a> {
         Ok(AttachedRowsPlan {
             name: unit.name().to_owned(),
             sql,
-            params: std::mem::take(&mut self.params),
+            params: self.params.take(),
             columns,
         })
     }

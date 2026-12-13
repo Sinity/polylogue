@@ -64,7 +64,7 @@ fn a_deleted_index_keeps_authored_rows_and_vectors() {
     let queries = [
         "SELECT * FROM authored.annotation ORDER BY id",
         "SELECT * FROM authored.annotation_link ORDER BY 1,2,3",
-        "SELECT * FROM authored.annotation_current ORDER BY 1",
+        "SELECT * FROM authored.revision_standing ORDER BY kind,id",
     ];
     let before: Vec<_> = queries.iter().map(|sql| rows(&authored, sql)).collect();
     assert_eq!(before[0].len(), 1);

@@ -126,19 +126,19 @@ pub(super) fn similar_misplaced(span: Span) -> QueryError {
 }
 
 impl Compiler<'_> {
-    /// The similarities of the rows `where_sql` selects from `rows` to the
-    /// `similar:` text, ranking by `scope`'s unit. A text's similarity is
+    /// The similarities of the rows `where_sql` selects from `scope` to the
+    /// `similar:` text, using the texts of each row's `unit`. A text's similarity is
     /// looked up for the selected rows' texts, never for the archive's
     /// (docs/search.md: Forms and meaning).
     pub(super) fn similarity(
         &mut self,
         near: &SemanticMatch,
+        unit: Unit,
         scope: &RowContext,
-        rows: &RowContext,
         where_sql: &[String],
     ) -> ranking::Similarity {
         let a = &scope.a;
-        let base = base_from(rows.unit, &rows.a);
+        let base = base_from(scope.unit, a);
         let wh = and_all(where_sql);
         let selected = format!("{base} WHERE {wh}");
         // A message's similarity is its best text's.
@@ -154,14 +154,14 @@ impl Compiler<'_> {
                  WHERE xb.message_pk {messages} AND pl_has_vector(xt.hash))"
             )
         };
-        let has_vector = match scope.unit {
-            Unit::Sessions => holds_vector(&format!(
+        let member_messages = match unit {
+            Unit::Sessions => format!(
                 "IN (SELECT xm.pk FROM message xm WHERE xm.session_pk IN ({}))",
                 fields::descendants(&a.s)
-            )),
-            _ => holds_vector(&format!("= {}.pk", a.m)),
+            ),
+            _ => format!("= {}.pk", a.m),
         };
-        let (expression, join, prefix) = match scope.unit {
+        let (expression, join, prefix) = match unit {
             Unit::Sessions => {
                 // Each selected session's best message across its logical session.
                 let sessions = format!("n{}", self.ctes.len() + 1);
@@ -218,9 +218,6 @@ impl Compiler<'_> {
             }
             _ => unreachable!("near units are checked when requested"),
         };
-        // The best texts drive a selection of messages, or of blocks
-        // ranked by their messages.
-        let prefix = prefix.filter(|_| matches!(rows.unit, Unit::Messages | Unit::Blocks));
         let mut near = near.clone();
         if let Some(other) = &self.similar_text {
             near.text_ranked &= other.text_ranked;
@@ -229,7 +226,8 @@ impl Compiler<'_> {
         ranking::Similarity {
             expression,
             join,
-            has_vector,
+            member_score: format!("-{}", best(&member_messages)),
+            has_vector: holds_vector(&member_messages),
             prefix,
         }
     }
@@ -980,7 +978,7 @@ pub(crate) fn selection(_: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<St
 pub(crate) fn event_text(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
     let parts = x.values().into_iter().map(|value| {
         let parameter = c.text_param(&value);
-        format!("EXISTS(SELECT 1 FROM json_tree({}) event_text_value WHERE event_text_value.type='text' AND instr(pl_key(event_text_value.atom),pl_key({parameter}))>0)",crate::content::sql_for(crate::content::DATA_SQL, x.row()))
+        format!("EXISTS(SELECT 1 FROM json_tree({}) event_text_value WHERE event_text_value.type='text' AND instr(pl_key(event_text_value.atom),pl_key({parameter}))>0)",crate::content::sql_for(crate::content::EVENT_DATA_SQL, x.row()))
     }).collect();
     any_of(x, parts)
 }
@@ -1094,7 +1092,7 @@ fn since_seen(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, Quer
         _ => unreachable!(),
     };
     Ok(format!(
-        "NOT EXISTS(SELECT 1 FROM authored.annotation mark JOIN authored.annotation_current ms ON ms.id=mark.id AND ms.state='current' WHERE mark.kind='seen' AND mark.author={author} AND mark.key={target} AND {unchanged})"
+        "NOT EXISTS(SELECT 1 FROM authored.annotation mark JOIN authored.revision_standing ms ON ms.kind='annotation' AND ms.id=mark.id AND ms.state='current' WHERE mark.kind='seen' AND mark.author={author} AND mark.key={target} AND {unchanged})"
     ))
 }
 

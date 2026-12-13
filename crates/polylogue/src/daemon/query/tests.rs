@@ -12,7 +12,11 @@ use query_language::time::Clock;
 
 /// Exercise the same resolution and Keep producer used by a Save step.
 fn save_rows(reader: &Reader<'_>, ask: QueryRequest<'_>) -> Result<Value, Failure> {
-    let (retained, references) = capture_selection(reader, &ask, None)?;
+    let Accepted {
+        retained,
+        references,
+    } = accept_selection(reader, &ask, None, SelectionUse::Capture(None))?;
+    let retained = retained.unwrap();
     save_selected(
         reader,
         ask.text,
@@ -95,12 +99,16 @@ fn accepted_keyed_rows_hydrate_after_their_prefix_becomes_ambiguous() {
     ask.fields = &fields;
     let listed = run_q(&archive, ask.clone()).unwrap();
     assert_eq!(listed["rows"], json!([{ "id": FIRST }]));
-    let (retained, references) = {
+    let Accepted {
+        retained,
+        references,
+    } = {
         let pool = archive.reads().unwrap();
         let reader = pool.reader().unwrap();
-        capture_selection(&reader, &ask, None).unwrap()
+        accept_selection(&reader, &ask, None, SelectionUse::Capture(None)).unwrap()
     };
-    assert!(retained.relation.is_none());
+    let mut retained = retained.unwrap();
+    assert_eq!(retained.current_fields.as_deref(), Some(fields.as_slice()));
     assert_eq!(
         references
             .as_ref()
@@ -111,6 +119,18 @@ fn accepted_keyed_rows_hydrate_after_their_prefix_becomes_ambiguous() {
         [format!("session:{FIRST}")]
     );
 
+    // Hydration owns only the accepted projection, even when the definition
+    // can no longer be rerun under this compiler or the old prefix is ambiguous.
+    retained
+        .binding
+        .replay
+        .context
+        .versions
+        .insert("catalog".into(), "past-catalog".into());
+    assert!(matches!(
+        polylogue_query::plan::rerun_binding(&retained.binding.replay),
+        Err(polylogue_query::QueryError::StaleCursor { .. })
+    ));
     write(&mut archive, SECOND);
     assert_eq!(
         run_q(&archive, ask.clone()).unwrap_err().code(),
@@ -139,7 +159,11 @@ fn accepted_derived_rows_do_not_require_a_rerunnable_query() {
     let mut ask = ask(text);
     ask.ranking_identity = Some("historical-ranking-owner".into());
     let displayed = run(&reader, ask.clone()).unwrap();
-    let (mut retained, references) = capture_selection(&reader, &ask, None).unwrap();
+    let Accepted {
+        retained,
+        references,
+    } = accept_selection(&reader, &ask, None, SelectionUse::Capture(None)).unwrap();
+    let mut retained = retained.unwrap();
     retained
         .binding
         .replay
@@ -196,6 +220,83 @@ fn unrelated_query_steps_flat_with_500_kept() {
     assert_eq!(steps(&w, unrelated), unrelated_before);
     // A query naming one saved result reads that one alone.
     assert_eq!(steps(&w, named), named_before);
+}
+
+#[test]
+fn picker_keeps_the_selected_occurrence_of_a_saved_projection() {
+    let w = morrow();
+    let text = "sessions | fields id, title | first 2";
+    let mut body = {
+        let pool = w.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        save_rows(&reader, ask(text)).unwrap()
+    };
+    let mut other = body["rows"][0].clone();
+    other["title"] = json!("Third occurrence");
+    let key = body["identities"][0].clone();
+    body["rows"].as_array_mut().unwrap().push(other);
+    body["identities"].as_array_mut().unwrap().push(key);
+    w.keep_result("repeats", text, &body.to_string());
+    let request = ask("result:repeats");
+    let pool = w.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let accepted = accept_selection(&reader, &request, None, SelectionUse::Pick(None)).unwrap();
+    let targets = accepted.references.unwrap();
+    assert_eq!(targets.len(), 3);
+    assert_eq!(targets[0], targets[2]);
+    let named = [targets[2].clone(), targets[0].clone()];
+    let mut selection = accepted.retained.unwrap();
+    assert!(selection.choose(&targets, &[2, 2], &named).is_none());
+    selection.choose(&targets, &[2, 0], &named).unwrap();
+    let kept = save_selected(
+        &reader,
+        request.text,
+        &request.context,
+        &selection,
+        Some(&named),
+    )
+    .unwrap();
+    assert_eq!(kept["rows"], json!([body["rows"][2], body["rows"][0]]));
+    assert_eq!(
+        kept["identities"],
+        json!([body["identities"][2], body["identities"][0]])
+    );
+}
+
+#[test]
+fn picker_retains_matches_for_selected_parents_in_mark_order() {
+    let w = morrow();
+    for text in [
+        "sessions where exists tool_calls(action:shell AND outcome:error)",
+        "sessions where exists tool_calls(action:shell)",
+    ] {
+        let request = ask(text);
+        let pool = w.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let accepted = accept_selection(&reader, &request, None, SelectionUse::Pick(None)).unwrap();
+        let targets = accepted.references.unwrap();
+        let mut selection = accepted.retained.unwrap();
+        let before =
+            save_selected(&reader, text, &request.context, &selection, Some(&targets)).unwrap();
+        let last = targets.len() - 1;
+        let named = &targets[last..];
+        selection.choose(&targets, &[last], named).unwrap();
+        let kept = save_selected(&reader, text, &request.context, &selection, Some(named)).unwrap();
+        let expected: Vec<_> = before["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["parent"] == named[0].to_string())
+            .collect();
+        assert!(!expected.is_empty());
+        assert_eq!(kept["matches"], json!(expected));
+        assert_eq!(kept["match_columns"], before["match_columns"]);
+        assert_eq!(
+            kept["output_metadata"]["matches"],
+            before["output_metadata"]["matches"]
+        );
+        assert_eq!(kept["rows"], json!([before["rows"][last]]));
+    }
 }
 
 #[test]
@@ -694,4 +795,35 @@ fn hidden_logical_root_still_counts_in_a_measurement() {
     );
     let usage = q(&w, "sessions where cwd:/w/c | measure usage");
     assert_eq!(usage["data"]["known_response_messages"], 5);
+}
+
+#[test]
+fn accepted_rank_and_attached_hits_survive_native_hydration() {
+    let archive = morrow();
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let text = "sessions where chrono with messages(id, role)[last:1]";
+    let listed = run(&reader, ask(text)).unwrap();
+    let first = &listed["rows"][0];
+    assert!(first["rank"].is_number(), "{listed}");
+    assert!(!first["snippet"].is_null(), "{listed}");
+    assert_eq!(first["messages"].as_array().unwrap().len(), 1);
+    let saved = save_rows(&reader, ask(text)).unwrap();
+    assert_eq!(saved["rows"], listed["rows"]);
+    drop(reader);
+    drop(pool);
+    archive.keep_result("ranked-attached", text, &saved.to_string());
+    let kept = q(&archive, "result:ranked-attached");
+    assert_eq!(kept["rows"], listed["rows"]);
+}
+
+#[test]
+fn browser_requires_one_occurrence_even_for_the_same_message() {
+    let archive = morrow();
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let message = polylogue_model::Reference::parse("message:claude-code:repeated").unwrap();
+    let session = polylogue_model::Reference::parse("session:claude-code:example").unwrap();
+    let refused = check_browser_target(&reader, &[message.clone(), message], &session).unwrap_err();
+    assert_eq!(refused.code(), "conflict");
 }

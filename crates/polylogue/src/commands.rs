@@ -337,6 +337,8 @@ pub struct Command {
     /// Options acting on the calling machine (`--to DIR`, `--exec`): the
     /// command line reads them and keeps them out of the request.
     pub calling_process: Option<fn() -> schemars::Schema>,
+    /// Read the operation's whole argument object from standard input.
+    pub read_stdin: Option<fn() -> Result<Value, crate::daemon::Failure>>,
     /// Command lines on the Morrow archive that help shows under the row.
     pub examples: &'static [&'static str],
     pub run: CommandRunner,
@@ -432,6 +434,7 @@ const CLI: Command = Command {
     name: "",
     help: "",
     calling_process: None,
+    read_stdin: None,
     examples: &[],
     run: local_command::<local::arguments::NoArguments>(local::no_action),
     cli: Cli::Subcommand,
@@ -545,7 +548,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         name: "dev recompute",
         examples: &["polylogue dev recompute summary --json"],
-        help: "Recompute one index table group (summary, active_path, live, capture_facts, search) as a stage status shows, and reply with how it ended and how long it took",
+        help: "Recompute one index table group (summary, live, capture_facts, search) as a stage status shows, and reply with how it ended and how long it took",
         reason: "Measure or redo the recompute of one index table group on demand",
         run: CommandRunner::Daemon(daemon::<H::Recompute>()),
         writes: true,
@@ -587,18 +590,9 @@ pub static COMMANDS: &[Command] = &[
         name: "assistant-event",
         help: "Admit one versioned shell assistant event from standard input",
         reason: "Give the first-party shell assistant a durable archive receipt",
-        run: client_local::<local::arguments::AssistantEvent>(local::assistant_event),
-        writes: true,
-        ..CLI
-    },
-    Command {
-        name: "internal assistant-event",
-        reason: "The first-party shell assistant records a model attempt event",
-        help: "Admit a local shell assistant event",
         run: CommandRunner::Daemon(daemon::<H::AssistantEvent>()),
-        cli: Cli::Hidden,
+        read_stdin: Some(local::assistant_frame),
         writes: true,
-        tool: None,
         latency: command_surface::LatencyClass::Write,
         ..CLI
     },
@@ -867,24 +861,6 @@ pub static COMMANDS: &[Command] = &[
         ..CLI
     },
     Command {
-        name: "internal capture-files",
-        reason: "The extension reads attachment names with the capture parser",
-        help: "Read the conversation and attachment names in a capture",
-        run: CommandRunner::Daemon(daemon::<browser::CaptureFiles>()),
-        cli: Cli::Hidden,
-        tool: None,
-        ..CLI
-    },
-    Command {
-        name: "internal stored-files",
-        reason: "The extension skips downloading files whose bytes the archive holds",
-        help: "The files of a web chat's conversation whose bytes the archive holds",
-        run: CommandRunner::Daemon(daemon::<browser::StoredFiles>()),
-        cli: Cli::Hidden,
-        tool: None,
-        ..CLI
-    },
-    Command {
         name: "internal selection-note",
         reason: "A selection in a chat web page becomes the operator's note on its message",
         help: "Save a browser selection as a note on its message",
@@ -934,7 +910,11 @@ pub fn first_page_budget(class: command_surface::LatencyClass) -> Option<std::ti
 pub(crate) fn specification<A: command_surface::JsonSchema>(
     command: &Command,
 ) -> command_surface::OperationSpec {
-    let mut arguments = arguments::from_schema(&schemars::schema_for!(A), false);
+    let mut arguments = if command.read_stdin.is_some() {
+        Vec::new()
+    } else {
+        arguments::from_schema(&schemars::schema_for!(A), false)
+    };
     if let Some(calling_process) = command.calling_process {
         arguments.extend(arguments::from_schema(&calling_process(), true));
     }

@@ -49,7 +49,7 @@ fn options(fields: Vec<String>) -> Options {
         saved: Default::default(),
         fields,
         saved_results: Default::default(),
-        provider_catalog: None,
+        conversation_session: None,
     }
 }
 impl compiler_cases::Compiler for Product {

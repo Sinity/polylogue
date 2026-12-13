@@ -9,6 +9,8 @@ fn answer() -> Value {
              "snippet": {"text": "let's use chrono, not time", "marks": [[10, 16]], "session": "s", "message": "m"}},
             {"id": "codex:b", "cost": null}
         ],
+        "references": ["session:claude-code:a", "session:codex:b"],
+        "hits": {"0":"message:test:m"},
         "count": 3,
         "next": "abc",
         "notes": ["a note"],
@@ -35,10 +37,11 @@ fn html(data: &Value, counted: bool) -> String {
 fn html_escapes_and_marks() {
     let mut a = answer();
     a["rows"][1]["id"] = json!("<b>");
+    a["references"] = Value::Null;
     assert_eq!(
         html(&a, false),
         "<ol class=\"hits\">\n\
-         <li class=\"hit\" tabindex=\"-1\"><div class=\"hit-head\"><span class=\"hit-facts\"><span title=\"id\">claude-code:a</span> · <span title=\"cost\">$1.50</span></span></div><p class=\"passage\"><a href=\"/m/m?around=3\">let's use <mark>chrono</mark>, not time</a></p></li>\n\
+         <li class=\"hit\" tabindex=\"-1\"><div class=\"hit-head\"><span class=\"hit-facts\"><span title=\"id\">claude-code:a</span> · <span title=\"cost\">$1.50</span></span></div><p class=\"passage\"><a href=\"/m/test%3Am?around=3\">let's use <mark>chrono</mark>, not time</a></p></li>\n\
          <li class=\"hit\" tabindex=\"-1\"><div class=\"hit-head\"><span class=\"hit-facts\"><span title=\"id\">&lt;b&gt;</span></span></div></li>\n\
          </ol>\n\
          <p class=\"meta\">2 of 3 rows</p>\n\
@@ -59,6 +62,8 @@ fn html_escapes_and_marks() {
 fn a_session_hit_is_headed_by_its_linked_title() {
     let data = json!({
         "unit": "sessions",
+        "references": ["session:claude-code:s1"],
+        "hits": {"0":"message:claude-code:m1"},
         "columns": [
             {"name": "id", "kind": "text", "reference": "session"},
             {"name": "origin", "kind": "text"},
@@ -82,7 +87,7 @@ fn a_session_hit_is_headed_by_its_linked_title() {
     assert_eq!(
         html(&data, true),
         "<ol class=\"hits\">\n\
-         <li class=\"hit\" tabindex=\"-1\"><div class=\"hit-head\"><a class=\"hit-title\" href=\"/s/claude-code%3As1\">Date &lt;parsing&gt;</a> <span class=\"hit-facts\"><time title=\"started 2026-10-02T10:00:00+02:00\" datetime=\"2026-10-02T10:00:00+02:00\">2026-10-02 10:00</time> · <span title=\"id\">claude-code:s1</span> · <span title=\"cwd\">/home/op/morrow</span> · <span title=\"messages\">18 messages</span></span></div><p class=\"passage\"><a href=\"/m/claude-code%3Am1?around=3\">use <mark>chrono</mark></a></p></li>\n\
+         <li class=\"hit\" tabindex=\"-1\" data-row data-reference=\"session:claude-code:s1\"><div class=\"hit-head\"><a class=\"hit-title\" href=\"/s/claude-code%3As1\">Date &lt;parsing&gt;</a> <span class=\"hit-facts\"><time title=\"started 2026-10-02T10:00:00+02:00\" datetime=\"2026-10-02T10:00:00+02:00\">2026-10-02 10:00</time> · <span title=\"id\">claude-code:s1</span> · <span title=\"cwd\">/home/op/morrow</span> · <span title=\"messages\">18 messages</span></span></div><p class=\"passage\"><a href=\"/m/claude-code%3Am1?around=3\">use <mark>chrono</mark></a></p></li>\n\
          </ol>\n"
     );
     assert_eq!(summary(&data), "1 session");
@@ -217,6 +222,7 @@ fn a_session_row_is_named_by_its_short_reference() {
             {"name": "title", "kind": "text"},
         ],
         "rows": [{"id": "claude-code:7f3a2c10-0002-4000-8000-000000000002", "title": "Date parsing"}],
+        "references": ["session:claude-code:7f3a2c10-0002-4000-8000-000000000002"],
         "short_references": ["claude-code:7f3a2c10-0002"],
         "count": 1,
     });
@@ -320,6 +326,8 @@ fn html_opens_the_rows_a_cell_holds() {
 fn html_links_a_hit_to_its_message_and_names_the_session_it_is_in() {
     let data = json!({
         "columns": [{"name": "id", "kind": "text", "reference": "session"}],
+        "references": ["session:claude-code:parent", "session:claude-code:parent"],
+        "hits": {"0": "message:claude-code:m1", "1":"message:claude-code:m2"},
         "rows": [
             {"id": "claude-code:parent",
              "snippet": {"text": "use chrono", "marks": [[4, 10]], "session": "claude-code:parent", "message": "claude-code:m1"}},
@@ -343,4 +351,43 @@ fn html_links_a_hit_to_its_message_and_names_the_session_it_is_in() {
         )),
         "{list}"
     );
+}
+
+#[test]
+fn a_projected_reference_is_a_cell_not_a_row_target() {
+    let mut data = json!({
+        "columns":[{"name":"other","kind":"text","reference":"session"},{"name":"title","kind":"text"}],
+        "rows":[{"other":"test:projected","title":"<heading>"}],
+        "short_references":["test:native"],
+        "references":["session:test:native-long"],
+        "count":1
+    });
+    let table = html(&data, false);
+    assert!(
+        table.contains(r#"data-reference="session:test:native-long""#),
+        "{table}"
+    );
+    assert!(
+        table.find("/s/test%3Anative-long").unwrap() < table.find("/s/test%3Aprojected").unwrap()
+    );
+    assert!(table.contains(">test:projected</a>"));
+    assert!(terminal(&data).contains("@1  test:projected"));
+    data["rows"][0]["snippet"] =
+        json!({"text":"excerpt", "message":"test:misleading", "session":"test:native-long"});
+    data["hits"] = json!({"0":"message:test:source"});
+    let hit = html(&data, false);
+    assert!(
+        hit.contains(r#"class="hit-title" href="/s/test%3Anative-long">&lt;heading&gt;</a>"#),
+        "{hit}"
+    );
+    assert!(hit.contains(r#"href="/s/test%3Aprojected">test:projected</a>"#));
+    assert!(hit.contains(r#"href="/m/test%3Asource?around=3">excerpt</a>"#));
+    data["references"] = Value::Null;
+    data["hits"] = Value::Null;
+    let displayed = html(&data, false);
+    assert!(displayed.contains(r#"<span class="hit-title">&lt;heading&gt;</span>"#));
+    assert!(displayed.contains("/s/test%3Aprojected"));
+    assert!(!displayed.contains("data-row"));
+    assert!(!displayed.contains("/m/"));
+    assert!(!terminal(&data).contains("@1"));
 }

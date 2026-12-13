@@ -56,11 +56,12 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
     return instancePromise;
   }
 
-  const capturer = new Capturer({ chrome, host, outbox, seen: local, scheduler: new ProviderScheduler({ storage: local }), log });
+  const capturer = new Capturer({ chrome, host, outbox, instance, seen: local, scheduler: new ProviderScheduler({ storage: local }), log });
   const importJob = new ImportJob({ chrome, host, capturer, instance, indexedDB, log });
   const chatActions = new ChatActions({
-    chrome, host, instance, log, scheduler: capturer.scheduler,
-    capture: (tabId, confirm) => capturer.capture(tabId, "chatgpt", { reason: "chat action", force: true, confirm }),
+    chrome, host, instance, outbox, log, scheduler: capturer.scheduler,
+    baseline: (tabId, id, scope) => capturer.baseline(tabId, id, scope),
+    capture: (tabId, confirm) => capturer.confirm(tabId, confirm),
   });
 
   async function remember(provider, conversation, last) {
@@ -81,6 +82,7 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
       const done = await capturer.capture(tabId, provider, { reason, force });
       const text = {
         stored: "stored",
+        refused: "refused by Polylogue, available for export",
         waiting: "waiting for Polylogue to store it",
         unchanged: "no change since the last capture",
       }[done.outcome];

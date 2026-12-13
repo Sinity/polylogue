@@ -14,6 +14,7 @@ pub mod aider;
 pub mod antigravity;
 pub mod assistant;
 pub mod browser_capture;
+pub mod browser_file;
 pub mod chain_names;
 pub mod chatgpt;
 pub(crate) mod chatgpt_space;

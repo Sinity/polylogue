@@ -121,14 +121,14 @@ impl Engine {
         }
 
         let head = self.archive.assistant_head(&input)?;
-        let start = head.unwrap_or(0);
+        let start = head.map_or(0, |point| point.length);
         let end = start
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| StoreError::Invalid("assistant stream offset overflow".into()))?;
-        let change = head.map_or(polylogue_store::Change::First, |from| {
-            polylogue_store::Change::Appended { from }
+        let change = head.map_or(polylogue_store::Change::First, |point| {
+            polylogue_store::Change::Appended { from: point.length }
         });
-        let (blob, prepared) = self.archive.prepare_blob(&bytes)?;
+        let prepared = self.archive.prepare_bytes(bytes.as_slice())?;
         let mut batch = crate::capture::batch(
             polylogue_store::InputKey {
                 id: input.clone(),
@@ -138,12 +138,16 @@ impl Engine {
             change,
             end,
         );
-        batch.observation = Some(self.observation(std::path::Path::new(&event_id), None));
-        batch.new_blob = Some(blob);
-        let admitted = self.writer.admit_group(vec![PreparedBatch {
-            batch,
-            files: prepared.into_iter().collect(),
-        }])?;
+        batch.observation = Some(
+            self.config
+                .observation(std::path::Path::new(&event_id), None),
+        );
+        let item = PreparedBatch::new(batch, vec![prepared]);
+        let item = match head {
+            Some(point) => item.with_expected_head(point.number, point.chain, point.length),
+            None => item.expect_missing(),
+        };
+        let admitted = self.writer.archive().admit_group(vec![item])?;
         let stored = admitted
             .outcome
             .into_iter()

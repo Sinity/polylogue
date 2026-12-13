@@ -496,11 +496,7 @@ impl DaemonCache {
         }
     }
 
-    /// What `status` shows, with whether the map of sessions by directory is loaded.
-    pub fn summary(
-        &self,
-        sessions_by_directory_loaded: bool,
-    ) -> crate::protocol::status::CacheSummary {
+    pub fn summary(&self) -> crate::protocol::status::CacheSummary {
         use crate::protocol::status::{CacheSummary, Vectors};
         // The view is copied out, so its lock is not held while the set's
         // own locks are taken.
@@ -512,7 +508,6 @@ impl DaemonCache {
             })
         });
         CacheSummary {
-            sessions_by_directory_loaded,
             vectors,
             vector_loads: self.counts.vector_loads.load(Ordering::Relaxed),
             query_vectors_reused: self.counts.query_vectors_reused.load(Ordering::Relaxed),

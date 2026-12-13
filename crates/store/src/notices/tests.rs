@@ -46,22 +46,24 @@ fn prepare_pending(
     r: &UserRequest,
     pending: &[polylogue_model::authored::PreparedRequest],
 ) -> Result<polylogue_model::authored::PreparedRequest> {
-    // The request is resolved in a rolled-back savepoint holding the earlier
-    // requests, as a saved query's preflight resolves one.
-    crate::authored_records::trial(conn, |tx| {
-        for p in pending {
-            apply(tx, p, 0)?;
-        }
-        crate::user_writes::apply_resolving(
-            tx,
-            conn,
-            r,
-            1,
-            crate::user_writes::Preparation::plain(None),
-        )?;
-        crate::authored_records::known_request(tx, r)?
-            .ok_or_else(|| crate::StoreError::internal("the request was not recorded"))
-    })
+    let tx = conn.unchecked_transaction()?;
+    for p in pending {
+        apply(&tx, p, 0)?;
+    }
+    if let Some(known) = crate::authored_records::known_request(&tx, r)? {
+        return Ok(known);
+    }
+    crate::user_writes::apply_resolving(
+        &tx,
+        conn,
+        r,
+        1,
+        crate::user_writes::Preparation::plain(None),
+    )?;
+    let prepared = crate::authored_records::known_request(&tx, r)?
+        .ok_or_else(|| crate::StoreError::internal("the request was not recorded"))?;
+    tx.rollback()?;
+    Ok(prepared)
 }
 fn initial() -> Commit {
     Commit {

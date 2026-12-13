@@ -90,14 +90,14 @@ fn added_texts_go_to_new_groups_after_the_prepared_ones() {
 #[test]
 fn prepared_texts_survive_a_staged_step_and_refuse_a_missing_group() {
     let prepared = PreparedTexts::pack(["staged", "Straße"]).unwrap();
-    let json = serde_json::to_string(&prepared).unwrap();
-    assert_eq!(
-        serde_json::from_str::<PreparedTexts>(&json).unwrap(),
-        prepared
-    );
-    let mut stored: serde_json::Value = serde_json::from_str(&json).unwrap();
-    stored[1] = serde_json::json!([]);
-    assert!(serde_json::from_value::<PreparedTexts>(stored).is_err());
+    let locations = prepared
+        .locations()
+        .map(|(h, t)| (*h, t.clone()))
+        .collect::<Vec<_>>();
+    let staged = PreparedTexts::from_staged(locations.clone(), prepared.groups().to_vec()).unwrap();
+    assert_eq!(read_back(&staged, "staged"), "staged");
+    assert_eq!(read_back(&staged, "Straße"), "Straße");
+    assert!(PreparedTexts::from_staged(locations, Vec::new()).is_err());
 }
 
 #[test]

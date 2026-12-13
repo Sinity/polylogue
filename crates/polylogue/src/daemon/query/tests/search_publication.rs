@@ -2,13 +2,6 @@ use super::*;
 use polylogue_store::fault::{self, Action};
 use std::time::{Duration, Instant};
 
-struct Release;
-impl Drop for Release {
-    fn drop(&mut self) {
-        fault::release();
-    }
-}
-
 #[test]
 fn search_publication_separates_pinned_and_fresh_counts_before_settlement() {
     let mut archive = WriterArchive::new();
@@ -40,7 +33,7 @@ fn search_publication_separates_pinned_and_fresh_counts_before_settlement() {
     fault::arm("search.before_queue", "", Action::Hold, 0, 1);
     let (fresh, pinned_again) = std::thread::scope(|scope| {
         let finish = scope.spawn(|| archive.writer.finish_search());
-        let release = Release;
+        let release = fault::ReleaseOnDrop;
         fault::wait_held();
         let after = pool.reader().unwrap();
         assert_eq!(
@@ -89,7 +82,7 @@ fn removing_postings_cannot_cross_a_read_opening_between_files() {
             let result = run(&reader, ask(text)).unwrap();
             (result, reader.status(&[]).unwrap().search_pending)
         });
-        let release = Release;
+        let release = fault::ReleaseOnDrop;
         fault::wait_held();
         // This only reparses stored bytes and therefore need not take the
         // archive publication lock. The later shard publish needs it.
@@ -128,15 +121,15 @@ fn search_continuation_through_the_socket_keeps_the_first_pages_exactness() {
         1,
     );
     daemon.pause_notices();
-    let address = crate::client::Address::for_test(&daemon.daemon.archive);
+    let address = crate::client::Address::for_test(daemon.daemon.archive.paths());
     let listing = |selection: &str, cursor: Option<&str>| {
         let mut call = Call::new(
             "rows",
             json!({"selection":selection,"page_size":1,"fields":["id"]}),
         )
         .cursor(cursor);
-        call.deadline = command_surface::Deadline::None;
-        crate::test_answers::listing(crate::client::call(&address.socket, &call.request()).unwrap())
+        call.request.deadline = command_surface::Deadline::None;
+        crate::test_answers::listing(crate::client::call(&address.socket, &call.request).unwrap())
     };
     let ordered = "sessions where curlewnest | sort by id";
     let ranked = "sessions where curlewnest";
@@ -147,9 +140,9 @@ fn search_continuation_through_the_socket_keeps_the_first_pages_exactness() {
         "rows",
         json!({"selection":ordered,"all":true,"steps":[{"verb":"save"}]}),
     );
-    save.deadline = command_surface::Deadline::None;
+    save.request.deadline = command_surface::Deadline::None;
     let result =
-        crate::test_answers::step(crate::client::call(&address.socket, &save.request()).unwrap());
+        crate::test_answers::step(crate::client::call(&address.socket, &save.request).unwrap());
     let crate::protocol::line::StepAnswer::Saved(saved) = result else {
         panic!("expected a saved result");
     };
@@ -234,7 +227,7 @@ fn search_continuation_through_the_socket_keeps_the_first_pages_exactness() {
         );
     }
     let mcp = crate::mcp::tests::structured_call_as(
-        &daemon.daemon.archive,
+        daemon.daemon.archive.paths(),
         "rows",
         json!({"selection":ordered,"page_size":1,"fields":["id"]})
             .as_object()

@@ -41,7 +41,7 @@ One embedded fuzzy picker, with no external program, in an inline viewport below
 - for a one-row verb given several rows on a terminal;
 - for Alt-p in any shell line, inserting the chosen references at the cursor (the key `install zsh` and `install fish` bind, [installing.md](installing.md#installing)).
 
-It opens only when standard input and a display output are terminals and no machine format (`--json`, `--format json|jsonl`) is asked for; running inside a harness is not a condition of its own, since a harness's tool shell has no terminal. It never opens for one row and never takes a row silently. An explicit `pick` may send its references to a pipe while drawing on terminal standard error, as the Alt-p shell binding does. Automatic pickers still require terminal standard output. The line runner prints the selected references once; drawing and explicit Ctrl-p output stay on the display terminal.
+It opens only when standard input and a display output are terminals and no machine format (`--json`, `--format json|jsonl`) is asked for; running inside a harness is not a condition of its own, since a harness's tool shell has no terminal. A single row runs directly only at the start of a complete listing with no further page. One row at the end of a longer listing still needs confirmation. With `resume --in`, the candidate list uses the calling directory. The requested destination directory, starting message and stop-source option apply only to the chosen session. An explicit `pick` may send its references to a pipe while drawing on terminal standard error, as the Alt-p shell binding does. Automatic pickers still require terminal standard output. The line runner prints the selected references once; drawing and explicit Ctrl-p output stay on the display terminal.
 
 ```
  polylogue 'repo:sinex since:7d' pick › back off                        → 212 sessions
@@ -50,10 +50,11 @@ It opens only when standard input and a display output are terminals and no mach
  ─ preview ──────────────────────────────────────────────────────────────────
  Store text bodies compressed in groups
  codex · Nov 11 21:02–23:40 · ~/sinex · 41 messages · 22 tool calls · $3.10
- Enter tag reviewed · Tab mark · ^r read · ^o browser · ^y copy · ^p print · ^e query · ^/ preview · Esc
+ Enter tag reviewed · Tab mark · ^r read · ^p print · ^e query · ^/ preview · Esc
 ```
 
-- **Filtering.** The prompt filters fuzzily over titles, first prompts and repositories, ignoring letter case, over the candidate pages the daemon answers. `Ctrl-e` switches it to query mode: the text is a query, the list runs again as it changes, stale replies are dropped and the count updates. Candidates stream page by page as the user scrolls.
+- **Filtering.** The picker opens on the listing already returned. A blank filter follows ordinary page calls. The first nonblank filter gathers compact candidates from one read into a private temporary file. Later edits rank those same candidates by title, first prompt and repository, ignoring case and breaking ties by original position. An incomplete transfer cannot produce a ranking. `Ctrl-e` switches to query mode, where changing the query replaces the listing. On a line with writes or acts, or after earlier steps, the picker receives the fixed population and filters within it. Backtracking uses private temporary storage for older cursors. Closing the picker releases its temporary files.
+- **Marks.** Tab marks individual occurrences, including repeated appearances of the same target. Enter needs a loaded page and a visible highlight. A failed page clears marks.
 - **A page on its way** shows `loading` where the count goes and no rows, and Enter waits for it; a page with no rows shows its count, `0 rows`. A page that could not be read shows `failed` there and the reason on the line above the footer. The highlight starts on a new page's first row, or on its last row when the page was reached by moving up.
 - **The footer always shows the keys**, generated from one key table. Enter runs the line's next verb with its words, shown in the footer (`Enter tag reviewed`; `Enter read` for `polylogue read`). When nothing follows `pick`, Enter prints the chosen references, one per line, which is what Alt-p inserts. `Ctrl-r` reads the highlighted row in the pager and returns to the picker.
 - **The preview** shows the highlighted row as `read --view overview` would, at the pane's width; a reply for a row no longer highlighted is never drawn. Archived text is shown with control characters escaped.
@@ -69,8 +70,6 @@ The picker and the web use the same letter for the same act wherever both offer 
 | mark several | `Tab` |
 | run the line's next verb, or print the chosen references | `Enter` |
 | read the highlighted row in the pager | `Ctrl-r` |
-| open in the browser | `Ctrl-o` |
-| copy the reference | `Ctrl-y` |
 | print the reference and stay | `Ctrl-p` |
 | query mode | `Ctrl-e` |
 | toggle the preview | `Ctrl-/` |
@@ -102,7 +101,7 @@ Row numbers name rows of the last list printed on this terminal. The other refer
 | `@all` | every row shown |
 
 - **Terminal only.** Row numbers resolve when standard input and output are a terminal. Elsewhere (pipes, agents' tool shells) `@3` is refused `row_numbers_off_terminal` with "use the references printed above": parallel subagents share one harness session ID, so a list remembered per session would let one act on another's rows. Every reply carries short references, so agents lose nothing.
-- **The row file**, per terminal and archive, holds the last list's question, the session rows' references and when they were shown. Only list replies replace it: a listing, a page of picker candidates once it has arrived and `ambiguous` candidates. Reads, writes and acts never do. A list that cannot be written removes the previous one, so a row number never names a row of an older list.
+- **The row file** belongs to one terminal and archive. Only a successfully displayed listing or drawn picker slice replaces it. Machine output and listings sent to files leave it alone. Failed delivery or publication invalidates a replaced list. A row without a native target has no number, while subsequent numbers keep their positions. A range or `@all` containing such a row fails as a whole.
 - A write or act that used row numbers prints `rows of '<question>' shown <n> min ago` before its outcome.
 - Row numbers are rewritten only in the selection position (and in `judge`'s word), never inside text. They travel as resolved references: row numbers never leave the command line, and the daemon refuses a row number with "row numbers are resolved by the command line".
 

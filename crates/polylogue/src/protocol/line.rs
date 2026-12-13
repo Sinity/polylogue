@@ -42,17 +42,88 @@ pub struct Rows {
     /// Return when rows match or this long passes (`30m`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<String>,
-    /// Return the complete accepted population for a client picker boundary
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// Positions in the accepted population of a line with effects before or after pick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("unlisted" = true))]
-    pub return_selection: bool,
+    pub picked: Option<Picked>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Picked {
+    pub line: String,
+    pub ordinals: Vec<usize>,
+}
+
+/// A single occurrence on the ordered line stream. Only these fields enter
+/// the terminal's temporary file, never the complete projected record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Candidate {
+    pub ordinal: usize,
+    pub reference: String,
+    pub hit: Option<String>,
+    pub title: String,
+    pub first_prompt: String,
+    pub repository: String,
+    pub description: String,
+}
+
+impl Candidate {
+    pub fn from_row(
+        ordinal: usize,
+        reference: &polylogue_model::Reference,
+        hit: Option<&polylogue_model::Reference>,
+        cells: &serde_json::Map<String, Value>,
+    ) -> Self {
+        let text = |name: &str| {
+            cells
+                .get(name)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        Self {
+            ordinal,
+            reference: reference.to_string(),
+            hit: hit.map(ToString::to_string),
+            title: text("title"),
+            first_prompt: text("first_prompt"),
+            repository: text("repo"),
+            description: text("description"),
+        }
+    }
+
+    pub fn resume(ordinal: usize, session: &crate::resume::ResumableSession) -> Self {
+        Self {
+            ordinal,
+            reference: format!("session:{}", session.session.id),
+            hit: None,
+            title: session.session.title.clone().unwrap_or_default(),
+            first_prompt: String::new(),
+            repository: String::new(),
+            description: session.reasons.join("; "),
+        }
+    }
 }
 
 pub use crate::daemon::verbs::Step;
 
 impl Rows {
+    /// Candidate discovery does not resume a session. Keep it out of
+    /// the authored line journal even though a selected resume is an act.
+    pub(crate) fn resume_listing(&self) -> bool {
+        self.selection.is_none()
+            && self.references.is_empty()
+            && matches!(self.steps.as_slice(),
+                [Step::Resume(step)] | [Step::Resume(step), Step::Pick(_)] if step.harness.is_none())
+    }
+
     /// The highest step's access; a line without steps reads.
     pub fn access(&self) -> ToolAccess {
+        if self.resume_listing() {
+            return ToolAccess::Read;
+        }
         self.steps
             .iter()
             .map(Step::access)
@@ -68,19 +139,6 @@ pub enum LineAnswer {
     Listing(Box<super::query::Answer>),
     Steps(StepsAnswer),
     Explained(LineExplanation),
-}
-
-impl LineAnswer {
-    /// The failure of the step that stopped the line, when one did.
-    pub fn failed_step(&self) -> Option<&command_surface::Failure> {
-        let Self::Steps(steps) = self else {
-            return None;
-        };
-        steps.steps.iter().find_map(|step| match &step.outcome {
-            StepOutcome::Failed { error } => Some(error),
-            _ => None,
-        })
-    }
 }
 
 /// The rows a line resolved and what each step did with them.
@@ -102,9 +160,6 @@ pub struct ResolvedRows {
     pub named: bool,
     /// The first rows' references, at most twenty
     pub first: Vec<String>,
-    /// The requested complete population, keeping its original grain and bindings
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub population: Option<Box<command_surface::Answer<super::query::Answer>>>,
 }
 
 /// One step's request and what came of it.

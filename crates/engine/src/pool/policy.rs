@@ -669,8 +669,7 @@ impl<T> Policy<T> {
         self.lent -= 1;
     }
 
-    /// Whether nothing runs, waits or is held: no part of any task is
-    /// coming to a writer.
+    #[cfg(all(test, feature = "faults"))]
     pub(crate) fn idle(&self) -> bool {
         self.running == 0
             && self.tasks.is_empty()

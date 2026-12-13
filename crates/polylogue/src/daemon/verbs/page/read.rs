@@ -12,13 +12,13 @@ use polylogue_model::annotation::{Annotation, LinkRole, TargetState};
 use polylogue_model::page::{PlacedSlot, SlotBody, reading_order};
 use polylogue_model::read::{
     Card, CursorError, CursorSeal, Figure, HeaderKind, ItemKind, ItemPlace, PageBudget,
-    ReadDirection, ReadFooter, ReadFraming, ReadHeader, ReadItem, ReadOptions, ReadPage,
-    ReadPageSnapshot, ReadRecordKind, ReadRecordLocator, SelectionLocator, SlotContent, SlotItem,
+    ReadDirection, ReadFooter, ReadFraming, ReadHeader, ReadItem, ReadOptions, ReadPageSnapshot,
+    ReadRecordKind, ReadRecordLocator, SelectionKey, SelectionLocator, SlotContent, SlotItem,
     Source, TimeValue, ValueState, View, options_digest,
 };
 use polylogue_model::{BlobHash, Code, Reference, RevisionReference, Timestamp, WrittenBy};
-use polylogue_reading::{ReadServices, operation::Context};
-use polylogue_render::pager::{PageBuilder, PageError, PagerPush};
+use polylogue_reading::operation::Context;
+use polylogue_render::pager::{Frame, PageBuilder, PageError, PagerPush};
 use polylogue_store::Reader;
 use polylogue_store::read::limit::ReadLimit;
 use query_language::time::Clock;
@@ -71,8 +71,33 @@ pub(crate) fn read(
 ) -> Result<StepDone, Failure> {
     check(&step)?;
     let mut request = crate::daemon::verbs::read::request_for(step, printed(reference))?;
-    let reader = call.reader()?;
     let context = call.context()?;
+    let deadline = context
+        .invocation()
+        .accepted_request()
+        .map_or(Default::default(), |r| r.deadline);
+    match render(&mut request, reference, call, &context, deadline) {
+        Err(mut failure) if failure.code() == Code::StaleCursor.as_str() => {
+            // Restart just this read. Earlier steps may have changed the Page.
+            let restart =
+                crate::daemon::verbs::read::ready_read(&request, None, &context, deadline)?;
+            failure.error = failure
+                .error
+                .with_suggestion(command_surface::Suggestion::Request(restart.request));
+            Err(failure)
+        }
+        result => result,
+    }
+}
+
+fn render(
+    request: &mut polylogue_reading::ReadRequest,
+    reference: &RevisionReference,
+    call: &Call<'_>,
+    context: &Context,
+    deadline: command_surface::Deadline,
+) -> Result<StepDone, Failure> {
+    let reader = call.reader()?;
     let page = reader.page(reference)?.ok_or_else(|| {
         Failure::not_found(format!(
             "no page {0}; make it with `polylogue {0} note 'TITLE' --as page`",
@@ -171,7 +196,9 @@ pub(crate) fn read(
     let clock = Clock::new(at.into(), context.clock.day.clone());
     let evaluation = Arc::new(context.rerun_clock(clock).map_err(Failure::from)?);
     let snapshot = ReadPageSnapshot {
-        query: target.clone(),
+        selection: SelectionKey::address(&Reference::Page(shown.clone()))
+            .map_err(Failure::internal)?,
+        execution: None,
         ran_at: at,
         read_position: position,
         missing: Vec::new(),
@@ -198,21 +225,20 @@ pub(crate) fn read(
     let backwards = cursor
         .as_ref()
         .is_some_and(|cursor| cursor.direction == ReadDirection::Before);
-    let mut budget = PageBudget::default().with_tokens(request.budget);
-    let snapshot_bytes = polylogue_render::json_bytes(&snapshot)
-        .map_err(Failure::internal)?
-        .len();
-    budget.bytes = std::num::NonZeroUsize::new(budget.bytes.get().saturating_sub(snapshot_bytes))
-        .ok_or(polylogue_model::Reason::BudgetBelowFraming {})?;
-    let framing = ReadFraming::Page {
+    let budget = PageBudget::default().with_tokens(request.budget);
+    let frame = Frame {
+        format: request.format,
+        snapshot,
+        header,
+    };
+    let direction = cursor
+        .as_ref()
+        .map_or(ReadDirection::After, |c| c.direction);
+    let framing = ReadFraming::Address {
         reference: printed(&shown),
     };
-    let mut pager = if let Some(start) = start.filter(|_| backwards) {
-        PageBuilder::new_before(header, budget, start, framing)
-    } else {
-        PageBuilder::new(header, budget, start, framing)
-    }
-    .map_err(page_failure)?;
+    let mut pager =
+        PageBuilder::new(frame, budget, direction, start, framing).map_err(page_failure)?;
     let count = slots.len() + unreadable.len();
     let first = start.map_or(0, |place| place.selection.record.ordinal as usize);
     if start.is_some() && first >= count {
@@ -245,14 +271,6 @@ pub(crate) fn read(
             break;
         }
     }
-    let services = crate::daemon::verbs::read::LineReads {
-        daemon: call.daemon,
-        accepted: context.invocation().accepted_request(),
-    };
-    let deadline = context
-        .invocation()
-        .accepted_request()
-        .map_or(Default::default(), |r| r.deadline);
     let continue_at = |place: &ItemPlace, direction| {
         let cursor = PagePlace {
             input: input.clone(),
@@ -261,36 +279,24 @@ pub(crate) fn read(
             direction,
             at,
         };
-        services
-            .continuation(&request, Some(seal.seal(CURSOR_DOMAIN, &cursor)), deadline)
-            .map_err(|error| PageError::Serialization(error.to_string()))
+        crate::daemon::verbs::read::ready_read(
+            request,
+            Some(seal.seal(CURSOR_DOMAIN, &cursor)),
+            context,
+            deadline,
+        )
+        .map_err(|error| PageError::Serialization(error.to_string()))
     };
-    let upper = pager.upper_position().copied();
-    let document = pager
-        .finish_with(|position| {
-            let (next, previous) = if let Some(upper) = upper.as_ref() {
-                (Some(upper), position)
-            } else {
-                (position, start.as_ref())
-            };
-            Ok(ReadFooter {
+    let page = pager
+        .finish_records(
+            ReadFooter {
                 count: ValueState::known(count as u64),
-                next: next
-                    .map(|place| continue_at(place, ReadDirection::After))
-                    .transpose()?,
-                previous: previous
-                    .map(|place| continue_at(place, ReadDirection::Before))
-                    .transpose()?,
                 ..ReadFooter::default()
-            })
-        })
+            },
+            continue_at,
+        )
         .map_err(page_failure)?;
     reader.check()?;
-    let page = ReadPage {
-        format: request.format,
-        snapshot,
-        document,
-    };
     let mut answer = command_surface::Answer::ok(StepAnswer::Read(Box::new(page)));
     answer.envelope.notes = notes;
     Ok(answer.into())

@@ -191,13 +191,14 @@ pub(super) fn link_records(reader: &Reader<'_>, id: &SessionId) -> Result<Vec<Re
         .map_err(Error::from)?;
     links
         .into_iter()
-        .map(|link| {
+        .map(|(link, recorded_copy)| {
             let reference = LinkRecord::reference(&link);
             let commit = required_commit(reader.link_commit(&link)?, &reference)?;
             Ok(Record::Link(LinkRecord {
                 reference,
                 commit,
                 link,
+                recorded_copy,
             }))
         })
         .collect()
@@ -210,7 +211,7 @@ pub(super) fn session_record(reader: &Reader<'_>, id: &SessionId) -> Result<Reco
         .ok_or_else(|| Error::not_found(format!("no session {id}")))?;
     let commit = required_commit(reader.session_commit(id)?, &reference)?;
     Ok(Record::Session(SessionRecord {
-        copied_prefixes: reader.copied_prefixes(id)?,
+        copy_sources: reader.copy_sources(id)?,
         reference,
         commit,
         session,
@@ -306,6 +307,7 @@ fn session(
                      blocks: block_selection,
                      committed: commit,
                      ordinal: order,
+                     inherited,
                      on_active_path,
                  }| {
                     ReadLimit::set_stage("read records: messages");
@@ -314,7 +316,7 @@ fn session(
                         // The view filter hides an abandoned branch unless
                         // `--show branches`, as a session reading does.
                         let facts = LayoutFacts {
-                            inherited: message.session != *id,
+                            inherited,
                             branch: match on_active_path {
                                 Some(true) => BranchState::Active,
                                 Some(false) => BranchState::Abandoned {
@@ -391,7 +393,7 @@ fn session(
     let mut result = Ok(true);
     ReadLimit::set_stage("read records: links");
     reader
-        .visit_links(id, ordinal, |link| {
+        .visit_links(id, ordinal, |(link, recorded_copy)| {
             seen = true;
             ReadLimit::set_stage("read records: link commit");
             let reference = LinkRecord::reference(&link);
@@ -409,6 +411,7 @@ fn session(
                             reference,
                             commit,
                             link,
+                            recorded_copy,
                         })
                         .into(),
                         LayoutFacts::default(),
@@ -450,31 +453,18 @@ pub(super) fn message_record(
             .binary_search(&facts.block)
             .is_ok()
     });
-    let slots = polylogue_model::attachment_binding::attachment_slots(
-        &message.blocks,
-        &block_selection.block_ordinals,
-    );
-    let mut bindings = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for binding in
-        reader.current_attachment_bindings(&message.id, block_selection.source_version, &slots)?
-    {
-        binding
-            .validate()
-            .map_err(|e| Error::from(polylogue_store::StoreError::stored_data(e.to_string())))?;
-        if seen.insert(binding.clone()) {
-            bindings.push(binding);
-        }
-    }
     Ok(Record::Message(Box::new(MessageRecord {
         reference: polylogue_model::message_reference(&message.id.to_string()),
         commit,
+        owner: reader.message_session(&message.id)?.ok_or_else(|| {
+            Error::not_yet_available(format!("message {} has no physical session", message.id))
+        })?,
         order,
         source_version: block_selection.source_version,
         block_count: block_selection.block_count,
         block_ordinals: block_selection.block_ordinals,
         injections,
-        bindings,
+        bindings: Vec::new(),
         copied_for: reader.copied_for(&message.id).map_err(Error::from)?,
         message,
     })))
@@ -640,7 +630,7 @@ pub(super) fn backward(
                     })?;
                 } else {
                     ReadLimit::set_stage("read records: links");
-                    reader.visit_links_backward(id, skipped, |link| {
+                    reader.visit_links_backward(id, skipped, |(link, recorded_copy)| {
                         let reference = LinkRecord::reference(&link);
                         take(
                             reader
@@ -652,6 +642,7 @@ pub(super) fn backward(
                                         reference,
                                         commit,
                                         link,
+                                        recorded_copy,
                                     })
                                 }),
                         )

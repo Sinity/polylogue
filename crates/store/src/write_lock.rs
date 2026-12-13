@@ -107,7 +107,21 @@ pub(crate) fn commit(
     paths: &HomePaths,
     schema: ArchiveSchema,
 ) -> Result<()> {
-    let lock = hold(paths)?;
+    commit_checked(tx, paths, schema, || Ok(()))
+}
+
+/// Check the supplying selection after waiting for the publication fence.
+/// Installation takes the same lock. No work that waits on a writer belongs here.
+pub(crate) fn commit_checked(
+    tx: rusqlite::Transaction<'_>,
+    paths: &HomePaths,
+    schema: ArchiveSchema,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let lock = hold_with_wait(paths, || {
+        crate::fault::check("write.wait_publication", schema.name())
+    })?;
+    check()?;
     let committed = tx.commit();
     drop(lock);
     committed?;

@@ -15,23 +15,10 @@
 //! Hermes' snapshot has no shared ID for a plain text message. Only unique,
 //! identical message content in the same order pairs with the state database.
 
-use super::{Cause, Kind, Summary, Version};
 use crate::Result;
 use polylogue_model::Block;
 use rusqlite::{Connection, params};
 use std::collections::HashMap;
-
-pub(super) const SUMMARY: Summary = Summary {
-    name: "duplicates",
-    version: Version::Rules(1),
-    kind: Kind::Unordered {
-        compute: |conn, pk, out| {
-            out.duplicates = compute(conn, pk)?;
-            Ok(())
-        },
-        cause: Cause::WholeSession,
-    },
-};
 
 /// The format of browser captures (`input_key.origin`).
 const CAPTURE: &str = "browser-capture";
@@ -64,7 +51,7 @@ struct Reply {
 
 /// The session's messages whose repeat mark changes, each with the message
 /// it now repeats (`None`: shown).
-fn compute(conn: &Connection, session_pk: i64) -> Result<Vec<(i64, Option<String>)>> {
+pub(super) fn compute(conn: &Connection, session_pk: i64) -> Result<Vec<(i64, Option<String>)>> {
     let marked: HashMap<i64, String> = conn
         .prepare_cached(
             "SELECT pk, duplicate_of FROM message INDEXED BY message_marked WHERE session_pk = ?1 AND duplicate_of IS NOT NULL",
@@ -127,24 +114,17 @@ fn repeated(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, String>> 
         )?
         .query_map([session_pk], |r| <(i64, String, String)>::try_from(r))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    // A copy's content-named message keeps the copy's ID in its parses.
-    let mut ids = crate::writer::identity::Identities::new(conn);
     let mut candidates = conn.prepare_cached(
         "SELECT count(*), coalesce(sum(r.origin = ?2), 0)
-         FROM message_parse s JOIN input_key r ON r.pk = s.input_pk WHERE s.message_id = ?1",
+         FROM message_parse s JOIN input_key r ON r.pk = s.input_pk WHERE s.message_pk = ?1",
     )?;
     let mut captured = Vec::new();
     let mut exported = Vec::new();
     // A message both arrivals already share ends the turn it would extend.
     let mut open: [Option<usize>; 2] = [None, None];
     for (pk, id, role) in messages {
-        let (mut sources, mut from_capture) = (0i64, 0i64);
-        for stated in ids.stated_messages(&id)? {
-            let (n, captures): (i64, i64) =
-                candidates.query_row(params![stated, CAPTURE], |r| <(i64, i64)>::try_from(r))?;
-            sources += n;
-            from_capture += captures;
-        }
+        let (sources, from_capture): (i64, i64) =
+            candidates.query_row(params![pk, CAPTURE], |r| <(i64, i64)>::try_from(r))?;
         // A message no parse states is not a turn of either arrival.
         if sources == 0 {
             continue;
@@ -217,10 +197,12 @@ fn hermes(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, String>> {
     let mut statement = conn.prepare_cached(
         "SELECT m.pk,m.id,m.role,r.origin=?2,
                 CASE b.kind WHEN 'text' THEN 1 WHEN 'thinking' THEN 2 END,b.text_id
-         FROM message m CROSS JOIN input_key r ON r.pk=m.input_pk
+         FROM message m
+         CROSS JOIN message_parse s ON s.pk=m.statement_pk
+         CROSS JOIN input_key r ON r.pk=s.input_pk
          LEFT JOIN block b ON b.message_pk=m.pk
          WHERE m.session_pk=?1 AND r.origin IN (?2, ?3)
-           AND (r.origin=?3 OR (m.stated_id IS NULL AND m.id_kind='content'))
+           AND (r.origin=?3 OR (s.message_id=m.id AND s.id_kind='content'))
          ORDER BY m.session_order,m.id,b.position",
     )?;
     let mut rows = statement.query(params![session_pk, HERMES_SNAPSHOT, HERMES_DATABASE])?;

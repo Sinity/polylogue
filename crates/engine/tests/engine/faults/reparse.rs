@@ -31,7 +31,8 @@ fn rejected_replacement_keeps_the_committed_reading() {
         let (mut engine, lock) = w.engine(64 << 20);
         assert!(engine.run_until_idle().unwrap().errors.is_empty());
         drop(engine);
-        let archive = Archive::at(&w.root);
+        drop(lock);
+        let (archive, lock) = Archive::open_or_create(&w.root).unwrap();
         assert_eq!(
             polylogue_store::fixture::older_parse(&archive, "claude-code")
                 .unwrap()

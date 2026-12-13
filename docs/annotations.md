@@ -37,12 +37,14 @@ CREATE TABLE annotation_link (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX annotation_link_ref ON annotation_link(ref, role, annotation);
 
-CREATE TABLE annotation_current ( -- kept by the writing transaction, never a source of truth
-  id          TEXT PRIMARY KEY,
+CREATE TABLE revision_standing (
+  kind        TEXT NOT NULL,    -- annotation or alternate
+  id          TEXT NOT NULL,
   root        TEXT NOT NULL,
-  current     INTEGER NOT NULL,
-  withdrawn   INTEGER NOT NULL
+  state       TEXT NOT NULL,    -- current, superseded or withdrawn
+  PRIMARY KEY (kind, id)
 ) STRICT, WITHOUT ROWID;
+CREATE INDEX revision_standing_root ON revision_standing(kind, root, state, id);
 
 CREATE TABLE annotation_key (    -- the unique keys each revision holds, by digest
   key_hash    BLOB NOT NULL,
@@ -54,7 +56,7 @@ CREATE INDEX annotation_root     ON annotation(root);
 ```
 
 - **One link table.** What it is about, evidence, scope, origin and every relation are the same kind of row: this annotation points at that reference, in this role.
-- **Nothing derived is stored except two indexes.** `annotation_current` holds which revisions are current and withdrawn, and `annotation_key` which unique keys each revision holds. The write that adds a record recomputes them for exactly the roots it can affect, in the same transaction, so they always equal the rule over the links. Conflicts, judgment state, target state and work-item state are computed when read.
+- **Nothing derived is stored except two indexes.** `revision_standing` holds the standing of each annotation and alternate revision, and `annotation_key` which unique keys each revision holds. The write that adds a record recomputes them for exactly the roots it can affect, in the same transaction, so they always equal the rule over the links. Conflicts, judgment state, target state and work-item state are computed when read.
 - **Nothing expires by itself.** `valid_until` changes how an annotation is shown; it deletes nothing. Polylogue has no deletion ([architecture.md](architecture.md#deletion)); withdrawal is itself an authored statement.
 - **Original authored time is optional.** Other writes use the accepting request's captured time; imports keep the recorded time, or `null` when none was recorded. An undated annotation is current by the same link and slot rules as a dated one. Time-filtered and as-of reads exclude undated annotations, whose standing at that instant cannot be established; unbounded reads include them and show an unknown time. An import's observed time describes arrival, not authorship.
 
@@ -125,13 +127,14 @@ Seen marks contain `{position: {item, at}}`, where `item` is the last displayed 
 ## Current revisions
 
 - **Current revision.** Revision R of root X is current when R is not withdrawn and no revision reachable from R through incoming `revises` links (its descendants, transitively) is not withdrawn. Withdrawn revisions are thus transparent: in R1←R2←R3, withdrawing R2 leaves R3 current and R1 not. It is a pure function of the `revises` and `withdraws` links, never of `commit_number` or time, so every machine computes the same answer from the same links. The rule and its functions are shared with Sinex through polylogue-sinex-common's `authored` crate.
+- **Standing.** Annotations and alternates have separate family and revision identities, even when their names coincide. Both use the same rule. An alternate's base is its predecessor. A withdrawal annotation can name either kind, and another withdrawal can undo it. The writer indexes each affected family's standing in the same transaction. Searches filter the indexed parts by the standing visible at the read position. Historical annotation reads apply the rule to the links visible at their cutoff.
 - **Conflict.** Two current revisions of one root are a conflict. Both are shown with their authors; a single-valued read matches neither value; `conflict:true` finds them; `status` counts them. A revision that `revises` both resolves it.
 - **Several families in one slot are a conflict too.** Records that arrive through the stream or a bundle skip the write-time uniqueness check, so two hosts can each write the first `title`, setting or mark for one target. Every reader treats that slot as conflicting (`conflict:true`, `has:conflict`, the displayed title, settings and their history, which reports the interval as unknown, saved queries and marks). The next write into the slot without bases revises every head of every family, and a revision whose bases name every head of every family is accepted; either resolves the conflict into the first family by root. A revision of only one of them is refused as `conflict`, naming the others.
 - **Stale base.** An `edit` whose base is no longer current is refused for that row as `conflict`, naming the current revision or revisions; the other rows commit. Standalone, the check runs inside the write's transaction. In primary mode it runs against the head as of the applied stream position plus this host's writes that are prepared but not yet confirmed, so two quick revisions on one host, or the memory adapter's `create` followed by `str_replace`, see each other ([primary-mode.md](primary-mode.md)).
 - **Markup and imports never refuse; they fork** into a visible conflict, so the order of arrival cannot change the result.
 - **Across machines** no host sees another's unconfirmed writes; concurrent revisions become two heads by the same rule. No winner is chosen by timestamp.
 - **A revision inherits** the kind, key and links of its base unless the write gives new ones.
-- A restored revision can arrive before its base. When both ends of a revision link have arrived, they must have the same kind and the link must not close a cycle.
+- A restored revision can arrive before its base. When both ends of a revision link have arrived, they must have the same kind and the link must not close a cycle. An alternate and its base must also agree on family, source, source digest and languages.
 
 **Withdrawal.** A `withdrawal` links `withdraws` to one or more annotation revisions, roots (all their revisions), alternate revisions or roots, or other withdrawals. An annotation is withdrawn while a non-withdrawn withdrawal names it or its root. Withdrawing the newest revision makes the one it revised current again; restoring is withdrawing the withdrawal. A withdrawal is never edited: an edited withdrawal would go on withdrawing what the old one named, so `edit` of a withdrawal is refused. One withdrawal may name many annotations, so a whole pass or a whole request is withdrawn at once. Withdrawn annotations leave results, briefs and current revisions unless a query asks for them (`withdrawn:true`, `withdrawn:*`).
 
@@ -181,12 +184,13 @@ Every write step is a request `{id, machine, at, write}`, executed by the daemon
 1. **Idempotency.** The same request ID with the same content hash returns the original reply (`repeat: true`); with other content it is refused as `conflict`. The CLI makes a fresh request ID per invocation; an MCP or HTTP call without one gets an ID derived from its author, tool, operation and arguments, so a re-issued call never writes twice ([agents.md](agents.md#retries-never-write-twice)).
 2. **Author**, computed as [authorship](#authorship) describes.
 3. **Resolution.** References resolve; the selection was resolved once for the whole line ([interfaces.md](interfaces.md#steps)).
-   Page placement, edits and withdrawals refine that selection against one read
-   before writing. Retrying a committed step on the same authenticated line
-   uses the original write and receipt, even if a page name now resolves to
-   another record.
-4. **Validation:** the kind's shape, cardinality, the rubric's allowance, a stale base.
-5. **Insert** with `commit_number`. A step over many rows writes one annotation per row in one request, numbered `<request>.1`, `<request>.2`, …; a large write commits in steps under one request ID so the single writer never stalls live capture.
+   A selection preserves repeated occurrences. A note or tag about each
+   target applies once per distinct reference after Page names resolve.
+   The first occurrence determines its place in the receipt.
+   Edits carry exact bases. A Page append carries an existing root or a name
+   to create if absent. The writer resolves the section and order in the transaction.
+4. **Validation and insertion.** The writer checks each statement's shape, cardinality, rubric and bases against the actual preceding facts. It records the resulting family, revision links and text witnesses before resolving the next statement. A reused tag or Page consumes its numbered position without creating a revision.
+5. **Commit.** One step commits its numbered revisions (`<request>.1`, `<request>.2`, …), current states and receipt together. A refusal rolls them all back. The writer applies the step once. When it defines saved queries, the authored transaction stays open until the independent query writer commits and acknowledges the immutable definitions together. A later refusal can leave those definitions unreferenced.
 6. **Reply** with the committed references, the count, the recorded author and channel, and **the undo line**: a declared `withdraw` command over the exact created revisions, passed on standard input for a bulk write. Existing annotations reused by the write get no new undo; a retry retains the original undo. Refusals carry their kind: `conflict`, `ambiguous` and `needs_all` as codes, and as typed reasons ([interfaces.md](interfaces.md#exit-codes)) `bad_value` with the kind and the shape it broke, `not_allowed_by_rubric` with the field and the part refused (the value, an abstention, a confidence or a rationale), `single_valued_bulk` with the kind and the row count, and `slot_taken` with the holders.
 
 Undo is the safety for named rows; a query matching several rows also needs `--all` first ([interfaces.md](interfaces.md#steps)). An annotation **about** `result:<id>` is about the saved result itself, which is different from annotations on its rows. Markup annotations are the only ones the parse step writes, and only for derived IDs not already present.
@@ -276,7 +280,7 @@ A `claim` or `finding` may carry `--check QUERY --expect E`, where `E` is `rows`
 
 Standalone, the annotation and alternate tables live in `archive/authored.db` and are backed up with the archive; there is no separate file of user state. In primary mode every authored record travels to Sinex as a `polylogue.*` record and is applied locally from the confirmed stream like every other record ([primary-mode.md](primary-mode.md)); current revisions follow the same rule on every machine.
 
-Performance rules: current, conflict and withdrawn state are read from `annotation_current`, which the writing transaction recomputes for the affected roots only, never by scanning all annotations per row; an annotation write never waits behind catch-up for more than one writer group; markup extraction costs a declared, measured share of parsing throughput; annotation reads meet the latency classes in [operations.md](operations.md#latency-classes).
+Performance rules: current, conflict and withdrawn state are read from `revision_standing`, which the writing transaction recomputes for the affected roots only, never by scanning all annotations per row; an annotation write never waits behind catch-up for more than one writer group; markup extraction costs a declared, measured share of parsing throughput; annotation reads meet the latency classes in [operations.md](operations.md#latency-classes).
 
 ## Alternates
 

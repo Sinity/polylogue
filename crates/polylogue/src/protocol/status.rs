@@ -248,11 +248,10 @@ pub struct Prices {
 pub const UNPRICED_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 impl Prices {
-    pub fn in_force(error: Option<String>) -> Self {
-        let catalog = polylogue_model::Catalog::active();
+    pub fn in_force(hash: &str, label: &str, error: Option<String>) -> Self {
         Self {
-            hash: catalog.hash(),
-            label: catalog.version.clone(),
+            hash: hash.to_owned(),
+            label: label.to_owned(),
             error,
             unpriced_models: Vec::new(),
         }
@@ -437,9 +436,6 @@ pub struct Notice {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CacheSummary {
-    /// Whether the map of sessions by directory briefs answer from has been read since the
-    /// daemon started.
-    pub sessions_by_directory_loaded: bool,
     pub vectors: Option<Vectors>,
     pub vector_loads: u64,
     pub query_vectors_reused: u64,
@@ -552,7 +548,7 @@ pub struct Store {
     pub search_pending: u64,
     /// The count stopped at its bound. More texts are waiting when this is true.
     pub search_pending_is_minimum: bool,
-    /// Sessions whose titles, counts and transcript lines are not computed yet.
+    /// Sessions whose titles and counts are not computed yet.
     pub summaries_pending: u64,
     /// Why this index started empty, as its creation recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]

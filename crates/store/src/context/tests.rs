@@ -406,7 +406,7 @@ fn reads_that_feed_acts_and_briefs_see_only_deliveries_accepted_here() {
                     refs,
                     left_out: vec![],
                     read_position: None,
-                    channel: None,
+                    channel: Some(polylogue_model::live::channel::Channel::Hook),
                     control: (event == E::Control).then(|| {
                         polylogue_model::delivery::Control::Answer {
                             request: "request:claude-code:s1#1".into(),
@@ -432,17 +432,13 @@ fn reads_that_feed_acts_and_briefs_see_only_deliveries_accepted_here() {
         vec!["role:reviewer".into()],
     );
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    type Seen = (usize, usize, usize, usize, usize);
-    let seen = || -> Seen {
+    let seen = || {
         let reader = pool.reader().unwrap();
         (
-            reader
-                .pending_hook_deliveries("claude-code:s1")
-                .unwrap()
-                .len(),
-            reader.standing_answers("claude-code:s1").unwrap().len(),
-            reader
-                .sessions_with_pending_hook_deliveries()
+            archive
+                .writer
+                .archive()
+                .pending_mail(false, None)
                 .unwrap()
                 .len(),
             reader.sessions_started_with("role:reviewer").unwrap().len(),
@@ -453,7 +449,7 @@ fn reads_that_feed_acts_and_briefs_see_only_deliveries_accepted_here() {
                 .len(),
         )
     };
-    assert_eq!(seen(), (2, 1, 1, 1, 1));
+    assert_eq!(seen(), (2, 1, 1));
     let register = rusqlite::Connection::open_in_memory().unwrap();
     crate::source::attach_writable(
         &register,
@@ -464,7 +460,7 @@ fn reads_that_feed_acts_and_briefs_see_only_deliveries_accepted_here() {
     register
         .execute("UPDATE authored.delivery SET execution='historical'", [])
         .unwrap();
-    assert_eq!(seen(), (0, 0, 0, 0, 0));
+    assert_eq!(seen(), (0, 0, 0));
     assert_eq!(
         pool.reader()
             .unwrap()
@@ -530,10 +526,13 @@ fn earlier_answer_uses_the_deciding_outcome_of_live_deliveries() {
     };
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let winner = || {
-        pool.reader()
-            .unwrap()
-            .earlier_answer(session, request, false)
-            .unwrap()
+        earlier_answer(
+            pool.reader().unwrap().conn().unwrap(),
+            session,
+            request,
+            false,
+        )
+        .unwrap()
     };
 
     deliver("uncertain", false);
@@ -730,4 +729,94 @@ fn neighbouring_passages_pass_over_what_is_not_prose() {
         ("test:s1", "assistant", "Building it now.")
     );
     assert_eq!(reader.passage("test:absent").unwrap(), None);
+}
+
+/// The whole batch rolls back on failure. A later close covers only
+/// its snapshot, and a lost claim reply cannot spend newer work.
+#[test]
+fn mailbox_rollback_close_and_replayed_claim() {
+    use crate::user_writes::{MailRequest, Mailbox};
+    use polylogue_model::{SessionId, delivery::NotSentReason, live::channel::Channel};
+    let archive = WriterArchive::new();
+    let writer = archive.writer.archive();
+    let session = SessionId::parse("claude-code:receiver").unwrap();
+    let deliver = |id: &str, channel| {
+        let mut request = operator_request(
+            id.into(),
+            UserWrite::Deliver(Delivery {
+                recipient_kind: "session".into(),
+                recipient_id: Some(session.to_string()),
+                sender: polylogue_model::DeliverySender::Send,
+                event: polylogue_model::DeliveryEvent::Message,
+                cwd: None,
+                text: format!("body {id}"),
+                refs: vec![],
+                left_out: vec![],
+                read_position: None,
+                channel,
+                control: None,
+            }),
+        );
+        request.at = polylogue_model::Timestamp::from_unix_ms(10).unwrap();
+        writer.user(request).unwrap();
+    };
+    let take = |id: &str, action| {
+        let mut request = operator_request(id.into(), UserWrite::MarkSeen { marks: vec![] })
+            .map_write(|_| MailRequest {
+                session: session.clone(),
+                action,
+            });
+        request.authorship.via = polylogue_model::authorship::Channel::Hook;
+        writer.consume(request, None)
+    };
+    let mail = || Mailbox::Mail { anchor: None };
+    deliver("b", Some(Channel::Hook));
+    deliver("a", Some(Channel::Hook));
+    deliver("declined", None);
+    deliver("resume", Some(Channel::Resume));
+    deliver("direct", Some(Channel::Inbox));
+    crate::fault::arm(
+        "write.before_publication",
+        "mailbox-rollback",
+        crate::fault::Action::Fail,
+        0,
+        1,
+    );
+    assert!(take("mailbox-rollback", mail()).is_err());
+    for id in ["a", "b"] {
+        assert!(writer.delivery_events(id).unwrap().is_empty());
+    }
+    deliver("c", Some(Channel::Hook));
+    let closed = take(
+        "close",
+        Mailbox::Close {
+            expected: vec!["b".into(), "resume".into()],
+            reason: NotSentReason::SessionMissing,
+        },
+    )
+    .unwrap();
+    assert_eq!(closed.changed, ["b"]);
+    assert!(closed.still_pending);
+    assert_eq!(
+        take("lost", mail()).unwrap().mail,
+        [("a".into(), "body a".into()), ("c".into(), "body c".into())]
+    );
+    deliver("later", Some(Channel::Hook));
+    assert!(take("lost", mail()).is_err());
+    assert_eq!(take("fresh", mail()).unwrap().changed, ["later"]);
+    assert!(
+        take(
+            "late-close",
+            Mailbox::Close {
+                expected: vec!["a".into()],
+                reason: NotSentReason::SessionMissing
+            }
+        )
+        .unwrap()
+        .changed
+        .is_empty()
+    );
+    for id in ["declined", "resume", "direct"] {
+        assert!(writer.delivery_events(id).unwrap().is_empty());
+    }
 }

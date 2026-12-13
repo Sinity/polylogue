@@ -163,6 +163,8 @@ pub(crate) enum RowRule {
 /// how complete it is) and the lines that take its writes back.
 pub(crate) struct StepDone {
     pub answer: Answer<StepAnswer>,
+    /// A standalone step may resolve named references on its own pinned read.
+    pub named: Option<crate::protocol::line::ResolvedRows>,
     pub undo: Vec<String>,
     pub position: Option<polylogue_store::archive::writer::Position>,
 }
@@ -171,7 +173,7 @@ impl StepDone {
     /// A failed answer is the step's failure.
     pub(crate) fn checked(self) -> Result<Self, Failure> {
         match self.answer.outcome {
-            Outcome::Error(error) => Err(Failure::from(error)),
+            Outcome::Error(error) | Outcome::ErrorAfter { error, .. } => Err(Failure::from(error)),
             _ => Ok(self),
         }
     }
@@ -196,6 +198,7 @@ impl From<Answer<StepAnswer>> for StepDone {
     fn from(answer: Answer<StepAnswer>) -> Self {
         Self {
             answer,
+            named: None,
             undo: Vec::new(),
             position: None,
         }
@@ -420,7 +423,9 @@ pub(crate) fn merge_outcome(current: &mut Outcome<()>, next: Outcome<()>) {
             _ => *current = Outcome::Degraded { value: (), missing },
         },
         Outcome::Ok(()) if matches!(current, Outcome::Empty(())) => *current = Outcome::Ok(()),
-        Outcome::Error(error) => *current = Outcome::Error(error),
+        Outcome::Error(error) | Outcome::ErrorAfter { error, .. } => {
+            *current = Outcome::Error(error)
+        }
         _ => {}
     }
 }

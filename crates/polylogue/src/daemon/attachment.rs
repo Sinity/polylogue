@@ -104,9 +104,6 @@ pub(crate) struct Range {
 }
 
 pub(crate) fn read(range: Range, d: &Daemon) -> Answer<BytePage> {
-    if let Err(failure) = super::service::accepting(d) {
-        return failure.answer();
-    }
     let Range {
         message,
         block,
@@ -193,13 +190,38 @@ pub(crate) fn read(range: Range, d: &Daemon) -> Answer<BytePage> {
     let chosen = input
         .as_deref()
         .or_else(|| decoded.as_ref().and_then(Cursor::input));
+    // One input can have several independently witnessed Drive revisions.
+    // Never pick the first revision on an ambiguous bare input.
+    let mut inputs = std::collections::HashSet::new();
+    let repeated = resolution
+        .matches
+        .iter()
+        .map(|asset| asset.input.as_str())
+        .filter(|input| !inputs.insert(*input))
+        .collect::<std::collections::HashSet<_>>();
+    let selector = |found: &polylogue_store::assets::AssetMatch| {
+        if repeated.contains(found.input.as_str()) {
+            format!("{}@{}", found.input, found.observation)
+        } else {
+            found.input.clone()
+        }
+    };
     let found = match chosen {
-        Some(input) => resolution.matches.iter().find(|found| found.input == input),
-        None if resolution.matches.len() == 1 => resolution.matches.first(),
+        Some(input) => resolution
+            .matches
+            .iter()
+            .find(|found| selector(found) == input),
+        None if resolution.state == polylogue_store::assets::AttachmentState::Available
+            && resolution.matches.len() == 1 =>
+        {
+            resolution.matches.first()
+        }
         None => None,
     };
     let Some(found) = found else {
-        let message = if resolution.matches.is_empty() {
+        let message = if resolution.matches.is_empty() && !resolution.refusals.is_empty() {
+            format!("attachment unavailable: {}", resolution.refusals.join(", "))
+        } else if resolution.matches.is_empty() {
             let availability = resolution.source.failure.map_or_else(
                 || resolution.state.as_str().to_owned(),
                 |failure| format!("failed: {}", failure.describe()),
@@ -210,18 +232,13 @@ pub(crate) fn read(range: Range, d: &Daemon) -> Answer<BytePage> {
         };
         let failure =
             crate::protocol::failure(polylogue_model::Code::AttachmentUnavailable, message)
-                .with_candidates(
-                    resolution
-                        .matches
-                        .iter()
-                        .map(|found| found.input.clone())
-                        .collect(),
-                );
+                .with_candidates(resolution.matches.iter().map(selector).collect());
         return Answer::error(failure);
     };
+    let selected = selector(found);
     if decoded
         .as_ref()
-        .is_some_and(|cursor| cursor.input() != Some(found.input.as_str()))
+        .is_some_and(|cursor| cursor.input() != Some(selected.as_str()))
     {
         return error(
             polylogue_model::Code::BadRequest,
@@ -255,18 +272,24 @@ pub(crate) fn read(range: Range, d: &Daemon) -> Answer<BytePage> {
     let end = offset
         .saturating_add(length.min(PAGE_BYTES) as u64)
         .min(found.size);
+    if let Err(error) = reader.check() {
+        return store_error(&error);
+    }
     let bytes = match reader.attachment_range(found, offset..end) {
         Ok(bytes) => bytes,
         Err(e) => return store_error(&e),
     };
+    if bytes.len() as u64 != end - offset {
+        return store_error(&polylogue_store::StoreError::stored_data(
+            "attachment range is incomplete",
+        ));
+    }
     let next = (end < found.size).then(|| {
         seal.seal(
             SEAL_DOMAIN,
             &Cursor {
                 binding: resolution.binding.clone(),
-                source: CursorSource::Input {
-                    input: found.input.clone(),
-                },
+                source: CursorSource::Input { input: selected },
                 offset: end,
                 blob: Some(blob),
             },
@@ -290,7 +313,7 @@ pub(crate) fn read(range: Range, d: &Daemon) -> Answer<BytePage> {
 
 fn inline_page(
     reader: &polylogue_store::Reader<'_>,
-    mut resolution: polylogue_store::assets::AttachmentResolution,
+    resolution: polylogue_store::assets::AttachmentResolution,
     seal: &CursorSeal,
     cursor: Option<Cursor>,
     length: usize,
@@ -379,7 +402,6 @@ fn inline_page(
                 },
             )
         });
-        resolution.state = polylogue_store::assets::AttachmentState::Available;
         reader.check()?;
         Ok(BytePage {
             descriptor: initial.then_some(resolution),

@@ -66,19 +66,25 @@ impl Archive {
     }
 
     /// The latest committed append point of the producer's only input.
-    pub fn assistant_head(&self, input: &str) -> Result<Option<u64>> {
+    pub fn assistant_head(&self, input: &str) -> Result<Option<super::RevisionPoint>> {
         let scope = self.scope_token()?;
         let conn = crate::archive::open_read(&self.paths().inputs_db())?;
-        let end = conn
+        let head = conn
             .query_row(
-                "SELECT r.length FROM revision r JOIN input i ON i.id=r.input
+                "SELECT r.number,r.chain,r.length FROM revision r JOIN input i ON i.id=r.input
              WHERE r.input=?1 AND i.origin=?2 ORDER BY r.number DESC LIMIT 1",
                 params![input, polylogue_sources::assistant::ORIGIN],
-                |row| row.get(0),
+                |row| {
+                    Ok(super::RevisionPoint {
+                        number: row.get(0)?,
+                        chain: row.get(1)?,
+                        length: row.get(2)?,
+                    })
+                },
             )
             .optional()?;
         scope.check()?;
-        Ok(end)
+        Ok(head)
     }
 
     /// Reads the frame's whole extent without opening or verifying the

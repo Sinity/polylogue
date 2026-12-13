@@ -78,12 +78,12 @@ impl Verb for Send {
                 }
                 let delivery =
                     would_reach(call, &session, SessionAct::Send { live: several }, several, |_, way| {
-                        match (way, acts::may_wake(call.invocation)) {
+                        Ok(match (way, acts::may_wake(call.invocation)) {
                             (Channel::Inbox | Channel::Resume, Err(why)) => {
                                 format!("refused: unsupported: {why}")
                             }
                             _ => channel_words(way, &session).to_owned(),
-                        }
+                        })
                     })?;
                 Ok(format!(
                     "would send {:?} to {target}: {delivery}",
@@ -118,7 +118,7 @@ fn would_reach(
     session: &SessionId,
     act: SessionAct,
     only_running: bool,
-    describe: impl FnOnce(&polylogue_model::live::LiveFacts, Channel) -> String,
+    describe: impl FnOnce(&polylogue_model::live::LiveFacts, Channel) -> Result<String, Failure>,
 ) -> Result<String, Failure> {
     let d = call.daemon;
     let now = d.config.requests.now().unix_ms();
@@ -132,7 +132,7 @@ fn would_reach(
                 format!("skipped: {}", reach.state.as_str())
             } else {
                 match channel(act, reach.state, &probe) {
-                    Ok(way) => describe(&reach.facts, way),
+                    Ok(way) => describe(&reach.facts, way)?,
                     Err(reason) => format!("refused: {}: {}", reason.reason, reason.detail),
                 }
             }
@@ -336,14 +336,15 @@ impl Verb for Answer {
                     ));
                 }
                 let result = would_reach(call, session, SessionAct::Answer, false, |facts, way| {
-                    let waiting = call.daemon.acts.host_request(session).is_some()
-                        || facts.pending_request.is_some();
-                    match way {
+                    let waiting = if way==Channel::Protocol {
+                        call.daemon.acts.host_request(session).map_err(Failure::io)?.is_some()
+                    }else{facts.pending_request.is_some()};
+                    Ok(match way {
                         Channel::Hook if !step.standing => "refused: the harness already shows its own prompt for this request; answer it in the terminal or use --standing",
                         _ if waiting => "waiting on a permission",
                         _ => "not waiting on a permission",
                     }
-                    .to_owned()
+                    .to_owned())
                 })?;
                 Ok(format!("would answer {} for {session}: {result}", step.value))
             })
@@ -382,7 +383,7 @@ impl Verb for Interrupt {
             .iter()
             .map(|session| {
                 let result = would_reach(call, session, SessionAct::Interrupt, false, |_, way| {
-                    channel_words(way, session).to_owned()
+                    Ok(channel_words(way, session).to_owned())
                 })?;
                 Ok(format!("would interrupt {session}: {result}"))
             })

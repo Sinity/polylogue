@@ -127,7 +127,7 @@ pub(crate) fn prepare_with(
             saved: Default::default(),
             fields: Vec::new(),
             saved_results: Default::default(),
-            provider_catalog: None,
+            conversation_session: None,
         };
         let program = polylogue_store::query::compile(&text, &opts)?;
         reader.visit_query_values(

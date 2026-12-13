@@ -10,9 +10,9 @@ use super::*;
 #[derive(Default)]
 pub(super) struct PendingFusion {
     /// The rows of each `| union` query.
-    pub(super) unions: Vec<Program>,
+    pub(super) unions: Vec<Relation>,
     /// The rankings of each `| fuse` query.
-    pub(super) fuses: Vec<Program>,
+    pub(super) fuses: Vec<Relation>,
 }
 
 impl PendingFusion {
@@ -31,45 +31,18 @@ impl<'a> Compiler<'a> {
         bound: &QueryBinding,
         at: usize,
         similar: Option<&str>,
-    ) -> Result<Program, QueryError> {
-        let mut program = self.lower_other(bound)?;
-        self.take_in(&mut program, at, similar)?;
-        Ok(program)
-    }
-
-    /// Another query's program, its parameters continuing this query's.
-    fn lower_other(&mut self, bound: &QueryBinding) -> Result<Program, QueryError> {
-        if let Some(child) = bound.query.attach.first() {
+    ) -> Result<Relation, QueryError> {
+        if let Some(child) = bound.query().attach.first() {
             return Err(QueryError::Invalid {
                 message: "a query in parentheses gives rows to compare, not attached rows".into(),
                 position: child.span.start,
             });
         }
-        let mut inner = self.nested(self.text);
-        inner.params = std::mem::take(&mut self.params);
-        let mut program = inner.program(bound, RowPurpose::whole())?;
-        self.params = std::mem::take(&mut program.params);
-        Ok(program)
-    }
-
-    /// Takes over what another query's program recorded: its resolved
-    /// times, notes, terms, checks and definitions, and its `similar:` text,
-    /// which must be the enclosing selection's own.
-    fn take_in(
-        &mut self,
-        program: &mut Program,
-        at: usize,
-        similar: Option<&str>,
-    ) -> Result<(), QueryError> {
-        self.resolved_times
-            .borrow_mut()
-            .extend(program.resolved_times.iter().cloned());
-        // A condition is compiled again for `--why`: what it adds is kept once.
-        merge_recorded!(*self, *program);
-        join(&mut self.snippet_terms, &mut program.snippet_terms);
+        let mut inner = self.operand();
+        let relation = inner.lower_relation(bound, RowPurpose::whole())?;
         match (
             similar.or(self.similar_text.as_ref().map(|near| near.text.as_str())),
-            &program.near,
+            inner.similar_text.take(),
         ) {
             (Some(mine), Some(theirs)) if mine != theirs.text => {
                 return Err(QueryError::Invalid {
@@ -77,7 +50,7 @@ impl<'a> Compiler<'a> {
                     position: at,
                 });
             }
-            (None, Some(theirs)) => self.similar_text = Some(theirs.clone()),
+            (None, Some(theirs)) => self.similar_text = Some(theirs),
             (Some(_), Some(theirs)) => {
                 if let Some(mine) = &mut self.similar_text {
                     mine.text_ranked &= theirs.text_ranked;
@@ -85,7 +58,9 @@ impl<'a> Compiler<'a> {
             }
             _ => {}
         }
-        Ok(())
+        join(&mut self.snippet_terms, &mut inner.snippet_terms);
+        self.absorb(inner);
+        Ok(relation)
     }
 
     /// The other query of a combining stage: rows of the same unit.
@@ -95,7 +70,7 @@ impl<'a> Compiler<'a> {
         bound: &Result<Box<QueryBinding>, QueryError>,
         unit: Unit,
         at: usize,
-    ) -> Result<Program, QueryError> {
+    ) -> Result<Relation, QueryError> {
         if let Some(stage) = query.transforms.iter().find(|s| {
             matches!(
                 s.kind,
@@ -127,7 +102,7 @@ impl<'a> Compiler<'a> {
             });
         }
         if !matches!(program.row_kind, RowKind::UnitRows { .. })
-            || !relations::Relation::new(program.clone())
+            || !program
                 .sources
                 .iter()
                 .any(|source| source.prefix.is_empty())
@@ -152,21 +127,13 @@ impl<'a> Compiler<'a> {
         // lowered once, over the parameters it was given then, and its
         // statement serves both.
         let key = std::ptr::from_ref(query);
-        let program = match self.lowered_queries.get(&key) {
-            Some(program) => {
-                let program = program.clone();
-                self.take_in(&mut program.clone(), span.start, cx.similar)?;
-                program
-            }
-            None => {
-                let mut program = self.lower_other(query)?;
-                self.lowered_queries.insert(key, program.clone());
-                self.take_in(&mut program, span.start, cx.similar)?;
-                program
-            }
-        };
+        if !self.lowered_queries.contains_key(&key) {
+            let relation = self.other_query(query, span.start, cx.similar)?;
+            self.lowered_queries.insert(key, relation);
+        }
         let (expr, kind) = self.expr(field, scope, span.start)?;
         scalar(kind, field, span.start)?;
+        let program = &self.lowered_queries[&key];
         let grouped = &program.columns[0];
         if grouped.kind != kind {
             return Err(QueryError::Invalid {
@@ -177,10 +144,10 @@ impl<'a> Compiler<'a> {
                 position: span.start,
             });
         }
-        let key = column_sql(program.column_slot(&grouped.name));
+        let key = column_sql(&grouped.slot);
         Ok(format!(
             "CASE WHEN ({expr}) IS NULL THEN NULL ELSE ({expr}) IN (SELECT {key} FROM ({}) WHERE {key} IS NOT NULL) END",
-            program.rows()
+            program.sql()
         ))
     }
 
@@ -194,7 +161,7 @@ impl<'a> Compiler<'a> {
         if pending.is_empty() {
             return Ok(());
         }
-        if !matches!(relation.program.row_kind, RowKind::UnitRows { .. })
+        if !matches!(relation.row_kind, RowKind::UnitRows { .. })
             || !relation
                 .sources
                 .iter()
@@ -203,16 +170,12 @@ impl<'a> Compiler<'a> {
             return Err(not_built("combining rows after a change of row grain"));
         }
         let ranked = !pending.fuses.is_empty()
-            || relation.program.ranked
+            || relation.ranked
             || pending.unions.iter().any(|program| program.ranked);
-        let mut left = relation.program.clone();
-        // The active relation owns coordinates added by matching row stages; its
-        // Program snapshot is otherwise finalized only after all stages.
-        left.row_sources = Some(relation.sources.clone());
-        let mut members = vec![left];
+        let mut members = vec![relation.clone()];
         members.extend(pending.unions);
         let mut fuses = pending.fuses;
-        relation.program.session_rows = if members
+        relation.session_rows = if members
             .iter()
             .all(|program| program.session_rows == SessionRows::Logical)
         {
@@ -228,8 +191,29 @@ impl<'a> Compiler<'a> {
         for program in members.iter_mut().chain(&mut fuses) {
             let name = self.slot();
             self.ctes
-                .push(format!("{name} AS MATERIALIZED ({})", program.rows()));
-            program.derived_mut().rows = format!("SELECT * FROM {name}");
+                .push(format!("{name} AS MATERIALIZED ({})", program.sql()));
+            program.rows = RowSql::Derived(format!("SELECT * FROM {name}"));
+        }
+        for output in &mut relation.columns {
+            let name = &output.declaration.name;
+            let Some(evidence) = &mut output.evidence else {
+                continue;
+            };
+            let mut shares_source = relation.sources.contains(&evidence.source);
+            let all_supply = members.iter().all(|input| match input.column(name) {
+                Some(column) => column.evidence.as_ref().is_some_and(|field| {
+                    shares_source &= input.sources.contains(&field.source);
+                    evidence.same_field(field)
+                }),
+                None => name.starts_with("match."),
+            });
+            if !all_supply {
+                output.evidence = None;
+            } else if !shares_source {
+                // A previously projected match can differ from the currently
+                // exposed match even when the source and field names agree.
+                evidence.source.key = self.slot();
+            }
         }
         let source_list = self.slot();
         let mut union_branches = Vec::new();
@@ -244,7 +228,7 @@ impl<'a> Compiler<'a> {
                     .map(|(slot, expression)| format!("{expression} AS {}", column_sql(slot)))
                     .collect::<Vec<_>>()
                     .join(", "),
-                program.rows()
+                program.sql()
             ));
         }
         let values = self.slot();
@@ -259,8 +243,8 @@ impl<'a> Compiler<'a> {
         let mut membership_inputs = Vec::new();
         for program in &members {
             let name = self.slot();
-            let input = program.statements.members(program.counts_near);
-            let near = if relation.program.counts_near && program.counts_near {
+            let input = program.membership();
+            let near = if relation.counts_near && program.counts_near {
                 "_near"
             } else {
                 "NULL"
@@ -275,7 +259,7 @@ impl<'a> Compiler<'a> {
             .map(|name| format!("SELECT _pk FROM {name}"))
             .collect::<Vec<_>>()
             .join(" UNION ALL ");
-        let near = if relation.program.counts_near {
+        let near = if relation.counts_near {
             // Choose the first supplying membership operand even when its
             // similarity is NULL. RHS rankings cannot fill an earlier unknown.
             format!(
@@ -291,14 +275,16 @@ impl<'a> Compiler<'a> {
         // similarity matching rows never participate in duplicate elimination.
         let membership =
             format!("SELECT k._pk,{near} AS _near FROM (SELECT DISTINCT _pk FROM ({keys})) k");
-        let count = format!(
-            "SELECT count(*),{} FROM ({membership})",
-            if relation.program.counts_near {
-                "count(*) FILTER (WHERE _near IS NULL)"
-            } else {
-                "0"
-            }
-        );
+        let count = self.explain.then(|| {
+            format!(
+                "SELECT count(*),{} FROM ({membership})",
+                if relation.counts_near {
+                    "count(*) FILTER (WHERE _near IS NULL)"
+                } else {
+                    "0"
+                }
+            )
+        });
         let mut select_list = slots
             .iter()
             .map(|slot| format!("d.{0} AS {0}", column_sql(slot)))
@@ -351,23 +337,20 @@ impl<'a> Compiler<'a> {
                 select_list[index] = "f.recency AS _recency".into();
             }
             relation
-                .program
                 .columns
                 .retain(|column| !matches!(column.name.as_str(), "rank" | "found_in"));
-            relation
-                .program
-                .column_slots
-                .retain(|name, _| !matches!(name.as_str(), "rank" | "found_in"));
             for (name, slot, kind) in [
                 ("rank", rank.clone(), ColKind::Number),
                 ("found_in", contributors, ColKind::Json),
             ] {
-                relation.program.columns.push(Column {
-                    name: name.into(),
-                    kind,
-                    reference: None,
-                });
-                relation.program.column_slots.insert(name.into(), slot);
+                relation.columns.push(RelationColumn::new(
+                    Column {
+                        name: name.into(),
+                        kind,
+                        reference: None,
+                    },
+                    slot,
+                ));
             }
             order.splice(
                 0..0,
@@ -391,12 +374,14 @@ impl<'a> Compiler<'a> {
                 order_by(&order)
             ),
         );
-        relation.program.order = order;
-        relation.program.ranked = ranked;
-        relation.program.order_uses_rank |= ranked;
-        relation.program.derived_mut().count = Some(count);
-        relation.program.derived_mut().members = Some(membership);
-        relation.program.time_text_columns.clear();
+        relation.order = order;
+        relation.ranked = ranked;
+        relation.order_uses_rank |= ranked;
+        relation.count = count;
+        relation.members = Some(membership);
+        for column in &mut relation.columns {
+            column.saved_time = false;
+        }
         Ok(())
     }
 }
@@ -414,7 +399,7 @@ pub(super) fn join<T: PartialEq>(list: &mut Vec<T>, more: &mut Vec<T>) {
 /// order, counted when the query ranks it. `within` restricts emitted
 /// members after their full operand ranks have been captured. `list` names
 /// it in `found_in` (0: none).
-fn other_list(other: &Program, within: Option<&str>, list: usize) -> String {
+fn other_list(other: &Relation, within: Option<&str>, list: usize) -> String {
     let order = if other.order.is_empty() {
         "\"_pk\"".to_owned()
     } else {
@@ -427,7 +412,7 @@ fn other_list(other: &Program, within: Option<&str>, list: usize) -> String {
     };
     let ranked = format!(
         "SELECT _pk AS k,row_number() OVER (ORDER BY {order}) AS place,{counts} AS counts,{list} AS list,_recency AS recency FROM ({})",
-        other.rows()
+        other.sql()
     );
     match within {
         Some(rows) => format!("SELECT * FROM ({ranked}) WHERE k IN ({rows})"),
@@ -440,11 +425,11 @@ fn other_list(other: &Program, within: Option<&str>, list: usize) -> String {
 fn aligned_columns(
     compiler: &mut Compiler<'_>,
     relation: &relations::Relation,
-    input: &Program,
+    input: &Relation,
     ranked: bool,
 ) -> Result<std::collections::BTreeMap<String, String>, QueryError> {
     let mut columns = std::collections::BTreeMap::from([("_pk".into(), "r._pk".into())]);
-    if let SessionRows::PerRow(column) = &relation.program.session_rows {
+    if let SessionRows::PerRow(column) = &relation.session_rows {
         columns.insert(column.clone(), input.session_rows.sql("r"));
     }
     if let (
@@ -454,7 +439,7 @@ fn aligned_columns(
         RowKind::UnitRows {
             columns: source, ..
         },
-    ) = (&relation.program.row_kind, &input.row_kind)
+    ) = (&relation.row_kind, &input.row_kind)
     {
         if output.len() != source.len() {
             return Err(not_built("combining different row identities"));
@@ -463,9 +448,8 @@ fn aligned_columns(
             columns.insert(output.clone(), format!("r.{}", column_sql(source)));
         }
     }
-    let input_relation = relations::Relation::new(input.clone());
     for source in &relation.sources {
-        let input_source = input_relation
+        let input_source = input
             .sources
             .iter()
             .find(|candidate| candidate.prefix == source.prefix && candidate.unit == source.unit);
@@ -479,14 +463,14 @@ fn aligned_columns(
     }
     columns.insert(
         "_near".into(),
-        if relation.program.counts_near && !input.counts_near {
+        if relation.counts_near && !input.counts_near {
             "NULL".into()
         } else {
             "r._near".into()
         },
     );
     columns.insert("_recency".into(), "r._recency".into());
-    for column in &relation.program.columns {
+    for column in &relation.columns {
         if ranked && matches!(column.name.as_str(), "rank" | "found_in") {
             continue;
         }
@@ -495,16 +479,15 @@ fn aligned_columns(
             .iter()
             .find(|candidate| candidate.name == column.name);
         let Some(input_column) = input_column else {
-            if relation.open_fields
-                && input_relation.open_fields
-                && column.name.starts_with("match.")
-            {
+            if relation.open_fields && input.open_fields && column.name.starts_with("match.") {
                 // The shared scope permits this matching row namespace on unit
                 // rows. RHS-only members without a matching row keep unknowns.
-                columns.insert(
-                    relation.program.column_slot(&column.name).to_owned(),
-                    "NULL".into(),
-                );
+                if let Some(evidence) = &column.evidence {
+                    columns
+                        .entry(evidence.source.key.clone())
+                        .or_insert_with(|| "NULL".into());
+                }
+                columns.insert(column.slot.clone(), "NULL".into());
                 continue;
             }
             return Err(QueryError::Invalid {
@@ -512,9 +495,17 @@ fn aligned_columns(
                 position: 0,
             });
         };
-        let value =
-            input_relation.display_column_on(compiler, input_column, column.kind, 0, "r")?;
-        columns.insert(relation.program.column_slot(&column.name).to_owned(), value);
+        if let Some(evidence) = &column.evidence
+            && !columns.contains_key(&evidence.source.key)
+            && let Some(input_field) = &input_column.evidence
+        {
+            columns.insert(
+                evidence.source.key.clone(),
+                format!("r.{}", column_sql(&input_field.source.key)),
+            );
+        }
+        let value = input.display_column_on(compiler, input_column, column.kind, 0, "r")?;
+        columns.insert(column.slot.clone(), value);
     }
     Ok(columns)
 }

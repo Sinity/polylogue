@@ -64,12 +64,8 @@ fn stored_batch(w: &TestArchive) -> crate::staging::PreparedBatch {
     step.counts = counts(2);
     step.parsed_upto = bytes.len() as u64;
     batch.length = bytes.len() as u64;
-    let (blob, file) = w.archive.prepare_blob(&bytes).unwrap();
-    batch.new_blob = Some(blob);
-    crate::staging::PreparedBatch {
-        batch,
-        files: file.into_iter().collect(),
-    }
+    let file = w.archive.prepare_bytes(bytes.as_slice()).unwrap();
+    crate::staging::PreparedBatch::new(batch, vec![file])
 }
 
 #[test]
@@ -142,27 +138,14 @@ fn event_id(conn: &rusqlite::Connection) -> String {
         .unwrap()
 }
 
-/// The rows a primary producer takes from a prepared step are whole: what
-/// the index leaves in the stored bytes is still in them.
+/// The paired descriptors refer to the original record. The reader above
+/// proves that both values are restored from the archived bytes.
 #[test]
-fn a_prepared_step_gives_complete_rows_with_the_values_the_index_leaves_out() {
+fn prepared_bodies_hold_record_markers_for_message_and_event_values() {
     let w = test_archive();
-    let mut batch = stored_batch(&w).batch;
-    let step = &mut batch.parse[0];
-    let history = step.output.events[0].event.data.clone();
-    step.prepare();
-    let output = step.complete_output().unwrap();
-    assert_eq!(
-        output.messages[0].message.blocks,
-        [Block::Thinking {
-            text: None,
-            signature: Some(SIGNATURE.into()),
-            redacted: true,
-        }]
-    );
-    assert_eq!(output.events[0].event.data, history);
-    // The prepared content holds the places instead.
-    let stored = step.prepared.message_value(0).unwrap();
+    let mut batch = stored_batch(&w).into_batch();
+    let part = batch.parse.remove(0).prepare(|_| Ok(None)).unwrap();
+    let stored = part.rows.message_value(0).unwrap();
     let Block::Thinking {
         signature: Some(signature),
         ..
@@ -171,14 +154,10 @@ fn a_prepared_step_gives_complete_rows_with_the_values_the_index_leaves_out() {
         panic!("{:?}", stored.blocks);
     };
     assert!(crate::content::stored_at(signature).is_some());
-    assert!(
-        crate::content::stored_at(
-            step.prepared.event_data(0).unwrap()["replacement_history"]
-                .as_str()
-                .unwrap()
-        )
-        .is_some()
-    );
+    let packed = &part.rows.events[0].1;
+    let bytes = part.rows.content.read(packed.content).unwrap();
+    let data: Json = crate::encoding::read_json(&bytes[packed.fields_length as usize..]).unwrap();
+    assert!(crate::content::stored_at(data["replacement_history"].as_str().unwrap()).is_some());
 }
 
 /// A message whose value's record cannot be read still reads, with the
@@ -186,35 +165,20 @@ fn a_prepared_step_gives_complete_rows_with_the_values_the_index_leaves_out() {
 #[test]
 fn a_message_reads_while_the_record_holding_its_value_is_not_at_hand() {
     let w = test_archive();
-    for result in w.writer.store_group(vec![stored_batch(&w)]).unwrap() {
-        result.unwrap();
-    }
-    w.writer.flush().unwrap();
-    // The parse names a record beyond its chain's stored bytes.
-    let far = polylogue_model::StoredField {
-        block: Some(0),
-        field: "/signature".into(),
-        start: 9_999_999,
-        end: 99_999_999,
-        pointer: "/payload/encrypted_content".into(),
-    };
-    let gone = crate::content::stored_marker(&far);
-    {
-        let conn = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
-        let mut message = text_message("rs", "s", Role::Assistant, "", None);
-        message.blocks = vec![Block::Thinking {
-            text: None,
-            signature: Some(SIGNATURE.into()),
-            redacted: true,
-        }];
-        let (content, _) = crate::encoding::message_content(&mut message, &[far]).unwrap();
-        let piece = crate::content::store_piece(&conn, &content, None).unwrap();
-        conn.execute(
-            "UPDATE message SET content_group=?1,content_start=?2,content_length=?3",
-            rusqlite::params![piece.group, piece.start, piece.length],
-        )
+    let mut batch = stored_batch(&w);
+    let far = &mut batch.batch_mut().parse[0].output.messages[0]
+        .attributes
+        .stored_fields[0];
+    far.start = 9_999_999;
+    far.end = 99_999_999;
+    let gone = crate::content::stored_marker(far);
+    w.writer
+        .store_group(vec![batch])
+        .unwrap()
+        .pop()
+        .unwrap()
         .unwrap();
-    }
+    w.writer.flush().unwrap();
     let pool = ReadPool::open(&w.archive).unwrap();
     let reader = pool.reader().unwrap();
     let (message, _) = reader
@@ -236,41 +200,18 @@ fn a_message_reads_while_the_record_holding_its_value_is_not_at_hand() {
 #[test]
 fn session_events_read_while_the_record_holding_a_value_is_not_at_hand() {
     let w = test_archive();
-    for result in w.writer.store_group(vec![stored_batch(&w)]).unwrap() {
-        result.unwrap();
-    }
+    let mut batch = stored_batch(&w);
+    let far = &mut batch.batch_mut().parse[0].output.events[0].stored_fields[0];
+    far.start = 9_999_999;
+    far.end = 99_999_999;
+    let data = serde_json::json!({ "replacement_history": crate::content::stored_marker(far) });
+    w.writer
+        .store_group(vec![batch])
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
     w.writer.flush().unwrap();
-    let mut event = ReadPool::open(&w.archive)
-        .unwrap()
-        .reader()
-        .unwrap()
-        .events(&sid("s"))
-        .unwrap()
-        .remove(0);
-    let far = polylogue_model::StoredField {
-        block: None,
-        field: "/replacement_history".into(),
-        start: 9_999_999,
-        end: 99_999_999,
-        pointer: "/payload/replacement_history".into(),
-    };
-    let gone = crate::content::stored_marker(&far);
-    let data = serde_json::json!({ "replacement_history": gone });
-    event.data = serde_json::Value::Null;
-    {
-        let conn = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
-        let piece = crate::content::store_piece(
-            &conn,
-            &serde_json::to_vec(&event).unwrap(),
-            Some(&serde_json::to_vec(&data).unwrap()),
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE event SET content_group=?1,content_start=?2,content_length=?3,data_length=?4",
-            rusqlite::params![piece.group, piece.start, piece.length, piece.data_length],
-        )
-        .unwrap();
-    }
     let pool = ReadPool::open(&w.archive).unwrap();
     let events = pool.reader().unwrap().events(&sid("s")).unwrap();
     assert_eq!(events[0].data, data);

@@ -67,7 +67,7 @@ fn array_order_and_parent_sessions_survive_rebuild() {
         );
         let reads = w.reads();
         let r = reads.reader().unwrap();
-        // Three messages are stored: the two shared ones once, and one more.
+        // Five source statements are stored for three canonical messages.
         let sources = r
             .query(
                 "SELECT s.id AS session, m.source_start, m.source_start + m.source_length AS source_end \
@@ -75,7 +75,7 @@ fn array_order_and_parent_sessions_survive_rebuild() {
                 &[],
             )
             .unwrap();
-        assert_eq!(sources.len(), 3);
+        assert_eq!(sources.len(), 5);
         for row in sources {
             let range = row["source_start"].as_u64().unwrap() as usize
                 ..row["source_end"].as_u64().unwrap() as usize;
@@ -102,6 +102,254 @@ fn array_order_and_parent_sessions_survive_rebuild() {
         w.count("SELECT SUM(used+skipped+unreadable) AS n FROM parse_state"),
         7
     );
+}
+
+#[test]
+fn chatgpt_shared_messages_keep_owner_copy_membership_and_source_across_exports() {
+    use polylogue_model::{MessageId, Reference, SessionId};
+    use std::ops::ControlFlow;
+
+    for order in [&[0, 1][..], &[1, 0], &[2]] {
+        let w = ClaudeHome::new();
+        let mut original = conversation(
+            "original",
+            1,
+            &[
+                ("question", "Question"),
+                ("answer", "Original answer"),
+                ("original-leaf", "Original leaf"),
+            ],
+        );
+        original["mapping"]["original-leaf"]["parent"] = json!("question");
+        original["update_time"] = json!(150);
+        let mut branch = conversation(
+            "branch",
+            100,
+            &[
+                ("question", "Question"),
+                ("answer", "Current answer"),
+                ("branch-leaf", "Branch leaf"),
+            ],
+        );
+        branch["mapping"]["branch-leaf"]["message"]["create_time"] = json!(120);
+        branch["update_time"] = json!(250);
+        let mut child = conversation(
+            "child",
+            200,
+            &[
+                ("question", "Question"),
+                ("answer", "Current answer"),
+                ("child-leaf", "Child leaf"),
+            ],
+        );
+        child["mapping"]["child-leaf"]["message"]["create_time"] = json!(220);
+        child["update_time"] = json!(300);
+        for value in [&mut original, &mut branch, &mut child] {
+            value["mapping"]["lookup"] = json!({
+                "id": "lookup", "parent": "answer", "children": [],
+                "message": {
+                    "id": "lookup", "author": {"role": "assistant"}, "recipient": "file_search",
+                    "create_time": 3, "content": {"content_type": "text", "parts": ["Look up Morrow."]}
+                }
+            });
+        }
+        branch["mapping"]["branch-leaf"]["parent"] = json!("lookup");
+        child["mapping"]["child-leaf"]["parent"] = json!("lookup");
+
+        let packages = [
+            vec![original.clone()],
+            vec![child.clone(), branch.clone()],
+            vec![child, branch, original],
+        ];
+        let check = |w: &ClaudeHome| {
+            let reads = w.reads();
+            let reader = reads.reader().unwrap();
+            let answer = MessageId::parse("chatgpt:answer").unwrap();
+            let original = SessionId::parse("chatgpt:original").unwrap();
+            assert_eq!(reader.message_session(&answer).unwrap(), Some(original));
+            let statements = reader
+                .query(
+                    "SELECT session_id,source_start,source_start+source_length AS source_end,
+                        (SELECT id FROM input_key WHERE pk=input_pk) AS input
+                 FROM message_parse WHERE message_id='chatgpt:answer' ORDER BY session_id",
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(statements.len(), 3);
+            for (row, session) in statements.iter().zip(["branch", "child", "original"]) {
+                assert_eq!(row["session_id"], format!("chatgpt:{session}"));
+                let package = if order[0] == 2 {
+                    2
+                } else {
+                    usize::from(session != "original")
+                };
+                let bytes = serde_json::to_vec(&packages[package]).unwrap();
+                let start = row["source_start"].as_u64().unwrap() as usize;
+                let end = row["source_end"].as_u64().unwrap() as usize;
+                let raw: serde_json::Value = serde_json::from_slice(&bytes[start..end]).unwrap();
+                assert_eq!(raw["id"], session);
+                assert!(row["input"].as_str().is_some());
+            }
+            for (name, leaf) in [("branch", "branch-leaf"), ("child", "child-leaf")] {
+                let session = SessionId::parse(&format!("chatgpt:{name}")).unwrap();
+                let selection = reader.select_messages(&session, true).unwrap();
+                selection.require_complete().unwrap();
+                let mut seen = Vec::new();
+                selection
+                    .visit_with_sources(Default::default(), |message, source| {
+                        seen.push((message.id.native().to_string(), source.on_active_path));
+                        ControlFlow::Continue(())
+                    })
+                    .unwrap();
+                assert_eq!(
+                    seen,
+                    ["question", "answer", "lookup", leaf].map(|id| (id.to_owned(), Some(true)))
+                );
+                let call = Reference::ToolCall(session.clone(), "lookup".to_owned());
+                let source = reader.reading_item(&call).unwrap().unwrap();
+                assert_eq!(
+                    source.message,
+                    Some(MessageId::parse("chatgpt:lookup").unwrap())
+                );
+                let (parts, parents, _) = reader.parent_parts(&session).unwrap();
+                assert!(parents.issues.is_empty());
+                assert!(
+                    parts
+                        .iter()
+                        .all(|part| part.session.native().as_str() == "original")
+                );
+                assert!(parts.iter().all(|part| matches!(
+                    part.inherited_branch,
+                    Some(polylogue_model::read::BranchState::Active)
+                )));
+            }
+            if order[0] != 2 {
+                assert_eq!(
+                    w.count(
+                        "SELECT count(*) AS n FROM session_link WHERE child_id='chatgpt:branch'"
+                    ),
+                    0
+                );
+                assert_eq!(
+                    w.count(
+                        "SELECT count(*) AS n FROM shared_prefix p
+                         JOIN shared_prefix_message m ON m.prefix_pk=p.pk
+                         WHERE p.child_id='chatgpt:child' AND p.parent_id='chatgpt:branch'
+                           AND p.mode='listed'"
+                    ),
+                    3
+                );
+                let shown = reader.query(
+                    "SELECT s.session_id AS stated_session,m.on_active_path
+                     FROM message m JOIN message_parse s ON s.pk=m.statement_pk WHERE m.id='chatgpt:answer'", &[],
+                ).unwrap();
+                assert!(matches!(
+                    shown[0]["stated_session"].as_str(),
+                    Some("chatgpt:branch" | "chatgpt:child")
+                ));
+                assert_eq!(shown[0]["on_active_path"].as_i64(), Some(0));
+                assert!(texts(w, "chatgpt:original").contains(&"Current answer".to_owned()));
+            }
+        };
+        for &package in order {
+            let path = w
+                .dir
+                .path()
+                .join(format!("conversations-{package:03}.json"));
+            fs::write(&path, serde_json::to_vec(&packages[package]).unwrap()).unwrap();
+            let (mut e, _lock) = engine(&w, 16);
+            let report = e.import(&[path]).unwrap();
+            assert!(report.refused.is_empty(), "{report:?}");
+            assert!(report.work.errors.is_empty(), "{report:?}");
+        }
+        check(&w);
+        {
+            let (mut e, _lock) = engine(&w, 16);
+            assert!(e.run_until_idle().unwrap().errors.is_empty());
+        }
+        check(&w);
+        polylogue_testkit::delete_index(&w.root);
+        {
+            let (mut e, _lock) = engine(&w, 16);
+            assert!(e.run_until_idle().unwrap().errors.is_empty());
+        }
+        check(&w);
+    }
+}
+
+#[test]
+fn chatgpt_shared_messages_recompose_after_an_equal_replacement() {
+    use polylogue_model::{MessageId, SessionId};
+
+    let w = ClaudeHome::new();
+    let mut original = conversation(
+        "original",
+        1,
+        &[("shared", "Old"), ("original-leaf", "Original")],
+    );
+    original["update_time"] = json!(50);
+    let mut branch = conversation(
+        "branch",
+        100,
+        &[("shared", "New"), ("branch-leaf", "Branch")],
+    );
+    branch["mapping"]["branch-leaf"]["message"]["create_time"] = json!(150);
+    branch["update_time"] = json!(200);
+    {
+        let (mut e, _lock) = engine(&w, 16);
+        for (number, value) in [original, branch].into_iter().enumerate() {
+            let path = w.dir.path().join(format!("conversations-{number:03}.json"));
+            fs::write(&path, serde_json::to_vec(&[value]).unwrap()).unwrap();
+            assert!(e.import(&[path]).unwrap().work.errors.is_empty());
+        }
+    }
+    let id = MessageId::parse("chatgpt:shared").unwrap();
+    let owner = || w.read(|reader| reader.message_session(&id)).unwrap();
+    let selected = || {
+        w.read(|reader| {
+            reader.query(
+                "SELECT i.id AS input,p.chain,p.message_id,p.session_id
+                 FROM message m JOIN message_parse p ON p.pk=m.statement_pk
+                 JOIN input_key i ON i.pk=p.input_pk WHERE m.id='chatgpt:shared'",
+                &[],
+            )
+        })
+    };
+    assert_eq!(owner(), SessionId::parse("chatgpt:original").unwrap());
+    let before = selected();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0]["session_id"], "chatgpt:branch");
+    // Force the displayed row into the content winner's conversation,
+    // leaving its membership and selected source statements intact.
+    {
+        let db = rusqlite::Connection::open(w.index_db()).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE message SET session_pk=s.pk
+                 FROM message_parse p JOIN session s ON s.id=p.session_id
+                 WHERE message.id='chatgpt:shared' AND p.pk=message.statement_pk
+                   AND p.session_id='chatgpt:branch'",
+                [],
+            )
+            .unwrap(),
+            1,
+        );
+    }
+    assert_eq!(owner(), SessionId::parse("chatgpt:branch").unwrap());
+    assert_eq!(selected(), before);
+    {
+        let (mut e, _lock) = engine(&w, 16);
+        assert_eq!(
+            polylogue_store::fixture::older_parse(&e.archive, "chatgpt")
+                .unwrap()
+                .0,
+            2
+        );
+        assert!(e.run_until_idle().unwrap().errors.is_empty());
+    }
+    assert_eq!(owner(), SessionId::parse("chatgpt:original").unwrap());
+    assert_eq!(selected(), before);
+    assert_eq!(texts(&w, "chatgpt:original"), ["New", "Original"]);
 }
 
 #[test]
@@ -162,8 +410,7 @@ fn claude_array_keeps_message_order_separate_from_one_conversation_span() {
         let locations = r
             .query(
                 "SELECT s.source_start,s.source_start+s.source_length AS source_end,s.position AS source_order
-                 FROM message m JOIN message_parse s ON s.message_id=coalesce(m.stated_id,m.id)
-                 AND s.input_pk=m.input_pk AND s.chain=m.source_chain ORDER BY s.position",
+                 FROM message m JOIN message_parse s ON s.pk=m.statement_pk ORDER BY s.position",
                 &[],
             )
             .unwrap();
@@ -251,11 +498,15 @@ fn stopped_array_delivery_parses_stored_bytes_again_when_the_parser_version_chan
 fn array_delivery_waits_for_the_previous_batchs_commit() {
     struct Probe(std::sync::mpsc::Sender<()>);
     impl ExportParser for Probe {
-        fn order_key(&self, _: &serde_json::value::RawValue) -> Vec<u8> {
-            Vec::new()
-        }
-        fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
-            |_| None
+        fn scan(
+            &mut self,
+            _: &str,
+            reader: &mut dyn export::Input,
+            sink: &mut dyn export::ItemSink,
+        ) -> Result<export::ScanStats, export::ScanError> {
+            export::scan(reader, |range, raw| {
+                sink.push(range, Default::default(), raw.get().as_bytes())
+            })
         }
         fn item(
             &mut self,
@@ -457,11 +708,13 @@ fn a_live_append_during_bulk_array_processing_is_served_by_the_next_pass() {
         resume: std::sync::mpsc::Receiver<()>,
     }
     impl ExportParser for Paused {
-        fn order_key(&self, raw: &serde_json::value::RawValue) -> Vec<u8> {
-            self.parser.order_key(raw)
-        }
-        fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
-            self.parser.newest_time()
+        fn scan(
+            &mut self,
+            input: &str,
+            reader: &mut dyn export::Input,
+            sink: &mut dyn export::ItemSink,
+        ) -> Result<export::ScanStats, export::ScanError> {
+            self.parser.scan(input, reader, sink)
         }
         fn item(
             &mut self,
@@ -657,6 +910,7 @@ fn a_cut_down_newer_chatgpt_export_keeps_the_fuller_exports_path() {
                               "message": message("late", "user", 20, text("Later"))}}}
     ]))
     .unwrap();
+    let fuller_input = polylogue_model::BlobHash::of(&fuller).to_string();
     let cut_input = polylogue_model::BlobHash::of(&cut).to_string();
     let check = |w: &ClaudeHome, case: &str| {
         let reads = w.reads();
@@ -687,12 +941,38 @@ fn a_cut_down_newer_chatgpt_export_keeps_the_fuller_exports_path() {
         );
         let shown = reader
             .query(
-                "SELECT i.id AS input FROM message m JOIN input_key i ON i.pk = m.input_pk
-                 WHERE m.id = 'chatgpt:answer'",
+                "SELECT i.id AS input,p.chain,p.message_id,p.session_id
+                 FROM message m JOIN message_parse p ON p.pk=m.statement_pk
+                 JOIN input_key i ON i.pk=p.input_pk WHERE m.id='chatgpt:answer'",
                 &[],
             )
             .unwrap();
-        assert_eq!(shown, [json!({"input": cut_input})], "{case}");
+        assert_eq!(
+            shown,
+            [
+                json!({"input": cut_input, "chain": 1, "message_id": "chatgpt:answer",
+                    "session_id": "chatgpt:run"})
+            ],
+            "{case}"
+        );
+        let donors = reader
+            .query(
+                "SELECT r.field_group,i.id AS input,p.chain,p.message_id,p.session_id
+                 FROM message m JOIN message_route r ON r.message_pk=m.pk
+                 JOIN message_parse p ON p.pk=r.statement_pk
+                 JOIN input_key i ON i.pk=p.input_pk
+                 WHERE m.id='chatgpt:answer' ORDER BY r.field_group",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            donors,
+            [
+                json!({"field_group": "parent", "input": fuller_input, "chain": 1,
+                    "message_id": "chatgpt:answer", "session_id": "chatgpt:run"})
+            ],
+            "{case}"
+        );
     };
     for cut_first in [false, true] {
         let w = ClaudeHome::new();
@@ -753,7 +1033,9 @@ fn newer_export_case(export: fn(&str) -> Vec<u8>, file: &str, answer: &str) {
             .reader()
             .unwrap()
             .query(
-                "SELECT i.id AS input FROM message m JOIN input_key i ON i.pk = m.input_pk
+                "SELECT i.id AS input FROM message m
+                 JOIN message_parse p ON p.pk=m.statement_pk
+                 JOIN input_key i ON i.pk=p.input_pk
                  WHERE m.id = ?1",
                 &[polylogue_store::SqlValue::Text(answer.into())],
             )

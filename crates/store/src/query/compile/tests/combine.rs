@@ -200,20 +200,34 @@ fn measurements_share_the_scoped_combination_selection() {
     let fixture = fixture();
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
-    let program = compile("sessions where repo:east | fields id as label,input_tokens as n | sort by n | fuse (sessions | sort by input_tokens desc) | measure time", &opts(&[])).unwrap();
-    use crate::query::execute::QueryPopulation;
-    let answer = reader
-        .query_keys(&program, QueryPopulation::Answer)
-        .unwrap();
-    let selected = reader
-        .query_keys(&program, QueryPopulation::MeasureSelection)
-        .unwrap();
-    let population = reader
-        .query_keys(&program, QueryPopulation::MeasurePopulation)
-        .unwrap();
-    assert_eq!(answer.len(), 2);
-    assert_eq!(selected, answer);
-    assert_eq!(population.len(), 3);
+    use crate::measure::{Access, Grain, Page, Paging};
+    let options = opts(&[(
+        "east",
+        "sessions where repo:east | sort by input_tokens desc | first 1",
+    )]);
+    for (query, selected) in [
+        (
+            "sessions where repo:east | fields id as label,input_tokens as n | sort by n | fuse (sessions | sort by input_tokens desc) | measure facets:origins",
+            2,
+        ),
+        ("query:east | measure facets:origins", 1),
+    ] {
+        let program = compile(query, &options).unwrap();
+        let summary = reader
+            .with_measure(
+                &program,
+                Grain::Sessions,
+                Access::Page(Paging::Facets),
+                Page::default(),
+                |_| crate::measure::facets::summary(&reader),
+            )
+            .unwrap();
+        assert_eq!(
+            (summary.selected_sessions, summary.global_sessions),
+            (selected, 3),
+            "{query}"
+        );
+    }
 }
 
 #[test]
@@ -297,7 +311,7 @@ fn compatible_projected_sets_keep_plain_text_and_matching_reference_metadata() {
     assert_eq!(program.columns.len(), 1);
     assert_eq!(program.columns[0].kind, ColKind::Text);
     assert_eq!(program.columns[0].reference, None);
-    let schema = plan.output_schema_for_columns(&program.columns).unwrap();
+    let schema = program.output_schema();
     assert_eq!(
         schema.fields[0].kind,
         query_language::catalog::FieldKind::Text
@@ -323,7 +337,7 @@ fn compatible_projected_sets_keep_plain_text_and_matching_reference_metadata() {
     .unwrap();
     let program = lower(&plan, &options).unwrap();
     assert_eq!(program.columns[0].reference, Some(ColumnReference::Message));
-    let schema = plan.output_schema_for_columns(&program.columns).unwrap();
+    let schema = program.output_schema();
     assert_eq!(
         schema.fields[0].kind,
         query_language::catalog::FieldKind::Reference
@@ -366,7 +380,7 @@ fn compatible_duration_operands_normalize_real_values_in_both_directions() {
         let plan = polylogue_query::compile(&text, &opts(&[])).unwrap();
         let program = lower(&plan, &opts(&[])).unwrap();
         assert_eq!(program.columns[0].kind, kind);
-        let schema = plan.output_schema_for_columns(&program.columns).unwrap();
+        let schema = program.output_schema();
         assert_eq!(
             schema.fields[0].kind,
             query_language::catalog::FieldKind::Duration
@@ -423,7 +437,7 @@ fn equivalent_message_targets_bind_and_keep_their_reference_metadata() {
     let plan = polylogue_query::compile(text, &opts(&[])).unwrap();
     let program = lower(&plan, &opts(&[])).unwrap();
     assert_eq!(program.columns[0].reference, Some(ColumnReference::Message));
-    let schema = plan.output_schema_for_columns(&program.columns).unwrap();
+    let schema = program.output_schema();
     assert_eq!(
         schema.fields[0].kind,
         query_language::catalog::FieldKind::Reference

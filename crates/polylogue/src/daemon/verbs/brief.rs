@@ -3,14 +3,15 @@
 //! it over), three or more named sessions are an index of them, and search
 //! words are what is already known about them.
 use super::{LineSubject, RowRule, Selection, StepDone, Verb};
-use crate::brief::{BriefReply, BriefRequest};
+use crate::brief::BriefRequest;
 use crate::commands::ToolAccess;
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
-use crate::daemon::service::handlers::prepare_context;
+use crate::daemon::service::handlers::{prepare_context, selected_context};
+use crate::daemon::service::line;
 use crate::protocol::line::StepAnswer;
 use crate::protocol::steps::BriefStep;
-use command_surface::{Answer, TokenBudget};
+use command_surface::TokenBudget;
 use polylogue_model::read::ReadBudget;
 use polylogue_model::{Reason, Reference, SessionId, user::LeftOut};
 
@@ -69,41 +70,115 @@ impl Verb for Brief {
                 .map(|reply| StepAnswer::Brief(Box::new(reply)))
                 .into());
         }
-        if !step.mentions.is_empty() {
-            if !matches!(selection.given, LineSubject::None) {
-                return Err(Failure::bad_request(
-                    "brief mentions and a separate selection cannot be combined",
-                ));
-            }
-            let answer = mentioned_sessions(step.mentions, for_session, &call)?;
-            return Ok(answer
-                .map(|reply| StepAnswer::Brief(Box::new(reply)))
-                .into());
+        if !step.mentions.is_empty() && !matches!(selection.given, LineSubject::None) {
+            return Err(Failure::bad_request(
+                "brief mentions and a separate selection cannot be combined",
+            ));
         }
-        let answer = match form(selection) {
-            Form::Directory => directory(step, for_session, &call)?,
-            Form::Session(session) => sessions(vec![session], for_session, Vec::new(), &call)?,
-            Form::SessionWord(text) => sessions(
-                vec![one_session(&call, &text)?],
-                for_session,
-                Vec::new(),
+        let mut resolved = None;
+        let answer = if matches!(selection.given, LineSubject::None) && step.mentions.is_empty() {
+            let cwd = call.directory(step.cwd.as_deref())?;
+            prepare_context(
                 &call,
-            )?,
-            Form::Sessions(found) => sessions(found, for_session, Vec::new(), &call)?,
-            Form::Query(query) => query_brief(&query, step.cwd, for_session, &call)?,
-            Form::Rows(references) => rows_brief(references, step.cwd, for_session, None, &call)?,
-            Form::Words(text) => words(text, step.cwd, for_session, &call)?,
-            Form::Other => {
-                return Err(crate::protocol::not_built(
-                    "brief of a page or other rows",
-                    "agent-context.md#brief",
-                )
-                .into());
-            }
+                BriefRequest::SessionStart {
+                    cwd,
+                    session: for_session,
+                    source: step.source,
+                },
+            )?
+        } else {
+            let cwd = match step.cwd.as_deref() {
+                Some(dir) => Some(call.directory(Some(dir))?),
+                None => call.caller.cwd.clone(),
+            };
+            let invocation = call.invocation.clone().with_working_directory(cwd.clone());
+            let call = Call {
+                invocation: &invocation,
+                ..call
+            };
+            selected_context(&call, None, |reader, context| {
+                let named = |sessions, unresolved, next| {
+                    session_request(
+                        reader,
+                        context,
+                        sessions,
+                        for_session.clone(),
+                        unresolved,
+                        next,
+                    )
+                };
+                if !step.mentions.is_empty() {
+                    let (sessions, unresolved) =
+                        mentioned_sessions(step.mentions, reader, context)?;
+                    return named(sessions, unresolved, None);
+                }
+                let form = if selection.resolved.is_some() || selection.query.is_some() {
+                    form(selection)
+                } else {
+                    let (subject, rows) = line::brief_subject(&selection.given, reader)?;
+                    resolved = rows;
+                    subject_form(&subject)
+                };
+                match form {
+                    Form::Session(session) => named(vec![session], Vec::new(), None),
+                    Form::SessionWord(text) => {
+                        named(vec![one_session(reader, context, &text)?], Vec::new(), None)
+                    }
+                    Form::Sessions(found) => named(found, Vec::new(), None),
+                    Form::Query(query) => {
+                        let page = query_brief(&query, &call, reader, context)?;
+                        let references = page.references.ok_or_else(|| {
+                            Failure::bad_request("a rows brief requires identifiable archive rows")
+                        })?;
+                        if page.unit == "sessions" {
+                            let found = references
+                                .into_iter()
+                                .map(|reference| match reference {
+                                    Reference::Session(session) => Ok(session),
+                                    _ => Err(Failure::bad_request("expected session rows")),
+                                })
+                                .collect::<Result<Vec<_>, _>>()?;
+                            let continuation = page.next.map(|cursor| {
+                                (
+                                    crate::brief::brief_command(
+                                        &query,
+                                        cwd.as_deref(),
+                                        for_session.as_ref(),
+                                    ),
+                                    cursor,
+                                )
+                            });
+                            named(found, Vec::new(), continuation)
+                        } else {
+                            Ok(rows_brief(
+                                references,
+                                cwd,
+                                for_session,
+                                page.next.map(|cursor| (query, cursor)),
+                            ))
+                        }
+                    }
+                    Form::Rows(references) => Ok(rows_brief(references, cwd, for_session, None)),
+                    Form::Words(text) => {
+                        call.runs_query(&text);
+                        Ok(BriefRequest::Words {
+                            text,
+                            cwd,
+                            for_session,
+                            cursor: call.cursor.map(str::to_owned),
+                        })
+                    }
+                    Form::Other | Form::Directory => Err(crate::protocol::not_built(
+                        "brief of a page or other rows",
+                        "agent-context.md#brief",
+                    )
+                    .into()),
+                }
+            })?
         };
-        Ok(answer
-            .map(|reply| StepAnswer::Brief(Box::new(reply)))
-            .into())
+        let mut done = StepDone::from(answer.map(|reply| StepAnswer::Brief(Box::new(reply))));
+        done.named = resolved;
+        Ok(done)
     }
     fn would(_: &BriefStep, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
         Ok(match form(selection) {
@@ -129,11 +204,9 @@ impl Verb for Brief {
 
 fn mentioned_sessions(
     mentions: Vec<String>,
-    for_session: Option<SessionId>,
-    call: &Call<'_>,
-) -> Result<Answer<BriefReply>, Failure> {
-    let reader = call.reader()?;
-    let context = call.context()?;
+    reader: &polylogue_store::Reader<'_>,
+    context: &std::sync::Arc<polylogue_reading::operation::Context>,
+) -> Result<(Vec<SessionId>, Vec<LeftOut>), Failure> {
     let mut found = Vec::new();
     let mut unresolved = Vec::new();
     for mention in mentions {
@@ -149,7 +222,7 @@ fn mentioned_sessions(
                 vec![session]
             }
             _ if polylogue_query::defaults::id_shaped(&mention) => {
-                match session_words(&reader, &mention, &context) {
+                match session_words(reader, &mention, context) {
                     Ok(sessions) => sessions,
                     Err(failure) if failure.code() == "not_found" => Vec::new(),
                     Err(failure) if failure.code() == "ambiguous" => {
@@ -190,35 +263,18 @@ fn mentioned_sessions(
             }),
         }
     }
-    drop(reader);
-    sessions(found, for_session, unresolved, call)
-}
-
-/// The brief of the caller's directory, at session start or later.
-fn directory(
-    step: BriefStep,
-    for_session: Option<SessionId>,
-    call: &Call<'_>,
-) -> Result<Answer<BriefReply>, Failure> {
-    let cwd = call.directory(step.cwd.as_deref())?;
-    prepare_context(
-        call,
-        BriefRequest::SessionStart {
-            cwd,
-            session: for_session,
-            source: step.source,
-        },
-    )
+    Ok((found, unresolved))
 }
 
 /// A brief of the sessions a line selected, excluding the receiving session.
-fn sessions(
+fn session_request(
+    reader: &polylogue_store::Reader<'_>,
+    context: &std::sync::Arc<polylogue_reading::operation::Context>,
     mut sessions: Vec<SessionId>,
     for_session: Option<SessionId>,
     unresolved: Vec<LeftOut>,
-    call: &Call<'_>,
-) -> Result<Answer<BriefReply>, Failure> {
-    let context = call.context()?;
+    continuation: Option<(String, String)>,
+) -> Result<BriefRequest, Failure> {
     let for_session = for_session.or_else(|| {
         context
             .invocation()
@@ -226,68 +282,43 @@ fn sessions(
             .and_then(|id| SessionId::parse(id).ok())
     });
     if let Some(recipient) = &for_session {
-        let reader = call.reader()?;
         let excluded = reader.logical_sessions(recipient)?;
         sessions.retain(|session| !excluded.contains(session));
     }
     let mut seen = std::collections::HashSet::new();
     sessions.retain(|session| seen.insert(session.clone()));
-    prepare_context(
-        call,
-        BriefRequest::Sessions {
-            sessions,
-            for_session,
-            follow_continuations: true,
-            unresolved,
-        },
-    )
+    #[cfg(test)]
+    polylogue_store::fault::check("brief.selected", &reader.read_position()?.to_string())?;
+    Ok(BriefRequest::Sessions {
+        sessions,
+        for_session,
+        follow_continuations: true,
+        continuation,
+        unresolved,
+    })
 }
 
 fn query_brief(
     query: &str,
-    cwd: Option<std::path::PathBuf>,
-    recipient: Option<SessionId>,
     call: &Call<'_>,
-) -> Result<Answer<BriefReply>, Failure> {
+    reader: &polylogue_store::Reader<'_>,
+    context: &std::sync::Arc<polylogue_reading::operation::Context>,
+) -> Result<crate::protocol::query::Rows, Failure> {
     call.runs_query(query);
-    let reader = call.reader()?;
-    let directory = call.directory(cwd.as_deref()).ok();
-    let invocation = call
-        .invocation
-        .clone()
-        .with_working_directory(directory.clone());
-    let context = call.daemon.resolve_operation_context(invocation)?;
     let listing = crate::daemon::query::with_ranking(
-        &reader,
+        reader,
         &call.daemon.warm,
         &call.daemon.config,
         call.invocation.allows_model_calls(),
         |identity, near| {
-            let mut ask =
-                crate::daemon::query::QueryRequest::new(query, context).ranked(identity, near);
+            let mut ask = crate::daemon::query::QueryRequest::new(query, context.clone())
+                .ranked(identity, near);
             ask.cursor = call.cursor;
             ask.page_size = Some(20);
-            crate::daemon::query::page(&reader, ask)
+            crate::daemon::query::page(reader, ask)
         },
     )?;
-    let rows = listing.value.into_rows()?;
-    let references = rows
-        .references
-        .ok_or_else(|| Failure::bad_request("a rows brief requires identifiable archive rows"))?;
-    let next = rows.next.map(|cursor| (query.to_owned(), cursor));
-    drop(reader);
-    if rows.unit == "sessions" {
-        let sessions_found = references
-            .into_iter()
-            .filter_map(|reference| match reference {
-                Reference::Session(session) => Some(session),
-                _ => None,
-            })
-            .collect();
-        sessions(sessions_found, recipient, Vec::new(), call)
-    } else {
-        rows_brief(references, directory, recipient, next, call)
-    }
+    listing.value.into_rows()
 }
 
 fn rows_brief(
@@ -295,38 +326,15 @@ fn rows_brief(
     cwd: Option<std::path::PathBuf>,
     for_session: Option<SessionId>,
     continuation: Option<(String, String)>,
-    call: &Call<'_>,
-) -> Result<Answer<BriefReply>, Failure> {
+) -> BriefRequest {
     let mut seen = std::collections::HashSet::new();
     references.retain(|reference| seen.insert(reference.clone()));
-    prepare_context(
-        call,
-        BriefRequest::Rows {
-            references,
-            for_session,
-            cwd: call.directory(cwd.as_deref()).ok(),
-            continuation,
-        },
-    )
-}
-
-/// What is already known about search words, a page at a time.
-fn words(
-    text: String,
-    cwd: Option<std::path::PathBuf>,
-    for_session: Option<SessionId>,
-    call: &Call<'_>,
-) -> Result<Answer<BriefReply>, Failure> {
-    call.runs_query(&text);
-    prepare_context(
-        call,
-        BriefRequest::Words {
-            text,
-            cwd: call.directory(cwd.as_deref()).ok(),
-            for_session,
-            cursor: call.cursor.map(str::to_owned),
-        },
-    )
+    BriefRequest::Rows {
+        references,
+        for_session,
+        cwd,
+        continuation,
+    }
 }
 
 /// Which brief the selection asks for.
@@ -349,7 +357,11 @@ fn form(selection: &Selection) -> Form {
     if let (LineSubject::Query(_), Some(references)) = (&selection.given, &selection.resolved) {
         return reference_form(references);
     }
-    match &selection.given {
+    subject_form(&selection.given)
+}
+
+fn subject_form(subject: &LineSubject) -> Form {
+    match subject {
         LineSubject::None => Form::Directory,
         LineSubject::Reference(Reference::Session(session)) => Form::Session(session.clone()),
         LineSubject::Query(text) => {
@@ -390,10 +402,12 @@ fn search_words(text: &str) -> bool {
 }
 
 /// The one session a session word names.
-fn one_session(call: &Call<'_>, text: &str) -> Result<SessionId, Failure> {
-    let reader = call.reader()?;
-    let context = call.context()?;
-    let rows = session_words(&reader, text, &context)?;
+fn one_session(
+    reader: &polylogue_store::Reader<'_>,
+    context: &std::sync::Arc<polylogue_reading::operation::Context>,
+    text: &str,
+) -> Result<SessionId, Failure> {
+    let rows = session_words(reader, text, context)?;
     match rows.as_slice() {
         [session] => Ok(session.clone()),
         _ => {

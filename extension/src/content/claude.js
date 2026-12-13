@@ -54,7 +54,7 @@
     if (failed) return failed;
     return {
       status: 200,
-      info: { id: conversation, temporary: false, url: pageUrl(conversation) },
+      info: { id: conversation, scope: org, temporary: false, url: pageUrl(conversation) },
       body: response,
     };
   }

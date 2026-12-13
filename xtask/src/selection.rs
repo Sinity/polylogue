@@ -2,16 +2,11 @@
 //! packages, exclusions and filtersets that choose which tests run, the Cargo
 //! target flags that bound compilation, and a partition of the result.
 //!
-//! A run builds only the selected packages' test targets and what they
-//! depend on. The units are the ones the workspace's test build compiles:
-//! the workspace-hack crate gives every third-party crate the workspace's
-//! features whatever is selected, and each workspace package gets its test
-//! features (`FEATURES`) through the selected packages, their direct
-//! dependencies, and the features those forward.
+//! A run builds the selected packages' test targets and their dependencies.
+//! Package manifests declare the features those tests need.
 
-use crate::FEATURES;
 use devkit::select;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// The build scope and filter derived from the same affected tests.
 pub(crate) struct AffectedTests {
@@ -162,18 +157,14 @@ pub(crate) struct Selection {
         allow_negative_numbers = true
     )]
     test_threads: Option<String>,
+    /// Run the rest of the selected tests after a failure.
+    #[arg(long)]
+    no_fail_fast: bool,
     #[command(flatten)]
     targets: Targets,
     /// Cargo's spelling of the default: every package's tests.
     #[arg(long, visible_alias = "all", hide = true)]
     workspace: bool,
-    /// Refused: every selection builds with the workspace's features.
-    #[arg(short = 'F', long, hide = true)]
-    features: Vec<String>,
-    #[arg(long, hide = true)]
-    all_features: bool,
-    #[arg(long, hide = true)]
-    no_default_features: bool,
     /// Test-name filters and further `cargo nextest run` options.
     #[arg(
         trailing_var_arg = true,
@@ -221,7 +212,7 @@ impl Selection {
         changed: Option<&BTreeSet<String>>,
     ) -> Result<Option<BTreeSet<String>>, String> {
         let mut selected = if self.packages.is_empty() {
-            workspace.members.keys().cloned().collect()
+            workspace.members.clone()
         } else {
             let mut selected = BTreeSet::new();
             for spec in &self.packages {
@@ -247,22 +238,13 @@ impl Selection {
         workspace: &Workspace,
         affected: Option<&AffectedTests>,
     ) -> Result<Option<Vec<String>>, String> {
-        if !self.features.is_empty() || self.all_features || self.no_default_features {
-            return Err(format!(
-                "feature flags are refused: all test selections use {FEATURES}"
-            ));
-        }
         let mut arguments = vec!["--locked".to_owned()];
         match self.packages(workspace, affected.and_then(|cut| cut.packages.as_ref()))? {
-            None => arguments.extend(["--workspace", "--features", FEATURES].map(String::from)),
+            None => arguments.push("--workspace".into()),
             Some(packages) if packages.is_empty() => return Ok(None),
             Some(packages) => {
-                let features = workspace.test_features(&packages);
                 for package in packages {
                     arguments.extend(["-p".to_owned(), package]);
-                }
-                if !features.is_empty() {
-                    arguments.extend(["--features".to_owned(), features.join(",")]);
                 }
             }
         }
@@ -325,15 +307,17 @@ impl Selection {
                 arguments.extend([flag.to_owned(), value.clone()]);
             }
         }
+        if self.no_fail_fast {
+            arguments.push("--no-fail-fast".into());
+        }
         arguments.extend(rest);
         Ok(Some(arguments))
     }
 }
 
-/// The workspace's packages and the workspace packages each one depends on
-/// directly, through any kind of dependency.
+/// Workspace package names for package globs and exclusions.
 pub(crate) struct Workspace {
-    members: BTreeMap<String, BTreeSet<String>>,
+    members: BTreeSet<String>,
 }
 
 impl Workspace {
@@ -341,23 +325,15 @@ impl Workspace {
         Self {
             members: workspace
                 .members()
-                .map(|(name, dependencies)| (name.to_owned(), dependencies.clone()))
+                .map(|(name, _)| name.to_owned())
                 .collect(),
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn of(members: &[(&str, &[&str])]) -> Self {
+    pub(crate) fn of(members: &[&str]) -> Self {
         Self {
-            members: members
-                .iter()
-                .map(|(name, dependencies)| {
-                    (
-                        (*name).to_owned(),
-                        dependencies.iter().map(|name| (*name).to_owned()).collect(),
-                    )
-                })
-                .collect(),
+            members: members.iter().map(|name| (*name).to_owned()).collect(),
         }
     }
 
@@ -367,7 +343,7 @@ impl Workspace {
         let spec = spec.strip_prefix('=').unwrap_or(spec);
         let matching: Vec<String> = self
             .members
-            .keys()
+            .iter()
             .filter(|name| glob_matches(spec.as_bytes(), name.as_bytes()))
             .cloned()
             .collect();
@@ -375,25 +351,6 @@ impl Workspace {
             return Err(format!("no workspace package matches `{spec}`"));
         }
         Ok(matching)
-    }
-
-    /// The entries of `FEATURES` that Cargo accepts for a build of these
-    /// packages: their own, and those of their direct dependencies.
-    fn test_features(&self, packages: &BTreeSet<String>) -> Vec<&'static str> {
-        let reachable: BTreeSet<&str> = packages
-            .iter()
-            .flat_map(|name| {
-                std::iter::once(name.as_str()).chain(self.members[name].iter().map(String::as_str))
-            })
-            .collect();
-        FEATURES
-            .split(',')
-            .filter(|feature| {
-                feature
-                    .split_once('/')
-                    .is_some_and(|(package, _)| reachable.contains(package))
-            })
-            .collect()
     }
 }
 

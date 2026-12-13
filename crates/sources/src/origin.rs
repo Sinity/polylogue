@@ -958,6 +958,26 @@ pub static ORIGINS: &[OriginSpec] = &[
         ..LIVE
     },
     OriginSpec {
+        name: crate::browser_file::ORIGIN,
+        parts: &[crate::browser_file::PART],
+        arrival: Arrival::Spool,
+        support: Support::Kept,
+        route: Route::Capture,
+        root: Root::STATE,
+        // The host binds each stored outcome to a spool receipt. A loose
+        // file at a similar path cannot supply that association.
+        import: Import::NOT_IMPORTED,
+        locations: crate::browser_file::LOCATIONS,
+        recognize: crate::browser_file::recognize,
+        side_file: Some(|_| {
+            Some(SideFile::unlinked(
+                crate::browser_capture::ORIGIN,
+                SideKind::Attachment,
+            ))
+        }),
+        ..LIVE
+    },
+    OriginSpec {
         name: crate::pi::ORIGIN,
         parts: parts!(crate::pi::PART, crate::inline_bytes::PART),
         root: Root {
@@ -1103,7 +1123,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             holds_package: always,
         },
         name: "chatgpt",
-        parts: parts!(crate::chatgpt::PART),
+        parts: parts!(crate::chatgpt::PART, crate::chatgpt::EXPORT_PART),
         recognize: crate::chatgpt::recognize,
         open: crate::chatgpt::open,
         web: Some(WebChat {
@@ -1388,9 +1408,13 @@ pub fn extension_providers_module() -> String {
 /// The session a provider conversation URL names, whether or not the
 /// archive holds it.
 pub fn conversation_session(url: &str) -> Option<polylogue_model::SessionId> {
-    let parsed = conversation_catalog()
-        .read_url(&plain_host_url(url.trim())?)
-        .ok()?;
+    conversation_query_session(&plain_host_url(url.trim())?)
+}
+
+/// Bind a URL atom in a query. Its escaped native ID is literal. A direct
+/// pasted address also has to pass the plain-host check.
+pub fn conversation_query_session(url: &str) -> Option<polylogue_model::SessionId> {
+    let parsed = conversation_catalog().read_url(url).ok()?;
     let references::Target::Object(object) = parsed.target() else {
         return None;
     };
@@ -1436,9 +1460,9 @@ fn plain_host_url(url: &str) -> Option<String> {
     ))
 }
 
-/// Conversation URL declarations shared by query and read preparation.
+/// Conversation URL declarations interpreted by this origin registry.
 /// Captured path segments are provider IDs, keeping their original spelling.
-pub fn conversation_catalog() -> std::sync::Arc<references::Catalog> {
+fn conversation_catalog() -> std::sync::Arc<references::Catalog> {
     use references::{Catalog, Kind, Product, ProductCatalog, UrlPattern};
     use std::sync::{Arc, LazyLock};
     static CATALOG: LazyLock<Arc<Catalog>> = LazyLock::new(|| {

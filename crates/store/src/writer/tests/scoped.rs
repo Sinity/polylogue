@@ -16,8 +16,8 @@ fn queued_read_action_rejects_an_obsolete_generation_without_committing() {
     let archive = test_archive();
     let token = archive.archive.scope_token().unwrap();
     token.check().unwrap();
-    archive.archive.read_scope.begin_reset().unwrap();
-    archive.archive.read_scope.finish_reset();
+    archive.archive.state.scope.begin_reset().unwrap();
+    archive.archive.state.scope.finish_reset();
     assert!(matches!(
         archive
             .writer

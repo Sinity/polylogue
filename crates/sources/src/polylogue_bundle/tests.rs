@@ -1,5 +1,7 @@
 use super::*;
-use polylogue_model::{BlobHash, Message, Reference, SpanUnit, bundle::*, injection::*};
+use polylogue_model::{
+    BlobHash, CopyMode, CopyRun, Message, Reference, SpanUnit, bundle::*, injection::*,
+};
 use serde_json::json;
 
 fn message_record(id: &str, order: u64) -> MessageRecord {
@@ -12,6 +14,7 @@ fn message_record(id: &str, order: u64) -> MessageRecord {
     MessageRecord {
         reference: format!("message:codex:{id}"),
         commit: order,
+        owner: message.session.clone(),
         order,
         source_version,
         block_count: 1,
@@ -80,7 +83,8 @@ fn fragment_record() -> TextFragmentRecord {
 
 #[test]
 fn bundle_import_keeps_stated_hook_fields_declared() {
-    let records = [message_record("first", 21), message_record("second", 22)];
+    let mut records = [message_record("first", 21), message_record("second", 22)];
+    records[0].owner = polylogue_model::SessionId::parse("codex:owner").unwrap();
     let mut bytes = Vec::new();
     for record in &records {
         bytes.extend(serde_json::to_vec(&Record::Message(Box::new(record.clone()))).unwrap());
@@ -91,6 +95,7 @@ fn bundle_import_keeps_stated_hook_fields_declared() {
     assert_eq!(step.output.messages.len(), 2);
     for (row, record) in step.output.messages.iter().zip(&records) {
         assert_eq!(row.message, record.message);
+        assert_eq!(row.session(), &record.owner);
         assert_eq!(
             row.attributes.block_selection,
             Some(ShownBlocks {
@@ -134,63 +139,154 @@ fn imported_text_fragment_keeps_stated_sources() {
 #[test]
 fn imported_copy_members_keep_original_order_and_do_not_claim_other_parent_messages() {
     let mut copied = message_record("copied", 1);
-    copied.copied_for.push(CopiedFor {
+    copied.commit = 2;
+    let run = CopyRun {
         parent: polylogue_model::SessionId::parse("codex:declared-parent").unwrap(),
         child: polylogue_model::SessionId::parse("codex:child").unwrap(),
+        mode: CopyMode::FromChain,
         source: polylogue_model::PrefixSource {
             input: "original-child-input".into(),
             chain: 4,
             parse_version: "original-reading".into(),
         },
+    };
+    copied.copied_for.push(CopiedFor {
+        run: run.clone(),
         position: [u64::MAX, u64::MAX - 1],
+        agreeing_blocks: None,
     });
     let later = message_record("later", 2);
-    let mut bytes = serde_json::to_vec(&Record::Message(Box::new(copied))).unwrap();
+    let listed = CopyRun {
+        mode: CopyMode::Listed,
+        source: polylogue_model::PrefixSource {
+            input: "original-listed-input".into(),
+            ..run.source.clone()
+        },
+        ..run.clone()
+    };
+    let session = Record::Session(SessionRecord {
+        reference: "session:codex:child".into(),
+        commit: 1,
+        session: polylogue_model::Session::new(
+            run.child.clone(),
+            polylogue_model::SessionKind::Main,
+        ),
+        copy_sources: vec![
+            CopyDeclaration {
+                run: listed.clone(),
+                expected_members: Some(0),
+            },
+            CopyDeclaration {
+                run: run.clone(),
+                expected_members: Some(2),
+            },
+        ],
+    });
+    let mut bytes = serde_json::to_vec(&session).unwrap();
+    bytes.push(b'\n');
+    bytes.extend(serde_json::to_vec(&Record::Message(Box::new(copied))).unwrap());
     bytes.push(b'\n');
     bytes.extend(serde_json::to_vec(&Record::Message(Box::new(later))).unwrap());
     let mut parser = open(Path::new("bundle.jsonl")).unwrap();
     let step = crate::export::fixture::parse(&mut parser, &bytes).unwrap();
     assert_eq!(step.output.messages.len(), 2);
-    let [member] = &step.output.prefix_members[..] else {
-        panic!("only the observed copy")
-    };
-    assert_eq!(member.parent.to_string(), "codex:declared-parent");
-    assert_eq!(member.child.to_string(), "codex:child");
-    assert_eq!(member.message.to_string(), "codex:copied");
-    assert_eq!(member.position, [u64::MAX, u64::MAX - 1]);
-    let source = member.source.as_ref().unwrap();
     assert_eq!(
-        (&*source.input, source.chain, &*source.parse_version),
-        ("original-child-input", 4, "original-reading")
+        step.output.copies,
+        [
+            CopyObservation::Source {
+                run: listed.map_source(Some),
+                expected_members: Some(0)
+            },
+            CopyObservation::Source {
+                run: run.clone().map_source(Some),
+                expected_members: Some(2)
+            },
+            CopyObservation::Member {
+                run: run.map_source(Some),
+                message: polylogue_model::MessageId::parse("codex:copied").unwrap(),
+                position: [u64::MAX, u64::MAX - 1],
+                agreeing_blocks: None,
+            },
+        ]
     );
 }
 
 #[test]
+fn link_import_uses_its_recorded_hint() {
+    let link = polylogue_model::Link {
+        kind: polylogue_model::LinkKind::Fork,
+        copies_prefix: true,
+        reason: None,
+        parent: polylogue_model::SessionId::parse("codex:parent").unwrap(),
+        child: polylogue_model::SessionId::parse("codex:child").unwrap(),
+        branch_point: Some(polylogue_model::MessageId::parse("codex:point").unwrap()),
+        call_id: None,
+        evidence: "observed fork".into(),
+    };
+    for recorded_copy in [false, true] {
+        let record = Record::Link(LinkRecord {
+            reference: LinkRecord::reference(&link),
+            commit: 1,
+            link: link.clone(),
+            recorded_copy,
+        });
+        let bytes = serde_json::to_vec(&record).unwrap();
+        let mut parser = open(Path::new("bundle.jsonl")).unwrap();
+        let step = crate::export::fixture::parse(&mut parser, &bytes).unwrap();
+        let mut expected = link.clone();
+        expected.copies_prefix = recorded_copy;
+        assert_eq!(step.output.links, [expected]);
+        assert!(step.output.copies.is_empty());
+    }
+}
+
+#[test]
 fn a_bundle_must_start_with_its_manifest() {
-    const REFUSAL: &str = "a Polylogue bundle starts with its manifest";
     let first_message =
         serde_json::to_vec(&Record::Message(Box::new(message_record("m1", 1)))).unwrap();
-    assert_eq!(manifest(first_message.as_slice()).unwrap_err(), REFUSAL);
-    assert_eq!(manifest(&b""[..]).unwrap_err(), REFUSAL);
+    assert!(manifest(first_message.as_slice()).is_none());
+    assert!(manifest(&b""[..]).is_none());
+}
+
+#[test]
+fn a_manifest_reports_its_unsupported_version_before_decoding_its_body() {
+    for version in [
+        polylogue_model::bundle::VERSION - 1,
+        polylogue_model::bundle::VERSION + 1,
+    ] {
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "record":"manifest",
+            "data":{"format":"polylogue-bundle", "version":version, "old_or_future_field":true}
+        }))
+        .unwrap();
+        assert_eq!(
+            manifest(bytes.as_slice()).unwrap().unwrap_err(),
+            polylogue_model::bundle::BundleError::UnsupportedVersion { found: version }.to_string()
+        );
+    }
 }
 
 /// A message record states its message's time as the newest time; a record
 /// without a time, and one of another kind, state none.
 #[test]
 fn a_message_record_states_its_time_as_the_newest_time() {
-    let newest = Bundle.newest_time();
     let mut record = message_record("timed", 1);
-    assert_eq!(
-        newest(&serde_json::to_vec(&Record::Message(Box::new(record.clone()))).unwrap()),
-        None
-    );
+    let untimed = Record::Message(Box::new(record.clone()));
     record.message.at = Some(polylogue_model::Timestamp::from_unix_ms(1_754_337_660_000).unwrap());
-    assert_eq!(
-        newest(&serde_json::to_vec(&Record::Message(Box::new(record))).unwrap()),
-        Some(1_754_337_660_000)
-    );
-    assert_eq!(
-        newest(&serde_json::to_vec(&Record::TextFragment(Box::new(fragment_record()))).unwrap()),
-        None
-    );
+    record.message.at_quality = polylogue_model::TimeQuality::Intrinsic;
+    record.message.at_precision = Some(polylogue_model::Precision::Second);
+    record.source_version = record.message.content_hash().unwrap();
+    record.injections[0].source_version = record.source_version;
+    for (record, expected) in [
+        (untimed, None),
+        (Record::Message(Box::new(record)), Some(1_754_337_660_000)),
+        (Record::TextFragment(Box::new(fragment_record())), None),
+    ] {
+        let bytes = serde_json::to_vec(&record).unwrap();
+        let mut sink = crate::export::fixture::Counter::default();
+        let stats = Bundle
+            .scan("synthetic", &mut std::io::Cursor::new(bytes), &mut sink)
+            .unwrap();
+        assert_eq!((stats.elements, sink.newest_at), (1, expected));
+    }
 }

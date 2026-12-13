@@ -399,18 +399,6 @@ impl<'a, W: Write> Encoder<'a, W> {
                     self.line(&self.call_text(open)?)?;
                 }
             }
-            ItemKind::TextFragment { record, origin } => {
-                let fragment = &record.fragment;
-                self.line(&format!(
-                    "Selected source text · {} · bytes {}..{}",
-                    record.reference, fragment.coverage.start, fragment.coverage.end
-                ))?;
-                self.line(&source_classification(
-                    origin,
-                    fragment.coverage.total_bytes,
-                ))?;
-                self.literal(&fragment.text, "text")?;
-            }
             ItemKind::LinkIssue { issue } => {
                 self.line(&format!("Parents incomplete: {issue}"))?;
             }
@@ -658,7 +646,26 @@ pub(crate) fn trace_lines(card: &polylogue_model::read::TraceCard) -> Vec<String
     for step in &card.chain {
         lines.push(match step {
             TraceStep::Record{reference}=>format!("Record: {reference}"),
-            TraceStep::InputRecord{input,chain,start,end,route,shown}=>format!("Input: {input}, chain {chain}, bytes {start}..{end}, route {}{}",route.as_str(),if *shown {" (shown source)"}else{" (additional source)"}),
+            TraceStep::InputRecord {
+                input, chain, start, end, route, shown,
+                stated_message, stated_session, field_groups,
+            } => {
+                use std::fmt::Write as _;
+                let mut line = format!("Input: {input}, chain {chain}, bytes {start}..{end}, route {}", route.as_str());
+                if *shown {
+                    line.push_str(" (shown source)");
+                } else if field_groups.is_empty() {
+                    line.push_str(" (additional source)");
+                }
+                if !field_groups.is_empty() {
+                    let groups = field_groups.iter().map(|group| group.as_str()).collect::<Vec<_>>();
+                    let _ = write!(line, " (contributes {})", groups.join(", "));
+                }
+                if let (Some(message), Some(session)) = (stated_message, stated_session) {
+                    let _ = write!(line, " · stated message:{message} in session:{session}");
+                }
+                line
+            }
             TraceStep::MatchingInputBytes { input, chains, start, end } => format!("Matching bytes: {input}, chains {}, bytes {start}..{end}", chains.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")),
             TraceStep::StoredBytes{blob,size,offset,length,blob_offset}=>format!("Stored bytes: b3:{blob}, {size} bytes; chain offset {offset}, length {length}, blob offset {blob_offset}"),
             TraceStep::ReaderVersion{parse_version,status,parsed_upto}=>format!("Reader checkpoint: {parse_version}, {status}, parsed through byte {parsed_upto}"),
@@ -786,6 +793,24 @@ pub fn json_bytes(value: &impl Serialize) -> io::Result<Vec<u8>> {
     json(&mut bytes, value)?;
     Ok(bytes)
 }
+/// Count exactly what the compact archive encoder writes, including control escapes.
+pub(crate) fn json_size(value: &impl Serialize) -> io::Result<usize> {
+    #[derive(Default)]
+    struct Count(usize);
+    impl Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count::default();
+    json(&mut count, value)?;
+    Ok(count.0)
+}
+
 pub fn encode_document(
     document: &ReadDocument,
     format: Format,
@@ -1345,19 +1370,6 @@ fn json_word(word: &str, at_start: bool, at_end: bool) -> bool {
             (false, true) => literal.starts_with(word),
             (true, true) => literal.contains(word),
         })
-}
-
-/// The second line of a selected source text: its classification and the
-/// recorded length of its source.
-pub(crate) fn source_classification<T: Display>(
-    origin: &ValueState<T>,
-    total_bytes: Option<u64>,
-) -> String {
-    format!(
-        "Source classification: {} · recorded source length: {}",
-        value_text(origin),
-        total_bytes.map_or_else(|| "unknown".into(), |total| total.to_string())
-    )
 }
 
 /// A session card's heading: its reference and title.

@@ -9,7 +9,7 @@ use polylogue_model::{
     authorship::{Author, Authorship, Channel},
     query_objects::{
         ExecutionBinding, ExecutionPresentation, QueryExecutionOptions, QueryRunOutcome,
-        ReadSpanBinding, RerunBinding, RunBinding, RunOutcome,
+        RerunBinding, RunBinding, RunOutcome,
     },
 };
 use query_language::{
@@ -17,7 +17,7 @@ use query_language::{
     time::{Clock, DaySetting},
 };
 
-pub(super) fn sample_object(text: &str) -> QueryObject {
+pub(crate) fn sample_object(text: &str) -> QueryObject {
     polylogue_query::plan::prepare(text, &polylogue_query::Bindings::default(), |_| Ok(()))
         .unwrap()
         .query_object()
@@ -37,7 +37,7 @@ fn run_id(label: &str) -> polylogue_model::RunId {
     .unwrap()
 }
 
-pub(super) fn run(object: &QueryObject, id: &str, at: i64, position: ReadPosition) -> QueryRun {
+pub(crate) fn run(object: &QueryObject, id: &str, at: i64, position: ReadPosition) -> QueryRun {
     let clock = Clock::new(
         jiff::Timestamp::from_millisecond(at).unwrap(),
         DaySetting::new(
@@ -101,7 +101,7 @@ pub(super) fn run(object: &QueryObject, id: &str, at: i64, position: ReadPositio
     }
 }
 
-fn outcome(run: &QueryRun, count: u64) -> QueryRunOutcome {
+pub(crate) fn outcome(run: &QueryRun, count: u64) -> QueryRunOutcome {
     QueryRunOutcome {
         run: run.id.clone(),
         binding_hash: run.binding_hash().unwrap(),
@@ -335,7 +335,6 @@ fn a_large_question_and_replay_body_survive_writer_restart_whole() {
             delivery: polylogue_model::read::ReadDelivery::Page,
             format: polylogue_model::read::Format::Json,
             page_budget: Some(Default::default()),
-            direct_source: None,
         };
         binding.binding.original_mut().unwrap().accepted_request = Some(
             serde_json::json!({"id":"caller".repeat(10000),"operation":"read","arguments":{"target":text}}),
@@ -417,7 +416,13 @@ fn result_output_schemas_require_the_kept_columns() {
         .archive()
         .query_object(genuine.clone(), None)
         .unwrap();
-    assert!(archive.writer.archive().query_object(forged, None).is_err());
+    assert!(
+        archive
+            .writer
+            .archive()
+            .query_object(forged.clone(), None)
+            .is_err()
+    );
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     assert_eq!(
         pool.reader()
@@ -426,6 +431,47 @@ fn result_output_schemas_require_the_kept_columns() {
             .unwrap()
             .unwrap(),
         genuine
+    );
+
+    // Simulate a previously stored winner with the same normal form but a
+    // different result witness. Checking the proposed question alone passes.
+    let db = crate::authored_records::test_db::writer(&archive.archive.paths);
+    db.execute(
+        "UPDATE queries.query SET definition=?1 WHERE hash=?2",
+        params![pack(&forged).unwrap(), genuine.id.to_string()],
+    )
+    .unwrap();
+    let before = archive.writer.archive().committed_position();
+    let request = crate::fixture::authored::operator_request(
+        "dependent".into(),
+        polylogue_model::user::UserWrite::Save(Box::new(polylogue_model::user::Save {
+            name: Some("dependent".into()),
+            query: "result:kept".into(),
+            read_position: "synthetic-read".into(),
+            rows_json: r#"{"unit":"sessions","columns":[],"rows":[]}"#.into(),
+            denominator: Some("sessions".into()),
+            watch: None,
+            outcomes: None,
+        })),
+    );
+    let result = archive.writer.archive().submit(
+        crate::writer::CheckedRequest {
+            request,
+            scope: None,
+            preparation: Some(crate::user_writes::PreparationContext::new(vec![])),
+            parent: None,
+        },
+        None,
+    );
+    assert!(matches!(result, Err(StoreError::Conflict(_))), "{result:?}");
+    assert_eq!(archive.writer.archive().committed_position(), before);
+    assert!(
+        archive
+            .writer
+            .archive()
+            .committed_for("dependent")
+            .unwrap()
+            .is_none()
     );
 }
 
@@ -447,7 +493,7 @@ fn executed_selection_records_its_clock_resolution_and_read_context() {
             )
         };
         let text = "sessions where since:7d";
-        let selection = reader.prepare_selection(text, &options).unwrap();
+        let selection = reader.prepare_query_selection(text, &options).unwrap();
         let object = selection.query_object().unwrap();
         let read_position = reader.read_position().unwrap();
         archive
@@ -457,7 +503,7 @@ fn executed_selection_records_its_clock_resolution_and_read_context() {
             .unwrap();
         let mut count = 0;
         reader
-            .visit_selection::<crate::selection::SelectionError>(
+            .visit_selection::<crate::StoreError>(
                 &selection,
                 crate::read::VisitFrom::First,
                 None,
@@ -538,14 +584,10 @@ fn executed_selection_records_its_clock_resolution_and_read_context() {
 }
 
 #[test]
-fn writer_keeps_normalized_span_metadata_bound_to_the_accepted_direct_target() {
-    use polylogue_model::bundle::{
-        TextSourceVersion, TextSpanOrigin,
-        fragments::seek::{
-            SourceSpanSeek, SourceTextBody, SourceTextPiece, SourceTextPosition, TextField,
-        },
-    };
-    use polylogue_model::query_objects::NormalizedReadSpan;
+fn recorded_span_read_keeps_the_canonical_run_and_binding_hashes() {
+    use polylogue_model::BlobHash;
+    use serde_json::json;
+
     let archive = WriterArchive::new();
     let object = sample_object("messages");
     archive
@@ -554,113 +596,56 @@ fn writer_keeps_normalized_span_metadata_bound_to_the_accepted_direct_target() {
         .query_object(object.clone(), None)
         .unwrap();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    let original = polylogue_model::Reference::parse("span:message:codex:synthetic#c=1-3").unwrap();
-    let span = NormalizedReadSpan::new(
-        TextSpanOrigin {
-            reference: original.clone(),
-            start: 4,
-            end: 9,
-        },
-        TextSourceVersion::ContentHash {
-            record: polylogue_model::Reference::parse("message:codex:synthetic").unwrap(),
-            hash: polylogue_model::BlobHash::of(b"kept version metadata"),
-        },
-        SourceSpanSeek {
-            start: SourceTextPosition {
-                piece: SourceTextPiece::Body {
-                    body: SourceTextBody {
-                        block: 7,
-                        field: TextField::Text,
-                    },
-                },
-                byte: 1,
-            },
-            end: SourceTextPosition {
-                piece: SourceTextPiece::Body {
-                    body: SourceTextBody {
-                        block: 7,
-                        field: TextField::Text,
-                    },
-                },
-                byte: 6,
-            },
-        },
-    )
-    .unwrap();
     let mut execution = run(
         &object,
-        "normalized-span-storage",
+        "span-read",
         1,
         pool.reader().unwrap().read_position().unwrap(),
     );
-    execution
-        .binding
-        .original_mut()
-        .unwrap()
-        .query_options
-        .references = Some(vec![original]);
-    execution.binding.original_mut().unwrap().presentation = ExecutionPresentation::Read {
-        options: Default::default(),
-        delivery: Default::default(),
-        format: polylogue_model::read::Format::Json,
-        page_budget: Some(Default::default()),
-        direct_source: Some(Box::new(ReadSpanBinding::Native { span })),
-    };
-    let hash = execution.binding_hash().unwrap();
+    let inputs = execution.binding.original_mut().unwrap();
+    inputs.query_options.references = Some(vec![
+        polylogue_model::Reference::parse("span:message:codex:synthetic#c=1-3").unwrap(),
+    ]);
+    inputs.accepted_request = Some(json!({
+        "operation": "rows",
+        "arguments": {
+            "selection": "span:message:codex:synthetic#c=1-3",
+            "steps": [{"verb":"read","view":"transcript","format":"json"}]
+        }
+    }));
+    let mut recorded = serde_json::to_value(execution).unwrap();
+    recorded["binding"]["execution"]["presentation"] = json!({
+        "kind": "read",
+        "options": {"view":"transcript"},
+        "delivery": "page",
+        "format": "json",
+        "page_budget": {"items":50,"tokens":4000,"bytes":21000}
+    });
+    let run: QueryRun = serde_json::from_value(recorded.clone()).unwrap();
     archive
         .writer
         .archive()
-        .begin_query_run(None, execution.clone(), None)
+        .begin_query_run(None, run.clone(), None)
         .unwrap();
-    let stored = pool
-        .reader()
-        .unwrap()
-        .query_run(&execution.id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(stored, execution);
-    assert_eq!(stored.binding_hash().unwrap(), hash);
-    let mut conflicting = execution.clone();
-    let ExecutionPresentation::Read {
-        direct_source: Some(source),
-        ..
-    } = &mut conflicting.binding.original_mut().unwrap().presentation
-    else {
-        unreachable!()
-    };
-    let ReadSpanBinding::Native { span } = source.as_mut() else {
-        unreachable!()
-    };
-    span.seek.start.byte += 1;
-    assert_ne!(conflicting.binding_hash().unwrap(), hash);
-    assert!(
-        archive
-            .writer
-            .archive()
-            .begin_query_run(None, conflicting, None)
-            .is_err()
+    let stored = pool.reader().unwrap().query_run(&run.id).unwrap().unwrap();
+    let run_domain = "polylogue-query-run-begin-v1";
+    let binding_domain = "polylogue-execution-binding-v1";
+    let bytes = canonical_json::canonical_bytes(run_domain, &recorded).unwrap();
+    assert_eq!(
+        canonical_json::canonical_bytes(run_domain, &stored).unwrap(),
+        bytes
     );
-    let mut detached = execution;
-    detached.id = run_id("detached-span-storage");
-    detached
-        .binding
-        .original_mut()
-        .unwrap()
-        .query_options
-        .references = None;
+    assert_eq!(stored.record_hash().unwrap(), BlobHash::of(&bytes));
+    let bytes =
+        canonical_json::canonical_bytes(binding_domain, &recorded["binding"]["execution"]).unwrap();
+    assert_eq!(stored.binding_hash().unwrap(), BlobHash::of(&bytes));
+
+    recorded["binding"]["execution"]["presentation"]["direct_source"] = json!({"kind":"native"});
     assert!(
-        archive
-            .writer
-            .archive()
-            .begin_query_run(None, detached.clone(), None)
-            .is_err()
-    );
-    assert!(
-        pool.reader()
-            .unwrap()
-            .query_run(&detached.id)
-            .unwrap()
-            .is_none()
+        serde_json::from_value::<QueryRun>(recorded)
+            .unwrap_err()
+            .to_string()
+            .contains("unknown field")
     );
 }
 
@@ -692,7 +677,6 @@ fn object_run_has_no_question_and_query_run_cannot_omit_one() {
                 delivery: polylogue_model::read::ReadDelivery::Stream,
                 format: polylogue_model::read::Format::Jsonl,
                 page_budget: None,
-                direct_source: None,
             },
             accepted_request: None,
         }),

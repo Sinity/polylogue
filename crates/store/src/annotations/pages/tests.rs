@@ -185,3 +185,109 @@ fn a_page_places_its_current_slots_and_a_withdrawn_slot_leaves_it() {
     assert_eq!(ids("q1"), ["s3"]);
     assert_eq!(ids("nowhere"), Vec::<String>::new());
 }
+
+#[test]
+fn competing_appends_share_the_section_but_undo_only_their_own_occurrences() {
+    use crate::user_writes::{Preparation, apply_resolving};
+    use polylogue_model::page::{Append, Destination, Display, Items, PlacedSlot, slot_reference};
+    use polylogue_model::user::UserWrite;
+    let conn = archive(&[]);
+    let command = |title: &str| Append {
+        destination: Destination::Ensure("work".into()),
+        section: Some(title.into()),
+        items: Items::Rows(
+            vec![(Reference::parse("page:subject").unwrap(), None)],
+            Display::default(),
+        ),
+    };
+    let first = command("Evidence");
+    let second = command("EVIDENCE");
+    let place = |id: &str, cmd, seq| {
+        let tx = conn.unchecked_transaction().unwrap();
+        let (annotations, reused) = append(&tx, id, cmd).unwrap();
+        let request = crate::fixture::authored::operator_request(
+            id.into(),
+            UserWrite::Assert { annotations },
+        );
+        let result = apply_resolving(
+            &tx,
+            &tx,
+            &request,
+            seq,
+            Preparation {
+                reused_page: reused.as_deref(),
+                ..Preparation::plain(None)
+            },
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        result.written
+    };
+    assert_eq!(place("a", first, 1).len(), 3);
+    let undo = place("b", second, 2);
+    assert_eq!(
+        undo.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        ["annotation:b.2@b.2"]
+    );
+    let placed = slots(&conn, "a.1")
+        .unwrap()
+        .into_iter()
+        .map(|row| PlacedSlot::new(row).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(placed.len(), 3);
+    assert_eq!(placed[1].slot.parent, Some(slot_reference("a.2")));
+    assert_eq!(placed[2].slot.parent, Some(slot_reference("a.2")));
+    assert!(placed[1].slot.position < placed[2].slot.position);
+
+    let withdraw = crate::fixture::authored::operator_request(
+        "undo".into(),
+        UserWrite::WithdrawAnnotations {
+            targets: undo,
+            reason: None,
+        },
+    );
+    let tx = conn.unchecked_transaction().unwrap();
+    crate::user_writes::tests::apply(&tx, &withdraw, 3).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        slots(&conn, "a.1").unwrap(),
+        [placed[0].annotation.clone(), placed[1].annotation.clone()]
+    );
+    assert_eq!(named(&conn, "page:work").unwrap().unwrap().root, "a.1");
+}
+
+#[test]
+fn a_bound_append_follows_its_root_through_name_reuse_and_refuses_withdrawal() {
+    use polylogue_model::page::{Append, Destination, Items};
+    let conn = archive(&[
+        page("first", "first", "work", "Original", &[]),
+        page(
+            "first",
+            "renamed",
+            "moved",
+            "Same Page",
+            &[(LinkRole::Revises, "annotation:first@first")],
+        ),
+        page("other", "other", "work", "Replacement", &[]),
+    ]);
+    let bound = || Append {
+        destination: Destination::Existing("first".into()),
+        section: None,
+        items: Items::Heading(polylogue_model::annotation::values::Heading {
+            text: "New heading".into(),
+            level: 2,
+        }),
+    };
+    let (statements, reused) = append(&conn, "append", bound()).unwrap();
+    assert_eq!(reused, None);
+    assert_eq!(statements[0].links[0].reference.to_string(), "page:first");
+    apply(&conn, &[withdrawal("gone", "annotation:first")], 2).unwrap();
+    assert!(matches!(
+        append(&conn, "late", bound()),
+        Err(StoreError::Selection {
+            code: polylogue_model::Code::Refused,
+            ..
+        })
+    ));
+    assert!(slots(&conn, "other").unwrap().is_empty());
+}

@@ -234,7 +234,7 @@ fn one_session_adapter_block_does_not_delay_another() {
     let waiting = {
         let acts = Arc::clone(&acts);
         let blocked = blocked.clone();
-        std::thread::spawn(move || acts.host_send(&blocked, "block here", None, None))
+        std::thread::spawn(move || acts.host_send(&blocked, "block here", "blocked", None))
     };
     let marked = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !fixture.path().join("blocked").exists() {
@@ -247,7 +247,7 @@ fn one_session_adapter_block_does_not_delay_another() {
     let (sent, outcome) = std::sync::mpsc::channel();
     {
         let acts = Arc::clone(&acts);
-        std::thread::spawn(move || sent.send(acts.host_send(&free, "hello", None, None)));
+        std::thread::spawn(move || sent.send(acts.host_send(&free, "hello", "free", None)));
     }
     let free_outcome = outcome
         .recv_timeout(std::time::Duration::from_secs(10))
@@ -258,35 +258,6 @@ fn one_session_adapter_block_does_not_delay_another() {
     assert!(!waiting.is_finished(), "the blocked act was still waiting");
     std::fs::write(fixture.path().join("release"), "").unwrap();
     assert_eq!(waiting.join().unwrap(), Ok(true));
-}
-
-/// A delivery is released before the flag is raised, so a failed raise still
-/// leaves the delivery for the next claim.
-#[test]
-fn a_delivery_is_released_even_when_the_flag_cannot_be_raised() {
-    let (reports, _received) = std::sync::mpsc::channel();
-    let dir = tempfile::tempdir().unwrap();
-    let mail = dir.path().join("mail");
-    std::fs::write(&mail, b"not a directory").unwrap();
-    let acts = LiveActs::new(
-        mail.clone(),
-        PathBuf::new(),
-        PathBuf::new(),
-        PathBuf::new(),
-        PathBuf::new(),
-        reports,
-    );
-    let session = SessionId::parse("claude-code:s1").unwrap();
-    acts.claims().take(vec![("ping".to_owned(), ())]);
-    assert!(acts.claims().handed_out("ping"));
-    assert_eq!(
-        acts.hand_to_hook("ping", &session).unwrap_err().kind(),
-        std::io::ErrorKind::NotADirectory
-    );
-    assert!(!acts.claims().handed_out("ping"));
-    std::fs::remove_file(&mail).unwrap();
-    acts.hand_to_hook("ping", &session).unwrap();
-    assert!(crate::mailbox::raised(&mail, &session));
 }
 
 /// A Codex answer that the app-server could not be sent leaves the request
@@ -431,7 +402,7 @@ fn a_reconnect_between_showing_and_answering_answers_nothing_else() {
     let mut hosted =
         HostedSession::Codex(Box::new(HostedCodex::create(&socket, "/home/op").unwrap()));
     let shown = loop {
-        if let Some(shown) = hosted.request() {
+        if let Some(shown) = hosted.request().unwrap() {
             break shown;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -439,10 +410,10 @@ fn a_reconnect_between_showing_and_answering_answers_nothing_else() {
     // Another act: its message does not go out whole, and the act after it
     // connects again, where a different request is pending under ID 0.
     assert!(matches!(
-        hosted.send(&"x".repeat(8 << 20), None, None),
+        hosted.send(&"x".repeat(8 << 20), "lost", None),
         Err(SendFailure::Unknown(_))
     ));
-    let _ = hosted.interrupt();
+    let _ = hosted.interrupt(None);
     let answered = hosted.answer(&shown, true, None);
     assert!(
         matches!(answered, Err(SendFailure::NotSent(_))),
@@ -460,12 +431,10 @@ fn a_reconnect_between_showing_and_answering_answers_nothing_else() {
 /// The request at `at` in a hosted thread's queue, shown as an answer names it.
 fn shown_for(hosted: &HostedCodex, at: usize) -> ShownRequest {
     let (id, method, params) = &hosted.requests[at];
-    ShownRequest {
+    ShownRequest::Codex(SeenRequest {
         id: shown_id(id),
-        seen: Some(SeenRequest {
-            connection: hosted.connection_number,
-            method: method.clone(),
-            params: params.clone(),
-        }),
-    }
+        connection: hosted.connection_number,
+        method: method.clone(),
+        params: params.clone(),
+    })
 }

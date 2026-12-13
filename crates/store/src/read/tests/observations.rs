@@ -74,6 +74,7 @@ fn history(count: u64) -> (WriterArchive, String) {
     );
     if let Some(observation) = &mut imported.observation {
         observation.import = Some(crate::ImportMember {
+            not_expanded: None,
             version: 1,
             import_id: "import-source".into(),
             member: "source".into(),

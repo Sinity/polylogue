@@ -6,6 +6,7 @@
 #[cfg(any(test, feature = "faults"))]
 pub const DECLARED_POINTS: &[&str] = &[
     "assets.install",
+    "brief.selected",
     "bytes.rows",
     "capture.after_commit",
     "capture.between_put_and_commit",
@@ -18,6 +19,7 @@ pub const DECLARED_POINTS: &[&str] = &[
     "import.member",
     "import.rows",
     "index.after_creation",
+    "index.after_suffix",
     "index.install.after_rename",
     "index.install.before_rename",
     "index.new.before_reading",
@@ -36,7 +38,6 @@ pub const DECLARED_POINTS: &[&str] = &[
     "reparse.commit",
     "reparse.prepare",
     "repo_lookup.refresh",
-    "scope_index.apply",
     "search.before_apply",
     "search.before_pin",
     "search.before_queue",
@@ -49,6 +50,7 @@ pub const DECLARED_POINTS: &[&str] = &[
     "segment.after_rotation",
     "segment.after_sync",
     "source.walk",
+    "status_snapshot.refresh",
     "tool_database.replay",
     "vectors.call",
     "vectors.put",
@@ -56,6 +58,11 @@ pub const DECLARED_POINTS: &[&str] = &[
     "watch.event",
     "watch.roots",
     "write.archive_commit",
+    "write.before_definitions",
+    "write.before_publication",
+    "write.definition",
+    "write.source_pinned",
+    "write.wait_publication",
     "write.coverage",
     "write.index_commit",
     "write.input",
@@ -200,6 +207,17 @@ mod armed {
         );
     }
 
+    /// Releases a held worker even if an assertion unwinds before shutdown.
+    /// Declare this after the owner which must join that worker.
+    #[must_use]
+    pub struct ReleaseOnDrop;
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            release();
+        }
+    }
+
     /// Lets the thread stopped at an [`Action::Hold`] point continue.
     pub fn release() {
         HOLD.locked().released = true;
@@ -222,7 +240,9 @@ mod armed {
 }
 
 #[cfg(any(test, feature = "faults"))]
-pub use armed::{arm, clear, held, recorded, release, wait_held, wait_held_within, wait_recorded};
+pub use armed::{
+    ReleaseOnDrop, arm, clear, held, recorded, release, wait_held, wait_held_within, wait_recorded,
+};
 
 /// Reaching `point` for `subject` (a path, a table): fails, panics, stops the
 /// process or holds the thread if a test armed it (a hold or stop returns only

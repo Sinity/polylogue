@@ -2,8 +2,8 @@ use super::*;
 use polylogue_testkit::{ClaudeHome, claude_user, delete_index};
 
 fn message_parses(w: &ClaudeHome) -> Vec<polylogue_model::Json> {
-    let pool = ReadPool::open(&Archive::at(&w.root)).unwrap();
-    pool.reader().unwrap().query("SELECT m.id,r.id AS input,s.chain,s.source_start,s.source_start+s.source_length AS source_end,hex(s.hash) AS version FROM message_parse s JOIN message m ON m.id=s.message_id JOIN input_key r ON r.pk=s.input_pk ORDER BY m.id,r.id,s.chain,s.source_start",&[]).unwrap()
+    let pool = ReadPool::observe(&polylogue_store::paths::HomePaths::of(&w.root)).unwrap();
+    pool.reader().unwrap().query("SELECT m.id,r.id AS input,s.chain,s.source_start,s.source_start+s.source_length AS source_end,hex(s.hash) AS version FROM message_parse s JOIN message m ON m.pk=s.message_pk JOIN input_key r ON r.pk=s.input_pk ORDER BY m.id,r.id,s.chain,s.source_start",&[]).unwrap()
 }
 
 #[test]
@@ -333,6 +333,7 @@ fn a_conflicting_new_parsed_origin_is_refused_without_changing_stored_rows() {
     let mut captured =
         StagedImport::stream(&e.archive, std::fs::File::open(&path).unwrap()).unwrap();
     captured.member = Some(polylogue_store::ImportMember {
+        not_expanded: None,
         version: 1,
         import_id: "competing".into(),
         authorship: None,
@@ -384,7 +385,7 @@ fn register(root: &std::path::Path) -> Vec<String> {
 #[test]
 fn ai_studio_chunks_read_and_rebuild_from_stored_inputs_without_empty_sessions() {
     fn read(w: &ClaudeHome) -> serde_json::Value {
-        let pool = ReadPool::open(&Archive::at(&w.root)).unwrap();
+        let pool = ReadPool::observe(&polylogue_store::paths::HomePaths::of(&w.root)).unwrap();
         let reader = pool.reader().unwrap();
         let id =
             polylogue_model::SessionId::parse("ai-studio:content-c58928695e9edda481843ae08d4ef183")
@@ -392,7 +393,7 @@ fn ai_studio_chunks_read_and_rebuild_from_stored_inputs_without_empty_sessions()
         serde_json::json!({
             "messages": reader.messages(&id, false).unwrap(),
             "sessions": reader.query("SELECT id FROM session WHERE has_transcript=1 ORDER BY id", &[]).unwrap(),
-            "sources": reader.query("SELECT m.id,s.source_start,s.source_start+s.source_length AS source_end FROM message_parse s JOIN message m ON m.id=s.message_id ORDER BY m.id", &[]).unwrap(),
+            "sources": reader.query("SELECT m.id,s.source_start,s.source_start+s.source_length AS source_end FROM message_parse s JOIN message m ON m.pk=s.message_pk ORDER BY m.id", &[]).unwrap(),
         })
     }
     let w = ClaudeHome::new();

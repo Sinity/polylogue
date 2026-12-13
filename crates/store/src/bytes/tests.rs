@@ -1,21 +1,17 @@
-use super::*;
+use crate::{Archive, Writer};
+use polylogue_model::BlobHash;
+use std::ops::Range;
 
-type Start = fn(&Archive) -> Result<Arc<dyn Bytes>>;
-
-/// The byte store, started on an archive.
-fn homes() -> [(&'static str, Start); 1] {
-    [("segments", |archive| {
-        Ok(Arc::new(Segments::start(archive)?))
-    })]
-}
-
-fn read(home: &dyn Bytes, hash: &BlobHash, range: Range<u64>) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    home.open(hash, range)
+fn read(archive: &Archive, hash: &BlobHash, range: Range<u64>) -> Vec<u8> {
+    archive
+        .blobs()
         .unwrap()
-        .read_to_end(&mut bytes)
-        .unwrap();
-    bytes
+        .read_range(
+            &hashed_blobs::Hash(hash.0),
+            range.start,
+            range.end - range.start,
+        )
+        .unwrap()
 }
 
 fn blob_rows(archive: &Archive) -> i64 {
@@ -25,135 +21,80 @@ fn blob_rows(archive: &Archive) -> i64 {
         .unwrap()
 }
 
-/// Bytes larger than the blobs kept in memory after their put, so they are
-/// read from their home.
-fn large() -> Vec<u8> {
-    (0..(RECENT_BLOB as usize + 4096))
-        .map(|n| (n * 7 % 251) as u8)
-        .collect()
-}
-
 #[test]
 fn put_then_open_reads_the_same_bytes_after_restart() {
-    let small = b"a synthetic line of captured text\n".to_vec();
-    let large = large();
-    for (name, start) in homes() {
-        let directory = tempfile::tempdir().unwrap();
-        let hashes = {
-            let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
-            let home = start(&archive).unwrap();
-            let mut files = vec![
-                archive.prepare_bytes(small.as_slice()).unwrap(),
-                archive.prepare_bytes(large.as_slice()).unwrap(),
-            ];
-            let hashes: Vec<BlobHash> = files.iter().map(PreparedBlob::hash).collect();
-            files.push(files[0].clone());
-            let put = home.put_all(files).unwrap();
-            // A put returns with its staged encodings removed.
-            assert_eq!(
-                std::fs::read_dir(archive.staging_dir()).unwrap().count(),
-                0,
-                "{name}"
-            );
-            assert_eq!(
-                (put.added.len(), put.appended, put.deduplicated, put.syncs),
-                (2, 2, 1, 1),
-                "{name}"
-            );
-            assert_eq!(
-                (put.work.blobs_prepared, put.work.blob_catalog_lookups),
-                (2, 2),
-                "{name}"
-            );
-            assert_eq!(
-                read(&*home, &hashes[0], 0..small.len() as u64),
-                small,
-                "{name}"
-            );
-            assert_eq!(
-                read(&*home, &hashes[1], 0..large.len() as u64),
-                large,
-                "{name}"
-            );
-            assert_eq!(read(&*home, &hashes[1], 10..74), large[10..74], "{name}");
-            hashes
-        };
+    let small = b"a synthetic line of captured text\n";
+    let large: Vec<u8> = (0..(260 << 10)).map(|n| (n * 7 % 251) as u8).collect();
+    let directory = tempfile::tempdir().unwrap();
+    let hashes = [BlobHash::of(small), BlobHash::of(&large)];
+    for first in [true, false] {
         let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
-        let home = start(&archive).unwrap();
-        assert_eq!(
-            read(&*home, &hashes[0], 0..small.len() as u64),
-            small,
-            "{name}"
-        );
-        assert_eq!(
-            read(&*home, &hashes[1], 0..large.len() as u64),
-            large,
-            "{name}"
-        );
-        // Putting the same bytes again finds them and writes nothing.
-        let put = home
-            .put_all(vec![
-                archive.prepare_bytes(small.as_slice()).unwrap(),
-                archive.prepare_bytes(large.as_slice()).unwrap(),
-            ])
-            .unwrap();
-        assert_eq!(
-            (put.added.len(), put.appended, put.deduplicated, put.syncs),
-            (0, 0, 2, 0),
-            "{name}"
-        );
+        let writer = Writer::start(&archive).unwrap();
+        let mut files = vec![
+            archive.prepare_bytes(small.as_slice()).unwrap(),
+            archive.prepare_bytes(large.as_slice()).unwrap(),
+        ];
+        if first {
+            files.push(files[0].clone());
+        }
+        writer.archive().store_blobs(files).unwrap();
+        assert_eq!(std::fs::read_dir(archive.staging_dir()).unwrap().count(), 0);
+        let report = writer.flush_rows().unwrap();
         assert_eq!(
             (
-                put.work.blobs_prepared,
-                put.work.blob_catalog_lookups,
-                put.work.blob_catalog_commits,
-                put.work.blob_append_seconds,
-                put.work.blob_sync_wait_seconds,
-                put.work.blob_catalog_commit_seconds,
+                report.blobs_appended,
+                report.blobs_deduplicated,
+                report.segment_syncs
             ),
-            (2, 2, 0, 0.0, 0.0, 0.0),
-            "{name}"
+            if first { (2, 1, 1) } else { (0, 2, 0) }
         );
-        assert_eq!(blob_rows(&archive), 2, "{name}");
+        let work = report.archive_write;
+        assert_eq!((work.blobs_prepared, work.blob_catalog_lookups), (2, 2));
+        assert_eq!(work.blob_catalog_commits, u64::from(first));
+        assert_eq!(work.capture_commits, 0);
+        if !first {
+            assert_eq!(
+                (
+                    work.blob_append_seconds,
+                    work.blob_sync_wait_seconds,
+                    work.blob_catalog_commit_seconds
+                ),
+                (0.0, 0.0, 0.0)
+            );
+        }
+        assert_eq!(blob_rows(&archive), 2);
+        assert_eq!(read(&archive, &hashes[0], 0..small.len() as u64), small);
+        assert_eq!(read(&archive, &hashes[1], 0..large.len() as u64), large);
+        assert_eq!(read(&archive, &hashes[1], 10..74), large[10..74]);
     }
 }
 
 #[test]
 fn puts_waiting_together_share_one_sync() {
-    for (name, start) in homes() {
-        let directory = tempfile::tempdir().unwrap();
-        let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
-        let home = start(&archive).unwrap();
-        let files: Vec<PreparedBlob> = (0..8)
-            .map(|n| {
-                archive
-                    .prepare_bytes(format!("blob {n}\n").as_bytes())
-                    .unwrap()
-            })
-            .collect();
-        let puts: Vec<PutResult> = std::thread::scope(|scope| {
-            let handles: Vec<_> = files
-                .into_iter()
-                .map(|file| {
-                    let home = &home;
-                    scope.spawn(move || home.put_all(vec![file]).unwrap())
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().unwrap())
-                .collect()
-        });
-        assert_eq!(
-            puts.iter().map(|put| put.appended).sum::<u64>(),
-            8,
-            "{name}"
-        );
-        // Each put is answered after its own rows commit, and the puts that
-        // waited together counted their shared sync once.
-        assert!(puts.iter().map(|put| put.syncs).sum::<u64>() <= 8, "{name}");
-        assert_eq!(blob_rows(&archive), 8, "{name}");
-    }
+    let directory = tempfile::tempdir().unwrap();
+    let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
+    let writer = Writer::start(&archive).unwrap();
+    let files: Vec<_> = (0..8)
+        .map(|n| {
+            archive
+                .prepare_bytes(format!("blob {n}\n").as_bytes())
+                .unwrap()
+        })
+        .collect();
+    std::thread::scope(|scope| {
+        for file in files {
+            let sender = writer.sender();
+            scope.spawn(move || sender.store_blob(file).unwrap());
+        }
+    });
+    let report = writer.flush_rows().unwrap();
+    assert_eq!(report.blobs_appended, 8);
+    assert_eq!(
+        report.segment_syncs,
+        report.archive_write.blob_catalog_commits
+    );
+    assert!(report.segment_syncs <= 8);
+    assert_eq!(blob_rows(&archive), 8);
 }
 
 #[test]
@@ -161,12 +102,12 @@ fn reads_use_the_literal_archive_path() {
     let directory = tempfile::tempdir().unwrap();
     let location = directory.path().join("archive%23?#");
     let (archive, _lock) = Archive::open_or_create(&location).unwrap();
-    let home = Segments::start(&archive).unwrap();
+    let home = Writer::start(&archive).unwrap();
     let bytes = b"one synthetic blob";
     let hash = home
-        .put(archive.prepare_bytes(&bytes[..]).unwrap())
+        .store_blob(archive.prepare_bytes(&bytes[..]).unwrap())
         .unwrap();
-    assert_eq!(read(&home, &hash, 0..bytes.len() as u64), bytes);
+    assert_eq!(read(&archive, &hash, 0..bytes.len() as u64), bytes);
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     crate::source::attach(
         &conn,
@@ -192,8 +133,8 @@ fn a_segment_past_its_record_from_a_newer_record_stops_the_open() {
     let saved = directory.path().join("archive-copy.db");
     {
         let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
-        let home = Segments::start(&archive).unwrap();
-        home.put(
+        let home = Writer::start(&archive).unwrap();
+        home.store_blob(
             archive
                 .prepare_bytes(&b"first synthetic blob\n"[..])
                 .unwrap(),
@@ -204,8 +145,8 @@ fn a_segment_past_its_record_from_a_newer_record_stops_the_open() {
         let conn = crate::archive::open_read(&archive.paths.inputs_db()).unwrap();
         conn.execute("VACUUM INTO ?1", [saved.to_str().unwrap()])
             .unwrap();
-        let home = Segments::start(&archive).unwrap();
-        home.put(
+        let home = Writer::start(&archive).unwrap();
+        home.store_blob(
             archive
                 .prepare_bytes(&b"second synthetic blob\n"[..])
                 .unwrap(),
@@ -220,7 +161,7 @@ fn a_segment_past_its_record_from_a_newer_record_stops_the_open() {
     }
     std::fs::rename(&saved, paths.inputs_db()).unwrap();
     let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
-    let error = Segments::start(&archive).err().expect("the open stops");
+    let error = Writer::start(&archive).err().expect("the open stops");
     let message = error.to_string();
     let end: i64 = crate::archive::open_read(&archive.paths.inputs_db())
         .unwrap()
@@ -265,8 +206,9 @@ fn an_older_catalog_preserves_later_bytes_across_rotation() {
         {
             let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
             let put = |bytes| {
-                let home = Segments::start(&archive).unwrap();
-                home.put(archive.prepare_bytes(bytes).unwrap()).unwrap();
+                let home = Writer::start(&archive).unwrap();
+                home.store_blob(archive.prepare_bytes(bytes).unwrap())
+                    .unwrap();
             };
             put(&b"first synthetic blob\n"[..]);
             if save_after_filling_first_segment {
@@ -279,7 +221,7 @@ fn an_older_catalog_preserves_later_bytes_across_rotation() {
             put(&b"later committed blob\n"[..]);
             if !save_after_filling_first_segment {
                 fill_first_segment(&archive);
-                drop(Segments::start(&archive).unwrap());
+                drop(Writer::start(&archive).unwrap());
             }
         }
         let paths = crate::paths::HomePaths::of(directory.path());
@@ -296,7 +238,7 @@ fn an_older_catalog_preserves_later_bytes_across_rotation() {
         }
         std::fs::rename(&saved, paths.inputs_db()).unwrap();
         let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
-        assert!(Segments::start(&archive).is_err());
+        assert!(Writer::start(&archive).is_err());
         assert_eq!(std::fs::metadata(&segment).unwrap().len(), length);
     }
 }
@@ -308,8 +250,8 @@ fn a_full_segment_hands_the_next_put_to_the_next_segment() {
     let directory = tempfile::tempdir().unwrap();
     let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
     {
-        let home = Segments::start(&archive).unwrap();
-        home.put(
+        let home = Writer::start(&archive).unwrap();
+        home.store_blob(
             archive
                 .prepare_bytes(&b"a synthetic first blob\n"[..])
                 .unwrap(),
@@ -317,10 +259,10 @@ fn a_full_segment_hands_the_next_put_to_the_next_segment() {
         .unwrap();
     }
     fill_first_segment(&archive);
-    let home = Segments::start(&archive).unwrap();
+    let home = Writer::start(&archive).unwrap();
     let bytes = b"a synthetic second blob\n".to_vec();
     let hash = home
-        .put(archive.prepare_bytes(bytes.as_slice()).unwrap())
+        .store_blob(archive.prepare_bytes(bytes.as_slice()).unwrap())
         .unwrap();
     let names: Vec<String> = rusqlite::Connection::open(archive.paths.inputs_db())
         .unwrap()
@@ -335,5 +277,56 @@ fn a_full_segment_hands_the_next_put_to_the_next_segment() {
         [crate::paths::segment_name(1), crate::paths::segment_name(2)]
     );
     assert!(std::fs::metadata(archive.paths.segment(2)).unwrap().len() > 0);
-    assert_eq!(read(&home, &hash, 0..bytes.len() as u64), bytes);
+    assert_eq!(read(&archive, &hash, 0..bytes.len() as u64), bytes);
+}
+
+#[test]
+fn standalone_history_is_published_after_sync_and_only_once() {
+    use crate::archive::writer::ArchiveWriter;
+    use crate::completion::{CommitEvents, CommittedParts};
+    use crate::fault::{self, Action};
+    use std::time::Duration;
+
+    let directory = tempfile::tempdir().unwrap();
+    let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
+    let events = CommitEvents::default();
+    let committed = events.subscribe();
+    let writer = ArchiveWriter::start(&archive, events.clone()).unwrap();
+    let before = writer.committed_position().inputs;
+    let body = archive.prepare_bytes(b"standalone".as_slice()).unwrap();
+    fault::arm("write.archive_sync", "", Action::Hold, 0, 1);
+    let submitting = writer.sender();
+    let first = body.clone();
+    let put = std::thread::spawn(move || submitting.store_blobs(vec![first]));
+    let held = fault::wait_held_within(Duration::from_secs(10));
+    let at_sync = (writer.committed_position().inputs, events.made());
+    fault::release();
+    put.join().unwrap().unwrap();
+    fault::clear();
+    assert!(held);
+    assert_eq!(at_sync, (before, 0));
+    assert_eq!(committed.try_recv().unwrap(), CommittedParts::CONTENT);
+    assert_eq!(writer.committed_position().inputs, before + 1);
+    writer.store_blobs(vec![body]).unwrap();
+    assert_eq!(events.made(), 1);
+    assert_eq!(writer.committed_position().inputs, before + 1);
+    let db = crate::archive::open_read(&archive.paths.inputs_db()).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT length(identity) FROM commit_identity WHERE commit_number=?1",
+            [before + 1],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        16
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM meta WHERE key='capture_commit'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
 }

@@ -23,13 +23,9 @@ fn text(text: &str) -> Block {
     Block::Text { text: text.into() }
 }
 
-/// The counts of the session `pk` recomputed from its rows, stored again and
-/// checked against every stored count column.
+/// Check the published counts against independent SQL recounts.
 fn check_stored(conn: &rusqlite::Connection, pk: i64) -> Value {
     let c = compute(conn, pk).unwrap();
-    let tx = conn.unchecked_transaction().unwrap();
-    apply(&tx, pk, &compute(&tx, pk).unwrap()).unwrap();
-    tx.commit().unwrap();
     let stored = read(conn, pk, true).unwrap();
     assert_eq!(
         serde_json::to_value(&c).unwrap(),
@@ -305,7 +301,7 @@ fn append_update_equals_full_recompute() {
             Json::Null
         },
     };
-    let offset = w.offset();
+    let start = w.next_byte("input-s");
     w.write_output(
         "input-s",
         "claude-code",
@@ -323,7 +319,7 @@ fn append_update_equals_full_recompute() {
         },
         2,
     );
-    assert!(w.offset() > offset);
+    assert_eq!(w.next_byte("input-s"), start + 3);
     w.writer.summarize().unwrap();
     check(&w, "compaction and new marker");
     // A rewrite: a snapshot replaces the answer's text.

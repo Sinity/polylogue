@@ -1,12 +1,14 @@
 use super::*;
 
 #[test]
-fn attachment_read_refuses_once_the_daemon_stops_accepting() {
+fn handoff_finishes_an_admitted_attachment_but_refuses_a_new_request() {
     let daemon = test_daemon::start("synthetic stopped reads");
+    let message = test_daemon::assets::seed_bytes(&daemon, b"abc");
+    let _permit = daemon.daemon.requests.enter().unwrap();
     daemon.daemon.requests.refuse();
     let response = crate::daemon::attachment::read(
         crate::daemon::attachment::Range {
-            message: polylogue_model::MessageId::parse("claude-code:synthetic").unwrap(),
+            message: polylogue_model::MessageId::parse(message).unwrap(),
             block: 0,
             attachment: 0,
             input: None,
@@ -15,8 +17,17 @@ fn attachment_read_refuses_once_the_daemon_stops_accepting() {
         },
         &daemon.daemon,
     );
-    assert!(
-        matches!(response,command_surface::Answer { outcome: command_surface::Outcome::Error(ref error), .. } if error.code.as_deref() == Some("shutting_down"))
+    assert_eq!(crate::test_answers::ok(response).content_base64, "YQ==");
+    let response = test_daemon::Call::new(
+        "rows",
+        serde_json::json!({
+            "selection":format!("attachment:{message}#0"), "steps":[{"verb":"read"}]
+        }),
+    )
+    .answer(&daemon.daemon);
+    assert_eq!(
+        response.failure().unwrap().code.as_deref(),
+        Some("shutting_down")
     );
 }
 

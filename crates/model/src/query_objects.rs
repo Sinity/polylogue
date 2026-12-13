@@ -1,9 +1,5 @@
 //! Immutable queries and the bindings of their executions.
 
-use crate::bundle::{
-    TextFragmentError, TextFragmentRange, TextSourceVersion, TextSpanOrigin,
-    fragments::seek::SourceSpanSeek,
-};
 use crate::{ReadPosition, Timestamp, authorship::Authorship};
 use query_language::{
     ast::Query,
@@ -148,8 +144,6 @@ pub enum ExecutionPresentation {
         format: crate::read::Format,
         /// Logical limits before reserving this response's envelope bytes.
         page_budget: Option<crate::read::PageBudget>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        direct_source: Option<Box<ReadSpanBinding>>,
     },
 }
 
@@ -168,7 +162,9 @@ pub struct ObjectExecutionBinding {
 impl ObjectExecutionBinding {
     pub fn validate(&self) -> Result<(), ExecutionBindingError> {
         let target = match &self.reference {
-            crate::Reference::Request(id) => !id.is_empty(),
+            crate::Reference::Request(id) => {
+                !id.is_empty() && matches!(&self.presentation, ExecutionPresentation::Read { .. })
+            }
             crate::Reference::Run(_) => matches!(
                 &self.presentation,
                 ExecutionPresentation::Read { options, .. }
@@ -179,112 +175,11 @@ impl ObjectExecutionBinding {
         if !target {
             return Err(ExecutionBindingError::ObjectTarget);
         }
-        let ExecutionPresentation::Read {
-            direct_source: None,
-            ..
-        } = &self.presentation
-        else {
-            return Err(ExecutionBindingError::ObjectTarget);
-        };
-        validate_presentation(&self.presentation, Some(&self.reference))
+        validate_presentation(&self.presentation)
     }
     pub fn hash(&self) -> Result<crate::BlobHash, serde_json::Error> {
         metadata_hash("polylogue-object-execution-binding-v1", self)
     }
-}
-
-/// One actual selected span source, never a native/fragment fallback on replay.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ReadSpanBinding {
-    Native {
-        span: NormalizedReadSpan,
-    },
-    Fragments {
-        origin: TextSpanOrigin,
-        version: TextSourceVersion,
-        /// Digest of the actual indexed stored-grain metadata, not permissions.
-        membership: crate::BlobHash,
-    },
-}
-impl ReadSpanBinding {
-    pub fn origin(&self) -> &TextSpanOrigin {
-        match self {
-            Self::Native { span } => &span.origin,
-            Self::Fragments { origin, .. } => origin,
-        }
-    }
-    pub fn validate(&self) -> Result<(), TextFragmentError> {
-        match self {
-            Self::Native { span } => span.validate(),
-            Self::Fragments {
-                origin, version, ..
-            } => version.validate_container(span_container(origin)?),
-        }
-    }
-}
-
-/// Span coordinates the resolver produced, stored with the run that read
-/// them. The source identity is metadata, never a claim that all source
-/// text was read.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct NormalizedReadSpan {
-    pub origin: TextSpanOrigin,
-    pub version: TextSourceVersion,
-    pub seek: SourceSpanSeek,
-}
-impl NormalizedReadSpan {
-    pub fn new(
-        origin: TextSpanOrigin,
-        version: TextSourceVersion,
-        seek: SourceSpanSeek,
-    ) -> Result<Self, TextFragmentError> {
-        let value = Self {
-            origin,
-            version,
-            seek,
-        };
-        value.validate()?;
-        Ok(value)
-    }
-    /// Global UTF-8 bounds only. The unavailable remainder stays unknown.
-    pub fn coverage(&self) -> TextFragmentRange {
-        TextFragmentRange {
-            start: self.origin.start,
-            end: self.origin.end,
-            total_bytes: None,
-        }
-    }
-    /// Metadata checks only. The authenticated Reader validates current grant,
-    /// source version/content and the indexed field/UTF-8 boundary mapping.
-    pub fn validate(&self) -> Result<(), TextFragmentError> {
-        let container = span_container(&self.origin)?;
-        self.version.validate_container(container)?;
-        self.seek.validate(container, &self.coverage())
-    }
-}
-
-fn span_container(origin: &TextSpanOrigin) -> Result<&crate::Reference, TextFragmentError> {
-    let crate::Reference::Span {
-        container,
-        unit,
-        start,
-        end,
-    } = &origin.reference
-    else {
-        return Err(TextFragmentError::Origin);
-    };
-    if crate::Reference::parse(&origin.reference.to_string())
-        .ok()
-        .as_ref()
-        != Some(&origin.reference)
-        || origin.start > origin.end
-        || matches!(unit, crate::SpanUnit::Bytes) && (*start != origin.start || *end != origin.end)
-    {
-        return Err(TextFragmentError::Origin);
-    }
-    Ok(container)
 }
 
 // The query filter uses the same state names as the tagged outcome.
@@ -325,6 +220,10 @@ pub struct QueryRun {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RunBinding {
+    /// An ordered population accepted for finite reading without a query.
+    FixedRead {
+        population: FixedReadPopulation,
+    },
     OriginalObject {
         execution: Box<ObjectExecutionBinding>,
     },
@@ -332,18 +231,36 @@ pub enum RunBinding {
         execution: Box<ExecutionBinding>,
     },
 }
+/// The displayed identity of the accepted selection and its ordered exact targets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FixedReadPopulation {
+    pub identity: QueryId,
+    pub references: Vec<crate::Reference>,
+}
+
+impl FixedReadPopulation {
+    /// Commit to each ordered occurrence, including repeats.
+    pub fn identity(references: &[crate::Reference]) -> Result<QueryId, serde_json::Error> {
+        let mut digest = blake3::Hasher::new();
+        digest.update(b"polylogue.fixed-read.occurrences\0");
+        serde_json::to_writer(&mut digest, references)?;
+        Ok(QueryId(*digest.finalize().as_bytes()))
+    }
+}
+
 impl RunBinding {
     pub fn original(&self) -> Option<&ExecutionBinding> {
         match self {
             Self::Original { execution } => Some(execution),
-            Self::OriginalObject { .. } => None,
+            Self::OriginalObject { .. } | Self::FixedRead { .. } => None,
         }
     }
     #[cfg(any(test, feature = "fixture"))]
     pub fn original_mut(&mut self) -> Option<&mut ExecutionBinding> {
         match self {
             Self::Original { execution } => Some(execution),
-            Self::OriginalObject { .. } => None,
+            Self::OriginalObject { .. } | Self::FixedRead { .. } => None,
         }
     }
     /// Stable action identity belongs to the original execution, not the page.
@@ -351,6 +268,7 @@ impl RunBinding {
         match self {
             Self::Original { execution } => execution.hash(),
             Self::OriginalObject { execution } => execution.hash(),
+            Self::FixedRead { population } => metadata_hash("polylogue-fixed-read-v1", population),
         }
     }
 }
@@ -394,26 +312,13 @@ pub enum ExecutionBindingError {
     ObjectTarget,
     #[error(transparent)]
     Read(#[from] crate::read::ReadError),
-    #[error(transparent)]
-    Span(#[from] TextFragmentError),
     #[error("paged reading requires its resolved logical budget; streaming has none")]
     PageBudget,
-    #[error("span-source metadata differs from the accepted direct presentation")]
-    SpanTarget,
 }
 impl ExecutionBinding {
     /// Shape only. A serialized binding alone grants nothing.
     pub fn validate_presentation(&self) -> Result<(), ExecutionBindingError> {
-        validate_presentation(
-            &self.presentation,
-            self.query_options
-                .references
-                .as_deref()
-                .and_then(|references| match references {
-                    [reference] => Some(reference),
-                    _ => None,
-                }),
-        )
+        validate_presentation(&self.presentation)
     }
     /// Stable identity across JSON map insertion orders and feature unions.
     pub fn hash(&self) -> Result<crate::BlobHash, serde_json::Error> {
@@ -422,25 +327,17 @@ impl ExecutionBinding {
 }
 fn validate_presentation(
     presentation: &ExecutionPresentation,
-    reference: Option<&crate::Reference>,
 ) -> Result<(), ExecutionBindingError> {
     if let ExecutionPresentation::Read {
         options,
         delivery,
         page_budget,
-        direct_source,
         ..
     } = presentation
     {
         options.validate()?;
         if matches!(delivery, crate::read::ReadDelivery::Page) != page_budget.is_some() {
             return Err(ExecutionBindingError::PageBudget);
-        }
-        if let Some(source) = direct_source {
-            source.validate()?;
-            if reference != Some(&source.origin().reference) {
-                return Err(ExecutionBindingError::SpanTarget);
-            }
         }
     }
     Ok(())

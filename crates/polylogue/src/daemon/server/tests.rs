@@ -1,5 +1,4 @@
 use super::*;
-use polylogue_store::Archive;
 
 /// The final answer of the next reply on a connection: its frames, of which
 /// the `answer` frame is last.
@@ -94,7 +93,8 @@ fn acknowledged_socket_write_survives_runtime_shutdown() {
     assert!(answer.value().is_some(), "{answer:?}");
     server.shutdown().unwrap();
     runtime.shutdown().unwrap();
-    let reads = polylogue_store::ReadPool::open(&Archive::at(&root)).unwrap();
+    let reads =
+        polylogue_store::ReadPool::observe(&polylogue_store::paths::HomePaths::of(&root)).unwrap();
     assert_eq!(
         reads
             .reader()
@@ -332,7 +332,9 @@ fn shutdown_cancels_reads_without_revoking_a_handed_over_write() {
         );
         server.shutdown().unwrap();
         runtime.shutdown().unwrap();
-        let pool = polylogue_store::ReadPool::open(&Archive::at(&root)).unwrap();
+        let pool =
+            polylogue_store::ReadPool::observe(&polylogue_store::paths::HomePaths::of(&root))
+                .unwrap();
         let reader = pool.reader().unwrap();
         assert_eq!(
             reader.setting_value("drive.client_id", "").unwrap(),
@@ -502,7 +504,7 @@ fn a_daemon_run_until_idle_exits_with_its_summary_and_reads_sources_only_when_as
     let root = dir.path().join("archive");
     let startup = crate::config::Startup::for_test(engine, &root);
     let inputs = || {
-        polylogue_store::ReadPool::open(&Archive::at(&root))
+        polylogue_store::ReadPool::observe(&polylogue_store::paths::HomePaths::of(&root))
             .unwrap()
             .reader()
             .unwrap()
@@ -519,6 +521,7 @@ fn a_daemon_run_until_idle_exits_with_its_summary_and_reads_sources_only_when_as
             lifetime: polylogue_engine::Lifetime::UntilIdle,
         },
     )
+    .result
     .unwrap()
     .expect("a run until idle reports what it did");
     assert!(sourceless.work.errors.is_empty(), "{sourceless:?}");
@@ -537,6 +540,7 @@ fn a_daemon_run_until_idle_exits_with_its_summary_and_reads_sources_only_when_as
             lifetime: polylogue_engine::Lifetime::UntilIdle,
         },
     )
+    .result
     .unwrap()
     .expect("a run until idle reports what it did");
     assert!(read.work.errors.is_empty(), "{read:?}");
@@ -1018,7 +1022,7 @@ fn shutdown_drains_the_socket_within_its_budget() {
     let (served, mut peer) = UnixStream::pair().unwrap();
     clients.open.locked().push((0, served));
     assert_eq!(
-        clients.drain(Duration::from_millis(100), Duration::from_millis(200)),
+        clients.drain(Instant::now() + Duration::from_millis(200)),
         1
     );
     // The hang-up reached the peer: it reads the end of the stream.
@@ -1035,10 +1039,7 @@ fn shutdown_drains_the_socket_within_its_budget() {
         closing.open.locked().clear();
         closing.closed.notify_all();
     });
-    assert_eq!(
-        clients.drain(Duration::from_secs(30), Duration::from_secs(30)),
-        0
-    );
+    assert_eq!(clients.drain(Instant::now() + Duration::from_secs(30)), 0);
     closer.join().unwrap();
 }
 
@@ -1172,7 +1173,7 @@ fn a_local_read_without_process_evidence_cannot_request_model_calls() {
         }),
     ] {
         let mut call = Call::new("rows", arguments);
-        call.caller = local_socket_read(&call.request(), Default::default()).unwrap();
+        call.caller = local_socket_read(&call.request, Default::default()).unwrap();
         let answer = call.answer(&d.daemon);
         assert!(answer.value().is_some(), "{answer:?}");
         assert!(provider.requests().is_empty(), "{:?}", provider.requests());
@@ -1254,4 +1255,111 @@ fn display_belongs_only_to_the_last_reply_on_its_connection() {
     assert!(answer_of(&mut other, &ping).value().is_some());
     assert_eq!(count(), 1);
     assert!(!page(&mut first).0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn handoff_keeps_the_admitted_socket_until_its_matching_display() {
+    use serde_json::json;
+    let mut d = crate::test_daemon::start("display during handoff");
+    d.stop_server().unwrap();
+    let mut server = Server::start(Arc::clone(&d.daemon)).unwrap();
+    let stopped = server.take_listener_stopped().unwrap();
+    let mut socket = crate::socket::connect(&d.daemon.address().socket).unwrap();
+    let read = request_line(
+        "rows",
+        json!({
+            "selection":"session:claude-code:s1", "steps":[{"verb":"read", "from":"seen"}]
+        }),
+        "handoff",
+    );
+    socket.write_all(read.as_bytes()).unwrap();
+    let (answer, id) = next_reply(&mut BufReader::new(&mut socket));
+    assert!(answer.value().is_some());
+    d.assert_reads_released();
+    let deadline = d.daemon.requests.refuse();
+    server.request_stop();
+    stopped.blocking_recv().unwrap();
+    assert_eq!(d.daemon.requests.running(), 1);
+    for reply in ["wrong".to_owned(), id.unwrap()] {
+        writeln!(socket, "{}", json!({"reply":reply, "displayed":"answer"})).unwrap();
+    }
+    server.shutdown().unwrap();
+    assert!(Instant::now() < deadline);
+    assert_eq!(d.daemon.requests.running(), 0);
+    d.restart();
+    let answer = crate::test_daemon::call(
+        &d.daemon,
+        "rows",
+        json!({"selection":"annotations where kind:seen"}),
+    );
+    assert_eq!(answer.value().unwrap()["reply"]["count"], 1);
+}
+
+fn isolated_startup(root: &std::path::Path) -> crate::config::Startup {
+    let mut engine = crate::test_daemon::engine_config(root.join("home"));
+    engine.tool_dirs.clear();
+    engine.workers = 1;
+    crate::config::Startup::for_test(engine, &root.join("archive"))
+}
+
+fn finite_run() -> DaemonRun {
+    DaemonRun {
+        captures: false,
+        prepared_index: None,
+        lifetime: polylogue_engine::Lifetime::UntilIdle,
+    }
+}
+
+#[test]
+fn a_contender_cannot_publish_and_the_successor_reads_the_owned_end() {
+    use crate::daemon::{
+        lifecycle::Progress,
+        phase::{self, Phase},
+    };
+    use crate::protocol::status::RunEnd;
+    let dir = tempfile::tempdir().unwrap();
+    let startup = isolated_startup(dir.path());
+    let progress = Progress::default();
+    let owner = RunOwner::acquire(&startup, false, &progress).unwrap();
+    let late = owner.progress.clone();
+    owner.progress.publish(Phase::Serving);
+    let path = phase::path(&startup.config.paths.socket(&startup.config.archive));
+    let serving = std::fs::read(&path).unwrap();
+    let loser = serve(&startup, finite_run());
+    assert_eq!(loser.exit, 1);
+    assert_eq!(std::fs::read(&path).unwrap(), serving);
+    assert!(RunOwner::acquire(&startup, false, &progress).is_err());
+    assert_eq!(owner.finish(Ok(None)).exit, 0);
+    let next = RunOwner::acquire(&startup, false, &progress).unwrap();
+    assert_eq!(next.previous, Some(RunEnd::Clean));
+    next.progress.publish(Phase::Serving);
+    late.publish(Phase::Stopping {
+        step: "late".into(),
+    });
+    assert_eq!(std::fs::read(&path).unwrap(), serving);
+}
+
+#[test]
+fn writer_start_failure_holds_the_next_start_before_any_opening_step() {
+    use polylogue_store::fault::{self, Action};
+    let dir = tempfile::tempdir().unwrap();
+    let startup = isolated_startup(dir.path());
+    fault::arm("write.archive_sync", "", Action::Fail, 0, 1);
+    let failed = serve(&startup, finite_run());
+    fault::clear();
+    assert_eq!(failed.exit, 74);
+    assert!(polylogue_store::storage_failure::recorded().is_some());
+    let path = crate::daemon::phase::path(&startup.config.paths.socket(&startup.config.archive));
+    let report = std::fs::read(&path).unwrap();
+    let refused = serve(&startup, finite_run());
+    assert_eq!(refused.exit, 74);
+    assert!(
+        refused
+            .result
+            .unwrap_err()
+            .to_string()
+            .contains("refusing to start until")
+    );
+    assert_eq!(std::fs::read(path).unwrap(), report);
 }

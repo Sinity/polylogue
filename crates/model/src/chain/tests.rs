@@ -2,6 +2,7 @@ use super::*;
 
 fn facts(stored: u64) -> ChainFacts {
     ChainFacts {
+        not_expanded: None,
         stored,
         parser: Some("v2".into()),
         finished: false,
@@ -162,6 +163,13 @@ fn an_origin_with_no_parser_reads_nothing() {
     assert_eq!(
         status(&ChainState::<()>::Unparsed, &no_parser),
         ChainStatus::NoParser
+    );
+    no_parser.not_expanded = Some("damaged container".into());
+    assert_eq!(
+        status(&ChainState::<()>::Unparsed, &no_parser),
+        ChainStatus::Refused {
+            reason: "damaged container".into()
+        }
     );
 }
 

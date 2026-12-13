@@ -64,7 +64,7 @@ impl Stored {
     fn read(&self, selection: InferArguments) -> Inference {
         observe(
             &ReadPool::open(&self.archive).unwrap(),
-            &IdleGate::default(),
+            &Requests::default(),
             selection,
         )
         .unwrap()
@@ -328,8 +328,9 @@ fn a_file_beside_a_row_dump_database_is_read_in_its_own_framing() {
 
 #[test]
 fn idle_inference_yields_at_stream_reads_and_cancellation_releases_its_lease() {
-    let gate = IdleGate::default();
-    let foreground = gate.foreground();
+    let gate = Requests::default();
+    let foreground = gate.enter().unwrap();
+    foreground.foreground(true);
     let cancellation = polylogue_store::cancellation::Cancellation::default();
     let limit = ReadLimit::without_deadline(cancellation.clone());
     std::thread::scope(|scope| {
@@ -393,7 +394,8 @@ fn idle_inference_yields_at_stream_reads_and_cancellation_releases_its_lease() {
         });
         assert_eq!(started.recv().unwrap(), [b'a']);
         stored.put("c", "claude-code", false, "/c.jsonl", 1, b"mnopqr");
-        let foreground = gate.foreground();
+        let foreground = gate.enter().unwrap();
+        foreground.foreground(true);
         next.send(()).unwrap();
         assert_eq!(
             finished.recv_timeout(Duration::from_millis(40)),

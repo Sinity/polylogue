@@ -24,7 +24,7 @@ fn unread(
 
 /// Before a snapshot is read, status says since when: the daemon's start,
 /// or a built index's install; once read, it answers from the snapshot with
-/// the time it was read. Whether the map of sessions by directory is loaded is `cache`'s
+/// the time it was read.
 /// (docs/operations.md#status).
 #[test]
 fn status_says_what_it_answers_from() {
@@ -75,7 +75,6 @@ fn status_says_what_it_answers_from() {
         missing,
         &["figures not read yet since the new index was installed"]
     );
-    assert!(value.cache.sessions_by_directory_loaded);
 
     let before = polylogue_model::Timestamp::from(d.clock.now());
     d.status_snapshot.refresh(d, &d.reads.reader().unwrap(), 0);
@@ -144,15 +143,15 @@ fn a_plain_status_wait_crosses_a_generation_change_without_old_figures() {
     let plain = ReadLimit::without_deadline(Default::default());
     let deep = ReadLimit::without_deadline(Default::default());
     let mut plain_wait = Call::new("status", json!({"wait":"1m"})).within(&plain);
-    plain_wait.deadline = command_surface::Deadline::None;
-    // The vector request must remain pending even if the scope worker
+    plain_wait.request.deadline = command_surface::Deadline::None;
+    // The vector request must remain pending even if the status worker
     // publishes a fresh snapshot before the index changes.
     let mut deep_wait = Call::new(
         "status",
         json!({"wait":"1m", "vectors":true, "after_changes":u64::MAX}),
     )
     .within(&deep);
-    deep_wait.deadline = command_surface::Deadline::None;
+    deep_wait.request.deadline = command_surface::Deadline::None;
 
     std::thread::scope(|scope| {
         let _stop_plain = CancelOnDrop::new(plain.cancellation.clone());
@@ -345,7 +344,7 @@ fn every_client_gets_the_headline_the_daemon_composed() {
     .unwrap();
     let socket = crate::test_answers::ok(answer);
     assert_eq!(socket["headline"], expected, "{socket}");
-    let archive = polylogue_store::Archive::at(&daemon.daemon.archive.root);
+    let archive = polylogue_store::paths::HomePaths::of(&daemon.daemon.archive.root);
     let mcp = crate::mcp::tests::structured_call_as(
         &archive,
         "status",
@@ -508,14 +507,8 @@ fn status_answers_within_its_default_deadline_while_a_pass_ingests_a_large_corpu
     };
     // Keep a real parsed-row write open while the requests run. The
     // published status can skip intermediate counts when commits coalesce.
-    struct ReleaseWrite;
-    impl Drop for ReleaseWrite {
-        fn drop(&mut self) {
-            fault::release();
-        }
-    }
     fault::clear();
-    let release_write = ReleaseWrite;
+    let release_write = fault::ReleaseOnDrop;
     fault::arm("write.index_commit", "", Action::Hold, 0, 1);
     std::fs::rename(&project, daemon.home.join(".claude/projects/-corpus")).unwrap();
     assert!(
@@ -780,7 +773,7 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
     let _server = crate::daemon::server::Server::start(std::sync::Arc::clone(d)).unwrap();
     let machine = "synthetic-walk";
     let mut wait = crate::test_daemon::Call::new("status", serde_json::json!({"wait":"60s"}));
-    wait.deadline = command_surface::Deadline::None;
+    wait.request.deadline = command_surface::Deadline::None;
     let before = crate::protocol::into_value(wait.answer(d)).unwrap();
     assert_eq!(before["caught_up"], true, "{before}");
     assert_eq!(before["sources"]["watching"], false);
@@ -814,7 +807,7 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
         "status",
         serde_json::json!({"wait":"60s", "after_changes":before["changes"]}),
     );
-    wait.deadline = command_surface::Deadline::None;
+    wait.request.deadline = command_surface::Deadline::None;
     let caught_up = crate::protocol::into_value(wait.answer(d)).unwrap();
     assert_eq!(caught_up["caught_up"], true, "{caught_up}");
     assert_eq!(
@@ -834,7 +827,7 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
     let request = |details| {
         crate::test_daemon::Call::new("status", serde_json::json!({"details":details})).answer(d)
     };
-    let mcp = crate::mcp::tests::call(&d.archive, "status", serde_json::Map::new()).unwrap();
+    let mcp = crate::mcp::tests::call(d.archive.paths(), "status", serde_json::Map::new()).unwrap();
     // On failure, the size of each part says what to shorten.
     let parts = || -> String {
         let value: serde_json::Value = serde_json::from_str(&mcp).unwrap_or_default();
@@ -902,14 +895,14 @@ fn unavailable_source_observation_leaves_a_settled_archive_readable() {
     let archive = root.path().join("archive");
     // A directory in place of the optional file makes its read fail even
     // under a privileged test user.
-    std::fs::create_dir_all(polylogue_store::Archive::at(&archive).paths().run_state()).unwrap();
+    std::fs::create_dir_all(polylogue_store::paths::HomePaths::of(&archive).run_state()).unwrap();
     let mut config = crate::test_daemon::engine_config(root.path().join("home"));
     config.captures = false;
     let runtime = crate::test_daemon::start_runtime(&archive, config).unwrap();
     let d = &runtime.daemon;
     let _server = crate::daemon::server::Server::start(std::sync::Arc::clone(d)).unwrap();
     let mut wait = crate::test_daemon::Call::new("status", serde_json::json!({"wait":"60s"}));
-    wait.deadline = command_surface::Deadline::None;
+    wait.request.deadline = command_surface::Deadline::None;
     let reply = wait.answer(d);
     let command_surface::Outcome::Degraded { value, missing } = reply.outcome else {
         panic!("expected an unavailable source observation: {reply:?}");
@@ -1063,7 +1056,7 @@ fn drive_revision_gaps_are_reported_without_degrading_caught_up_status() {
         .unwrap();
     });
     let mut request = crate::test_daemon::Call::new("status", serde_json::json!({"wait":"60s"}));
-    request.deadline = command_surface::Deadline::None;
+    request.request.deadline = command_surface::Deadline::None;
     let reply = request.answer(&daemon.daemon);
     assert_eq!(reply.exit_code(), 0, "{reply:?}");
     let value = reply.value().unwrap();

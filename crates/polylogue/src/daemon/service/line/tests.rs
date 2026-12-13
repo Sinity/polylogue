@@ -79,6 +79,52 @@ fn rows_listing_preserves_fields_and_pages() {
 }
 
 #[test]
+fn listing_navigation_retains_the_accepted_envelope_and_hit_positions() {
+    let d = two_sessions();
+    let mut original = command_surface::RunnableRequest::new(
+        "rows",
+        json!({
+            "selection":"sessions where prompt | sort by id", "fields":["title"], "page_size":1
+        }),
+        "navigation",
+    );
+    original.deadline = command_surface::Deadline::None;
+    original.budget_tokens = command_surface::TokenBudget::Unlimited;
+    let answer = Call::from_request(&original).answer(&d.daemon);
+    let crate::protocol::line::LineAnswer::Listing(listing) =
+        crate::cli::run_line::decoded(&answer).unwrap()
+    else {
+        panic!()
+    };
+    let navigation = listing.navigation().unwrap();
+    assert_eq!(navigation.first.request, original);
+    let mut toggle = original.clone();
+    toggle.arguments["why"] = json!(true);
+    assert_eq!(navigation.why.request, toggle);
+    let next = &navigation.next.as_ref().unwrap().request;
+    original.cursor = listing.next().map(str::to_owned);
+    assert_eq!(next, &original);
+    let second = Call::from_request(next).answer(&d.daemon);
+    let crate::protocol::line::LineAnswer::Listing(listing) =
+        crate::cli::run_line::decoded(&second).unwrap()
+    else {
+        panic!()
+    };
+    let back = &listing
+        .navigation()
+        .unwrap()
+        .previous
+        .as_ref()
+        .unwrap()
+        .request;
+    let first = crate::test_answers::ok(Call::from_request(back).answer(&d.daemon));
+    assert_eq!(
+        first["reply"]["references"],
+        json!(["session:claude-code:s1"])
+    );
+}
+
+#[test]
 fn malformed_line_shapes_are_refused_before_anything_resolves() {
     let d = two_sessions();
     for (rows, message) in [
@@ -860,6 +906,53 @@ fn empty_fixed_selection_streams_no_records_and_keeps_empty_outcome() {
 }
 
 #[test]
+fn fixed_empty_read_and_save_keep_the_accepted_question_after_name_withdrawal() {
+    let d = test_daemon::start("not part of the accepted population");
+    steps(
+        &d,
+        "define-empty",
+        json!({"selection":"sessions where 0 = 1","steps":[{"verb":"save","name":"empty-scope"}]}),
+    );
+    let arguments = json!({"selection":"query:empty-scope","steps":[
+        {"verb":"tag","name":"no-target"},
+        {"verb":"read"},
+        {"verb":"save","name":"kept-empty"},
+    ]});
+    let first = steps(&d, "accepted-empty", arguments.clone());
+    let kept = saved_result(&d, &first[2]);
+    assert_eq!(kept["rows"], json!([]));
+    let first_read = &first[1]["outcome"]["reply"]["reply"];
+    assert_eq!(first_read["snapshot"]["selection"]["kind"], "empty");
+    let original_revision = &first_read["document"]["header"]["kind"]["selected_revision"];
+    assert!(
+        original_revision
+            .as_str()
+            .unwrap()
+            .starts_with("annotation:")
+    );
+    steps(
+        &d,
+        "withdraw-empty",
+        json!({"selection":"annotations where kind:saved_query key:empty-scope","steps":[{"verb":"withdraw"}]}),
+    );
+    let repeated = steps(&d, "accepted-empty", arguments);
+    let read = &repeated[1]["outcome"]["reply"]["reply"];
+    assert_eq!(
+        read["snapshot"]["selection"],
+        first_read["snapshot"]["selection"]
+    );
+    assert_eq!(
+        read["document"]["header"]["kind"]["selected_revision"],
+        *original_revision
+    );
+    assert_eq!(saved_result(&d, &repeated[2])["rows"], json!([]));
+    assert_eq!(
+        repeated[2]["outcome"]["reply"]["reply"]["saved_rows"]["result"],
+        first[2]["outcome"]["reply"]["reply"]["saved_rows"]["result"]
+    );
+}
+
+#[test]
 fn streamed_read_keeps_the_fixed_query_order() {
     let d = two_sessions();
     let events = socket_events(
@@ -897,10 +990,22 @@ fn streamed_read_keeps_message_grain_in_a_fixed_reference_population() {
         &d,
         "message-population",
         json!({
-            "references":["message:claude-code:u2","message:claude-code:u1"],
-            "steps":[{"verb":"tag","name":"message-only"},{"verb":"read","delivery":"stream","view":"transcript"}]
+            "references":["message:claude-code:u2","message:claude-code:u1","message:claude-code:u2"],
+            "all":true,
+            "steps":[{"verb":"read","delivery":"stream","view":"transcript"}]
         }),
     );
+    let snapshot = &events.iter().find(|(event, _)| event == "begin").unwrap().1["snapshot"];
+    assert_eq!(snapshot["selection"]["kind"], "fixed");
+    assert_eq!(
+        snapshot["selection"]["references"],
+        json!([
+            "message:claude-code:u2",
+            "message:claude-code:u1",
+            "message:claude-code:u2"
+        ])
+    );
+    assert!(snapshot.get("execution").is_none());
     let mut messages = Vec::new();
     for (_, value) in events.iter().filter(|(event, _)| event == "record") {
         let record: polylogue_model::read::ReadRecord =
@@ -917,7 +1022,11 @@ fn streamed_read_keeps_message_grain_in_a_fixed_reference_population() {
     }
     assert_eq!(
         messages,
-        ["message:claude-code:u2", "message:claude-code:u1"]
+        [
+            "message:claude-code:u2",
+            "message:claude-code:u1",
+            "message:claude-code:u2"
+        ]
     );
 }
 
@@ -1025,20 +1134,19 @@ fn line_deadline_still_applies_after_resolution_journal_handoff() {
 
 #[test]
 fn ordered_read_stream_preserves_degraded_read_outcome() {
+    use polylogue_store::fault::{self, Action};
+
     let d = test_daemon::start("readable session beside an incomplete source");
-    let bytes = polylogue_testkit::claude_user("u-pending", "s-pending", "not parsed yet");
-    let mut batch = polylogue_store::fixture::writer::step(
-        "pending-completeness",
-        "claude-code",
-        "/home/op/pending.jsonl",
-        Default::default(),
-        0,
-        0,
-    );
-    batch.length = bytes.len() as u64;
-    batch.parse.clear();
-    let prepared = d.daemon.archive.prepare_bytes(bytes.as_bytes()).unwrap();
-    d.daemon.writer().store_bytes(prepared, batch).unwrap();
+    // Hold this one parse across both requests. A normal archive commit
+    // wakes the parser even when the source never changes again.
+    fault::arm("parse", "pending.jsonl", Action::Hold, 0, 1);
+    let release = fault::ReleaseOnDrop;
+    std::fs::write(
+        d.home.join(".claude/projects/-p/pending.jsonl"),
+        polylogue_testkit::claude_user("u-pending", "s-pending", "not parsed yet"),
+    )
+    .unwrap();
+    fault::wait_held();
     let missing = d
         .daemon
         .reads
@@ -1084,6 +1192,14 @@ fn ordered_read_stream_preserves_degraded_read_outcome() {
     for note in notes {
         assert!(streamed_notes.contains(&note), "{streamed_notes:?}");
     }
+    drop(release);
+    d.wait_for(|status| status["caught_up"] == true);
+    crate::test_answers::ok(line(
+        &d,
+        "finite-complete",
+        json!({"selection":"session:claude-code:s-pending", "steps":[{"verb":"read"}]}),
+    ));
+    fault::clear();
 }
 
 fn listing_value(d: &TestDaemon, selection: &str) -> Value {
@@ -1299,38 +1415,326 @@ fn kept_paged_measure_follows_every_page_with_its_original_population() {
 }
 
 #[test]
-fn requested_picker_population_retains_order_and_retry_after_prefix_changes_predicate() {
+fn picker_prefix_reconnects_to_the_original_occurrences_after_a_lost_reply() {
     let mut d = two_sessions();
     let request = json!({
         "selection":"sessions where NOT tag:prefix | sort by id",
-        "all":true,"return_selection":true,
-        "steps":[{"verb":"tag","name":"prefix"}]
+        "all":true,
+        "steps":[{"verb":"tag","name":"prefix"},{"verb":"pick"}]
     });
-    for restart in [false, true] {
-        if restart {
-            d.restart();
-        }
-        let answer = crate::test_answers::ok(line(&d, "accepted-picker-prefix", request.clone()));
-        let population = &answer["reply"]["resolved"]["population"]["value"];
-        assert_eq!(
-            population["references"],
-            json!(["session:claude-code:s1", "session:claude-code:s2"]),
-            "{answer}"
-        );
-        assert_eq!(population["rows"].as_array().unwrap().len(), 2, "{answer}");
-        assert_eq!(population["count"], 2, "{answer}");
-        assert_eq!(count(&d, "sessions where NOT tag:prefix"), 0);
-        assert_eq!(count(&d, "annotations where kind:tag"), 2);
-    }
-    let conflict = refusal(line(
+    let id = "accepted-picker-prefix";
+    let original = command_surface::RunnableRequest::new("rows", request.clone(), id);
+    let stopped = crate::client::call_streaming(
+        &d.daemon.address(),
+        &original,
+        Some(std::time::Duration::from_secs(10)),
+        |event| Ok(event.event == "steps"),
+    )
+    .unwrap();
+    assert!(stopped.is_none());
+    d.restart();
+    let events = socket_events(&d, id, request);
+    let rows = events
+        .iter()
+        .filter(|(event, _)| event == "candidate")
+        .map(|(_, row)| (row["ordinal"].clone(), row["reference"].clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        [
+            (json!(0), json!("session:claude-code:s1")),
+            (json!(1), json!("session:claude-code:s2"))
+        ],
+        "{events:?}"
+    );
+    assert_eq!(
+        events.last().unwrap().1["value"]["reply"]["resolved"]["count"],
+        2
+    );
+    assert_eq!(count(&d, "sessions where NOT tag:prefix"), 0);
+    assert_eq!(count(&d, "annotations where kind:tag"), 2);
+    let conflict = socket_events(
         &d,
-        "accepted-picker-prefix",
+        id,
         json!({
-            "selection":"sessions","all":true,"return_selection":true,
-            "steps":[{"verb":"tag","name":"prefix"}]
+            "selection":"sessions","all":true,
+            "steps":[{"verb":"tag","name":"prefix"},{"verb":"pick"}]
         }),
-    ));
-    assert_eq!(conflict.code.as_deref(), Some("conflict"));
+    );
+    assert_eq!(conflict.last().unwrap().1["error"]["code"], "conflict");
+}
+
+#[test]
+fn picker_suffix_checks_the_original_ordinal_before_any_effect() {
+    let d = two_sessions();
+    let events = socket_events(
+        &d,
+        "named-picker",
+        json!({
+            "references":["session:claude-code:s1","session:claude-code:s2","session:claude-code:s1"],
+            "steps":[{"verb":"tag","name":"prefix"},{"verb":"pick"}]
+        }),
+    );
+    let rows = events
+        .iter()
+        .filter(|(event, _)| event == "candidate")
+        .map(|(_, row)| row["reference"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        [
+            json!("session:claude-code:s1"),
+            json!("session:claude-code:s2"),
+            json!("session:claude-code:s1")
+        ],
+        "{events:?}"
+    );
+    let suffix = |index| {
+        json!({
+            "references":["session:claude-code:s1"],
+            "picked":{"line":"named-picker","ordinals":[index]},
+            "steps":[{"verb":"tag","name":"chosen"}]
+        })
+    };
+    let invalid = socket_events(&d, "wrong-occurrence", suffix(1));
+    assert_eq!(invalid.last().unwrap().1["error"]["code"], "conflict");
+    assert_eq!(count(&d, "sessions where tag:chosen"), 0);
+    for _ in 0..2 {
+        let selected = socket_events(&d, "second-a", suffix(2));
+        assert!(
+            selected.last().unwrap().1["error"].is_null(),
+            "{selected:?}"
+        );
+    }
+    assert_eq!(count(&d, "sessions where tag:chosen"), 1);
+}
+
+#[test]
+fn picker_effectful_suffix_recovers_hits_and_order_without_running_before_confirmation() {
+    let mut d = two_sessions();
+    let prefix = json!({
+        "selection":"sessions where prompt | sort by id",
+        "steps":[{"verb":"pick"},{"verb":"save"}]
+    });
+    let call = command_surface::RunnableRequest::new("rows", prefix.clone(), "pick-before-save");
+    let lost = crate::client::call_streaming(
+        &d.daemon.address(),
+        &call,
+        Some(std::time::Duration::from_secs(10)),
+        |event| Ok(event.event == "candidate"),
+    )
+    .unwrap();
+    assert!(lost.is_none());
+    d.restart();
+    let events = socket_events(&d, "pick-before-save", prefix);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|(event, _)| event == "candidate")
+            .count(),
+        2,
+        "{events:?}"
+    );
+    assert_eq!(count(&d, "results"), 0);
+    let suffix = json!({
+        "references":["session:claude-code:s2","session:claude-code:s1"],
+        "picked":{"line":"pick-before-save","ordinals":[1,0]},
+        "steps":[{"verb":"save"}]
+    });
+    for _ in 0..2 {
+        let events = socket_events(&d, "confirm-save", suffix.clone());
+        assert!(events.last().unwrap().1["error"].is_null(), "{events:?}");
+    }
+    assert_eq!(count(&d, "results"), 1);
+    let reader = d.daemon.reads.reader().unwrap();
+    let saved = reader.user_request("confirm-save-1").unwrap().unwrap();
+    let polylogue_model::user::UserWrite::Save(save) = saved.write else {
+        panic!()
+    };
+    let kept: Value = serde_json::from_str(&save.rows_json).unwrap();
+    assert_eq!(
+        kept["identities"],
+        json!([["claude-code:s2"], ["claude-code:s1"]])
+    );
+    assert_eq!(
+        kept["hits"],
+        json!({"0":"message:claude-code:u2","1":"message:claude-code:u1"})
+    );
+}
+
+#[test]
+fn picker_save_before_and_after_confirmation_keeps_only_the_chosen_matches() {
+    let d = two_sessions();
+    let original = socket_events(
+        &d,
+        "keep-both",
+        json!({
+            "selection":"sessions where exists messages(role:user)","all":true,
+            "steps":[{"verb":"save"},{"verb":"pick"},{"verb":"save"}]
+        }),
+    );
+    let target = "session:claude-code:s2";
+    let (_, occurrence) = original
+        .iter()
+        .find(|(event, row)| event == "candidate" && row["reference"] == target)
+        .unwrap_or_else(|| panic!("{original:?}"));
+    assert_eq!(count(&d, "result:keep-both-1.matches"), 2);
+    let events = socket_events(
+        &d,
+        "keep-one",
+        json!({
+            "references":[target],
+            "picked":{"line":"keep-both","ordinals":[occurrence["ordinal"]]},
+            "steps":[{"verb":"save"}]
+        }),
+    );
+    assert!(events.last().unwrap().1["error"].is_null(), "{events:?}");
+    let matches = listing_value(&d, "result:keep-one-1.matches");
+    assert_eq!(matches["count"], 1);
+    assert_eq!(matches["rows"][0]["parent"], target);
+    assert_eq!(matches["rows"][0]["step"], "message:claude-code:u2");
+}
+
+#[test]
+fn picker_read_prefix_preserves_distinct_positions_and_brief_checks_them() {
+    let d = two_sessions();
+    let a = "session:claude-code:s1";
+    let b = "session:claude-code:s2";
+    let events = socket_events(
+        &d,
+        "read-before-save",
+        json!({
+            "references":[a,b,a],
+            "steps":[{"verb":"read"},{"verb":"pick"},{"verb":"save"}]
+        }),
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|(event, _)| event == "candidate")
+            .count(),
+        3,
+        "{events:?}"
+    );
+    assert_eq!(count(&d, "results"), 0);
+    let choose = |index, verb| {
+        json!({
+            "references":[a],
+            "picked":{"line":"read-before-save","ordinals":[index]},
+            "steps":[{"verb":verb}]
+        })
+    };
+    let bad = socket_events(&d, "bad-brief", choose(1, "brief"));
+    assert_eq!(bad.last().unwrap().1["error"]["code"], "conflict");
+    let first = socket_events(&d, "choose-a", choose(2, "save"));
+    assert!(first.last().unwrap().1["error"].is_null(), "{first:?}");
+    let changed = socket_events(&d, "choose-a", choose(0, "save"));
+    assert_eq!(changed.last().unwrap().1["error"]["code"], "conflict");
+    assert_eq!(count(&d, "results"), 1);
+}
+
+#[test]
+fn picker_read_only_gather_creates_no_accepted_write() {
+    let d = two_sessions();
+    for (id, steps) in [
+        ("browse", json!([{"verb":"pick"}])),
+        ("read-browse", json!([{"verb":"read"},{"verb":"pick"}])),
+    ] {
+        let events = socket_events(&d, id, json!({"selection":"sessions","steps":steps}));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|(event, _)| event == "candidate")
+                .count(),
+            2,
+            "{events:?}"
+        );
+        assert!(
+            d.daemon
+                .reads
+                .reader()
+                .unwrap()
+                .user_request(id)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn picker_ordered_reference_listing_pages_in_both_directions() {
+    let d = two_sessions();
+    let a = "session:claude-code:s1";
+    let b = "session:claude-code:s2";
+    let page = |cursor: Option<&str>| {
+        let answer = Call::new(
+            "rows",
+            json!({"references":[b,a,b],"fields":["id"],"page_size":2}),
+        )
+        .cursor(cursor)
+        .answer(&d.daemon);
+        crate::test_answers::ok(crate::test_answers::listing(answer))
+    };
+    let first = page(None);
+    assert_eq!(first["count"], 3);
+    assert_eq!(first["references"], json!([b, a]));
+    assert_eq!(
+        first["rows"],
+        json!([{"id":"claude-code:s2"},{"id":"claude-code:s1"}])
+    );
+    let last = page(Some(first["next"].as_str().unwrap()));
+    assert_eq!(last["offset"], 2);
+    assert_eq!(last["references"], json!([b]));
+    assert!(last["next"].is_null());
+    let previous = page(Some(last["previous"].as_str().unwrap()));
+    assert_eq!(previous["rows"], first["rows"]);
+    let changed = Call::new(
+        "rows",
+        json!({"references":[b,a,a],"fields":["id"],"page_size":2}),
+    )
+    .cursor(first["next"].as_str())
+    .answer(&d.daemon);
+    assert!(changed.is_error());
+}
+
+#[test]
+fn picker_global_stream_supplies_native_targets_and_hits() {
+    let d = two_sessions();
+    let events = socket_events(
+        &d,
+        "rank-picker",
+        json!({
+            "selection":"sessions where prompt | sort by id", "page_size":1,
+            "steps":[{"verb":"pick"}]
+        }),
+    );
+    let candidates = events
+        .iter()
+        .filter(|(event, _)| event == "candidate")
+        .map(|(_, row)| row)
+        .collect::<Vec<_>>();
+    assert_eq!(candidates.len(), 2, "{events:?}");
+    assert_eq!(candidates[1]["reference"], "session:claude-code:s2");
+    assert_eq!(candidates[1]["ordinal"], 1);
+    assert_eq!(candidates[1]["hit"], "message:claude-code:u2");
+    let listing = line(
+        &d,
+        "rank-opening",
+        json!({"selection":"sessions where prompt | sort by id","page_size":1}),
+    );
+    let decoded = crate::cli::run_line::decoded(&listing).unwrap();
+    let crate::protocol::line::LineAnswer::Listing(page) = decoded else {
+        panic!()
+    };
+    let rows = page.into_rows().unwrap();
+    assert_eq!(
+        rows.hits["0"].to_string(),
+        candidates[0]["hit"].as_str().unwrap()
+    );
+    assert_eq!(
+        rows.navigation.unwrap().next.unwrap().request.cursor,
+        rows.next
+    );
 }
 
 #[test]
@@ -1607,4 +2011,43 @@ fn run_references_refuse_row_verbs_and_offer_the_recorded_run_reading() {
     assert_eq!(pending_read.code.as_deref(), Some("not_found"));
     assert_eq!(count(&d, "annotations"), 0);
     assert_eq!(count(&d, "results"), 0);
+}
+
+#[test]
+fn saved_occurrences_keep_repetitions_while_the_named_question_is_a_union() {
+    let d = two_sessions();
+    let request = json!({
+        "references":["session:claude-code:s2", "session:claude-code:s1", "session:claude-code:s2"],
+        "steps":[{"verb":"save","name":"ordered-input"}]
+    });
+    let reports = steps(&d, "save-ordered-input", request);
+    let kept = saved_result(&d, &reports[0]);
+    let ids = |answer: &Value| {
+        answer["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids(&kept),
+        ["claude-code:s2", "claude-code:s1", "claude-code:s2"]
+    );
+    assert_eq!(
+        ids(&listing_value(&d, "query:ordered-input | sort by id")),
+        ["claude-code:s1", "claude-code:s2"]
+    );
+    let result = reports[0]["outcome"]["reply"]["reply"]["saved_rows"]["result"]
+        .as_str()
+        .unwrap();
+    let refused = refusal(line(
+        &d,
+        "duplicates-need-all",
+        json!({
+            "selection":format!(r#"{result} | where id = "claude-code:s2""#),
+            "steps":[{"verb":"tag","name":"duplicate"}]
+        }),
+    ));
+    assert_eq!(refused.code.as_deref(), Some("needs_all"));
 }

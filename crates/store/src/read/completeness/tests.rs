@@ -1,21 +1,35 @@
 use super::*;
-use crate::fixture::writer::{WriterArchive, prose, step};
+use crate::fixture::writer::{SourceStep, WriterArchive, prose, seen, step};
 
 /// Stores `length` new bytes of `input` (origin `synthetic`) after its
 /// stored ones, without parsing them; the chain they are stored in.
 fn stored_bytes(stored: &WriterArchive, input: &str, from: u64, length: u64) -> i64 {
-    let mut raw = step(
+    stored
+        .store_step(SourceStep {
+            input,
+            format: "synthetic",
+            change: if from == 0 {
+                crate::Change::First
+            } else {
+                crate::Change::Appended { from }
+            },
+            observation: Some(seen("m", &format!("/p/{input}"), 1)),
+            bytes: &vec![b'r'; usize::try_from(length).unwrap()],
+            length: from + length,
+        })
+        .chain
+}
+
+fn append_unparsed(stored: &WriterArchive, input: &str, path: &str) -> crate::staging::StoredInput {
+    let from = stored.head(input).unwrap().stored;
+    stored.store_step(SourceStep {
         input,
-        "synthetic",
-        &format!("/p/{input}"),
-        Default::default(),
-        from,
-        length - 1,
-    );
-    raw.parse.clear();
-    let bytes = vec![b'r'; usize::try_from(length).unwrap()];
-    let body = stored.archive.prepare_bytes(&bytes[..]).unwrap();
-    stored.writer.store_bytes(body, raw).unwrap().chain
+        format: "claude-code",
+        change: crate::Change::Appended { from },
+        observation: Some(seen("m", path, 1)),
+        bytes: b"r\n",
+        length: from + 2,
+    })
 }
 
 /// Sends the parser's step `part` (at parser version v1) over the stored
@@ -104,17 +118,7 @@ fn derived_writes_count_checkpoints_across_counter_domains() {
 
     // Real new source bytes have no new parsed checkpoint. The old reader still
     // sees its own snapshot as complete; a fresh reader must see the lag.
-    let mut raw = step(
-        "input-current",
-        "claude-code",
-        "/p/current",
-        Default::default(),
-        stored.offset(),
-        1,
-    );
-    raw.parse.clear();
-    let body = stored.archive.prepare_bytes(&b"r\n"[..]).unwrap();
-    let appended = stored.writer.store_bytes(body, raw).unwrap();
+    let appended = append_unparsed(&stored, "input-current", "/p/current");
     assert!(pinned.missing(&contracts).unwrap().is_empty());
     drop(pinned);
     let fresh = pool.reader().unwrap();
@@ -352,41 +356,24 @@ type Walked = BTreeMap<(String, FileState), u64>;
 
 /// Stores bytes of an export member that the import reads as `format`.
 fn import(stored: &WriterArchive, body: &[u8], format: &str) -> crate::staging::StoredInput {
-    let prepared = stored.archive.prepare_bytes(body).unwrap();
-    let path = format!("/synthetic/{format}.json");
-    let batch = crate::writer::Batch {
-        input: crate::writer::InputKey {
-            id: prepared.hash().to_string(),
-            format: "export-file".into(),
-            route: polylogue_model::Route::Export,
-        },
+    let mut observation = seen("synthetic-machine", &format!("/synthetic/{format}.json"), 1);
+    observation.host = "synthetic-host".into();
+    observation.import = Some(crate::ImportMember {
+        not_expanded: None,
+        version: 1,
+        import_id: format!("import-{format}"),
+        member: format!("{format}.json"),
+        format: Some(format.into()),
+        authorship: None,
+    });
+    stored.store_step(SourceStep {
+        input: &polylogue_model::BlobHash::of(body).to_string(),
+        format: "export-file",
         change: crate::Change::First,
-        observation: Some(crate::Observation {
-            machine: "synthetic-machine".into(),
-            host: "synthetic-host".into(),
-            path: path.clone(),
-            path_bytes: path.into_bytes(),
-            facts: None,
-            seen_at_ms: 1,
-            container: None,
-            database: None,
-            import: Some(crate::ImportMember {
-                version: 1,
-                import_id: format!("import-{format}"),
-                member: format!("{format}.json"),
-                format: Some(format.into()),
-                authorship: None,
-            }),
-        }),
-        continues: false,
-        new_blob: None,
-        blobs: vec![],
-        length: prepared.len(),
-        parse: vec![],
-        capture_read: None,
-        release: Default::default(),
-    };
-    stored.writer.store_bytes(prepared, batch).unwrap()
+        observation: Some(observation),
+        bytes: body,
+        length: body.len() as u64,
+    })
 }
 
 #[test]
@@ -431,31 +418,18 @@ fn caught_up_equals_a_full_walk() {
     agree("parsed append");
 
     // Appended bytes stored without their parse: the chain is behind.
-    let mut raw = step(
-        "input-a",
-        "claude-code",
-        "/p/a",
-        Default::default(),
-        stored.offset(),
-        1,
-    );
-    raw.parse.clear();
-    let body = stored.archive.prepare_bytes(&b"r\n"[..]).unwrap();
-    let appended = stored.writer.store_bytes(body, raw).unwrap();
+    let appended = append_unparsed(&stored, "input-a", "/p/a");
     agree("unparsed append");
 
     // Bytes of an origin that has no parser, and an import read as another format.
-    let mut unparsed = step(
-        "raw-input",
-        "unparsed-provider",
-        "/p/raw",
-        Default::default(),
-        0,
-        3,
-    );
-    unparsed.parse.clear();
-    let body = stored.archive.prepare_bytes(&b"rrr\n"[..]).unwrap();
-    stored.writer.store_bytes(body, unparsed).unwrap();
+    stored.store_step(SourceStep {
+        input: "raw-input",
+        format: "unparsed-provider",
+        change: crate::Change::First,
+        observation: Some(seen("m", "/p/raw", 1)),
+        bytes: b"rrr\n",
+        length: 4,
+    });
     let export = import(&stored, b"synthetic export member", "chatgpt-export");
     agree("raw-only store and import");
 
@@ -547,20 +521,18 @@ fn refreshing_changed_inputs_has_bounded_work_at_both_archive_sizes() {
         assert_eq!(expected.chains.values().sum::<u64>(), sessions as u64);
         drop(reader);
 
-        let mut capture = step(
-            "captured",
-            "claude-code",
-            "/p/new",
-            Default::default(),
-            0,
-            1,
-        );
-        capture.parse.clear();
-        let bytes = stored.archive.prepare_bytes(&b"a\n"[..]).unwrap();
-        stored.writer.store_bytes(bytes, capture).unwrap();
+        stored.store_step(SourceStep {
+            input: "captured",
+            format: "claude-code",
+            change: crate::Change::First,
+            observation: Some(seen("m", "/p/new", 1)),
+            bytes: b"a\n",
+            length: 2,
+        });
+        let head = stored.head("input-s0").unwrap();
         for version in ["synthetic=2", "synthetic=3"] {
             let mut patch = step("input-s0", "claude-code", "/p/s0", Default::default(), 0, 1);
-            patch.change = crate::Change::Reparse { chain: 1 };
+            patch.change = crate::Change::Reparse { chain: head.chain };
             patch.observation = None;
             patch.parse[0].parse_version = version.into();
             stored.writer.send(patch).unwrap();

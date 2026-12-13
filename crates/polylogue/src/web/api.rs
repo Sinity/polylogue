@@ -16,7 +16,7 @@ use axum::Router;
 use axum::extract::{Extension, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response as HttpResponse};
-use command_surface::{Answer, Failure, FailureKind};
+use command_surface::{Answer, Failure, FailureKind, RunnableRequest};
 use serde_json::Value;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -136,8 +136,25 @@ pub(super) fn get_request(
     c: &Command,
     pairs: &[(String, String)],
 ) -> Result<command_surface::RunnableRequest, Failure> {
-    let request = query_request(c, pairs)
-        .map_err(|message| Failure::new(FailureKind::BadRequest, message))?;
+    let request = query_request(c, pairs, None)?;
+    read_request(c, request)
+}
+
+/// A stable route supplies exactly one selection and one read verb. It can
+/// carry request options and read arguments, never another line or envelope.
+pub(super) fn object_request(
+    target: String,
+    pairs: &[(String, String)],
+) -> Result<RunnableRequest, Failure> {
+    let row = super::line_row();
+    let request = query_request(row, pairs, Some(target))?;
+    read_request(row, request)
+}
+
+pub(super) fn read_request(
+    c: &Command,
+    request: RunnableRequest,
+) -> Result<RunnableRequest, Failure> {
     if request.operation != c.name {
         return Err(Failure::new(
             FailureKind::BadRequest,
@@ -152,7 +169,13 @@ pub(super) fn get_request(
     .map_err(|failure| failure.error)?;
     let reads = crate::commands::declarations().request_access(&request)
         == Some(command_surface::Access::Read);
-    if !reads || policy.changes_archive {
+    // A canonical envelope and flat query fields have the same GET boundary.
+    let read_steps = request.arguments["steps"].as_array().is_none_or(|steps| {
+        steps
+            .iter()
+            .all(|step| matches!(step["verb"].as_str(), Some("read" | "brief")))
+    });
+    if !reads || !read_steps || policy.changes_archive {
         return Err(Failure::new(
             FailureKind::BadRequest,
             format!("use POST /api/v1{}", c.http_path()),
@@ -167,39 +190,33 @@ pub(super) fn get_request(
 fn query_request(
     c: &Command,
     pairs: &[(String, String)],
-) -> Result<command_surface::RunnableRequest, String> {
+    target: Option<String>,
+) -> Result<RunnableRequest, Failure> {
     let declarations = crate::commands::declarations();
     let id = polylogue_store::user_writes::new_request_id();
-    let verbs: Vec<_> = pairs
-        .iter()
-        .filter(|(name, _)| name == "steps")
-        .map(|(_, value)| value.as_str())
-        .collect();
-    let Some(steps) = declarations
+    let bad = |message| Failure::new(FailureKind::BadRequest, message);
+    let mut verbs = pairs.iter().filter(|(name, _)| name == "steps");
+    let verb = match (target.as_ref(), verbs.next()) {
+        (Some(_), None) => "read",
+        (None, Some((_, verb))) if verbs.next().is_none() => verb.as_str(),
+        (None, None) => return declarations.parse_http_query(c.name, pairs, id),
+        (None, Some(_)) => {
+            return Err(bad(format!(
+                "a GET carries one step; use POST /api/v1{} for several",
+                c.http_path()
+            )));
+        }
+        (Some(_), Some(_)) => return Err(bad("the route already supplies the read step".into())),
+    };
+    let steps = declarations
         .steps(c.name, "steps")
-        .filter(|_| !verbs.is_empty())
-    else {
-        return declarations
-            .parse_http_query(c.name, pairs, id)
-            .map_err(|failure| failure.message);
-    };
-    let [verb] = verbs.as_slice() else {
-        return Err(format!(
-            "a GET carries one step; use POST /api/v1{} for several",
-            c.http_path()
-        ));
-    };
-    if !steps
-        .verbs()
-        .iter()
-        .any(|declared| declared.verb() == *verb)
-        || step_query_declarations(c).spec_named(verb).is_none()
-    {
-        return Err(format!(
-            "a GET carries only the read and brief steps, not {verb}; use POST /api/v1{}",
-            c.http_path()
-        ));
-    }
+        .filter(|_| matches!(verb, "read" | "brief"))
+        .ok_or_else(|| {
+            bad(format!(
+                "a GET carries only the read and brief steps, not {verb}; use POST /api/v1{}",
+                c.http_path()
+            ))
+        })?;
     let fields = declarations.spec_named(c.name).expect("declared row");
     let mut line_pairs = Vec::new();
     let mut step_pairs = Vec::new();
@@ -207,10 +224,19 @@ fn query_request(
         if name == "steps" {
             continue;
         }
+        if matches!(name.as_str(), "operation" | "arguments")
+            || target.is_some()
+                && (fields.argument(name).is_some()
+                    || matches!(name.as_str(), "target" | "fixed_run"))
+        {
+            return Err(bad(format!(
+                "the route already supplies the operation and step; unexpected {name}"
+            )));
+        }
         if fields.argument(name).is_some()
             || matches!(
                 name.as_str(),
-                "request_id" | "deadline" | "budget_tokens" | "fresh" | "operation" | "arguments"
+                "request_id" | "deadline" | "budget_tokens" | "fresh"
             )
         {
             line_pairs.push((name.clone(), value.clone()));
@@ -218,69 +244,20 @@ fn query_request(
             step_pairs.push((name.clone(), value.clone()));
         }
     }
-    let step = step_query_declarations(c)
-        .parse_http_query(verb, &step_pairs, "http-step")
-        .map_err(|failure| failure.message)?;
-    let cursor = step.cursor;
-    let mut step = step.arguments;
-    let object = step
-        .as_object_mut()
-        .ok_or("step arguments must be an object")?;
-    if let Some(cursor) = cursor {
-        object.insert("cursor".into(), cursor.into());
+    let step = steps.parse_http_step(verb, &step_pairs)?;
+    let mut request = declarations.parse_http_query(c.name, &line_pairs, id)?;
+    if let Some(target) = target {
+        request.arguments["selection"] = target.into();
     }
-    object.insert("verb".into(), (*verb).into());
-    let mut request = declarations
-        .parse_http_query(c.name, &line_pairs, id)
-        .map_err(|failure| failure.message)?;
-    request
-        .arguments
-        .as_object_mut()
-        .ok_or("arguments must be an object")?
-        .insert("steps".into(), serde_json::json!([step]));
+    request.arguments["steps"] = Value::Array(vec![step]);
     Ok(request)
-}
-
-/// Declarations that decode one step's query values: the read-only steps a
-/// GET may carry.
-fn step_query_declarations(row: &Command) -> &'static command_surface::OperationDeclarations {
-    static STEPS: std::sync::OnceLock<std::sync::Arc<command_surface::OperationDeclarations>> =
-        std::sync::OnceLock::new();
-    STEPS.get_or_init(|| {
-        fn declare<A: command_surface::JsonSchema>(
-            builder: &mut command_surface::DeclarationsBuilder,
-            row: &Command,
-            name: &'static str,
-        ) {
-            let step = Command { name, ..*row };
-            let mut spec = crate::commands::specification::<A>(&step);
-            spec.kind = command_surface::OperationKind::Request { tool: None };
-            // These declarations only decode HTTP query values; step fields
-            // do not consume the command line's budget or cursor options.
-            for argument in &mut spec.arguments {
-                if matches!(argument.name.as_str(), "budget" | "cursor") {
-                    argument.form = command_surface::ArgumentForm::Positional;
-                }
-            }
-            builder
-                .declare::<A, serde_json::Value>(spec, crate::cli::print::json::<serde_json::Value>)
-                .expect("read step query declaration");
-        }
-        let mut builder = command_surface::OperationDeclarations::builder(
-            crate::commands::PRODUCT,
-            crate::commands::deadlines(),
-        );
-        declare::<crate::protocol::steps::ReadStep>(&mut builder, row, "read");
-        declare::<crate::protocol::steps::BriefStep>(&mut builder, row, "brief");
-        builder.finish()
-    })
 }
 
 /// One piece of a reply on its way from the blocking task to the response.
 enum ReplyPiece {
     Bytes(Vec<u8>),
-    /// A reply with no events, and the failure its reply carries inside it.
-    Answer(Box<Answer<Value>>, Option<StatusCode>),
+    /// A reply with no events.
+    Answer(Box<Answer<Value>>),
 }
 
 /// The response side of a reply as a [`Sink`].
@@ -317,22 +294,15 @@ impl Output for Reply {
         self.spill.as_mut().ok_or_else(gone)?.write(frames)
     }
 
-    fn answer(
-        &mut self,
-        answer: Answer<Value>,
-        inside: Option<command_surface::FailureKind>,
-    ) -> std::io::Result<()> {
+    fn answer(&mut self, answer: Answer<Value>) -> std::io::Result<()> {
         let mut spill = self.spill.take().ok_or_else(gone)?;
         if self.streaming {
             spill.write(&answer_frame(&answer)?)?;
             spill.finish().map(drop)
         } else {
             let Channel(sender) = spill.finish()?;
-            let step_status = inside
-                .and_then(FailureKind::http_status)
-                .and_then(|status| StatusCode::from_u16(status).ok());
             sender
-                .blocking_send(ReplyPiece::Answer(Box::new(answer), step_status))
+                .blocking_send(ReplyPiece::Answer(Box::new(answer)))
                 .map_err(|_| gone())
         }
     }
@@ -340,7 +310,7 @@ impl Output for Reply {
 
 /// A complete answer or the stream already in progress.
 pub(super) enum HttpReply {
-    Answer(Box<Answer<Value>>, Option<StatusCode>),
+    Answer(Box<Answer<Value>>),
     Stream(HttpResponse),
 }
 
@@ -363,10 +333,10 @@ pub(super) async fn execute(
         crate::daemon::handler::answer(&daemon, &request, &caller, &mut reply);
     });
     match pieces.recv().await {
-        Some(ReplyPiece::Answer(answer, step_status)) => {
+        Some(ReplyPiece::Answer(answer)) => {
             let mut cancel = cancel;
             cancel.disarm();
-            HttpReply::Answer(answer, step_status)
+            HttpReply::Answer(answer)
         }
         Some(ReplyPiece::Bytes(first)) => HttpReply::Stream(
             (
@@ -383,12 +353,9 @@ pub(super) async fn execute(
             )
                 .into_response(),
         ),
-        None => HttpReply::Answer(
-            Box::new(
-                crate::daemon::Failure::internal("the request ended without an answer").answer(),
-            ),
-            None,
-        ),
+        None => HttpReply::Answer(Box::new(
+            crate::daemon::Failure::internal("the request ended without an answer").answer(),
+        )),
     }
 }
 
@@ -398,14 +365,9 @@ pub(super) async fn respond(
     caller: crate::operation::Caller,
 ) -> HttpResponse {
     match execute(web, request, caller).await {
-        HttpReply::Answer(answer, step_status) => {
+        HttpReply::Answer(answer) => {
             let (status, bytes) = super::prepare_json_answer(web, *answer);
-            (
-                step_status.unwrap_or(status),
-                [(header::CONTENT_TYPE, "application/json")],
-                bytes,
-            )
-                .into_response()
+            (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response()
         }
         HttpReply::Stream(response) => response,
     }

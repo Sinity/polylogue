@@ -39,7 +39,7 @@ pub(crate) use policy::{Kind, Rank};
 use polylogue_store::writer::WriterSender;
 use polylogue_store::{Archive, InFlight};
 pub(crate) use shell::{Cut, Reply, Work};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 /// What every task of one engine reads from.
 pub(crate) struct Context {
@@ -49,20 +49,8 @@ pub(crate) struct Context {
     /// the range until it fits.
     pub chunk: u64,
     pub read_memory: u64,
-    /// The writer of the index that serves now. A capture takes it at
-    /// each part and holds none between parts, so one under way when a
-    /// new index comes to serve goes on through that index.
-    pub serving: RwLock<WriterSender>,
-}
-
-impl Context {
-    /// The writer of the index that serves now.
-    pub(crate) fn writer(&self) -> WriterSender {
-        self.serving
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
+    /// Originals have one owner for the lifetime of the archive.
+    pub originals: polylogue_store::archive::writer::ArchiveSender,
 }
 
 /// The pool's threads and queue, as tasks see it.
@@ -177,11 +165,6 @@ impl Pool {
         self.workers
     }
 
-    /// What every task reads from.
-    pub(crate) fn context(&self) -> &Context {
-        self.shared.context()
-    }
-
     /// The pool as tasks see it, for a test that runs a task itself.
     #[cfg(test)]
     pub(crate) fn shared(&self) -> &Arc<Shared> {
@@ -264,10 +247,7 @@ impl Pool {
         });
     }
 
-    /// Whether nothing runs, waits or is held: no part is coming to the
-    /// writers, and the loop tells them so once, as the pool becomes idle.
-    /// A task that waits for room is not such a case: the writers make
-    /// room as they write what they hold, which ends no batch.
+    #[cfg(all(test, feature = "faults"))]
     pub(crate) fn idle(&self) -> bool {
         self.shared.idle()
     }

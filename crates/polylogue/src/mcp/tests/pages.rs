@@ -235,7 +235,7 @@ fn a_child_from_a_later_ordinal_cannot_authorize_a_fresh_parent() {
     ]});
     let submit = |pages: &Pages| {
         call_with_limit(
-            &pages.daemon.daemon.archive,
+            pages.daemon.daemon.archive.paths(),
             Tool::Write.name(),
             args(json!({"request_id":"multi","arguments":arguments})),
             None,
@@ -365,7 +365,7 @@ impl Pages {
 
     fn call(&self, tool: Tool, request: &str, selection: &str, step: Value) -> (String, Value) {
         let (text, answer, failed) = call_with_limit(
-            &self.daemon.daemon.archive,
+            self.daemon.daemon.archive.paths(),
             tool.name(),
             args(json!({
                 "request_id": request,
@@ -396,7 +396,7 @@ impl Pages {
 
     fn refused(&self, request: &str, selection: &str, step: Value) -> command_surface::Failure {
         let (_, answer, failed) = call_with_limit(
-            &self.daemon.daemon.archive,
+            self.daemon.daemon.archive.paths(),
             Tool::Write.name(),
             args(json!({
                 "request_id": request,
@@ -421,7 +421,7 @@ impl Pages {
 
     fn rows(&self, request: &str, query: &str) -> Vec<Value> {
         let (text, answer, failed) = call_with_limit(
-            &self.daemon.daemon.archive,
+            self.daemon.daemon.archive.paths(),
             Tool::Read.name(),
             args(json!({"request_id": request, "arguments": {"selection": query}})),
             None,
@@ -1015,64 +1015,77 @@ fn wanted_pages_sections_and_refusals() {
     );
 }
 
-/// Two requests make one new page at once: the second was prepared when no
-/// page had the name, so it carries a page record with the defaults and a
-/// slot on the page it believes it makes. Written after the first, it
-/// places on the page that exists and leaves that page's record alone.
+/// Two requests saw an absent name. The first commits a customized
+/// header after the other line selected its row but before its append.
 #[test]
 fn two_requests_making_one_page_place_on_the_page_that_exists() {
-    use polylogue_model::annotation::values::{Brief, Layout, Page, Slot, SlotMode};
-    use polylogue_model::page::{OrderKey, SlotBody, page_statement, slot_statement, write_id};
+    use polylogue_model::authored::LineStep;
+    use polylogue_model::page::{Append, Destination, Display, Items};
+    use polylogue_model::user::{StepWrite, UserWrite};
     let pages = Pages::start();
-    pages.write(
-        "first",
-        "page:foo",
-        json!({"verb": "note", "text": "Set by the first writer", "as": "page", "layout": "board", "brief": "full"}),
-    );
-    // What the placing verb submits when its reader finds no page `foo`.
-    let made = write_id("second", 1, 2);
-    let request = polylogue_model::user::UserWrite::Assert {
-        annotations: vec![
-            page_statement(
-                "foo",
-                &Page {
-                    title: "foo".into(),
-                    layout: Layout::Linear,
-                    template: None,
-                    params: None,
-                    brief: Brief::Contents,
-                },
-            ),
-            slot_statement(
-                &made,
-                Slot {
-                    parent: None,
-                    position: OrderKey::parse("V").unwrap(),
-                    mode: SlotMode::Current,
-                    form: None,
-                    heading: None,
-                    query: None,
-                    caption: None,
-                    x: None,
-                    y: None,
-                    w: None,
-                    h: None,
-                },
-                SlotBody::for_reference(&polylogue_model::Reference::parse(MESSAGE).unwrap()),
-            ),
-        ],
-    };
     let daemon = &pages.daemon.daemon;
     let invocation = daemon.invocation(&polylogue_model::authorship::Authorship {
         author: polylogue_model::Author::Operator,
         via: polylogue_model::authorship::Channel::Cli,
     });
+    let step = LineStep {
+        line: "second".into(),
+        ordinal: 1,
+    };
+    let target = polylogue_model::Reference::parse(MESSAGE).unwrap();
     crate::test_answers::ok(crate::daemon::service::write(
         daemon,
         &invocation,
-        "second".into(),
-        request,
+        step.line.clone(),
+        UserWrite::ResolveLine {
+            request: json!({"operation":"rows", "arguments":{"selection":MESSAGE,
+                "steps":[{"verb":"save","name":"page:foo"}]}}),
+            resolved: Some(vec![target.clone()]),
+            retained: None,
+        },
     ));
+    let append = || polylogue_store::writer::CheckedRequest {
+        request: invocation.request(
+            step.request_id(),
+            StepWrite::Append(Append {
+                destination: Destination::Ensure("foo".into()),
+                section: None,
+                items: Items::Rows(vec![(target.clone(), None)], Display::default()),
+            }),
+        ),
+        scope: None,
+        preparation: None,
+        parent: None,
+    };
+    let pending = append();
+    pages.write(
+        "first",
+        "page:foo",
+        json!({"verb": "note", "text": "Set by the first writer", "as": "page", "layout": "board", "brief": "full"}),
+    );
+    let writer = daemon.writer();
+    let accepted = writer
+        .archive()
+        .submit_step(pending, step.clone())
+        .unwrap()
+        .outcome;
+    assert!(!accepted.outcome.repeat);
+    let retry = writer
+        .archive()
+        .submit_step(append(), step.clone())
+        .unwrap()
+        .outcome;
+    assert!(retry.outcome.repeat);
+    assert_eq!(accepted.written, retry.written);
+    assert_eq!(
+        accepted.written,
+        [polylogue_model::Reference::parse("annotation:second-1.2@second-1.2").unwrap()]
+    );
+    let receipts = recorded(&pages);
+    let child = &receipts["second-1"];
+    assert_eq!(child.request.authorship, invocation.authorship);
+    assert_eq!(child.effect.annotations.len(), 1);
+    assert_eq!(child.effect.annotations[0].id, "second-1.2");
 
     // One page has the name, and it says what its writer said.
     let listed = pages.rows("pages", "pages | fields name,title,layout,brief,slots,root");
@@ -1094,14 +1107,16 @@ fn two_requests_making_one_page_place_on_the_page_that_exists() {
     assert_eq!(shown(&document), [format!("excerpt {MESSAGE}")]);
     assert_eq!(
         document["items"][0]["kind"]["slot"]["slot"],
-        "annotation:second.2"
+        "annotation:second-1.2"
     );
     assert_eq!(
         pages.rows(
             "placed",
             "links where role:slot_of | fields record,target,page"
         ),
-        [json!({"record": "annotation:second.2@second.2", "target": "page:foo", "page": "foo"})]
+        [
+            json!({"record": "annotation:second-1.2@second-1.2", "target": "page:foo", "page": "foo"})
+        ]
     );
     assert_eq!(
         pages.rows("stored", "annotations where kind:slot | fields about"),
@@ -1211,12 +1226,12 @@ fn a_page_with_rows_in_an_unread_shape_still_reads() {
         INSERT INTO annotation(id,root,kind,value,author,via,machine,commit_number)
           VALUES('old-slot','old-slot','slot','{"section":"Evidence","position":0.5,"mode":"follow"}','operator','cli','synthetic',1);
         INSERT INTO annotation_link(annotation,role,ref) VALUES('old-slot','slot_of','page:page-1');
-        INSERT INTO annotation_current(id,root,state) VALUES('old-slot','old-slot','current');
+        INSERT INTO revision_standing(kind,id,root,state) VALUES('annotation','old-slot','old-slot','current');
         INSERT INTO annotation(id,root,kind,key,value,author,via,machine,commit_number)
           VALUES('old-page','page-1','page','flaky-ci','{"title":"An earlier shape","layout":"wiki"}','operator','cli','synthetic',1);
         INSERT INTO annotation_link(annotation,role,ref) VALUES('old-page','revises','annotation:page-1@page-1');
-        UPDATE annotation_current SET state='superseded' WHERE id='page-1';
-        INSERT INTO annotation_current(id,root,state) VALUES('old-page','page-1','current');
+        UPDATE revision_standing SET state='superseded' WHERE kind='annotation' AND id='page-1';
+        INSERT INTO revision_standing(kind,id,root,state) VALUES('annotation','old-page','page-1','current');
         COMMIT;"#,
     )
     .unwrap();

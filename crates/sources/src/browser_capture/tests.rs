@@ -534,3 +534,94 @@ fn grok_capture_keeps_fork_parent_edges() {
         ]
     );
 }
+
+#[test]
+fn slot_witnesses_distinguish_equal_sources_and_ignore_inserted_text_blocks() {
+    let mut raw = chatgpt_payload();
+    let parts = &mut raw["mapping"]["n1"]["message"]["content"]["parts"];
+    let image = parts[0].clone();
+    *parts = json!(["caption", image, image]);
+    let bytes = capture(
+        raw,
+        json!({"provider":"chatgpt","provider_session_id":"c1"}),
+    );
+    let mut value: Json = serde_json::from_slice(&bytes).unwrap();
+    value["capture_id"] = json!(
+        "extension-01800000-0000-7000-8000-000000000000:01800000-0000-7000-8000-000000000001"
+    );
+    value["schema_version"] = json!(2);
+    value["provenance"]["scope"] = json!("example");
+    let bytes = serde_json::to_vec(&value).unwrap();
+    let listed = files(&bytes).unwrap();
+    assert_eq!(listed["scope"], "example");
+    let header = polylogue_model::capture_log::Header::of(&bytes).encode();
+    let magic = polylogue_model::capture_log::MAGIC;
+    let framed = [magic, &header, &bytes].concat();
+    let (mut step, _) = open(Path::new("chatgpt/c1.json"))
+        .unwrap()
+        .step(None, &framed, 0)
+        .unwrap();
+    let event = &step
+        .output
+        .events
+        .iter()
+        .find(|e| e.event.kind == "browser_capture")
+        .unwrap()
+        .event;
+    assert_eq!(event.data["observation_id"], value["capture_id"]);
+    assert!(!step.counts.unread_fields.contains_key("capture.capture_id"));
+    assert_eq!(event.data["digest"], blake3::hash(&bytes).to_hex().as_str());
+    assert_eq!(
+        event.range,
+        Some(((magic.len() + header.len()) as u64, framed.len() as u64))
+    );
+    for i in 0..2 {
+        let slot = &listed["files"][i]["slot"];
+        assert_eq!(
+            slot["field"],
+            format!(
+                "/raw_provider_payload/mapping/n1/message/content/parts/{}",
+                i + 1
+            )
+        );
+        assert_eq!(event.data["slots"][i]["slot"], *slot);
+        assert_eq!(event.data["slots"][i]["block"], i + 1);
+    }
+    step.output.messages[0].message.blocks.insert(
+        0,
+        Block::Text {
+            text: "new interpretation".into(),
+        },
+    );
+    let changed = super::files::manifest(&value, &step.output.messages);
+    for i in 0..2 {
+        assert_eq!(changed[i]["block"], i + 2);
+        assert_eq!(changed[i]["slot"], listed["files"][i]["slot"]);
+    }
+}
+
+#[test]
+fn version_two_cannot_apply_legacy_attachment_bytes() {
+    let mut value: Json = serde_json::from_slice(&capture(
+        chatgpt_payload(),
+        json!({"provider":"chatgpt","provider_session_id":"c1",
+               "attachments":[{"provider_attachment_id":"file-Pic","message_provider_id":"m1",
+                               "content_base64":"aGVsbG8="}]}),
+    ))
+    .unwrap();
+    value["schema_version"] = json!(2);
+    let step = run_document(&Capture, &serde_json::to_vec(&value).unwrap()).unwrap();
+    assert_eq!(step.counts.unreadable["capture: no observation ID"], 1);
+    assert!(step.output.events.is_empty());
+    assert!(step.output.blobs.is_empty());
+
+    value["capture_id"] = json!(
+        "extension-01800000-0000-7000-8000-000000000000:01800000-0000-7000-8000-000000000001"
+    );
+    let step = run_document(&Capture, &serde_json::to_vec(&value).unwrap()).unwrap();
+    assert_eq!(step.output.messages[0].message.id.to_string(), "chatgpt:m1");
+    let image = &step.output.messages[0].message.blocks[0].attachments()[0];
+    assert_eq!(image.source_id.as_deref(), Some("file-Pic"));
+    assert_eq!(image.blob, None);
+    assert!(step.output.blobs.is_empty());
+}

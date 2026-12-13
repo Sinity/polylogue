@@ -161,6 +161,7 @@ const fn names_many(path: &[u8]) -> bool {
     false
 }
 
+#[derive(Default)]
 pub struct Accounting {
     pub unused: Vec<String>,
     pub shapes: BTreeMap<String, polylogue_model::WireShape>,
@@ -197,10 +198,9 @@ fn dotted(nodes: &[(usize, PathStep<'_>)], mut at: usize) -> String {
     path
 }
 
-/// Sets `target` to `types` unless it already holds them, so a shape seen
-/// again allocates nothing.
-fn set_types(target: &mut Vec<String>, types: &[&str]) {
-    if !target.iter().map(String::as_str).eq(types.iter().copied()) {
+/// As in `WireShape::merge`, keep the first nonempty declaration for a path.
+fn declare(target: &mut Vec<String>, types: &[&str]) {
+    if target.is_empty() {
         *target = types.iter().map(|kind| (*kind).to_owned()).collect();
     }
 }
@@ -208,9 +208,18 @@ fn set_types(target: &mut Vec<String>, types: &[&str]) {
 /// One walk accounts for leaves and observes shape without keeping scalar bodies.
 /// A leaf's dotted path is rendered only when it is reported unused.
 pub fn inspect(value: &Json, fields: &Fields) -> Accounting {
+    let mut accounting = Accounting::default();
+    inspect_into(value, fields, &mut accounting);
+    accounting.unused.sort();
+    accounting
+}
+
+/// Apply this occurrence's declaration, even when another declaration
+/// contributes to the same public kind. Only the observed shape is shared.
+/// The caller drains unused paths under the individual record's kind.
+pub(crate) fn inspect_into(value: &Json, fields: &Fields, accounting: &mut Accounting) {
     let compiled = fields.compiled();
-    let mut unused = Vec::new();
-    let mut shapes: BTreeMap<String, polylogue_model::WireShape> = BTreeMap::new();
+    let Accounting { unused, shapes } = accounting;
     // Each node's parent and step from it; node 0 is the root.
     let mut nodes: Vec<(usize, PathStep<'_>)> = vec![(0, PathStep::Element)];
     let mut pending = vec![(value, 0usize, String::new(), false, false)];
@@ -234,22 +243,27 @@ pub fn inspect(value: &Json, fields: &Fields) -> Accounting {
                     })
             }
         };
-        *shape.types.entry(type_name(value).into()).or_default() += 1;
+        let kind = type_name(value);
+        if let Some(count) = shape.types.get_mut(kind) {
+            *count += 1;
+        } else {
+            shape.types.insert(kind.into(), 1);
+        }
         if let Some(Rule::Read(expected)) = rule {
-            set_types(&mut shape.expected, expected.types());
+            declare(&mut shape.expected, expected.types());
         } else if rule.is_some() || open_map {
-            set_types(&mut shape.expected, ExpectedType::Any.types());
+            declare(&mut shape.expected, ExpectedType::Any.types());
         } else if shape_path.is_empty() && !fields.rules.is_empty() {
             let root = if fields.rules.iter().any(|(path, _)| path.starts_with("[]")) {
                 ExpectedType::Array
             } else {
                 ExpectedType::Object
             };
-            set_types(&mut shape.expected, root.types());
+            declare(&mut shape.expected, root.types());
         }
-        shape.dynamic_map = dynamic;
+        shape.dynamic_map |= dynamic;
         if let Some(known) = known {
-            set_types(&mut shape.known_kinds, known.values);
+            declare(&mut shape.known_kinds, known.values);
             if value
                 .as_str()
                 .is_some_and(|value| !known.values.contains(&value))
@@ -257,6 +271,7 @@ pub fn inspect(value: &Json, fields: &Fields) -> Accounting {
                 shape.unknown_kind_count += 1;
             }
         }
+        let child_path = |segment: &str| [shape_path.as_str(), "/", segment].concat();
         match value {
             Json::Object(map) if !map.is_empty() => {
                 for (key, child) in map.iter().rev() {
@@ -266,11 +281,10 @@ pub fn inspect(value: &Json, fields: &Fields) -> Accounting {
                     } else {
                         escape(key)
                     };
-                    let child_shape = format!("{shape_path}/{name}");
                     pending.push((
                         child,
                         nodes.len() - 1,
-                        child_shape,
+                        child_path(&name),
                         kept,
                         open_map || dynamic,
                     ));
@@ -280,13 +294,7 @@ pub fn inspect(value: &Json, fields: &Fields) -> Accounting {
                 nodes.push((node, PathStep::Element));
                 let element = nodes.len() - 1;
                 for child in items.iter().rev() {
-                    pending.push((
-                        child,
-                        element,
-                        format!("{shape_path}/[]"),
-                        kept,
-                        open_map || dynamic,
-                    ));
+                    pending.push((child, element, child_path("[]"), kept, open_map || dynamic));
                 }
             }
             _ if !kept && !matches!(rule, Some(Rule::Read(_))) => {
@@ -296,8 +304,6 @@ pub fn inspect(value: &Json, fields: &Fields) -> Accounting {
             _ => {}
         }
     }
-    unused.sort();
-    Accounting { unused, shapes }
 }
 
 fn declared_path(path: &str) -> String {

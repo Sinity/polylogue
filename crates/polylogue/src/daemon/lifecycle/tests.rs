@@ -166,6 +166,8 @@ fn sigterm_and_sigint_drain_daemons_keeping_accepted_writes() {
             .unwrap();
         let root = dir.path().join("archive");
         let mut process = spawn("daemon", &root, Some(&notify), None);
+        let stderr = process.0.stderr.take().unwrap();
+        let log = std::thread::spawn(move || std::io::read_to_string(stderr).unwrap());
         until(&receiver, "READY=1");
         let daemon = daemon_address(&root);
         let call = command_surface::Request {
@@ -194,12 +196,31 @@ fn sigterm_and_sigint_drain_daemons_keeping_accepted_writes() {
         send(&process, signal);
         until(&receiver, "STOPPING=1");
         assert!(process.0.wait().unwrap().success());
+        let log = log.join().unwrap();
+        let position = |line| {
+            log.find(line)
+                .unwrap_or_else(|| panic!("missing {line:?} in {log}"))
+        };
+        let writer = position("stopping: writer drain took ");
+        let readers = position("stopping: closing readers took ");
+        let resources = position("stopping: releasing daemon resources took ");
+        let stopped = position("stopped in ");
+        assert!(
+            writer < readers && readers < resources && resources < stopped,
+            "{log}"
+        );
+        assert!(log.rfind("stopping: started").unwrap() < writer, "{log}");
         polylogue_store::log!(
             info,
             "{signal:?} shutdown_seconds={:.6}",
             stopping.elapsed().as_secs_f64()
         );
         let (archive, lock) = polylogue_store::Archive::open_or_create(&root).unwrap();
+        assert_eq!(
+            super::super::storage_stop::previous(&super::super::phase::path(&daemon.socket))
+                .unwrap(),
+            Some(crate::protocol::status::RunEnd::Clean)
+        );
         let reads = polylogue_store::ReadPool::open(&archive).unwrap();
         let reader = reads.reader().unwrap();
         assert_eq!(
@@ -333,7 +354,6 @@ fn the_service_manager_sees_each_phase_and_its_steps() {
         opening,
         [
             "checking archive startup settings",
-            "locking the archive",
             "clearing scratch",
             // inputs.db, authored.db, queries.db and vectors.db
             "opening and checking an archive file",
@@ -369,6 +389,29 @@ fn the_service_manager_sees_each_phase_and_its_steps() {
             .all(|message| message.starts_with("STATUS=Stopping: ")),
         "{stopping:?}"
     );
+}
+
+#[test]
+fn finishing_a_step_only_clears_its_own_progress() {
+    let progress = Progress::default();
+    let mut watched = progress.subscribe();
+    let mut first = progress.steps(LifecycleStage::Stopping);
+    first.next("writer drain");
+    let step = watched.borrow_and_update().clone().unwrap();
+    assert!(slow_stage(&step, step.since + REPORT_EVERY, &[]).is_some());
+    first.finish();
+    assert!(watched.has_changed().unwrap());
+    assert!(watched.borrow_and_update().is_none());
+
+    first.next("writer drain");
+    let mut second = progress.steps(LifecycleStage::Stopping);
+    second.next("writer drain");
+    let later = watched.borrow_and_update().clone().unwrap();
+    drop(first);
+    assert!(!watched.has_changed().unwrap());
+    assert!(Arc::ptr_eq(watched.borrow().as_ref().unwrap(), &later));
+    drop(second);
+    assert!(watched.borrow().is_none());
 }
 
 #[test]
@@ -702,6 +745,7 @@ fn isolated_signal_child() {
             lifetime: polylogue_engine::Lifetime::UntilStopped,
         },
     )
+    .result
     .unwrap();
 }
 
@@ -765,9 +809,24 @@ fn handoff_finishes_an_admitted_reader_before_releasing_the_archive() {
         std::thread::yield_now();
     }
     assert!(daemon.requests.enter().is_err());
-    assert!(daemon.archive.lock_held());
+    assert!(daemon.archive.paths().lock_held());
     assert_eq!(reader.read_position().unwrap(), position);
     drop((reader, admitted));
     stopping.join().unwrap().unwrap();
-    assert!(!daemon.archive.lock_held());
+    assert!(!daemon.archive.paths().lock_held());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn watchdog_cannot_block_on_a_saturated_accept_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let address = daemon_address(&dir.path().join("archive"));
+    std::fs::create_dir_all(address.socket.parent().unwrap()).unwrap();
+    let listener = crate::socket::bind(&address.socket).unwrap();
+    rustix::net::listen(&listener, 1).unwrap();
+    let _first = crate::socket::connect(&address.socket).unwrap();
+    let _second = crate::socket::connect(&address.socket).unwrap();
+    let started = Instant::now();
+    assert!(!probe_now(&address, Duration::from_millis(100)));
+    assert!(started.elapsed() < Duration::from_secs(2));
 }

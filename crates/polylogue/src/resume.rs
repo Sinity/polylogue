@@ -114,7 +114,8 @@ pub(crate) fn resumable(
     limit: usize,
     cursor: Option<&str>,
     context: &Arc<Context>,
-) -> Result<(Vec<ResumableSession>, Option<String>), Failure> {
+    mut emit: impl FnMut(ResumableSession) -> Result<(), Failure>,
+) -> Result<Option<String>, Failure> {
     let invocation = context
         .invocation()
         .clone()
@@ -180,7 +181,7 @@ pub(crate) fn resumable(
         .unwrap_or_default()
         .into_iter()
         .collect::<HashSet<_>>();
-    let mut candidates = Vec::new();
+    let mut count = 0;
     let mut last: Option<OrderPosition> = None;
     let mut more = false;
     let from = cursor
@@ -242,7 +243,7 @@ pub(crate) fn resumable(
                 matching.into_iter().rev().map(|member| member.id).collect(),
             )
         };
-        if candidates.len() == limit {
+        if count == limit {
             more = true;
             return Ok(ControlFlow::Break(()));
         }
@@ -262,7 +263,8 @@ pub(crate) fn resumable(
         if reasons.is_empty() {
             reasons.push("matches the unfinished saved query".into());
         }
-        candidates.push(ResumableSession { session, reasons });
+        emit(ResumableSession { session, reasons })?;
+        count += 1;
         last = Some(row.position);
         Ok(ControlFlow::Continue(()))
     })?;
@@ -277,7 +279,7 @@ pub(crate) fn resumable(
             .map_err(Failure::from)
         })
         .transpose()?;
-    Ok((candidates, next))
+    Ok(next)
 }
 
 /// Resume groups only continuation/resume links. Lift the listing's

@@ -85,14 +85,24 @@ impl SourceReadContext {
 
 impl SourceReadContext {
     pub(crate) fn of(config: &Config, path: &Path, origin: &str, route: ReadRoute) -> Self {
+        Self::new(&config.machine, &config.clock, path, origin, route)
+    }
+
+    pub(crate) fn new(
+        machine: &str,
+        clock: &polylogue_model::WallClock,
+        path: &Path,
+        origin: &str,
+        route: ReadRoute,
+    ) -> Self {
         Self {
             source: SourceSelector {
                 origin: origin.into(),
-                machine: config.machine.clone(),
+                machine: machine.into(),
                 path_bytes: path.as_os_str().as_encoded_bytes().to_vec(),
             },
             route,
-            clock: config.clock.clone(),
+            clock: clock.clone(),
         }
     }
 }

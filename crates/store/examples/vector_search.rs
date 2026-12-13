@@ -230,7 +230,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut rows = 0;
             reader.visit_query_values(&program, Some(&near), |_| {
                 rows += 1;
-                Ok::<_, polylogue_store::selection::SelectionError>(if rows == 50 {
+                Ok::<_, polylogue_store::StoreError>(if rows == 50 {
                     std::ops::ControlFlow::Break(())
                 } else {
                     std::ops::ControlFlow::Continue(())

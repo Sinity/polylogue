@@ -1,7 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import { IDBFactory } from "fake-indexeddb";
 import { ChatActions, actionUrl } from "../src/background/chat_actions.js";
 import { Host } from "../src/background/host.js";
-import { attachmentInPage, cancelChatActionInPage, failureOutcome } from "../src/actions/chatgpt.js";
+import { Outbox } from "../src/background/outbox.js";
+import { attachmentInPage, failureOutcome } from "../src/actions/chatgpt.js";
 import { fakeChrome } from "./support/fake_chrome.js";
 
 const ACTION = {
@@ -9,57 +11,163 @@ const ACTION = {
   attachments: [{ id: "f1", name: "notes.txt", media_type: "text/plain", size: 5 }],
 };
 
-function setup(pageResult) {
+afterEach(() => { delete globalThis.__polylogueChatAttachments; });
+
+function setup({ submit = true, begin, prepare, click, scope, capture } = {}) {
   const reports = [];
+  const claim = { by: "ext-1", generation: "run" };
+  const action = { ...ACTION, submit, status: "claimed", claimed_by: claim.by };
+  let offered = false;
   const operations = {
-    "internal chat claim": (args) => ({ json: { action: args.by === "ext-1" ? ACTION : null } }),
-    "internal chat attachment": () => ({ json: { bytes: "aGVsbG8=", media_type: "text/plain" } }),
-    "internal chat report": (body) => { reports.push(body.update); return { json: { action: {} } }; },
+    "internal chat claim": () => {
+      if (offered) return { json: { action } };
+      offered = true;
+      return { json: { action, grant: { kind: "prepare", claim } } };
+    },
+    "internal chat attachment": ({ claim: owner }) => {
+      expect(owner).toEqual(claim);
+      return { json: { bytes: "aGVsbG8=", media_type: "text/plain" } };
+    },
+    "internal chat report": (body) => {
+      expect(body.claim).toEqual(claim);
+      reports.push(body.update);
+      if (body.update.outcome === "begin_submit") {
+        const grant = { kind: "submit", claim, binding: body.update.binding };
+        return begin ? begin(action, grant) : { json: { action, grant } };
+      }
+      return { json: { action } };
+    },
   };
-  const chrome = fakeChrome({ operations });
+  const chrome = fakeChrome({ operations, pages: { "chatgpt.com": () => ({
+    status: 200, info: { scope: scope ? scope() : "account" },
+  }) } });
+  const indexedDB = new IDBFactory();
+  const outbox = new Outbox(indexedDB);
   const ran = [];
-  chrome.scripting.executeScript = async ({ func, args }) => {
+  let witness;
+  const dispatch = () => { witness = { conversation: "c1", turn: "m1", url: "https://chatgpt.com/c/c1", clickedAt: Date.now() }; };
+  chrome.scripting.executeScript = async ({ func, args, target, world }) => {
+    expect(world).toBe("ISOLATED");
+    if (ran.length) expect(target.documentIds).toEqual(["doc"]);
     ran.push(func.name);
-    if (func.name === "chatActionInPage") return [{ result: pageResult(globalThis.__polylogueChatAttachments, args) }];
-    return [{ result: func(...args) }];
+    let result;
+    if (func.name === "chatActionInPage") {
+      result = prepare ? await prepare(globalThis.__polylogueChatAttachments, reports)
+        : { ok: true, outcome: "prepared" };
+    } else if (func.name === "submitInPage") {
+      expect(await outbox.submissions()).toMatchObject([{ id: action.id, claim, binding: { document: "doc" }, observation: "ext-1:run" }]);
+      result = click ? await click(dispatch) : (dispatch(), { status: 200 });
+    } else if (func.name === "observeInPage") {
+      expect(args).toEqual([action.id, claim.generation]);
+      result = witness;
+    } else result = func(...args);
+    return [{ result, documentId: "doc" }];
   };
-  const captured = [];
-  const actions = new ChatActions({ chrome, host: new Host(chrome.runtime), instance: async () => "ext-1", capture: async (tabId) => captured.push(tabId) });
-  return { actions, chrome, reports, ran, captured };
+  const options = { chrome, host: new Host(chrome.runtime), instance: async () => claim.by, capture };
+  return { actions: new ChatActions({ ...options, outbox }), restart: () => new ChatActions({ ...options, outbox: new Outbox(indexedDB) }),
+    chrome, reports, ran, outbox };
 }
 
 describe("a chat action queued with `polylogue start --in chatgpt`", () => {
-  it("is drafted in a background tab with its file, and the draft is reported", async () => {
-    let files = null;
-    const { actions, chrome, reports, ran } = setup((attachments, [action, runId]) => {
+  it("leaves a draft with its file and never asks for a grant", async () => {
+    let files;
+    const { actions, chrome, reports } = setup({ submit: false, prepare: (attachments) => {
       files = attachments;
-      expect(attachments.actionId).toBe(action.id);
-      expect(attachments.runId).toBe(runId);
-      return { ok: true, outcome: "drafted", provider_conversation_url: "https://chatgpt.com/", observed_model: "GPT X" };
-    });
+      return { ok: true, outcome: "drafted", provider_conversation_url: "https://chatgpt.com/", observed_model: "GPT X", provider_evidence: { attachment_count: 1 } };
+    } });
     await actions.step();
     expect(chrome.created[0]).toMatchObject({ url: "https://chatgpt.com/", active: false });
-    expect(ran.filter((name) => name === "attachmentInPage").length).toBeGreaterThanOrEqual(4);
     const file = files.entries.get("f1").file;
     expect(await file.text()).toBe("hello");
     expect(file.name).toBe("notes.txt");
-    expect(reports.map((r) => r.outcome)).toEqual(["progress", "progress", "drafted"]);
-    expect(reports.at(-1)).toMatchObject({ by: "ext-1", receipt: { model: "GPT X" } });
-    // The draft stays open for the operator.
+    expect(reports.map((r) => r.outcome)).toEqual(["renew", "drafted"]);
+    expect(reports.at(-1)).toMatchObject({ model: "GPT X", attachment_count: 1 });
     expect(chrome.tabs.list).toHaveLength(1);
-    delete globalThis.__polylogueChatAttachments;
+    expect(globalThis.__polylogueChatAttachments).toBeUndefined();
   });
 
-  it("reports an unknown outcome when sending may have happened", async () => {
-    const { actions, reports } = setup(() => ({ ok: false, detail: "provider_turn_receipt_timeout", submission_may_have_occurred: true }));
-    ACTION.submit = true;
-    try {
-      await actions.step();
-    } finally {
-      ACTION.submit = false;
-      delete globalThis.__polylogueChatAttachments;
-    }
+  it("keeps provider warnings reversible up to the completed composer", async () => {
+    const { actions, reports, ran } = setup({ prepare: () => ({ ok: false, detail: "provider soft warning" }) });
+    await actions.step();
+    expect(reports.at(-1)).toMatchObject({ outcome: "failed_before_transfer", reason: "provider_warning" });
+    expect(ran).not.toContain("submitInPage");
+  });
+
+  it("refuses a changed account at the end of slow preparation", async () => {
+    let account = "first";
+    const { actions, reports, ran } = setup({ scope: () => account, prepare: () => {
+      account = "other";
+      return { ok: true, outcome: "prepared" };
+    } });
+    await actions.step();
+    expect(reports.map((r) => r.outcome)).toEqual(["renew", "failed_before_transfer"]);
+    expect(ran).not.toContain("submitInPage");
+  });
+
+  it.each(["lost", "repeat", "wrong_document", "wrong_generation", "disabled"])("never clicks on a %s grant", async (problem) => {
+    const { actions, reports, ran } = setup({ begin: (action, grant) => {
+      if (problem === "lost") return "drop";
+      if (problem === "repeat") return { json: { action } };
+      if (problem === "disabled") return { status: 409, json: { error: "browser_actions_off" } };
+      if (problem === "wrong_document") grant.binding.document = "replaced";
+      if (problem === "wrong_generation") grant.claim = { ...grant.claim, generation: "other" };
+      return { json: { action, grant } };
+    } });
+    await actions.step();
+    expect(reports.filter((r) => r.outcome === "begin_submit")).toHaveLength(1);
+    expect(ran).not.toContain("submitInPage");
+  });
+
+  it.each([true, false])("clicks once after preparation and leaves an unconfirmed tab open (reported %s)", async (reported) => {
+    const { actions, reports, ran, chrome } = setup({
+      prepare: (_, history) => {
+        expect(history.map((r) => r.outcome)).toEqual(["renew"]);
+        return { ok: true, outcome: "prepared" };
+      },
+      capture: async (tab, confirm) => {
+        expect(confirm).toMatchObject({ conversation: "c1", turn: "m1", textDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
+          binding: { tab, document: "doc", scope: "account" }, claim: { by: "ext-1", generation: "run" } });
+        return { reported, conversation: "c1", confirmedTurn: "m1" };
+      },
+    });
+    await Promise.all([actions.step(), actions.step()]);
+    expect(ran.filter((name) => name === "submitInPage")).toHaveLength(1);
+    expect(reports.map((r) => r.outcome)).toEqual(["renew", "begin_submit", ...(reported ? [] : ["outcome_unknown"])]);
+    expect(chrome.tabs.list).toHaveLength(reported ? 0 : 1);
+  });
+
+  it("keeps the grant unspent in the document when recovery storage fails", async () => {
+    const { actions, reports, ran, outbox } = setup();
+    outbox.trackSubmission = async () => { throw new Error("storage unavailable"); };
+    await actions.step();
+    expect(reports.map(({ outcome }) => outcome)).toEqual(["renew", "begin_submit", "outcome_unknown"]);
+    expect(ran).not.toContain("submitInPage");
+    expect(await outbox.submissions()).toEqual([]);
+  });
+
+  it("does not resume a click after the page disappears", async () => {
+    let reads = 0;
+    const { actions, reports, ran, restart } = setup({ click: () => { throw new Error("page_closed"); }, capture: () => { reads++; } });
+    await actions.step();
+    await restart().step();
+    expect(reads).toBe(0);
+    expect(ran.filter((name) => name === "submitInPage")).toHaveLength(1);
     expect(reports.at(-1).outcome).toBe("outcome_unknown");
+  });
+
+  it("resumes the document read after dispatch loses its reply", async () => {
+    const captured = [];
+    const { actions, restart, reports, ran, outbox } = setup({
+      click: (dispatch) => { dispatch(); throw new Error("scripting reply lost"); },
+      capture: async (tab, confirmation) => { captured.push({ tab, ...confirmation }); },
+    });
+    await actions.step();
+    expect(captured).toEqual([]);
+    expect((await outbox.submissions())[0].witness).toBeUndefined();
+    await restart().step();
+    expect(captured).toMatchObject([{ conversation: "c1", turn: "m1", claim: { by: "ext-1", generation: "run" } }]);
+    expect(ran.filter((name) => name === "submitInPage")).toHaveLength(1);
+    expect(reports.map(({ outcome }) => outcome)).toEqual(["renew", "begin_submit", "outcome_unknown"]);
   });
 
   it("names its target page and its failures in the outcomes Polylogue knows", () => {
@@ -85,53 +193,13 @@ describe("a chat action queued with `polylogue start --in chatgpt`", () => {
   });
 });
 
-it("keeps an unconfirmed submitted turn open and never reports it submitted", async () => {
-  const { actions, reports, chrome } = setup(() => {
-    expect(reports.at(-1)).toMatchObject({ outcome: "progress", phase: "sending" });
-    return { ok: true, outcome: "submitted", provider_conversation_id: "c1", provider_turn_id: "m1" };
-  });
-  ACTION.submit = true;
-  actions.capture = async () => ({ outcome: "stored", conversation: "c1", confirmedTurn: null });
-  try { await actions.step(); }
-  finally { ACTION.submit = false; delete globalThis.__polylogueChatAttachments; }
-  expect(reports.at(-1).outcome).toBe("outcome_unknown");
-  expect(reports.some((report) => report.outcome === "submitted")).toBe(false);
-  expect(chrome.tabs.list).toHaveLength(1);
-});
-
-it("reports submitted only after its turn is captured", async () => {
-  const { actions, reports, chrome } = setup(() => {
-    expect(reports.at(-1)).toMatchObject({ outcome: "progress", phase: "sending" });
-    return { ok: true, outcome: "submitted", provider_conversation_id: "c1", provider_turn_id: "m1" };
-  });
-  ACTION.submit = true;
-  actions.capture = async (_tab, confirm) => {
-    expect(confirm).toEqual({ turn: "m1", text: ACTION.text });
-    expect(reports.some((report) => report.outcome === "submitted")).toBe(false);
-    return { outcome: "stored", conversation: "c1", confirmedTurn: "m1" };
-  };
-  try { await actions.step(); }
-  finally { ACTION.submit = false; delete globalThis.__polylogueChatAttachments; }
-  expect(reports.at(-1)).toMatchObject({ outcome: "submitted", receipt: { conversation: "c1", turn: "m1" } });
-  expect(chrome.tabs.list).toHaveLength(0);
-});
-
-it("revokes only the owned page run after a claim is lost", () => {
-  attachmentInPage("a1", "run-1", "begin");
-  cancelChatActionInPage("a1", "other");
-  expect(globalThis.__polylogueChatAttachments.cancelled).toBeUndefined();
-  cancelChatActionInPage("a1", "run-1");
-  expect(globalThis.__polylogueChatAttachments.cancelled).toBe(true);
-  delete globalThis.__polylogueChatAttachments;
-});
-
-
 it("keeps an unconfirmed authored receipt without treating it as a claimed action", async () => {
   const receipt = { id: "action-pending", repeat: true, pending: true };
   const chrome = fakeChrome({ operations: { "internal chat claim": () => ({ json: receipt }) } });
   const host = new Host(chrome.runtime);
   expect(await host.call("internal chat claim", { by: "ext-1" })).toEqual(receipt);
-  const actions = new ChatActions({ chrome, host, instance: async () => "ext-1", capture: async () => { throw new Error("no action was claimed"); } });
+  const actions = new ChatActions({ chrome, host, outbox: new Outbox(new IDBFactory()), instance: async () => "ext-1",
+    capture: async () => { throw new Error("no action was claimed"); } });
   await actions.step();
   expect(chrome.tabs.list).toHaveLength(0);
 });

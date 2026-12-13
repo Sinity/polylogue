@@ -1,49 +1,25 @@
-//! Message statements. A message's row carries the statement it is shown
-//! from: the input, chain, byte range, place in the chain, route, hash and
-//! content piece on the row are that statement's. Every other statement of
-//! the same message is a row of `message_other_parse`, beside it. A stored
-//! statement is on exactly one of the two, and which one sits on the row is
-//! what composition chooses, so it does not depend on the order the
-//! statements arrived in.
-//!
-//! A step's message that nothing has stated goes straight onto a new row,
-//! as its own statement shows it. One its chain stated before is compared
-//! with that statement and written only where it differs. Any other is put
-//! beside the row, and the message is composed again from all its
-//! statements.
+//! Retained message statements and the projection composed from them.
+//! A statement keeps its source identity when selection, field credit or
+//! displayed membership changes.
 
 use super::*;
 use crate::content::ContentRange;
 use crate::encoding::ParseLayout;
 use polylogue_model::IdKind;
+use polylogue_model::bundle::BlockUnion;
+use polylogue_model::read::{MessagePlace, message_entries};
+use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::rc::Rc;
 
-/// What a message's row shows besides the statement it carries.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ShownMessage {
-    pub pk: i64,
-    pub id: String,
-    pub session_pk: i64,
-    pub order: Vec<u8>,
-    pub in_progress: bool,
-    /// Some field group of the row comes from another statement.
-    pub routed: bool,
-}
-
-/// Where a statement is stored.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Kept {
-    /// On the row of the message it is shown as.
-    OnRow(ShownMessage),
-    /// Beside the row of the message it states, when that message is shown.
-    Beside(Option<i64>),
-    /// Not stored yet.
-    Nowhere,
-}
+#[cfg(test)]
+mod tests;
 
 /// One chain's statement of a message.
 #[derive(Debug, Clone)]
 pub(crate) struct MessageStatement {
-    pub kept: Kept,
+    pub pk: i64,
+    pub message_pk: Option<i64>,
     pub input_pk: i64,
     pub input: String,
     pub chain: i64,
@@ -66,9 +42,8 @@ pub(crate) struct MessageStatement {
     pub stored: ContentRange,
     /// The original block count and the ordinals it holds.
     pub layout: ParseLayout,
-    /// Its texts by local block position; none on a row whose block rows
-    /// name them.
-    pub text_keys: Option<String>,
+    /// Its texts by local block position.
+    pub text_keys: String,
     pub start: i64,
     pub length: i64,
     pub response_key: Option<String>,
@@ -76,52 +51,23 @@ pub(crate) struct MessageStatement {
 }
 
 impl MessageStatement {
-    pub(crate) fn of(&self, input_pk: i64, chain: i64) -> bool {
-        self.input_pk == input_pk && self.chain == chain
+    pub(in crate::writer) fn source_order(&self) -> (&str, i64, &str, &str) {
+        (&self.input, self.chain, &self.id, &self.session)
     }
 
-    pub(crate) fn key(&self) -> (String, i64, i64) {
-        (self.id.clone(), self.input_pk, self.chain)
+    fn session_key(&self) -> (String, String) {
+        (
+            self.id.clone(),
+            statement_session(&self.id, &self.session).to_owned(),
+        )
     }
 
     pub(crate) fn place(&self) -> (i64, i64) {
         (self.position, self.record_position)
     }
 
-    pub(crate) fn row(&self) -> Option<&ShownMessage> {
-        match &self.kept {
-            Kept::OnRow(row) => Some(row),
-            _ => None,
-        }
-    }
-
     /// Whether both say the same of the message. Statements of one version
     /// in the same stored piece name the same texts.
-    /// What it says, wherever its content is stored.
-    pub(crate) fn said(&self) -> Said {
-        let said = format!(
-            "{:?}",
-            (
-                (
-                    self.place(),
-                    self.order_time,
-                    self.at,
-                    self.start,
-                    self.length,
-                    self.route,
-                    self.completion,
-                    self.content_named,
-                ),
-                &self.session,
-                &self.hash,
-                &self.layout,
-                &self.response_key,
-                &self.content_name,
-            )
-        );
-        blake3::hash(said.as_bytes()).into()
-    }
-
     fn says_the_same(&self, other: &Self) -> bool {
         let placed = |held: &Self| {
             (
@@ -143,6 +89,8 @@ impl MessageStatement {
                 &self.layout,
                 &self.response_key,
                 &self.content_name,
+                &self.text_keys,
+                &self.blocks_hash,
             ) == (
                 &other.session,
                 &other.hash,
@@ -150,21 +98,18 @@ impl MessageStatement {
                 &other.layout,
                 &other.response_key,
                 &other.content_name,
+                &other.text_keys,
+                &other.blocks_hash,
             )
     }
 
-    /// Its texts by local block position.
-    pub(crate) fn texts(&self, conn: &Connection) -> Result<String> {
-        match (&self.text_keys, &self.kept) {
-            (Some(keys), _) => Ok(keys.clone()),
-            (None, Kept::OnRow(row)) => Ok(conn
-                .prepare_cached(
-                    "SELECT json_group_object(position, text_id ORDER BY position) FROM block
-                     WHERE message_pk=?1 AND text_id IS NOT NULL",
-                )?
-                .query_row([row.pk], |r| r.get(0))?),
-            (None, _) => Ok("{}".to_owned()),
-        }
+    fn display_order(&self) -> Vec<u8> {
+        crate::encoding::message_order_key(
+            self.order_time,
+            &self.input,
+            self.position,
+            self.record_position,
+        )
     }
 
     fn id_kind(&self) -> &'static str {
@@ -176,50 +121,19 @@ impl MessageStatement {
     }
 }
 
-/// The statement a message row carries, then what the row shows.
-macro_rules! row_columns {
-    () => {
-        "m.input_pk,i.id,m.source_chain,coalesce(m.stated_id,m.id),
-    coalesce(m.stated_session,s.id),m.position,m.record_position,m.order_time,
-    CASE WHEN EXISTS(SELECT 1 FROM message_route t WHERE t.message_pk=m.pk AND t.field_group='time')
-         THEN m.stated_at ELSE m.at END,
-    m.route,m.finish_state,m.id_kind='content',m.version_hash,m.content_group,m.content_start,
-    m.content_length,m.block_shape,m.text_keys,m.source_start,m.source_length,m.response_key,
-    m.content_name,m.pk,m.id,m.session_pk,m.session_order,m.in_progress,
-    EXISTS(SELECT 1 FROM message_route t WHERE t.message_pk=m.pk),NULL,m.blocks_hash"
-    };
-}
-macro_rules! row_tables {
-    () => {
-        "message m JOIN input_key i ON i.pk=m.input_pk JOIN session s ON s.pk=m.session_pk"
-    };
-}
-/// The statements on message rows: a condition on `m` follows.
-const ON_ROW: &str = concat!(row_columns!(), " FROM ", row_tables!());
-
-/// The statements beside message rows, in the columns of [`ON_ROW`]: a
-/// condition on `o` follows.
-const BESIDE: &str =
-    "o.input_pk,i.id,o.chain,o.message_id,o.session_id,o.position,o.record_position,
-    o.order_time,o.at,o.route,o.finish_state,o.id_kind='content',o.hash,o.content_group,
-    o.content_start,o.content_length,o.block_shape,o.text_keys,o.source_start,o.source_length,
-    o.response_key,o.content_name,NULL,NULL,NULL,NULL,NULL,NULL,o.message_pk,o.blocks_hash
- FROM message_other_parse o JOIN input_key i ON i.pk=o.input_pk";
+const STATEMENTS: &str =
+    "SELECT p.input_pk,i.id,p.chain,p.message_id,p.session_id,p.position,p.record_position,
+            p.order_time,p.at,p.route,p.finish_state,p.id_kind='content',p.hash,p.content_group,
+            p.content_start,p.content_length,p.block_shape,p.text_keys,p.source_start,p.source_length,
+            p.response_key,p.content_name,p.pk,p.message_pk,p.blocks_hash
+     FROM message_parse p JOIN input_key i ON i.pk=p.input_pk";
 
 fn statement(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageStatement> {
-    let kept = match r.get::<_, Option<i64>>(22)? {
-        Some(pk) => Kept::OnRow(ShownMessage {
-            pk,
-            id: r.get(23)?,
-            session_pk: r.get(24)?,
-            order: r.get(25)?,
-            in_progress: r.get(26)?,
-            routed: r.get(27)?,
-        }),
-        None => Kept::Beside(r.get(28)?),
-    };
+    #[cfg(test)]
+    crate::writer::record::MESSAGE_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(MessageStatement {
-        kept,
+        pk: r.get(22)?,
+        message_pk: r.get(23)?,
         input_pk: r.get(0)?,
         input: r.get(1)?,
         chain: r.get(2)?,
@@ -233,7 +147,7 @@ fn statement(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageStatement> {
         completion: r.name(10)?,
         content_named: r.get(11)?,
         hash: r.get(12)?,
-        blocks_hash: r.get(29)?,
+        blocks_hash: r.get(24)?,
         stored: ContentRange {
             group: r.get(13)?,
             start: r.get(14)?,
@@ -252,283 +166,274 @@ fn statements(
     conn: &Connection,
     sql: &str,
     params: impl rusqlite::Params,
-    into: &mut Vec<MessageStatement>,
-) -> Result<()> {
-    let mut query = conn.prepare_cached(sql)?;
-    for found in query.query_map(params, statement)? {
-        into.push(found?);
-    }
-    Ok(())
+) -> Result<Vec<MessageStatement>> {
+    Ok(conn
+        .prepare_cached(sql)?
+        .query_map(params, statement)?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
-/// The statements made under one stated message ID, and the row of the
-/// message shown under that ID when there is one (it may carry a statement
-/// made under another ID).
-#[derive(Debug, Default)]
-pub(crate) struct Stated {
-    pub statements: Vec<MessageStatement>,
-    pub shown: Option<ShownMessage>,
-}
+static BY_ID: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("{STATEMENTS} WHERE p.message_id=?1"));
+static OWN_CLAIMS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "{STATEMENTS} WHERE p.input_pk=?2 AND p.chain=?3
+                            AND p.message_id IN (SELECT value FROM json_each(?1))"
+    )
+});
+const WITNESSES: &str =
+    "SELECT message_id,session_id,hash,block_shape,content_group,content_start,content_length
+       FROM message_parse WHERE pk IN (
+            SELECT (SELECT w.pk FROM message_parse w WHERE w.message_id=json_each.value
+                      AND (w.input_pk<>?2 OR w.chain<>?3) LIMIT 1)
+            FROM json_each(?1))";
+const PREDECESSOR: &str = "SELECT order_time FROM message_parse
+    WHERE input_pk=?1 AND chain=?2 AND session_id=?3
+      AND (position,record_position,message_id)<(?4,?5,?6)
+    ORDER BY position DESC,record_position DESC,message_id DESC LIMIT 1";
+const ORDER_PAGE: &str =
+    "SELECT position,record_position,message_id,pk,at,order_time FROM message_parse
+    WHERE input_pk=?1 AND chain=?2 AND session_id=?3
+      AND (position,record_position,message_id)>=(?4,?5,?6)
+      AND (?7 IS NULL OR pk<>?7)
+    ORDER BY position,record_position,message_id LIMIT ?8";
+const SPARSE_NAMES: &str =
+    "SELECT DISTINCT message_id FROM message_parse WHERE typeof(block_shape)='blob'
+       AND message_id IN (SELECT value FROM json_each(?1))";
+const SPARSE_SESSIONS: &str =
+    "SELECT DISTINCT message_id FROM message_parse WHERE typeof(block_shape)='blob'
+       AND session_id IN (SELECT value FROM json_each(?1))";
+const SHARED_PIECES: &str = "SELECT content_group,content_start,content_length FROM message_parse
+     WHERE message_id=?1 AND hash=?2 AND typeof(block_shape)='integer' AND content_length=?3";
+const STATED_KEYS: &str =
+    "SELECT message_id,content_group,content_start FROM message_parse WHERE session_id=?1";
+const PARENT_CONSUMERS: &str =
+    "SELECT p.message_id,p.content_group,p.content_start FROM message_parse p
+     LEFT JOIN message m ON m.pk=p.message_pk
+     LEFT JOIN message_parse selected ON selected.pk=m.statement_pk
+     WHERE p.session_id=?1 AND (m.session_pk IS NOT (SELECT pk FROM session WHERE id=?2)
+                               OR (?3 AND p.hash IS NOT selected.hash))";
+const SHOWN_KEYS: &str = "SELECT m.id,p.message_id,p.session_id FROM message m
+     LEFT JOIN message_parse p ON p.pk=m.statement_pk WHERE m.session_pk=?1";
 
-impl Stated {
-    /// The statement `chain` of `input_pk` makes. While a changed
-    /// statement waits beside the row that still carries the one it
-    /// replaces, it is the one beside.
-    pub(crate) fn of(&self, input_pk: i64, chain: i64) -> Option<&MessageStatement> {
-        let mut own = self
-            .statements
-            .iter()
-            .filter(|held| held.of(input_pk, chain));
-        let first = own.next()?;
-        Some(match own.next() {
-            Some(second) if first.row().is_some() => second,
-            _ => first,
-        })
-    }
-}
-
-/// Every statement of the stated ID `id`.
-pub(crate) fn stated(conn: &Connection, id: &str) -> Result<Stated> {
-    Ok(stated_each(conn, std::slice::from_ref(&id))?
-        .remove(id)
-        .unwrap_or_default())
-}
-
-/// Every statement of each of the stated IDs `ids`, read together: an ID
-/// nothing states and no message is shown under has no entry.
-pub(crate) fn stated_each(
-    conn: &Connection,
-    ids: &[impl AsRef<str> + serde::Serialize],
-) -> Result<HashMap<String, Stated>> {
-    let mut found = HashMap::<String, Stated>::new();
-    if ids.is_empty() {
-        return Ok(found);
-    }
-    let list = serde_json::to_string(ids)?;
-    {
-        let mut query = conn.prepare_cached(&format!(
-            "SELECT {}, m.stated_id IS NULL FROM {} WHERE {ROWS_SHOWN_UNDER}",
-            row_columns!(),
-            row_tables!(),
-        ))?;
-        let mut rows = query.query([&list])?;
-        while let Some(row) = rows.next()? {
-            let held = statement(row)?;
-            let shown = found.entry(row.get(23)?).or_default();
-            shown.shown = held.row().cloned();
-            if row.get::<_, bool>(30)? {
-                shown.statements.push(held);
-            }
-        }
-    }
-    let mut others = Vec::new();
-    statements(
-        conn,
-        &format!("SELECT {ON_ROW} WHERE {ROWS_STATED_UNDER}"),
-        [&list],
-        &mut others,
-    )?;
-    statements(
-        conn,
-        &format!("SELECT {BESIDE} WHERE {BESIDE_STATED_UNDER}"),
-        [&list],
-        &mut others,
-    )?;
-    for held in others {
-        found
-            .entry(held.id.clone())
-            .or_default()
-            .statements
-            .push(held);
-    }
-    Ok(found)
-}
-
-/// What the writer finds message statements by: a chain, a stated session
-/// or stated IDs, each for the statements on rows and for those beside
-/// them.
-const ROWS_OF_CHAIN: &str = "m.input_pk=?1 AND m.source_chain=?2";
-const BESIDE_OF_CHAIN: &str = "o.input_pk=?1 AND o.chain=?2";
-const ROWS_SHOWN_IN_THEIR_STATED_SESSION: &str =
-    "m.session_pk=(SELECT pk FROM session WHERE id=?1) AND m.stated_session IS NULL";
-const ROWS_STATED_IN_ANOTHER_SESSION: &str = "m.stated_session=?1";
-const BESIDE_OF_SESSION: &str = "o.session_id=?1";
-const ROWS_SHOWN_UNDER: &str = "m.id IN (SELECT value FROM json_each(?1))";
-const ROWS_STATED_UNDER: &str = "m.stated_id IS NOT NULL
-    AND m.stated_id IN (SELECT value FROM json_each(?1))";
-const BESIDE_STATED_UNDER: &str = "o.message_id IN (SELECT value FROM json_each(?1))";
-/// Where a chain's messages of one session end.
-const SESSION_END: &str = "SELECT position,record_position,order_time FROM chain_session_end
-     WHERE input_pk=?1 AND chain=?2 AND session_id=?3";
-
-/// Every statement the writer reads message statements with, for the test
-/// of their plans.
 #[cfg(test)]
 pub(crate) fn statement_reads() -> Vec<String> {
-    let rows = [
-        ROWS_OF_CHAIN,
-        ROWS_SHOWN_IN_THEIR_STATED_SESSION,
-        ROWS_STATED_IN_ANOTHER_SESSION,
-        ROWS_SHOWN_UNDER,
-        ROWS_STATED_UNDER,
+    [
+        BY_ID.as_str(),
+        OWN_CLAIMS.as_str(),
+        WITNESSES,
+        PREDECESSOR,
+        ORDER_PAGE,
+        SPARSE_NAMES,
+        SPARSE_SESSIONS,
+        SHARED_PIECES,
+        STATED_KEYS,
+        PARENT_CONSUMERS,
+        SHOWN_KEYS,
     ]
-    .map(|found_by| format!("SELECT {ON_ROW} WHERE {found_by}"));
-    let beside = [BESIDE_OF_CHAIN, BESIDE_OF_SESSION, BESIDE_STATED_UNDER]
-        .map(|found_by| format!("SELECT {BESIDE} WHERE {found_by}"));
-    rows.into_iter()
-        .chain(beside)
-        .chain([SESSION_END.to_owned()])
-        .collect()
+    .into_iter()
+    .map(str::to_owned)
+    .chain(replacement_reads(StatementKind::Message))
+    .collect()
 }
 
 /// The statements made under the stated ID `id`.
 pub(crate) fn statements_of(conn: &Connection, id: &str) -> Result<Vec<MessageStatement>> {
-    Ok(stated(conn, id)?.statements)
+    statements(conn, &BY_ID, [id])
 }
 
-/// Every message statement a chain makes.
-pub(crate) fn of_chain(
+/// A witness establishes an independent parent edge or reusable bytes.
+/// Its vote and placement are read only at publication.
+#[derive(Clone)]
+struct Witness {
+    session: String,
+    hash: Vec<u8>,
+    layout: ParseLayout,
+    stored: ContentRange,
+}
+
+#[derive(Default)]
+struct Admission {
+    witness: Option<Witness>,
+    own: Vec<MessageStatement>,
+}
+
+fn admission(
     conn: &Connection,
-    input_pk: i64,
-    chain: i64,
-) -> Result<Vec<MessageStatement>> {
-    let mut found = Vec::new();
-    statements(
-        conn,
-        &format!("SELECT {ON_ROW} WHERE {ROWS_OF_CHAIN}"),
-        params![input_pk, chain],
-        &mut found,
-    )?;
-    statements(
-        conn,
-        &format!("SELECT {BESIDE} WHERE {BESIDE_OF_CHAIN}"),
-        params![input_pk, chain],
-        &mut found,
-    )?;
+    ids: &[&str],
+    (input, chain): (i64, i64),
+) -> Result<HashMap<String, Admission>> {
+    let mut found = HashMap::<String, Admission>::new();
+    if ids.is_empty() {
+        return Ok(found);
+    }
+    let list = serde_json::to_string(ids)?;
+    for held in statements(conn, &OWN_CLAIMS, params![list, input, chain])? {
+        found.entry(held.id.clone()).or_default().own.push(held);
+    }
+    let mut query = conn.prepare_cached(WITNESSES)?;
+    let mut rows = query.query(params![list, input, chain])?;
+    while let Some(row) = rows.next()? {
+        #[cfg(test)]
+        crate::writer::record::WITNESS_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        found.entry(row.get(0)?).or_default().witness = Some(Witness {
+            session: row.get(1)?,
+            hash: row.get(2)?,
+            layout: row.get(3)?,
+            stored: ContentRange {
+                group: row.get(4)?,
+                start: row.get(5)?,
+                length: row.get(6)?,
+            },
+        });
+    }
     Ok(found)
 }
 
-/// Visits every message statement made under the stated session ID
-/// `session`, one at a time: a session's statements are never held at once.
-pub(crate) fn each_of_session(
+/// Visit just the keys needed to schedule a reduction. The reducer loads
+/// the full statements when it evaluates each key.
+pub(super) fn visit_stated_keys(
     conn: &Connection,
     session: &str,
-    visit: impl FnMut(MessageStatement) -> Result<()>,
+    shown: &str,
+    scope: MessageScope,
+    mut visit: impl FnMut(&str, ContentPlace) -> Result<()>,
 ) -> Result<()> {
-    each(
-        conn,
-        &[
-            format!("SELECT {ON_ROW} WHERE {ROWS_SHOWN_IN_THEIR_STATED_SESSION}"),
-            format!("SELECT {ON_ROW} WHERE {ROWS_STATED_IN_ANOTHER_SESSION}"),
-            format!("SELECT {BESIDE} WHERE {BESIDE_OF_SESSION}"),
-        ],
-        session,
-        visit,
-    )
-}
-
-/// Visits the statements on the rows a shown session holds, one at a time.
-pub(crate) fn each_shown_in(
-    conn: &Connection,
-    session_pk: i64,
-    visit: impl FnMut(MessageStatement) -> Result<()>,
-) -> Result<()> {
-    each(
-        conn,
-        &[format!("SELECT {ON_ROW} WHERE m.session_pk=?1")],
-        session_pk,
-        visit,
-    )
-}
-
-fn each(
-    conn: &Connection,
-    reads: &[String],
-    param: impl rusqlite::ToSql,
-    mut visit: impl FnMut(MessageStatement) -> Result<()>,
-) -> Result<()> {
-    for sql in reads {
-        let mut query = conn.prepare_cached(sql)?;
-        let mut rows = query.query([&param])?;
-        while let Some(row) = rows.next()? {
-            visit(statement(row)?)?;
-        }
+    let (sql, args) = match scope {
+        MessageScope::Whole => (STATED_KEYS, params![session]),
+        _ => (
+            PARENT_CONSUMERS,
+            params![session, shown, scope == MessageScope::Ancestry],
+        ),
+    };
+    let mut query = conn.prepare_cached(sql)?;
+    let mut rows = query.query(args)?;
+    while let Some(row) = rows.next()? {
+        let id = row
+            .get_ref(0)?
+            .as_str()
+            .map_err(|error| StoreError::stored(0, error.to_string()))?;
+        visit(id, (row.get(1)?, row.get(2)?))?;
     }
     Ok(())
 }
 
-/// The statement on the row of the message shown under `id`.
-pub(crate) fn on_row_of(conn: &Connection, id: &str) -> Result<Option<MessageStatement>> {
-    let mut found = Vec::new();
-    statements(
-        conn,
-        &format!("SELECT {ON_ROW} WHERE m.id=?1"),
-        [id],
-        &mut found,
-    )?;
-    Ok(found.pop())
-}
-
-/// The statement `chain` of `input_pk` makes of the stated ID `id`.
-pub(crate) fn one(
+/// Alias changes reach both the shown row and its selected source's name.
+pub(super) fn visit_shown_keys(
     conn: &Connection,
-    input_pk: i64,
-    chain: i64,
-    id: &str,
-) -> Result<Option<MessageStatement>> {
-    Ok(stated(conn, id)?.of(input_pk, chain).cloned())
+    session_pk: i64,
+    mut visit: impl FnMut(String, Option<(String, String)>) -> Result<()>,
+) -> Result<()> {
+    let mut query = conn.prepare_cached(SHOWN_KEYS)?;
+    let mut rows = query.query([session_pk])?;
+    while let Some(row) = rows.next()? {
+        visit(
+            row.get(0)?,
+            row.get::<_, Option<String>>(1)?.zip(row.get(2)?),
+        )?;
+    }
+    Ok(())
 }
 
 /// The texts a statement's text blocks hold, in block order, whatever its
 /// other blocks: two statements with the same sequence state the same text.
-fn text_sequence(tx: &Connection, held: &MessageStatement) -> Result<Vec<i64>> {
-    let map: BTreeMap<String, i64> = serde_json::from_str(&held.texts(tx)?)?;
-    let mut ordered: Vec<(i64, i64)> = map
-        .into_iter()
-        .map(|(position, text)| Ok((position.parse::<i64>().map_err(StoreError::invalid)?, text)))
-        .collect::<Result<_>>()?;
-    ordered.sort_unstable();
-    Ok(ordered.into_iter().map(|(_, text)| text).collect())
+fn text_sequence(held: &MessageStatement) -> Result<Vec<i64>> {
+    let map: BTreeMap<usize, i64> = serde_json::from_str(&held.text_keys)?;
+    Ok(map.into_values().collect())
 }
 
-/// Whether a statement is part of the accepted cut. A departed claim
-/// can still occupy its shown row until placement; a replacement beside
-/// that row is already part of the cut, even with the same source key.
-fn supports_composition(held: &MessageStatement, withdrawn: &BTreeSet<(String, i64, i64)>) -> bool {
-    held.row().is_none() || !withdrawn.contains(&held.key())
-}
-
-/// The parents the statements of the stated ID `id` in the shown session
-/// `session` state, each once: what composition walks to tell which of two
-/// stated parents is nearer. They are read from the statements, not from
-/// composed rows, so the answer does not depend on which message was
-/// composed first.
-fn stated_parents(
+/// Eligibility needs only an edge endpoint, even when many inputs
+/// state that endpoint. An ancestry dispute reads the actual edges.
+fn parent_is_stated(
     tx: &Connection,
-    reader: &mut crate::content::Reader,
     ids: &mut Identities<'_>,
     session: &str,
     id: &str,
-    withdrawn: &BTreeSet<(String, i64, i64)>,
-) -> Result<Vec<String>> {
-    let mut parents = Vec::new();
-    let mut read = BTreeSet::new();
-    for held in stated(tx, id)?.statements {
-        if !supports_composition(&held, withdrawn) {
+) -> Result<bool> {
+    let shown = ids.named_in(session, id)?;
+    for name in ids.stated_messages(&shown)? {
+        if ids.named_in(session, &name)? != shown {
             continue;
         }
-        // Statements of one version state the same parent.
-        if !read.insert(held.hash.clone()) || ids.session(&held.session)? != session {
-            continue;
-        }
-        let (message, _) = crate::encoding::read_message_fields(reader.bytes(tx, held.stored)?)?;
-        if let Some(parent) = message.parent.map(|parent| parent.to_string())
-            && !parents.contains(&parent)
-        {
-            parents.push(parent);
+        for stated in ids.stated(session)? {
+            if tx.exists(
+                "SELECT EXISTS(SELECT 1 FROM message_parse WHERE message_id=?1 AND session_id=?2)",
+                params![name, stated],
+            )? {
+                return Ok(true);
+            }
         }
     }
-    Ok(parents)
+    Ok(false)
+}
+
+/// Resolve stated names in the reading session before following ancestry.
+fn statements_in(
+    tx: &Connection,
+    ids: &mut Identities<'_>,
+    session: &str,
+    id: &str,
+) -> Result<Vec<MessageStatement>> {
+    let shown = ids.named_in(session, id)?;
+    let mut standing = Vec::new();
+    for name in ids.stated_messages(&shown)? {
+        for held in statements_of(tx, &name)? {
+            if ids.session(&held.session)? == session && ids.named_in(session, &held.id)? == shown {
+                standing.push(held);
+            }
+        }
+    }
+    Ok(standing)
+}
+
+/// The distinct raw parent edges the session's statements supply, with
+/// their names resolved in that session.
+fn stated_parents(
+    tx: &Connection,
+    reader: &mut crate::content::Reader,
+    headers: &mut MessageHeaders,
+    ids: &mut Identities<'_>,
+    session: &str,
+    id: &str,
+) -> Result<Vec<String>> {
+    let mut parents = BTreeSet::new();
+    let mut read = BTreeSet::new();
+    for held in statements_in(tx, ids, session, id)? {
+        if !read.insert(held.hash) {
+            continue;
+        }
+        let header = headers.read(held.stored, || {
+            crate::encoding::read_message_fields(reader.bytes(tx, held.stored)?)
+        })?;
+        if let Some(parent) = &header.message.parent {
+            parents.insert(ids.named_in(session, &parent.to_string())?);
+        }
+    }
+    Ok(parents.into_iter().collect())
+}
+
+impl ParseFacts {
+    fn chatgpt_start(
+        &mut self,
+        tx: &Connection,
+        held: &MessageStatement,
+    ) -> Result<Option<Timestamp>> {
+        let key = (held.input_pk, held.chain, held.session.clone());
+        if let Some(&start) = self.chatgpt_starts.get(&key) {
+            return Ok(start);
+        }
+        let record: Option<String> = tx.scalar_optional(
+            "SELECT session_json FROM session_parse WHERE input_pk=?1 AND chain=?2 AND session_id=?3",
+            params![held.input_pk, held.chain, held.session],
+        )?;
+        let start = record
+            .map(|record| serde_json::from_str::<Session>(&record))
+            .transpose()?
+            .as_ref()
+            .and_then(parses::intrinsic_start);
+        self.chatgpt_starts.insert(key, start);
+        Ok(start)
+    }
 }
 
 /// For a statement of an export, the newest message time its export
@@ -539,46 +444,54 @@ fn stated_parents(
 /// conversation that could tie with another export's is composed. Other
 /// routes give none: two live files stating one message are an original
 /// and a copy, which recency does not rank.
-fn export_activity_at(tx: &Connection, held: &MessageStatement) -> Result<Option<i64>> {
-    if held.route != polylogue_model::Route::Export {
-        return Ok(None);
+impl ParseFacts {
+    fn export_activity_at(
+        &mut self,
+        tx: &Connection,
+        held: &MessageStatement,
+    ) -> Result<Option<i64>> {
+        if held.route != Route::Export {
+            return Ok(None);
+        }
+        let key = (held.input_pk, held.chain);
+        if let Some(&known) = self.export_observed.get(&key) {
+            return Ok(known);
+        }
+        let observed = tx
+            .prepare_cached(
+                "SELECT stated_activity_at FROM parse_state WHERE input_pk = ?1 AND chain = ?2",
+            )?
+            .query_row(params![held.input_pk, held.chain], |r| {
+                r.get::<_, Option<i64>>(0)
+            })
+            .optional()?
+            .flatten();
+        self.export_observed.insert(key, observed);
+        Ok(observed)
     }
-    Ok(tx
-        .prepare_cached(
-            "SELECT stated_activity_at FROM parse_state WHERE input_pk = ?1 AND chain = ?2",
-        )?
-        .query_row(params![held.input_pk, held.chain], |r| {
-            r.get::<_, Option<i64>>(0)
-        })
-        .optional()?
-        .flatten())
 }
 
-/// Puts a statement beside the row `message_pk` of the message it states.
-pub(super) fn put_beside(
-    tx: &Connection,
-    held: &MessageStatement,
-    text_keys: &str,
-    message_pk: Option<i64>,
-) -> Result<()> {
-    tx.prepare_cached(
-        "INSERT INTO message_other_parse(input_pk,chain,message_id,session_id,source_start,source_length,
-             position,record_position,order_time,at,route,finish_state,id_kind,hash,response_key,
-             content_name,content_group,content_start,content_length,text_keys,block_shape,message_pk,
-             blocks_hash)
+const UPSERT: &str =
+    "INSERT INTO message_parse(pk,input_pk,chain,message_id,session_id,source_start,
+             source_length,position,record_position,order_time,at,route,finish_state,id_kind,hash,
+             response_key,content_name,content_group,content_start,content_length,text_keys,
+             block_shape,blocks_hash)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
-         ON CONFLICT(input_pk,chain,message_id) DO UPDATE SET session_id=excluded.session_id,
-             source_start=excluded.source_start,source_length=excluded.source_length,
-             position=excluded.position,record_position=excluded.record_position,
-             order_time=excluded.order_time,at=excluded.at,route=excluded.route,
-             finish_state=excluded.finish_state,id_kind=excluded.id_kind,hash=excluded.hash,
-             response_key=excluded.response_key,content_name=excluded.content_name,
-             content_group=excluded.content_group,content_start=excluded.content_start,
-             content_length=excluded.content_length,text_keys=excluded.text_keys,
-             block_shape=excluded.block_shape,message_pk=excluded.message_pk,
-             blocks_hash=excluded.blocks_hash",
-    )?
-    .execute(params![
+         ON CONFLICT(pk) DO UPDATE SET
+             session_id=excluded.session_id,source_start=excluded.source_start,
+             source_length=excluded.source_length,position=excluded.position,
+             record_position=excluded.record_position,order_time=excluded.order_time,
+             at=excluded.at,route=excluded.route,finish_state=excluded.finish_state,
+             id_kind=excluded.id_kind,hash=excluded.hash,response_key=excluded.response_key,
+             content_name=excluded.content_name,content_group=excluded.content_group,
+             content_start=excluded.content_start,content_length=excluded.content_length,
+             text_keys=excluded.text_keys,block_shape=excluded.block_shape,
+             blocks_hash=excluded.blocks_hash";
+
+fn store_claim(tx: &Connection, held: &MessageStatement, old: Option<i64>) -> Result<()> {
+    let layout = held.layout.value()?;
+    tx.prepare_cached(UPSERT)?.execute(params![
+        old,
         held.input_pk,
         held.chain,
         held.id,
@@ -598,243 +511,305 @@ pub(super) fn put_beside(
         held.stored.group,
         held.stored.start,
         held.stored.length,
-        text_keys,
-        held.layout.value()?,
-        message_pk,
+        held.text_keys,
+        layout,
         held.blocks_hash,
     ])?;
     Ok(())
 }
 
-pub(super) fn take_from_beside(tx: &Connection, held: &MessageStatement) -> Result<()> {
+fn set_membership(tx: &Connection, statement_pk: i64, message_pk: Option<i64>) -> Result<()> {
     tx.prepare_cached(
-        "DELETE FROM message_other_parse WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
+        "UPDATE message_parse SET message_pk=?2 WHERE pk=?1 AND message_pk IS NOT ?2",
     )?
-    .execute(params![held.input_pk, held.chain, held.id])?;
+    .execute(params![statement_pk, message_pk])?;
     Ok(())
 }
 
-/// Records which message row a statement beside it belongs to.
-pub(super) fn set_beside(
-    tx: &Connection,
-    held: &MessageStatement,
-    message_pk: Option<i64>,
-) -> Result<()> {
-    tx.prepare_cached(
-        "UPDATE message_other_parse SET message_pk=?4
-         WHERE input_pk=?1 AND chain=?2 AND message_id=?3 AND message_pk IS NOT ?4",
-    )?
-    .execute(params![held.input_pk, held.chain, held.id, message_pk])?;
-    Ok(())
-}
-
-fn set_order_time(tx: &Connection, held: &MessageStatement, order_time: Option<i64>) -> Result<()> {
-    match &held.kept {
-        Kept::OnRow(row) => tx
-            .prepare_cached("UPDATE message SET order_time=?2 WHERE pk=?1")?
-            .execute(params![row.pk, order_time])?,
-        _ => tx
-            .prepare_cached(
-                "UPDATE message_other_parse SET order_time=?4
-                 WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
-            )?
-            .execute(params![held.input_pk, held.chain, held.id, order_time])?,
-    };
-    Ok(())
-}
-
-/// What a transaction did to the statements made under one stated message
-/// ID.
+/// What a transaction changed under one stated message ID.
 #[derive(Debug, Default)]
 pub(crate) struct ChangedMessage {
     /// A stored piece to visit in content order when the change wrote one.
     pub place: Option<(i64, i64)>,
-    /// Chains whose statement of it is withdrawn while it still sits on the
-    /// message's row: composition hands the row to another statement or
-    /// removes it.
-    pub withdrawn: Vec<(i64, i64)>,
 }
 
-/// A chain whose parse is being replaced: what the parse before it named
-/// and stated, and what the new one has stated since.
-#[derive(Debug, Default)]
-pub(crate) struct Restated {
-    /// What the statements of the parse before named.
-    pub named: crate::writer::statements::Named,
-    /// What it stated outside its messages and events
-    /// ([`crate::writer::statements::stated_outside_rows`]).
-    pub stated: [u8; 32],
-    /// The messages and events stated again, each with what the parse
-    /// before said of it ([`Said`]) when it stated it. Whether the new
-    /// parse says otherwise is judged from its last statement of each,
-    /// once the replacement has made them all: a chain that restates
-    /// whole conversations states a message many times on its way there.
-    pub messages: HashMap<String, Option<Said>>,
-    pub events: HashMap<String, Option<Said>>,
+impl ChangedMessage {
+    pub(in crate::writer) fn merge(&mut self, unit: Self) {
+        if let Some(place) = unit.place {
+            self.place = Some(self.place.map_or(place, |old| old.min(place)));
+        }
+    }
 }
 
-/// A digest of what a statement says of its message or event, wherever
-/// its content is stored: two statements with the same digest compose
-/// alike.
-pub(crate) type Said = [u8; 32];
-
-/// Whether another statement stands with `held`'s for its message: one
-/// beside the row it is on, or the row's own when it stands beside one.
-fn stands_with_others(tx: &Connection, held: &MessageStatement) -> Result<bool> {
-    Ok(match &held.kept {
-        Kept::OnRow(row) => tx.exists(
-            "SELECT EXISTS(SELECT 1 FROM message_other_parse WHERE message_pk=?1)",
-            [row.pk],
-        )?,
-        Kept::Beside(_) => true,
-        Kept::Nowhere => false,
-    })
+fn order_rank(key: &[u8]) -> (bool, &[u8]) {
+    (crate::encoding::order_time_of(key).is_none(), key)
 }
 
-/// Names a message for composition after a statement of it changed: by
-/// itself, which is right for a chain's appended statement of a message no
-/// other chain states. A caller that changes a message other statements
-/// name, or withdraws a statement, names its session whole too.
-pub(super) fn touch(held: &MessageStatement, touched: &mut ChangedNames) {
+fn touch(held: &MessageStatement, touched: &mut ChangedNames) {
     let place = (held.stored.group, held.stored.start);
-    let change = touched.messages.entry(held.id.clone()).or_default();
-    change.place = Some(change.place.map_or(place, |before| before.min(place)));
+    touched
+        .messages
+        .entry(held.id.clone())
+        .or_default()
+        .merge(ChangedMessage { place: Some(place) });
     touched.sessions.insert(held.session.clone());
-    touched.message_facts.insert(held.session.clone());
 }
 
-/// Withdraws a statement: one beside its message's row is removed, one on
-/// the row is left for composition to replace.
-pub(super) fn withdraw(
+fn touch_member(
     tx: &Connection,
     held: &MessageStatement,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    touched.released_groups.insert(held.stored.group);
-    if let Some(keys) = &held.text_keys {
-        touched
-            .released_texts
-            .extend(serde_json::from_str::<BTreeMap<usize, i64>>(keys)?.into_values());
+    if let Some(pk) = held.message_pk
+        && let Some(id) =
+            tx.scalar_optional::<String>("SELECT id FROM message WHERE pk=?1", [pk])?
+        && id != held.id
+    {
+        touched.messages.entry(id).or_default();
     }
+    Ok(())
+}
+
+/// A partial view can disagree with another source about a shared
+/// ordinal or complete a version whose hash it does not reproduce. Refuse
+/// that input inside its savepoint, without deciding any display fields.
+pub(in crate::writer) fn validate_sparse(tx: &Connection, touched: &ChangedNames) -> Result<()> {
+    if touched.messages.is_empty() && touched.whole.is_empty() {
+        return Ok(());
+    }
+    let mut ids = Identities::new(tx);
+    let mut names = BTreeSet::new();
+    for id in touched.messages.keys() {
+        names.insert(id.clone());
+        let shown = ids.message(id)?;
+        names.extend(ids.stated_messages(&shown)?);
+    }
+    let mut sessions = BTreeSet::new();
+    for name in &touched.whole {
+        sessions.insert(name.clone());
+        let shown = ids.session(name)?;
+        sessions.extend(ids.stated(&shown)?);
+    }
+    let mut sparse = BTreeSet::new();
+    for (sql, keys) in [(SPARSE_NAMES, names), (SPARSE_SESSIONS, sessions)] {
+        if keys.is_empty() {
+            continue;
+        }
+        for name in tx
+            .prepare_cached(sql)?
+            .query_map([serde_json::to_string(&keys)?], |r| r.get::<_, String>(0))?
+        {
+            let name = name?;
+            sparse.insert(ids.message(&name)?);
+            sparse.insert(name);
+        }
+    }
+    let mut reader = crate::content::Reader::with_group_cache();
+    for shown in sparse {
+        let mut standing = Vec::new();
+        for stated_id in ids.stated_messages(&shown)? {
+            for held in statements_of(tx, &stated_id)? {
+                let session = ids.session(&held.session)?;
+                if ids.named_in(&session, &held.id)? == shown {
+                    standing.push(held);
+                }
+            }
+        }
+        for suppliers in sparse_versions(&standing).values() {
+            if suppliers.len() > 1 {
+                parses::merge_version(tx, &mut reader, suppliers)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Other messages read membership and raw parent edges, never this key's
+/// displayed parent. A changed vote need not change either fact.
+fn parent_facts(
+    tx: &Connection,
+    reader: &mut crate::content::Reader,
+    touched: &mut ChangedNames,
+    witness: Option<&Witness>,
+    before: Option<&MessageStatement>,
+    after: Option<(&MessageStatement, &Option<MessageId>)>,
+) -> Result<()> {
+    let mut parent = |stored: ContentRange| -> Result<_> {
+        Ok(
+            crate::encoding::read_message_fields(reader.bytes(tx, stored)?)?
+                .0
+                .parent,
+        )
+    };
+    // A correction in place cannot change membership.
+    if let (Some(old), Some((new, row))) = (before, after)
+        && old.session == new.session
+    {
+        if old.hash != new.hash
+            && touched.message_facts.get(&old.session) != Some(&MessageScope::Ancestry)
+            && parent(old.stored)?.as_ref() != row.as_ref()
+        {
+            touched
+                .message_facts
+                .insert(old.session.clone(), MessageScope::Ancestry);
+        }
+        return Ok(());
+    }
+
+    // A move loses one claim and gains another. An overlapping source
+    // that still states the same edge establishes locality in either
+    // direction, even if the two versions have different text.
+    let lost = before.map(|held| (held, None));
+    let gained = after.map(|(held, row)| (held, Some(row)));
+    for (held, incoming) in lost.into_iter().chain(gained) {
+        if touched.message_facts.get(&held.session) == Some(&MessageScope::Ancestry) {
+            continue;
+        }
+        if let Some(other) = witness.filter(|other| other.session == held.session) {
+            if other.hash == held.hash {
+                continue;
+            }
+            let edge = match incoming {
+                Some(row) => row.clone(),
+                None => parent(held.stored)?,
+            };
+            if edge.is_none() || edge == parent(other.stored)? {
+                continue;
+            }
+        }
+        // With no remaining witness, withdrawing a claim can also
+        // remove an edge. Avoid decoding every withdrawn singleton.
+        let scope = if incoming.is_some_and(Option::is_none) {
+            MessageScope::Membership
+        } else {
+            MessageScope::Ancestry
+        };
+        touched.message_facts.insert(held.session.clone(), scope);
+    }
+    Ok(())
+}
+
+fn withdraw(tx: &Connection, held: &MessageStatement, touched: &mut ChangedNames) -> Result<()> {
+    dirty_order(held, touched);
     touch(held, touched);
-    touched.compose_whole(tx, &held.session)?;
-    match &held.kept {
-        Kept::OnRow(_) => touched
-            .messages
-            .entry(held.id.clone())
-            .or_default()
-            .withdrawn
-            .push((held.input_pk, held.chain)),
-        _ => take_from_beside(tx, held)?,
-    }
+    touch_member(tx, held, touched)?;
+    touched.released_groups.insert(held.stored.group);
+    parses::release_text_keys(touched, &held.text_keys)?;
+    tx.prepare_cached("DELETE FROM message_parse WHERE pk=?1")?
+        .execute([held.pk])?;
+    // Hook fields are stated by chain and message ID.
     tx.prepare_cached(
-        "DELETE FROM message_hook_field WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
+        "DELETE FROM message_hook_field WHERE input_pk=?1 AND chain=?2 AND message_id=?3
+           AND NOT EXISTS(SELECT 1 FROM message_parse WHERE input_pk=?1 AND chain=?2 AND message_id=?3)",
     )?
     .execute(params![held.input_pk, held.chain, held.id])?;
     Ok(())
 }
 
-/// Withdraws the message statements a chain made before its replacement
-/// began and has not made again. Says whether its statements differ from
-/// those of the parse before: one withdrawn, one new, or one that says
-/// otherwise.
+/// Read only IDs with missing claims. A native ChatGPT ID may be restated
+/// in one conversation and withdrawn in another in the very same chain.
 pub(in crate::writer) fn withdraw_unrestated(
     tx: &Connection,
     input_pk: i64,
     chain: i64,
     restated: &Restated,
     touched: &mut ChangedNames,
-) -> Result<bool> {
-    let mut differ = false;
-    for held in of_chain(tx, input_pk, chain)? {
-        match restated.messages.get(&held.id) {
-            None => {
-                withdraw(tx, &held, touched)?;
-                differ = true;
-            }
-            Some(before) => differ |= *before != Some(held.said()),
-        }
-    }
-    Ok(differ)
-}
-
-/// Where a chain's messages of one session end.
-#[derive(Debug, Clone, Copy)]
-struct SessionEnd {
-    place: (i64, i64),
-    order_time: Option<i64>,
-}
-
-fn session_end(
-    tx: &Connection,
-    chain: &parses::Chain<'_>,
-    session: &str,
-) -> Result<Option<SessionEnd>> {
-    Ok(tx
-        .prepare_cached(SESSION_END)?
-        .query_row(params![chain.input_pk, chain.chain, session], |r| {
-            Ok(SessionEnd {
-                place: (r.get(0)?, r.get(1)?),
-                order_time: r.get(2)?,
-            })
-        })
-        .optional()?)
-}
-
-fn set_session_end(
-    tx: &Connection,
-    chain: &parses::Chain<'_>,
-    session: &str,
-    end: SessionEnd,
 ) -> Result<()> {
-    tx.prepare_cached(
-        "INSERT INTO chain_session_end(input_pk,chain,session_id,position,record_position,order_time)
-         VALUES (?1,?2,?3,?4,?5,?6)
-         ON CONFLICT(input_pk,chain,session_id) DO UPDATE SET position=excluded.position,
-             record_position=excluded.record_position,order_time=excluded.order_time",
-    )?
-    .execute(params![
-        chain.input_pk,
-        chain.chain,
-        session,
-        end.place.0,
-        end.place.1,
-        end.order_time
-    ])?;
-    Ok(())
-}
-
-/// One statement of a chain's session in its place among the others: one
-/// already stored, or the step's message `stepped`.
-struct InPlace<'a> {
-    place: (i64, i64),
-    id: &'a str,
-    at: Option<i64>,
-    stored: Option<&'a MessageStatement>,
-    stepped: usize,
-}
-
-/// The place of each message of a step in its chain: its position, then
-/// its order within its record when it has no position of its own.
-fn message_places(step: &ParsePart) -> Result<Vec<(i64, i64)>> {
-    // Messages one record holds share its offset; their order in the record
-    // breaks the tie.
-    let mut in_record = BTreeMap::<u64, i64>::new();
-    step.output
+    let missing: BTreeSet<_> = restated
         .messages
         .iter()
-        .enumerate()
-        .map(|(i, row)| {
-            Ok(match step.message_position(i)? {
-                Some(order) => (order, 0),
-                None => {
-                    let next = in_record.entry(row.offset).or_default();
-                    *next += 1;
-                    (parses::position(row.offset)?, *next - 1)
+        .filter_map(|((id, _), seen)| (!seen).then_some(id.as_str()))
+        .collect();
+    let mut reader = crate::content::Reader::with_group_cache();
+    let mut missing = missing.into_iter();
+    loop {
+        let page: Vec<_> = missing.by_ref().take(256).collect();
+        if page.is_empty() {
+            return Ok(());
+        }
+        for found in admission(tx, &page, (input_pk, chain))?.into_values() {
+            for held in &found.own {
+                if restated.messages.get(&held.session_key()) == Some(&false) {
+                    parent_facts(
+                        tx,
+                        &mut reader,
+                        touched,
+                        found.witness.as_ref(),
+                        Some(held),
+                        None,
+                    )?;
+                    withdraw(tx, held, touched)?;
                 }
-            })
-        })
-        .collect()
+            }
+        }
+    }
+}
+
+type Coordinate = (i64, i64, String);
+pub(in crate::writer) type OrderChanges = BTreeMap<(i64, i64, String), (Coordinate, Coordinate)>;
+
+fn dirty_order(held: &MessageStatement, touched: &mut ChangedNames) {
+    let key = (held.position, held.record_position, held.id.clone());
+    let (first, last) = touched
+        .order
+        .entry((held.input_pk, held.chain, held.session.clone()))
+        .or_insert_with(|| (key.clone(), key.clone()));
+    if key < *first {
+        *first = key;
+    } else if key > *last {
+        *last = key;
+    }
+}
+
+/// Only surviving statements contribute. Before the interval the prefix is
+/// intact. Beyond it an unchanged maximum proves the entire suffix intact.
+pub(in crate::writer) fn fold_order(tx: &Connection, touched: &mut ChangedNames) -> Result<()> {
+    const PAGE: usize = 256;
+    for ((input, chain, session), (mut start, last)) in std::mem::take(&mut touched.order) {
+        let mut running: Option<i64> = tx
+            .prepare_cached(PREDECESSOR)?
+            .query_row(
+                params![input, chain, session, start.0, start.1, start.2],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let mut resume: Option<i64> = None;
+        loop {
+            let mut updates = Vec::new();
+            let mut done = false;
+            {
+                let mut query = tx.prepare_cached(ORDER_PAGE)?;
+                let mut rows = query.query(params![
+                    input, chain, session, start.0, start.1, start.2, resume, PAGE
+                ])?;
+                let mut count = 0;
+                while let Some(row) = rows.next()? {
+                    count += 1;
+                    start = (row.get(0)?, row.get(1)?, row.get(2)?);
+                    let pk: i64 = row.get(3)?;
+                    resume = Some(pk);
+                    running = running.max(row.get(4)?);
+                    if running != row.get::<_, Option<i64>>(5)? {
+                        updates.push((pk, running, start.2.clone()));
+                    } else if start > last {
+                        done = true;
+                        break;
+                    }
+                }
+                done |= count < PAGE;
+            }
+            for (pk, time, id) in updates {
+                tx.prepare_cached("UPDATE message_parse SET order_time=?2 WHERE pk=?1")?
+                    .execute(params![pk, time])?;
+                touched.messages.entry(id).or_default();
+            }
+            if done {
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The key of every text the messages `indexes` of `step` hold, by hash:
@@ -842,13 +817,13 @@ fn message_places(step: &ParsePart) -> Result<Vec<(i64, i64)>> {
 /// one given out.
 fn step_texts(
     tx: &Connection,
-    step: &ParsePart,
-    indexes: &[usize],
+    step: &PreparedPart,
+    indexes: impl Iterator<Item = usize>,
 ) -> Result<HashMap<[u8; 32], i64>> {
     let mut wanted = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for &i in indexes {
-        for hash in step.prepared.messages[i].texts.iter().flatten() {
+    for i in indexes {
+        for hash in step.rows.messages[i].1.texts.iter().flatten() {
             if seen.insert(*hash) {
                 wanted.push(*hash);
             }
@@ -872,7 +847,7 @@ fn step_texts(
             continue;
         }
         let prepared = step
-            .prepared
+            .rows
             .texts
             .get(&hash)
             .ok_or_else(|| StoreError::Invalid("a new text has no prepared bytes".into()))?;
@@ -917,872 +892,812 @@ fn text_keys(texts: &[Option<[u8; 32]>], resolved: &HashMap<[u8; 32], i64>) -> R
     Ok(serde_json::to_string(&keys)?)
 }
 
-/// Whether a stored statement holds the same bytes as a prepared message.
-/// Version equality alone does not establish it: some packs name values
-/// left in their own chain's bytes by their place there, so equal bytes
-/// mean the same only within one chain (`own`).
-fn same_bytes(
-    tx: &Connection,
-    reader: &mut crate::content::Reader,
-    step: &ParsePart,
+/// One selected occurrence and the other observations of its source slot.
+struct Slot {
     index: usize,
-    held: &MessageStatement,
-    own: bool,
-    decoded: &mut Option<(usize, Vec<u8>)>,
-) -> Result<bool> {
-    let incoming = &step.prepared.messages[index];
-    if held.hash != incoming.hash
-        || u64::try_from(held.stored.length).ok() != Some(incoming.content.length)
-        || !incoming.has_all_blocks()
-        || !held.layout.is_complete()
-        || (!own
-            && !step.output.messages[index]
-                .attributes
-                .stored_fields
-                .is_empty())
-    {
-        return Ok(false);
-    }
-    // The step's pieces lie in its groups in order: the group decoded for
-    // the piece before serves this one.
-    let place = incoming.content;
-    if decoded
-        .as_ref()
-        .is_none_or(|(group, _)| *group != place.group)
-    {
-        *decoded = Some((
-            place.group,
-            crate::content::decode(&step.prepared.content.get(place.group)?.body)?,
-        ));
-    }
-    let packed = decoded
-        .as_ref()
-        .and_then(|(_, bytes)| {
-            bytes.get(place.start as usize..(place.start + place.length) as usize)
-        })
-        .ok_or_else(|| StoreError::internal("a prepared piece lies outside its group"))?;
-    Ok(reader.bytes(tx, held.stored)? == packed)
+    place: (i64, i64),
+    occurrences: Vec<usize>,
 }
 
-/// Which sessions are shown under their own ID and show no copy.
-struct PlainSessions<'a, 'c> {
-    ids: &'a mut Identities<'c>,
-    known: HashMap<String, bool>,
-}
-
-impl PlainSessions<'_, '_> {
-    fn is(&mut self, session: &str) -> Result<bool> {
-        if let Some(plain) = self.known.get(session) {
-            return Ok(*plain);
-        }
-        let plain = self.ids.session(session)? == session && self.ids.copies(session)?.is_empty();
-        self.known.insert(session.to_owned(), plain);
-        Ok(plain)
-    }
-
-    /// Whether the sessions a message's own names are scoped to are plain:
-    /// its session and the one its ID names. A message of such a session
-    /// names its parent and its calls as its source did
-    /// ([`Identities::named_in`]).
-    fn names_only(&mut self, message: &Message) -> Result<bool> {
-        let mut named = vec![message.session.to_string()];
-        named.extend(super::super::identity::message_session(
-            &message.id.to_string(),
-        ));
-        for session in &named {
-            if !self.is(session)? {
-                return Ok(false);
+fn slots(step: &PreparedPart) -> Result<BTreeMap<String, BTreeMap<String, Slot>>> {
+    let mut slots = BTreeMap::<String, BTreeMap<String, Slot>>::new();
+    let mut in_record = BTreeMap::<u64, i64>::new();
+    for (i, (row, _)) in step.rows.messages.iter().enumerate() {
+        let offset = parses::position(row.offset)?;
+        let place = match step.message_position(i)? {
+            Some(order) => (order, 0),
+            None => {
+                let next = in_record.entry(row.offset).or_default();
+                *next += 1;
+                (offset, *next - 1)
             }
-        }
-        Ok(true)
-    }
-}
-
-/// What a step's messages meet in the index, read before any of them is
-/// written.
-#[derive(Default)]
-pub(in crate::writer) struct StepMessages {
-    ids: Vec<String>,
-    /// The messages of the step that are taken, in step order, and whether
-    /// the chain keeps each as its statement of the message.
-    taken: Vec<usize>,
-    keeps: Vec<bool>,
-    places: Vec<(i64, i64)>,
-    order_times: Vec<Option<i64>>,
-    stored: HashMap<String, Stated>,
-    /// Stored pieces that hold the bytes a taken message holds.
-    shared: HashMap<usize, ContentRange>,
-    /// The step's content groups packed without the pieces `shared` names.
-    pub repacked: HashMap<usize, crate::content::RepackedGroup>,
-}
-
-/// Reads what the messages of a parse step meet in the index and settles
-/// the order times of the statements the chain keeps.
-pub(in crate::writer) fn read(
-    tx: &Connection,
-    chain: &parses::Chain<'_>,
-    step: &ParsePart,
-    touched: &mut ChangedNames,
-) -> Result<StepMessages> {
-    if step.output.messages.is_empty() {
-        return Ok(StepMessages::default());
-    }
-    let places = message_places(step)?;
-    let restates = step.repeats_whole_conversations;
-    // A message ID the step states more than once is one statement: a
-    // chain that restates whole conversations keeps its last, any other
-    // its first. Statements of one version that each select some of its
-    // blocks (a bundle's partial views) are taken in turn and merged.
-    let mut by_id = BTreeMap::<&polylogue_model::MessageId, Vec<usize>>::new();
-    for (i, row) in step.output.messages.iter().enumerate() {
-        by_id.entry(&row.message.id).or_default().push(i);
-    }
-    let mut taken = Vec::with_capacity(by_id.len());
-    for of_id in by_id.values() {
-        let winner = if restates {
-            *of_id.last().expect("a statement")
-        } else {
-            of_id[0]
         };
-        let chosen = &step.prepared.messages[winner];
-        if of_id.iter().any(|&other| {
-            let other = &step.prepared.messages[other];
-            other.hash == chosen.hash && !other.same_layout(chosen)
-        }) {
-            taken.extend(of_id.iter().copied());
+        let id = row.id.to_string();
+        let key = statement_session(&id, &row.session().to_string()).to_owned();
+        let slot = slots
+            .entry(id)
+            .or_default()
+            .entry(key)
+            .or_insert_with(|| Slot {
+                index: i,
+                place,
+                occurrences: Vec::new(),
+            });
+        slot.occurrences.push(i);
+        let previous = step.rows.messages[slot.index].0.offset;
+        // The first equal offset wins within a forward callback, the
+        // last within a restatement.
+        let preferred = if step.repeats_whole_conversations {
+            row.offset >= previous
         } else {
-            taken.push(winner);
+            row.offset < previous
+        };
+        if preferred {
+            slot.index = i;
+            slot.place = place;
         }
     }
-    taken.sort_unstable();
-    let ids: Vec<String> = step
-        .output
-        .messages
-        .iter()
-        .map(|row| row.message.id.to_string())
-        .collect();
-    let distinct: Vec<&str> = by_id.values().map(|of_id| ids[of_id[0]].as_str()).collect();
-    // What is stored under the step's IDs, read once; an ID the step takes
-    // a second time is read again, after its first statement is written.
-    let mut stored = stated_each(tx, &distinct)?;
-    let mut reader = crate::content::Reader::with_group_cache();
-    let replacing = touched
-        .replaced
-        .contains_key(&(chain.input_pk, chain.chain));
-
-    // Which statements the chain keeps: where it first states a message,
-    // or where it last does when it restates whole conversations.
-    let own_of = |stored: &HashMap<String, Stated>, i: usize| {
-        stored
-            .get(&ids[i])
-            .and_then(|found| found.of(chain.input_pk, chain.chain))
-            .cloned()
-    };
-    let mut keeps = vec![false; ids.len()];
-    let mut once = std::collections::HashSet::new();
-    for &i in &taken {
-        let offset = parses::position(step.output.messages[i].offset)?;
-        // A statement from before the replacement began stands for the
-        // replaced parse, not for this one.
-        let own = own_of(&stored, i).filter(|own| {
-            !replacing
-                || touched.replaced[&(chain.input_pk, chain.chain)]
-                    .messages
-                    .contains_key(&own.id)
-        });
-        keeps[i] = once.insert(&ids[i])
-            && !own.is_some_and(|own| {
-                if restates {
-                    offset < own.start
-                } else {
-                    offset > own.start
-                }
-            });
-    }
-
-    // Order times: the latest source time of each kept statement and the
-    // chain's statements before it in its session. A step whose kept
-    // statements all come after the chain's stored ones continues from
-    // where they end; any other is placed among them.
-    let mut order_times = vec![None; ids.len()];
-    let mut by_session = BTreeMap::<String, Vec<usize>>::new();
-    for &i in &taken {
-        if keeps[i] {
-            by_session
-                .entry(step.output.messages[i].message.session.to_string())
-                .or_default()
-                .push(i);
-        }
-    }
-    let mut chain_statements: Option<Vec<MessageStatement>> = None;
-    for (session, indexes) in &mut by_session {
-        // Statements a source gives one place are ordered by their IDs, as
-        // the session's order breaks its ties.
-        indexes.sort_by(|&a, &b| (places[a], &ids[a]).cmp(&(places[b], &ids[b])));
-        let end = session_end(tx, chain, session)?;
-        let at = |i: usize| step.output.messages[i].message.at.map(Timestamp::unix_ms);
-        let after_end = end.is_none_or(|end| end.place < places[indexes[0]]);
-        if after_end && !restates {
-            let mut time = end.and_then(|end| end.order_time);
-            for &i in indexes.iter() {
-                time = time.max(at(i));
-                order_times[i] = time;
-            }
-            let last = *indexes.last().expect("a kept statement");
-            set_session_end(
-                tx,
-                chain,
-                session,
-                SessionEnd {
-                    place: places[last],
-                    order_time: time,
-                },
-            )?;
-            continue;
-        }
-        // Among the chain's stored statements of the session: all of them
-        // in place order, with this step's in the places it gives them.
-        if chain_statements.is_none() {
-            // A statement this transaction changed waits beside the row
-            // that still carries the one it replaces; the one on the row is
-            // the chain's no longer.
-            let mut standing = of_chain(tx, chain.input_pk, chain.chain)?;
-            standing.retain(|held| {
-                !(matches!(held.kept, Kept::OnRow(_))
-                    && touched.messages.get(&held.id).is_some_and(|change| {
-                        change.withdrawn.contains(&(chain.input_pk, chain.chain))
-                    }))
-            });
-            chain_statements = Some(standing);
-        }
-        let stepped: HashMap<&str, usize> = indexes.iter().map(|&i| (ids[i].as_str(), i)).collect();
-        let mut ordered = Vec::<InPlace<'_>>::new();
-        for held in chain_statements.as_ref().expect("read above") {
-            if held.session != *session
-                || stepped.contains_key(held.id.as_str())
-                || (replacing
-                    && !touched.replaced[&(chain.input_pk, chain.chain)]
-                        .messages
-                        .contains_key(&held.id))
-            {
-                continue;
-            }
-            ordered.push(InPlace {
-                place: held.place(),
-                id: &held.id,
-                at: held.at,
-                stored: Some(held),
-                stepped: 0,
-            });
-        }
-        for &i in indexes.iter() {
-            ordered.push(InPlace {
-                place: places[i],
-                id: &ids[i],
-                at: at(i),
-                stored: None,
-                stepped: i,
-            });
-        }
-        ordered.sort_by(|a, b| (a.place, a.id).cmp(&(b.place, b.id)));
-        let mut time = None;
-        let mut last = None;
-        for placed in ordered {
-            time = time.max(placed.at);
-            last = Some(SessionEnd {
-                place: placed.place,
-                order_time: time,
-            });
-            match placed.stored {
-                None => order_times[placed.stepped] = time,
-                Some(held) if held.order_time != time => {
-                    set_order_time(tx, held, time)?;
-                    touch(held, touched);
-                    if stands_with_others(tx, held)? {
-                        touched.compose_whole(tx, &held.session)?;
-                    }
-                    // What was read under the step's IDs before this loop
-                    // is written from below: it takes the time too.
-                    if let Some(found) = stored.get_mut(&held.id) {
-                        for stated in &mut found.statements {
-                            if stated.of(chain.input_pk, chain.chain) {
-                                stated.order_time = time;
-                            }
-                        }
-                    }
-                }
-                Some(_) => {}
-            }
-        }
-        if let Some(last) = last {
-            set_session_end(tx, chain, session, last)?;
-        }
-    }
-
-    // A statement that holds the bytes a stored statement of its message
-    // holds names that piece and stores nothing; the groups it would have
-    // been stored in are packed without it.
-    let mut shared = HashMap::<usize, ContentRange>::new();
-    let mut decoded = None;
-    for &i in &taken {
-        if !keeps[i] {
-            continue;
-        }
-        if let Some(found) = stored.get(&ids[i]) {
-            let own = found.of(chain.input_pk, chain.chain);
-            if let Some(own) = own
-                && same_bytes(tx, &mut reader, step, i, own, true, &mut decoded)?
-            {
-                shared.insert(i, own.stored);
-                continue;
-            }
-            for held in &found.statements {
-                if !held.of(chain.input_pk, chain.chain)
-                    && same_bytes(tx, &mut reader, step, i, held, false, &mut decoded)?
-                {
-                    shared.insert(i, held.stored);
-                    break;
-                }
-            }
-        }
-    }
-    let mut repacked = HashMap::new();
-    if !shared.is_empty() {
-        let mut kept_groups: std::collections::HashSet<usize> = step
-            .prepared
-            .events
-            .iter()
-            .map(|event| event.content.group)
-            .collect();
-        let mut omitted = HashMap::<usize, Vec<std::ops::Range<u64>>>::new();
-        for (index, value) in step.prepared.messages.iter().enumerate() {
-            let piece = value.content;
-            if shared.contains_key(&index) {
-                omitted
-                    .entry(piece.group)
-                    .or_default()
-                    .push(piece.start..piece.start + piece.length);
-            } else {
-                kept_groups.insert(piece.group);
-            }
-        }
-        for (group, ranges) in omitted {
-            if kept_groups.contains(&group) {
-                repacked.insert(
-                    group,
-                    crate::content::RepackedGroup::new(step.prepared.content.get(group)?, ranges)?,
-                );
-            }
-        }
-    }
-    Ok(StepMessages {
-        ids,
-        taken,
-        keeps,
-        places,
-        order_times,
-        stored,
-        shared,
-        repacked,
-    })
+    Ok(slots)
 }
 
-/// Writes the message statements a parse step makes, from what [`read`]
-/// found.
+enum Body {
+    Prepared,
+    Retained,
+    Shared(ContentRange),
+    Union { prior: bool, fragments: Vec<usize> },
+}
+
+struct Edit {
+    index: usize,
+    place: (i64, i64),
+    prior: Option<MessageStatement>,
+    witness: Option<Witness>,
+    keep_place: bool,
+    body: Body,
+}
+
+/// Compare pieces while selecting slots for one prepared part. Group numbers
+/// are local to this part and row IDs belong to the current index transaction.
+struct SourceReader<'a> {
+    step: &'a PreparedPart,
+    stored: &'a mut crate::content::Reader,
+    // Keep only the latest comparison for each incoming frame.
+    group_matches: HashMap<usize, (i64, bool)>,
+    decoded: Option<(usize, Vec<u8>)>,
+}
+
+impl SourceReader<'_> {
+    fn same_piece(
+        &mut self,
+        tx: &Connection,
+        place: crate::content::PieceLocation,
+        stored: ContentRange,
+    ) -> Result<bool> {
+        if u64::try_from(stored.length).ok() != Some(place.length) {
+            return Ok(false);
+        }
+        let group = self.step.rows.content.get(place.group)?;
+        // The full compressed hash names one immutable frame. An equal
+        // range in that frame proves equality without inflating either copy.
+        if u64::try_from(stored.start).ok() == Some(place.start) {
+            let same = match self.group_matches.get(&place.group) {
+                Some(&(id, same)) if id == stored.group => same,
+                _ => {
+                    let same = tx.scalar(
+                        "SELECT hash=?2 FROM content_group WHERE id=?1",
+                        params![stored.group, group.hash],
+                    )?;
+                    self.group_matches.insert(place.group, (stored.group, same));
+                    same
+                }
+            };
+            if same {
+                return Ok(true);
+            }
+        }
+
+        // Neighbours and omissions can change the frame or move the piece.
+        if self
+            .decoded
+            .as_ref()
+            .is_none_or(|(index, _)| *index != place.group)
+        {
+            self.decoded = Some((place.group, crate::content::decode(&group.body)?));
+        }
+        let packed = self
+            .decoded
+            .as_ref()
+            .and_then(|(_, bytes)| {
+                bytes.get(place.start as usize..(place.start + place.length) as usize)
+            })
+            .ok_or_else(|| StoreError::internal("a prepared piece lies outside its group"))?;
+        Ok(self.stored.bytes(tx, stored)? == packed)
+    }
+
+    fn reuse(
+        &mut self,
+        tx: &Connection,
+        i: usize,
+        own: Option<&MessageStatement>,
+        witness: Option<&Witness>,
+    ) -> Result<Body> {
+        let step = self.step;
+        let (row, incoming) = &step.rows.messages[i];
+        if let Some(own) = own
+            && own.hash == incoming.hash
+            && own.layout == incoming.layout()
+            && self.same_piece(tx, incoming.content, own.stored)?
+        {
+            // A sparse view names the complete version. Its packed
+            // piece omits dictionary text, so a replacement must still
+            // resolve the actual texts it brought.
+            return Ok(if incoming.has_all_blocks() {
+                Body::Retained
+            } else {
+                Body::Shared(own.stored)
+            });
+        }
+        // A stored-field marker refers to bytes in its own chain. The
+        // same marker in a different chain need not name the same value.
+        if let Some(witness) = witness
+            && row.attributes.stored_fields.is_empty()
+        {
+            if witness.hash == incoming.hash
+                && witness.layout == incoming.layout()
+                && self.same_piece(tx, incoming.content, witness.stored)?
+            {
+                return Ok(Body::Shared(witness.stored));
+            }
+            if incoming.has_all_blocks() {
+                let mut pieces = tx.prepare_cached(SHARED_PIECES)?;
+                let mut rows = pieces.query(params![
+                    row.id.to_string(),
+                    incoming.hash,
+                    incoming.content.length
+                ])?;
+                while let Some(piece) = rows.next()? {
+                    let stored = ContentRange {
+                        group: piece.get(0)?,
+                        start: piece.get(1)?,
+                        length: piece.get(2)?,
+                    };
+                    if stored != witness.stored && self.same_piece(tx, incoming.content, stored)? {
+                        return Ok(Body::Shared(stored));
+                    }
+                }
+            }
+        }
+        Ok(Body::Prepared)
+    }
+
+    /// An equal offset in a later callback can finish a growing message.
+    /// A pre-reset claim can lend bytes, never a vote or a sparse fragment.
+    fn select(
+        &mut self,
+        tx: &Connection,
+        slot: Slot,
+        prior: Option<MessageStatement>,
+        witness: Option<Witness>,
+        live: bool,
+    ) -> Result<Option<Edit>> {
+        let step = self.step;
+        let Slot {
+            index,
+            place,
+            occurrences,
+        } = slot;
+        let (row, chosen) = &step.rows.messages[index];
+        let offset = parses::position(row.offset)?;
+        let current = prior.as_ref().filter(|_| live);
+        let kept = current.filter(|old| {
+            if step.repeats_whole_conversations {
+                old.start > offset
+            } else {
+                old.start < offset
+            }
+        });
+        let hash = kept.map_or(chosen.hash.as_slice(), |old| old.hash.as_slice());
+        let same = current.filter(|old| old.hash == hash);
+        let fragments: Vec<_> = occurrences
+            .into_iter()
+            .filter(|&i| step.rows.messages[i].1.hash.as_slice() == hash)
+            .collect();
+        let partial = same.is_some_and(|old| !old.layout.is_complete())
+            || fragments
+                .iter()
+                .any(|&i| !step.rows.messages[i].1.has_all_blocks());
+        let keep_place = kept.is_some();
+        let body = if partial && !fragments.is_empty() && (fragments.len() > 1 || same.is_some()) {
+            Body::Union {
+                prior: same.is_some(),
+                fragments,
+            }
+        } else if keep_place {
+            return Ok(None);
+        } else {
+            self.reuse(tx, index, prior.as_ref(), witness.as_ref())?
+        };
+        Ok(Some(Edit {
+            index,
+            place,
+            prior,
+            witness,
+            keep_place,
+            body,
+        }))
+    }
+}
+
+/// Finish all omissions in the prepared frames before placing any of
+/// their surviving messages or events.
+fn select_edits(
+    tx: &Connection,
+    source: (i64, i64),
+    step: &PreparedPart,
+    groups: &mut crate::content::StoredGroupRows<'_>,
+    touched: &mut ChangedNames,
+    stored: &mut crate::content::Reader,
+) -> Result<Vec<Edit>> {
+    let mut reader = SourceReader {
+        step,
+        group_matches: HashMap::new(),
+        stored,
+        decoded: None,
+    };
+    let mut edits = Vec::new();
+    let mut names = slots(step)?.into_iter();
+    loop {
+        let page: Vec<_> = names.by_ref().take(256).collect();
+        if page.is_empty() {
+            break;
+        }
+        let ids: Vec<_> = page.iter().map(|(id, _)| id.as_str()).collect();
+        let mut previous = admission(tx, &ids, source)?;
+        for (id, slots) in page {
+            let mut found = previous.remove(&id).unwrap_or_default();
+            for (key, slot) in slots {
+                let position = found
+                    .own
+                    .iter()
+                    .position(|old| key.is_empty() || old.session == key);
+                let prior = position.map(|pos| found.own.swap_remove(pos));
+                let live = touched.replaced.get_mut(&source).is_none_or(|replacement| {
+                    replacement.rows.messages.insert((id.clone(), key), true) == Some(true)
+                });
+                for &i in &slot.occurrences {
+                    if i != slot.index {
+                        groups.omit(step.rows.messages[i].1.content);
+                    }
+                }
+                let selected = slot.index;
+                let edit = reader.select(tx, slot, prior, found.witness.clone(), live)?;
+                if !matches!(edit.as_ref().map(|edit| &edit.body), Some(Body::Prepared)) {
+                    groups.omit(step.rows.messages[selected].1.content);
+                }
+                edits.extend(edit);
+            }
+        }
+    }
+    edits.sort_unstable_by_key(|edit| edit.index);
+    Ok(edits)
+}
+
+/// Apply one edit per source slot.
 pub(in crate::writer) fn write(
     tx: &Connection,
     chain: &parses::Chain<'_>,
-    step: &ParsePart,
-    read: StepMessages,
+    step: &PreparedPart,
     groups: &mut crate::content::StoredGroupRows<'_>,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    let StepMessages {
-        ids,
-        taken,
-        keeps,
-        places,
-        order_times,
-        mut stored,
-        shared,
-        repacked: _,
-    } = read;
-    if taken.is_empty() {
+    if step.rows.messages.is_empty() {
         return Ok(());
     }
     let mut reader = crate::content::Reader::with_group_cache();
-    let replacing = touched
-        .replaced
-        .contains_key(&(chain.input_pk, chain.chain));
-    let written: Vec<usize> = taken.iter().copied().filter(|&i| keeps[i]).collect();
-    let mut texts: Option<HashMap<[u8; 32], i64>> = None;
-    let message_rows = match &step.message_rows {
-        Some(rows) if rows.route == chain.route => std::sync::Arc::clone(rows),
-        _ => std::sync::Arc::new(crate::writer::message_rows::of_part(step, chain.route)?),
-    };
-    let mut ids_now = Identities::new(tx);
-    let mut plain = PlainSessions {
-        ids: &mut ids_now,
-        known: HashMap::new(),
-    };
-    let mut facts = ParseFacts::default();
-    let mut sessions = BTreeMap::<String, i64>::new();
-    let mut new_messages = Vec::new();
-    let mut met = std::collections::HashSet::new();
-    for &i in &taken {
-        let row = &step.output.messages[i];
-        let prepared = &step.prepared.messages[i];
-        let id = &ids[i];
-        let found = if met.insert(id.as_str()) {
-            stored.remove(id).unwrap_or_default()
-        } else {
-            stated(tx, id)?
-        };
-        let own = found.of(chain.input_pk, chain.chain);
-        // The message is more than this chain's appended statement of it:
-        // another chain states it, a row under its ID carries another
-        // message's statement, or its session's names are a copy's.
-        let more_than_an_append = found
-            .statements
+    let edits = select_edits(
+        tx,
+        (chain.input_pk, chain.chain),
+        step,
+        groups,
+        touched,
+        &mut reader,
+    )?;
+    let texts = step_texts(
+        tx,
+        step,
+        edits
             .iter()
-            .any(|other| !other.of(chain.input_pk, chain.chain))
-            || found.shown.as_ref().is_some_and(|row| {
-                !found
-                    .statements
-                    .iter()
-                    .any(|held| held.row().is_some_and(|on| on.pk == row.pk))
-            })
-            || !plain.names_only(&row.message)?;
-        // Statements of one version that each select some of its blocks
-        // are one statement holding every block any of them selected.
-        let merged = match own {
-            Some(own)
-                if own.hash == prepared.hash
-                    && (!prepared.has_all_blocks() || !own.layout.is_complete())
-                    && (!replacing
-                        || touched.replaced[&(chain.input_pk, chain.chain)]
-                            .messages
-                            .contains_key(&own.id)) =>
-            {
-                let previous = parses::read_known_parse(
-                    tx,
-                    &mut reader,
-                    &own.texts(tx)?,
-                    &own.layout,
-                    &own.hash,
-                    own.stored,
-                )?;
-                let mut incoming = row.message.clone();
-                let stored_value = step.prepared.message_value(i)?;
-                crate::writer::attachments::restore_values(
-                    &mut incoming.blocks,
-                    &stored_value.blocks,
-                )?;
-                Some(
-                    previous
-                        .selection
-                        .merge(&previous.message, &prepared.selection(), &incoming)?
-                        .ok_or(polylogue_model::bundle::BundleError::SourceVersionMismatch)?,
-                )
-            }
-            _ => None,
+            .filter(|e| matches!(e.body, Body::Prepared | Body::Shared(_)))
+            .map(|e| e.index),
+    )?;
+    for edit in edits {
+        let Edit {
+            index: i,
+            place,
+            prior,
+            witness,
+            keep_place,
+            body,
+        } = edit;
+        let (row, prepared) = &step.rows.messages[i];
+        let own = prior.as_ref();
+        let (evidence, replace_fields) = match &body {
+            Body::Union { prior, fragments } => (fragments.as_slice(), !prior),
+            _ => (std::slice::from_ref(&i), true),
         };
-        if !keeps[i] && merged.is_none() {
-            continue;
-        }
-        if replacing {
-            touched
-                .replaced
-                .get_mut(&(chain.input_pk, chain.chain))
-                .expect("a replacement")
-                .messages
-                .entry(id.clone())
-                .or_insert_with(|| own.map(MessageStatement::said));
-        }
-        // A merge is a new value: its content and texts are prepared here.
-        let (layout, hash, blocks_hash, content, keys) = match merged {
-            Some((mut message, selection)) => {
-                let mut packer = crate::content::Packer::default();
-                let stored_fields = &step.output.messages[i].attributes.stored_fields;
-                let merged = PreparedMessage::projected(
-                    &mut message,
-                    &selection,
-                    stored_fields,
-                    &mut packer,
-                )?;
-                let packed = packer.finish()?;
-                let content =
-                    crate::content::StoredGroupRows::new(&packed).place(tx, merged.content)?;
-                let mut merged_texts = step.prepared.texts.clone();
-                merged_texts.add(
-                    message
-                        .blocks
-                        .iter()
-                        .filter_map(crate::encoding::block_text),
-                )?;
-                let mut keys = BTreeMap::new();
-                for (idx, hash) in merged.texts.iter().enumerate() {
-                    if let Some(hash) = hash {
-                        keys.insert(
-                            idx,
-                            crate::text_rows::resolve(tx, hash, merged_texts.get(hash))?,
-                        );
+        parses::write_hook_fields(
+            tx,
+            chain,
+            evidence.iter().map(|&i| &step.rows.messages[i].0),
+            &row.id.to_string(),
+            replace_fields && own.is_some(),
+        )?;
+        let (layout, hash, blocks_hash, content, keys) = match body {
+            Body::Union { prior, fragments } => {
+                let mut union = if prior {
+                    let old = own.expect("a live fragment");
+                    let value = parses::read_known_parse(
+                        tx,
+                        &mut reader,
+                        &old.text_keys,
+                        &old.layout,
+                        &old.hash,
+                        old.stored,
+                    )?;
+                    Some(BlockUnion::new(value.message, value.selection)?)
+                } else {
+                    None
+                };
+                for index in fragments {
+                    let incoming = step.rows.message_value(index)?;
+                    let view = step.rows.messages[index].1.selection();
+                    if let Some(union) = &mut union {
+                        union.add(incoming, view)?;
+                    } else {
+                        union = Some(BlockUnion::new(incoming, view)?);
                     }
                 }
+                let (mut message, selection) = union.expect("at least one fragment").finish()?;
+                let mut packer = crate::content::Packer::default();
+                // Each decoded block already carries its source markers.
+                // The merged local indices can differ from either input's.
+                let merged =
+                    PreparedMessage::projected(&mut message, &selection, &[], &mut packer)?;
+                let packed = packer.finish()?;
+                let content = if let Some(old) = own
+                    && old.hash == merged.hash
+                    && old.layout == merged.layout()
+                    && {
+                        let previous = reader.bytes(tx, old.stored)?;
+                        packed.with_piece(merged.content, |bytes| Ok(bytes == previous))?
+                    } {
+                    old.stored
+                } else {
+                    crate::content::StoredGroupRows::new(&packed).place(tx, merged.content)?
+                };
+                // Every text is either already held by the live claim or
+                // present in this callback's prepared text groups.
+                let keys = parses::resolve_text_keys(tx, &merged.texts, &step.rows.texts)?;
                 (
                     merged.layout(),
                     merged.hash,
                     merged.blocks_hash,
                     content,
-                    serde_json::to_string(&keys)?,
+                    keys,
                 )
             }
-            None => {
-                let content = match shared.get(&i) {
-                    Some(&content) => content,
-                    None => groups.place(tx, prepared.content)?,
+            Body::Retained => {
+                let old = own.expect("compared the prior body");
+                (
+                    prepared.layout(),
+                    prepared.hash,
+                    prepared.blocks_hash,
+                    old.stored,
+                    old.text_keys.clone(),
+                )
+            }
+            body => {
+                let content = if let Body::Shared(range) = body {
+                    range
+                } else {
+                    groups.place(tx, prepared.content)?
                 };
-                if texts.is_none() {
-                    texts = Some(step_texts(tx, step, &written)?);
-                }
-                let keys = text_keys(&prepared.texts, texts.as_ref().expect("resolved above"))?;
                 (
                     prepared.layout(),
                     prepared.hash,
                     prepared.blocks_hash,
                     content,
-                    keys,
+                    text_keys(&prepared.texts, &texts)?,
                 )
             }
         };
         let route = row.route(chain.route);
         let offset = parses::position(row.offset)?;
-        // A merge alone keeps the place and time of the statement it joins.
-        let kept_place = match own {
-            Some(own) if !keeps[i] => Some(own),
-            _ => None,
-        };
-        let held = MessageStatement {
-            kept: Kept::Nowhere,
-            input_pk: chain.input_pk,
-            input: chain.input.to_owned(),
-            chain: chain.chain,
-            id: id.clone(),
-            session: row.message.session.to_string(),
-            position: kept_place.map_or(places[i].0, |own| own.position),
-            record_position: kept_place.map_or(places[i].1, |own| own.record_position),
-            order_time: kept_place.map_or(order_times[i], |own| own.order_time),
-            at: kept_place.map_or(row.message.at.map(Timestamp::unix_ms), |own| own.at),
-            route: kept_place.map_or(route, |own| own.route),
-            completion: kept_place
-                .map_or(FinishState::of(&row.message, route), |own| own.completion),
-            content_named: kept_place
-                .map_or(row.id_kind == IdKind::Content, |own| own.content_named),
-            hash: hash.to_vec(),
-            blocks_hash: blocks_hash.map(|hash| hash.to_vec()),
-            stored: content,
-            layout,
-            text_keys: Some(keys),
-            start: kept_place.map_or(offset, |own| own.start),
-            length: kept_place.map_or(parses::position(row.end.max(row.offset))? - offset, |own| {
-                own.length
-            }),
-            response_key: kept_place
-                .map_or_else(|| row.response.clone(), |own| own.response_key.clone()),
-            content_name: kept_place.map_or_else(
-                || crate::chain_names::unnumbered_message_id(row).map(str::to_owned),
-                |own| own.content_name.clone(),
-            ),
-        };
-        parses::write_hook_fields(tx, chain, step, i, id, own.is_some())?;
-        match own {
-            Some(own) if own.says_the_same(&held) => continue,
-            Some(own) => {
-                if own.stored.group != held.stored.group {
-                    touched.released_groups.insert(own.stored.group);
-                }
-                if let Some(keys) = &own.text_keys
-                    && own.text_keys != held.text_keys
-                {
-                    touched
-                        .released_texts
-                        .extend(serde_json::from_str::<BTreeMap<usize, i64>>(keys)?.into_values());
-                }
-                // The changed statement waits beside the row that carries
-                // the one it replaces: composition shows the message from
-                // the statements that stand.
-                if own.row().is_some() {
-                    touched
-                        .messages
-                        .entry(id.clone())
-                        .or_default()
-                        .withdrawn
-                        .push((chain.input_pk, chain.chain));
-                }
-                put_beside(
-                    tx,
-                    &held,
-                    held.text_keys.as_deref().unwrap_or("{}"),
-                    match &own.kept {
-                        Kept::Beside(row) => *row,
-                        _ => None,
-                    },
-                )?;
-                touch(own, touched);
-                touch(&held, touched);
-                if more_than_an_append {
-                    touched.compose_whole(tx, &held.session)?;
-                }
+        let hash = hash.to_vec();
+        let blocks_hash = blocks_hash.map(|hash| hash.to_vec());
+        let held = if keep_place {
+            MessageStatement {
+                hash,
+                blocks_hash,
+                stored: content,
+                layout,
+                text_keys: keys,
+                ..own.expect("a retained place").clone()
             }
-            None => {
-                let alone = !more_than_an_append
-                    && held.layout.is_complete()
-                    && message_rows.messages[i].is_some()
-                    && !(held.content_named
-                        && facts.newer_complete(tx, chain.input_pk, chain.chain)?);
-                if !alone {
-                    put_beside(tx, &held, held.text_keys.as_deref().unwrap_or("{}"), None)?;
-                    touch(&held, touched);
-                    if more_than_an_append {
-                        touched.compose_whole(tx, &held.session)?;
-                    }
-                    continue;
-                }
-                let shown = message_rows.messages[i].as_ref().expect("checked above");
-                let session_pk = match sessions.get(&held.session) {
-                    Some(pk) => *pk,
-                    None => {
-                        let pk = match session_pk(tx, &held.session)? {
-                            Some(pk) => pk,
-                            None => insert_session(tx, &held.session, touched.counter)?,
-                        };
-                        sessions.insert(held.session.clone(), pk);
-                        pk
-                    }
-                };
-                let order = crate::encoding::message_order_key(
-                    held.order_time,
-                    &held.input,
-                    held.position,
-                    held.record_position,
-                );
-                let resolved = texts.as_ref().expect("resolved above");
-                let blocks = shown
-                    .blocks
-                    .iter()
-                    .zip(&prepared.pieces)
-                    .map(|(block, piece)| {
-                        Ok(NewBlock {
-                            facts: block.facts.clone(),
-                            text_id: match &block.text {
-                                Some(hash) => Some(*resolved.get(hash).ok_or_else(|| {
-                                    StoreError::internal("a block's text is not among its step's")
-                                })?),
-                                None => None,
-                            },
-                            piece: crate::content::ContentPiece {
-                                group: content.group,
-                                start: content.start + piece.start as i64,
-                                length: piece.length as i64,
-                                data_length: piece.data_length.map(|n| n as i64),
-                            },
-                            call: block.call.clone(),
-                            result: block.result.clone(),
-                            source_position: None,
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                new_messages.push(NewMessage {
-                    pk: None,
-                    id: id.clone(),
-                    session_pk,
-                    parent: shown.parent.clone(),
-                    at: shown.at,
-                    row: message_row(
-                        shown.values.clone(),
-                        &RowPlace {
-                            session_pk,
-                            order: &order,
-                            shown_id: id,
-                            shown_session: &held.session,
-                            in_progress: shown.in_progress,
-                            original_blocks: None,
-                            stated_at: None,
-                            blocks_name_texts: true,
-                            statement: &held,
-                        },
-                    )?,
-                    order,
-                    blocks,
-                });
-                touched.sessions.insert(held.session.clone());
-                touched.message_facts.insert(held.session.clone());
+        } else {
+            MessageStatement {
+                pk: 0,
+                message_pk: own.and_then(|prior| prior.message_pk),
+                input_pk: chain.input_pk,
+                input: chain.input.to_owned(),
+                chain: chain.chain,
+                id: row.id.to_string(),
+                session: row.session().to_string(),
+                position: place.0,
+                record_position: place.1,
+                // Seed new rows with their own time. The final fold may
+                // raise it and never trusts a value inside the interval.
+                order_time: own.map_or(row.at.map(Timestamp::unix_ms), |prior| prior.order_time),
+                at: row.at.map(Timestamp::unix_ms),
+                route,
+                completion: row.completion(route),
+                content_named: row.id_kind == IdKind::Content,
+                start: offset,
+                length: parses::position(row.end.max(row.offset))? - offset,
+                response_key: row.response.clone(),
+                content_name: row.content_name.clone(),
+                hash,
+                blocks_hash,
+                stored: content,
+                layout,
+                text_keys: keys,
             }
+        };
+        if own.is_some_and(|old| old.says_the_same(&held)) {
+            continue;
         }
-    }
-    touched.inserted += new_messages.len() as u64;
-    let mut events = BTreeSet::new();
-    write_messages(
-        tx,
-        chain.changes,
-        &new_messages,
-        true,
-        Dependents {
-            calls: &mut touched.unpaired,
-            events: &mut events,
-        },
-    )?;
-    for event in events {
-        touched.events.entry(event).or_default();
+        parent_facts(
+            tx,
+            &mut reader,
+            touched,
+            witness.as_ref(),
+            own,
+            Some((&held, &row.parent)),
+        )?;
+        if own.is_none_or(|old| {
+            old.place() != held.place() || old.session != held.session || old.at != held.at
+        }) {
+            if let Some(old) = own {
+                dirty_order(old, touched);
+            }
+            dirty_order(&held, touched);
+        }
+        if let Some(old) = own {
+            if old.stored.group != held.stored.group {
+                touched.released_groups.insert(old.stored.group);
+            }
+            if old.text_keys != held.text_keys {
+                parses::release_text_keys(touched, &old.text_keys)?;
+            }
+            touch(old, touched);
+            touch_member(tx, old, touched)?;
+        }
+        store_claim(tx, &held, own.map(|old| old.pk))?;
+        touch(&held, touched);
     }
     Ok(())
 }
 
-enum MessageCandidate {
-    Fields(Message, bool),
-    Sparse(ParsedMessage),
+#[derive(Clone)]
+struct MessageHeader {
+    message: Message,
+    blocks: usize,
+}
+
+type HeaderKey = (i64, i64, i64);
+
+/// Content ranges are immutable during one composition pass on one index
+/// transaction. Carrying rows may move, and another transaction or index
+/// may use the same numbers for different ranges.
+pub(super) struct MessageHeaders {
+    entries: HashMap<HeaderKey, (usize, Rc<MessageHeader>)>,
+    order: VecDeque<HeaderKey>,
+    charge: usize,
+    bytes: usize,
+    count: usize,
+    pub(super) work: super::super::record::MessageReadWork,
+}
+
+impl Default for MessageHeaders {
+    fn default() -> Self {
+        Self::new(8 * 1024 * 1024, 1024)
+    }
+}
+
+impl MessageHeaders {
+    fn new(bytes: usize, count: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            charge: 0,
+            bytes,
+            count,
+            work: Default::default(),
+        }
+    }
+
+    fn read(
+        &mut self,
+        range: ContentRange,
+        load: impl FnOnce() -> Result<(Message, usize)>,
+    ) -> Result<Rc<MessageHeader>> {
+        let key = (range.group, range.start, range.length);
+        if let Some((_, header)) = self.entries.get(&key) {
+            self.work.header_hits += 1;
+            return Ok(Rc::clone(header));
+        }
+        self.work.header_decodes += 1;
+        let (message, blocks) = load()?;
+        let header = Rc::new(MessageHeader { message, blocks });
+        // Charge the full encoded range and an allowance for its decoded
+        // allocations. A large claim stays with just its consuming reduction.
+        let Ok(width) = usize::try_from(range.length) else {
+            return Ok(header);
+        };
+        if width > 64 * 1024 {
+            return Ok(header);
+        }
+        let charge = size_of::<MessageHeader>()
+            + size_of::<(HeaderKey, usize, Rc<MessageHeader>)>()
+            + 4 * width;
+        if charge > self.bytes || self.count == 0 {
+            return Ok(header);
+        }
+        while self.order.len() == self.count || self.charge + charge > self.bytes {
+            let oldest = self
+                .order
+                .pop_front()
+                .expect("over budget with a cached header");
+            let (old_charge, _) = self.entries.remove(&oldest).expect("cached header");
+            self.charge -= old_charge;
+            self.work.header_evictions += 1;
+        }
+        self.charge += charge;
+        self.work.peak_header_charge = self.work.peak_header_charge.max(self.charge as u64);
+        self.entries.insert(key, (charge, Rc::clone(&header)));
+        self.order.push_back(key);
+        Ok(header)
+    }
+}
+
+/// Group all standing suppliers, including those without a vote. Only
+/// versions with sparse observations need a union. A complete candidate
+/// still reads its own piece and keeps its own statement credit.
+type SparseVersions<'a> = BTreeMap<&'a [u8], Vec<&'a MessageStatement>>;
+
+fn sparse_versions(standing: &[MessageStatement]) -> SparseVersions<'_> {
+    let mut versions = SparseVersions::new();
+    for held in standing {
+        if !held.layout.is_complete() {
+            versions.entry(&held.hash).or_default();
+        }
+    }
+    if !versions.is_empty() {
+        for held in standing {
+            if let Some(sources) = versions.get_mut(held.hash.as_slice()) {
+                sources.push(held);
+            }
+        }
+        for sources in versions.values_mut() {
+            sources.sort_unstable_by(|a, b| a.source_order().cmp(&b.source_order()));
+        }
+    }
+    versions
+}
+
+/// Evidence for ranking a version at one destination in this publication.
+/// No block payload survives the comparison with the next version.
+struct SparseSummary {
+    header: Rc<MessageHeader>,
+    blocks: Option<[u8; 32]>,
+    texts: Vec<i64>,
+}
+
+impl SparseSummary {
+    fn of(value: parses::StoredParse) -> Result<Self> {
+        let parses::StoredParse {
+            mut message,
+            selection,
+            text_ids,
+            ..
+        } = value;
+        let count = message.blocks.len();
+        // The fragment's stored hash cannot establish agreement. Holes and
+        // their original positions distinguish otherwise identical views.
+        let blocks = if selection.block_count == count as u64 {
+            message.blocks_hash()?.map(|hash| hash.0)
+        } else {
+            Some(crate::encoding::value_hash(&(
+                selection.block_count,
+                selection.block_ordinals,
+                &message.blocks,
+            ))?)
+        };
+        message.blocks = Vec::new();
+        Ok(Self {
+            header: Rc::new(MessageHeader {
+                message,
+                blocks: count,
+            }),
+            blocks,
+            texts: text_ids.into_iter().flatten().collect(),
+        })
+    }
+}
+
+/// One eligible statement and the evidence used to compare it. Its
+/// resolved placement can differ from its original stated session.
+struct Candidate<'a> {
+    statement: &'a MessageStatement,
+    header: Rc<MessageHeader>,
+    sparse: Option<&'a SparseSummary>,
+    kind: Option<SessionKind>,
+    session: String,
+    observed: Option<i64>,
+}
+
+impl Candidate<'_> {
+    /// A compactor's replay can complete a native Claude Code response, but
+    /// its own session and parent describe the replay's placement.
+    fn completes(
+        &self,
+        partial: &Self,
+        tx: &Connection,
+        reader: &mut crate::content::Reader,
+    ) -> Result<bool> {
+        let (current, original) = (self.statement, partial.statement);
+        let message = &self.header.message;
+        let prior = &partial.header.message;
+        if self.kind != Some(SessionKind::Compaction)
+            || partial.kind != Some(SessionKind::Main)
+            || current.id != original.id
+            || !current.id.starts_with("claude-code:")
+            || current.content_named
+            || original.content_named
+            || !current.layout.is_complete()
+            || !original.layout.is_complete()
+            || message.role != polylogue_model::Role::Assistant
+            || message.prompt_kind.is_some()
+            || prior.prompt_kind.is_some()
+            || matches!((&current.response_key, &original.response_key),
+                (Some(a), Some(b)) if a != b)
+        {
+            return Ok(false);
+        }
+        let mut blocks = |claim: &Self| {
+            let held = claim.statement;
+            parses::read_known_parse(
+                tx,
+                reader,
+                &held.text_keys,
+                &held.layout,
+                &held.hash,
+                held.stored,
+            )
+            .map(|parse| parse.message.blocks)
+        };
+        let original = blocks(partial)?;
+        let complete = blocks(self)?;
+        if complete.len() < original.len() {
+            return Ok(false);
+        }
+        if complete.starts_with(&original) {
+            return Ok(complete.len() > original.len());
+        }
+        let Some((last, earlier)) = original.split_last() else {
+            return Ok(false);
+        };
+        Ok(complete.starts_with(earlier)
+            && matches!((last, &complete[earlier.len()]),
+                (Block::Text { text: start }, Block::Text { text: whole })
+                    if !start.is_empty() && whole.len() > start.len() && whole.starts_with(start)))
+    }
+
+    fn texts(&self) -> Result<Cow<'_, [i64]>> {
+        match self.sparse {
+            Some(summary) => Ok(Cow::Borrowed(&summary.texts)),
+            None => text_sequence(self.statement).map(Cow::Owned),
+        }
+    }
+
+    fn parse(&self) -> compose::MessageClaim<'_> {
+        compose::MessageClaim {
+            input: &self.statement.input,
+            route: self.statement.route,
+            main: self.kind.is_none_or(|kind| kind == SessionKind::Main),
+            session: &self.session,
+            observed: self.observed,
+            completion: self.statement.completion,
+            hash: &self.statement.hash,
+            blocks: match self.sparse {
+                Some(summary) => summary.blocks.as_ref().map(|hash| hash.as_slice()),
+                None => self.statement.blocks_hash.as_deref(),
+            },
+            has_content: self.header.blocks > 0,
+            message: &self.header.message,
+        }
+    }
+}
+
+struct ReducedMessage<'a> {
+    content: &'a MessageStatement,
+    groups: Vec<(FieldGroup, &'a MessageStatement)>,
+    value: ParsedMessage,
+    session: String,
+    order: Vec<u8>,
+    in_progress: bool,
 }
 
 impl<'c> CompositionWork<'_, 'c> {
-    /// A statement's value; one holding some of its version's blocks shows
-    /// every block the statements of that version hold.
-    fn value(
+    fn body(
         &mut self,
         held: &MessageStatement,
-        keys: &str,
-        standing: &[MessageStatement],
-        all_keys: &[String],
-    ) -> Result<ParsedMessage> {
-        let stored = parses::read_known_parse(
+        versions: &SparseVersions<'_>,
+    ) -> Result<parses::StoredParse> {
+        self.headers.work.full_values += 1;
+        if !held.layout.is_complete() {
+            return parses::merge_version(
+                self.context.tx,
+                &mut self.reader,
+                &versions[held.hash.as_slice()],
+            );
+        }
+        parses::read_known_parse(
             self.context.tx,
             &mut self.reader,
-            keys,
+            &held.text_keys,
             &held.layout,
             &held.hash,
             held.stored,
-        )?;
-        let stored = if stored.selection.block_count == stored.message.blocks.len() as u64 {
-            stored
-        } else {
-            let mut versions: Vec<_> = standing
-                .iter()
-                .zip(all_keys)
-                .filter(|(other, _)| other.hash == held.hash)
-                .collect();
-            versions.sort_by(|a, b| {
-                (&a.0.input, a.0.chain, a.0.input_pk, &a.0.id).cmp(&(
-                    &b.0.input,
-                    b.0.chain,
-                    b.0.input_pk,
-                    &b.0.id,
-                ))
-            });
-            let versions: Vec<_> = versions
-                .into_iter()
-                .map(|(other, keys)| (keys.clone(), other.layout.clone(), other.stored))
-                .collect();
-            match parses::merge_version(self.context.tx, &mut self.reader, &held.hash, versions)? {
-                Some(merged) => merged,
-                None => stored,
-            }
-        };
-        ParsedMessage::of(stored)
+        )
     }
 
-    /// Composes the message shown as `shown` from every statement that
-    /// names it, and writes its row where it differs: the chosen statement
-    /// goes onto the row and the others stand beside it. Returns the
-    /// sessions it is shown in.
+    /// Compose one projection from its statements at the accepted cut,
+    /// then link every associated statement to it.
     pub(super) fn compose_message(
         &mut self,
         shown: &str,
-        withdrawn: &mut BTreeSet<(String, i64, i64)>,
-    ) -> Result<Vec<String>> {
+        fresh: &mut Vec<NewMessage>,
+    ) -> Result<Option<String>> {
         let tx = self.context.tx;
-        // The statements that stand, and the rows that carry one of the
-        // message's statements or its ID.
-        let mut rows = BTreeMap::<i64, ShownMessage>::new();
-        let mut carrying = BTreeSet::<i64>::new();
+        let row: Option<(i64, i64)> = tx
+            .prepare_cached("SELECT pk,session_pk FROM message WHERE id=?1")?
+            .query_row([shown], |row| <(i64, i64)>::try_from(row))
+            .optional()?;
         let mut standing = Vec::new();
-        let mut departed = Vec::new();
         for stated_id in self.ids.stated_messages(shown)? {
-            let found = stated(tx, &stated_id)?;
-            if stated_id == shown
-                && let Some(row) = found.shown
-            {
-                rows.insert(row.pk, row);
-            }
-            for held in found.statements {
-                // A stated ID names this message from the sessions that
-                // show it under this ID, and another from the rest.
+            for held in statements_of(tx, &stated_id)? {
                 if self.shown_message(&held)? != shown {
                     continue;
                 }
-                match held.row() {
-                    Some(row) => {
-                        rows.insert(row.pk, row.clone());
-                        carrying.insert(row.pk);
-                        // A withdrawn statement is seen on its row once:
-                        // what the row carries after this composition is
-                        // a statement that stands.
-                        let key = held.key();
-                        if withdrawn.contains(&key) {
-                            departed.push(key);
-                        } else {
-                            standing.push(held);
-                        }
-                    }
-                    None => standing.push(held),
+                if let Some(old) = held.message_pk
+                    && row.is_none_or(|(pk, _)| pk != old)
+                    && let Some((old_id, session_pk)) = tx
+                        .prepare_cached("SELECT id,session_pk FROM message WHERE pk=?1")?
+                        .query_row([old], |row| <(String, i64)>::try_from(row))
+                        .optional()?
+                {
+                    self.displaced.push(old_id);
+                    self.context.changes.whole_session(session_pk);
                 }
+                standing.push(held);
             }
         }
-        // A row under one of these IDs that carries a statement of another
-        // message: the statement comes off it and its own message is
-        // composed with it.
-        for row in rows.values() {
-            // A withdrawn statement leaves with the row instead, and is seen
-            // there for the last time: a statement on a row under its key
-            // later stands.
-            if !carrying.contains(&row.pk)
-                && let Some(other) = on_row_of(tx, &row.id)?
-            {
-                let key = other.key();
-                if withdrawn.contains(&key) {
-                    departed.push(key);
-                } else {
-                    put_beside(tx, &other, &other.texts(tx)?, None)?;
-                    let message = self.shown_message(&other)?;
-                    self.displaced.push(message);
-                }
-            }
+        if standing.is_empty() && row.is_none() {
+            return Ok(None);
         }
-        // A statement that stood beside the row of another message (the
-        // one its stated ID named before a copy's name changed hands):
-        // that message is composed without it, and its session summarized
-        // again from its first row.
-        for held in &standing {
-            if let Kept::Beside(Some(beside)) = &held.kept
-                && !rows.contains_key(beside)
-                && let Some((other, session_pk)) = tx
-                    .prepare_cached("SELECT id, session_pk FROM message WHERE pk=?1")?
-                    .query_row([beside], |row| <(String, i64)>::try_from(row))
-                    .optional()?
-            {
-                self.displaced.push(other);
-                self.context.changes.whole_session(session_pk);
-            }
-        }
-        if standing.is_empty() && rows.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.composed += 1;
-        let keys = standing
-            .iter()
-            .map(|held| held.texts(tx))
-            .collect::<Result<Vec<_>>>()?;
-        // Each input's statement from its newest chain that states the
-        // message; a newer complete chain can stop stating a content-named
-        // one.
+        // Each input votes from its newest chain stating this message.
+        // Superseded content names remain available as source facts.
         let mut candidates: Vec<usize> = (0..standing.len()).collect();
         self.facts.keep_newest_chains(tx, &mut candidates, |&i| {
             (standing[i].input_pk, standing[i].chain)
@@ -1793,148 +1708,167 @@ impl<'c> CompositionWork<'_, 'c> {
                 held.content_named && self.facts.newer_complete(tx, held.input_pk, held.chain)?;
         }
         candidates.retain(|&i| !retracted[i]);
-        // One chain can state a message twice under two IDs (a copy's and
-        // the session's own): the stated ID orders those.
-        candidates.sort_by(|&a, &b| {
-            (&standing[a].input, standing[a].chain, &standing[a].id).cmp(&(
-                &standing[b].input,
-                standing[b].chain,
-                &standing[b].id,
-            ))
-        });
-        let mut shown_row = None;
-        let mut main = None;
-        let mut sessions = Vec::new();
-        if !candidates.is_empty() {
-            let row = rows.values().find(|row| row.id == shown).cloned();
-            let (pk, from, session) =
-                self.show_message(shown, &standing, &keys, &candidates, row, withdrawn)?;
-            shown_row = Some(pk);
-            main = Some(from);
-            sessions.push(session);
+        candidates.sort_unstable_by_key(|&i| standing[i].source_order());
+        if row.is_none() && !candidates.is_empty() {
+            self.counts.inserted_messages += 1;
+        } else {
+            self.counts.composed_messages += 1;
         }
-        // Every other statement stands beside the message's row; one a
-        // newer chain no longer holds stands beside none.
+        let (shown_pk, session) = if candidates.is_empty() {
+            if let Some((pk, session_pk)) = row {
+                self.remove_message(pk, session_pk, shown)?;
+                self.counts.written_messages += 1;
+            }
+            (None, None)
+        } else {
+            let mut reduced = self.reduce_message(shown, &standing, &candidates)?;
+            let bound = self.bind_message(shown, &mut reduced)?;
+            if row.is_none() && standing.len() == 1 && standing[0].message_pk.is_none() {
+                // A single voter has no exceptional donors. The paged
+                // insert links it by statement_pk and pairs its calls.
+                debug_assert!(reduced.groups.is_empty());
+                fresh.push(bound);
+                return Ok(Some(reduced.session));
+            }
+            let pk = self.show_message(bound, &reduced.groups, row)?;
+            (Some(pk), Some(reduced.session))
+        };
         for (i, held) in standing.iter().enumerate() {
-            if main == Some(i) {
-                continue;
-            }
-            let row = shown_row.filter(|_| !retracted[i]);
-            match &held.kept {
-                Kept::Beside(now) if *now == row => {}
-                Kept::Beside(_) => set_beside(tx, held, row)?,
-                _ => put_beside(tx, held, &keys[i], row)?,
+            let membership = shown_pk.filter(|_| !retracted[i]);
+            if held.message_pk != membership {
+                set_membership(tx, held.pk, membership)?;
             }
         }
-        for row in rows.values() {
-            if shown_row != Some(row.pk) {
-                self.remove_message(row.pk, row.session_pk, &row.id)?;
-                self.written += 1;
-            }
-        }
-        // Supporting reads may stop excluding these keys only when the
-        // old rows have been replaced or removed.
-        for key in departed {
-            withdrawn.remove(&key);
-        }
-        Ok(sessions)
+        Ok(session)
     }
 
-    /// Writes the message shown as `id` from the statements `members`:
-    /// returns its row, the statement it is shown from and its session.
-    fn show_message(
+    /// Resolve a message at the accepted statement set before changing its row.
+    fn reduce_message<'a>(
         &mut self,
         id: &str,
-        standing: &[MessageStatement],
-        keys: &[String],
+        standing: &'a [MessageStatement],
         members: &[usize],
-        row: Option<ShownMessage>,
-        withdrawn: &BTreeSet<(String, i64, i64)>,
-    ) -> Result<(i64, usize, String)> {
+    ) -> Result<ReducedMessage<'a>> {
         let tx = self.context.tx;
-        let (main, groups, mut value) = if let [only] = members {
+        let versions = sparse_versions(standing);
+        let (main, owner, groups, mut value) = if let [only] = members {
             (
                 *only,
+                None,
                 Vec::new(),
-                self.value(&standing[*only], &keys[*only], standing, keys)?,
+                ParsedMessage::of(self.body(&standing[*only], &versions)?)?,
             )
         } else {
-            let mut kinds = Vec::with_capacity(members.len());
+            let mut summaries = HashMap::new();
             for &i in members {
-                kinds.push(self.facts.kind(tx, &standing[i])?);
-            }
-            let mut sessions = Vec::with_capacity(members.len());
-            let mut observed = Vec::with_capacity(members.len());
-            for &i in members {
-                sessions.push(self.ids.session(&standing[i].session)?);
-                observed.push(export_activity_at(tx, &standing[i])?);
+                let held = &standing[i];
+                if !held.layout.is_complete()
+                    && let std::collections::hash_map::Entry::Vacant(slot) =
+                        summaries.entry(held.hash.as_slice())
+                {
+                    slot.insert(SparseSummary::of(self.body(held, &versions)?)?);
+                }
             }
             let mut candidates = Vec::with_capacity(members.len());
             for &i in members {
                 let held = &standing[i];
-                let candidate = if held.layout.is_complete() {
-                    let (message, blocks) =
-                        crate::encoding::read_message_fields(self.reader.bytes(tx, held.stored)?)?;
-                    held.layout.check_count(blocks)?;
-                    MessageCandidate::Fields(message, blocks > 0)
+                let kind = self.facts.kind(tx, held)?;
+                let observed = self.facts.export_activity_at(tx, held)?;
+                let (mut header, sparse) = if held.layout.is_complete() {
+                    let header = self.headers.read(held.stored, || {
+                        crate::encoding::read_message_fields(self.reader.bytes(tx, held.stored)?)
+                    })?;
+                    held.layout.check_count(header.blocks)?;
+                    (header, None)
                 } else {
-                    MessageCandidate::Sparse(self.value(held, &keys[i], standing, keys)?)
+                    let summary = &summaries[held.hash.as_slice()];
+                    (Rc::clone(&summary.header), Some(summary))
                 };
-                candidates.push(candidate);
+                let session = self.ids.session(&held.session)?;
+                if let Some(parent) = &header.message.parent {
+                    let stated = parent.to_string();
+                    let named = self.ids.named_in(&session, &stated)?;
+                    if named != stated {
+                        Rc::make_mut(&mut header).message.parent =
+                            Some(MessageId::parse(&named).map_err(StoreError::invalid)?);
+                    }
+                }
+                candidates.push(Candidate {
+                    statement: held,
+                    header,
+                    sparse,
+                    kind,
+                    session,
+                    observed,
+                });
             }
-            let mut composed = {
-                let inputs: Vec<_> = members
+            let owner = if id.starts_with("chatgpt:")
+                && candidates
                     .iter()
-                    .zip(&candidates)
-                    .zip(&kinds)
-                    .zip(sessions.iter().zip(&observed))
-                    .map(|(((&i, candidate), kind), (session, observed))| {
-                        let (message, has_content) = match candidate {
-                            MessageCandidate::Fields(message, has_content) => {
-                                (message, *has_content)
-                            }
-                            MessageCandidate::Sparse(value) => {
-                                (&value.message, !value.message.blocks.is_empty())
-                            }
-                        };
-                        compose::ComposeMessageParse {
-                            input: &standing[i].input,
-                            route: standing[i].route,
-                            main: kind.is_none_or(|kind| kind == SessionKind::Main),
-                            session,
-                            observed: *observed,
-                            completion: standing[i].completion,
-                            hash: &standing[i].hash,
-                            blocks: standing[i].blocks_hash.as_deref(),
-                            has_content,
-                            message,
-                        }
-                    })
-                    .collect();
+                    .any(|claim| claim.session != candidates[0].session)
+            {
+                self.chatgpt_owner(id, &candidates)?
+            } else {
+                None
+            };
+            let mut composed = {
+                let inputs: Vec<_> = candidates.iter().map(Candidate::parse).collect();
                 let ids = std::cell::RefCell::new(&mut self.ids);
-                let reader = &mut self.reader;
+                let reader = std::cell::RefCell::new(&mut self.reader);
+                let headers = &mut self.headers;
                 let known = &mut self.stated_parents;
-                compose::message(
+                let mut resolved = BTreeMap::new();
+                let mut main_texts = None;
+                let mut twins = HashMap::new();
+                compose::message::<StoreError>(
                     &inputs,
-                    |n| Ok(kinds[n].is_some_and(|kind| kind != SessionKind::Compaction)),
+                    owner.as_deref(),
+                    |n| {
+                        Ok(candidates[n]
+                            .kind
+                            .is_some_and(|kind| kind != SessionKind::Compaction))
+                    },
+                    |partial, copy| {
+                        candidates[copy].completes(
+                            &candidates[partial],
+                            tx,
+                            &mut reader.borrow_mut(),
+                        )
+                    },
                     |n| {
                         let Some(parent) = &inputs[n].message.parent else {
                             return Ok(false);
                         };
-                        for held in &stated(tx, &parent.to_string())?.statements {
-                            if supports_composition(held, withdrawn)
-                                && ids.borrow_mut().session(&held.session)? == sessions[n]
-                            {
-                                return Ok(true);
-                            }
+                        let key = (parent.to_string(), &candidates[n].session);
+                        if let Some(&answer) = resolved.get(&key) {
+                            return Ok(answer);
                         }
-                        Ok(false)
+                        let answer = parent_is_stated(tx, &mut ids.borrow_mut(), key.1, &key.0)?;
+                        resolved.insert(key, answer);
+                        Ok(answer)
                     },
                     |n, main| {
-                        // Two statements without text say nothing alike.
-                        let texts = text_sequence(tx, &standing[members[n]])?;
-                        Ok(!texts.is_empty()
-                            && texts == text_sequence(tx, &standing[members[main]])?)
+                        // The content winner is fixed for this comparison.
+                        // Each sparse version has one ordered text sequence.
+                        let candidate = &candidates[n];
+                        let hash = candidate.statement.hash.as_slice();
+                        if candidate.sparse.is_some()
+                            && let Some(&same) = twins.get(hash)
+                        {
+                            return Ok(same);
+                        }
+                        let texts = candidate.texts()?;
+                        if texts.is_empty() {
+                            return Ok(false);
+                        }
+                        if main_texts.is_none() {
+                            main_texts = Some(candidates[main].texts()?);
+                        }
+                        let same = main_texts.as_ref() == Some(&texts);
+                        if candidate.sparse.is_some() {
+                            twins.insert(hash, same);
+                        }
+                        Ok(same)
                     },
                     |session, id| {
                         let key = (session.to_owned(), id.to_owned());
@@ -1943,11 +1877,11 @@ impl<'c> CompositionWork<'_, 'c> {
                         }
                         let parents = stated_parents(
                             tx,
-                            reader,
+                            &mut reader.borrow_mut(),
+                            headers,
                             &mut ids.borrow_mut(),
                             session,
                             id,
-                            withdrawn,
                         )?;
                         known.insert(key, parents.clone());
                         Ok(parents)
@@ -1955,73 +1889,91 @@ impl<'c> CompositionWork<'_, 'c> {
                 )?
                 .expect("statements are not empty")
             };
-            // The content and its word count are the main statement's.
+            let groups: Vec<_> = composed
+                .groups
+                .into_iter()
+                .map(|(group, n)| (group, &standing[members[n]]))
+                .collect();
             let main = members[composed.main];
-            let mut value = match candidates.swap_remove(composed.main) {
-                MessageCandidate::Fields(..) => {
-                    self.value(&standing[main], &keys[main], standing, keys)?
-                }
-                MessageCandidate::Sparse(value) => value,
-            };
+            let session =
+                owner.unwrap_or_else(|| candidates.swap_remove(composed.placement).session);
+            drop(candidates);
+            drop(summaries);
+            let mut value = ParsedMessage::of(self.body(&standing[main], &versions)?)?;
             composed.message.blocks = std::mem::take(&mut value.message.blocks);
             value.message = composed.message;
-            let groups: Vec<(FieldGroup, usize)> = composed
-                .groups
-                .iter()
-                .map(|(group, n)| (*group, members[*n]))
-                .collect();
-            (main, groups, value)
+            (main, Some(session), groups, value)
         };
-        let held = &standing[main];
-        let session = self.ids.session(&held.session)?;
-        let session_pk = self.session_row(&session)?;
-        // A copy's message is shown in its session, under its name there.
+        let content = &standing[main];
+        let session = match owner {
+            Some(owner) => owner,
+            None => self.ids.session(&content.session)?,
+        };
         value.message.id = MessageId::parse(id).map_err(StoreError::invalid)?;
         value.message.session = SessionId::parse(&session).map_err(StoreError::invalid)?;
         if let Some(parent) = &value.message.parent {
             let renamed = self.ids.named_in(&session, &parent.to_string())?;
             value.message.parent = Some(MessageId::parse(&renamed).map_err(StoreError::invalid)?);
         }
-        // In progress only while no statement of the message says it
-        // finished: a finished statement whose blocks differ (a compaction
-        // copy holding the whole message beside a partial record) lends no
-        // stop reason, but the message did finish.
-        let in_progress = held.completion == FinishState::InProgress
+        // Another statement can establish that this response finished
+        // without contributing a stop reason to the shown content.
+        let in_progress = content.completion == FinishState::InProgress
             && members
                 .iter()
                 .all(|&i| standing[i].completion != FinishState::Finished);
-        // The earliest place among the statements that know an order time,
-        // so the message stays before what follows it in each input; one
-        // that knows none never pulls it to the session's start.
+        // An unknown order time never pulls the message to the start.
         let order = members
             .iter()
-            .map(|&i| {
-                let m = &standing[i];
-                (
-                    m.order_time.is_none(),
-                    crate::encoding::message_order_key(
-                        m.order_time,
-                        &m.input,
-                        m.position,
-                        m.record_position,
-                    ),
-                )
-            })
-            .min()
-            .map(|(_, order)| order)
+            .map(|&i| standing[i].display_order())
+            .min_by(|a, b| order_rank(a).cmp(&order_rank(b)))
             .expect("statements are not empty");
-        let mut routes: Vec<(String, i64, i64)> = groups
-            .iter()
-            .map(|(group, n)| {
-                (
-                    group.as_str().to_owned(),
-                    standing[*n].input_pk,
-                    standing[*n].chain,
-                )
-            })
-            .collect();
-        routes.sort();
-        let message = &value.message;
+        Ok(ReducedMessage {
+            content,
+            groups,
+            value,
+            session,
+            order,
+            in_progress,
+        })
+    }
+
+    pub(super) fn insert_page(&mut self, fresh: &mut Vec<NewMessage>) -> Result<()> {
+        write_messages(
+            self.context.tx,
+            self.context.changes,
+            fresh,
+            true,
+            Dependents {
+                calls: &mut self.calls,
+                events: &mut self.events,
+            },
+        )?;
+        self.counts.written_messages += fresh.len() as u64;
+        fresh.clear();
+        Ok(())
+    }
+
+    /// Resolve value, price, placement and block columns together for
+    /// new and existing destinations under the same final identities.
+    fn bind_message(&mut self, id: &str, reduced: &mut ReducedMessage<'_>) -> Result<NewMessage> {
+        let ReducedMessage {
+            content,
+            value,
+            session,
+            order,
+            in_progress,
+            ..
+        } = reduced;
+        let session_pk = self.session_row(session)?;
+        let place = RowPlace {
+            session_pk,
+            order,
+            in_progress: *in_progress,
+            original_blocks: (value.selection.block_count != value.pieces.len() as u64)
+                .then_some(value.selection.block_count),
+            statement_pk: content.pk,
+        };
+        let message = &mut value.message;
         if value.pieces.len() != message.blocks.len()
             || value.text_ids.len() != message.blocks.len()
         {
@@ -2035,29 +1987,10 @@ impl<'c> CompositionWork<'_, 'c> {
                 message,
                 crate::encoding::time_bytes(message.at, message.time_accuracy())?,
                 value.words,
+                self.context.catalog,
             ),
-            &RowPlace {
-                session_pk,
-                order: &order,
-                shown_id: id,
-                shown_session: &session,
-                in_progress,
-                original_blocks: (value.selection.block_count != value.pieces.len() as u64)
-                    .then_some(value.selection.block_count),
-                stated_at: groups
-                    .iter()
-                    .any(|(group, _)| *group == FieldGroup::Time)
-                    .then_some(held.at),
-                blocks_name_texts: held.layout.is_complete(),
-                statement: &MessageStatement {
-                    text_keys: Some(keys[main].clone()),
-                    ..held.clone()
-                },
-            },
-        )?;
-        if matches!(held.kept, Kept::Beside(_)) {
-            take_from_beside(tx, held)?;
-        }
+            &place,
+        );
         let origin = message.session.origin().as_str().to_owned();
         let mut blocks = Vec::with_capacity(message.blocks.len());
         for (idx, (block, piece)) in message.blocks.iter().zip(&value.pieces).enumerate() {
@@ -2066,7 +1999,7 @@ impl<'c> CompositionWork<'_, 'c> {
             facts.call_id = facts
                 .call_id
                 .as_deref()
-                .map(|call| self.ids.call(&session, &origin, call))
+                .map(|call| self.ids.call(session, &origin, call))
                 .transpose()?;
             blocks.push(NewBlock {
                 facts,
@@ -2077,98 +2010,133 @@ impl<'c> CompositionWork<'_, 'c> {
                 source_position: (ordinal != idx as u64).then(|| ordinal.to_string()),
             });
         }
+        // Match the input counts retained by value_columns, after pricing
+        // the full value. Entries use the body's provider call IDs, while
+        // the resolved IDs above belong to pairing.
+        let usage = &mut message.usage;
+        for count in [
+            &mut usage.input,
+            &mut usage.cached_input,
+            &mut usage.cache_write,
+        ] {
+            *count = count.filter(|n| i64::try_from(*n).is_ok());
+        }
+        self.context.changes.projected_message(
+            id,
+            message_entries(
+                message,
+                &value.selection.block_ordinals,
+                MessagePlace::default(),
+            ),
+        );
         let at = message.at.map(Timestamp::unix_ms);
         let parent = message.parent.as_ref().map(ToString::to_string);
-        let (pk, rows_kept) = match row {
-            Some(row) => {
-                let pk = row.pk;
-                let before = self.stored_message_columns(pk)?;
-                let stored_routes = tx
-                    .prepare_cached(
-                        "SELECT field_group,input_pk,chain FROM message_route
-                         WHERE message_pk=?1 ORDER BY field_group",
-                    )?
-                    .query_map([pk], |row| <(String, i64, i64)>::try_from(row))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                self.context.changes.message(tx, pk)?;
-                if before[..CONTENT_COLUMNS] == new_row[..CONTENT_COLUMNS]
-                    && stored_routes == routes
-                    && self.shows_blocks(pk, &blocks)?
-                {
-                    // The block, call and route rows stay. The same blocks
-                    // may be stored elsewhere (another statement of the
-                    // content): they name it there.
-                    self.move_blocks(pk, &value.pieces)?;
-                    if before[CONTENT_COLUMNS..] != new_row[CONTENT_COLUMNS..] {
-                        self.update_message(pk, &new_row)?;
-                    }
-                    (pk, true)
-                } else {
-                    self.clear_blocks(pk)?;
-                    self.update_message(pk, &new_row)?;
-                    tx.prepare_cached("DELETE FROM message_route WHERE message_pk=?1")?
-                        .execute([pk])?;
-                    if row.session_pk != session_pk {
-                        self.context.changes.session(row.session_pk);
-                    }
-                    self.events_after(id, true)?;
-                    write_messages(
-                        tx,
-                        self.context.changes,
-                        &[NewMessage {
-                            pk: Some(pk),
-                            id: id.to_owned(),
-                            session_pk,
-                            parent,
-                            at,
-                            order,
-                            row: Vec::new(),
-                            blocks,
-                        }],
-                        false,
-                        Dependents {
-                            calls: &mut self.calls,
-                            events: &mut self.events,
-                        },
-                    )?;
-                    (pk, false)
+        Ok(NewMessage {
+            pk: None,
+            id: id.to_owned(),
+            session_pk,
+            parent,
+            at,
+            order: std::mem::take(order),
+            row: new_row,
+            blocks,
+        })
+    }
+
+    fn show_message(
+        &mut self,
+        mut message: NewMessage,
+        groups: &[(FieldGroup, &MessageStatement)],
+        row: Option<(i64, i64)>,
+    ) -> Result<i64> {
+        let tx = self.context.tx;
+        let mut written = false;
+        let mut replace_blocks = true;
+        if let Some((pk, old_session)) = row {
+            message.pk = Some(pk);
+            self.context.changes.message(tx, pk)?;
+            let before = self.stored_message_columns(pk)?;
+            replace_blocks = before[..CONTENT_COLUMNS] != message.row[..CONTENT_COLUMNS]
+                || !self.shows_blocks(pk, &message.blocks)?;
+            if before != message.row {
+                self.update_message(&UPDATE_MESSAGE, pk, &message.row)?;
+                written = true;
+            }
+            if replace_blocks {
+                self.clear_blocks(pk)?;
+                if old_session != message.session_pk {
+                    self.context.changes.session(old_session);
                 }
             }
-            None => {
-                let pk = write_messages(
-                    tx,
-                    self.context.changes,
-                    &[NewMessage {
-                        pk: None,
-                        id: id.to_owned(),
-                        session_pk,
-                        parent,
-                        at,
-                        order,
-                        row: new_row,
-                        blocks,
-                    }],
-                    false,
-                    Dependents {
-                        calls: &mut self.calls,
-                        events: &mut self.events,
-                    },
-                )?[0];
-                self.events_after(id, true)?;
-                (pk, false)
-            }
-        };
-        self.compose_dependents(pk, id, session_pk)?;
-        if !rows_kept {
-            for (group, input, chain) in &routes {
-                tx.prepare_cached(
-                    "INSERT INTO message_route(message_pk,field_group,input_pk,chain) VALUES (?1,?2,?3,?4)",
-                )?
-                .execute(params![pk, group, input, chain])?;
-            }
-            self.written += 1;
         }
-        Ok((pk, main, session))
+        let pk = if replace_blocks {
+            self.events_after(&message.id, true)?;
+            written = true;
+            write_messages(
+                tx,
+                self.context.changes,
+                std::slice::from_mut(&mut message),
+                false,
+                Dependents {
+                    calls: &mut self.calls,
+                    events: &mut self.events,
+                },
+            )?[0]
+        } else {
+            let pk = message
+                .pk
+                .expect("an unchanged block set belongs to an existing message");
+            self.compose_dependents(pk, &message.id, message.session_pk)?;
+            pk
+        };
+        let mut routes: Vec<_> = groups
+            .iter()
+            .map(|(group, source)| (group.as_str(), source.pk))
+            .collect();
+        routes.sort_unstable();
+        let stored_routes = tx.prepare_cached(
+            "SELECT field_group,statement_pk FROM message_route WHERE message_pk=?1 ORDER BY field_group",
+        )?
+        .query_map([pk], |row| <(String, i64)>::try_from(row))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !stored_routes
+            .iter()
+            .map(|(group, source)| (group.as_str(), *source))
+            .eq(routes.iter().copied())
+        {
+            tx.prepare_cached("DELETE FROM message_route WHERE message_pk=?1")?
+                .execute([pk])?;
+            for (group, source) in routes {
+                tx.prepare_cached(
+                    "INSERT INTO message_route(message_pk,field_group,statement_pk) VALUES (?1,?2,?3)",
+                )?.execute(params![pk, group, source])?;
+            }
+            written = true;
+        }
+        self.counts.written_messages += u64::from(written);
+        Ok(pk)
+    }
+
+    fn chatgpt_owner(&mut self, id: &str, candidates: &[Candidate<'_>]) -> Result<Option<String>> {
+        let tx = self.context.tx;
+        let claims = candidates
+            .iter()
+            .map(|candidate| {
+                let message = &candidate.header.message;
+                Ok(compose::ChatGptPlacement {
+                    session: &candidate.session,
+                    message,
+                    start: self.facts.chatgpt_start(tx, candidate.statement)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut copies = tx.prepare_cached(
+            "SELECT DISTINCT r.child_id, r.parent_id FROM shared_prefix_message m
+             JOIN shared_prefix r ON r.pk=m.prefix_pk
+             WHERE m.message_id=?1 AND r.mode='listed'",
+        )?;
+        let copies = copies.query_map([id], |row| <(String, String)>::try_from(row))?;
+        compose::chatgpt_owner(claims, copies.map(|copy| Ok(copy?)))
     }
 
     /// What is computed from a composed message and so computed again with
@@ -2179,7 +2147,7 @@ impl<'c> CompositionWork<'_, 'c> {
     /// is placed, depend on more than the message's own columns (the names
     /// its session has, the statements beside it), so an unchanged row
     /// does not say they are unchanged.
-    fn compose_dependents(&mut self, pk: i64, id: &str, session_pk: i64) -> Result<()> {
+    pub(super) fn compose_dependents(&mut self, pk: i64, id: &str, session_pk: i64) -> Result<()> {
         self.context.changes.session(session_pk);
         self.events_after(id, false)?;
         for call in self
@@ -2194,68 +2162,29 @@ impl<'c> CompositionWork<'_, 'c> {
         Ok(())
     }
 
-    /// Whether a message's block rows are `blocks` in all but where their
-    /// content lies: the same blocks of the source's message in the same
-    /// places, naming the same texts and calls. Equal content columns do
-    /// not say so: statements that each hold some blocks of one version
-    /// can hold others with the same words, and a call ID follows the
-    /// names its session has.
+    /// The piece, text and resolved call together identify the block
+    /// value. A sparse projection also preserves the source ordinal.
     fn shows_blocks(&self, message_pk: i64, blocks: &[NewBlock]) -> Result<bool> {
         let stored = self
             .tx()
             .prepare_cached(
-                "SELECT position,kind,text_id,call_id,source_position FROM block
-                 WHERE message_pk=?1 ORDER BY position",
+                "SELECT position,text_id,call_id,source_position,content_group,content_start,
+                        content_length,data_length FROM block WHERE message_pk=?1 ORDER BY position",
             )?
-            .query_map([message_pk], |r| {
-                <(i64, String, Option<i64>, Option<String>, Option<String>)>::try_from(r)
-            })?
+            .query_map([message_pk], |r| Ok((
+                <(i64, Option<i64>, Option<String>, Option<String>)>::try_from(r)?,
+                crate::content::ContentPiece::of(r, 4)?,
+            )))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(stored.len() == blocks.len()
             && stored.iter().zip(blocks).enumerate().all(
-                |(idx, ((position, kind, text_id, call_id, source_position), block))| {
+                |(idx, (((position, text_id, call_id, source_position), piece), block))| {
                     *position == idx as i64
-                        && kind == block.facts.kind
                         && *text_id == block.text_id
                         && *call_id == block.facts.call_id
                         && *source_position == block.source_position
+                        && *piece == block.piece
                 },
             ))
-    }
-
-    /// Points a message's blocks at the pieces given, where they differ.
-    fn move_blocks(&self, message_pk: i64, pieces: &[crate::content::ContentPiece]) -> Result<()> {
-        let stored = self
-            .tx()
-            .prepare_cached(
-                "SELECT position,content_group,content_start,content_length,data_length FROM block
-                 WHERE message_pk=?1 ORDER BY position",
-            )?
-            .query_map([message_pk], |r| {
-                Ok((r.get::<_, i64>(0)?, crate::content::ContentPiece::of(r, 1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (idx, before) in stored {
-            let piece = usize::try_from(idx)
-                .ok()
-                .and_then(|idx| pieces.get(idx))
-                .ok_or_else(|| StoreError::Invalid("a shown block has no piece".into()))?;
-            if *piece != before {
-                self.tx()
-                    .prepare_cached(
-                        "UPDATE block SET content_group=?3,content_start=?4,content_length=?5,data_length=?6
-                         WHERE message_pk=?1 AND position=?2",
-                    )?
-                    .execute(params![
-                        message_pk,
-                        idx,
-                        piece.group,
-                        piece.start,
-                        piece.length,
-                        piece.data_length
-                    ])?;
-            }
-        }
-        Ok(())
     }
 }

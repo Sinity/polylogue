@@ -3,12 +3,8 @@
 //! names), compares each with the archive's last observation of its
 //! location, and commits what differs: new bytes, an append, a rewrite, a
 //! file seen back or gone. It writes no index row, and it tells catch-up
-//! nothing: the archive's commit is the fact catch-up reads. It reads the
-//! serving index in three places and nowhere else: a tool database's row
-//! hashes and whether its stored rows are parsed (`databases`),
-//! where a rollout's parse stands when its local references are collected
-//! again after a restart (`local_files`), and the directories
-//! the indexed sessions name, for repository lookups.
+//! nothing: the archive's commit is the fact catch-up reads. Repository
+//! lookups use the directories named by the selected index's sessions.
 //!
 //! The comparison needs the archive's last facts for every location at
 //! each walk, so capture keeps them in memory, loaded once
@@ -399,12 +395,11 @@ impl Capture {
         }
     }
 
-    /// Another index serves: the facts are read through its files, and
-    /// what a tool-database reader compared with the earlier one is gone.
+    /// Refresh generation-bound reads and coverage. Database comparisons
+    /// and in-flight acquisitions belong to the archive across selection.
     pub(crate) fn serve(&mut self, writer: WriterSender, reads: Arc<ReadPool>) {
         self.writer = writer;
         self.reads = reads;
-        self.captures = Databases::default();
         self.lookups.forget();
         self.lookups_at = None;
         self.walk_wanted = true;
@@ -513,10 +508,6 @@ impl Capture {
 
     pub(crate) fn location_id(&self, path: &Path) -> String {
         crate::location_id(&self.config.machine, path)
-    }
-
-    pub(crate) fn observation(&self, path: &Path, facts: Option<FileFacts>) -> Observation {
-        observation(&self.config, path, facts)
     }
 
     /// Finds what changed, compares it with the archive and hands captures
@@ -881,8 +872,8 @@ impl Capture {
                     Change::Disappeared,
                     location.stored,
                 );
-                batch.observation = Some(self.observation(&path, None));
-                self.writer.send(batch)?;
+                batch.observation = Some(self.config.observation(&path, None));
+                self.writer.archive().observe(batch)?;
                 self.locations.get_mut(&path).expect("known").facts = None;
             }
         }
@@ -1078,8 +1069,8 @@ impl Capture {
             change,
             length,
         );
-        batch.observation = Some(self.observation(path, Some(now)));
-        self.writer.send(batch)?;
+        batch.observation = Some(self.config.observation(path, Some(now)));
+        self.writer.archive().observe(batch)?;
         let known = self.locations.get_mut(path).expect("a tracked location");
         known.facts = Some(now);
         known.unread = None;
@@ -1141,7 +1132,7 @@ impl Capture {
                 point.length,
             );
         }
-        let observation = self.observation(path, Some(now));
+        let observation = self.config.observation(path, Some(now));
         let grown = matches!(change, Change::Appended { .. });
         if unchanged && let Some(chain) = self.shorter_prefix(path, now, times)? {
             return self.observe(path, now, Change::Shorter { chain }, now.size);
@@ -1151,15 +1142,17 @@ impl Capture {
             && path.starts_with(self.config.spool_dir(origin.name));
         let known = self.locations.get_mut(path).expect("a tracked location");
         let reader = self.reads.reader()?;
-        let progress = reader
-            .latest_stored_chain(&known.input_id)?
-            .filter(|progress| {
-                progress.stored > 0
-                    && progress.stored <= now.size
-                    // A chain behind this copy's length cannot prove the
-                    // bytes the capture would reuse.
-                    && progress.stored >= known.stored
-            });
+        let latest = reader.latest_stored_chain(&known.input_id)?;
+        let expected_head = latest.map(|head| polylogue_store::read::RevisionPoint {
+            number: head.revision,
+            chain: head.chain,
+            length: head.stored,
+        });
+        let progress = latest.filter(|progress| {
+            // A chain behind this copy's length cannot prove the bytes
+            // the capture would reuse.
+            progress.stored > 0 && progress.stored <= now.size && progress.stored >= known.stored
+        });
         let owned_tail = if owned_append {
             progress.as_ref().and_then(|progress| {
                 let tail = progress.stored.min(read::OWNED_APPEND_TAIL_BYTES);
@@ -1202,8 +1195,15 @@ impl Capture {
             known.stored = progress.stored;
             known.chain = Some(progress.chain);
             if progress.stored == now.size {
-                let stored = known.stored;
-                return self.observe(path, now, Change::Unchanged, stored);
+                return self.observe(
+                    path,
+                    now,
+                    Change::Observed {
+                        revision: progress.revision,
+                        chain: progress.chain,
+                    },
+                    progress.stored,
+                );
             }
             change = Change::Appended {
                 from: progress.stored,
@@ -1211,7 +1211,9 @@ impl Capture {
         } else if grown {
             // An empty chain has no prefix to compare; its first bytes
             // extend it as long as the empty chain is already recorded.
-            change = if known.stored == 0 && known.chain.is_some() {
+            change = if known.stored == 0
+                && latest.is_some_and(|head| head.stored == 0 && Some(head.chain) == known.chain)
+            {
                 Change::Appended { from: 0 }
             } else {
                 Change::Rewritten
@@ -1232,6 +1234,7 @@ impl Capture {
             facts: now,
             stored,
             chain,
+            expected_head,
             at_once,
             chunk: self.config.chunk,
             frozen,
@@ -1402,15 +1405,27 @@ pub(crate) fn batch(input: polylogue_store::InputKey, change: Change, length: u6
     }
 }
 
+impl Config {
+    pub(crate) fn observation(&self, path: &Path, facts: Option<FileFacts>) -> Observation {
+        observation(&self.machine, &self.host, &self.clock, path, facts)
+    }
+}
+
 /// This host's observation of the file at `path`, now.
-pub(crate) fn observation(config: &Config, path: &Path, facts: Option<FileFacts>) -> Observation {
+pub(crate) fn observation(
+    machine: &str,
+    host: &str,
+    clock: &polylogue_model::WallClock,
+    path: &Path,
+    facts: Option<FileFacts>,
+) -> Observation {
     Observation {
-        machine: config.machine.clone(),
-        host: config.host.clone(),
+        machine: machine.into(),
+        host: host.into(),
         path: path.display().to_string(),
         path_bytes: path.as_os_str().as_encoded_bytes().to_vec(),
         facts,
-        seen_at_ms: config.clock.now().as_millisecond(),
+        seen_at_ms: clock.now().as_millisecond(),
         import: None,
         container: None,
         database: None,

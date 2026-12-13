@@ -54,7 +54,10 @@ fn trace_shows_record_chain_and_names_unbuilt_sources() {
                 end,
                 route: polylogue_model::Route::Live,
                 shown: true,
-            } => Some((input.clone(), *chain, *start, *end)),
+                stated_message: None,
+                stated_session: None,
+                field_groups,
+            } if field_groups.is_empty() => Some((input.clone(), *chain, *start, *end)),
             _ => None,
         })
         .unwrap();
@@ -96,6 +99,104 @@ fn trace_shows_record_chain_and_names_unbuilt_sources() {
     d.pause_notices();
     let repeated = crate::test_answers::read(read("message:claude-code:u1").answer(&d.daemon));
     assert_eq!(repeated.document.items, first.document.items);
+}
+
+#[test]
+fn trace_credits_the_exact_conversations_in_an_imported_export() {
+    use polylogue_model::{FieldGroup, Route};
+
+    let conversation = |id: &str, start: i64, parts: &[&str], time, metadata| {
+        json!({
+            "conversation_id": id, "title": id, "create_time": start,
+            "current_node": "shared", "mapping": {
+                "shared": {
+                    "id": "shared", "parent": null, "children": [],
+                    "message": {
+                        "id": "shared", "author": {"role": "assistant"},
+                        "create_time": time, "recipient": "all",
+                        "content": {"content_type": "text", "parts": parts},
+                        "metadata": metadata
+                    }
+                }
+            }
+        })
+    };
+    let export = json!([
+        conversation("original", 1, &["fixture answer"], None, json!({})),
+        conversation("clock", 3, &[], Some(2), json!({})),
+        conversation(
+            "model",
+            4,
+            &[],
+            None,
+            json!({"model_slug": "fixture-model"})
+        )
+    ]);
+    let d = test_daemon::start("trace import");
+    let path = d.dir.path().join("conversations.json");
+    std::fs::write(&path, serde_json::to_vec(&export).unwrap()).unwrap();
+    crate::test_answers::ok(
+        Call::new("import", json!({"paths": [path]}))
+            .by_operator()
+            .answer(&d.daemon),
+    );
+    d.wait_for(|status| status["store"]["sessions_physical"] == 4);
+
+    let page = crate::test_answers::read(read("message:chatgpt:shared").answer(&d.daemon));
+    let trace = card(&page);
+    let reader = d.daemon.reads.reader().unwrap();
+    let blobs = reader.blob_reader().unwrap();
+    let mut sources = Vec::new();
+    for step in &trace.chain {
+        let TraceStep::InputRecord {
+            input,
+            chain: 1,
+            start,
+            end,
+            route: Route::Export,
+            shown,
+            stated_message,
+            stated_session,
+            field_groups,
+        } = step
+        else {
+            continue;
+        };
+        assert_eq!(
+            stated_message.as_ref().unwrap().to_string(),
+            "chatgpt:shared"
+        );
+        let bytes = reader.stored_range(input, 1, *start, *end, &blobs).unwrap();
+        let original: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let session = stated_session.as_ref().unwrap().to_string();
+        assert_eq!(
+            original["conversation_id"],
+            session.strip_prefix("chatgpt:").unwrap()
+        );
+        sources.push((session, *shown, field_groups.as_slice()));
+    }
+    assert_eq!(
+        sources,
+        [
+            ("chatgpt:original".into(), true, &[][..]),
+            ("chatgpt:clock".into(), false, &[FieldGroup::Time][..]),
+            ("chatgpt:model".into(), false, &[FieldGroup::Model][..]),
+        ]
+    );
+    for format in [Format::Terminal, Format::Markdown, Format::Html] {
+        let text = encoded(&page, format);
+        for (group, session) in [("time", "clock"), ("model", "model")] {
+            assert!(
+                text.lines()
+                    .any(|line| line.contains(&format!("(contributes {group})"))
+                        && line.contains(&format!(
+                            "stated message:chatgpt:shared in session:chatgpt:{session}"
+                        ))),
+                "{text}"
+            );
+        }
+        assert!(!text.contains("fixture answer") && !text.contains("fixture-model"));
+    }
 }
 
 #[test]
@@ -150,7 +251,7 @@ fn trace_pages_keep_every_source_after_restart() {
     });
     d.pause_notices();
     let mut request = read("message:claude-code:u1");
-    request.arguments["steps"][0]["budget"] = json!(512);
+    request.request.arguments["steps"][0]["budget"] = json!(512);
     let mut page = crate::test_answers::read(request.answer(&d.daemon));
     assert!(
         page.document.footer.next.is_some(),
@@ -158,31 +259,24 @@ fn trace_pages_keep_every_source_after_restart() {
     );
     d.restart();
     d.pause_notices();
-    let mut combined = String::new();
+    let mut items = polylogue_testkit::read::Items::default();
     let mut pages = 0;
     loop {
         pages += 1;
         assert!(pages <= 64, "trace must finish");
-        for item in &page.document.items {
-            let ItemKind::Fragment {
-                text,
-                position,
-                until,
-                ..
-            } = &item.kind
-            else {
-                panic!("one paged trace item: {item:?}")
-            };
-            assert_eq!(position.character, combined.chars().count() as u64);
-            combined.push_str(text);
-            assert_eq!(*until, combined.chars().count() as u64);
-        }
+        assert!(
+            page.document
+                .items
+                .iter()
+                .all(|item| matches!(item.kind, ItemKind::Fragment { .. }))
+        );
+        items.extend(&page.document.items);
         let Some(next) = page.document.footer.next else {
             break;
         };
         page = crate::test_answers::read(Call::from_request(&next.request).answer(&d.daemon));
     }
-    let restored: ReadItem = serde_json::from_str(&combined).unwrap();
+    let [restored]: [ReadItem; 1] = items.finish().try_into().expect("one complete trace card");
     let ItemKind::Card { card } = restored.kind else {
         panic!("original card")
     };

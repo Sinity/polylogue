@@ -23,6 +23,8 @@ pub(crate) fn write(
             counter,
             hash,
             quote: &|_| Ok(None),
+            facts: &mut Vec::new(),
+            reused_page: None,
             mode,
         },
         &mut unavailable_saved,
@@ -47,6 +49,8 @@ pub(crate) fn revise(
             counter,
             hash,
             quote: &|_| Ok(None),
+            facts: &mut Vec::new(),
+            reused_page: None,
             mode,
         },
         &mut unavailable_saved,
@@ -110,7 +114,7 @@ fn write_one(conn: &Connection, id: &str, annotation: NewAnnotation, seq: i64) -
     .unwrap()
 }
 #[test]
-fn cardinality_and_stale_base_use_graph_after_each_overlay_change() {
+fn cardinality_and_stale_base_use_graph_after_each_change() {
     let conn = db();
     let title = |value: &str| {
         statement(
@@ -534,6 +538,21 @@ fn identity_withdrawal_checks_existence_without_calling_the_text_resolver() {
         Err(StoreError::NotFound(_))
     ));
     assert!(get(&conn, "missing").unwrap().is_none());
+    // Neither an annotation root nor an exact annotation is evidence
+    // for the same name in the alternate namespace.
+    for target in ["alternate:first", "alternate:first@first"] {
+        assert!(matches!(
+            write(
+                &conn,
+                &request("missing"),
+                &[withdrawal(target)],
+                2,
+                &|_| panic!("identity-only withdrawal requested text"),
+                SettingMode::Standalone
+            ),
+            Err(StoreError::NotFound(_))
+        ));
+    }
     write(
         &conn,
         &request("withdrawal"),
@@ -668,7 +687,8 @@ fn normal_revision_of_an_undated_rubric_uses_its_own_request_time_and_slot() {
     assert_eq!(revised.root, original.root);
     assert_eq!(get(&conn, "undated").unwrap().unwrap().fact, original);
     assert_eq!(
-        crate::annotations::current_revisions::stored_heads(&conn, "undated").unwrap(),
+        crate::annotations::current_revisions::stored_heads(&conn, Entity::Annotation, "undated")
+            .unwrap(),
         [Reference::Annotation(RevisionReference::exact(
             "undated".into(),
             outcome.id
@@ -823,21 +843,24 @@ fn invalid_text_links_refuse_the_whole_write_with_their_typed_reason() {
                 Some("session:codex:s"),
             ),
         ];
-        let result = write(
-            &conn,
-            &request(id),
-            &annotations,
-            1,
-            &|_| Ok(None),
-            SettingMode::Standalone,
-        );
+        let result = {
+            let tx = conn.unchecked_transaction().unwrap();
+            write(
+                &tx,
+                &request(id),
+                &annotations,
+                1,
+                &|_| Ok(None),
+                SettingMode::Standalone,
+            )
+        };
         match result {
             Err(StoreError::Selection { code, .. }) => assert_eq!(code, expected),
             other => panic!("the Markdown refusal must retain its code: {other:?}"),
         }
         assert!(
             get(&conn, &format!("{id}.1")).unwrap().is_none(),
-            "the earlier preview must be removed"
+            "the transaction must leave no earlier statement"
         );
     }
 }
@@ -910,10 +933,8 @@ fn slot_links(conn: &Connection) -> Vec<(String, String, bool)> {
     .unwrap()
 }
 
-/// Two requests make one new page at once. Each was prepared when no page
-/// had the name, so each carries a page record with the defaults and slots
-/// on the page it believes it makes. The second to commit places on the
-/// page the first made and leaves its record alone.
+/// Both callers saw an absent name. The winner supplies the actual
+/// title and layout, and the loser reserves its skipped header ordinal.
 #[test]
 fn a_concurrent_creator_places_on_the_page_that_exists() {
     let conn = db();
@@ -927,17 +948,58 @@ fn a_concurrent_creator_places_on_the_page_that_exists() {
         1,
     )
     .unwrap();
-    written(
-        &conn,
+    use polylogue_model::page::{Append, Destination, Display, Items};
+    let tx = conn.unchecked_transaction().unwrap();
+    let (annotations, reused) = pages::append(
+        &tx,
         "r2",
-        &[
-            page_record("foo", "foo", "linear"),
-            slot_on("page:r2.1", "V"),
-            slot_on("page:r2.1", "k"),
-        ],
-        2,
+        Append {
+            destination: Destination::Ensure("foo".into()),
+            section: None,
+            items: Items::Rows(vec![(reference("page:other"), None); 2], Display::default()),
+        },
     )
     .unwrap();
+    let mut child = request("r2");
+    child.write = UserWrite::Assert { annotations };
+    let result = crate::user_writes::apply_resolving(
+        &tx,
+        &tx,
+        &child,
+        2,
+        crate::user_writes::Preparation {
+            reused_page: reused.as_deref(),
+            ..crate::user_writes::Preparation::plain(None)
+        },
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        result.written,
+        [
+            reference("annotation:r2.2@r2.2"),
+            reference("annotation:r2.3@r2.3")
+        ]
+    );
+    let receipt = crate::authored_records::stored_request(&conn, "r2")
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.request, child);
+    assert_eq!(
+        receipt.effect.annotations,
+        ["r2.2", "r2.3"].map(|id| get(&conn, id).unwrap().unwrap().fact)
+    );
+    let placed = pages::slots(&conn, "r1.1")
+        .unwrap()
+        .into_iter()
+        .map(|slot| {
+            polylogue_model::page::PlacedSlot::new(slot)
+                .unwrap()
+                .slot
+                .position
+        })
+        .collect::<Vec<_>>();
+    assert!(placed[0] < placed[1] && placed[1] < placed[2]);
     // The second page record was not written: one family has the name, and
     // it says what its writer said.
     assert_eq!(get(&conn, "r2.1").unwrap(), None);
@@ -958,23 +1020,35 @@ fn a_concurrent_creator_places_on_the_page_that_exists() {
             ("r2.3".into(), "page:r1.1".into(), true),
         ]
     );
-    // A page record written alone is a deliberate write and revises.
-    written(&conn, "r3", &[page_record("foo", "Retitled", "linear")], 3).unwrap();
+    // A deliberate retitle remains a revision even with a following slot.
+    written(
+        &conn,
+        "r3",
+        &[
+            page_record("foo", "Retitled", "linear"),
+            slot_on("page:r3.1", "s"),
+        ],
+        3,
+    )
+    .unwrap();
     let page = page_named(&conn, "foo");
     assert_eq!(
         (page.root.as_str(), page.record.fact.id.as_str()),
-        ("r1.1", "r3")
+        ("r1.1", "r3.1")
     );
     // A record that deliberately revises the page and is followed by a slot
     // naming it: the slot names the page's root, not the revision.
     let mut revision = page_record("foo", "Retitled again", "linear");
     revision.links.push(NewAnnotationLink {
         role: LinkRole::Revises,
-        reference: reference("annotation:r1.1@r3"),
+        reference: reference("annotation:r1.1@r3.1"),
     });
     written(&conn, "r4", &[revision, slot_on("page:r4.1", "t")], 4).unwrap();
     assert_eq!(page_named(&conn, "foo").record.fact.id, "r4.1");
-    assert_eq!(slots_on(&conn, "r1.1"), ["r1.2", "r2.2", "r2.3", "r4.2"]);
+    assert_eq!(
+        slots_on(&conn, "r1.1"),
+        ["r1.2", "r2.2", "r2.3", "r3.2", "r4.2"]
+    );
     assert!(
         slot_links(&conn)
             .iter()
@@ -1093,4 +1167,105 @@ fn a_slot_is_stored_only_on_a_page_root() {
     )
     .unwrap();
     assert_eq!(slots_on(&conn, "later"), ["a2"]);
+}
+
+#[test]
+fn receipt_witnesses_only_admitted_editions_at_each_ordinal() {
+    let conn = db();
+    let note =
+        |target: &str| statement(AnnotationKind::Note, None, json!("evidence"), Some(target));
+    let tag = statement(
+        AnnotationKind::Tag,
+        Some("status"),
+        json!({"value":"set"}),
+        Some("page:home"),
+    );
+    let mut batch = request("ordered");
+    batch.write = UserWrite::Assert {
+        annotations: vec![
+            note("annotation:ordered.4"),
+            tag.clone(),
+            tag,
+            note("page:home"),
+            note("annotation:ordered.4"),
+            note("annotation:ordered.3"),
+        ],
+    };
+    let tx = conn.unchecked_transaction().unwrap();
+    let outcome = crate::user_writes::tests::apply(&tx, &batch, 1).unwrap();
+    tx.commit().unwrap();
+    assert!(!outcome.repeat);
+    let receipt = crate::authored_records::stored_request(&conn, "ordered")
+        .unwrap()
+        .unwrap();
+    let facts = receipt.effect.annotations;
+    assert_eq!(
+        facts.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(),
+        [
+            "ordered.1",
+            "ordered.2",
+            "ordered.4",
+            "ordered.5",
+            "ordered.6"
+        ]
+    );
+    assert!(get(&conn, "ordered.3").unwrap().is_none());
+    assert_eq!(facts[0].links[0].seen_hash, None);
+    assert_eq!(
+        facts[3].links[0].seen_hash,
+        Some(BlobHash(*blake3::hash(b"evidence").as_bytes()))
+    );
+    assert_eq!(facts[4].links[0].seen_hash, None);
+    for fact in facts {
+        assert_eq!(get(&conn, &fact.id).unwrap().unwrap().fact, fact);
+    }
+}
+
+#[test]
+fn repeated_revisions_bind_the_last_text_and_leave_one_current_head() {
+    let conn = db();
+    let mut statements = (1..=48)
+        .map(|index| {
+            statement(
+                AnnotationKind::Title,
+                None,
+                json!(format!("title {index}")),
+                Some("session:codex:subject"),
+            )
+        })
+        .collect::<Vec<_>>();
+    statements.push(statement(
+        AnnotationKind::Note,
+        None,
+        json!("after"),
+        Some("annotation:chain.1"),
+    ));
+    let tx = conn.unchecked_transaction().unwrap();
+    let hash = |target: &Reference| {
+        if matches!(target, Reference::Session(_)) {
+            return Ok(None);
+        }
+        Ok(match crate::reference::link_hash(&tx, &tx, target)? {
+            crate::reference::LinkHash::Text(hash) => Some(hash),
+            _ => None,
+        })
+    };
+    write(
+        &tx,
+        &request("chain"),
+        &statements,
+        1,
+        &hash,
+        SettingMode::Standalone,
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        heads(&conn, &reference("annotation:chain.1")).unwrap(),
+        [reference("annotation:chain.1@chain.48")]
+    );
+    assert_eq!(
+        get(&conn, "chain.49").unwrap().unwrap().fact.links[0].seen_hash,
+        Some(BlobHash(*blake3::hash(b"title 48").as_bytes()))
+    );
 }

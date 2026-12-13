@@ -1,43 +1,27 @@
-//! Derived import associations. The engine parses the sources; reads check
-//! the archive's current state before returning any bytes.
+//! Receiving observations establish membership. The parser pool reads sidecar
+//! roles from retained bytes and publishes each through a whole-parse replacement.
 use crate::ConnExt as _;
-use crate::archive::writer::Position;
 use crate::row::{Rows as _, row};
-use crate::{ImportMember, Reader, Result, StoreError, export_items::ExportItems};
+use crate::{ImportMember, Reader, Result, StoreError};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::ops::ControlFlow;
 
-pub(crate) mod empty;
+pub(crate) mod browser_file;
+pub(crate) mod received;
+use polylogue_sources::origin::export_assets;
+pub(crate) use received::received_source;
 mod read;
-pub use read::{AssetMatch, AttachmentResolution, AttachmentState};
+pub use read::{AssetMatch, AttachmentExport, AttachmentResolution, AttachmentState};
 
 pub const RULES: u32 = 1;
 
-/// The meta key holding the archive position through which import
-/// observations are projected. Observations of one commit become visible
-/// together, so a position is a complete cursor.
-/// The meta key holding the last inputs.db commit whose import observations
-/// the import tables have taken in; a recompute of the `parse` group removes
-/// it ([`crate::schema::groups`]).
-pub(crate) const IMPORT_SCAN: &str = "import_observation_position";
-
 #[derive(Debug, Clone)]
-pub struct AssetSource {
+pub(crate) struct AssetSource {
     pub chain: i64,
     pub length: u64,
     pub version: String,
     pub blob: Option<polylogue_model::BlobHash>,
-}
-
-row! {
-    struct AssetRevision {
-        chain: i64,
-        length: i64,
-    }
-    statements {
-        const LATEST = "SELECT chain,length FROM inputs.revision WHERE input=?1 AND (?2 IS NULL OR commit_number<=?2) ORDER BY number DESC LIMIT 1";
-    }
 }
 
 row! {
@@ -51,23 +35,7 @@ row! {
     statements {
         const OF_CHAIN = "SELECT e.chain_offset AS offset,e.length,e.blob,e.blob_offset,b.length AS size
             FROM inputs.extent e LEFT JOIN inputs.blob b ON b.hash=e.blob
-            WHERE e.input=?1 AND e.chain=?2 AND (?3 IS NULL OR e.commit_number<=?3) ORDER BY e.chain_offset";
-    }
-}
-
-row! {
-    struct AssetSidecar {
-        input: String,
-        sidecar: String,
-        version: Option<u32>,
-        source_version: Option<String>,
-    }
-    statements {
-        const WITH_REVISION = "SELECT DISTINCT m.input,m.sidecar,s.version,s.source_version FROM import_member m
-            LEFT JOIN import_asset_sidecar s ON s.input=m.input AND s.sidecar=m.sidecar
-            WHERE m.sidecar IS NOT NULL
-              AND EXISTS(SELECT 1 FROM inputs.revision r WHERE r.input=m.input)
-            ORDER BY m.input,m.sidecar";
+            WHERE e.input=?1 AND e.chain=?2 AND e.chain_offset<?3 ORDER BY e.chain_offset";
     }
 }
 
@@ -98,51 +66,17 @@ row! {
     }
 }
 
-row! {
-    struct ImportObservation {
-        id: String,
-        input: String,
-        origin: String,
-        details_json: String,
-    }
-    statements {
-        const BETWEEN = "SELECT o.id,o.input,i.origin,o.details_json FROM inputs.observation o
-            JOIN inputs.input i ON i.id=o.input
-            WHERE o.commit_number>?1 AND o.commit_number<=?2 AND (?3 IS NULL OR o.input=?3)
-              AND o.details_json IS NOT NULL ORDER BY o.commit_number, o.id";
-    }
-}
-
-/// The input's latest revision through `cut` (all of it when `None`), with a
-/// fingerprint of its stored extents; `index` holds the import members.
-fn asset_source(
-    index: &Connection,
-    conn: &Connection,
-    input: &str,
-    cut: Option<Position>,
-) -> Result<Option<AssetSource>> {
-    let through = cut.map(|position| position.inputs);
-    let Some(AssetRevision { chain, length }) =
-        conn.maybe(&AssetRevision::LATEST, params![input, through])?
-    else {
-        return Ok(None);
-    };
-    asset_on_chain(index, conn, input, chain, length, through)
-}
-
 fn asset_on_chain(
-    index: &Connection,
     conn: &Connection,
     input: &str,
     chain: i64,
     length: i64,
-    through: Option<u64>,
 ) -> Result<Option<AssetSource>> {
     let extents = &AssetExtent::OF_CHAIN;
     let length =
         u64::try_from(length).map_err(|_| crate::StoreError::stored(0, "negative asset length"))?;
     if length == 0 {
-        return empty::source(index, conn, input, chain, None, None);
+        return Ok(None);
     }
     let mut hash = blake3::Hasher::new();
     hash.update(&chain.to_le_bytes());
@@ -150,7 +84,7 @@ fn asset_on_chain(
     let mut end = 0u64;
     let mut count = 0;
     let mut blob = None;
-    let _ = conn.each(extents, params![input, chain, through], |row| {
+    let _ = conn.each(extents, params![input, chain, length], |row| {
         let AssetExtent {
             offset,
             length: size,
@@ -211,121 +145,82 @@ fn asset_on_chain(
     }))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ObservedMember {
-    pub observation: String,
-    pub input: String,
-    /// The origin the member was stored under.
-    pub origin: String,
-    pub membership: ImportMember,
+/// Which import observations need an asset row, and the identities it holds.
+pub fn member_projection(
+    origin: &str,
+    membership: &ImportMember,
+) -> Option<(Option<String>, Option<String>)> {
+    let member = &membership.member;
+    let source_id = export_assets()
+        .find_map(|rules| (rules.member_id)(member))
+        .map(str::to_owned);
+    let sidecar = export_assets()
+        .filter(|rules| {
+            rules
+                .sidecar_origin
+                .is_none_or(|origin| membership.format.as_deref() == Some(origin))
+        })
+        .find_map(|rules| (rules.sidecar_kind)(member))
+        .map(str::to_owned);
+    // Attachments resolve through their import's rows: a
+    // transcript's row names its import, and a kept file's row holds
+    // its path there. A transcript of an origin without attachments,
+    // other than a bundle, that names no attachment and no sidecar,
+    // has nothing to resolve: a folder of one-event files records no
+    // row per file.
+    let parsed_without_attachments = origin != polylogue_model::bundle::FORMAT
+        && polylogue_sources::origin::by_name(origin).is_some_and(|origin| {
+            origin.support == polylogue_sources::Support::Parsed && origin.assets.is_none()
+        });
+    (!parsed_without_attachments || source_id.is_some() || sidecar.is_some())
+        .then_some((source_id, sidecar))
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum AssetRow {
-    Member {
-        source: ObservedMember,
-        source_id: Option<String>,
-        sidecar: Option<String>,
-    },
-    Metadata {
-        input: String,
-        sidecar: String,
-        ordinal: u64,
-        source_id: String,
-        name: Option<String>,
-        media_type: Option<String>,
-        size: Option<u64>,
-        target: Option<polylogue_sources::origin::AssetTarget>,
-    },
-    Sidecar {
-        input: String,
-        sidecar: String,
-        source_version: String,
-        error: Option<String>,
-    },
-    ResetMetadata {
-        input: String,
-        sidecar: String,
-    },
-    Scan {
-        through: i64,
-    },
+/// The attachment projection of one accepted import member.
+pub enum ImportAssetState {
+    Pending,
+    Ready,
+    Failed(String),
 }
 
 impl Reader<'_> {
-    pub fn asset_source(&self, input: &str) -> Result<Option<AssetSource>> {
-        asset_source(self.conn()?, self.conn()?, input, None)
-    }
-    /// Only unseen import metadata is decoded. Content and observations
-    /// remain separate: equal bytes can belong to several import members.
-    pub fn unindexed_import_members(&self) -> Result<(Vec<ObservedMember>, Option<i64>)> {
-        let conn = self.conn()?;
-        let after: i64 = conn
-            .scalar_optional(
-                "SELECT CAST(value AS INTEGER) FROM meta WHERE key=?1",
-                [IMPORT_SCAN],
-            )?
-            .unwrap_or(0);
-        let mut out = Vec::new();
-        let through = visit_import_members(conn, after, None, None, |member| {
-            out.push(member);
-            Ok(())
-        })?;
-        Ok((out, through))
-    }
-
-    /// The import members needed by a fresh index of this cut, regardless
-    /// of what an older installed index has already taken in.
-    pub fn import_members_through(
+    /// Observe the exact received revision and role. An ordinary parse of
+    /// the same bytes says nothing about this sidecar.
+    pub fn import_asset_state(
         &self,
-        cut: Position,
-    ) -> Result<(Vec<ObservedMember>, Option<i64>)> {
-        let conn = self.conn()?;
-        let mut out = Vec::new();
-        let through = visit_import_members(conn, 0, None, Some(cut), |member| {
-            out.push(member);
-            Ok(())
-        })?;
-        Ok((out, through))
+        stored: &crate::staging::StoredInput,
+        import_id: &str,
+        member: &str,
+        sidecar: Option<&str>,
+    ) -> Result<ImportAssetState> {
+        let outcome: Option<(bool, Option<String>)> = self
+            .conn()?
+            .query_row(
+                "SELECT m.sidecar IS NULL OR s.version IS NOT NULL,s.error
+             FROM import_member m LEFT JOIN import_asset_sidecar s
+               ON s.input=m.input AND s.revision=m.revision AND s.sidecar=m.sidecar AND s.version=?7
+             WHERE m.input=?1 AND m.revision=?2 AND m.import_id=?3 AND m.member=?4
+               AND m.sidecar IS ?5 AND m.chain=?6 AND m.length=?8 AND m.body_hash IS NOT NULL LIMIT 1",
+                params![
+                    stored.input,
+                    stored.revision,
+                    import_id,
+                    member,
+                    sidecar,
+                    stored.chain,
+                    RULES,
+                    stored.length
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(match outcome {
+            None | Some((false, _)) => ImportAssetState::Pending,
+            Some((true, None)) => ImportAssetState::Ready,
+            Some((true, Some(error))) => ImportAssetState::Failed(error),
+        })
     }
 
-    pub fn pending_asset_sidecars(&self) -> Result<Vec<(String, String, AssetSource)>> {
-        pending_sidecars(self.conn()?, None)
-    }
-}
-
-/// Reads the sidecars from the index being populated, and their bytes from
-/// the archive at the same cut as that index.
-pub(crate) fn pending_sidecars(
-    conn: &Connection,
-    cut: Option<Position>,
-) -> Result<Vec<(String, String, AssetSource)>> {
-    let mut pending = Vec::new();
-    let _ = conn.each(&AssetSidecar::WITH_REVISION, [], |row| {
-        let AssetSidecar {
-            input,
-            sidecar,
-            version,
-            source_version: recorded,
-        } = row;
-        let Some(source) = asset_source(conn, conn, &input, cut)? else {
-            if cut.is_none() {
-                return Err(StoreError::internal(
-                    "a stored sidecar has no current revision",
-                ));
-            }
-            return Ok(ControlFlow::Continue(()));
-        };
-        if version != Some(RULES) || recorded.as_deref() != Some(source.version.as_str()) {
-            pending.push((input, sidecar, source));
-        }
-        Ok(ControlFlow::Continue(()))
-    })?;
-    Ok(pending)
-}
-
-impl Reader<'_> {
     /// Attachment presentation depends on every receiving namespace of the
     /// session's inputs (those whose parses state it, as its summary reads
     /// them), including newly ambiguous membership. It is read from those
@@ -345,134 +240,75 @@ impl Reader<'_> {
             digest.update(&row.commit_number.to_le_bytes());
             Ok(ControlFlow::Continue(()))
         })?;
+        let browser = browser_file::session_version(conn, &session.to_string())?;
+        if browser != 0 {
+            any = true;
+            digest.update(b"browser-file");
+            digest.update(&browser.to_le_bytes());
+        }
         self.check()?;
         Ok(any.then(|| polylogue_model::BlobHash(*digest.finalize().as_bytes())))
     }
 }
 
-/// Visits the import members observed after commit `after` and through `cut`
-/// (all when `None`), inside the caller's source snapshot.
-fn visit_import_members(
-    conn: &Connection,
-    after: i64,
-    input: Option<&str>,
-    cut: Option<Position>,
-    mut visit: impl FnMut(ObservedMember) -> Result<()>,
-) -> Result<Option<i64>> {
-    let through: i64 = match cut {
-        Some(position) => conn.scalar(
-            "SELECT COALESCE(max(commit_number),0) FROM inputs.observation WHERE commit_number<=?1",
-            [position.inputs],
-        )?,
-        None => conn.scalar(
-            "SELECT COALESCE(max(commit_number),0) FROM inputs.observation",
-            [],
-        )?,
-    };
-    let observations = &ImportObservation::BETWEEN;
-    let _ = conn.each(observations, params![after, through, input], |row| {
-        let ImportObservation {
-            id: observation,
-            input,
-            origin,
-            details_json: details,
-        } = row;
-        let details: serde_json::Value = serde_json::from_str(&details)?;
-        if let Some(member) = details.get("import") {
-            let mut membership: ImportMember = serde_json::from_value(member.clone())?;
-            membership.format = details
-                .get("import_format")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned);
-            if !membership.is_valid() {
-                return Err(StoreError::internal(
-                    "unsupported or invalid import membership",
-                ));
-            }
-            visit(ObservedMember {
-                observation,
-                input,
-                origin,
-                membership,
-            })?;
-        }
-        Ok(ControlFlow::Continue(()))
-    })?;
-    Ok((through != after).then_some(through))
-}
-
-row! {
-    struct StoredMember {
-        import_id: String,
-        input: String,
-        member: String,
-        source_id: Option<String>,
-        sidecar: Option<String>,
-    }
-    statements {
-        const OF_OBSERVATION = "SELECT import_id,input,member,source_id,sidecar FROM import_member WHERE observation=?1";
-    }
-}
-
-/// The same member indexing is used by import refresh and confirmed replay.
-pub(crate) fn project_member(
-    conn: &Connection,
-    source: &ObservedMember,
-    source_id: Option<&str>,
-    sidecar: Option<&str>,
-) -> Result<()> {
-    let previous = conn.maybe(&StoredMember::OF_OBSERVATION, [&source.observation])?;
-    if let Some(StoredMember {
-        import_id,
-        input,
-        member,
-        source_id: known_id,
-        sidecar: known_sidecar,
-    }) = previous
-    {
-        if import_id != source.membership.import_id
-            || input != source.input
-            || member != source.membership.member
-            || known_id
-                .as_deref()
-                .zip(source_id)
-                .is_some_and(|(old, new)| old != new)
-            || known_sidecar
-                .as_deref()
-                .zip(sidecar)
-                .is_some_and(|(old, new)| old != new)
-        {
+/// Apply the same commit interval as catch-up ordering. Membership belongs
+/// to the receiving observation, even when no new revision was admitted.
+pub(crate) fn take_in_members(tx: &Connection, after: u64, through: u64) -> Result<()> {
+    let mut query = tx.prepare_cached(
+        "SELECT o.id,o.input,i.origin,o.details_json,o.machine,o.path_bytes,r.number,r.chain,r.length
+         FROM inputs.observation o JOIN inputs.input i ON i.id=o.input
+         LEFT JOIN inputs.revision r ON r.input=o.input AND r.number=o.revision
+           AND coalesce(o.chain,r.chain)=r.chain AND coalesce(o.length,r.length)=r.length
+           AND r.commit_number>0 AND r.commit_number<=o.commit_number
+         WHERE o.commit_number>?1 AND o.commit_number<=?2
+           AND o.details_json IS NOT NULL AND json_type(o.details_json,'$.import') IS NOT NULL"
+    )?;
+    let mut rows = query.query(params![after, through])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let input: String = row.get(1)?;
+        let origin: String = row.get(2)?;
+        let details: serde_json::Value = serde_json::from_str(&row.get::<_, String>(3)?)?;
+        let mut membership: ImportMember = serde_json::from_value(details["import"].clone())?;
+        if !membership.is_valid() {
             return Err(StoreError::internal(
-                "conflicting identity or classification for one import member",
+                "unsupported or invalid import membership",
             ));
         }
-        // A member seen again only changes when it learns an identity or a
-        // sidecar it did not have; an identical re-import changes nothing.
-        let learned = (known_id.is_none() && source_id.is_some())
-            || (known_sidecar.is_none() && sidecar.is_some());
-        if !learned {
-            return Ok(());
-        }
-        conn.prepare_cached(
-            "UPDATE import_member SET source_id=?2,sidecar=?3 WHERE observation=?1",
+        membership.format = details["import_format"].as_str().map(str::to_owned);
+        let format = membership.format.as_deref().unwrap_or(&origin);
+        let Some((source_id, sidecar)) = member_projection(format, &membership) else {
+            continue;
+        };
+        let revision: Option<i64> = row.get(6)?;
+        let chain: Option<i64> = row.get(7)?;
+        let length: Option<u64> = row.get(8)?;
+        let body = if let (Some(chain), Some(length)) = (chain, length) {
+            received::Receipt {
+                input: &input,
+                chain,
+                length,
+                format,
+                machine: &row.get::<_, String>(4)?,
+                path: &row.get::<_, Vec<u8>>(5)?,
+            }
+            .body(tx, details.get("capture_read"))?
+        } else {
+            None
+        };
+        let inserted = tx.prepare_cached(
+            "INSERT INTO import_member(observation,import_id,input,member,source_id,sidecar,revision,chain,length,body_hash)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(observation) DO NOTHING"
         )?
         .execute(params![
-            source.observation,
-            known_id.as_deref().or(source_id),
-            known_sidecar.as_deref().or(sidecar)
+            id, membership.import_id, input, membership.member, source_id, sidecar,
+            revision, chain, length, body.as_ref().map(|hash|hash.0.as_slice())
         ])?;
-    } else {
-        conn.prepare_cached("INSERT INTO import_member VALUES (?1,?2,?3,?4,?5,?6)")?
-            .execute(params![
-                source.observation,
-                source.membership.import_id,
-                source.input,
-                source.membership.member,
-                source_id,
-                sidecar
-            ])?;
+        if inserted != 0 {
+            count_import_change(tx, &membership.import_id)?;
+        }
     }
-    count_import_change(conn, &source.membership.import_id)
+    Ok(())
 }
 
 fn count_import_change(conn: &Connection, import_id: &str) -> Result<()> {
@@ -484,187 +320,199 @@ fn count_import_change(conn: &Connection, import_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Asset metadata and sidecars are keyed by input; every import holding the
-/// input sees the change.
-fn count_input_change(conn: &Connection, input: &str) -> Result<()> {
-    conn.prepare_cached(
-        "INSERT INTO import_change(import_id,commit_number)
-         SELECT DISTINCT import_id,1 FROM import_member WHERE input=?1
-         ON CONFLICT(import_id) DO UPDATE SET commit_number=commit_number+1",
-    )?
-    .execute([input])?;
-    Ok(())
+/// A sidecar is one interpretation of an immutable receiving revision.
+/// Its name is the role selected by the observation, not a current path.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Sidecar {
+    pub(crate) revision: i64,
+    pub(crate) kind: String,
 }
 
-struct MetadataRow<'a> {
-    input: &'a str,
-    sidecar: &'a str,
-    ordinal: i64,
-    source_id: &'a str,
-    name: Option<&'a str>,
-    media_type: Option<&'a str>,
-    size: Option<String>,
-    target: Option<polylogue_sources::origin::AssetTarget>,
+pub(crate) struct ParsedSidecar {
+    role: Sidecar,
+    pub(crate) rows: usize,
+    pub(crate) error: Option<String>,
 }
 
-/// Stores one asset metadata row; true only when the stored row changed.
-fn put_metadata(conn: &Connection, row: &MetadataRow<'_>) -> Result<bool> {
-    let changed = conn.execute(
-        "INSERT INTO import_asset_metadata VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
-         ON CONFLICT(input,sidecar,position) DO UPDATE SET
-           source_id=excluded.source_id,name=excluded.name,
-           media_type=excluded.media_type,size=excluded.size,
-           container=excluded.container,blob=excluded.blob
-         WHERE (source_id,name,media_type,size,container,blob)
-           IS NOT (excluded.source_id,excluded.name,excluded.media_type,excluded.size,excluded.container,excluded.blob)",
-        params![
-            row.input,
-            row.sidecar,
-            row.ordinal,
-            row.source_id,
-            row.name,
-            row.media_type,
-            row.size,
-            row.target.as_ref().map(|target| target.container.0.as_slice()),
-            row.target.as_ref().map(|target| target.blob.0.as_slice()),
-        ],
-    )?;
-    Ok(changed > 0)
+/// A provider decoder may surface an I/O error as malformed JSON. Only
+/// diagnose content after reading and authenticating the entire original.
+struct SidecarReader<'a> {
+    source: crate::blobs::ChainReader,
+    archive: &'a crate::Archive,
+    hash: blake3::Hasher,
+    failed: bool,
 }
 
-/// Stores one sidecar's parse outcome; true only when it changed.
-fn put_sidecar(
-    conn: &Connection,
-    input: &str,
-    sidecar: &str,
-    recorded: &str,
-    error: Option<&str>,
-) -> Result<bool> {
-    let changed = conn.execute(
-        "INSERT INTO import_asset_sidecar VALUES (?1,?2,?3,?4,?5)
-         ON CONFLICT(input,sidecar) DO UPDATE SET
-           version=excluded.version,source_version=excluded.source_version,
-           error=excluded.error
-         WHERE (version,source_version,error)
-           IS NOT (excluded.version,excluded.source_version,excluded.error)",
-        params![input, sidecar, RULES, recorded, error],
-    )?;
-    Ok(changed > 0)
+impl std::io::Read for SidecarReader<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        self.archive.stop().check().map_err(std::io::Error::other)?;
+        let n = std::io::Read::read(&mut self.source, bytes).inspect_err(|_| self.failed = true)?;
+        self.hash.update(&bytes[..n]);
+        Ok(n)
+    }
 }
 
-/// Removes a sidecar's metadata rows; true only when there were any.
-fn reset_metadata(conn: &Connection, input: &str, sidecar: &str) -> Result<bool> {
-    let removed = conn.execute(
-        "DELETE FROM import_asset_metadata WHERE input=?1 AND sidecar=?2",
-        params![input, sidecar],
-    )?;
-    Ok(removed > 0)
-}
-
-/// Installs staged asset rows; `cut` bounds the archive revisions a sidecar
-/// is checked against (a private rebuild's position), `None` reads them all.
-pub(crate) fn install(
-    conn: &mut Connection,
-    archive: &Connection,
-    mut staged: ExportItems,
-    cut: Option<Position>,
-) -> Result<()> {
-    crate::fault::check("assets.install", "")?;
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let mut changed_containers = std::collections::BTreeSet::new();
-    while let Some(item) = staged.next_item()? {
-        match serde_json::from_reader(item.reader)? {
-            AssetRow::Member {
-                source,
-                source_id,
-                sidecar,
-            } => {
-                project_member(&tx, &source, source_id.as_deref(), sidecar.as_deref())?;
+impl Sidecar {
+    pub(crate) fn parse(
+        self,
+        input: &str,
+        length: u64,
+        stored: &crate::blobs::StoredChain,
+        blobs: std::sync::Arc<crate::blobs::Blobs>,
+        archive: &crate::Archive,
+        file: impl std::io::Write,
+    ) -> Result<ParsedSidecar> {
+        let rules = export_assets()
+            .find(|rules| (rules.sidecar_kind)(&self.kind).is_some())
+            .ok_or_else(|| StoreError::internal("unknown asset sidecar role"))?;
+        let hash = polylogue_model::BlobHash::parse(input)
+            .map_err(|_| StoreError::stored_data("invalid sidecar input hash"))?;
+        if length == 0 {
+            received::check_frame(&blobs, blobs.extent(&hashed_blobs::Hash(hash.0))?, || {
+                archive.stop().check()
+            })?;
+        }
+        let mut reader = SidecarReader {
+            source: stored.reader(blobs),
+            archive,
+            hash: blake3::Hasher::new(),
+            failed: false,
+        };
+        let mut output = zstd::stream::write::Encoder::new(file, 1)?;
+        output.include_checksum(true)?;
+        let mut rows = 0;
+        let mut write_error = None;
+        let result = (rules.metadata)(&self.kind, &mut reader, &mut |metadata| {
+            if let Err(error) = serde_json::to_writer(&mut output, &metadata) {
+                write_error = Some(error);
+                return Err("cannot stage sidecar metadata".into());
             }
-            AssetRow::Metadata {
-                input,
-                sidecar,
-                ordinal,
-                source_id,
-                name,
-                media_type,
-                size,
-                target,
-            } => {
-                let ordinal = crate::to_i64(ordinal, "too many asset metadata entries")?;
-                let row = MetadataRow {
-                    input: &input,
-                    sidecar: &sidecar,
-                    ordinal,
-                    source_id: &source_id,
-                    name: name.as_deref(),
-                    media_type: media_type.as_deref(),
-                    size: size.map(|n| n.to_string()),
-                    target,
-                };
-                let changed = put_metadata(&tx, &row)?;
-                if changed {
-                    count_input_change(&tx, &input)?;
-                    if let Some(target) = target {
-                        changed_containers.insert(target.container.0.to_vec());
-                    }
+            rows += 1;
+            Ok(())
+        });
+        if let Some(error) = write_error {
+            return Err(error.into());
+        }
+        archive.stop().check()?;
+        std::io::copy(&mut reader, &mut std::io::sink())?;
+        if reader.failed || reader.hash.finalize().as_bytes() != &hash.0 {
+            return Err(StoreError::BlobCorrupt(hash));
+        }
+        output.finish()?;
+        let error = result
+            .err()
+            .map(|error| format!("asset sidecar {}: {error}", self.kind));
+        Ok(ParsedSidecar {
+            role: self,
+            rows,
+            error,
+        })
+    }
+}
+
+impl ParsedSidecar {
+    pub(crate) fn apply(
+        &self,
+        tx: &Connection,
+        input: &str,
+        chain: i64,
+        length: u64,
+        path: &std::path::Path,
+    ) -> Result<()> {
+        let role = &self.role.kind;
+        let revision = self.role.revision;
+        let admitted: bool = tx.scalar(
+            "SELECT EXISTS(SELECT 1 FROM import_member WHERE input=?1 AND revision=?2 AND sidecar=?3
+              AND chain=?4 AND length=?5 AND body_hash IS NOT NULL)",
+            params![input,revision,role,chain,length],
+        )?;
+        if !admitted {
+            return Err(StoreError::SourceChanged("sidecar receipt changed"));
+        }
+        // Immutable bytes and version give one outcome even if discovery
+        // raced another receipt in the same import.
+        let current: bool = tx.scalar(
+            "SELECT EXISTS(SELECT 1 FROM import_asset_sidecar
+            WHERE input=?1 AND revision=?2 AND sidecar=?3 AND version=?4)",
+            params![input, revision, role, RULES],
+        )?;
+        if current {
+            return Ok(());
+        }
+        let mut containers = std::collections::BTreeSet::<Vec<u8>>::new();
+        let mut previous = tx.prepare_cached(
+            "SELECT DISTINCT container FROM import_asset_metadata
+             WHERE input=?1 AND revision=?2 AND sidecar=?3 AND container IS NOT NULL",
+        )?;
+        for container in previous.query_map(params![input, revision, role], |row| {
+            row.get::<_, Vec<u8>>(0)
+        })? {
+            containers.insert(container?);
+        }
+        let removed = tx.execute(
+            "DELETE FROM import_asset_metadata WHERE input=?1 AND revision=?2 AND sidecar=?3",
+            params![input, revision, role],
+        )? > 0;
+        if self.error.is_none() {
+            let source = zstd::stream::read::Decoder::new(std::fs::File::open(path)?)?;
+            let mut records =
+                serde_json::Deserializer::from_reader(std::io::BufReader::new(source))
+                    .into_iter::<polylogue_sources::origin::AssetMetadata>();
+            let mut insert = tx.prepare_cached(
+                "INSERT INTO import_asset_metadata
+                (input,revision,sidecar,position,source_id,name,media_type,size,container,blob)
+                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            )?;
+            for position in 0..self.rows {
+                let item = records
+                    .next()
+                    .ok_or_else(|| StoreError::stored_data("short sidecar parse"))??;
+                if let Some(target) = item.target {
+                    containers.insert(target.container.0.to_vec());
                 }
+                insert.execute(params![
+                    input,
+                    revision,
+                    role,
+                    position,
+                    item.source_id,
+                    item.name,
+                    item.media_type,
+                    item.size.map(|n| n.to_string()),
+                    item.target.as_ref().map(|t| t.container.0.as_slice()),
+                    item.target.as_ref().map(|t| t.blob.0.as_slice())
+                ])?;
             }
-            AssetRow::Sidecar {
-                input,
-                sidecar,
-                source_version: recorded,
-                error,
-            } => {
-                if asset_source(&tx, archive, &input, cut)?
-                    .as_ref()
-                    .map(|source| source.version.as_str())
-                    != Some(recorded.as_str())
-                {
-                    return Err(StoreError::internal(
-                        "asset sidecar changed while it was parsed",
-                    ));
-                }
-                let changed = put_sidecar(&tx, &input, &sidecar, &recorded, error.as_deref())?;
-                if changed {
-                    count_input_change(&tx, &input)?;
-                }
-            }
-            AssetRow::ResetMetadata { input, sidecar } => {
-                let mut containers = tx.prepare_cached(
-                    "SELECT DISTINCT container FROM import_asset_metadata
-                     WHERE input=?1 AND sidecar=?2 AND container IS NOT NULL",
-                )?;
-                for container in containers.query_map(params![input, sidecar], |row| row.get(0))? {
-                    changed_containers.insert(container?);
-                }
-                if reset_metadata(&tx, &input, &sidecar)? {
-                    count_input_change(&tx, &input)?;
-                }
-            }
-            AssetRow::Scan { through } => {
-                tx.execute(
-                    "INSERT OR REPLACE INTO meta VALUES (?1,?2)",
-                    params![IMPORT_SCAN, through.to_string()],
-                )?;
+            if records.next().transpose()?.is_some() {
+                return Err(StoreError::stored_data("extra sidecar metadata"));
             }
         }
+        crate::fault::check("assets.install", "")?;
+        tx.execute(
+            "INSERT INTO import_asset_sidecar(input,revision,sidecar,version,error)
+            VALUES (?1,?2,?3,?4,?5) ON CONFLICT(input,revision,sidecar) DO UPDATE SET
+            version=excluded.version,error=excluded.error",
+            params![input, revision, role, RULES, self.error],
+        )?;
+        if removed || (self.error.is_none() && self.rows != 0) {
+            tx.execute(
+                "INSERT INTO import_change(import_id,commit_number)
+                SELECT DISTINCT import_id,1 FROM import_member WHERE input=?1 AND revision=?2 AND sidecar=?3 AND body_hash IS NOT NULL
+                ON CONFLICT(import_id) DO UPDATE SET commit_number=commit_number+1",
+                params![input,revision,role],
+            )?;
+            for container in containers {
+                count_import_change(tx, &format!("container:{}", hex::encode(container)))?;
+            }
+        }
+        Ok(())
     }
-    for container in &changed_containers {
-        count_import_change(&tx, &format!("container:{}", hex::encode(container)))?;
-    }
-    tx.commit()?;
-    Ok(())
 }
 
 #[cfg(test)]
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
-    check.row::<AssetRevision>();
     check.row::<AssetExtent>();
-    check.row::<AssetSidecar>();
     check.row::<ImportChange>();
-    check.row::<ImportObservation>();
-    check.row::<StoredMember>();
 }
 
 #[cfg(test)]

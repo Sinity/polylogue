@@ -118,7 +118,8 @@ impl TopLevel {
 pub(crate) struct TextRank {
     pub expression: String,
     pub source: Option<units::HitSource>,
-    pub leg: Option<FullTextPart>,
+    pub leg: FullTextPart,
+    pub plans: bool,
 }
 
 /// A ranked text term that search plans can read: the statements that
@@ -133,22 +134,14 @@ pub(crate) struct FullTextPart {
     /// The CTE of `(text_id, rank)`; its hit CTEs are named after it.
     pub name: String,
     pub ctes: std::ops::Range<usize>,
+    /// The same membership relation without scores or chosen sources.
+    pub matching: Vec<String>,
     /// The hit CTEs reading the scope's candidate blocks, when the scope
     /// may drive.
     pub scoped: Option<Vec<String>>,
 }
 
 impl FullTextPart {
-    /// The `(text_id, rank)` CTE over the whole index, or its best `limit`
-    /// texts.
-    pub fn indexed(&self, limit: Option<&str>) -> String {
-        format!(
-            "{} AS MATERIALIZED ({})",
-            self.name,
-            crate::search::ranked_texts(self.index, &self.parameter, None, limit)
-        )
-    }
-
     pub fn candidates(&self) -> String {
         format!("{}_scope_candidates", self.name)
     }
@@ -160,6 +153,8 @@ impl FullTextPart {
 pub(super) struct Similarity {
     pub expression: String,
     pub join: Option<String>,
+    /// Similarity of a selected member, read directly in the membership scan.
+    pub member_score: String,
     /// Whether a row has a vector to rank by, without scoring it.
     pub has_vector: String,
     /// How the rows holding a given set of texts are read, so the best
@@ -236,7 +231,7 @@ impl Ranking {
 
     pub fn leg(&self) -> Option<&FullTextPart> {
         match self {
-            Ranking::Text(text) => text.leg.as_ref(),
+            Ranking::Text(text) if text.plans => Some(&text.leg),
             _ => None,
         }
     }

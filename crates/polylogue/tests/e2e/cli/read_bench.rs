@@ -1,5 +1,4 @@
 //! The opt-in benchmark runs in this CLI and daemon test binary.
-use super::read_current::Items;
 use super::*;
 use polylogue_model::read::ReadItem;
 use serde_json::{Value, json};
@@ -140,7 +139,7 @@ fn walk(env: &crate::Fixture, expected: &[String]) -> (Value, String) {
             !page.document.items.is_empty(),
             "empty page cannot establish progress"
         );
-        joined.push(&page);
+        joined.extend(&page.document.items);
         samples.push(seconds);
         cursor = page.document.footer.next.as_ref().map(|next| {
             next.request.arguments["steps"][0]["cursor"]
@@ -161,7 +160,7 @@ fn walk(env: &crate::Fixture, expected: &[String]) -> (Value, String) {
     );
     let seconds = began.elapsed().as_secs_f64();
     let verification = Instant::now();
-    let text = joined.text();
+    let text = read_text(&joined.finish());
     verify_text(&text, expected);
     let digest = blake3::hash(text.as_bytes()).to_hex().to_string();
     (
@@ -207,7 +206,7 @@ fn reference_windows(env: &crate::Fixture, bodies: &[String]) -> (Vec<WindowStar
         let page = read_page(answer);
         assert!(!page.document.items.is_empty());
         bytes += serde_json::to_vec(&page.document.items).unwrap().len();
-        joined.push(&page);
+        joined.extend(&page.document.items);
         pages.push(page.document.items);
         cursor = page.document.footer.next.as_ref().map(|next| {
             next.request.arguments["steps"][0]["cursor"]
@@ -218,7 +217,7 @@ fn reference_windows(env: &crate::Fixture, bodies: &[String]) -> (Vec<WindowStar
         let Some(token) = &cursor else { break };
         assert!(seen.insert(token.clone()), "reference cursor repeated");
     }
-    let text = joined.text();
+    let text = read_text(&joined.finish());
     verify_text(&text, bodies);
     let count = pages.len();
     let windows = [

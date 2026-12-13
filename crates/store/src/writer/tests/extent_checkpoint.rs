@@ -4,18 +4,107 @@ use std::io::Read;
 use std::sync::Arc;
 
 fn bytes(archive: &Archive, from: u64, body: &[u8]) -> PreparedBatch {
-    let (blob, file) = archive.prepare_blob(body).unwrap();
+    let file = archive.prepare_bytes(body).unwrap();
     let mut batch = batch("input", Route::Live, from, vec![], &[]);
     batch.parse.clear();
-    batch.new_blob = Some(blob);
     batch.length = from + body.len() as u64;
-    PreparedBatch {
-        batch,
-        files: file.into_iter().collect(),
-    }
+    PreparedBatch::new(batch, vec![file])
 }
 fn store(w: &TestArchive, bytes: PreparedBatch) -> Result<Committed> {
     w.writer.store_group(vec![bytes]).unwrap().pop().unwrap()
+}
+
+#[test]
+fn stale_head_cannot_extend_a_restored_chain_at_the_same_length() {
+    let w = test_archive();
+    let first = store(&w, bytes(&w.archive, 0, b"abc").expect_missing())
+        .unwrap()
+        .stored;
+    assert_eq!((first.revision, first.chain), (Some(1), 1));
+    let saved = |body: &[u8], revision, chain| {
+        let mut rewrite = bytes(&w.archive, 0, body);
+        rewrite.batch_mut().change = Change::Rewritten;
+        store(&w, rewrite.with_expected_head(revision, chain, 3))
+            .unwrap()
+            .stored
+    };
+    let second = saved(b"xyz", 1, 1);
+    assert_eq!((second.revision, second.chain), (Some(2), 2));
+    let restored = saved(b"abc", 2, 2);
+    assert_eq!((restored.revision, restored.chain), (Some(3), 1));
+
+    let stale_first = bytes(&w.archive, 0, b"new").expect_missing();
+    let stale_append = bytes(&w.archive, 3, b"suffix").with_expected_head(1, 1, 3);
+    let mut stale_continuation = bytes(&w.archive, 3, b"tail").with_expected_head(1, 1, 3);
+    stale_continuation.batch_mut().continues = true;
+    stale_continuation.batch_mut().observation = None;
+    for stale in [stale_first, stale_append, stale_continuation] {
+        assert!(matches!(
+            store(&w, stale),
+            Err(StoreError::SourceChanged(_))
+        ));
+    }
+    assert_eq!(stored_bytes(&w), b"abc");
+    let fresh = bytes(&w.archive, 3, b"def").with_expected_head(3, 1, 3);
+    let appended = store(&w, fresh).unwrap().stored;
+    assert_eq!((appended.revision, appended.chain), (Some(4), 1));
+    assert_eq!(stored_bytes(&w), b"abcdef");
+}
+
+#[test]
+fn repeated_chunks_keep_order_and_empty_documents_have_a_frame() {
+    use crate::source_read::{RawRange, ReadRoute, SourceRead, SourceSelector};
+    let mut document = vec![b'x'; (2 << 20) + 17];
+    document[1 << 20] = b'y';
+    for data in [Vec::new(), document] {
+        let w = test_archive();
+        let mut request = batch("input", Route::Live, 0, vec![], &[]);
+        request.parse.clear();
+        request.length = data.len() as u64;
+        request.capture_read = Some(SourceRead {
+            version: SourceRead::VERSION,
+            route: ReadRoute::NativeCapture,
+            source: SourceSelector {
+                origin: "claude-code".into(),
+                machine: "m".into(),
+                path_bytes: b"/p/input".to_vec(),
+            },
+            range: RawRange {
+                start: 0,
+                end: request.length,
+            },
+            hash: polylogue_model::BlobHash::of(&data),
+            observed_at: polylogue_model::Timestamp::from_unix_ms(1).unwrap(),
+            file_state: None,
+            raw_total: None,
+            chunks: Vec::new(),
+        });
+        let body = w.archive.prepare_chunked(data.as_slice()).unwrap();
+        let stored = store(&w, body.place(request).expect_missing())
+            .unwrap()
+            .stored;
+        assert_eq!(stored_bytes(&w), data);
+        if data.is_empty() {
+            let blobs = w.archive.blobs().unwrap();
+            let mut empty = blobs.read(&hashed_blobs::Hash::of(b"")).unwrap();
+            assert_eq!(empty.read(&mut [0; 1]).unwrap(), 0);
+        } else {
+            assert!(stored.bytes_written < data.len() as u64);
+            let conn = crate::archive::open_read(&w.archive.paths.inputs_db()).unwrap();
+            let (parts, unique): (u64, u64) = conn
+                .query_row(
+                    "SELECT count(*), count(DISTINCT blob) FROM extent",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert!(parts > unique);
+            assert_eq!(
+                w.writer.flush_rows().unwrap().archive_write.blobs_prepared,
+                unique
+            );
+        }
+    }
 }
 
 #[test]
@@ -26,10 +115,10 @@ fn extent_writer_refuses_stale_append_without_replacing_prefix() {
     // An identical committed retry and a genuine continuation remain valid.
     store(&w, bytes(&w.archive, 3, b"def")).unwrap();
     let mut continuation = bytes(&w.archive, 6, b"ghi");
-    continuation.batch.continues = true;
+    continuation.batch_mut().continues = true;
     store(&w, continuation).unwrap();
     let mut stale = bytes(&w.archive, 0, b"abcdefghijkl");
-    stale.batch.change = Change::Appended { from: 0 };
+    stale.batch_mut().change = Change::Appended { from: 0 };
     match store(&w, stale) {
         Err(StoreError::Invalid(reason)) => {
             assert_eq!(reason, "an append must start at the stored length");
@@ -54,9 +143,13 @@ fn a_continued_read_keeps_the_earlier_cut() {
     assert_eq!(census.bytes.values().sum::<u64>(), 3);
     drop(reader);
     let mut continuation = bytes(&w.archive, 3, b"def");
-    continuation.batch.continues = true;
-    continuation.batch.observation = None;
-    let continued = store(&w, continuation).unwrap().stored;
+    continuation.batch_mut().continues = true;
+    continuation.batch_mut().observation = None;
+    let continued = store(&w, continuation.with_expected_head(1, 1, 3))
+        .unwrap()
+        .stored;
+    assert_eq!(first.revision, Some(1));
+    assert_eq!(first.revision, continued.revision);
     assert_eq!(first.chain, continued.chain);
     assert_eq!(stored_bytes(&w), b"abcdef");
 
@@ -113,10 +206,7 @@ fn without_bytes(from: u64, length: u64) -> PreparedBatch {
     let mut batch = batch("input", Route::Live, from, vec![], &[]);
     batch.parse.clear();
     batch.length = length;
-    PreparedBatch {
-        batch,
-        files: Vec::new(),
-    }
+    PreparedBatch::new(batch, Vec::new())
 }
 
 #[test]
@@ -125,7 +215,7 @@ fn a_step_shorter_than_its_stored_chain_is_refused() {
     store(&w, bytes(&w.archive, 0, b"abc")).unwrap();
     store(&w, bytes(&w.archive, 3, b"def")).unwrap();
     let mut continuing = without_bytes(6, 4);
-    continuing.batch.continues = true;
+    continuing.batch_mut().continues = true;
     assert_refused(
         store(&w, continuing),
         "a step cannot make its revision chain shorter",
@@ -146,8 +236,8 @@ fn a_step_cannot_place_bytes_over_a_stored_extent() {
     // Unchanged bytes are named in `blobs`; new bytes at a stored place
     // would replace the extent that is there.
     let mut over = bytes(&w.archive, 3, b"xyzw");
-    over.batch.change = Change::Unchanged;
-    over.batch.length = 3;
+    over.batch_mut().change = Change::Unchanged;
+    over.batch_mut().length = 3;
     assert_refused(store(&w, over), "an unchanged step adds no bytes");
     assert_eq!(stored_bytes(&w), b"abcdefghi");
 }
@@ -167,10 +257,10 @@ fn a_stale_step_is_refused_for_its_own_cause_not_the_bytes() {
         step
     };
     let mut first = bytes(&w.archive, 0, b"abc");
-    first.batch.parse = vec![step(0..3)];
+    first.batch_mut().parse = vec![step(0..3)];
     store(&w, first).unwrap();
     let mut stale = bytes(&w.archive, 3, b"def");
-    stale.batch.parse = vec![step(1..4)];
+    stale.batch_mut().parse = vec![step(1..4)];
     match store(&w, stale) {
         Err(error @ StoreError::StalePart { .. }) => {
             assert_eq!(

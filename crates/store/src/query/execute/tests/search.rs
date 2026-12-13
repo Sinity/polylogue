@@ -229,6 +229,96 @@ fn result(rows: &[Value]) -> Vec<(String, f64)> {
         .collect()
 }
 
+#[test]
+fn tool_call_output_excludes_non_matching_calls() {
+    let mut fixture = WriterArchive::new();
+    let mut calls = crate::fixture::writer::bash("rank", 1, 1, "true", true, "needle");
+    calls.extend(crate::fixture::writer::bash(
+        "rank",
+        2,
+        3,
+        "false",
+        false,
+        "unrelated",
+    ));
+    fixture.write("rank", calls);
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let mut options = options_for_search();
+    options.fields = vec!["message".into()];
+    let program = crate::query::compile("tool_calls where output:needle", &options).unwrap();
+    let rows = pages(&reader, &program);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(reader.query_count(&program).unwrap(), Some((1, 0)));
+    assert_eq!(
+        reader.query_keys(&program).unwrap(),
+        [rows[0]["_pk"].as_i64().unwrap()]
+    );
+}
+
+#[test]
+fn ranked_message_count_keeps_visible_messages_once_across_pages() {
+    let mut repeated = said(
+        "test:visible",
+        "test:strong",
+        Role::User,
+        Some(1),
+        "needle needle",
+    );
+    repeated.blocks.push(Block::Text {
+        text: "another needle".into(),
+    });
+    let mut harness = said(
+        "test:visible",
+        "test:harness",
+        Role::User,
+        Some(4),
+        "needle",
+    );
+    harness.prompt_kind = Some(PromptKind::Harness);
+    let fixture = archive_of(vec![
+        (
+            "test:visible",
+            vec![
+                repeated,
+                said(
+                    "test:visible",
+                    "test:weak",
+                    Role::User,
+                    Some(2),
+                    "a longer report about the needle here",
+                ),
+                said(
+                    "test:visible",
+                    "test:assistant",
+                    Role::Assistant,
+                    Some(3),
+                    "needle",
+                ),
+                harness,
+            ],
+        ),
+        (
+            "test:hidden",
+            vec![said(
+                "test:hidden",
+                "test:hidden-hit",
+                Role::User,
+                Some(5),
+                "needle",
+            )],
+        ),
+    ]);
+    fixture.note("hidden", None, None, "session:test:hidden");
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let mut options = options_for_search();
+    options.page_size = Some(1);
+    let program = crate::query::compile(r#"messages where "needle" role:user"#, &options).unwrap();
+    assert_eq!(ids(&pages(&reader, &program)), ["test:strong", "test:weak"]);
+    assert_eq!(reader.query_count(&program).unwrap(), Some((2, 0)));
+}
+
 pub(super) fn counted(reader: &Reader<'_>, run: impl FnOnce() -> Vec<Value>) -> (Vec<Value>, u64) {
     let steps = Arc::new(AtomicU64::new(0));
     let counter = Arc::clone(&steps);
@@ -281,6 +371,199 @@ fn session_hits_and_ranks_follow_subagent_ancestors_including_cycles() {
         read(&fixture, false);
         read(&fixture, true);
     }
+}
+
+#[test]
+fn boolean_search_counts_inherited_sessions_and_the_non_text_branch() {
+    let fixture = archive(20, true);
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let mut options = options_for_search();
+    options.page_size = Some(1);
+    for (query, expected) in [
+        (
+            "sessions where kind:main (needle OR id:test:harness-only) NOT elsewhere | sort by id",
+            ["test:harness-only", "test:root-a", "test:root-b"].as_slice(),
+        ),
+        (
+            "sessions where kind:main needle (needle OR missing) NOT elsewhere | sort by id",
+            ["test:root-a", "test:root-b"].as_slice(),
+        ),
+    ] {
+        let program = crate::query::compile(query, &options).unwrap();
+        let rows = pages(&reader, &program);
+        assert_eq!(ids(&rows), expected, "{query}");
+        assert_eq!(
+            reader.query_count(&program).unwrap(),
+            Some((expected.len() as u64, 0))
+        );
+        let mut members = reader.query_keys(&program).unwrap();
+        members.sort_unstable();
+        let mut page_keys: Vec<_> = rows
+            .iter()
+            .map(|row| row["_pk"].as_i64().unwrap())
+            .collect();
+        page_keys.sort_unstable();
+        assert_eq!(members, page_keys, "{query}");
+    }
+}
+
+#[test]
+fn fused_search_counts_and_pages_the_same_population() {
+    let fixture = archive_of(vec![(
+        "test:fusion",
+        [
+            ("test:strong", "needle needle needle"),
+            ("test:middle", "needle near report"),
+            (
+                "test:vector",
+                "a long synthetic report that contains just one needle",
+            ),
+            ("test:outside", "a separate report"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(n, (id, text))| said("test:fusion", id, Role::User, Some(n as i64 + 1), text))
+        .chain(std::iter::once(search_message(
+            "test:fusion",
+            "test:call",
+            Some(5),
+            "needle from the tool",
+            true,
+        )))
+        .collect(),
+    )]);
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let key = "local/fusion-test/2/document/unit";
+    let hash = |id| {
+        reader.conn().unwrap().query_row(
+            "SELECT t.hash FROM message m JOIN block b ON b.message_pk=m.pk JOIN text t ON t.id=b.text_id WHERE m.id=?1",
+            [id],
+            |row| row.get(0),
+        ).unwrap()
+    };
+    reader
+        .vectors_writer()
+        .unwrap()
+        .put(
+            key,
+            &["test:vector", "test:outside"].map(|id| crate::vectors::Vector {
+                text_hash: hash(id),
+                chunk: 0,
+                values: vec![1.0, 0.0],
+            }),
+            &polylogue_model::WallClock::fixed(jiff::Timestamp::UNIX_EPOCH),
+        )
+        .unwrap();
+    let reader = pool.reader().unwrap();
+    let vectors = Arc::new(reader.vectors().unwrap().load(key).unwrap());
+    let similarity = || Arc::new(vectors.similarity(&[1.0, 0.0]).unwrap());
+    let near = |_: &str| Ok(similarity());
+    let mut options = options_for_search();
+    options.page_size = Some(1);
+    let query = "messages where needle similar:report";
+    let program = crate::query::compile(query, &options).unwrap();
+    reader
+        .with_query_context(&program, Some(&near), || -> Result<_, StoreError> {
+            let rows = pages(&reader, &program);
+            assert_eq!(ids(&rows), ["test:vector", "test:strong", "test:middle"]);
+            let before: Vec<_> = program
+                .order
+                .iter()
+                .map(|key| rows[2][&key.column].clone())
+                .collect();
+            assert_eq!(
+                ids(&reader.query_page_before(&program, &before)?.rows),
+                ["test:strong"]
+            );
+            assert_eq!(reader.query_count(&program)?, Some((3, 2)));
+            let mut members = reader.query_keys(&program)?;
+            members.sort_unstable();
+            let mut page_keys: Vec<_> = rows
+                .iter()
+                .map(|row| row["_pk"].as_i64().unwrap())
+                .collect();
+            page_keys.sort_unstable();
+            assert_eq!(members, page_keys);
+            Ok(())
+        })
+        .unwrap();
+    let limited = crate::query::compile(
+        &format!("{query} | first 2 | where id:test:middle"),
+        &options,
+    )
+    .unwrap();
+    reader
+        .with_query_context(&limited, Some(&near), || -> Result<_, StoreError> {
+            assert!(pages(&reader, &limited).is_empty());
+            assert!(reader.query_keys(&limited)?.is_empty());
+            assert_eq!(reader.query_count(&limited)?, Some((0, 0)));
+            Ok(())
+        })
+        .unwrap();
+
+    options.fields = vec!["message".into()];
+    for (query, expected, missing) in [
+        (
+            "blocks where needle similar:report",
+            ["test:vector", "test:strong", "test:middle"].as_slice(),
+            2,
+        ),
+        (
+            "tool_calls where output:needle command:true similar:report",
+            ["test:call"].as_slice(),
+            0,
+        ),
+    ] {
+        let program = crate::query::compile(query, &options).unwrap();
+        reader
+            .with_query_context(&program, Some(&near), || -> Result<_, StoreError> {
+                let rows = pages(&reader, &program);
+                let messages: Vec<_> = rows.iter().map(|row| &row["message"]).collect();
+                assert_eq!(messages, expected, "{query}");
+                assert_eq!(
+                    reader.query_count(&program)?,
+                    Some((expected.len() as u64, missing))
+                );
+                assert_eq!(reader.query_keys(&program)?.len(), expected.len());
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn fused_members_avoid_relevance_work() {
+    let fixture = many_hits(2048, false);
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let program = crate::query::compile(
+        "messages where needle similar:report",
+        &options_for_search(),
+    )
+    .unwrap();
+    let crate::query::Statements::Keyed(keyed) = &program.statements else {
+        panic!("expected keyed search");
+    };
+    // Both statements answer the same request. The reference enumerates
+    // members from the ranked page keys, as keyed member reads used to.
+    let ranked = format!("SELECT _pk, _near FROM ({})", keyed.keys);
+    let members = program.statements.members(true);
+    let params = crate::selection::values(&program.params);
+    let read = |sql| {
+        let (mut rows, steps) = counted(&reader, || reader.query(sql, &params).unwrap());
+        rows.sort_unstable_by_key(|row| row["_pk"].as_i64().unwrap());
+        (rows, steps)
+    };
+    let (expected, ranked_steps) = read(&ranked);
+    let (rows, member_steps) = read(&members);
+    assert_eq!(rows.len(), 2049);
+    assert_eq!(rows, expected);
+    eprintln!(
+        "fused search member work: {ranked_steps} ranked-key steps, {member_steps} membership steps"
+    );
+    assert!(member_steps < ranked_steps / 2);
 }
 
 #[test]
@@ -1641,7 +1924,7 @@ fn a_search_stopped_inside_the_index_is_a_stopped_read() {
             (outcome, steps.load(Ordering::Relaxed))
         });
         match outcome {
-            (Err(SelectionError::Store(crate::StoreError::ReadCancelled)), _) => {}
+            (Err(crate::StoreError::ReadCancelled), _) => {}
             // The page was complete before the step was reached.
             (Ok(_), steps) if steps < stop_at => {}
             other => panic!("stopped at step {stop_at}: {other:?}"),

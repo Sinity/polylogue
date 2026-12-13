@@ -133,7 +133,7 @@ pub fn recent(count: usize) -> Vec<Record> {
     RECENT.locked().last(count)
 }
 
-/// Logs a daemon message: `log!(warning, "map of sessions by directory: {error}")`.
+/// Logs a daemon message: `log!(warning, "status snapshot: {error}")`.
 #[macro_export]
 macro_rules! log {
     (error, $($message:tt)+) => {

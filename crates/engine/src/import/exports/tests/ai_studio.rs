@@ -594,15 +594,15 @@ fn ai_studio_rows(w: &ClaudeHome) -> serde_json::Value {
         "sessions": rows("SELECT id FROM session WHERE origin='ai-studio' ORDER BY id"),
         "messages": rows(
             "SELECT s.id AS session, m.id AS message,
-                    1 + (SELECT COUNT(*) FROM message_other_parse v WHERE v.message_pk=m.pk) AS parses
+                    (SELECT COUNT(*) FROM message_parse v WHERE v.message_pk=m.pk) AS parses
              FROM message m JOIN session s ON s.pk=m.session_pk ORDER BY s.id, m.id"
         ),
         "events": rows(
             "SELECT s.id AS session, e.kind, e.id,
                     (SELECT COUNT(*) FROM event_parse x JOIN session_name st ON st.stated_id=x.session_id
-                     WHERE st.session_pk=e.session_pk AND x.kind=e.kind AND x.hash=(SELECT y.hash FROM event_parse y
-                     WHERE y.event_id=e.id AND y.input_pk=e.input_pk AND y.chain=e.source_chain)) AS parses
-             FROM event e JOIN session s ON s.pk=e.session_pk ORDER BY s.id, e.kind, e.id"
+                     WHERE st.session_pk=e.session_pk AND x.kind=e.kind AND x.hash=p.hash) AS parses
+             FROM event e JOIN event_parse p ON p.pk=e.statement_pk
+             JOIN session s ON s.pk=e.session_pk ORDER BY s.id, e.kind, e.id"
         ),
         "calls": rows(
             "SELECT s.id AS session, c.call_id, c.result_message_id IS NOT NULL AS answered
@@ -897,29 +897,22 @@ fn takeout_attachment_evidence_uses_only_original_member_bytes_after_rebuild() {
                         expected_bytes
                     );
                     assert_eq!(resolved.source.blob, None);
-                    let row = reader
-                        .query(
-                            "SELECT lower(hex(version_hash)) AS version FROM message WHERE id=?1",
-                            &[polylogue_store::read::SqlValue::Text(
-                                message.id.to_string(),
-                            )],
-                        )
+                    let (selected, shown) = reader
+                        .message_with_block_selection(&message.id)
                         .unwrap()
-                        .pop()
                         .unwrap();
-                    let version = serde_json::from_value(row["version"].clone()).unwrap();
-                    let bindings = reader
-                        .current_attachment_bindings(
-                            &message.id,
-                            version,
-                            &[polylogue_model::attachment_binding::AttachmentSlot {
-                                block: block as u64,
-                                attachment: 0,
-                                source_id: "file-exact".into(),
-                                size: None,
-                            }],
-                        )
+                    let export = reader
+                        .export_attachments(&selected, shown.source_version, &shown.block_ordinals)
                         .unwrap();
+                    let bindings = export
+                        .bindings
+                        .iter()
+                        .filter(|binding| binding.block == block as u64)
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        export.bodies[&expected_hash].size,
+                        expected_bytes.len() as u64
+                    );
                     assert_eq!(bindings[0].candidates[0].hash, expected_hash);
                 } else {
                     assert_eq!(resolved.state, AttachmentState::Unavailable);

@@ -1,6 +1,6 @@
 //! A session composed whole is read statement by statement and composed a
 //! page of events at a time (docs/architecture.md, memory is bounded by
-//! streaming): what a re-parse that changes one event of a long session
+//! streaming): what a re-parse that changes the kind of a long session
 //! holds grows with the IDs of its events, never with all their
 //! statements at once.
 use super::*;
@@ -82,7 +82,7 @@ static ALLOCATOR: Counting = Counting;
 /// frees during the window (a lookup table merged between batches, a
 /// buffer of earlier work) then lowers the floor instead of hiding the
 /// window's own growth.
-fn peak_growth(work: impl FnOnce()) -> isize {
+pub(super) fn peak_growth(work: impl FnOnce()) -> isize {
     let start = LIVE.load(Ordering::Relaxed);
     LOW.store(start, Ordering::Relaxed);
     RISE.store(0, Ordering::Relaxed);
@@ -140,9 +140,6 @@ fn count(w: &TestArchive, sql: &str) -> Json {
 fn replacing(w: &TestArchive, chain: i64, mut reading: Batch) -> isize {
     reading.change = Change::Reparse { chain };
     reading.observation = None;
-    for step in &mut reading.parse {
-        step.prepare();
-    }
     // The work an earlier write left the writer (its summaries' and search
     // entries' writes, which follow its commit) is done before the window,
     // and this replacement's is done inside it, so each window holds the
@@ -155,17 +152,24 @@ fn replacing(w: &TestArchive, chain: i64, mut reading: Batch) -> isize {
 }
 
 #[test]
-fn a_reparse_that_changes_one_event_composes_the_session_a_page_at_a_time() {
+fn a_reparse_that_changes_session_kind_composes_events_a_page_at_a_time() {
     let w = test_archive();
     let record = vec![b'r'; EVENTS];
     let stored = w.store_reading(reading("first"), Some(&record)).unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
 
     // A replacement that states the same composes nothing: what it holds
-    // is its reading's rows. One that changes the last event composes the
-    // session whole.
+    // is its reading's rows. Changing a session fact as well as the last
+    // event ensures that the second window includes whole composition.
     let same = replacing(&w, stored.chain, reading("first"));
-    let changed = replacing(&w, stored.chain, reading("changed"));
+    let mut other = reading("changed");
+    other.parse[0].output.sessions[0].kind = SessionKind::Compaction;
+    let before = crate::writer::record::record().sessions_composed_whole;
+    let changed = replacing(&w, stored.chain, other);
+    assert_eq!(
+        crate::writer::record::record().sessions_composed_whole - before,
+        1
+    );
 
     assert_eq!(
         count(&w, "SELECT count(*) AS n FROM event"),
@@ -176,7 +180,11 @@ fn a_reparse_that_changes_one_event_composes_the_session_a_page_at_a_time() {
         Json::from(1)
     );
     assert_eq!(
-        count(&w, "SELECT count(*) AS n FROM event_other_parse"),
+        count(
+            &w,
+            "SELECT count(*) AS n FROM event_parse p
+         WHERE NOT EXISTS(SELECT 1 FROM event e WHERE e.statement_pk=p.pk)"
+        ),
         Json::from(0)
     );
     // The composition holds each event's ID and the statements of one

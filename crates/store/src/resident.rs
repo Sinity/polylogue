@@ -197,6 +197,49 @@ pub enum Prepared {
 }
 
 impl Reader<'_> {
+    /// A fixed population names its actual members. For a question only
+    /// explicit addresses count, never text in the request or its results.
+    fn recently_named_sessions(&self, since: i64) -> Result<Vec<i64>> {
+        use polylogue_model::Reference;
+
+        let conn = self.conn()?;
+        let mut latest = HashMap::<i64, i64>::new();
+        self.visit_recent_names(since, |at, reference| {
+            let session = if let Reference::MessageRange { first, last } = reference {
+                let Some(session) = self.message_session(first)? else {
+                    return Ok(());
+                };
+                if self.message_session(last)?.as_ref() != Some(&session) {
+                    return Ok(());
+                }
+                session
+            } else if let Some(message) = reference.message() {
+                let Some(session) = self.message_session(message)? else {
+                    return Ok(());
+                };
+                session
+            } else if let Some(session) = reference.session() {
+                session.clone()
+            } else {
+                return Ok(());
+            };
+            if let Some(pk) = conn.value(
+                "SELECT pk FROM session WHERE id=?1 AND has_transcript=1",
+                [session.to_string()],
+            )? {
+                latest
+                    .entry(pk)
+                    .and_modify(|t| *t = (*t).max(at))
+                    .or_insert(at);
+            }
+            Ok(())
+        })?;
+        let mut named = latest.into_iter().collect::<Vec<_>>();
+        named.sort_unstable_by_key(|&(pk, at)| std::cmp::Reverse((at, pk)));
+        self.check()?;
+        Ok(named.into_iter().map(|(pk, _)| pk).collect())
+    }
+
     /// A session's resident lines when they are at the line state this read
     /// sees.
     pub(crate) fn resident_session(&self, session_pk: i64) -> Result<Option<Arc<ResidentSession>>> {
@@ -247,31 +290,7 @@ impl ReadPool {
              ORDER BY last_active_at DESC, id DESC",
             [since],
         )?;
-        // A run names a session by a reference to it or to one of its
-        // messages, or by its ID in an `id`, `parent` or `child` condition.
-        let named = conn.values(
-            "WITH run AS (
-                 SELECT query, max(started_at) AS at FROM queries.query_run
-                 WHERE started_at >= ?1 AND query IS NOT NULL GROUP BY query
-             ),
-             named(text, at) AS MATERIALIZED (
-                 SELECT j.atom, r.at FROM run r
-                 JOIN queries.query q ON q.hash = r.query
-                 JOIN json_tree(q.normal_form) j
-                 WHERE j.type = 'text'
-             ),
-             found(pk, at) AS (
-                 SELECT s.pk, n.at FROM named n
-                 JOIN session s ON s.id = coalesce(pl_reference_session(n.text), n.text)
-                 UNION ALL
-                 SELECT m.session_pk, n.at FROM named n
-                 JOIN message m ON m.id = pl_reference_message(n.text)
-             )
-             SELECT f.pk FROM found f JOIN session s ON s.pk = f.pk
-             WHERE s.has_transcript = 1
-             GROUP BY f.pk ORDER BY max(f.at) DESC, f.pk DESC",
-            [since],
-        )?;
+        let named = reader.recently_named_sessions(since)?;
         Ok(ResidentOrder {
             live,
             recent,

@@ -156,8 +156,11 @@ fn pending_files_survive_a_restart_and_known_hashes_can_be_reused() {
             .reads
             .reader()
             .unwrap()
-            .downloading_files(&session)
+            .captured_sessions(std::slice::from_ref(&session))
+            .unwrap()[0]
+            .as_ref()
             .unwrap()
+            .downloading
     );
     drop(engine);
     drop(lock);
@@ -167,18 +170,37 @@ fn pending_files_survive_a_restart_and_known_hashes_can_be_reused() {
             .reads
             .reader()
             .unwrap()
-            .downloading_files(&session)
+            .captured_sessions(std::slice::from_ref(&session))
+            .unwrap()[0]
+            .as_ref()
             .unwrap()
+            .downloading
     );
     let file = json!({"provider_attachment_id":"file1", "message_provider_id":"m1", "content_base64":"aGVsbG8="});
     append(&path, &capture(file, "2026-10-27T00:00:00Z"));
     let report = engine.run_until_idle().unwrap();
     assert!(report.errors.is_empty(), "{report:?}");
     let reader = engine.reads.reader().unwrap();
-    assert!(!reader.downloading_files(&session).unwrap());
-    let files = reader.stored_files(&session).unwrap();
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0].blob, BlobHash::of(b"hello"));
+    assert!(
+        !reader
+            .captured_sessions(std::slice::from_ref(&session))
+            .unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .downloading
+    );
+    let blobs = |messages: Vec<polylogue_model::Message>| {
+        messages
+            .iter()
+            .flat_map(|m| &m.blocks)
+            .flat_map(polylogue_model::Block::attachments)
+            .filter_map(|a| a.blob)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        blobs(reader.messages(&session, false).unwrap()),
+        [BlobHash::of(b"hello")]
+    );
     let first_captured_at = reader
         .captured_sessions(std::slice::from_ref(&session))
         .unwrap()[0]
@@ -192,7 +214,10 @@ fn pending_files_survive_a_restart_and_known_hashes_can_be_reused() {
     let report = engine.run_until_idle().unwrap();
     assert!(report.errors.is_empty(), "{report:?}");
     let reader = engine.reads.reader().unwrap();
-    assert_eq!(reader.stored_files(&session).unwrap(), files);
+    assert_eq!(
+        blobs(reader.messages(&session, false).unwrap()),
+        [BlobHash::of(b"hello")]
+    );
     let reused = reader
         .captured_sessions(std::slice::from_ref(&session))
         .unwrap()[0]
@@ -231,7 +256,6 @@ fn an_unknown_hash_keeps_the_conversation_and_leaves_the_file_not_fetched() {
             .messages,
         1
     );
-    assert!(reader.stored_files(&session).unwrap().is_empty());
     let messages = reader.messages(&session, false).unwrap();
     assert_eq!(messages.len(), 1);
     let files: Vec<_> = messages[0]

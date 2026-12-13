@@ -20,10 +20,10 @@ fn a_missing_daemon_is_answered_as_not_running() {
     };
     let answer = crate::client::call(&socket, &status()).unwrap();
     assert_eq!(reason(answer), expected);
-    assert!(!Archive::at(dir.path()).lock_held());
+    assert!(!polylogue_store::paths::HomePaths::of(dir.path()).lock_held());
     let answer = crate::client::call_ready(
         &crate::client::Address {
-            archive: Archive::at(dir.path()),
+            archive: polylogue_store::paths::HomePaths::of(dir.path()),
             socket: socket.clone(),
         },
         &status(),
@@ -35,7 +35,7 @@ fn a_missing_daemon_is_answered_as_not_running() {
 #[test]
 fn a_starting_daemon_is_waited_for() {
     let dir = tempfile::tempdir().unwrap();
-    let archive = Archive::at(dir.path());
+    let archive = polylogue_store::paths::HomePaths::of(dir.path());
     // The daemon's order: take the lock, open the archive, then bind.
     let (_, lock) = Archive::open_or_create(dir.path()).unwrap();
     assert!(archive.lock_held());
@@ -163,7 +163,7 @@ fn shell_completion_escapes_daemon_help_and_omits_control_values() {
 fn an_answer_frame_without_its_end_is_the_daemon_gone() {
     use std::io::{BufRead, Write};
     let directory = tempfile::tempdir().unwrap();
-    let archive = Archive::at(directory.path());
+    let archive = polylogue_store::paths::HomePaths::of(directory.path());
     let listener =
         std::os::unix::net::UnixListener::bind(directory.path().join("daemon.sock")).unwrap();
     let server = std::thread::spawn(move || {
@@ -580,4 +580,115 @@ fn a_command_refuses_a_deadline_written_as_a_duration_with_its_milliseconds() {
     );
     assert!(crate::cli::parse(&["polylogue", "status", "--deadline", "40000"]).is_ok());
     assert!(crate::cli::parse(&["polylogue", "status", "--deadline", "none"]).is_ok());
+}
+
+#[test]
+fn ready_preserves_uuid_and_all_envelope_options_in_printed_retries() {
+    let id = "11223344-5566-4788-99aa-bbccddeeff00";
+    for arguments in [
+        serde_json::json!({}),
+        serde_json::json!({"selection":"sessions"}),
+        serde_json::json!({"selection":"status\n--help", "steps":[{"verb":"read", "delivery":"stream", "cursor":"inner"}]}),
+    ] {
+        let mut call = RunnableRequest::new("rows", arguments, id);
+        call.cursor = Some("outer".into());
+        call.deadline = command_surface::Deadline::None;
+        call.budget_tokens = command_surface::TokenBudget::Unlimited;
+        let command = crate::protocol::person_line(&call);
+        let (words, _) = line::tests::shell_arguments(&command);
+        if call.arguments["selection"] == "sessions" {
+            let parsed = line::parse(&words, false).unwrap();
+            let sent = run_line::request(&parsed).unwrap();
+            assert_eq!(sent.request_id, id);
+            assert_eq!(sent.deadline, call.deadline);
+            assert_eq!(sent.budget_tokens, call.budget_tokens);
+            assert_eq!(sent.cursor, call.cursor);
+            assert_eq!(sent.arguments["selection"], "sessions");
+        } else {
+            assert_eq!(words[0], "--request");
+            assert_eq!(ready_request(&words[1], std::io::empty()).unwrap(), call);
+        }
+    }
+}
+
+#[test]
+fn ready_rejects_invalid_objects_and_unsupported_delivery_before_loading_a_client() {
+    for payload in [
+        r#"{"operation":"rows","arguments":{}}"#,
+        r#"{"operation":"rows","arguments":{},"request_id":"a","request_id":"b"}"#,
+        r#"{"operation":"rows","arguments":{},"request_id":"a","caller":{}}"#,
+        r#"{"operation":"rows","arguments":{},"request_id":"a"} {}"#,
+        r#"["rows",{},"a"]"#,
+    ] {
+        assert!(ready_request("-", payload.as_bytes()).is_err(), "{payload}");
+    }
+    for (name, args) in [
+        (
+            "rows",
+            serde_json::json!({"steps":[{"verb":"read", "to":"out"}]}),
+        ),
+        ("rows", serde_json::json!({"steps":[{"verb":"pick"}]})),
+        ("status", serde_json::json!({"watch":true})),
+        ("status", serde_json::json!({"line":true})),
+        ("install", serde_json::json!({})),
+        ("dev feed", serde_json::json!({})),
+        ("internal hook", serde_json::json!({})),
+    ] {
+        let call = RunnableRequest::new(name, args, "ready");
+        assert!(admit_ready(&call, false).is_err(), "{call:?}");
+    }
+    let call = RunnableRequest::new("status", serde_json::json!({}), "ready");
+    assert!(matches!(
+        admit_ready(&call, false),
+        Ok(ReadyCall::Command(_))
+    ));
+    assert!(admit_ready(&call, true).is_err());
+    let call = RunnableRequest::new("rows", serde_json::json!({}), "ready");
+    assert!(matches!(admit_ready(&call, true), Ok(ReadyCall::Rows(_))));
+}
+
+#[test]
+fn ready_checks_the_whole_typed_line_even_when_effects_are_suppressed() {
+    for step in [
+        serde_json::json!({"verb":"note","text":"a"}),
+        serde_json::json!({"verb":"send","text":"b"}),
+        serde_json::json!({"verb":"read","follow":true}),
+        serde_json::json!({"verb":"read","delivery":"stream"}),
+    ] {
+        for preview in ["dry_run", "explain"] {
+            let call = RunnableRequest::new(
+                "rows",
+                serde_json::json!({
+                    "selection":"session:test:one", (preview):true, "steps":[{"verb":"read"},step]
+                }),
+                "mcp-derived:retry",
+            );
+            assert!(
+                matches!(admit_ready(&call, false), Ok(ReadyCall::Rows(_))),
+                "{call:?}"
+            );
+            assert!(admit_ready(&call, true).is_err(), "{call:?}");
+        }
+    }
+}
+
+#[test]
+fn ready_keeps_row_local_request_arguments_separate_from_the_envelope() {
+    let (_, values) = parse(&[
+        "polylogue",
+        "--json",
+        "status",
+        "--request",
+        r#"{"details":true}"#,
+        "--request-id",
+        "named",
+    ])
+    .unwrap();
+    assert_eq!(
+        values.request.arguments,
+        serde_json::json!({"details":true})
+    );
+    assert_eq!(values.request.request_id, "named");
+    assert!(parse(&["polylogue", "status", "--request={}", "--details"]).is_err());
+    assert!(parse(&["polylogue", "assistant-event", "--request={}"]).is_err());
 }

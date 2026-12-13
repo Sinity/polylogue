@@ -5,7 +5,8 @@ use super::*;
 use crate::fixture::writer::WriterArchive;
 use polylogue_model::BlobHash;
 use polylogue_model::user::{
-    ImportJobCounts, ImportJobReport, NewChatAction, NewImportJob, UserWrite,
+    ChatBinding, ChatClaim, ChatUpdate, ImportJobCounts, ImportJobReport, NewChatAction,
+    NewImportJob, UserWrite,
 };
 use serde_json::{Value, json};
 
@@ -54,13 +55,29 @@ fn claim_job(by: &str) -> UserWrite {
     }
 }
 
-fn report_job(job: &str, by: &str, kind: &str, position: &str, captured: u64) -> UserWrite {
+fn claim_generation(f: &WriterArchive, id: &str) -> String {
+    f.reads()
+        .unwrap()
+        .reader()
+        .unwrap()
+        .current_import_job(id)
+        .unwrap()
+        .unwrap()
+        .events
+        .pop()
+        .unwrap()
+        .request
+}
+
+fn report_job(job: &str, by: &str, kind: &str, generation: &str, captured: u64) -> UserWrite {
     UserWrite::ImportJobReport {
         job: job.into(),
         by: by.into(),
         report: ImportJobReport {
             kind: kind.into(),
-            position: Some(position.into()),
+            generation: generation.into(),
+            scope: None,
+            historical_position: None,
             counts: ImportJobCounts {
                 listed: captured + 2,
                 captured,
@@ -78,10 +95,17 @@ fn import_jobs_unit_lists_provider_imports() {
     // Finished.
     at(&mut f, 950_000, job("job-finished", "chatgpt"));
     at(&mut f, 940_000, claim_job("ext-1"));
+    let finished = claim_generation(&f, "job-finished");
+    // The later commit wins even if the wall clock moves backwards.
+    at(
+        &mut f,
+        920_000,
+        report_job("job-finished", "ext-1", "verified", &finished, 0),
+    );
     at(
         &mut f,
         930_000,
-        report_job("job-finished", "ext-1", "finished", "3:0", 40),
+        report_job("job-finished", "ext-1", "finished", &finished, 40),
     );
     // Claimed long ago and quiet since: the claim has expired.
     at(&mut f, 900_000, job("job-quiet", "claude-ai"));
@@ -89,16 +113,17 @@ fn import_jobs_unit_lists_provider_imports() {
     // Claimed and renewed by reports within each claim's lifetime.
     at(&mut f, 750_000, job("job-running", "grok"));
     at(&mut f, 700_000, claim_job("ext-3"));
-    for (before, position) in [
-        (560_000, "0:10"),
-        (400_000, "0:20"),
-        (240_000, "0:24"),
-        (80_000, "0:28"),
-    ] {
+    let running = claim_generation(&f, "job-running");
+    at(
+        &mut f,
+        690_000,
+        report_job("job-running", "ext-3", "verified", &running, 0),
+    );
+    for before in [560_000, 400_000, 240_000, 80_000] {
         at(
             &mut f,
             before,
-            report_job("job-running", "ext-3", "progress", position, 26),
+            report_job("job-running", "ext-3", "progress", &running, 26),
         );
     }
     let columns = [
@@ -107,7 +132,6 @@ fn import_jobs_unit_lists_provider_imports() {
         "state",
         "listed",
         "captured",
-        "position",
         "claimed_by",
     ];
     assert_eq!(
@@ -119,7 +143,6 @@ fn import_jobs_unit_lists_provider_imports() {
                 json!("running"),
                 json!(28),
                 json!(26),
-                json!("0:28"),
                 json!("ext-3")
             ],
             vec![
@@ -128,7 +151,6 @@ fn import_jobs_unit_lists_provider_imports() {
                 json!("waiting"),
                 json!(0),
                 json!(0),
-                Value::Null,
                 Value::Null
             ],
             vec![
@@ -137,7 +159,6 @@ fn import_jobs_unit_lists_provider_imports() {
                 json!("finished"),
                 json!(42),
                 json!(40),
-                json!("3:0"),
                 Value::Null
             ],
         ]
@@ -179,37 +200,67 @@ fn claim_action(by: &str) -> UserWrite {
     UserWrite::ChatClaim { by: by.into() }
 }
 
-fn report_action(id: &str, by: &str, outcome: &str, phase: &str) -> UserWrite {
-    UserWrite::ChatReport {
+fn report_action(f: &WriterArchive, id: &str, by: &str, update: ChatUpdate) -> UserWrite {
+    let generation = f
+        .reads()
+        .unwrap()
+        .reader()
+        .unwrap()
+        .chat_action(id)
+        .unwrap()
+        .unwrap()
+        .events
+        .into_iter()
+        .find(|event| event.kind == "claimed")
+        .unwrap()
+        .request;
+    UserWrite::ChatUpdate {
         action: id.into(),
-        by: by.into(),
-        outcome: outcome.into(),
-        phase: phase.into(),
-        detail: None,
-        receipt: None,
+        claim: ChatClaim {
+            by: by.into(),
+            generation,
+        },
+        update: Box::new(update),
     }
 }
 
 #[test]
 fn chat_actions_unit_lists_turns() {
     let mut f = WriterArchive::new();
+    f.setting("browser.actions", "on");
     at(&mut f, 950_000, action("drafted", None, false));
     at(&mut f, 940_000, claim_action("tab-a"));
-    at(
-        &mut f,
-        930_000,
-        report_action("drafted", "tab-a", "drafted", "drafted"),
+    let drafted = report_action(
+        &f,
+        "drafted",
+        "tab-a",
+        ChatUpdate::Drafted {
+            url: "https://chatgpt.com/".into(),
+            model: None,
+            effort: None,
+            project: None,
+            attachment_count: 0,
+        },
     );
+    at(&mut f, 930_000, drafted);
     // A submit into an existing conversation waits for the operator.
     at(&mut f, 900_000, action("held", Some("conv-9"), true));
     // Sending began after the clock stepped back, then the claim expired.
     at(&mut f, 800_000, action("sent", None, true));
     at(&mut f, 790_000, claim_action("tab-b"));
-    at(
-        &mut f,
-        790_001,
-        report_action("sent", "tab-b", "progress", "sending"),
+    let begin = report_action(
+        &f,
+        "sent",
+        "tab-b",
+        ChatUpdate::BeginSubmit {
+            binding: ChatBinding {
+                tab: 7,
+                document: "document".into(),
+                scope: "account".into(),
+            },
+        },
     );
+    at(&mut f, 790_001, begin);
     // Claimed once the sending claim lapsed, before sending, and quiet
     // since: back in the queue. One action is out at a time, so a held claim
     // is its own fixture below.
@@ -279,15 +330,13 @@ fn chat_actions_unit_lists_turns() {
 #[test]
 fn a_renewed_chat_action_claim_names_its_holder() {
     let mut f = WriterArchive::new();
+    f.setting("browser.actions", "on");
     at(&mut f, 650_000, action("claimed", None, false));
     at(&mut f, 640_000, claim_action("tab-c"));
     // Each renewal falls within the lifetime of the claim before it.
     for before in [500_000, 350_000, 200_000, 60_000] {
-        at(
-            &mut f,
-            before,
-            report_action("claimed", "tab-c", "progress", "typing"),
-        );
+        let renew = report_action(&f, "claimed", "tab-c", ChatUpdate::Renew {});
+        at(&mut f, before, renew);
     }
     assert_eq!(
         table(
@@ -297,7 +346,7 @@ fn a_renewed_chat_action_claim_names_its_holder() {
         [vec![
             json!("claimed"),
             json!("claimed"),
-            json!("typing"),
+            json!("preparing"),
             json!("tab-c")
         ]]
     );

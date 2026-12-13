@@ -90,7 +90,7 @@ pub fn read(
     page: &ReadPage,
     table: &OperationDeclarations,
     request: &RunnableRequest,
-    view_url: impl Fn(View) -> Result<String, Failure>,
+    views: &[(View, ReadyCall)],
 ) -> Result<Page, Failure> {
     let title = page
         .document
@@ -101,7 +101,7 @@ pub fn read(
     let selection = request
         .arguments
         .str("selection")
-        .unwrap_or(&page.snapshot.query);
+        .unwrap_or(&page.document.header.target);
     // A reading of a query's rows is named by the question, which its
     // header carries however the page was asked for.
     let target = &page.document.header.target;
@@ -111,7 +111,6 @@ pub fn read(
     };
     let title = query.unwrap_or(title);
     let command = table.cli_command(request)?;
-    let views = views_for(&page.document.header);
     let position = html! { details class="panel read-position" { summary { "Recorded read position" } dl {
         dt { "Generation" } dd { (&page.snapshot.read_position.index_instance) }
         dt { "Index" } dd { (page.snapshot.read_position.index) }
@@ -136,7 +135,9 @@ pub fn read(
     };
     let inspector = if railed {
         Some(html! {
-            section class="panel" { h2 { "Views" } nav class="read-views" aria-label="Read view" { @for view in views { a href=(view_url(view)?) aria-current=[(view==page.document.header.view).then_some("page")] { (view) } } } }
+            section class="panel" { h2 { "Views" } nav class="read-views" aria-label="Read view" { @for (view, call) in views {
+                a href=(reader_url(table, &call.request)?) aria-current=[(*view==page.document.header.view).then_some("page")] { (view) }
+            } } }
             (position)
         })
     } else {
@@ -159,46 +160,6 @@ pub fn tool_call(table: &OperationDeclarations, request: &RunnableRequest) -> Op
         .follow_up(command_surface::Via::Mcp, request)
         .ok()
         .map(|call| field_text(&call))
-}
-/// The views the page's target can be read in, as docs/reading.md gives
-/// what each view reads, with the page's own view always among them: the
-/// switcher offers no view the target would refuse.
-fn views_for(header: &polylogue_model::read::ReadHeader) -> Vec<View> {
-    use polylogue_model::Reference;
-    use polylogue_model::read::HeaderKind;
-    let fitting: &[View] = match (Reference::parse(&header.target), &header.kind) {
-        (Ok(Reference::Session(_)), _) => &[
-            View::Transcript,
-            View::Dialogue,
-            View::Overview,
-            View::Context,
-            View::Tree,
-            View::Changes,
-            View::Live,
-            View::Raw,
-        ],
-        (Ok(Reference::Message(_)), _) => &[
-            View::Transcript,
-            View::Dialogue,
-            View::Context,
-            View::Raw,
-            View::Trace,
-        ],
-        (Ok(Reference::Block { .. } | Reference::ToolCall(..)), _) => {
-            &[View::Transcript, View::Trace]
-        }
-        (Ok(Reference::Document(_)), _) | (_, HeaderKind::Document { .. }) => {
-            &[View::Transcript, View::Raw]
-        }
-        (_, HeaderKind::Query { .. } | HeaderKind::SavedQuery(_)) => {
-            &[View::Transcript, View::Dialogue]
-        }
-        _ => &[View::Transcript],
-    };
-    View::ALL
-        .into_iter()
-        .filter(|view| fitting.contains(view) || *view == header.view)
-        .collect()
 }
 /// Text for the query field and the footer's MCP call: as it was sent, so
 /// that sending it unchanged asks the same question. Only a character a

@@ -1,4 +1,5 @@
 use super::*;
+use polylogue_model::MessageId;
 
 fn event(kind: &str, session: Option<&str>, data: &str) -> Event {
     Event {

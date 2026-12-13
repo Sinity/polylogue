@@ -34,8 +34,8 @@ pub struct Options {
     pub fields: Vec<String>,
     /// SavedResultSource results by ID (`result:<id>`): what their stored rows hold.
     pub saved_results: std::collections::BTreeMap<String, SavedResultSource>,
-    /// Declared provider conversation URLs, when this caller accepts them.
-    pub provider_catalog: Option<std::sync::Arc<references::Catalog>>,
+    /// Resolves provider conversation URLs when this caller accepts them.
+    pub conversation_session: Option<fn(&str) -> Option<polylogue_model::SessionId>>,
 }
 
 /// One saved-query annotation and its saved executable body.
@@ -324,7 +324,7 @@ impl Options {
             saved: Default::default(),
             fields: vec![],
             saved_results: Default::default(),
-            provider_catalog: None,
+            conversation_session: None,
         }
     }
     pub fn bindings(&self) -> Bindings {

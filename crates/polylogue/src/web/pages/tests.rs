@@ -153,81 +153,54 @@ fn the_overview_names_a_total_that_could_not_be_read() {
     );
 }
 
-/// A results page says which rows it shows and links the pages around it
-/// from the reply's own `offset`, `previous` and `next`; every link keeps
-/// the options the listing was asked with.
+/// A transfer can have no rows before the next page. Links are supplied
+/// calls, independent of any visible cells or raw cursor fields.
 #[test]
-fn result_paging_follows_the_replys_offset_and_cursors() {
-    let data = |offset: u64, previous: Value, next: Value| json!({"unit": "messages", "columns": [], "rows": [{}, {}], "count": 9, "offset": offset, "previous": previous, "next": next});
-    let asked = Paging {
-        page_size: Some(2),
-        fields: vec!["id".into(), "cost".into()],
-        ..Paging::default()
+fn an_empty_transfer_page_still_offers_the_accepted_calls() {
+    use crate::protocol::query::Navigation;
+    use polylogue_model::read::ReadyCall;
+    let call = |id: &str, cursor: Option<&str>| ReadyCall {
+        request: command_surface::RunnableRequest {
+            cursor: cursor.map(str::to_owned),
+            deadline: command_surface::Deadline::None,
+            budget_tokens: command_surface::TokenBudget::Tokens(412),
+            ..command_surface::RunnableRequest::new(
+                "rows",
+                json!({"selection":"messages", "fields":["id","cost"], "page_size":2}),
+                id,
+            )
+        },
     };
-    // The first page: a range, the way on, no way back.
-    let page = search(
-        "messages",
-        &data(0, Value::Null, json!("c2")),
-        &asked,
-        "",
-        "",
-    )
-    .render(&maud::html! {});
-    assert!(
-        page.contains("<span class=\"range\">Rows 1–2</span>"),
-        "{page}"
-    );
-    assert!(
-        page.contains("<a rel=\"next\" data-next href=\"/search?q=messages&amp;page_size=2&amp;fields=id&amp;fields=cost&amp;cursor=c2\">Next</a>"),
-        "{page}"
-    );
-    assert!(
-        !page.contains(">First</a>") && !page.contains(">Previous</a>"),
-        "{page}"
-    );
-    // A later page: its place, the first page, and both neighbours.
-    let third = Paging {
-        cursor: Some("c3.sig".into()),
-        ..asked.clone()
+    let links = Navigation {
+        first: call("first", None),
+        previous: Some(call("back", Some("before &?λ"))),
+        next: Some(call("forward", Some("after &?λ"))),
+        why: call("why", None),
     };
-    let page = search(
-        "messages",
-        &data(4, json!("c2"), json!("c4")),
-        &third,
-        "",
-        "",
-    )
-    .render(&maud::html! {});
-    assert!(
-        page.contains("<span class=\"range\">Rows 5–6</span>"),
-        "{page}"
-    );
-    assert!(page.contains("messages 5–6 of 9"), "{page}");
-    assert!(
-        page.contains(
-            "<a href=\"/search?q=messages&amp;page_size=2&amp;fields=id&amp;fields=cost\">First</a>"
-        ),
-        "{page}"
-    );
-    assert!(
-        page.contains("<a rel=\"prev\" href=\"/search?q=messages&amp;page_size=2&amp;fields=id&amp;fields=cost&amp;cursor=c2\">Previous</a>"),
-        "{page}"
-    );
-    assert!(
-        page.contains("href=\"/search?q=messages&amp;page_size=2&amp;fields=id&amp;fields=cost&amp;cursor=c4\">Next</a>"),
-        "{page}"
-    );
-    // The last page has no way on.
-    let page = search(
-        "messages",
-        &data(8, json!("c4"), Value::Null),
-        &third,
-        "",
-        "",
-    )
-    .render(&maud::html! {});
-    assert!(
-        page.contains(">Previous</a>") && !page.contains(">Next</a>"),
-        "{page}"
-    );
+    let data =
+        json!({"unit":"messages","columns":[],"rows":[],"offset":4,"count":9,"next":"different"});
+    let page = search("messages", &data, Some(&links), true, "", "").render(&maud::html! {});
+    assert!(!page.contains("5–4"), "{page}");
+    assert!(!page.contains("different"), "{page}");
+    for (label, expected) in [
+        ("First", &links.first),
+        ("Previous", links.previous.as_ref().unwrap()),
+        ("Next", links.next.as_ref().unwrap()),
+    ] {
+        let path = page
+            .split_once(&format!("\">{label}</a>"))
+            .unwrap()
+            .0
+            .rsplit_once("href=\"")
+            .unwrap()
+            .1
+            .replace("&amp;", "&");
+        let axum::extract::Query(pairs) =
+            axum::extract::Query::<Vec<(String, String)>>::try_from_uri(&path.parse().unwrap())
+                .unwrap();
+        assert_eq!(
+            crate::web::api::get_request(crate::web::line_row(), &pairs).unwrap(),
+            expected.request
+        );
+    }
 }

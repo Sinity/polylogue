@@ -1,7 +1,8 @@
 use super::*;
 use crate::{Archive, ReadPool, Writer};
 use polylogue_model::user::CHAT_CLAIM_MS;
-use polylogue_model::user::UserWrite;
+use polylogue_model::user::{ChatBinding, ChatFailure};
+use serde_json::json;
 
 fn setup() -> (
     tempfile::TempDir,
@@ -14,6 +15,7 @@ fn setup() -> (
     let (archive, lock) = Archive::open_or_create(dir.path()).unwrap();
     let writer = Writer::start(&archive).unwrap();
     let reads = ReadPool::open(&archive).unwrap();
+    write(&writer, setting("on")).unwrap();
     (dir, archive, lock, writer, reads)
 }
 
@@ -31,10 +33,99 @@ fn new(id: &str, key: &str, needs_approval: bool) -> NewChatAction {
         id: id.into(),
         request_key: key.into(),
         request_hash: BlobHash::of(key.as_bytes()),
-        request: serde_json::json!({"text": key}),
+        request: json!({"provider":"chatgpt", "text": key, "submit": needs_approval}),
         stage_only: !needs_approval,
         needs_approval,
         attachments: vec![],
+    }
+}
+
+fn setting(value: &str) -> UserWrite {
+    UserWrite::SetSetting {
+        key: "browser.actions".into(),
+        value: value.into(),
+        machine: None,
+    }
+}
+
+fn claim(generation: &str) -> ChatClaim {
+    ChatClaim {
+        generation: generation.into(),
+        by: "profile".into(),
+    }
+}
+
+fn take(writer: &Writer, generation: &str, at: i64) -> Result<polylogue_model::user::UserOutcome> {
+    let mut request = crate::fixture::authored::operator_request(
+        generation.into(),
+        UserWrite::ChatClaim {
+            by: "profile".into(),
+        },
+    );
+    request.at = polylogue_model::Timestamp::from_unix_ms(at).unwrap();
+    writer.archive().user(request)
+}
+
+fn binding() -> ChatBinding {
+    ChatBinding {
+        tab: 12,
+        document: "document".into(),
+        scope: "workspace".into(),
+    }
+}
+
+fn begin() -> ChatUpdate {
+    ChatUpdate::BeginSubmit { binding: binding() }
+}
+fn draft() -> ChatUpdate {
+    ChatUpdate::Drafted {
+        url: "https://chatgpt.com/".into(),
+        model: None,
+        effort: None,
+        project: None,
+        attachment_count: 0,
+    }
+}
+fn observation(conversation: &str) -> Vec<u8> {
+    json!({
+        "capture_id": "profile:run",
+        "schema_version": 2,
+        "provenance": {"scope": "workspace"},
+        "session": {"provider":"chatgpt","provider_session_id":conversation},
+        "raw_provider_payload":{"conversation_id":conversation,"current_node":"new-turn","title":"sample",
+            "mapping":{"new-turn":{"message":{"id":"new-turn","author":{"role":"user"},
+                "content":{"parts":["key"]}}}}}
+    })
+    .to_string()
+    .into_bytes()
+}
+
+fn submitted(conversation: &str) -> ChatUpdate {
+    use polylogue_model::capture_log::{HEADER_LEN, MAGIC, Receipt};
+    let bytes = observation(conversation);
+    let start = (MAGIC.len() + HEADER_LEN) as u64;
+    ChatUpdate::Submitted {
+        binding: binding(),
+        conversation: conversation.into(),
+        turn: "new-turn".into(),
+        capture: Box::new(Receipt {
+            provider: "chatgpt".into(),
+            conversation: conversation.into(),
+            input: polylogue_sources::browser_capture::capture_log_path("chatgpt", conversation),
+            start,
+            end: start + bytes.len() as u64,
+            digest: blake3::hash(&bytes).to_hex().to_string(),
+            observation_id: "profile:run".into(),
+        }),
+        evidence: json!({"current_node": "new-turn"}),
+    }
+}
+
+fn report(id: &str, claim: ChatClaim, update: ChatUpdate) -> UserWrite {
+    UserWrite::ChatUpdate {
+        action: id.into(),
+        claim,
+        update: Box::new(update),
     }
 }
 
@@ -42,32 +133,21 @@ fn new(id: &str, key: &str, needs_approval: bool) -> NewChatAction {
 fn a_committed_send_cannot_be_reclaimed_after_the_clock_steps_back() {
     for sending_at in [1_000, 999] {
         let (_dir, _archive, _lock, writer, reads) = setup();
-        let write_at = |id: &str, at, change| {
-            let mut request = crate::fixture::authored::operator_request(id.into(), change);
-            request.at = polylogue_model::Timestamp::from_unix_ms(at).unwrap();
-            writer.archive().user(request)
-        };
         let mut action = new("send", "send-once", false);
         action.stage_only = false;
-        write_at("enqueue", 0, UserWrite::ChatEnqueue(action)).unwrap();
-        write_at("z-claim", 1_000, UserWrite::ChatClaim { by: "a".into() }).unwrap();
-        write_at(
-            "a-send",
-            sending_at,
-            UserWrite::ChatReport {
-                action: "send".into(),
-                by: "a".into(),
-                outcome: "progress".into(),
-                phase: "sending".into(),
-                detail: None,
-                receipt: None,
-            },
-        )
-        .unwrap();
-
+        action.request["submit"] = json!(true);
+        write_at(&writer, 0, UserWrite::ChatEnqueue(action)).unwrap();
+        take(&writer, "z-claim", 1_000).unwrap();
+        let mut grant = crate::fixture::authored::operator_request(
+            "a-send".into(),
+            report("send", claim("z-claim"), begin()),
+        );
+        grant.at = polylogue_model::Timestamp::from_unix_ms(sending_at).unwrap();
+        assert!(!writer.archive().user(grant.clone()).unwrap().repeat);
+        assert!(writer.archive().user(grant).unwrap().repeat);
         let expired = 1_000 + CHAT_CLAIM_MS + 1;
         assert!(matches!(
-            write_at("next", expired, UserWrite::ChatClaim { by: "b".into() }),
+            take(&writer, "next", expired),
             Err(StoreError::NotFound(_))
         ));
         let action = reads
@@ -77,7 +157,8 @@ fn a_committed_send_cannot_be_reclaimed_after_the_clock_steps_back() {
             .unwrap()
             .unwrap();
         assert_eq!(action.status(expired), (ChatStatus::OutcomeUnknown, None));
-        assert_eq!(action.unconfirmed_submitter(expired), Some("a"));
+        assert_eq!(action.unconfirmed_submitter(expired), Some("profile"));
+        assert_eq!(action.events.len(), 3);
     }
 }
 
@@ -96,34 +177,24 @@ fn one_action_is_out_at_a_time_and_a_resent_request_is_the_same_action() {
     ));
     write(&writer, UserWrite::ChatEnqueue(new("a2", "k2", false))).unwrap();
 
-    let claimed = write(&writer, UserWrite::ChatClaim { by: "tab-1".into() }).unwrap();
-    assert_eq!(claimed.id, "a1");
+    assert_eq!(take(&writer, "run", 1).unwrap().id, "a1");
     assert!(matches!(
-        write(&writer, UserWrite::ChatClaim { by: "tab-2".into() }),
+        take(&writer, "other", 1),
         Err(StoreError::NotFound(_))
     ));
-    let report = |by: &str, outcome: &str| {
-        write(
-            &writer,
-            UserWrite::ChatReport {
-                action: "a1".into(),
-                by: by.into(),
-                outcome: outcome.into(),
-                phase: "composer".into(),
-                detail: None,
-                receipt: None,
-            },
-        )
-    };
+    let mut wrong = claim("run");
+    wrong.by = "tab-2".into();
     assert!(matches!(
-        report("tab-2", "progress"),
+        write(&writer, report("a1", wrong, ChatUpdate::Renew {})),
         Err(StoreError::ChatAction("not_the_claimant"))
     ));
-    assert!(matches!(
-        report("tab-1", "submitted"),
-        Err(StoreError::ChatAction("stage_only_action_cannot_submit"))
-    ));
-    report("tab-1", "drafted").unwrap();
+    for update in [begin(), submitted("conversation")] {
+        assert!(matches!(
+            write(&writer, report("a1", claim("run"), update)),
+            Err(StoreError::ChatAction("stage_only_action_cannot_submit"))
+        ));
+    }
+    write(&writer, report("a1", claim("run"), draft())).unwrap();
     assert_eq!(
         write(&writer, UserWrite::ChatClaim { by: "tab-2".into() })
             .unwrap()
@@ -221,302 +292,274 @@ fn write_at(
 }
 
 #[test]
-fn an_expired_sending_claim_is_unknown_and_never_handed_out_again() {
+fn expired_preparation_can_be_reclaimed_even_by_the_same_profile_but_old_reports_cannot() {
     let (_dir, _archive, _lock, writer, reads) = setup();
-    let mut action = new("sending", "sending-key", false);
-    action.stage_only = false;
-    write_at(&writer, 0, UserWrite::ChatEnqueue(action)).unwrap();
-    write_at(&writer, 1, UserWrite::ChatClaim { by: "tab-a".into() }).unwrap();
-    for (at, phase) in [(2, "sending"), (3, "claimed"), (4, "capturing")] {
-        write_at(
-            &writer,
-            at,
-            UserWrite::ChatReport {
-                action: "sending".into(),
-                by: "tab-a".into(),
-                outcome: "progress".into(),
-                phase: phase.into(),
-                detail: None,
-                receipt: None,
-            },
-        )
-        .unwrap();
-    }
-    let expired = 5 + CHAT_CLAIM_MS;
-    let stored = reads
-        .reader()
-        .unwrap()
-        .chat_action("sending")
-        .unwrap()
-        .unwrap();
-    assert_eq!(stored.status(expired), (ChatStatus::OutcomeUnknown, None));
-    for by in ["tab-a", "tab-b"] {
-        assert!(matches!(
-            write_at(&writer, expired, UserWrite::ChatClaim { by: by.into() }),
-            Err(StoreError::NotFound(_))
-        ));
-        for outcome in ["progress", "outcome_unknown"] {
-            assert!(matches!(
-                write_at(
-                    &writer,
-                    expired,
-                    UserWrite::ChatReport {
-                        action: "sending".into(),
-                        by: by.into(),
-                        outcome: outcome.into(),
-                        phase: "claimed".into(),
-                        detail: None,
-                        receipt: None,
-                    }
-                ),
-                Err(StoreError::ChatAction("not_the_claimant"))
-            ));
-        }
-    }
-    write_at(
+    write(
         &writer,
-        expired,
-        UserWrite::ChatEnqueue(new("next", "next-key", false)),
-    )
-    .unwrap();
-    assert_eq!(
-        write_at(
-            &writer,
-            expired,
-            UserWrite::ChatClaim { by: "tab-b".into() }
-        )
-        .unwrap()
-        .id,
-        "next"
-    );
-    assert_eq!(
-        reads
-            .reader()
-            .unwrap()
-            .chat_action("sending")
-            .unwrap()
-            .unwrap()
-            .events,
-        stored.events,
-    );
-}
-
-#[test]
-fn an_expired_presend_chat_claim_can_be_reclaimed_without_accepting_stale_reports() {
-    let (_dir, _archive, _lock, writer, reads) = setup();
-    write_at(
-        &writer,
-        0,
         UserWrite::ChatEnqueue(new("draft", "draft-key", false)),
     )
     .unwrap();
-    write_at(&writer, 1, UserWrite::ChatClaim { by: "tab-a".into() }).unwrap();
-    let at = 2 + CHAT_CLAIM_MS;
-    assert_eq!(
-        write_at(&writer, at, UserWrite::ChatClaim { by: "tab-b".into() })
-            .unwrap()
-            .id,
-        "draft"
-    );
-    assert!(matches!(
-        write_at(
-            &writer,
-            at,
-            UserWrite::ChatReport {
-                action: "draft".into(),
-                by: "tab-a".into(),
-                outcome: "progress".into(),
-                phase: "sending".into(),
-                detail: None,
-                receipt: None,
-            }
-        ),
-        Err(StoreError::ChatAction("not_the_claimant"))
-    ));
-    write_at(
-        &writer,
-        at,
-        UserWrite::ChatReport {
-            action: "draft".into(),
-            by: "tab-b".into(),
-            outcome: "drafted".into(),
-            phase: "drafted".into(),
-            detail: None,
-            receipt: None,
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        reads
-            .reader()
-            .unwrap()
-            .chat_action("draft")
-            .unwrap()
-            .unwrap()
-            .status(at + CHAT_CLAIM_MS),
-        (ChatStatus::Drafted, None),
-    );
-}
-
-#[test]
-fn only_the_sending_tab_can_confirm_the_turn_late() {
-    let (_dir, _archive, _lock, writer, reads) = setup();
-    let mut action = new("late", "late-key", true);
-    action.request["conversation"] = serde_json::json!("conversation-1");
-    write_at(&writer, 0, UserWrite::ChatEnqueue(action)).unwrap();
-    write_at(
-        &writer,
-        1,
-        UserWrite::ChatDecide {
-            action: "late".into(),
-            approve: true,
-            by: "operator".into(),
-            detail: None,
-        },
-    )
-    .unwrap();
-    write_at(&writer, 2, UserWrite::ChatClaim { by: "tab-a".into() }).unwrap();
-    for (at, phase) in [(3, "sending"), (4, "claimed")] {
-        write_at(
-            &writer,
-            at,
-            UserWrite::ChatReport {
-                action: "late".into(),
-                by: "tab-a".into(),
-                outcome: "progress".into(),
-                phase: phase.into(),
-                detail: None,
-                receipt: None,
-            },
-        )
-        .unwrap();
-    }
-    let at = 5 + CHAT_CLAIM_MS;
-    assert_eq!(
-        reads
-            .reader()
-            .unwrap()
-            .chat_action("late")
-            .unwrap()
-            .unwrap()
-            .status(at),
-        (ChatStatus::OutcomeUnknown, None)
-    );
-    let report = |by: &str, outcome: &str, receipt| {
-        write_at(
-            &writer,
-            at,
-            UserWrite::ChatReport {
-                action: "late".into(),
-                by: by.into(),
-                outcome: outcome.into(),
-                phase: outcome.into(),
-                detail: None,
-                receipt,
-            },
-        )
-    };
-    for receipt in [
-        None,
-        Some(serde_json::json!({})),
-        Some(serde_json::json!({"conversation":"", "turn":"captured-turn"})),
-        Some(serde_json::json!({"conversation":"conversation-1", "turn":" "})),
+    take(&writer, "before", 1).unwrap();
+    let at = CHAT_CLAIM_MS + 2;
+    assert_eq!(take(&writer, "after", at).unwrap().id, "draft");
+    assert!(take(&writer, "before", at).unwrap().repeat);
+    for update in [
+        ChatUpdate::Renew {},
+        begin(),
+        draft(),
+        submitted("conversation"),
     ] {
         assert!(matches!(
-            report("tab-a", "submitted", receipt),
-            Err(StoreError::ChatAction("submission_receipt_required"))
+            write_at(&writer, at, report("draft", claim("before"), update)),
+            Err(StoreError::ChatAction("not_the_claimant"))
         ));
     }
-    assert!(matches!(
-        report(
-            "tab-a",
-            "submitted",
-            Some(serde_json::json!({"conversation":"another", "turn":"captured-turn"}))
-        ),
-        Err(StoreError::ChatAction("submission_conversation_mismatch"))
-    ));
-    let receipt = serde_json::json!({"conversation":"conversation-1", "turn":"captured-turn"});
-    assert!(matches!(
-        report("tab-b", "submitted", Some(receipt.clone())),
-        Err(StoreError::ChatAction("not_the_claimant"))
-    ));
-    assert!(matches!(
-        report("tab-a", "progress", Some(receipt.clone())),
-        Err(StoreError::ChatAction("not_the_claimant"))
-    ));
-    for by in ["tab-a", "tab-b"] {
-        assert!(matches!(
-            write_at(&writer, at, UserWrite::ChatClaim { by: by.into() }),
-            Err(StoreError::NotFound(_))
-        ));
-    }
-    report("tab-a", "submitted", Some(receipt.clone())).unwrap();
-    let stored = reads
+    let blocked = ChatUpdate::FailedBeforeTransfer {
+        reason: ChatFailure::ProviderWarning,
+        detail: "warning".into(),
+    };
+    write_at(&writer, at, report("draft", claim("after"), blocked)).unwrap();
+    let action = reads
         .reader()
         .unwrap()
-        .chat_action("late")
+        .chat_action("draft")
         .unwrap()
         .unwrap();
-    assert_eq!(
-        stored.status(at + CHAT_CLAIM_MS),
-        (ChatStatus::Submitted, None)
-    );
-    assert_eq!(stored.events.last().unwrap().receipt, Some(receipt));
-    assert!(matches!(
-        report("tab-a", "outcome_unknown", None),
-        Err(StoreError::ChatAction("action_finished"))
-    ));
+    assert_eq!(action.status(at), (ChatStatus::Blocked, None));
+    assert_eq!(action.events.len(), 4);
 }
 
 #[test]
-fn late_confirmation_never_grants_a_draft_only_action_permission_to_submit() {
-    let (_dir, _archive, _lock, writer, reads) = setup();
-    write_at(
-        &writer,
-        0,
-        UserWrite::ChatEnqueue(new("draft-only", "draft-only-key", false)),
-    )
-    .unwrap();
-    write_at(&writer, 1, UserWrite::ChatClaim { by: "tab-a".into() }).unwrap();
-    write_at(
-        &writer,
-        2,
-        UserWrite::ChatReport {
-            action: "draft-only".into(),
-            by: "tab-a".into(),
-            outcome: "progress".into(),
-            phase: "sending".into(),
-            detail: None,
-            receipt: None,
-        },
-    )
-    .unwrap();
-    let at = 3 + CHAT_CLAIM_MS;
-    assert!(matches!(
+fn submit_is_fenced_by_present_policy_actor_and_exact_claim_even_after_unknown() {
+    use crate::user_writes::PreparationContext;
+    use crate::writer::CheckedRequest;
+    use polylogue_model::capture_log::{Header, MAGIC};
+
+    for late in [false, true] {
+        let (dir, _archive, _lock, writer, reads) = setup();
+        let mut action = new("send", "key", true);
+        action.request["conversation"] = json!("conversation");
+        write(&writer, UserWrite::ChatEnqueue(action)).unwrap();
+        write(
+            &writer,
+            UserWrite::ChatDecide {
+                action: "send".into(),
+                approve: true,
+                by: "operator".into(),
+                detail: None,
+            },
+        )
+        .unwrap();
+        take(&writer, "first", 1).unwrap();
+        let at = CHAT_CLAIM_MS + 2;
+        take(&writer, "run", at).unwrap();
+        let send = |update| report("send", claim("run"), update);
+        let apply = |update| write_at(&writer, at, send(update));
+        assert!(matches!(
+            write_at(&writer, at, report("send", claim("first"), begin())),
+            Err(StoreError::ChatAction("not_the_claimant"))
+        ));
+        for update in [
+            submitted("conversation"),
+            draft(),
+            ChatUpdate::OutcomeUnknown {
+                detail: "before grant".into(),
+            },
+        ] {
+            assert!(matches!(
+                apply(update),
+                Err(StoreError::ChatAction("not_the_claimant"))
+            ));
+        }
+        let mut wrong = crate::fixture::authored::operator_request("spoof".into(), send(begin()));
+        wrong.authorship.author = polylogue_model::Author::Agent(None);
+        wrong.at = polylogue_model::Timestamp::from_unix_ms(at).unwrap();
+        assert!(matches!(
+            writer.archive().user(wrong),
+            Err(StoreError::ChatAction("not_the_claimant"))
+        ));
+        write(&writer, setting("off")).unwrap();
+        assert!(matches!(
+            apply(begin()),
+            Err(StoreError::ChatAction("browser_actions_off"))
+        ));
+        write(&writer, setting("on")).unwrap();
+        apply(begin()).unwrap();
+        for update in [
+            begin(),
+            ChatUpdate::Renew {},
+            draft(),
+            ChatUpdate::FailedBeforeTransfer {
+                reason: ChatFailure::Failed,
+                detail: "lost".into(),
+            },
+        ] {
+            assert!(matches!(
+                apply(update),
+                Err(StoreError::ChatAction("not_the_claimant"))
+            ));
+        }
+        if late {
+            apply(ChatUpdate::OutcomeUnknown {
+                detail: "page closed".into(),
+            })
+            .unwrap();
+        }
+        let when = if late { at + CHAT_CLAIM_MS + 1 } else { at };
+        assert!(matches!(
+            take(&writer, "again", when),
+            Err(StoreError::NotFound(_))
+        ));
         write_at(
             &writer,
-            at,
-            UserWrite::ChatReport {
-                action: "draft-only".into(),
-                by: "tab-a".into(),
-                outcome: "submitted".into(),
-                phase: "submitted".into(),
-                detail: None,
-                receipt: Some(
-                    serde_json::json!({"conversation":"conversation", "turn":"captured-turn"})
-                ),
+            when,
+            UserWrite::ChatEnqueue(new("next", "next-key", false)),
+        )
+        .unwrap();
+        if late {
+            assert_eq!(take(&writer, "next-run", when).unwrap().id, "next");
+        }
+        write(&writer, setting("off")).unwrap();
+        let spool = dir.path().join("browser-capture");
+        let prepare = |update| {
+            let mut request =
+                crate::fixture::authored::operator_request("confirmation".into(), send(update));
+            request.at = polylogue_model::Timestamp::from_unix_ms(when).unwrap();
+            let preparation = PreparationContext::for_submission(&spool, &request).unwrap();
+            CheckedRequest {
+                request,
+                preparation,
+                scope: None,
+                parent: None,
             }
-        ),
-        Err(StoreError::ChatAction("stage_only_action_cannot_submit"))
-    ));
-    assert_eq!(
-        reads
+        };
+        let confirm = |update| writer.archive().user(prepare(update));
+        let valid = submitted("conversation");
+        // Every field matches the future frame, but it has not arrived.
+        assert!(matches!(
+            confirm(valid.clone()),
+            Err(StoreError::ChatAction("submission_receipt_required"))
+        ));
+        let path = spool.join(polylogue_sources::browser_capture::capture_log_path(
+            "chatgpt",
+            "conversation",
+        ));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let bytes = observation("conversation");
+        let mut log = MAGIC.to_vec();
+        log.extend(Header::of(&bytes).encode());
+        log.extend(bytes);
+        // A matching header does not prove custody of the named bytes.
+        let mut damaged = log.clone();
+        let offset = damaged.windows(6).position(|w| w == b"sample").unwrap();
+        damaged[offset] = b'S';
+        std::fs::write(&path, damaged).unwrap();
+        assert!(matches!(
+            confirm(valid.clone()),
+            Err(StoreError::ChatAction("submission_receipt_required"))
+        ));
+        std::fs::write(&path, &log).unwrap();
+        // The serialized request alone never authorizes an event.
+        let request = prepare(valid.clone()).request;
+        assert!(matches!(
+            writer.archive().user(request.clone()),
+            Err(StoreError::ChatAction("submission_receipt_required"))
+        ));
+        let mut switched = prepare(valid.clone());
+        let UserWrite::ChatUpdate { update, .. } = &mut switched.request.write else {
+            unreachable!()
+        };
+        let ChatUpdate::Submitted { evidence, .. } = update.as_mut() else {
+            unreachable!()
+        };
+        *evidence = json!({"current_node":"other"});
+        assert!(matches!(
+            writer.archive().user(switched),
+            Err(StoreError::ChatAction("submission_receipt_required"))
+        ));
+        assert!(matches!(
+            confirm(submitted("another")),
+            Err(StoreError::ChatAction("submission_conversation_mismatch"))
+        ));
+        for field in [
+            "scope",
+            "document",
+            "tab",
+            "turn",
+            "observation",
+            "digest",
+            "range",
+            "input",
+            "provider",
+        ] {
+            let mut update = submitted("conversation");
+            let ChatUpdate::Submitted {
+                binding,
+                capture,
+                turn,
+                ..
+            } = &mut update
+            else {
+                unreachable!()
+            };
+            match field {
+                "scope" => binding.scope = "other".into(),
+                "document" => binding.document = "other".into(),
+                "tab" => binding.tab += 1,
+                "turn" => *turn = "other".into(),
+                "observation" => capture.observation_id = "profile:first".into(),
+                "digest" => capture.digest = "ab".repeat(32),
+                "range" => capture.end -= 1,
+                "input" => capture.input = "other".into(),
+                "provider" => capture.provider = "other".into(),
+                _ => unreachable!(),
+            }
+            assert!(
+                matches!(
+                    confirm(update),
+                    Err(StoreError::ChatAction(
+                        "not_the_claimant" | "submission_receipt_required"
+                    ))
+                ),
+                "{field}"
+            );
+        }
+        assert!(!confirm(valid.clone()).unwrap().repeat);
+        // A committed retry returns its original receipt, even after the
+        // spool disappears. It still has to be the same authenticated write.
+        std::fs::remove_file(&path).unwrap();
+        assert!(confirm(valid.clone()).unwrap().repeat);
+        for change_machine in [true, false] {
+            let mut changed = request.clone();
+            if change_machine {
+                changed.machine = "another-machine".into();
+            } else {
+                changed.authorship.author = polylogue_model::Author::Agent(None);
+            }
+            assert!(matches!(
+                writer.archive().user(changed),
+                Err(StoreError::Conflict(_))
+            ));
+        }
+        let action = reads
             .reader()
             .unwrap()
-            .chat_action("draft-only")
+            .chat_action("send")
             .unwrap()
-            .unwrap()
-            .status(at),
-        (ChatStatus::OutcomeUnknown, None)
-    );
+            .unwrap();
+        assert_eq!(action.status(when), (ChatStatus::Submitted, None));
+        assert_eq!(
+            action
+                .events
+                .iter()
+                .filter(|event| event.kind == "submitted")
+                .count(),
+            1
+        );
+        assert_eq!(action.events.last().unwrap().receipt, Some(json!(valid)));
+        assert!(matches!(
+            write_at(&writer, when, send(valid)),
+            Err(StoreError::ChatAction("action_finished"))
+        ));
+    }
 }

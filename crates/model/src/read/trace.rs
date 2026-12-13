@@ -1,5 +1,5 @@
 //! Recorded links from a shown item to the preserved source bytes.
-use crate::{BlobHash, Reference, Route};
+use crate::{BlobHash, FieldGroup, MessageId, Reference, Route, SessionId};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -22,7 +22,15 @@ pub enum TraceStep {
         start: u64,
         end: u64,
         route: Route,
+        /// This statement carries the displayed message.
         shown: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stated_message: Option<MessageId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stated_session: Option<SessionId>,
+        /// Displayed groups credited to this statement instead of the carrier.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        field_groups: Vec<FieldGroup>,
     },
     /// Other stored chains that hold the same bytes at this range.
     MatchingInputBytes {

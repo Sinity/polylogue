@@ -26,7 +26,10 @@ fn completed_history_acknowledges_one_committed_record() {
         let writer_limit = limit.clone();
         scope.spawn(move || {
             reply
-                .send(writer_limit.scope(|| slot.record(write_object, write_run, write_outcome)))
+                .send(
+                    writer_limit
+                        .scope(|| slot.record(Some(write_object), write_run, write_outcome)),
+                )
                 .unwrap();
         });
         pause.wait().unwrap();
@@ -93,7 +96,7 @@ fn conflicting_history_rolls_back_its_question_and_run() {
             .archive()
             .reserve_history()
             .unwrap()
-            .record(object.clone(), expected.clone(), completed)
+            .record(Some(object.clone()), expected.clone(), completed)
             .is_err()
     );
     let report = archive.writer.flush_rows().unwrap();

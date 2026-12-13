@@ -69,11 +69,19 @@ fn running(w: &ClaudeHome, workers: usize) -> Running {
 }
 
 fn running_as(w: &ClaudeHome, config: polylogue_engine::Config) -> Running {
+    running_with_importer(w, config).0
+}
+
+fn running_with_importer(
+    w: &ClaudeHome,
+    config: polylogue_engine::Config,
+) -> (Running, polylogue_engine::FileImport) {
     let (archive, lock) = Archive::open_or_create(&w.root).unwrap();
     let stop = archive.stop().clone();
     let mut engine = Engine::new(config, archive).unwrap();
     let (tx, rx) = crossbeam_channel::unbounded();
     let status = Arc::new(SharedLoopStatus::default());
+    let importer = engine.file_import();
     let looping = {
         let (tx, status) = (tx.clone(), Arc::clone(&status));
         std::thread::spawn(move || {
@@ -82,18 +90,24 @@ fn running_as(w: &ClaudeHome, config: polylogue_engine::Config) -> Running {
                 .unwrap();
         })
     };
-    Running {
-        stop,
-        tx,
-        status,
-        looping: Some(looping),
-        _lock: lock,
-    }
+    (
+        Running {
+            stop,
+            tx,
+            status,
+            looping: Some(looping),
+            _lock: lock,
+        },
+        importer,
+    )
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         self.stop.cancel();
+        // An assertion can unwind while a worker is held. Cancellation
+        // alone cannot wake it, and the loop joins all its workers.
+        fault::release();
         if let Some(looping) = self.looping.take() {
             let _ = looping.join();
         }
@@ -256,28 +270,17 @@ fn a_file_written_now_does_not_wait_for_a_long_export() {
     // The import answers at once and leaves its parse to catch-up.
     config.live_every = Duration::ZERO;
     fault::arm("export.delivery", "", Action::Hold, 2, 1);
-    let run = running_as(&w, config);
-    let (reply, answer) = std::sync::mpsc::sync_channel(1);
-    run.tx
-        .send(LoopMsg::Import {
-            paths: vec![export.clone()],
-            format: None,
-            dry_run: false,
-            authorship: polylogue_model::authorship::Authorship {
-                author: polylogue_model::Author::Script("test".into()),
-                via: polylogue_model::authorship::Channel::Import,
-            },
-            parent: None,
-            reply,
-        })
+    let (run, importer) = running_with_importer(&w, config);
+    let options = polylogue_engine::ImportOptions {
+        authorship: Some(polylogue_model::authorship::Authorship {
+            author: polylogue_model::Author::Script("test".into()),
+            via: polylogue_model::authorship::Channel::Import,
+        }),
+        ..Default::default()
+    };
+    importer
+        .submit(&[export], &options, &run.tx, || Ok(()))
         .unwrap();
-    assert!(
-        answer
-            .recv_timeout(Duration::from_secs(60))
-            .unwrap()
-            .is_ok(),
-        "the import failed"
-    );
     assert!(
         fault::wait_held_within(Duration::from_secs(60)),
         "the export never reached its third delivery"
@@ -406,7 +409,15 @@ fn a_parse_that_fails_while_its_file_is_being_stored_keeps_what_it_parsed() {
     let mut config = w.config(part);
     config.workers = 2;
     fault::arm("read.source_range", "failing.jsonl", Action::Hold, 2, 1);
-    fault::arm("parse", "failing.jsonl", Action::Panic, 1, 1);
+    // A new extent can invalidate an attempt at byte zero before its
+    // admission. Fail the suffix even if the prefix had to be read twice.
+    fault::arm(
+        "parse",
+        &format!("byte {part} of {}", w.file("failing.jsonl").display()),
+        Action::Panic,
+        0,
+        1,
+    );
     let run = running_as(&w, config);
     assert!(
         fault::wait_held_within(Duration::from_secs(60)),
@@ -417,7 +428,12 @@ fn a_parse_that_fails_while_its_file_is_being_stored_keeps_what_it_parsed() {
     });
     let (failed, stored) = state().unwrap();
     assert_eq!(stored, 2 * part, "the file is still being stored");
+    assert_eq!(failed.seen_to(), stored);
     assert_eq!(failed.parsed_to(), part, "the valid prefix keeps its parse");
+    assert!(
+        matches!(&failed, ChainState::Failed { failure, .. } if failure.detail.contains("injected panic")),
+        "{failed:?}"
+    );
     assert_eq!(w.texts("failing"), ["valid prefix"]);
     fault::release();
     until("the rest of the file", || w.texts("failing").len() == 2);
@@ -794,10 +810,10 @@ fn a_loop_told_to_stop_begins_nothing_more() {
     );
 }
 
-/// A capture held between two ranges while a new index is ready to serve
-/// goes on, the new index serves once it has ended, and nothing fails.
+/// The installed index covers the committed prefix before the worker
+/// resumes. Later ranges must feed that generation through the live tail.
 #[test]
-fn a_capture_under_way_when_a_new_index_is_ready_goes_on_and_the_index_serves_after_it() {
+fn a_new_index_serves_between_ranges_of_an_active_capture() {
     fault::clear();
     let w = ClaudeHome::new();
     w.append("kept.jsonl", &user("k1", "kept", "kept"));
@@ -807,7 +823,8 @@ fn a_capture_under_way_when_a_new_index_is_ready_goes_on_and_the_index_serves_af
     }
     w.append("long.jsonl", &long_session("long", 40));
     fault::arm("read.source_range", "long.jsonl", Action::Hold, 2, 1);
-    let mut config = w.config(256);
+    let chunk = long_session("long", 1).len() as u64;
+    let mut config = w.config(chunk);
     config.workers = 2;
     let (archive, lock) = Archive::open_or_create(&w.root).unwrap();
     let stop = archive.stop().clone();
@@ -827,7 +844,8 @@ fn a_capture_under_way_when_a_new_index_is_ready_goes_on_and_the_index_serves_af
         fault::wait_held_within(Duration::from_secs(60)),
         "the long file's third range was never read"
     );
-    fault::arm("index.new.finished", "", Action::Record, 0, u32::MAX);
+    let before = w.read(|reader| reader.read_position()).index_instance;
+    let prefix = 2 * chunk;
     let (reply, answer) = std::sync::mpsc::sync_channel(1);
     tx.send(LoopMsg::NewIndex {
         serving,
@@ -835,20 +853,17 @@ fn a_capture_under_way_when_a_new_index_is_ready_goes_on_and_the_index_serves_af
         reply,
     })
     .unwrap();
-    // The new index is finished, and finished again, while the capture is
-    // under way: it does not serve before the capture has ended.
-    until("the new index finished twice", || {
-        fault::recorded("index.new.finished").len() >= 2
-    });
-    assert!(
-        answer.try_recv().is_err(),
-        "the new index served with a capture under way"
-    );
+    let result = answer.recv_timeout(Duration::from_secs(60));
+    let selected = w.read(|reader| reader.read_position()).index_instance;
+    let covered = parsed_of(&w, "long.jsonl");
+    let visible = w.texts("long");
     fault::release();
-    answer
-        .recv_timeout(Duration::from_secs(60))
-        .expect("the request is answered")
-        .expect("the new index serves");
+    result
+        .expect("selection waited for an uncommitted range")
+        .unwrap();
+    assert_ne!(selected, before);
+    assert_eq!(covered, (prefix, prefix));
+    assert_eq!(visible, ["line 0 ".repeat(24), "line 1 ".repeat(24)]);
     until("the whole file", || w.texts("long").len() == 40);
     stop.cancel();
     let summary = looping.join().unwrap().unwrap();

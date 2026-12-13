@@ -113,16 +113,14 @@ fn descriptors(value: &Json) -> Json {
     out
 }
 
-impl ExportParser for Trajectory {
-    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
-        |raw| {
-            let step: Json = serde_json::from_slice(raw).ok()?;
-            step.get("timestamp")
-                .and_then(crate::time::rfc3339)
-                .map(crate::time::SourceTime::unix_ms)
-        }
-    }
+fn activity_at(raw: &[u8]) -> Option<i64> {
+    let step: Json = serde_json::from_slice(raw).ok()?;
+    step.get("timestamp")
+        .and_then(crate::time::rfc3339)
+        .map(crate::time::SourceTime::unix_ms)
+}
 
+impl ExportParser for Trajectory {
     fn scan(
         &mut self,
         input: &str,
@@ -150,8 +148,11 @@ impl ExportParser for Trajectory {
                 let ordinal = self.items.len() as u64;
                 sink.push(
                     range.clone(),
-                    ordinal.to_be_bytes().to_vec(),
-                    None,
+                    crate::export::ItemOrder {
+                        sort: ordinal.to_be_bytes().to_vec(),
+                        newest_at: activity_at(raw.get().as_bytes()),
+                        replace: None,
+                    },
                     raw.get().as_bytes(),
                 )?;
                 self.items.push(TrajectoryItem {

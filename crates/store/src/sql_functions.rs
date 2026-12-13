@@ -42,7 +42,8 @@
 //!   import job stands at an instant, from its events (`extension_states`).
 //!
 //! Calendar labels and similarities depend on the explicit operation scope.
-//! The remaining functions are deterministic.
+//! `pl_composed_keys(session_pk, id)` reads the current snapshot's ordered
+//! message keys, NULL for an incomplete history.
 
 use query_language::time::{Clock, DaySetting};
 use rusqlite::Connection;
@@ -73,11 +74,41 @@ pub(crate) fn register_source_alias(conn: &Connection) -> rusqlite::Result<()> {
     })
 }
 
+#[allow(unsafe_code)]
+fn composed_keys(ctx: &Context<'_>) -> rusqlite::Result<Option<String>> {
+    let pk = ctx.get(0)?;
+    let id: String = ctx.get(1)?;
+    // SAFETY: only synchronous reads on the calling thread, confined to
+    // this callback. They must see the statement's pinned transaction.
+    let conn = unsafe { ctx.get_connection()? };
+    let keys = polylogue_model::SessionId::parse(&id)
+        .map_err(crate::StoreError::stored_data)
+        .and_then(|id| crate::read::composed_keys(&conn, pk, &id));
+    match keys {
+        Ok(keys) => Ok(Some(keys)),
+        Err(crate::StoreError::IncompleteParents(_)) => Ok(None),
+        Err(error) => Err(crate::cancellation::function_error(error)),
+    }
+}
+
 pub fn register(conn: &Connection) -> rusqlite::Result<()> {
+    register_with_prices(conn, std::sync::Arc::new(crate::archive::Prices::builtin()))
+}
+
+pub(crate) fn register_with_prices(
+    conn: &Connection,
+    prices: std::sync::Arc<crate::archive::Prices>,
+) -> rusqlite::Result<()> {
     temporal::register(conn)?;
     register_source_alias(conn)?;
     crate::content::register_group_body(conn)?;
     crate::row_keys::register_rows_found(conn)?;
+    conn.create_scalar_function(
+        "pl_composed_keys",
+        2,
+        FunctionFlags::SQLITE_UTF8,
+        composed_keys,
+    )?;
     conn.create_scalar_function("pl_glob", 2, FLAGS, |ctx| {
         let text: Option<String> = ctx.get(0)?;
         let pattern: Option<String> = ctx.get(1)?;
@@ -118,12 +149,13 @@ pub fn register(conn: &Connection) -> rusqlite::Result<()> {
     })?;
     references::register(conn)?;
     page_slots::register(conn)?;
-    let versions = crate::summary::current_versions()
-        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
     conn.create_scalar_function("pl_summary_current", 2, FLAGS, move |ctx| {
         let name: String = ctx.get(0)?;
         let version: String = ctx.get(1)?;
-        Ok(versions.get(&name).is_some_and(|wanted| *wanted == version))
+        Ok(prices
+            .versions
+            .get(name.as_str())
+            .is_some_and(|wanted| *wanted == version))
     })?;
     conn.create_scalar_function("pl_is_prompt", 2, FLAGS, |ctx| {
         let role: String = ctx.get(0)?;

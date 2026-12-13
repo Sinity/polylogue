@@ -5,8 +5,12 @@ fn events(w: &ClaudeHome) -> Vec<serde_json::Value> {
         .reader()
         .unwrap()
         .query(
-            "SELECT e.id,e.kind,e.source_start,e.source_start+e.source_length AS source_end,(SELECT pl_text_at(pl_group_body(g.body,g.at,g.length),e.content_start+e.content_length,e.data_length) FROM content_group g WHERE g.id=e.content_group) AS data,i.id AS input
-         FROM event e JOIN input_key i ON i.pk=e.input_pk ORDER BY e.source_start,e.kind,e.id",
+            "SELECT e.id,e.kind,p.source_start,p.source_start+p.source_length AS source_end,
+                    pl_text_at(pl_group_body(g.body,g.at,g.length),p.content_start+p.content_length,p.data_length) AS data,
+                    i.id AS input
+             FROM event e JOIN event_parse p ON p.pk=e.statement_pk
+             JOIN input_key i ON i.pk=p.input_pk JOIN content_group g ON g.id=p.content_group
+             ORDER BY p.source_start,e.kind,e.id",
             &[],
         )
         .unwrap()

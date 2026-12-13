@@ -198,7 +198,7 @@ fn conditional_is_lazy_and_keeps_the_value_kind() {
     let rows = reader
         .query(
             &format!("SELECT {sql} AS amount FROM session s ORDER BY s.id"),
-            &crate::selection::values(&compiler.params),
+            &crate::selection::values(&compiler.params.borrow()),
         )
         .unwrap();
     assert_eq!(
@@ -229,7 +229,7 @@ fn conditional_is_lazy_and_keeps_the_value_kind() {
     let rows = reader
         .query(
             &format!("SELECT {sql} AS guarded"),
-            &crate::selection::values(&compiler.params),
+            &crate::selection::values(&compiler.params.borrow()),
         )
         .unwrap();
     assert_eq!(rows[0]["guarded"], Value::Null);

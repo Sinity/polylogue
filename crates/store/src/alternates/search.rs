@@ -56,7 +56,14 @@ impl Reader<'_> {
         mut visit: impl FnMut(AlternateMatch) -> Result<()>,
     ) -> Result<()> {
         let conn = self.conn()?;
-        let mut statement=conn.prepare("SELECT t.alternate,t.position FROM alternate_fts JOIN alternate_text t ON t.rowid=alternate_fts.rowid JOIN authored.alternate v ON v.id=t.alternate WHERE alternate_fts MATCH ?1 AND (?2 IS NULL OR v.to_lang=?2) ORDER BY rank,t.alternate,t.position")?;
+        let mut statement = conn.prepare(
+            "SELECT t.alternate,t.position FROM alternate_fts
+             JOIN alternate_text t ON t.rowid=alternate_fts.rowid
+             JOIN authored.alternate v ON v.id=t.alternate
+             JOIN authored.revision_standing s ON s.kind='alternate' AND s.id=v.id AND s.state='current'
+             WHERE alternate_fts MATCH ?1 AND (?2 IS NULL OR v.to_lang=?2)
+             ORDER BY rank,t.alternate,t.position",
+        )?;
         let mut rows = statement.query(params![text, language])?;
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
@@ -64,9 +71,6 @@ impl Reader<'_> {
             let alternate = super::rows::get(conn, &id)?.ok_or_else(|| {
                 StoreError::stored(0, "alternate search refers to an absent alternate")
             })?;
-            if !heads(conn, &alternate.root)?.iter().any(|v| v.id == id) {
-                continue;
-            }
             let n = u64::try_from(n).map_err(|_| {
                 crate::StoreError::stored(0, "negative indexed alternate part number")
             })?;

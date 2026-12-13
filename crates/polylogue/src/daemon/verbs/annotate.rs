@@ -1,6 +1,6 @@
 //! The verbs that write annotations: `note`, `tag`, `edit`, `withdraw` and
 //! `judge`. Notes and tags over the rows are one query annotation, which the
-//! writer checks and expands into one annotation per row.
+//! writer checks and expands into one annotation per distinct target.
 use super::{RowRule, Selection, StepDone, Verb, committed_step};
 use crate::commands::ToolAccess;
 use crate::daemon::Failure;
@@ -12,7 +12,7 @@ use polylogue_model::annotation::{
     AnnotationFact, AnnotationKind, AnnotationPatch, Change, LinkRole, NewAnnotation,
     NewAnnotationLink, ValueShape,
 };
-use polylogue_model::user::UserWrite;
+use polylogue_model::user::{StepWrite, UserWrite};
 use polylogue_model::{Reference, RevisionReference, Timestamp};
 use serde_json::Value;
 
@@ -220,7 +220,7 @@ fn tag(step: &TagStep) -> Result<NewAnnotation, Failure> {
     })
 }
 
-/// One annotation about each row of the selection, in one request.
+/// One annotation about each distinct target, in first appearance order.
 fn each(
     annotation: NewAnnotation,
     selection: &Selection,
@@ -258,7 +258,11 @@ fn each(
             tag,
         );
     }
-    let resolved = super::page::stored_references(selected, &reader)?;
+    // Keep every occurrence on the accepted line. Only this step acts
+    // once per target, after Page names have resolved to stable roots.
+    let mut resolved = super::page::stored_references(selected, &reader)?;
+    let mut seen = std::collections::BTreeSet::new();
+    resolved.retain(|reference| seen.insert(reference.clone()));
     let targets = resolved.len();
     let scope = reader.scope_token();
     drop(reader);
@@ -431,12 +435,9 @@ pub(super) struct PreviousWrite<'a> {
 /// Resolve a new step's targets once. On retry, prove the complete stored
 /// write from the command and the original transaction's bound subjects
 /// before returning its immutable effect and undo.
-pub(super) fn write_once(
+pub(super) fn write_once<W: Into<StepWrite>>(
     call: &Call<'_>,
-    prepare: impl Fn(
-        &polylogue_store::Reader<'_>,
-        Option<PreviousWrite<'_>>,
-    ) -> Result<UserWrite, Failure>,
+    prepare: impl Fn(&polylogue_store::Reader<'_>, Option<PreviousWrite<'_>>) -> Result<W, Failure>,
 ) -> Result<StepDone, Failure> {
     let reader = call.reader()?;
     let scope = reader.scope_token();
@@ -458,6 +459,9 @@ pub(super) fn write_once(
                 written: &receipt.committed.outcome.written,
             }),
         )?;
+        let StepWrite::Ready(expected) = expected.into() else {
+            return Err(unproved_receipt(call));
+        };
         if expected.intent() != previous.intent() {
             return Err(unproved_receipt(call));
         }
@@ -475,7 +479,7 @@ pub(super) fn write_once(
     }
     let write = prepare(&reader, None)?;
     drop(reader);
-    match wrote(write, call, Some(scope)) {
+    match wrote(write.into(), call, Some(scope)) {
         Err(failure) if failure.error.code.as_deref() == Some("conflict") => {
             // Equal lines can prepare in parallel; whichever commits first owns the result.
             match committed(&call.reader()?)? {
@@ -558,8 +562,8 @@ fn annotations(verb: &str, selection: &Selection) -> Result<Vec<RevisionReferenc
 }
 
 /// A write's outcome as a finished step with its undo line.
-pub(super) fn wrote(
-    write: UserWrite,
+fn wrote(
+    write: StepWrite,
     call: &Call<'_>,
     scope: Option<polylogue_store::ReadScopeToken>,
 ) -> Result<StepDone, Failure> {

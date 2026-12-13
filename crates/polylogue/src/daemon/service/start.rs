@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-/// Owns the application workers and writer lock. Transports must stop
+/// Owns the application workers. Transports must stop
 /// before this runtime; external daemon references cannot keep workers alive.
 pub struct Runtime {
     pub daemon: Arc<Daemon>,
@@ -20,14 +20,16 @@ pub struct Runtime {
     live_events: Option<JoinHandle<std::io::Result<()>>>,
     /// Records hosted-connection outcomes and runs resumes.
     acts: Option<JoinHandle<()>>,
-    scope: Option<crate::daemon::scope::ScopeWorker>,
+    status_worker: Option<crate::daemon::scope::StatusWorker>,
     pub(super) engine: Option<JoinHandle<(std::io::Result<()>, Engine)>>,
-    storage: Option<(polylogue_store::cancellation::Cancellation, JoinHandle<()>)>,
+    storage: Option<polylogue_store::cancellation::CancellationWake>,
+    drained: bool,
     /// Prepares document vectors and recent transcript content.
     warm: Option<JoinHandle<()>>,
     /// Embeds prose without a vector while model calls are on.
     embedding: Option<JoinHandle<()>>,
-    lock: Option<polylogue_store::ArchiveLock>,
+    /// In-process callers have no enclosing server run.
+    local_owner: Option<polylogue_store::ArchiveLock>,
     pub(super) worker_events: tokio::sync::watch::Sender<Option<&'static str>>,
     /// Set once by a loop run until idle, when it ends.
     idle: Arc<tokio::sync::watch::Sender<Option<RunSummary>>>,
@@ -94,7 +96,6 @@ impl Runtime {
     /// A planned index handoff lets already admitted requests finish while
     /// their files and the writers that record their results are still open.
     pub(crate) fn finish_requests(&self) {
-        self.daemon.requests.refuse();
         let remaining = self.daemon.requests.wait();
         if remaining > 0 {
             polylogue_store::log!(
@@ -124,16 +125,16 @@ impl Runtime {
     }
 
     pub fn shutdown(&mut self) -> std::io::Result<()> {
+        if std::mem::replace(&mut self.drained, true) {
+            return Ok(());
+        }
         self.stop_accepting();
         let mut steps = self.progress.steps(LifecycleStage::Stopping);
         // Transports have stopped; queued requests are refused and running
         // ones end (the closed reader pool ends any still waiting for a read).
         // Work that ignores its cancellation is left behind after the bound,
         // so a stop never hangs on it.
-        // A second call (from drop, after the stop) has nothing left to report.
-        if self.lock.is_some() {
-            steps.next("waiting for running requests");
-        }
+        steps.next("waiting for running requests");
         let running = self.daemon.requests.wait();
         if running > 0 {
             polylogue_store::log!(
@@ -143,13 +144,13 @@ impl Runtime {
             );
         }
         let mut failure = None;
-        if let Some(scope) = self.scope.as_mut() {
-            steps.next("scope worker");
-            if let Err(error) = scope.shutdown() {
+        if let Some(worker) = self.status_worker.as_mut() {
+            steps.next("status worker");
+            if let Err(error) = worker.shutdown() {
                 failure.get_or_insert(error);
             }
         }
-        self.scope.take();
+        self.status_worker.take();
         if let Some(stop) = self.live_events_stop.take() {
             let _ = stop.send(());
         }
@@ -208,17 +209,11 @@ impl Runtime {
                 failure.get_or_insert_with(|| std::io::Error::other("embedding panicked"));
             }
         }
-        if let Some((stop, watcher)) = self.storage.take() {
-            // A write already handed over can fail its sync during the drain.
-            steps.next("storage watcher");
-            stop.cancel();
-            if watcher.join().is_err() {
-                failure.get_or_insert_with(|| std::io::Error::other("storage watcher panicked"));
-            }
-        }
-        steps.finish();
+        self.storage.take();
+        steps.next("closing readers");
         self.daemon.reads.close();
-        self.lock.take();
+        self.local_owner.take();
+        steps.finish();
         failure.map_or(Ok(()), Err)
     }
 }
@@ -251,28 +246,40 @@ pub fn start(
     lifetime: Lifetime,
     progress: &Progress,
 ) -> std::io::Result<Runtime> {
-    start_with_prepared_index(deployment, config, lifetime, progress, None)
+    let mut lock = Archive::begin_open(&deployment.archive, deployment.price_catalog())
+        .map_err(std::io::Error::other)?;
+    let mut runtime = start_owned(
+        deployment, config, lifetime, progress, &mut lock, None, None,
+    )?;
+    runtime.local_owner = Some(lock);
+    Ok(runtime)
 }
 
-pub(crate) fn start_with_prepared_index(
+pub(crate) fn start_owned(
     deployment: Arc<crate::config::Config>,
     config: Config,
     lifetime: Lifetime,
     progress: &Progress,
+    lock: &mut polylogue_store::ArchiveLock,
+    previous_run: Option<crate::protocol::status::RunEnd>,
     prepared_index: Option<&std::ffi::OsStr>,
 ) -> std::io::Result<Runtime> {
     let mut steps = progress.steps(LifecycleStage::Opening);
     steps.next("checking archive startup settings");
-    let root = deployment.archive.as_path();
+    let worker_events = tokio::sync::watch::channel(None).0;
+    let storage_events = worker_events.clone();
+    let storage = polylogue_store::storage_failure::on_failure(move || {
+        storage_events.send_replace(Some("the register failed a disk sync"));
+    });
     let to_io = |e: &dyn std::fmt::Display| std::io::Error::other(e.to_string());
     let budget = config.memory_budget;
     let config = config.with_memory_budget(budget);
     let settings = config.clone();
     // The open refuses an archive recorded in another mode, so it is left
     // as it was.
-    let (archive, lock, prepared) =
-        Archive::open_with_prepared_index(root, prepared_index, |what| steps.next(what))
-            .map_err(std::io::Error::other)?;
+    let (archive, prepared) = lock
+        .open(prepared_index, |what| steps.next(what))
+        .map_err(std::io::Error::other)?;
     let archive = archive.with_memory_budget(settings.memory_budget);
     // The engine starts the archive's writers (one per archive file) and the
     // index writer.
@@ -310,11 +317,11 @@ pub(crate) fn start_with_prepared_index(
         clock: settings.clock.clone(),
         config: deployment,
         archive,
+        previous_run,
         reads,
         requests: Default::default(),
         callers: crate::hook::open_calls::OpenCalls::new(spool.clone()),
         warm,
-        scope: crate::daemon::scope::SharedSessionsByDirectory::default(),
         status_snapshot: Default::default(),
         live_spool: Default::default(),
         advisories: crate::advisory::Cooldowns::default(),
@@ -343,9 +350,7 @@ pub(crate) fn start_with_prepared_index(
         notice_rules: Mutex::new(serde_json::Value::Null),
         web: crate::web::Listening::default(),
         web_waiting: Mutex::default(),
-        idle_gate: crate::daemon::idle::IdleGate::default(),
     });
-    let worker_events = tokio::sync::watch::channel(None).0;
     let acts_worker = {
         let daemon = Arc::clone(&daemon);
         let worker_events = worker_events.clone();
@@ -358,14 +363,6 @@ pub(crate) fn start_with_prepared_index(
             acts::run_reports(daemon, act_reports_received)
         })?
     };
-    // Hosted sessions outlive a daemon restart: their hosts, or Codex's
-    // app-server, kept them running; connect to each again.
-    steps.next("reattaching hosted sessions");
-    acts::recover_host_submissions(&daemon);
-    // Messages and notices left pending raise their sessions' mailbox flags;
-    // the index has not caught up yet, so none is closed before the live
-    // worker's sweep after the catch-up.
-    acts::finish_ended(&daemon, daemon.config.requests.now().unix_ms(), true);
     let mut runtime = Runtime {
         daemon,
         signals_stop: None,
@@ -373,33 +370,35 @@ pub(crate) fn start_with_prepared_index(
         live_events_stop: None,
         live_events: None,
         acts: Some(acts_worker),
-        scope: None,
+        status_worker: None,
         engine: None,
-        storage: None,
+        storage: Some(storage),
+        drained: false,
         warm: None,
         embedding: None,
-        lock: Some(lock),
+        local_owner: None,
         worker_events,
         idle: Arc::new(tokio::sync::watch::channel(None).0),
         progress: progress.clone(),
     };
-    steps.next("starting the scope worker");
-    runtime.scope = Some(crate::daemon::scope::ScopeWorker::start(
+    // Hosted sessions outlive a daemon restart: their hosts, or Codex's
+    // app-server, kept them running; connect to each again.
+    steps.next("reattaching hosted sessions");
+    acts::recover_host_submissions(&runtime.daemon);
+    // Messages and notices left pending raise their sessions' mailbox flags;
+    // the index has not caught up yet, so none is closed before the live
+    // worker's sweep after the catch-up.
+    acts::finish_ended(
+        &runtime.daemon,
+        runtime.daemon.config.requests.now().unix_ms(),
+        true,
+    );
+    steps.next("starting the status worker");
+    runtime.status_worker = Some(crate::daemon::scope::StatusWorker::start(
         Arc::clone(&runtime.daemon),
         Some(runtime.daemon.writer().content_and_authored_commits()),
         runtime.worker_events.clone(),
     )?);
-    // A failed register sync stops the writer; the daemon then stops too,
-    // with its storage exit code.
-    let storage_events = runtime.worker_events.clone();
-    let storage_stop = polylogue_store::cancellation::Cancellation::default();
-    let stopped = storage_stop.clone();
-    let storage = polylogue_model::spawn_named("polylogue-storage", move || {
-        if polylogue_store::storage_failure::wait(&stopped).is_some() {
-            storage_events.send_replace(Some("the register failed a disk sync"));
-        }
-    })?;
-    runtime.storage = Some((storage_stop, storage));
     steps.next("starting the loop");
     let (ready, wait) = sync_channel(1);
     let worker_events = runtime.worker_events.clone();

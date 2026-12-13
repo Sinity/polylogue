@@ -116,7 +116,7 @@ fn select(
         fields: &fields,
         ..crate::daemon::query::QueryRequest::new(query, Arc::clone(operation))
     };
-    let mut options = crate::daemon::query::options(reader, &ask, 0)?;
+    let mut options = crate::daemon::query::execution_options(reader, &ask, 0)?;
     options.clock = query_language::time::Clock::new(
         jiff::Timestamp::from_millisecond(now).map_err(Failure::internal)?,
         options.clock.day.clone(),
@@ -158,7 +158,7 @@ fn select(
         accepted,
     )?;
     crate::daemon::query::history::RecordedQuery::from_binding(
-        call,
+        call.daemon,
         &ask,
         prepared.query_object()?,
         binding,

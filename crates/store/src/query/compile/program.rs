@@ -20,55 +20,30 @@ struct SelectionSql<'s> {
     /// A `| measure` stage reads this selection: its population keeps the
     /// sessions a default would hide.
     measured: bool,
-    /// The `similar:` text to rank by and the rows whose texts it scores,
+    /// The `similar:` text to rank by and the unit whose texts it scores,
     /// built once the rows are complete.
-    similar: Option<(SemanticMatch, RowContext)>,
+    similar: Option<(SemanticMatch, Unit)>,
     ranking: Option<Ranking>,
     /// The scope that can drive the ranked text search.
     search_scope: Option<super::search::SearchScope>,
 }
 
-struct RowStatements {
-    sql: String,
-    shape: Shape,
-    columns: Vec<Column>,
-    order: Vec<OrderKey>,
-    count: Option<String>,
-    members: Option<String>,
-    keyed: Option<(String, String)>,
-    search: Option<TextSearch>,
-    similar: Option<Box<SimilarSearch>>,
-}
-
-impl RowStatements {
-    fn row_kind(&self, unit: Unit) -> RowKind {
-        if self.shape == Shape::Matches {
-            RowKind::Group {
-                columns: vec!["parent".into(), "match".into(), "position".into()],
-            }
-        } else {
-            RowKind::UnitRows {
-                unit,
-                columns: units::spec(unit)
-                    .identity
-                    .iter()
-                    .enumerate()
-                    .map(|(i, _)| format!("_identity{i}"))
-                    .collect(),
-            }
-        }
-    }
+/// The selection's population before ordering or fusion chooses its page.
+struct Population {
+    ctes: String,
+    from: String,
+    condition: String,
+    similarity: Option<String>,
 }
 
 impl<'a> Compiler<'a> {
-    pub(super) fn unit_rows_program_with(
-        mut self,
+    pub(super) fn unit_relation(
+        &mut self,
         selection: &Selection,
         stages: &[Transform],
-        preset: Option<MatchRel>,
         purpose: RowPurpose,
-    ) -> Result<Program, QueryError> {
-        let mut parts = self.selection_sql(selection, preset, purpose)?;
+    ) -> Result<Relation, QueryError> {
+        let mut parts = self.selection_sql(selection, purpose)?;
         let defaults: Vec<_> = parts.applied.iter().map(|(id, _)| *id).collect();
         if defaults.contains(&units::DefaultId::LogicalSessions) {
             let filtered = parts.where_sql.len() > parts.defaults_only.len();
@@ -87,28 +62,34 @@ impl<'a> Compiler<'a> {
             with if recursive => with.replacen("WITH ", "WITH RECURSIVE ", 1),
             with => with,
         };
-        let rows = self.row_statements(selection, &parts, &ctes, count_relation)?;
-        let mut attach = vec![];
+        let mut relation = self.selection_rows(selection, &mut parts, &ctes, count_relation)?;
+        if self.explain {
+            self.why = self.explanations(&parts);
+        }
         if !selection.attach.is_empty() {
-            if rows.shape != Shape::Rows {
+            if relation.shape != Shape::Rows {
                 return Err(QueryError::Invalid {
                     message: "attached rows apply to rows, not to groups or summaries".into(),
                     position: selection.attach[0].span.start,
                 });
             }
             for child in &selection.attach {
-                attach.push(self.attach(child, &parts.scope, parts.measured)?);
+                let attach = self.attach(child, &parts.scope, parts.measured)?;
+                self.attach.push(attach);
             }
         }
-
-        let why = self.explanations(&parts);
-        Ok(self.into_program(parts, rows, attach, why))
+        if let Some(measure) = &mut parts.measure {
+            (measure.since, measure.until) = self.session_window;
+        }
+        relation.measure = parts.measure;
+        self.program_notes(&relation.columns);
+        self.ctes.clear();
+        Ok(relation)
     }
 
     fn selection_sql<'s>(
         &mut self,
         selection: &'s Selection,
-        preset: Option<MatchRel>,
         purpose: RowPurpose,
     ) -> Result<SelectionSql<'s>, QueryError> {
         let measured = selection.measured;
@@ -150,10 +131,7 @@ impl<'a> Compiler<'a> {
                     text: semantic.text.clone(),
                     text_ranked: false,
                 },
-                RowContext {
-                    unit: semantic.unit,
-                    a: scope.a.clone(),
-                },
+                semantic.unit,
             )),
             None => None,
         };
@@ -193,12 +171,14 @@ impl<'a> Compiler<'a> {
             where_sql.push(self.lower(filter, &scope, cx)?);
         }
         self.snippet_terms.extend(selection.search.terms.clone());
-        for clause in &selection.clauses {
-            let saved_ctes = std::mem::take(&mut self.ctes);
-            let result = self.lower(&clause.filter, &scope, cx.inner());
-            let clause_ctes = std::mem::replace(&mut self.ctes, saved_ctes);
-            let alone = result?;
-            why.push((clause.text.clone(), alone, clause_ctes));
+        if self.explain {
+            for clause in &selection.clauses {
+                let saved_ctes = std::mem::take(&mut self.ctes);
+                let result = self.lower(&clause.filter, &scope, cx.inner());
+                let clause_ctes = std::mem::replace(&mut self.ctes, saved_ctes);
+                let alone = result?;
+                why.push((clause.text.clone(), alone, clause_ctes));
+            }
         }
         let ranking = top_level.take().map(Ranking::Text);
         Ok(SelectionSql {
@@ -208,7 +188,7 @@ impl<'a> Compiler<'a> {
             defaults_only,
             where_sql,
             why,
-            matched: preset,
+            matched: None,
             measure: None,
             explicit_order: None,
             purpose,
@@ -278,7 +258,12 @@ impl<'a> Compiler<'a> {
                 TransformKind::Extension { name, arguments }
                     if name == polylogue_query::catalog::MEASURE =>
                 {
-                    self.measure_transform_span(selection, arguments, stage.span, parts)?;
+                    parts.measure = Some(self.measure_transform_span(
+                        selection,
+                        arguments,
+                        stage.span,
+                        selection.written.is_empty(),
+                    )?);
                 }
                 TransformKind::Matches => {
                     self.matches_transform_span(stage.span, parts)?;
@@ -290,35 +275,43 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn measure_transform_span(
-        &mut self,
+    pub(super) fn measure_transform_span(
+        &self,
         selection: &Selection,
         arguments: &[ExtensionArgument],
         span: Span,
-        parts: &mut SelectionSql<'_>,
-    ) -> Result<(), QueryError> {
-        let SelectionSql { scope, measure, .. } = parts;
+        everything: bool,
+    ) -> Result<Measure, QueryError> {
         let [ExtensionArgument::Value(what), rest @ ..] = arguments else {
             return Err(not_built("this measure declaration"));
         };
         if rest.iter().any(|argument| !matches!(argument, ExtensionArgument::Optional(values) if values.is_empty())) {
-                        return Err(not_built("measure by"));
-                    }
-        if scope.unit != Unit::Sessions {
+            return Err(not_built("measure by"));
+        }
+        if selection.unit != Unit::Sessions {
             return Err(QueryError::Invalid {
                 message: "`| measure WHAT` follows a session query and ends it".into(),
                 position: span.start,
             });
         }
-        *measure = Some(Measure {
-            what: value_text(what)?.into(),
-            population_sql: String::new(),
-            selection_sql: String::new(),
-            everything: selection.written.is_empty(),
-            since: None,
-            until: None,
+        let what = value_text(what)?.to_owned();
+        let population_sql = (what.split(':').next() == Some("facets")).then(|| {
+            let scope = RowContext::plain(Unit::Sessions);
+            let defaults = selection.defaults.get(true);
+            let mut conditions = self.defaults(&scope, defaults);
+            self.sessions_within_bounds(&scope, defaults, &mut conditions, false);
+            format!(
+                "SELECT s.pk AS _pk FROM session s WHERE {}",
+                and_all(&conditions)
+            )
         });
-        Ok(())
+        Ok(Measure {
+            what,
+            population_sql,
+            everything,
+            since: self.session_window.0,
+            until: self.session_window.1,
+        })
     }
 
     fn matches_transform_span(
@@ -374,25 +367,34 @@ impl<'a> Compiler<'a> {
         &mut self,
         selection: &Selection,
         parts: &mut SelectionSql<'_>,
-    ) -> Result<Option<(String, String)>, QueryError> {
-        let rows_answer = parts.matched.is_none() && parts.measure.is_none();
+    ) -> Result<Option<Population>, QueryError> {
+        let rows_answer = parts.matched.is_none();
+        let population_ctes = self.ctes.len();
         let similarity = match parts.similar.take().filter(|_| rows_answer) {
-            Some((mut near, rows)) => {
+            Some((mut near, unit)) => {
                 near.text_ranked = parts.ranking.is_some();
-                Some(self.similarity(&near, &rows, &parts.scope, &parts.where_sql))
+                Some(self.similarity(&near, unit, &parts.scope, &parts.where_sql))
             }
             None => None,
         };
         let scope = &parts.scope;
-        let unfused = match (&similarity, &parts.ranking) {
-            (Some(similarity), _) => Some(Ranking::Similar(similarity.clone())),
-            (None, ranking) => ranking.clone(),
-        };
         let count_relation = rows_answer.then(|| {
-            (
-                self.from(scope, unfused.as_ref()),
-                and_all(&parts.where_sql),
-            )
+            let ctes = &self.ctes[..population_ctes];
+            let ctes = match &parts.ranking {
+                Some(Ranking::Text(text)) => {
+                    let leg = &text.leg;
+                    let mut ctes = ctes.to_vec();
+                    ctes.splice(leg.ctes.clone(), leg.matching.iter().cloned());
+                    super::search::with(&ctes)
+                }
+                _ => super::search::with(ctes),
+            };
+            Population {
+                ctes,
+                from: self.from(scope, None),
+                condition: and_all(&parts.where_sql),
+                similarity: similarity.as_ref().map(|near| near.member_score.clone()),
+            }
         });
         parts.ranking = match (parts.ranking.take(), similarity) {
             (Some(text), Some(similarity)) => Some(self.fuse_text_and_near(
@@ -404,40 +406,52 @@ impl<'a> Compiler<'a> {
             (None, Some(similarity)) => Some(Ranking::Similar(similarity)),
             (ranking, None) => ranking,
         };
-        parts.search_scope = self.search_scope(
-            selection,
-            scope,
-            parts.ranking.as_ref(),
-            &parts.defaults_only,
-            parts.explicit_order.as_deref(),
-            parts.measured,
-        )?;
+        if parts.purpose.answer {
+            parts.search_scope = self.search_scope(
+                selection,
+                scope,
+                parts.ranking.as_ref(),
+                &parts.defaults_only,
+                parts.explicit_order.as_deref(),
+                parts.measured,
+            )?;
+        }
         Ok(count_relation)
     }
 
-    fn row_statements(
+    fn selection_rows(
         &mut self,
         selection: &Selection,
-        parts: &SelectionSql<'_>,
+        parts: &mut SelectionSql<'_>,
         ctes: &str,
-        count_relation: Option<(String, String)>,
-    ) -> Result<RowStatements, QueryError> {
+        count_relation: Option<Population>,
+    ) -> Result<Relation, QueryError> {
         let scope = &parts.scope;
         let ranking = parts.ranking.as_ref();
         let from = self.from(scope, ranking);
         let wh = and_all(&parts.where_sql);
-        if let Some(rel) = &parts.matched {
-            return Ok(RowStatements {
-                sql: format!("{ctes}{}", rel.sql),
-                shape: Shape::Matches,
-                columns: rel.columns.clone(),
-                order: rel.order.clone(),
-                count: None,
-                members: None,
-                keyed: None,
-                search: None,
-                similar: None,
+        if let Some(rel) = parts.matched.take() {
+            let mut result = Relation::new(
+                RowSql::Derived(format!("{ctes}{}", rel.sql)),
+                scope.unit,
+                Shape::Matches,
+                RowKind::Group {
+                    columns: vec!["parent".into(), "match".into(), "position".into()],
+                },
+            );
+            result.columns = rel.columns;
+            result.sources.push(relations::RowSource {
+                prefix: "step.".into(),
+                ..relations::RowSource::native(rel.step_unit)
             });
+            result.sources.push(relations::RowSource {
+                prefix: "parent.".into(),
+                key: "_match_parent_pk".into(),
+                ..relations::RowSource::native(scope.unit)
+            });
+            result.open_fields = true;
+            result.order = rel.order;
+            return Ok(result);
         }
         let order = parts
             .explicit_order
@@ -445,40 +459,62 @@ impl<'a> Compiler<'a> {
             .unwrap_or_else(|| self.default_order(scope, ranking));
         let row_ctes_start = self.ctes.len();
         let (pk, cols, mut columns) = self.shown_columns(selection, scope)?;
-        let row_ctes = super::search::with(&self.ctes[row_ctes_start..]);
-        let (row_select, mut select) = self.selected_columns(scope, &pk, &cols, ranking);
+        // Only these native identities have a lossless address back to
+        // the same unit. A slot opens an annotation and a call opens a block.
+        if parts.purpose.answer
+            && parts.measure.is_none()
+            && matches!(
+                scope.unit,
+                Unit::Sessions
+                    | Unit::Messages
+                    | Unit::Blocks
+                    | Unit::Documents
+                    | Unit::Events
+                    | Unit::Annotations
+                    | Unit::Deliveries
+            )
+        {
+            self.current_fields = Some(cols.iter().map(|col| col.4.clone()).collect());
+        }
+        let keyed = parts.purpose.answer && parts.measure.is_none();
         if ranking.is_some() {
-            columns.push(Column {
-                name: "rank".into(),
-                kind: ColKind::Number,
-                reference: None,
-            });
+            columns.push(RelationColumn::new(
+                Column {
+                    name: "rank".into(),
+                    kind: ColKind::Number,
+                    reference: None,
+                },
+                "_rank".into(),
+            ));
         }
         let similarity = ranking.and_then(Ranking::similarity);
-        let (count_from, count_where) = count_relation
+        let (count_ctes, count_from, count_where) = count_relation
             .as_ref()
-            .map(|(from, wh)| (from.as_str(), wh.as_str()))
-            .unwrap_or((&from, &wh));
+            .map(|population| (&*population.ctes, &*population.from, &*population.condition))
+            .unwrap_or((ctes, &from, &wh));
         // `similar:` orders and never filters: the count reads the selected
         // rows without their similarity, and the rows without a vector by
         // whether any of their texts has one, so it scores nothing.
-        let count = Some(match ranking.and_then(Ranking::has_vector) {
+        let count = (keyed || self.explain).then(|| match ranking.and_then(Ranking::has_vector) {
             Some(has_vector) if count_relation.is_some() => format!(
-                "{ctes}SELECT count(*), count(*) FILTER (WHERE NOT {has_vector}) FROM {} WHERE {count_where}",
-                self.from(scope, None)
+                "{count_ctes}SELECT count(*), count(*) FILTER (WHERE NOT {has_vector}) FROM {count_from} WHERE {count_where}"
             ),
             _ => format!(
-                "{ctes}SELECT count(*), {} FROM {count_from} WHERE {count_where}",
+                "{count_ctes}SELECT count(*), {} FROM {count_from} WHERE {count_where}",
                 similarity.map_or_else(
                     || "0".to_owned(),
                     |near| format!("count(*) FILTER (WHERE ({near}) IS NULL)"),
                 )
             ),
         });
-        let members = Some(format!(
-            "{ctes}SELECT {pk} AS _pk,{} AS _near FROM {count_from} WHERE {count_where}",
-            similarity.unwrap_or("1")
-        ));
+        let member_score = count_relation
+            .as_ref()
+            .and_then(|population| population.similarity.as_deref())
+            .or(similarity)
+            .unwrap_or("1");
+        let members = format!(
+            "{count_ctes}SELECT {pk} AS _pk,{member_score} AS _near FROM {count_from} WHERE {count_where}"
+        );
         let (hidden, mut keys) = self.selection_order(&order, ranking);
         // A unit whose rows are computed (an aggregate, a relation over
         // other rows) is computed whole, so its page is not read as two
@@ -488,16 +524,6 @@ impl<'a> Compiler<'a> {
                 key.partition = false;
             }
         }
-        let keyed = parts.measure.is_none().then(|| {
-            (
-                self.keys_statement(ctes, (&from, &wh), &pk, &hidden, ranking),
-                format!(
-                    "{row_ctes}SELECT {} FROM {}",
-                    row_select.join(", "),
-                    units::spec(scope.unit).keyed_from(&scope.a)
-                ),
-            )
-        });
         // Only the answer's own rows are read by search plans.
         let search = ranking
             .and_then(Ranking::leg)
@@ -526,8 +552,8 @@ impl<'a> Compiler<'a> {
                     && parts.explicit_order.is_none() =>
             {
                 similarity.prefix.as_ref().map(|prefix| {
-                    let texts = format!("?{}", self.params.len() + 1);
-                    let next = format!("?{}", self.params.len() + 2);
+                    let texts = format!("?{}", self.parameter_count() + 1);
+                    let next = format!("?{}", self.parameter_count() + 2);
                     let mut listed = self.ctes.clone();
                     if let Some((at, cte)) = &prefix.cte {
                         listed[*at] = cte.replace("{texts}", &texts);
@@ -576,75 +602,92 @@ impl<'a> Compiler<'a> {
             }
             _ => None,
         };
-        select.extend(hidden);
-        let sql = format!(
-            "{ctes}SELECT {} FROM {from} WHERE {wh} ORDER BY {}",
-            select.join(", "),
-            order_by(&keys)
-        );
-        Ok(RowStatements {
-            sql,
-            shape: Shape::Rows,
-            columns,
-            order: keys,
-            count,
-            members,
-            keyed,
-            search,
-            similar,
-        })
+        let mut select = self.selected_columns(scope, &pk, &cols);
+        let (rows, count, members) = if keyed {
+            let rows = projection_sql(scope, &self.ctes[row_ctes_start..], &select);
+            let keys_sql = self.keys_statement(ctes, (&from, &wh), &pk, &hidden, ranking);
+            (
+                RowSql::Keyed(Box::new(KeyedRows {
+                    keys: keys_sql,
+                    rows,
+                    count: count.expect("an executable keyed answer has a count"),
+                    members: Some(members),
+                    search,
+                    similar,
+                })),
+                None,
+                None,
+            )
+        } else {
+            if let Some(ranking) = ranking {
+                select.push(format!("{} AS _rank", ranking.expression()));
+            }
+            select.push(format!("{} AS _near", similarity.unwrap_or("1")));
+            select.extend(hidden);
+            let sql = format!(
+                "{ctes}SELECT {} FROM {from} WHERE {wh} ORDER BY {}",
+                select.join(", "),
+                order_by(&keys)
+            );
+            (RowSql::Derived(sql), count, Some(members))
+        };
+        let unit = scope.unit;
+        let row_kind = RowKind::UnitRows {
+            unit,
+            columns: units::spec(unit)
+                .identity
+                .iter()
+                .enumerate()
+                .map(|(i, _)| format!("_identity{i}"))
+                .collect(),
+        };
+        let mut relation = Relation::new(rows, unit, Shape::Rows, row_kind);
+        if unit == Unit::Sessions
+            && parts
+                .applied
+                .iter()
+                .any(|(id, _)| *id == units::DefaultId::LogicalSessions)
+        {
+            relation.session_rows = SessionRows::Logical;
+        }
+        relation.columns = columns;
+        relation.sources.push(relations::RowSource::native(unit));
+        relation.open_fields = true;
+        relation.main_time = polylogue_query::units::spec(unit)
+            .main_time
+            .map(str::to_owned);
+        relation.count = count;
+        relation.members = members;
+        relation.ranked = ranking.is_some();
+        relation.order_uses_rank = relation.ranked && parts.explicit_order.is_none();
+        relation.counts_near = similarity.is_some();
+        relation.order = keys;
+        Ok(relation)
     }
 
-    fn selected_columns(
-        &self,
-        scope: &RowContext,
-        pk: &str,
-        cols: &[RowColumn],
-        ranking: Option<&Ranking>,
-    ) -> (Vec<String>, Vec<String>) {
-        let row_select: Vec<String> =
-            [
-                format!("{pk} AS _pk"),
-                format!(
-                    "{} AS _recency",
-                    scope.a.expand(units::spec(scope.unit).time)
-                ),
-            ]
-            .into_iter()
-            .chain(
-                cols.iter().map(|(name, expression, _, _)| {
-                    format!("{expression} AS {}", column_sql(name))
-                }),
-            )
-            .chain(units::spec(scope.unit).identity.iter().enumerate().map(
-                |(index, expression)| format!("{} AS _identity{index}", scope.a.expand(expression)),
-            ))
-            .collect();
-        let mut select = vec![
+    fn selected_columns(&self, scope: &RowContext, pk: &str, cols: &[RowColumn]) -> Vec<String> {
+        [
             format!("{pk} AS _pk"),
             format!(
                 "{} AS _recency",
                 scope.a.expand(units::spec(scope.unit).time)
             ),
-        ];
-        if let Some(ranking) = ranking {
-            select.push(format!("{} AS _rank", ranking.expression()));
-        }
-        select.extend(
+        ]
+        .into_iter()
+        .chain(
             cols.iter()
-                .map(|(name, expression, _, _)| format!("{expression} AS {}", column_sql(name))),
-        );
-        select.push(format!(
-            "{} AS _near",
-            ranking.and_then(Ranking::similarity).unwrap_or("1")
-        ));
-        for (index, expression) in units::spec(scope.unit).identity.iter().enumerate() {
-            select.push(format!(
-                "{} AS _identity{index}",
-                scope.a.expand(expression)
-            ));
-        }
-        (row_select, select)
+                .map(|(name, expression, _, _, _)| format!("{expression} AS {}", column_sql(name))),
+        )
+        .chain(
+            units::spec(scope.unit)
+                .identity
+                .iter()
+                .enumerate()
+                .map(|(index, expression)| {
+                    format!("{} AS _identity{index}", scope.a.expand(expression))
+                }),
+        )
+        .collect()
     }
 
     fn selection_order(
@@ -697,34 +740,43 @@ impl<'a> Compiler<'a> {
         )
     }
 
+    fn output_field(&mut self, scope: &RowContext, field: &str) -> Result<RowColumn, QueryError> {
+        let (expression, kind) = self.expr(field, scope, 0)?;
+        Ok((
+            column_name(field),
+            Self::display_value(&expression, kind),
+            kind,
+            Self::field_reference(field, scope),
+            field.to_owned(),
+        ))
+    }
+
     fn shown_columns(
         &mut self,
         selection: &Selection,
         scope: &RowContext,
-    ) -> Result<(String, Vec<RowColumn>, Vec<Column>), QueryError> {
+    ) -> Result<(String, Vec<RowColumn>, Vec<RelationColumn>), QueryError> {
         let (pk, mut cols) =
             row_columns(scope.unit, &scope.a, self.opts.clock.now.as_millisecond());
         if let FieldSelection::Fields(fields) = &selection.field_selection {
             cols.clear();
             for field in fields {
-                let (expression, kind) = self.expr(field, scope, 0)?;
-                cols.push((
-                    column_name(field),
-                    Self::display_value(&expression, kind),
-                    kind,
-                    Self::field_reference(field, scope),
-                ));
+                cols.push(self.output_field(scope, field)?);
             }
             self.shown.clear();
         }
-        let mut columns: Vec<Column> = cols
-            .iter()
-            .map(|(name, _, kind, reference)| Column {
-                name: name.clone(),
-                kind: *kind,
-                reference: *reference,
-            })
-            .collect();
+        let declared = |(name, _, kind, reference, field): &RowColumn| {
+            RelationColumn::native(
+                Column {
+                    name: name.clone(),
+                    kind: *kind,
+                    reference: *reference,
+                },
+                scope.unit,
+                field,
+            )
+        };
+        let mut columns: Vec<_> = cols.iter().map(declared).collect();
         // A field a top-level comparison tests is shown beside the row as a
         // convenience; it never takes a name an attached list has, since
         // only a shown column the query asks for is refused for that
@@ -746,29 +798,15 @@ impl<'a> Compiler<'a> {
                 {
                     continue;
                 }
-                let (expression, kind) = self.expr(field, scope, 0)?;
-                let reference = Self::field_reference(field, scope);
-                columns.push(Column {
-                    name: name.clone(),
-                    kind,
-                    reference,
-                });
-                cols.push((
-                    name,
-                    Self::display_value(&expression, kind),
-                    kind,
-                    reference,
-                ));
+                let row = self.output_field(scope, field)?;
+                columns.push(declared(&row));
+                cols.push(row);
             }
         }
-        for (name, expression, kind, reference) in std::mem::take(&mut self.shown) {
-            if !columns.iter().any(|c| c.name == name) && !attached.contains(&name.as_str()) {
-                columns.push(Column {
-                    name: name.clone(),
-                    kind,
-                    reference,
-                });
-                cols.push((name, expression, kind, reference));
+        for row in std::mem::take(&mut self.shown) {
+            if !columns.iter().any(|c| c.name == row.0) && !attached.contains(&row.0.as_str()) {
+                columns.push(declared(&row));
+                cols.push(row);
             }
         }
         Ok((pk, cols, columns))
@@ -825,138 +863,7 @@ impl<'a> Compiler<'a> {
         (why, why_of, why_defaults)
     }
 
-    fn into_program(
-        mut self,
-        mut parts: SelectionSql<'_>,
-        rows: RowStatements,
-        attach: Vec<AttachedRowsPlan>,
-        why: (Vec<WhyClause>, String, Vec<WhyClause>),
-    ) -> Program {
-        self.measure_statements(&mut parts, &rows);
-        let row_kind = rows.row_kind(parts.scope.unit);
-        let logical_sessions = parts.scope.unit == Unit::Sessions
-            && parts
-                .applied
-                .iter()
-                .any(|(id, _)| *id == units::DefaultId::LogicalSessions);
-        let SelectionSql {
-            scope,
-            measure,
-            ranking,
-            explicit_order,
-            purpose,
-            ..
-        } = parts;
-        let RowStatements {
-            sql,
-            shape,
-            columns,
-            order,
-            count: row_count,
-            members: row_membership,
-            keyed,
-            search,
-            similar,
-        } = rows;
-        let (why, why_of, why_defaults) = why;
-        let unit = scope.unit;
-        let ranked = ranking.is_some();
-        let counts_near =
-            shape == Shape::Rows && ranking.as_ref().and_then(Ranking::similarity).is_some();
-        let page_size = self
-            .opts
-            .page_size
-            .unwrap_or(default_page_size(unit, shape));
-        self.program_notes(&columns);
-        // Only the answer's own rows are read key first; a stage or a
-        // combination over them reads them whole.
-        let statements = match (keyed, row_count) {
-            (Some((keys, rows)), Some(count)) if purpose.answer => Statements::Keyed(KeyedRows {
-                keys,
-                rows,
-                count,
-                search,
-                similar,
-            }),
-            (_, count) => Statements::Derived(DerivedRows {
-                rows: sql,
-                count,
-                members: row_membership,
-            }),
-        };
-        Program {
-            row_kind,
-            session_rows: if logical_sessions {
-                SessionRows::Logical
-            } else {
-                SessionRows::Physical
-            },
-            query: self.text.to_owned(),
-            unit,
-            shape,
-            statements,
-            params: self.params,
-            columns,
-            column_slots: if ranked && shape == Shape::Rows {
-                std::collections::BTreeMap::from([("rank".into(), "_rank".into())])
-            } else {
-                Default::default()
-            },
-            row_sources: None,
-            time_text_columns: Default::default(),
-            ranked,
-            order_uses_rank: ranked && explicit_order.is_none(),
-            snippet_terms: self.snippet_terms,
-            id_checks: self.id_checks,
-            annotation_cutoffs: self.annotation_cutoffs,
-            attach,
-            notes: self.notes,
-            incomplete: self.incomplete,
-            why,
-            why_of,
-            why_defaults,
-            page_size,
-            window: None,
-            counts_near,
-            near: self.similar_text,
-            definitions: self.definitions,
-            clock: self.opts.clock.clone(),
-            resolved_times: self.resolved_times.into_inner(),
-            measure,
-            order,
-        }
-    }
-
-    fn measure_statements(&self, parts: &mut SelectionSql<'_>, rows: &RowStatements) {
-        if let Some(measure) = &mut parts.measure {
-            (measure.since, measure.until) = self.session_window;
-            measure.selection_sql = rows.sql.clone();
-            let defaults: Vec<_> = parts.applied.iter().map(|(id, _)| *id).collect();
-            let population = if defaults.contains(&units::DefaultId::LogicalSessions) {
-                merged_sessions(
-                    &parts.scope,
-                    &base_from(parts.scope.unit, &parts.scope.a),
-                    &parts.defaults_only,
-                    &defaults,
-                    false,
-                )
-            } else {
-                parts.defaults_only.clone()
-            };
-            measure.population_sql = format!(
-                "SELECT {s}.pk AS _pk FROM session {s} WHERE {defaults}{parameters}",
-                s = parts.scope.a.s,
-                defaults = and_all(&population),
-                parameters = if self.params.is_empty() {
-                    String::new()
-                } else {
-                    format!(" AND (?{0} IS ?{0})", self.params.len())
-                }
-            );
-        }
-    }
-
-    fn program_notes(&mut self, columns: &[Column]) {
+    fn program_notes(&mut self, columns: &[RelationColumn]) {
         if columns.iter().any(|c| c.name.ends_with("clustered_time")) {
             self.notes.push(format!(
                 "clustered_time uses a {}-minute gap, extended across paired tools",
@@ -1136,4 +1043,56 @@ fn merged_sessions(
             .map(|&id| units::default_sql(id, &scope.a)),
     );
     folded
+}
+
+fn projection_sql(scope: &RowContext, ctes: &[String], select: &[String]) -> String {
+    format!(
+        "{}SELECT {} FROM {}",
+        super::search::with(ctes),
+        select.join(", "),
+        units::spec(scope.unit).keyed_from(&scope.a)
+    )
+}
+
+/// Compile only the fields of an accepted unit row. Its statement owns its
+/// parameters and has no dependency on the selection, its names or its rank.
+pub(crate) fn native_projection(
+    unit: Unit,
+    paths: &[String],
+    columns: &[Column],
+    options: &Options,
+) -> Result<(String, Vec<Param>), QueryError> {
+    let mut compiler = Compiler::new("", options);
+    let scope = RowContext::plain(unit);
+    let (pk, mut cols) = row_columns(unit, &scope.a, options.clock.now.as_millisecond());
+    if options
+        .fields
+        .first()
+        .is_some_and(|field| !field.starts_with('+'))
+    {
+        cols.clear();
+    }
+    for field in paths.iter().skip(cols.len()) {
+        cols.push(compiler.output_field(&scope, field)?);
+    }
+    if cols.len() != paths.len()
+        || columns.len() < cols.len()
+        || cols.iter().zip(paths).zip(columns).any(
+            |(((name, _, kind, reference, path), expected), column)| {
+                path != expected
+                    || column.name != *name
+                    || column.kind != *kind
+                    || column.reference != *reference
+            },
+        )
+    {
+        return Err(QueryError::Unavailable {
+            reason: "the accepted native fields have changed".into(),
+        });
+    }
+    let select = compiler.selected_columns(&scope, &pk, &cols);
+    Ok((
+        projection_sql(&scope, &compiler.ctes, &select),
+        compiler.params.take(),
+    ))
 }

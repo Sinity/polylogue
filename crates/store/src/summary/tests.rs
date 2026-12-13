@@ -19,6 +19,56 @@ fn a_shell_call_s_command_is_normalized_by_the_derive_step() {
 }
 
 #[test]
+fn a_reopened_fold_reaches_a_renamed_command_in_its_saved_prefix() {
+    let mut w = WriterArchive::new();
+    w.write("a", bash("a", 1, 1_000, "cargo test -p x", true, "ok"));
+    w.writer.stop();
+    let mut index =
+        crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
+    // Establish a settled index and an end checkpoint under the old name.
+    index
+        .execute("UPDATE tool_call SET command_norm = 'legacy name'", [])
+        .unwrap();
+    super::mark_every_session(&index).unwrap();
+    assert_eq!(super::run(&mut index).unwrap(), 1);
+    let tool_time = "SELECT key, ms FROM session_party_time WHERE party = 'tool'";
+    assert_eq!(one(&w, tool_time), json!({"key": "legacy name", "ms": 1}));
+
+    index
+        .execute_batch(
+            "UPDATE summary_state SET version='1' WHERE name='command_norm';
+             UPDATE meta SET value=json_set(value,'$.command_norm','1') WHERE key='summary_versions';",
+        )
+        .unwrap();
+    let versions = super::builtin_versions();
+    super::mark_moved_versions(&mut index, &versions).unwrap();
+    let interrupted = super::Pass::new(polylogue_model::Catalog::builtin(), &versions).run(
+        &index,
+        &mut |write| {
+            if write.precedes_folds() {
+                super::apply(&index, &write, &versions)
+            } else {
+                Err(crate::StoreError::WriterGone)
+            }
+        },
+        &|| false,
+        true,
+        &mut || Ok(()),
+    );
+    assert!(matches!(interrupted, Err(crate::StoreError::WriterGone)));
+    assert_eq!(
+        one(&w, "SELECT command_norm FROM tool_call"),
+        json!({"command_norm": "cargo test"})
+    );
+    assert_eq!(one(&w, tool_time), json!({"key": "legacy name", "ms": 1}));
+    drop(index);
+
+    w.restart();
+    w.writer.summarize().unwrap();
+    assert_eq!(one(&w, tool_time), json!({"key": "cargo test", "ms": 1}));
+}
+
+#[test]
 fn a_call_left_behind_has_passed_without_result() {
     let mut w = WriterArchive::new();
     let mut msgs = call(
@@ -186,7 +236,7 @@ fn an_old_settled_message_count_uses_the_rows_until_it_is_recomputed() {
         one(&w, "SELECT count(*) AS n FROM summary_pending"),
         json!({"n": 0})
     );
-    super::mark_moved_versions(&mut index).unwrap();
+    super::mark_moved_versions(&mut index, &super::builtin_versions()).unwrap();
     drop(index);
     let query = format!(
         "SELECT s.message_count AS stored, {} AS shown,
@@ -224,20 +274,26 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
     let root = w.archive.index_db();
     let open = || crate::archive::open_write(&root, crate::archive::cache::SETUP).unwrap();
     let mut index = open();
+    let session = w.session_pk("claude-code:a");
+    let line_version = |conn: &rusqlite::Connection| {
+        crate::items::line_version(conn, session)
+            .unwrap()
+            .unwrap()
+            .versions
+    };
+    let old_cursor = line_version(&index);
     write_plain_checkpoints(&index, |state| state["title"] = Json::Null);
     index
         .execute_batch(
             "UPDATE summary_state SET version='7' WHERE name='title';
-             UPDATE summary_state SET version='0' WHERE name='transcript_lines';
-             UPDATE meta SET value=json_set(value,'$.title','7','$.transcript_lines','0')
+             UPDATE meta SET value=json_set(value,'$.title','7')
                  WHERE key='summary_versions';
              UPDATE session SET prompt_title='Old title';
-             UPDATE transcript_line SET source_key=X'00' WHERE source_key IS NOT NULL;
              INSERT INTO summary_pending (session_pk, from_order)
                  SELECT pk, X'' FROM session WHERE id='claude-code:a';",
         )
         .unwrap();
-    super::mark_moved_versions(&mut index).unwrap();
+    super::mark_moved_versions(&mut index, &super::builtin_versions()).unwrap();
     drop(index);
     assert_eq!(
         w.rows(
@@ -262,17 +318,19 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
             _ => Authorization::Allow,
         }))
         .unwrap();
-    super::mark_moved_versions(&mut index).unwrap();
+    super::mark_moved_versions(&mut index, &super::builtin_versions()).unwrap();
     drop(index);
     w.restart();
     w.writer.summarize().unwrap();
     assert_eq!((w.rows(titles), w.rows(lines)), expected);
+    let current_cursor = line_version(&open());
+    assert_eq!(current_cursor, old_cursor);
     assert_eq!(w.writer.summarize().unwrap(), 0);
 
-    let versions = super::current_versions().unwrap();
+    let versions = super::builtin_versions();
     let prefix = format!(
-        "summaries: rule changes (title 7 -> {}, transcript_lines 0 -> {}) made 2 sessions pending (1 newly queued) in ",
-        versions["title"], versions["transcript_lines"],
+        "summaries: rule changes (title 7 -> {}) made 2 sessions pending (1 newly queued) in ",
+        versions["title"],
     );
     let records = crate::log::recent(crate::log::KEPT);
     let [elapsed]: [&str; 1] = records
@@ -285,23 +343,23 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
 }
 
 #[test]
-fn backfilling_tool_failures_leaves_the_ordered_summaries_current() {
+fn changing_the_counts_rule_republishes_total_and_per_tool_errors() {
     let mut w = WriterArchive::new();
     w.write("a", bash("a", 1, 1_000, "exit 1", false, "failed"));
-    let counts = one(&w, "SELECT tool_error_counts FROM session");
-    assert_ne!(counts, json!({"tool_error_counts": null}));
+    let query = "SELECT error_count, tool_error_counts FROM session";
+    let expected = json!({"error_count": 1, "tool_error_counts": "[[\"Bash\",1]]"});
+    assert_eq!(one(&w, query), expected);
     w.writer.stop();
     let mut index = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
-    index.execute_batch(
-        "UPDATE meta SET value=json_remove(value,'$.tool_failures') WHERE key='summary_versions';
-         DELETE FROM summary_state WHERE name='tool_failures';
-         UPDATE session SET tool_error_counts=NULL;
-         CREATE TRIGGER leave_ordered_states BEFORE UPDATE ON summary_state
-         WHEN old.name IN ('counts','transcript_lines')
-         BEGIN SELECT RAISE(ABORT, 'the ordered summaries must already be current'); END;",
-    ).unwrap();
+    index
+        .execute_batch(
+            "UPDATE meta SET value=json_set(value,'$.counts','2') WHERE key='summary_versions';
+         UPDATE summary_state SET version='2' WHERE name='counts';
+         UPDATE session SET error_count=0, tool_error_counts=NULL;",
+        )
+        .unwrap();
     assert_eq!(super::run(&mut index).unwrap(), 1);
-    assert_eq!(one(&w, "SELECT tool_error_counts FROM session"), counts);
+    assert_eq!(one(&w, query), expected);
 }
 
 #[test]
@@ -1074,6 +1132,7 @@ fn appending_one_message_to_a_long_session_reads_the_appended_row() {
     // The summary worker computes the append and is held before applying
     // it, so the session stays pending from the appended row.
     let pause = w.writer.sender().pause_summary_for_test();
+    let before = super::lines::counted::now();
     w.write_underived("s", prose("s", 10_000, 500_000, "one more question"));
     pause.wait().unwrap();
     let index = crate::archive::open_read(&w.archive.index_db()).unwrap();
@@ -1090,18 +1149,25 @@ fn appending_one_message_to_a_long_session_reads_the_appended_row() {
         conn: &index,
         end_states: None,
     };
-    let appended = run.session(pk, &super::Key(from.clone())).unwrap();
+    let appended = run.session(pk, &super::Key(from)).unwrap();
     assert_eq!(appended.read, 1);
     let whole = run.session(pk, &super::Key::start()).unwrap();
     assert_eq!(whole.read, 10_001);
-    // The lines start from the last message before the new one: two units
-    // placed, one message made from its blocks, its two lines written.
-    let before = super::lines::counted::now();
-    let lines = super::lines::compute(&index, pk, &super::Key(from)).unwrap();
+    // Layout visits the previous unit and the append. It takes the new
+    // entries from composition and writes only the two new lines.
     let after = super::lines::counted::now();
-    assert_eq!(lines.read, 2);
-    assert_eq!(lines.written(), 2);
-    assert_eq!(after[2] - before[2], 1);
+    assert_eq!([1, 2, 3].map(|i| after[i] - before[i]), [2, 0, 2]);
+    // An older fold mark must not widen the next transcript change.
+    for n in 1..=3 {
+        let before = super::lines::counted::now();
+        w.write_underived(
+            "s",
+            prose("s", 10_000 + n, 500_000 + i64::from(n), "a new prompt"),
+        );
+        let after = super::lines::counted::now();
+        assert_eq!([1, 2, 3].map(|i| after[i] - before[i]), [2, 0, 2]);
+    }
+    pause.release();
     assert_eq!(appended.output.counts, whole.output.counts);
     assert_eq!(appended.output.values, whole.output.values);
     assert_eq!(
@@ -1110,40 +1176,40 @@ fn appending_one_message_to_a_long_session_reads_the_appended_row() {
     );
 }
 
-/// A transcript read made right after a commit, before any summary pass,
-/// shows what the commit wrote: the reader asks the summary worker for the
-/// session and waits for it.
+/// Publication includes the new lines. A read never leaves its snapshot
+/// to wait for a pass that can only publish at a later position.
 #[test]
 fn a_transcript_read_after_a_commit_shows_the_new_lines() {
     let mut w = WriterArchive::new();
     w.write("s", prose("s", 0, 1_000, "a first question"));
     let pool = crate::ReadPool::open(&w.archive).unwrap();
-    let before = pool
-        .reader()
-        .unwrap()
-        .item_index(&sid("s"))
-        .unwrap()
-        .unwrap();
-    // Written as part of a chain still being parsed, so the summary worker,
-    // which runs after every commit, leaves it to the read.
-    w.mid_parse = true;
+    let old = pool.reader().unwrap();
+    let before = old.item_index(&sid("s")).unwrap().unwrap();
+    let pause = w.writer.sender().pause_summary_for_test();
     w.write_underived("s", prose("s", 1, 2_000, "a later question"));
-    let pending: i64 = rusqlite::Connection::open(w.archive.index_db())
-        .unwrap()
-        .query_row("SELECT count(*) FROM summary_pending", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(pending, 1);
+    pause.wait().unwrap();
     let reader = pool.reader().unwrap();
+    let position = reader.read_position().unwrap();
     let after = reader.item_index(&sid("s")).unwrap().unwrap();
+    assert_eq!(reader.read_position().unwrap(), position);
+    assert_eq!(old.item_index(&sid("s")).unwrap().unwrap(), before);
     assert_eq!(after.entries.len(), before.entries.len() * 2);
     assert_eq!(after.entries[..before.entries.len()], before.entries[..]);
     assert_eq!(after.append_seq, before.append_seq + 1);
     assert_eq!(after.rewrite_version, before.rewrite_version);
-    assert_eq!(reader.restarts(), 1);
     assert_eq!(
         after.entries,
         super::lines::computed_entries(reader.conn().unwrap(), after.session_pk).unwrap()
     );
+    assert!(!super::is_current(reader.conn().unwrap(), "counts", after.session_pk).unwrap());
+    pause.release();
+    w.writer.summarize().unwrap();
+    assert_eq!(reader.read_position().unwrap(), position);
+    assert!(!super::is_current(reader.conn().unwrap(), "counts", after.session_pk).unwrap());
+    drop(old);
+    let settled = pool.reader().unwrap();
+    assert!(super::is_current(settled.conn().unwrap(), "counts", after.session_pk).unwrap());
+    assert_eq!(settled.item_index(&sid("s")).unwrap().unwrap(), after);
 }
 
 /// Locating calls uses the covering index without reading line bodies.

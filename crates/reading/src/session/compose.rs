@@ -190,24 +190,8 @@ pub(super) fn prefix(
     Ok(())
 }
 
-/// Composes the reading. Reading a due session's lines waits for its
-/// summary and starts a newer read ([`Reader::restarts`]); then every
-/// session is composed again, so that all its parts come from one read.
+/// Composes the reading from its resolved scope.
 pub(super) fn compose(
-    reader: &Reader<'_>,
-    scope: &Scope,
-    options: &ReadOptions,
-) -> Result<ComposedSession, Error> {
-    loop {
-        let restarts = reader.restarts();
-        let composed = compose_once(reader, scope, options)?;
-        if reader.restarts() == restarts {
-            return Ok(composed);
-        }
-    }
-}
-
-fn compose_once(
     reader: &Reader<'_>,
     scope: &Scope,
     options: &ReadOptions,
@@ -269,6 +253,7 @@ fn compose_once(
         start,
         end,
         inherited: false,
+        inherited_branch: None,
         joined_by: None,
     });
     composed.indexes.push(own);
@@ -339,6 +324,7 @@ fn children(
                     start: 0,
                     end: child_index.entries as usize,
                     inherited: false,
+                    inherited_branch: None,
                     joined_by: Some(link.kind.clone()),
                 });
                 composed.indexes.push(child_index);
@@ -468,6 +454,7 @@ fn inline_spawns(
                     start: 0,
                     end,
                     inherited: false,
+                    inherited_branch: None,
                     joined_by: Some(link.kind.clone()),
                 },
                 child_index,

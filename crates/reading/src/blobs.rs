@@ -6,7 +6,6 @@ use crate::Error;
 use base64::Engine as _;
 use polylogue_model::{Attachment, BlobHash, Block, bundle::*, read::*};
 use polylogue_store::{Reader, export_items::ExportItems};
-use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 
 /// Bytes read and sent per blob chunk; bounds memory, not the file size.
@@ -30,6 +29,7 @@ impl<'reader, 'pool> Blobs<'reader, 'pool> {
     pub(super) fn record(
         &mut self,
         record: &ReadRecord,
+        attachments: Option<&polylogue_store::assets::AttachmentExport>,
         stream: &mut Stream<'_>,
         check: &dyn Fn() -> Result<(), Error>,
     ) -> Result<(), Error> {
@@ -37,63 +37,40 @@ impl<'reader, 'pool> Blobs<'reader, 'pool> {
             return Ok(());
         };
         match record {
-            Record::Message(row) => {
-                self.blocks(&row.message.blocks, stream, check)?;
-                self.bound_attachments(row, stream, check)
+            Record::Message(_) => {
+                if let Some(export) = attachments {
+                    // Only inline bytes stated by the message are portable.
+                    // A locally compatible capture is not a declaration.
+                    for slot in export.slots.values() {
+                        if slot.inline_blob().is_some() {
+                            self.attachment(&slot.source, stream, check)?;
+                        }
+                    }
+                    for (&hash, asset) in &export.bodies {
+                        check()?;
+                        if self.sent(hash)? {
+                            continue;
+                        }
+                        let mut bytes = self.reader.attachment_reader(asset)?;
+                        self.write_blob(
+                            hash,
+                            asset.size,
+                            |buffer| {
+                                let read = bytes.read(buffer);
+                                bytes.release();
+                                read
+                            },
+                            stream,
+                            check,
+                        )?;
+                    }
+                }
+                Ok(())
             }
             Record::Document(row) => self.blocks(&row.document.blocks, stream, check),
             Record::Authored(row) => self.authored(&row.prepared.effect, stream, check),
             _ => Ok(()),
         }
-    }
-    fn bound_attachments(
-        &mut self,
-        message: &MessageRecord,
-        stream: &mut Stream<'_>,
-        check: &dyn Fn() -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        let mut declared = BTreeMap::<_, BTreeSet<_>>::new();
-        for binding in &message.bindings {
-            if !binding.candidates.is_empty() {
-                declared
-                    .entry((binding.block, binding.attachment))
-                    .or_default()
-                    .extend(binding.candidates.iter().map(|c| (c.hash, c.size)));
-            }
-        }
-        for ((block, attachment), candidates) in declared {
-            check()?;
-            // A bundle may state candidates from another archive that has
-            // the bytes. Only this reader's current members can supply them.
-            let block = usize::try_from(block)
-                .map_err(|_| Error::internal("a block position exceeds the address space"))?;
-            let attachment = usize::try_from(attachment)
-                .map_err(|_| Error::internal("an attachment position exceeds the address space"))?;
-            let resolved = self
-                .reader
-                .attachment(&message.message.id, block, attachment)?;
-            for asset in resolved.matches {
-                let hash = match asset.blob {
-                    Some(hash) => hash,
-                    None => self.reader.attachment_hash(&asset)?,
-                };
-                if candidates.contains(&(hash, asset.size)) && !self.sent(hash)? {
-                    let mut bytes = self.reader.attachment_reader(&asset)?;
-                    self.write_blob(
-                        hash,
-                        asset.size,
-                        |buffer| {
-                            let read = bytes.read(buffer);
-                            bytes.release();
-                            read
-                        },
-                        stream,
-                        check,
-                    )?;
-                }
-            }
-        }
-        Ok(())
     }
     fn authored(
         &mut self,

@@ -1,6 +1,6 @@
 // The daemon owns acceptance, claims, and outcomes. The browser keeps the
 // provider traversal for the accepted job, keyed by job ID, alongside its
-// outbox. A replacement browser can safely start the census again.
+// outbox. A replacement browser must verify the first listing scope.
 import "../capture_state.js";
 import { ImportCheckpoint } from "./import_checkpoint.js";
 import { ProviderDeferred } from "./provider.js";
@@ -41,8 +41,9 @@ export class ImportJob {
       this.running = (async () => {
         try {
           const deferred = await this.capturer.scheduler?.deferredProviders?.() || [];
-          const { job } = await this.host.call("internal import claim", { by: await this.instance(), deferred });
-          if (job) await this.run(job);
+          const by = await this.instance();
+          const { job, claim } = await this.host.call("internal import claim", { by, deferred });
+          if (job && job.claimed_by === by && claim?.generation && claim.binding) await this.run(job, claim, by);
         } finally {
           this.running = null;
         }
@@ -51,17 +52,25 @@ export class ImportJob {
     return this.running;
   }
 
-  async run(job) {
-    const by = await this.instance();
+  async run(job, { generation, binding }, by) {
     const checkpoint = await this.checkpoints.read(job.provider);
-    const state = checkpoint?.id === job.id ? checkpoint : progress(job);
+    const resume = checkpoint?.id === job.id && binding.kind !== "unbound";
+    const state = resume ? checkpoint : progress(job);
+    const { listed, captured, unchanged, failed } = job;
+    const accepted = { listed, captured, unchanged, failed };
+    let verified = false;
     const save = (listingChanged = false) => this.checkpoints.save(job.provider, state, listingChanged);
     const report = async (kind, detail = null) => {
       try {
+        const reportingListing = verified || kind === "verified";
         const answer = await this.host.call("internal import report", {
-          id: job.id, by, report: { kind, position: state.position, counts: { ...state.counts }, detail },
+          id: job.id, by, report: {
+            generation, kind, detail,
+            scope: reportingListing ? state.scope : null,
+            counts: reportingListing ? { ...state.counts } : accepted,
+          },
         });
-        if (!answer.job) throw new Error("the import report has no accepted job");
+        if (answer.job?.id !== job.id) throw new Error("the import report has no accepted job");
       } catch (error) {
         throw new ClaimLost(error.message);
       }
@@ -72,12 +81,21 @@ export class ImportJob {
     const { tab, opened } = await workTab(this.chrome, job.provider);
     const scheduler = this.capturer.scheduler;
     try {
+      if (binding.kind === "unknown" || (binding.kind === "local" && (!resume || by !== binding.by))) {
+        await report("incomplete", "The original listing cannot be verified in this browser. Start a fresh import.");
+        await this.checkpoints.clear(job.provider);
+        return;
+      }
+      if (resume && (state.scope ?? null) !== (binding.scope ?? null)) throw new ImportPaused(wrongScope);
+
       // Offset pages have no stable boundary when an edit moves a row.
       // Compare two complete identity sets before claiming coverage. Use
       // the union of observed identities when the provider keeps changing.
-      while (!state.pending) {
+      // A pending checkpoint still needs a fresh provider observation,
+      // even if every remaining item is already held.
+      while (!verified || !state.pending) {
         const page = await scheduler.run(job.provider, () => askPage(this.chrome, tab.id, {
-          type: "list", position: state.position,
+          type: "list", position: state.pending ? null : state.position,
         }), { background: true, owner: tab.id, before });
         if (retryable(page)) {
           await report("progress", "The provider asked to wait; continuing later.");
@@ -92,11 +110,16 @@ export class ImportJob {
           await this.checkpoints.clear(job.provider);
           return;
         }
-        const { conversations, scope, offset_listing, done, next, next_partition, newest_first } = page.info;
-        if (state.scope && scope !== state.scope) {
-          throw new ImportPaused(wrongScope);
+        const { conversations, offset_listing, done, next, next_partition, newest_first } = page.info;
+        const scope = page.info.scope ?? null;
+        const expected = verified ? state.scope : binding.scope ?? null;
+        if ((verified || binding.kind !== "unbound") && scope !== expected) throw new ImportPaused(wrongScope);
+        if (!verified) {
+          state.scope = scope;
+          await report("verified");
+          verified = true;
+          if (state.pending) break;
         }
-        state.scope ||= scope;
         const since = job.since ? Date.parse(job.since) : null;
         for (const row of conversations) {
           if (since && row.updated_at && Date.parse(row.updated_at) < since) continue;
@@ -158,7 +181,7 @@ export class ImportJob {
               const captured = await this.capturer.capture(tab.id, job.provider, { id, reason: "import_job", before, scope: state.scope });
               const files = await captured.files;
               if (files?.stopped) throw files.stopped;
-              outcome = (captured.outcome === "waiting" && !files?.stored) || files?.failed ? "failed"
+              outcome = ["refused", "waiting"].includes(captured.outcome) || files?.failed ? "failed"
                 : captured.outcome === "unchanged" && !files?.stored ? "unchanged" : "captured";
             } catch (error) {
               if (error instanceof ClaimLost || error instanceof ProviderDeferred) throw error;

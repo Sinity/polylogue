@@ -55,7 +55,7 @@ pub(crate) fn take(state: &Path, archive: &Path) -> std::io::Result<StateLock> {
                 .filter(|line| !line.is_empty())
                 .map(|line| PathBuf::from(std::ffi::OsString::from_vec(line.to_vec())));
             // The same archive under another spelling (a link, `..`).
-            let resolved = polylogue_store::Archive::resolved_root;
+            let resolved = polylogue_store::paths::HomePaths::resolved_root;
             if holder
                 .as_deref()
                 .is_some_and(|holder| resolved(holder) == resolved(archive))

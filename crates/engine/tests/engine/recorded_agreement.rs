@@ -65,3 +65,43 @@ fn file_rewrites_record_the_longest_shared_prefix() {
         "stored agreement for the four file versions"
     );
 }
+
+#[test]
+fn transcript_and_store_compose_the_same_copied_prefix() {
+    use polylogue_model::read::{CompositionPart, EntryKind};
+    use polylogue_testkit::{Morrow, MorrowSet, session};
+    let archive = Morrow::build(MorrowSet::Main);
+    let pool = archive.reads();
+    let reader = pool.reader().unwrap();
+    let id = session(4);
+    let mut expected = Vec::new();
+    let selection = reader.select_messages(&id, true).unwrap();
+    selection
+        .visit(Default::default(), |message| {
+            expected.push(message.id.clone());
+            std::ops::ControlFlow::Continue(())
+        })
+        .unwrap();
+    let (mut parts, parents, unstored) = reader.parent_parts(&id).unwrap();
+    assert!(parents.issues.is_empty());
+    assert!(!unstored);
+    parts.push(CompositionPart {
+        session: id.clone(),
+        start: 0,
+        end: reader.item_state(&id).unwrap().unwrap().entries as usize,
+        inherited: false,
+        inherited_branch: None,
+        joined_by: None,
+    });
+    let mut actual = Vec::new();
+    for part in parts {
+        let items = reader.item_index(&part.session).unwrap().unwrap();
+        for entry in &items.entries[part.start..part.end] {
+            if entry.kind == EntryKind::Header {
+                actual.push(entry.key.message().unwrap().clone());
+            }
+        }
+    }
+    assert_eq!(actual, expected);
+    assert_eq!(actual.len(), 29);
+}

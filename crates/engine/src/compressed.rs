@@ -133,11 +133,8 @@ pub(crate) enum RolloutStep {
     Capture(Box<RolloutCapture>),
 }
 
-/// The writer's answer to a stored group.
-type GroupReply = Receiver<Vec<polylogue_store::Result<polylogue_store::writer::Committed>>>;
-
 struct RolloutReply {
-    receiver: GroupReply,
+    receiver: Receiver<polylogue_store::archive::writer::Admission>,
     queued_at: std::time::Instant,
 }
 
@@ -196,7 +193,7 @@ impl CapturedRollout {
                 return;
             }
         };
-        for outcome in outcomes {
+        for outcome in outcomes.outcome {
             if let Err(error) = outcome {
                 self.outcome = Err(error.into());
                 return;
@@ -256,7 +253,7 @@ impl RolloutCapture {
 
     fn store(
         &self,
-        serving: &crate::pool::Context,
+        worker: &crate::pool::Context,
         frozen: Option<&read::FrozenFile>,
         work: &mut crate::CaptureTimes,
     ) -> Result<Option<(RolloutCaptureState, RolloutReply)>, EngineError> {
@@ -268,7 +265,7 @@ impl RolloutCapture {
         let mut observation = self.observation.clone();
         let origin = read_as(found_origin);
         let compressed = found_origin.compressed_form_of.is_some();
-        let (archive, blobs) = (&serving.archive, &serving.blobs);
+        let (archive, blobs) = (&worker.archive, &worker.blobs);
         let (mut source, observed) = match frozen {
             Some(frozen) => {
                 let source = frozen.open()?;
@@ -334,7 +331,7 @@ impl RolloutCapture {
                 read::Prefix::Shorter(_) | read::Prefix::Different => {
                     // An exact historical revision takes precedence over a
                     // prefix ending between revisions.
-                    let reads = serving.writer().read_pool(1, serving.read_memory)?;
+                    let reads = ReadPool::with_budget(archive, 1, worker.read_memory)?;
                     historical =
                         matching_revision(&reads.reader()?, blobs, id, &source, compressed)?;
                     if historical.is_none()
@@ -393,7 +390,7 @@ impl RolloutCapture {
             let carry = prefix.reader_from(Arc::clone(blobs), record_start)?;
             let new = prepared.as_ref().expect("new bytes").reader()?;
             references.collect_from(
-                serving,
+                worker,
                 id,
                 Some(&prefix),
                 record_start,
@@ -401,7 +398,6 @@ impl RolloutCapture {
                 &mut collected,
             )?;
         }
-        let mut group = Vec::new();
         if let Some((container, container_length)) = original {
             observation.container = Some(polylogue_store::InContainer {
                 container,
@@ -459,7 +455,7 @@ impl RolloutCapture {
         } else {
             polylogue_store::source_read::RawStreamRole::ProviderBytes
         };
-        group.push(Capture::rollout_batch(
+        let item = Capture::rollout_batch(
             change,
             observation,
             prepared,
@@ -473,14 +469,15 @@ impl RolloutCapture {
                     end: length,
                 },
             ),
-        ));
+        );
+        let item = match previous {
+            Some(head) => item.with_expected_head(head.revision, head.chain, head.stored),
+            None => item.expect_missing(),
+        };
         let queued_at = std::time::Instant::now();
-        // The writer of the index that serves now, taken where the bytes
-        // are handed over: the comparison above can take minutes, and an
-        // index selected meanwhile has another writer.
-        let writer = serving.writer();
+        let writer = &worker.originals;
         polylogue_store::fault::check("capture.writer_taken", &path.to_string_lossy())?;
-        let reply = writer.enqueue_group(group, polylogue_store::writer::Waits::Sender)?;
+        let reply = writer.enqueue_originals(vec![vec![item]], false)?;
         Ok(Some((
             RolloutCaptureState {
                 added,
@@ -529,7 +526,7 @@ impl Capture {
             found_origin: found.origin,
             facts,
             context,
-            observation: self.observation(path, Some(facts)),
+            observation: self.config.observation(path, Some(facts)),
             references: crate::local_files::ReferenceCapture::of(origin, &self.config),
         })))
     }
@@ -607,7 +604,6 @@ impl Capture {
     ) -> PreparedBatch {
         let input = file_state.stream().input.clone();
         let length = file_state.window().end;
-        let body_only = matches!(change, Change::Unchanged | Change::Observed { .. });
         let source_read = bytes.as_ref().map(|bytes| {
             context.finish_observed(
                 polylogue_store::source_read::RawRange {
@@ -620,19 +616,8 @@ impl Capture {
         });
         let mut batch = crate::capture::batch(input, change, length);
         batch.observation = Some(observation);
-        let blob = bytes
-            .as_ref()
-            .map(|bytes| polylogue_store::NewBlob::whole(bytes.hash(), bytes.len()));
-        if body_only {
-            batch.blobs = blob.into_iter().collect();
-        } else {
-            batch.new_blob = blob;
-        }
         batch.capture_read = source_read;
-        PreparedBatch {
-            batch,
-            files: bytes.into_iter().collect(),
-        }
+        PreparedBatch::new(batch, bytes.into_iter().collect())
     }
 }
 #[cfg(test)]

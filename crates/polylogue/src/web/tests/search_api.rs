@@ -110,7 +110,7 @@ fn search_writes_are_available_through_the_command_table() {
         assert_eq!(rows[0]["id"], "claude-code:s1", "{selection}");
     }
     let kept = crate::mcp::tests::structured_call_as(
-        &polylogue_store::Archive::at(&r.web.daemon.archive.root),
+        &polylogue_store::paths::HomePaths::of(&r.web.daemon.archive.root),
         "rows",
         json!({"selection":"sessions where parser","steps":[{"verb":"save"}]})
             .as_object()
@@ -159,7 +159,7 @@ fn filtered_semantic_and_mixed_results_keep_lower_ranked_matches() {
             .unwrap()
             .clone();
         let mcp = crate::mcp::tests::structured_call_as(
-            &polylogue_store::Archive::at(&r.web.daemon.archive.root),
+            &polylogue_store::paths::HomePaths::of(&r.web.daemon.archive.root),
             "rows",
             args,
             "web-semantic-parity",
@@ -245,7 +245,7 @@ fn filtered_search_has_the_same_rows_on_every_surface() {
                     .unwrap()
                     .clone();
                 let mcp = crate::mcp::tests::structured_call_as(
-                    &polylogue_store::Archive::at(&r.web.daemon.archive.root),
+                    &polylogue_store::paths::HomePaths::of(&r.web.daemon.archive.root),
                     "rows",
                     args,
                     "web-search-parity",

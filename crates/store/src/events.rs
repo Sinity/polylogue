@@ -4,10 +4,10 @@ use crate::{Reader, Result, StoreError};
 use polylogue_model::bundle::{ImportedEventIdentity, InputEventRecord, StatedSource};
 use polylogue_model::{Event, SessionId};
 
-/// The columns [`session_event`] reads from `event e LEFT JOIN session s ON
-/// s.pk=e.session_pk`.
+/// The columns [`session_event`] reads from the shown event (`e`), its
+/// selected statement (`p`) and its displayed session (`s`).
 pub(crate) const SESSION_EVENT_COLUMNS: &str =
-    "e.content_group,e.content_start,e.content_length,e.data_length,s.id,e.after_message_id";
+    "p.content_group,p.content_start,p.content_length,p.data_length,s.id,e.after_message_id";
 
 /// A shown event from the [`SESSION_EVENT_COLUMNS`] of `row` starting at `at`.
 pub(crate) fn session_event(
@@ -44,6 +44,7 @@ pub(crate) fn decode_event(
 
 struct StoredEvent {
     pk: i64,
+    statement_pk: i64,
     event: Event,
     input: String,
     chain: i64,
@@ -61,7 +62,8 @@ impl Reader<'_> {
         let mut reader = crate::content::Reader::default();
         let mut statement = conn.prepare_cached(&format!(
             "SELECT {SESSION_EVENT_COLUMNS}
-             FROM event e INDEXED BY event_kind LEFT JOIN session s ON s.pk=e.session_pk
+             FROM event e INDEXED BY event_kind JOIN event_parse p ON p.pk=e.statement_pk
+             LEFT JOIN session s ON s.pk=e.session_pk
              WHERE e.kind=?1 ORDER BY e.at DESC"
         ))?;
         let mut rows = statement.query([kind])?;
@@ -79,23 +81,26 @@ impl Reader<'_> {
         let mut reader = crate::content::Reader::default();
         let stored: Option<StoredEvent> = conn
             .prepare_cached(&format!(
-                "SELECT e.pk,i.id,e.source_chain,e.source_start+e.source_length,{SESSION_EVENT_COLUMNS}
-                 FROM event e JOIN input_key i ON i.pk=e.input_pk LEFT JOIN session s ON s.pk=e.session_pk
+                "SELECT e.pk,e.statement_pk,i.id,p.chain,p.source_start+p.source_length,{SESSION_EVENT_COLUMNS}
+                 FROM event e JOIN event_parse p ON p.pk=e.statement_pk
+                 JOIN input_key i ON i.pk=p.input_pk LEFT JOIN session s ON s.pk=e.session_pk
                  WHERE e.pk IN (SELECT value FROM json_each(?1))"
             ))?
             .query_and_then([crate::row_keys::read_rows(conn, crate::row_keys::Keyed::Event, id)?], |r| {
                 Ok::<_, StoreError>(StoredEvent {
                     pk: r.get(0)?,
-                    input: r.get(1)?,
-                    chain: r.get(2)?,
-                    end: r.get(3)?,
-                    event: session_event(conn, &mut reader, r, 4)?,
+                    statement_pk: r.get(1)?,
+                    input: r.get(2)?,
+                    chain: r.get(3)?,
+                    end: r.get(4)?,
+                    event: session_event(conn, &mut reader, r, 5)?,
                 })
             })?
             .next()
             .transpose()?;
         let Some(StoredEvent {
             pk,
+            statement_pk,
             mut event,
             input,
             chain,
@@ -118,7 +123,12 @@ impl Reader<'_> {
             .transpose()
             .map_err(|_| StoreError::stored(5, "negative event source coordinate"))?;
         let parses = crate::writer::session_rows::event_parses(self.conn()?, pk)?;
-        let selected = parses.iter().find(|r| r.input == input && r.chain == chain);
+        let selected = parses
+            .iter()
+            .find(|r| r.pk == statement_pk)
+            .ok_or_else(|| {
+                StoreError::stored(6, "selected event statement is absent from its evidence")
+            })?;
         // The commit of the extents under the event's byte range.
         let commit = match through {
             Some(through) => {
@@ -130,7 +140,7 @@ impl Reader<'_> {
         let mut sources = Vec::new();
         let mut matching: Vec<_> = parses
             .iter()
-            .filter(|r| selected.is_some_and(|s| s.hash == r.hash && s.fields == r.fields))
+            .filter(|r| selected.hash == r.hash && selected.fields == r.fields)
             .collect();
         matching.sort_by(|a, b| (&a.input, a.chain).cmp(&(&b.input, b.chain)));
         for r in matching {

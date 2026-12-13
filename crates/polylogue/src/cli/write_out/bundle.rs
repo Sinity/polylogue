@@ -30,8 +30,7 @@ pub struct Bundle {
     /// The reading's header as the stream opened it, without the snapshot
     /// and options, which the manifest records.
     header: ReadHeader,
-    snapshot: ReadSnapshot,
-    options: ReadOptions,
+    manifest: Option<Manifest>,
     format: Format,
     with_blobs: bool,
     items: Option<ExportItems>,
@@ -63,22 +62,20 @@ impl Bundle {
             })?
             .keep();
         let opening = header.snapshot.take().zip(header.options.take());
-        let build = || -> std::result::Result<(ExportItems, ReadSnapshot, ReadOptions), String> {
+        let build = || -> std::result::Result<(ExportItems, Manifest), String> {
             let (snapshot, options) =
                 opening.ok_or("the read stream's header has no snapshot or options")?;
-            options.validate().map_err(|e| e.to_string())?;
-            Manifest::from_snapshot(
-                (*snapshot).clone(),
+            let manifest = Manifest::from_snapshot(
+                *snapshot,
                 Counts::default(),
                 Flags {
                     format,
                     with_blobs,
-                    read: (*options).clone(),
+                    read: *options,
                 },
                 None,
-            )
-            .validate()
-            .map_err(|e| e.to_string())?;
+            );
+            manifest.validate().map_err(string)?;
             check_destination(destination)?;
             let internal = staging.join("_staging");
             fs::create_dir(&internal).map_err(string)?;
@@ -86,9 +83,9 @@ impl Bundle {
             serde_json::to_writer(&mut opened, &header).map_err(string)?;
             opened.sync_all().map_err(string)?;
             let items = ExportItems::in_directory(&internal).map_err(|e| e.to_string())?;
-            Ok((items, *snapshot, *options))
+            Ok((items, manifest))
         };
-        let (items, snapshot, options) = build().map_err(|message| Error {
+        let (items, manifest) = build().map_err(|message| Error {
             message,
             staging: staging.clone(),
         })?;
@@ -96,8 +93,7 @@ impl Bundle {
             destination: destination.to_owned(),
             staging,
             header,
-            snapshot,
-            options,
+            manifest: Some(manifest),
             format,
             with_blobs,
             items: Some(items),
@@ -138,10 +134,9 @@ impl Bundle {
             }
         };
         record.validate().map_err(|e| self.error(e))?;
-        if matches!(record, Record::Manifest(_)) {
-            return Err(self.error("manifest inside record stream"));
-        }
-        increment(&mut self.received, &record);
+        self.received
+            .count_output(&record)
+            .map_err(|error| self.error(error))?;
         let reference = record.reference().expect("non-manifest").to_owned();
         let previous = self
             .items
@@ -161,7 +156,9 @@ impl Bundle {
             };
             match (&mut record, &*previous) {
                 (Record::Message(new), Record::Message(old))
-                    if new.commit == old.commit && new.order == old.order =>
+                    if new.commit == old.commit
+                        && new.owner == old.owner
+                        && new.order == old.order =>
                 {
                     let merged = old
                         .block_selection()
@@ -317,16 +314,8 @@ impl Bundle {
     fn write_members(&mut self, footer: &ReadFooter) -> std::result::Result<Counts, String> {
         let mut inventory = File::create(self.staging.join("members.jsonl")).map_err(string)?;
         let counts = self.write_blob_members(&mut inventory)?;
-        let mut manifest = Manifest::from_snapshot(
-            self.snapshot.clone(),
-            counts,
-            Flags {
-                format: self.format,
-                with_blobs: self.with_blobs,
-                read: self.options.clone(),
-            },
-            None,
-        );
+        let mut manifest = self.manifest.take().expect("open bundle");
+        manifest.counts = counts;
         manifest.coverage = footer.coverage.clone();
         if matches!(self.format, Format::Markdown | Format::Html) {
             self.write_records_member(&mut inventory)?;
@@ -348,7 +337,7 @@ impl Bundle {
             .map_err(string)?;
         while let Some(item) = self.next()? {
             if let Some(record) = item.record() {
-                increment(&mut counts, record);
+                counts.count_output(record).map_err(string)?;
             }
             if let Some(Record::Blob(blob)) = item.record() {
                 if !self.with_blobs {
@@ -686,7 +675,7 @@ fn line(file: &mut File, value: &impl serde::Serialize) -> std::result::Result<(
 fn order_key(record: &Record) -> Vec<u8> {
     let mut key = record.commit().unwrap_or(u64::MAX).to_be_bytes().to_vec();
     if let Record::Message(message) = record {
-        key.extend_from_slice(message.message.session.to_string().as_bytes());
+        key.extend_from_slice(message.owner.to_string().as_bytes());
         key.push(0);
         key.extend_from_slice(&message.order.to_be_bytes());
     }
@@ -696,7 +685,7 @@ fn order_key(record: &Record) -> Vec<u8> {
 fn session_id(record: &Record) -> Option<&SessionId> {
     match record {
         Record::Session(r) => Some(&r.session.id),
-        Record::Message(r) => Some(&r.message.session),
+        Record::Message(r) => Some(&r.owner),
         Record::Event(r) => r.event.session.as_ref(),
         Record::Link(r) => Some(&r.link.child),
         _ => None,
@@ -750,22 +739,6 @@ fn session_path(id: &SessionId) -> String {
     };
     format!("{origin}/{name}")
 }
-fn increment(counts: &mut Counts, record: &Record) {
-    match record {
-        Record::Manifest(_) => {}
-        Record::Session(_) => counts.sessions += 1,
-        Record::Message(_) => counts.messages += 1,
-        Record::Document(_) => counts.documents += 1,
-        Record::Event(_) => counts.events += 1,
-        Record::Link(_) => counts.links += 1,
-        Record::Authored(_) => counts.authored += 1,
-        Record::Annotation(_) => counts.annotations += 1,
-        Record::Alternate(_) => counts.alternates += 1,
-        Record::AlternatePart(_) => counts.alternate_parts += 1,
-        Record::TextFragment(_) => counts.text_fragments += 1,
-        Record::Blob(_) => counts.blobs += 1,
-    }
-}
 fn describe(root: &Path, path: &str) -> std::result::Result<FileDescriptor, String> {
     let mut file = File::open(root.join(path)).map_err(string)?;
     let mut hash = blake3::Hasher::new();
@@ -808,15 +781,9 @@ fn check_destination(path: &Path) -> std::result::Result<(), String> {
             let file = File::open(path.join("manifest.json"))
                 .or_else(|_| File::open(path.join("records.jsonl")))
                 .map_err(|_| "destination is not a current bundle directory".to_owned())?;
-            let record: Record = serde_json::Deserializer::from_reader(file)
-                .into_iter()
-                .next()
-                .ok_or("empty bundle")?
-                .map_err(string)?;
-            let Record::Manifest(manifest) = record else {
-                return Err("destination has no manifest".into());
-            };
-            manifest.validate().map_err(string)
+            polylogue_sources::polylogue_bundle::manifest(file)
+                .ok_or_else(|| "destination has no manifest".to_owned())?
+                .map(|_| ())
         }
     }
 }

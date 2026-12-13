@@ -94,6 +94,12 @@ fn html_elements<'a>(html: &'a str, opening: &str, closing: &str) -> Vec<&'a str
         .collect()
 }
 
+fn linked_request(url: &str) -> RunnableRequest {
+    assert!(url.starts_with("/rows?"), "{url}");
+    let Query(pairs) = Query::<Vec<(String, String)>>::try_from_uri(&url.parse().unwrap()).unwrap();
+    api::get_request(line_row(), &pairs).unwrap()
+}
+
 fn session_hrefs(html: &str) -> Vec<&str> {
     html.split("href=\"")
         .skip(1)
@@ -141,28 +147,50 @@ fn assert_reader_navigation(html: &str, page: &polylogue_model::read::ReadPage) 
 
 fn assert_copy_command(html: &str, command: &str) {
     assert!(html.contains("data-copy-forms="), "{html}");
-    assert!(
-        html.contains(&format!(
-            "<code id=\"page-command\">{}</code>",
-            polylogue_render::html::escape(command)
-        )),
-        "{html}"
+    let actual = code_contents(html, "page-command");
+    let (_, rest) = actual
+        .split_once(" --request-id ")
+        .expect("copy includes the request ID");
+    let (id, _) = rest.split_once(' ').expect("copy has a selection");
+    uuid::Uuid::parse_str(id).expect("generated request ID is a UUID");
+    let (options, selection) = command
+        .split_once(" -- ")
+        .expect("expected command has a selection");
+    assert_eq!(
+        actual,
+        format!("{options} --request-id {id} -- {selection}")
     );
+    if html.contains("<code id=\"page-tool-call\">") {
+        let call = code_contents(html, "page-tool-call");
+        let (_, arguments) = call.split_once(' ').expect("tool and arguments");
+        let arguments: Value = serde_json::from_str(arguments).unwrap();
+        assert_eq!(
+            arguments["request_id"], id,
+            "both copy forms identify the same request"
+        );
+    }
 }
 
-fn assert_read_command(html: &str, selection: &str) {
-    let command = html
-        .split_once("<code id=\"page-command\">")
-        .expect("page command")
+fn code_contents(html: &str, id: &str) -> String {
+    let text = html
+        .split_once(&format!("<code id=\"{id}\">"))
+        .expect("code block")
         .1
         .split_once("</code>")
         .unwrap()
-        .0
-        .replace("&quot;", "\"")
+        .0;
+    unescape(text)
+}
+
+fn unescape(text: &str) -> String {
+    text.replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
-        .replace("&amp;", "&");
+        .replace("&amp;", "&")
+}
+
+fn command_request(command: &str) -> RunnableRequest {
     let shell = std::process::Command::new("sh")
         .args(["-c", &format!("printf '%s\\0' {command}")])
         .output()
@@ -177,7 +205,11 @@ fn assert_read_command(html: &str, selection: &str) {
         .collect::<Vec<_>>();
     assert_eq!(words[0], "polylogue");
     let parsed = crate::cli::line::parse(&words[1..], false).unwrap();
-    let request = crate::cli::run_line::request(&parsed).unwrap();
+    crate::cli::run_line::request(&parsed).unwrap()
+}
+
+fn assert_read_command(html: &str, selection: &str) {
+    let request = command_request(&code_contents(html, "page-command"));
     assert_eq!(request.operation, "rows");
     let rows: crate::protocol::line::Rows = serde_json::from_value(request.arguments).unwrap();
     assert_eq!(
@@ -519,19 +551,36 @@ fn search_renders_the_cli_answer_with_session_links() {
         // repeats the request; the reasons for the rows are one link away.
         // It adds the message count to the unit's own columns.
         assert_copy_command(&page, "polylogue --fields '+messages' -- parser");
-        assert!(
-            page.contains("<a href=\"/search?q=parser&amp;why=true&amp;fields=%2Bmessages\">Explain these rows</a>"),
-            "{page}"
+        let href = page
+            .split_once("\">Explain these rows</a>")
+            .unwrap()
+            .0
+            .rsplit_once("href=\"")
+            .unwrap()
+            .1
+            .replace("&amp;", "&");
+        let why = linked_request(&href);
+        assert_eq!(
+            why.arguments,
+            serde_json::json!({"selection":"parser", "why":true,"fields":["+messages"]})
         );
-        let req = authed(get(
-            "/search?q=parser&why=true&fields=%2Bmessages",
-        ))
-        .body(Body::empty())
-        .unwrap();
-        let (_, _, explained) = send(&r, req).await;
-        assert_copy_command(
-            &explained,
-            "polylogue --fields '+messages' --why -- parser",
+        let req = authed(get(&href)).body(Body::empty()).unwrap();
+        let (status, _, explained) = send(&r, req).await;
+        assert_eq!(status, StatusCode::OK, "{explained}");
+        assert_eq!(
+            command_request(&code_contents(&explained, "page-command")),
+            why
+        );
+        let tool = code_contents(&explained, "page-tool-call");
+        let (tool, arguments) = tool.split_once(' ').unwrap();
+        let arguments: Value = serde_json::from_str(arguments).unwrap();
+        assert_eq!(arguments["request_id"], why.request_id);
+        assert_eq!(
+            crate::commands::declarations()
+                .parse_mcp_call(tool, arguments)
+                .unwrap()
+                .arguments,
+            why.arguments
         );
         assert!(!explained.contains("Explain these rows"), "{explained}");
         // A query error shows its message with the failure status.
@@ -867,9 +916,32 @@ fn day_page_equals_month_day_query() {
         assert_eq!(status, StatusCode::OK, "{html}");
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
         let link = format!("/s/{}", web_shell::encode_url_component(&id));
-        let queries = crate::web::pages::day_queries(date.parse().unwrap());
-        for query in [&queries[0], &queries[3]] {
-            let listed = rows(query.clone());
+        assert_eq!(date, "2026-03-01");
+        let queries = [
+            "sessions where since:2026-03-01 until:2026-03-01",
+            "sessions where since:2026-03-01 until:2026-03-01 | measure usage",
+            "messages where since:2026-03-01 until:2026-03-31 active:* | group by day(at) | count",
+            "sessions where month_day:03-01",
+        ];
+        let commands = html_elements(&html, r#"<p class="meta"><code>"#, "</p>");
+        assert_eq!(commands.len(), queries.len(), "{html}");
+        for (element, query) in commands.iter().zip(queries) {
+            let command = element
+                .split_once("<code>")
+                .unwrap()
+                .1
+                .split_once("</code>")
+                .unwrap()
+                .0;
+            let command = unescape(command);
+            let request = command_request(&command);
+            uuid::Uuid::parse_str(&request.request_id).unwrap();
+            assert!(command.contains(&format!("--request-id {}", request.request_id)));
+            assert_eq!(request.operation, "rows");
+            assert_eq!(request.arguments, serde_json::json!({"selection": query}));
+        }
+        for query in [queries[0], queries[3]] {
+            let listed = rows(query.into());
             assert!(
                 listed["rows"]
                     .as_array()
@@ -878,16 +950,9 @@ fn day_page_equals_month_day_query() {
                     .any(|row| row["id"] == id.as_str()),
                 "{query}: {listed}"
             );
-            assert!(
-                html.contains(&polylogue_render::html::escape(&format!(
-                    "polylogue -- {}",
-                    polylogue_render::shell_quote(query)
-                ))),
-                "{html}"
-            );
         }
         assert!(html.matches(&link).count() >= 2, "{html}");
-        let usage = rows(queries[1].clone());
+        let usage = rows(queries[1].into());
         assert!(
             html.contains(&polylogue_render::html::escape(
                 &polylogue_render::measures::usage(&usage["data"])
@@ -1216,69 +1281,11 @@ async fn read_items(
     target: &str,
     extra: &[(&str, &str)],
 ) -> Vec<polylogue_model::read::ReadItem> {
-    use polylogue_model::{
-        BlobHash,
-        read::{ItemKind, ReadItem, SelectionLocator},
-    };
-    let mut partial =
-        std::collections::BTreeMap::<(SelectionLocator, u64, BlobHash), (String, u64)>::new();
-    let mut values = Vec::new();
+    let mut items = polylogue_testkit::read::Items::default();
     let mut calls = std::collections::BTreeSet::new();
     let mut page = read_page(r, target, extra).await;
     loop {
-        for item in &page.document.items {
-            if let ItemKind::Fragment {
-                text,
-                position,
-                until,
-                total,
-            } = &item.kind
-            {
-                let key = (position.selection, position.item, position.item_hash);
-                let (encoded, characters) = partial.entry(key).or_default();
-                assert_eq!(
-                    position.character, *characters,
-                    "fragment gap or duplicate prefix"
-                );
-                assert!(*until > *characters && *until <= *total);
-                assert_eq!(*until - *characters, text.chars().count() as u64);
-                encoded.push_str(text);
-                *characters = *until;
-                if until == total {
-                    let (encoded, _) = partial.remove(&key).unwrap();
-                    assert_eq!(BlobHash::of(encoded.as_bytes()), position.item_hash);
-                    let item: ReadItem = serde_json::from_str(&encoded).unwrap();
-                    assert!(!matches!(item.kind, ItemKind::Fragment { .. }));
-                    assert!(!values.contains(&item), "duplicate reconstructed item");
-                    values.push(item);
-                }
-            } else if let ItemKind::TextPiece {
-                text,
-                position,
-                until,
-                total,
-                ..
-            } = &item.kind
-            {
-                // A text cut at a page bound: the item is its source with
-                // the joined text.
-                let key = (position.selection, position.item, position.item_hash);
-                let (joined, characters) = partial.entry(key).or_default();
-                assert_eq!(position.character, *characters, "text piece gap");
-                joined.push_str(text);
-                *characters = *until;
-                if until == total {
-                    let (joined, _) = partial.remove(&key).unwrap();
-                    values.push(ReadItem {
-                        source: item.source.clone(),
-                        kind: ItemKind::Text { text: joined },
-                    });
-                }
-            } else {
-                assert!(!values.contains(item), "duplicate item");
-                values.push(item.clone());
-            }
-        }
+        items.extend(&page.document.items);
         let Some(next) = page.document.footer.next.as_ref() else {
             break;
         };
@@ -1290,16 +1297,9 @@ async fn read_items(
             !page.document.items.is_empty(),
             "continuation without item progress"
         );
-        eprintln!(
-            "typed web continuation: items={}, shown={}, next_page={}",
-            values.len(),
-            page.document.footer.shown,
-            calls.len()
-        );
         page = follow_read(r, next).await;
     }
-    assert!(partial.is_empty(), "delivery ended within an encoded item");
-    values
+    items.finish()
 }
 
 mod failure_pages;

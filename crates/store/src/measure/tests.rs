@@ -74,6 +74,89 @@ fn model_message(session: &str, id: &str, model: &str, at: i64, u: &Usage) -> Me
     message
 }
 
+#[test]
+fn simultaneous_archive_owners_apply_distinct_prices_and_reopen_recomputes_only_estimates() {
+    use polylogue_model::Catalog;
+    use std::sync::Arc;
+
+    let root = tempfile::tempdir().unwrap();
+    let left_root = root.path().join("left");
+    let right_root = root.path().join("right");
+    let catalog = |input, output| {
+        let overrides =
+            serde_json::from_value(json!({"synthetic-price": {"input": input, "output": output}}))
+                .unwrap();
+        Arc::new(Catalog::builtin().with_overrides(overrides))
+    };
+    let first = catalog(1, 2);
+    let second = catalog(3, 6);
+    assert_ne!(first.hash(), second.hash());
+    let mut left = WriterArchive::priced_at(&left_root, Arc::clone(&first));
+    let mut right = WriterArchive::priced_at(&right_root, Arc::clone(&second));
+    let mut response = model_message(
+        "claude-code:a",
+        "claude-code:answer",
+        "synthetic-price",
+        T0,
+        &tokens(10, 0, None, 2),
+    );
+    response.reported_cost_usd = serde_json::Number::from_f64(0.01);
+
+    left.write("a", vec![response.clone()]);
+    right.write("a", vec![response]);
+    let costs = |archive: &WriterArchive| {
+        archive.rows("SELECT cost_nusd, provider_cost_nusd AS reported_cost_nusd FROM message")
+    };
+    let assert_usage = |archive: &WriterArchive, expected| {
+        let readers = archive.reads().unwrap();
+        let reader = readers.reader().unwrap();
+        let measured = usage(&reader, &Selection::default()).unwrap();
+        assert_eq!(measured.api_cost.known.unwrap().nusd(), expected);
+    };
+    assert_eq!(left.archive.price_hash(), first.hash());
+    assert_eq!(right.archive.price_hash(), second.hash());
+    assert_eq!(
+        costs(&left),
+        [json!({"cost_nusd":14_000,"reported_cost_nusd":10_000_000})]
+    );
+    assert_eq!(
+        costs(&right),
+        [json!({"cost_nusd":42_000,"reported_cost_nusd":10_000_000})]
+    );
+    assert_usage(&left, 14_000);
+    assert_usage(&right, 42_000);
+
+    drop(left);
+    {
+        let (reopened, _lock, _) =
+            crate::Archive::open_with_prepared_index(&left_root, None, Arc::clone(&second), |_| {})
+                .unwrap();
+        let readers = crate::ReadPool::open(&reopened).unwrap();
+        let reader = readers.reader().unwrap();
+        assert_eq!(
+            reader.query("SELECT pl_summary_current(name,version) AS current FROM summary_state WHERE name='cost'", &[]).unwrap(),
+            [json!({"current":0})]
+        );
+    }
+    let left = WriterArchive::priced_at(&left_root, Arc::clone(&second));
+    assert_eq!(left.archive.price_hash(), second.hash());
+    left.writer.summarize().unwrap();
+    assert_eq!(costs(&left), costs(&right));
+    assert_usage(&left, 42_000);
+    assert_usage(&right, 42_000);
+    let settled = "SELECT version, pl_summary_current(name,version) AS current FROM summary_state WHERE name='cost'";
+    let left_version = left.rows(settled);
+    assert_eq!(left_version, right.rows(settled));
+    assert_eq!(left_version.len(), 1);
+    assert_eq!(left_version[0]["current"], 1);
+    assert!(
+        left_version[0]["version"]
+            .as_str()
+            .unwrap()
+            .contains(&second.hash())
+    );
+}
+
 /// As [`model_message`], with the quota state the tool reported with it.
 fn quota_message(
     session: &str,
@@ -100,11 +183,8 @@ fn in_dir(id: &str, cwd: &str) -> Session {
 }
 
 /// The selection of one stored session.
-fn only(w: &WriterArchive, id: &str) -> Selection {
-    Selection {
-        sessions: Some(vec![w.session_pk(id)]),
-        ..Selection::default()
-    }
+fn only(w: &WriterArchive, id: &str) -> Selection<'static> {
+    Selection::one(w.session_pk(id))
 }
 
 /// Each response's usage counts once; archive totals equal the sum
@@ -1008,3 +1088,66 @@ fn current_windows_hold_the_newest_reading_of_each_limit() {
 }
 
 mod reports;
+
+#[test]
+fn measured_order_seeks_the_requested_ordinal_and_releases_failed_scopes() {
+    use super::{Access, Grain, Page, Paging};
+    use rusqlite::StatementStatus;
+    let mut archive = WriterArchive::new();
+    for n in 0..6 {
+        let id = format!("codex:scope-{n}");
+        archive.write_session(
+            crate::fixture::query_archives::session(&id),
+            vec![message_in(
+                &id,
+                &format!("{id}-msg"),
+                Role::User,
+                0,
+                vec![Block::Text {
+                    text: "example".into(),
+                }],
+            )],
+        );
+    }
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let opts = crate::fixture::options::query_options("2026-10-07T10:00:00Z", "UTC", 0, &["codex"]);
+    let prepared = reader
+        .prepare_query_selection("sessions | sort by id desc | measure time", &opts)
+        .unwrap();
+    let attempt = |abort: bool| {
+        reader.with_selection(&prepared, None, |program| {
+            reader.with_measure(
+                program,
+                Grain::Sessions,
+                Access::Page(Paging::Sessions),
+                Page {
+                    offset: 4,
+                    size: Some(1),
+                    after: Some(&[json!(4)]),
+                },
+                |scope| {
+                    if abort {
+                        return Err(crate::StoreError::ReadDeadlineExceeded);
+                    }
+                    let (page, params) = scope.session_page()?;
+                    let mut statement = reader.conn()?.prepare(&format!("SELECT s.id {page}"))?;
+                    let rows = statement
+                        .query_map(rusqlite::params_from_iter(params), |r| {
+                            r.get::<_, String>(0)
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    assert_eq!(rows, ["codex:scope-1"]);
+                    assert_eq!(statement.get_status(StatementStatus::FullscanStep), 0);
+                    Ok(scope.page_end())
+                },
+            )
+        })
+    };
+    assert!(matches!(
+        attempt(true),
+        Err(crate::StoreError::ReadDeadlineExceeded)
+    ));
+    assert_eq!(attempt(false).unwrap(), (5, 6));
+    assert_eq!(attempt(false).unwrap(), (5, 6));
+}

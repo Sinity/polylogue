@@ -38,7 +38,7 @@ pub(crate) fn send(
 ) -> Result<Answer<ChatAnswer>, Failure> {
     let request = send_request(session, text)?;
     let attach: Vec<PathBuf> = attach.iter().map(PathBuf::from).collect();
-    queue(call, request, &attach, true)
+    queue(call, request, &attach)
 }
 
 pub(crate) fn preview_send(
@@ -83,7 +83,6 @@ pub(crate) fn start(
             "--role and --cwd start harness sessions; a web conversation takes --model, --effort, --project, --attach and --submit",
         ));
     }
-    let held = a.submit && call.invocation.authorship.author != Author::Operator;
     queue(
         call,
         ChatRequest {
@@ -96,7 +95,6 @@ pub(crate) fn start(
             submit: a.submit,
         },
         &a.attach,
-        held,
     )
 }
 
@@ -106,12 +104,16 @@ fn queue(
     call: &Call<'_>,
     request: ChatRequest,
     attach: &[PathBuf],
-    held: bool,
 ) -> Result<Answer<ChatAnswer>, Failure> {
     let files = check_queue(call, &request, attach)?;
     let stored = chat::store_files(call.daemon, &files)?;
     Ok(
-        match actions::new_action(call.request_id, &request, stored, held) {
+        match actions::new_action(
+            call.request_id,
+            &request,
+            stored,
+            &call.invocation.authorship.author,
+        ) {
             Ok(new) => chat::chat_then_view(
                 call.daemon,
                 call.invocation,
@@ -226,7 +228,9 @@ fn check_answer(call: &Call<'_>, value: &str) -> Result<bool, Failure> {
             )));
         }
     };
-    if call.caller.channel() == polylogue_model::authorship::Channel::Mcp {
+    if call.caller.channel() == polylogue_model::authorship::Channel::Mcp
+        || call.invocation.authorship.author != Author::Operator
+    {
         return Err(Failure::refused(
             "a held web chat turn is the operator's to answer: approve it in the browser or terminal",
         ));
@@ -263,6 +267,6 @@ pub(crate) fn answer_action(
             by: call.invocation.authorship.author.to_string(),
             detail: reason,
         },
-        None,
+        Some(call.request_id),
     ))
 }

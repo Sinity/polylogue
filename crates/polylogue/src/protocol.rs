@@ -240,9 +240,6 @@ pub mod setting {
         Current(Box<polylogue_model::settings::Details>),
         Outcome(polylogue_model::user::UserOutcome),
     }
-
-    #[cfg(test)]
-    mod tests;
 }
 
 pub(crate) mod feed;
@@ -448,26 +445,23 @@ pub fn notes<T>(answer: &Answer<T>) -> impl Iterator<Item = &String> {
     )
 }
 
-/// The command line a person runs for `request`, as the declarations spell
-/// it. The command line makes a request ID for each invocation, so an ID
-/// nobody chose (a UUID) is left out; an ID a caller chose names the request
-/// and stays.
+/// An executable next step. Even a generated UUID can identify a retry.
+/// A line with no operands would select the local start screen.
 pub fn person_line(request: &command_surface::RunnableRequest) -> String {
-    let line = crate::commands::declarations()
-        .cli_command(request)
-        .unwrap_or_else(|_| {
-            format!(
-                "polylogue --request {}",
-                polylogue_render::shell_quote(
-                    &serde_json::to_string(request).expect("request serializes")
-                )
-            )
+    let empty_line = request.operation == "rows"
+        && request.arguments["selection"].is_null()
+        && !["references", "steps"].iter().any(|key| {
+            request.arguments[*key]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
         });
-    if uuid::Uuid::try_parse(&request.request_id).is_ok() {
-        line.replacen(&format!(" --request-id {}", request.request_id), "", 1)
-    } else {
-        line
+    if !empty_line && let Ok(line) = crate::commands::declarations().cli_command(request) {
+        return line;
     }
+    format!(
+        "polylogue --request {}",
+        polylogue_render::shell_quote(&serde_json::to_string(request).expect("request serializes"))
+    )
 }
 
 pub fn suggestion_text(failure: &Failure) -> Option<std::borrow::Cow<'_, str>> {

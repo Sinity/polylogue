@@ -329,9 +329,8 @@ fn boundary_scope_is_not_discarded_by_a_later_time_window_with_no_recorded_items
             .unwrap()
     };
     let selection = |id: &str| Selection {
-        sessions: Some(vec![pk(id)]),
         since: Some(T0 + 1),
-        ..Selection::default()
+        ..Selection::one(pk(id))
     };
     let unknown = usage(&reader, &selection("codex:observed")).unwrap();
     assert_eq!(unknown.messages, None);

@@ -9,9 +9,9 @@ fn missing_or_corrupt_empty_frames_never_install_blank_attachment_output() {
             let fixture = TestArchive::with_bytes(zip, b"");
             assert_eq!(fixture.descriptor()["state"], "available");
             let (extent, byte_root) = {
-                let pool = polylogue_store::ReadPool::open(&polylogue_store::Archive::at(
-                    &fixture.archive,
-                ))
+                let pool = polylogue_store::ReadPool::observe(
+                    &polylogue_store::paths::HomePaths::of(&fixture.archive),
+                )
                 .unwrap();
                 let reader = pool.reader().unwrap();
                 let blobs = reader.blob_reader().unwrap();

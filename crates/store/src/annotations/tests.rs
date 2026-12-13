@@ -71,17 +71,6 @@ fn saved_annotations_replay_facts_and_first_commit() {
     original = canonical_fact(&original).unwrap();
     assert_eq!(actual.fact, original);
     assert_eq!(actual.commit_number, 7);
-    let mut changes = Vec::new();
-    visit(&conn, Some(6), |record| {
-        changes.push(record);
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(changes, vec![actual.clone()]);
-    visit(&conn, Some(7), |_| {
-        panic!("already committed fact appeared again")
-    })
-    .unwrap();
     original.value = Some(Json::String("changed".into()));
     assert!(matches!(
         apply(&conn, &[original], 8),
@@ -178,6 +167,79 @@ fn restore_checks_the_kind_of_a_base_that_arrives_after_its_revision() {
         .unwrap()
         .unwrap();
     assert_eq!(current.heads, vec![r("annotation:base@child")]);
+}
+
+#[test]
+fn either_endpoint_can_expose_a_wrong_base_family() {
+    // Only the first unescaped '@' separates root and edition. Neither
+    // extra separators nor a matching suffix can stand in for an edition.
+    let root = "base@family#%40";
+    let id = "edition@part#%23";
+    let target = exact(root, id).to_string();
+    let child = annotation(
+        "merged",
+        "child",
+        AnnotationKind::Note,
+        &[(LinkRole::Revises, &target)],
+    );
+    let other = annotation("elsewhere", id, AnnotationKind::Note, &[]);
+    for child_first in [false, true] {
+        let fixture = crate::fixture::writer::WriterArchive::new();
+        let writer = fixture.writer.archive();
+        let (first, second) = if child_first {
+            (&child, &other)
+        } else {
+            (&other, &child)
+        };
+        writer.restore_annotation(first.clone(), None).unwrap();
+        let refused = writer.restore_annotation(second.clone(), None);
+        assert!(
+            matches!(
+                &refused,
+                Err(StoreError::Refused(polylogue_model::Reason::BadAnnotation { problem }))
+                    if problem.contains("stored in family elsewhere")
+            ),
+            "{refused:?}"
+        );
+        // A refusal binds neither the ID nor its links. Cross-family merges
+        // are fine when the child's reference names the actual family.
+        let corrected = if child_first {
+            writer
+                .restore_annotation(
+                    annotation("another", "part#%23", AnnotationKind::Claim, &[]),
+                    None,
+                )
+                .unwrap();
+            annotation(root, id, AnnotationKind::Note, &[])
+        } else {
+            annotation(
+                "merged",
+                "child",
+                AnnotationKind::Note,
+                &[(LinkRole::Revises, &other.reference().to_string())],
+            )
+        };
+        writer.restore_annotation(corrected, None).unwrap();
+        writer.restore_annotation(first.clone(), None).unwrap();
+    }
+}
+
+#[test]
+fn a_revision_cannot_name_itself_under_a_different_root() {
+    let conn = archive();
+    let fact = annotation(
+        "here",
+        "same",
+        AnnotationKind::Note,
+        &[(LinkRole::Revises, "annotation:elsewhere@same")],
+    );
+    assert!(matches!(
+        apply(&conn, &[fact], 1),
+        Err(StoreError::Refused(
+            polylogue_model::Reason::BadAnnotation { .. }
+        ))
+    ));
+    assert!(get(&conn, "same").unwrap().is_none());
 }
 
 #[test]
@@ -299,8 +361,9 @@ fn withdrawals_cover_alternate_roots_and_restore_together() {
         created_at: Timestamp::from_unix_ms(1).unwrap(),
         commit_number: 90,
     };
-    crate::alternates::apply(
+    apply_revisions(
         &conn,
+        &[],
         &AlternateEffect {
             alternates: vec![alternate],
             alternate_parts: Vec::new(),
@@ -335,7 +398,7 @@ fn withdrawals_cover_alternate_roots_and_restore_together() {
 
 fn states(conn: &Connection, root: &str) -> Vec<(String, bool, bool)> {
     conn.prepare(
-        "SELECT id,state='current',state='withdrawn' FROM authored.annotation_current WHERE root=?1 ORDER BY id",
+        "SELECT id,state='current',state='withdrawn' FROM authored.revision_standing WHERE kind='annotation' AND root=?1 ORDER BY id",
     )
     .unwrap()
     .query_map([root], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
@@ -532,7 +595,7 @@ fn recorded_revisions_keep_their_base_kind_and_family() {
     apply(&conn, &[early], 3).unwrap();
     apply(&conn, &[same], 4).unwrap();
     assert_eq!(
-        current_revisions::stored_heads(&conn, "base").unwrap(),
+        current_revisions::stored_heads(&conn, Entity::Annotation, "base").unwrap(),
         vec![r("annotation:base@next")]
     );
 }
@@ -560,7 +623,9 @@ fn a_revision_has_one_stored_standing_and_an_unknown_one_is_refused() {
     )
     .unwrap();
     let stored: Vec<(String, String)> = conn
-        .prepare("SELECT id,state FROM authored.annotation_current ORDER BY id")
+        .prepare(
+            "SELECT id,state FROM authored.revision_standing WHERE kind='annotation' ORDER BY id",
+        )
         .unwrap()
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
         .unwrap()
@@ -574,12 +639,12 @@ fn a_revision_has_one_stored_standing_and_an_unknown_one_is_refused() {
         ]
     );
     conn.execute(
-        "UPDATE authored.annotation_current SET state='retired' WHERE id='first'",
+        "UPDATE authored.revision_standing SET state='retired' WHERE kind='annotation' AND id='first'",
         [],
     )
     .unwrap();
     let read: rusqlite::Result<Standing> = conn.query_row(
-        "SELECT state FROM authored.annotation_current WHERE id='first'",
+        "SELECT state FROM authored.revision_standing WHERE kind='annotation' AND id='first'",
         [],
         |row| crate::row::Columns::name(row, 0),
     );

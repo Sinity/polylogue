@@ -37,6 +37,12 @@ pub(crate) fn open(path: &Path) -> Option<Parse> {
 
 struct SpaceCapture;
 
+fn activity_at(bytes: &[u8]) -> Option<i64> {
+    let record = serde_json::from_slice::<Json>(bytes).ok()?;
+    let at = source_time(record.get("structured_content")?.get("metadata")?)?;
+    crate::time::parts(Some(at)).0.map(|at| at.unix_ms())
+}
+
 impl ExportParser for SpaceCapture {
     fn scan(
         &mut self,
@@ -45,7 +51,14 @@ impl ExportParser for SpaceCapture {
         sink: &mut dyn ItemSink,
     ) -> Result<ScanStats, ScanError> {
         let (header, stats) = export::scan_nested_unique(reader, &["responses"], |range, raw| {
-            sink.push(range, Vec::new(), None, raw.get().as_bytes())
+            sink.push(
+                range,
+                crate::export::ItemOrder {
+                    newest_at: activity_at(raw.get().as_bytes()),
+                    ..Default::default()
+                },
+                raw.get().as_bytes(),
+            )
         })?;
         if header.str("provider") != Some(ORIGIN)
             || header.get("version").and_then(Json::as_u64) != Some(1)
@@ -56,14 +69,6 @@ impl ExportParser for SpaceCapture {
             )));
         }
         Ok(stats)
-    }
-
-    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
-        |bytes| {
-            let record = serde_json::from_slice::<Json>(bytes).ok()?;
-            let at = source_time(record.get("structured_content")?.get("metadata")?)?;
-            crate::time::parts(Some(at)).0.map(|at| at.unix_ms())
-        }
     }
 
     fn item(

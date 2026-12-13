@@ -9,7 +9,7 @@
 -- `commit_number`, `index_instance`, `cursor_key` (the secret that seals read
 -- cursors), `boot_id`, `group_versions` (JSON map of group name to identity),
 -- `search_files`, `search_set`, `summary_versions`, `parsing_position`,
--- `import_observation_position`, `relationship_revision`,
+-- `relationship_revision`,
 -- `session_ancestry_revision`, `index_rebuild` (why it replaced the index
 -- before it).
 CREATE TABLE meta (

@@ -3,6 +3,98 @@ use crate::fixture::writer::WriterArchive;
 use std::sync::Arc;
 
 #[test]
+fn an_unread_vector_snapshot_keeps_its_cut_across_owner_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, lock) = Archive::open_or_create(dir.path()).unwrap();
+    let clock = polylogue_model::WallClock::fixed(jiff::Timestamp::UNIX_EPOCH);
+    let key = "synthetic/model/2/query/unit";
+    let beginning = [key.to_owned()];
+    let writer = Vectors::writer(&archive, 256).unwrap();
+    writer
+        .put_query_vector(key, "original", &[1.0, -2.0], &clock)
+        .unwrap();
+    let old = Vectors::snapshot(&archive, 256).unwrap();
+    let aborted: Result<()> = writer.write(|tx| {
+        tx.execute("DELETE FROM vectors.query_vector", [])?;
+        Err(StoreError::invalid("abort the vector transaction"))
+    });
+    assert!(aborted.is_err());
+    drop(writer);
+    drop(lock);
+
+    let (successor, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let writer = Vectors::writer(&successor, 256).unwrap();
+    writer
+        .put_query_vector(key, "successor", &[3.0, 4.0], &clock)
+        .unwrap();
+
+    assert_eq!(old.query_vector(&beginning, "successor").unwrap(), None);
+    assert_eq!(
+        old.query_vector(&beginning, "original").unwrap(),
+        Some(vec![1.0, -2.0])
+    );
+    let current = Vectors::snapshot(&successor, 256).unwrap();
+    assert_eq!(
+        current.query_vector(&beginning, "original").unwrap(),
+        Some(vec![1.0, -2.0])
+    );
+    assert_eq!(
+        current.query_vector(&beginning, "successor").unwrap(),
+        Some(vec![3.0, 4.0])
+    );
+}
+
+#[test]
+fn vector_writes_hold_the_native_owner_only_through_the_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, lock) = Archive::open_or_create(dir.path()).unwrap();
+    let stale = Vectors::writer(&archive, 1024).unwrap();
+    let clock = polylogue_model::WallClock::fixed(jiff::Timestamp::UNIX_EPOCH);
+    let key = "synthetic/model/1/query/unit";
+    archive.stop().cancel();
+    stale
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO vectors.query_vector(embedding_key, text_hash, vector, embedded_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    key,
+                    query_text_hash("in flight"),
+                    1.0f32.to_le_bytes(),
+                    clock.now_ms()
+                ],
+            )?;
+            drop(lock);
+            assert!(matches!(
+                Archive::open_or_create(dir.path()),
+                Err(StoreError::Locked { .. })
+            ));
+            Ok(())
+        })
+        .unwrap();
+
+    let (renewed, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let current = Vectors::writer(&renewed, 1024).unwrap();
+    assert!(matches!(
+        stale.put_query_vector(key, "retired", &[2.0], &clock),
+        Err(StoreError::Stopped)
+    ));
+    current
+        .put_query_vector(key, "renewed", &[3.0], &clock)
+        .unwrap();
+    let begins = [key.to_owned()];
+    assert_eq!(
+        current.query_vector(&begins, "in flight").unwrap(),
+        Some(vec![1.0])
+    );
+    assert_eq!(
+        current.query_vector(&begins, "renewed").unwrap(),
+        Some(vec![3.0])
+    );
+    assert_eq!(current.query_vector(&begins, "retired").unwrap(), None);
+}
+
+#[test]
 fn logical_members_use_known_roots_before_and_after_lineage_derivation() {
     use crate::fixture::writer::{WriterArchive, prose, sid};
     use polylogue_model::LinkKind;
@@ -670,7 +762,7 @@ fn ranked_ids(f: &WriterArchive, text: &str, similarity: &Arc<Similarity>) -> Ve
     reader
         .visit_query_values(&program, Some(&near), |row| {
             ids.push(row["id"].as_str().unwrap().to_owned());
-            Ok::<_, crate::selection::SelectionError>(std::ops::ControlFlow::Continue(()))
+            Ok::<_, crate::StoreError>(std::ops::ControlFlow::Continue(()))
         })
         .unwrap();
     ids
@@ -1043,7 +1135,7 @@ fn ranked_pages(
                 .map(|key| last[key.column.as_str()].clone())
                 .collect();
             let second = reader.query_page(&program, Some(&after))?;
-            Ok::<_, crate::selection::SelectionError>((ids(&first), ids(&second)))
+            Ok::<_, crate::StoreError>((ids(&first), ids(&second)))
         })
         .unwrap();
     conn.progress_handler(0, None::<fn() -> bool>).unwrap();
@@ -1521,7 +1613,7 @@ fn pages_of_rows_without_a_vector_score_nothing_of_the_selection() {
                 reader.query_page(&program, None)?;
                 let page = reader.query_page_at(&program, Some(&after), None)?;
                 assert_eq!(page.rows.len(), 7);
-                Ok::<_, crate::selection::SelectionError>(())
+                Ok::<_, crate::StoreError>(())
             })
             .unwrap();
         reader
@@ -1562,7 +1654,7 @@ fn every_row(
         .with_query_context(&program, Some(&near), || {
             reader.visit_page(&program, before, None, reverse, -1, |row| {
                 rows.push(row);
-                Ok::<_, crate::selection::SelectionError>(std::ops::ControlFlow::Continue(()))
+                Ok::<_, crate::StoreError>(std::ops::ControlFlow::Continue(()))
             })
         })
         .unwrap();

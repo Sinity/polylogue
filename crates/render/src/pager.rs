@@ -31,409 +31,697 @@ pub enum PagerPush {
     Full,
 }
 
-/// Holds at most one page and one encoded item. A fragment's text is a slice
-/// of the whole item's JSON encoding, its source included; the fragment's own
-/// `source` is the one the framing supplies.
+mod markdown;
+
+use crate::encode::{json_bytes, json_size};
+
+pub struct Frame {
+    pub format: Format,
+    pub snapshot: ReadPageSnapshot,
+    pub header: ReadHeader,
+}
+
+/// Positions in source coordinates, before local row numbering. The fixed
+/// boundary comes from the seek. Only the other end moves when framing trims.
+#[derive(Debug)]
+pub struct Interval {
+    pub first: Option<ItemPlace>,
+    pub last: Option<ItemPlace>,
+    pub more: Option<ItemPlace>,
+    pub ended_by: Option<PageEnd>,
+    /// Transcript entries with visible payload reaching their upper edge.
+    pub completed: Vec<SelectionLocator>,
+}
+
+struct Placed {
+    item: ReadItem,
+    lower: ItemPlace,
+    tokens_before: u64,
+    // A resumed item can be trimmed again if signing takes more space.
+    resumed: Option<Slice>,
+}
+
+/// The uncut source of one candidate. Only the part within a page of the
+/// anchored edge is searched. No per-character table of the source is built.
+struct Slice {
+    lower: ItemPlace,
+    high: usize,
+    total: usize,
+    body: String,
+    source: Source,
+    text: bool,
+    tokens_before: u64,
+}
+
+impl Slice {
+    fn new(
+        item: ReadItem,
+        encoded: Vec<u8>,
+        mut lower: ItemPlace,
+        pager: &PageBuilder,
+        tokens_before: u64,
+    ) -> Result<Self, PageError> {
+        let (body, source, text) = match item.kind {
+            ItemKind::Text { text } if pager.transcript => (text, item.source, true),
+            _ => (
+                String::from_utf8(encoded).expect("JSON is UTF-8"),
+                pager.framing.source(),
+                false,
+            ),
+        };
+        let total = body.chars().count();
+        let high = if pager.backwards {
+            let end = pager.start.map_or(total as u64, |p| p.character);
+            lower.character = 0;
+            usize::try_from(end).map_err(|_| PageError::InvalidPosition)?
+        } else {
+            total
+        };
+        if high > total || lower.character >= high as u64 {
+            return Err(if total == 0 && lower.character == 0 {
+                PageError::MetadataTooLarge
+            } else {
+                PageError::InvalidPosition
+            });
+        }
+        Ok(Self {
+            lower,
+            high,
+            total,
+            body,
+            source,
+            text,
+            tokens_before,
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.high - self.lower.character as usize
+    }
+
+    fn window(&self, backwards: bool, bytes: usize) -> Window<'_> {
+        let at = if backwards {
+            self.high
+        } else {
+            self.lower.character as usize
+        };
+        let anchor = self
+            .body
+            .char_indices()
+            .nth(at)
+            .map_or(self.body.len(), |(at, _)| at);
+        Window {
+            slice: self,
+            backwards,
+            anchor,
+            bytes,
+            lines: self.text.then(|| {
+                markdown::Lines::within(
+                    &self.body,
+                    if backwards {
+                        anchor.saturating_sub(bytes)..anchor
+                    } else {
+                        anchor..anchor.saturating_add(bytes)
+                    },
+                )
+            }),
+        }
+    }
+}
+
+struct Window<'a> {
+    slice: &'a Slice,
+    backwards: bool,
+    anchor: usize,
+    bytes: usize,
+    lines: Option<markdown::Lines>,
+}
+impl Window<'_> {
+    fn range(&self, keep: usize) -> std::ops::Range<usize> {
+        let text = &self.slice.body;
+        if self.backwards {
+            let from = text[..self.anchor]
+                .char_indices()
+                .rev()
+                .nth(keep - 1)
+                .expect("validated range")
+                .0;
+            from..self.anchor
+        } else {
+            let end = text[self.anchor..]
+                .char_indices()
+                .nth(keep)
+                .map_or(text.len(), |(i, _)| self.anchor + i);
+            self.anchor..end
+        }
+    }
+
+    fn preferred(&self, keep: usize) -> Option<usize> {
+        let lines = self.lines.as_ref()?;
+        if keep < 2 || keep == self.slice.len() {
+            return None;
+        }
+        let range = self.range(keep);
+        let middle = self.range(keep / 2);
+        let body = &self.slice.body;
+        if self.backwards {
+            let at = lines.start_after(range.start, middle.start + 1)?;
+            Some(body[at..range.end].chars().count())
+        } else {
+            let at = lines.end_before(middle.end, range.end)?;
+            Some(body[range.start..at].chars().count())
+        }
+    }
+
+    fn make(&self, keep: usize) -> Option<ReadItem> {
+        let s = self.slice;
+        let range = self.range(keep);
+        if range.len() > self.bytes {
+            return None;
+        }
+        let low = if self.backwards {
+            s.high - keep
+        } else {
+            s.lower.character as usize
+        };
+        let position = ItemPlace {
+            character: low as u64,
+            ..s.lower
+        };
+        let until = (low + keep) as u64;
+        let total = s.total as u64;
+        let kind = if let Some(lines) = &self.lines {
+            let opening = lines.opening(&s.body, range.start);
+            if opening.is_some_and(|opener| opener.len() > self.bytes - range.len()) {
+                return None;
+            }
+            let opens_inside = opening.map(str::to_owned);
+            ItemKind::TextPiece {
+                text: s.body[range].into(),
+                position,
+                until,
+                total,
+                opens_inside,
+            }
+        } else {
+            ItemKind::Fragment {
+                text: s.body[range].into(),
+                position,
+                until,
+                total,
+            }
+        };
+        Some(ReadItem {
+            source: s.source.clone(),
+            kind,
+        })
+    }
+}
+
 pub struct PageBuilder {
-    header: ReadHeader,
+    frame: Frame,
     framing: ReadFraming,
-    items: Vec<ReadItem>,
     budget: PageBudget,
+    backwards: bool,
+    transcript: bool,
+    origin: Option<ItemPlace>,
+    start: Option<ItemPlace>,
+    previous_input: Option<(SelectionLocator, u64)>,
+    placed: Vec<Placed>,
     bytes: usize,
     tokens: u64,
-    start: Option<ItemPlace>,
-    next: Option<ItemPlace>,
-    boundaries: Vec<ItemPlace>,
-    before: Option<ItemPlace>,
-    previous_input: Option<(SelectionLocator, u64)>,
+    units: usize,
+    pending: Option<Slice>,
+    more: Option<ItemPlace>,
+    ended_by: Option<PageEnd>,
 }
+
 impl PageBuilder {
     pub fn new(
-        header: ReadHeader,
+        frame: Frame,
         budget: PageBudget,
+        direction: ReadDirection,
         start: Option<ItemPlace>,
         framing: ReadFraming,
     ) -> Result<Self, PageError> {
-        let bytes = crate::encode::json_bytes(&header)
-            .map_err(serialization)?
-            .len()
-            + FOOTER_RESERVE;
+        let bytes = json_size(&frame.header).map_err(serialization)?
+            + json_size(&frame.snapshot).map_err(serialization)?;
         if bytes >= budget.bytes.get() {
             return Err(PageError::MetadataTooLarge);
         }
         Ok(Self {
-            header,
-            framing,
-            items: vec![],
+            frame,
             budget,
+            framing,
+            backwards: direction == ReadDirection::Before,
+            transcript: false,
+            origin: start,
+            start,
+            previous_input: None,
+            placed: Vec::new(),
             bytes,
             tokens: 0,
-            start,
-            next: None,
-            boundaries: vec![],
-            before: None,
-            previous_input: None,
+            units: 0,
+            pending: None,
+            more: None,
+            ended_by: None,
         })
     }
-    /// Input starts with the starting item itself, even when character zero
-    /// excludes it, then proceeds through earlier items in metadata order.
-    /// Rows are numbered from the page's end: the starting row is 0 and each
-    /// earlier row one more.
-    pub fn new_before(
-        header: ReadHeader,
-        budget: PageBudget,
-        page_start: ItemPlace,
-        framing: ReadFraming,
-    ) -> Result<Self, PageError> {
-        let mut page = Self::new(header, budget, Some(page_start), framing)?;
-        page.before = Some(page_start);
-        Ok(page)
-    }
-    /// Coordinates come from the same prepared metadata view as resume seeks.
-    /// No native ID is copied into either the frame or its position.
+
+    /// Rows and slots defer an oversized item until it has a page of its own.
     pub fn push_at(
         &mut self,
         selection: SelectionLocator,
         ordinal: u64,
         item: ReadItem,
     ) -> Result<PagerPush, PageError> {
-        if self.next.is_some() {
+        if self.backwards
+            && self.previous_input.is_some_and(|last| {
+                backward_order(selection, ordinal) >= backward_order(last.0, last.1)
+            })
+        {
+            return Err(PageError::InvalidPosition);
+        }
+        self.previous_input = Some((selection, ordinal));
+        self.push(selection, ordinal, item, None, true)
+    }
+
+    /// Index costs can rule out a whole later entry without opening its body.
+    /// The caller keeps its indexed key as the exclusive endpoint.
+    pub fn accepts_entry(&mut self, cost: u64) -> bool {
+        if self.placed.is_empty() {
+            return true;
+        }
+        if self.units >= self.budget.items.get() {
+            self.ended_by = Some(PageEnd::Items {
+                limit: self.budget.items.get() as u64,
+            });
+        } else if self.budget.tokens == 0 || self.tokens.saturating_add(cost) > self.budget.tokens {
+            self.ended_by = Some(self.token_end());
+        } else if self.bytes >= self.budget.bytes.get() {
+            self.ended_by = Some(self.byte_end());
+        }
+        self.ended_by.is_none()
+    }
+
+    /// Visit one indexed transcript entry. Its token and item charge belongs
+    /// to the group, even if decoration adds several presentation items.
+    /// Opening lines have no index cost and are charged individually.
+    pub fn push_entry(
+        &mut self,
+        selection: SelectionLocator,
+        cost: Option<u64>,
+        items: Vec<ReadItem>,
+    ) -> Result<PagerPush, PageError> {
+        self.transcript = true;
+        if let Some(start) = self.start
+            && (start.selection != selection || start.item >= items.len() as u64)
+        {
+            return Err(PageError::InvalidPosition);
+        }
+        let mut first = true;
+        let mut items = items.into_iter().enumerate();
+        while let Some((i, item)) = if self.backwards {
+            items.next_back()
+        } else {
+            items.next()
+        } {
+            let i = i as u64;
+            if self.start.is_some_and(|s| {
+                if self.backwards {
+                    i > s.item
+                } else {
+                    i < s.item
+                }
+            }) {
+                continue;
+            }
+            let before = self.placed.len();
+            if self.push(selection, i, item, cost, first)? == PagerPush::Full {
+                return Ok(PagerPush::Full);
+            }
+            if self.placed.len() > before {
+                first = false;
+            }
+        }
+        Ok(PagerPush::Accepted)
+    }
+
+    fn push(
+        &mut self,
+        selection: SelectionLocator,
+        ordinal: u64,
+        item: ReadItem,
+        cost: Option<u64>,
+        first: bool,
+    ) -> Result<PagerPush, PageError> {
+        if self.ended_by.is_some() {
             return Err(PageError::AlreadyFull);
         }
-        if self.before.is_some() {
-            return self.push_before(selection, ordinal, item);
-        }
-        let from = if let Some(start) = self.start {
-            if start.selection != selection {
+        if let Some(start) = self.start {
+            if start.selection != selection
+                || ordinal > start.item
+                || (self.backwards && ordinal != start.item)
+            {
                 return Err(PageError::InvalidPosition);
             }
             if ordinal < start.item {
                 return Ok(PagerPush::Accepted);
             }
-            if ordinal > start.item {
-                return Err(PageError::InvalidPosition);
-            }
-            start.character
-        } else {
-            0
-        };
-        let (encoded, item_hash) = encode_item(&item)?;
-        if self.start.is_some_and(|start| start.item_hash != item_hash) {
+        }
+        let encoded = json_bytes(&item).map_err(serialization)?;
+        let item_hash = BlobHash::of(&encoded);
+        if self.start.is_some_and(|s| s.item_hash != item_hash) {
             return Err(PageError::ItemChanged);
         }
-        let position = ItemPlace {
+        let place = ItemPlace {
             selection,
             item: ordinal,
-            character: from,
+            character: self.start.map_or(0, |p| p.character),
             item_hash,
         };
-        let cost = item_cost(&item, &encoded);
-        if from == 0 && self.fits_whole(&encoded, cost) {
-            self.accept(item, encoded.len(), cost, position);
+        if self.backwards && self.start.is_some() && place.character == 0 {
             self.start = None;
             return Ok(PagerPush::Accepted);
         }
-        if !self.items.is_empty() {
-            self.stop(position);
-            return Ok(PagerPush::Full);
-        }
-        let text = String::from_utf8(encoded).expect("JSON is UTF-8");
-        let total = text.chars().count();
-        let from = usize::try_from(from).map_err(|_| PageError::InvalidPosition)?;
-        if from >= total {
-            return Err(PageError::InvalidPosition);
-        }
-        let boundaries = char_boundaries(&text);
-        let (fragment, lo) = self.largest_fragment(
-            from + 1,
-            total,
-            &text[boundaries[from]..boundaries[from + 1]],
-            |until| ReadItem {
-                source: self.framing.source(),
-                kind: ItemKind::Fragment {
-                    text: text[boundaries[from]..boundaries[until]].into(),
-                    position,
-                    until: until as u64,
-                    total: total as u64,
-                },
-            },
-        )?;
-        self.accept_fragment(fragment, position)?;
-        self.start = None;
-        if lo < total {
-            self.stop(ItemPlace {
-                character: lo as u64,
-                ..position
+        let prior = self.tokens;
+        let charge = if !first {
+            0
+        } else {
+            cost.unwrap_or_else(|| item_cost(&item, &encoded))
+        };
+        let empty = self.placed.is_empty();
+        let limited = first && self.units >= self.budget.items.get();
+        // A positive transcript budget has always admitted one whole entry
+        // when it fits the transfer. Zero requests minimum progress instead.
+        let empty_text = matches!(&item.kind, ItemKind::Text {text} if text.is_empty());
+        let zero = self.budget.tokens == 0;
+        let exceeds = if zero {
+            !empty || !empty_text
+        } else {
+            prior.saturating_add(charge) > self.budget.tokens && !(empty && self.transcript)
+        };
+        let partial = place.character != 0;
+        let oversized = self.bytes + encoded.len() > self.budget.bytes.get();
+        if limited || (!empty && (exceeds || (oversized && (!self.transcript || empty_text)))) {
+            self.ended_by = Some(if limited {
+                PageEnd::Items {
+                    limit: self.budget.items.get() as u64,
+                }
+            } else if exceeds {
+                self.token_end()
+            } else {
+                self.byte_end()
             });
-            Ok(PagerPush::Full)
-        } else {
-            Ok(PagerPush::Accepted)
-        }
-    }
-    fn push_before(
-        &mut self,
-        selection: SelectionLocator,
-        ordinal: u64,
-        item: ReadItem,
-    ) -> Result<PagerPush, PageError> {
-        if self.previous_input.is_some_and(|last| {
-            backward_order(selection, ordinal) >= backward_order(last.0, last.1)
-        }) {
-            return Err(PageError::InvalidPosition);
-        }
-        if self.start.is_some_and(|page_start| {
-            page_start.selection != selection || page_start.item != ordinal
-        }) {
-            return Err(PageError::InvalidPosition);
-        }
-        let (encoded, item_hash) = encode_item(&item)?;
-        if self
-            .start
-            .is_some_and(|page_start| page_start.item_hash != item_hash)
-        {
-            return Err(PageError::ItemChanged);
-        }
-        let total = std::str::from_utf8(&encoded)
-            .expect("JSON is UTF-8")
-            .chars()
-            .count();
-        let until = self.start.map_or(Ok(total), |page_start| {
-            usize::try_from(page_start.character).map_err(|_| PageError::InvalidPosition)
-        })?;
-        if until > total {
-            return Err(PageError::InvalidPosition);
-        }
-        self.start = None;
-        self.previous_input = Some((selection, ordinal));
-        if until == 0 {
-            return Ok(PagerPush::Accepted);
-        }
-        let position = ItemPlace {
-            selection,
-            item: ordinal,
-            character: 0,
-            item_hash,
-        };
-        let cost = item_cost(&item, &encoded);
-        if until == total && self.fits_whole(&encoded, cost) {
-            self.accept(item, encoded.len(), cost, position);
-            return Ok(PagerPush::Accepted);
-        }
-        if !self.items.is_empty() {
-            self.stop(*self.first_position().expect("accepted item boundary"));
+            self.more = Some(place);
             return Ok(PagerPush::Full);
         }
-        let text = String::from_utf8(encoded).expect("JSON is UTF-8");
-        let boundaries = char_boundaries(&text);
-        let (fragment, lo) = self.largest_fragment(
-            1,
-            until,
-            &text[boundaries[until - 1]..boundaries[until]],
-            |keep| ReadItem {
-                source: self.framing.source(),
-                kind: ItemKind::Fragment {
-                    text: text[boundaries[until - keep]..boundaries[until]].into(),
-                    position: ItemPlace {
-                        character: (until - keep) as u64,
-                        ..position
-                    },
-                    until: until as u64,
-                    total: total as u64,
-                },
+        let (item, resumed, charge, bytes) = if partial || oversized || exceeds {
+            let slice = Slice::new(item, encoded, place, self, prior)?;
+            self.start = None;
+            if (partial || slice.len() == 1)
+                && slice.len() <= self.budget.bytes.get()
+                && let Some(piece) = slice
+                    .window(self.backwards, self.budget.bytes.get())
+                    .make(slice.len())
+            {
+                let charge = payload_cost(&piece)?;
+                let bytes = json_size(&piece).map_err(serialization)?;
+                if (charge <= self.budget.tokens.saturating_sub(prior)
+                    || (empty && slice.len() == 1))
+                    && self.bytes + bytes <= self.budget.bytes.get()
+                {
+                    (piece, Some(slice), charge, bytes)
+                } else {
+                    self.ended_by = Some(if charge > self.budget.tokens.saturating_sub(prior) {
+                        self.token_end()
+                    } else {
+                        self.byte_end()
+                    });
+                    self.pending = Some(slice);
+                    return Ok(PagerPush::Full);
+                }
+            } else {
+                self.ended_by = Some(if exceeds {
+                    self.token_end()
+                } else {
+                    self.byte_end()
+                });
+                self.pending = Some(slice);
+                return Ok(PagerPush::Full);
+            }
+        } else {
+            (item, None, charge, encoded.len())
+        };
+        self.start = None;
+        self.bytes += bytes + 1;
+        self.tokens = prior.saturating_add(charge);
+        self.units += usize::from(first);
+        self.placed.push(Placed {
+            item,
+            lower: ItemPlace {
+                character: if self.backwards { 0 } else { place.character },
+                ..place
             },
-        )?;
-        let lower = ItemPlace {
-            character: (until - lo) as u64,
-            ..position
-        };
-        self.accept_fragment(fragment, lower)?;
-        if lo < until {
-            self.stop(lower);
-            Ok(PagerPush::Full)
-        } else {
-            Ok(PagerPush::Accepted)
+            tokens_before: prior,
+            resumed,
+        });
+        Ok(PagerPush::Accepted)
+    }
+
+    fn byte_end(&self) -> PageEnd {
+        PageEnd::Bytes {
+            limit: self.budget.bytes.get() as u64,
         }
     }
-    /// Whether a whole item of this encoding and token cost still fits.
-    fn fits_whole(&self, encoded: &[u8], cost: u64) -> bool {
-        self.items.len() < self.budget.items.get()
-            && self.bytes + encoded.len() <= self.budget.bytes.get()
-            && self.tokens.saturating_add(cost) <= self.budget.tokens.get()
+    fn token_end(&self) -> PageEnd {
+        PageEnd::Tokens {
+            limit: self.budget.tokens,
+        }
     }
-    fn accept(&mut self, item: ReadItem, bytes: usize, cost: u64, boundary: ItemPlace) {
-        self.bytes += bytes;
-        self.tokens += cost;
-        self.boundaries.push(boundary);
-        self.items.push(item);
-    }
-    fn accept_fragment(
-        &mut self,
-        fragment: ReadItem,
-        boundary: ItemPlace,
-    ) -> Result<(), PageError> {
-        let bytes = crate::encode::json_bytes(&fragment).map_err(serialization)?;
-        let cost = item_cost(&fragment, &bytes);
-        self.accept(fragment, bytes.len(), cost, boundary);
-        Ok(())
-    }
-    /// The largest fragment `make(size)`, `size` in `smallest..=largest`, that
-    /// fits the page's remaining bytes and tokens, with that size. The
-    /// smallest fragment's text (`minimum`) may always cost its tokens, so a
-    /// one-token budget still advances.
-    fn largest_fragment(
-        &self,
-        smallest: usize,
-        largest: usize,
-        minimum: &str,
-        make: impl Fn(usize) -> ReadItem,
-    ) -> Result<(ReadItem, usize), PageError> {
-        let token_limit = self.budget.tokens.get().max(payload_cost(minimum)?);
-        let fits = |size: usize| -> Result<bool, PageError> {
-            let candidate = make(size);
-            let bytes = crate::encode::json_bytes(&candidate).map_err(serialization)?;
-            let ItemKind::Fragment { text, .. } = &candidate.kind else {
-                unreachable!("fragment candidate")
+
+    /// Rows and authored slots differ only in how they seal a placement.
+    pub fn finish_records(
+        self,
+        base: ReadFooter,
+        mut call: impl FnMut(&ItemPlace, ReadDirection) -> Result<ReadyCall, PageError>,
+    ) -> Result<ReadPage, PageError> {
+        let backwards = self.backwards;
+        let origin = self.origin;
+        self.finish_with(|interval| {
+            let (previous, next) = if backwards {
+                (interval.more, origin)
+            } else {
+                (origin, interval.more)
             };
-            Ok(self.bytes + bytes.len() <= self.budget.bytes.get()
-                && payload_cost(text)? <= token_limit)
-        };
-        if !fits(smallest)? {
-            return Err(PageError::MetadataTooLarge);
-        }
-        let size = largest_fitting(smallest, largest, &fits)?;
-        Ok((make(size), size))
+            let mut footer = base.clone();
+            footer.next = next
+                .as_ref()
+                .map(|p| call(p, ReadDirection::After))
+                .transpose()?
+                .or(footer.next);
+            footer.previous = previous
+                .as_ref()
+                .map(|p| call(p, ReadDirection::Before))
+                .transpose()?;
+            Ok::<_, PageError>(footer)
+        })
+        .map(|(page, _)| page)
     }
-    fn ordered_items(&self) -> Vec<ReadItem> {
-        let mut items = self.items.clone();
-        if self.before.is_some() {
-            items.reverse();
-        }
-        items
-    }
-    /// The first emitted encoded position; Before inputs are kept descending
-    /// internally, then emitted in forward order.
-    pub fn first_position(&self) -> Option<&ItemPlace> {
-        if self.before.is_some() {
-            self.boundaries.last()
-        } else {
-            self.boundaries.first()
-        }
-    }
-    /// Fixed exclusive upper boundary for the next forward page.
-    pub fn upper_position(&self) -> Option<&ItemPlace> {
-        self.before.as_ref()
-    }
-    /// Follow-ups are regenerated only for the finalized unread coordinate.
-    pub fn finish_with(
+
+    /// Sign and measure the actual interval, including any local renumbering.
+    /// A candidate is never fetched again when the footer displaces content.
+    pub fn finish_with<E: From<PageError>>(
         mut self,
-        mut footer: impl FnMut(Option<&ItemPlace>) -> Result<ReadFooter, PageError>,
-    ) -> Result<ReadDocument, PageError> {
+        mut footer: impl FnMut(&Interval) -> Result<ReadFooter, E>,
+    ) -> Result<(ReadPage, Interval), E> {
         if self.start.is_some() {
-            return Err(PageError::InvalidPosition);
+            return Err(PageError::InvalidPosition.into());
         }
         loop {
-            let mut footer = footer(self.next.as_ref())?;
-            footer.shown = self.items.len() as u64;
-            footer.estimator = Some(TOKEN_ESTIMATOR.into());
-            let document = ReadDocument {
-                header: self.header.clone(),
-                items: self.ordered_items(),
-                footer,
-            };
-            if crate::encode::json_bytes(&document)
-                .map_err(serialization)?
-                .len()
-                <= self.budget.bytes.get()
-            {
-                return Ok(document);
-            }
-            if self.items.len() > 1 {
-                self.items.pop();
-                let removed = self.boundaries.pop();
-                self.next = if self.before.is_some() {
-                    self.boundaries.last().copied()
-                } else {
-                    removed
+            if let Some(slice) = self.pending.take() {
+                let window = slice.window(self.backwards, self.budget.bytes.get());
+                let remaining = self.budget.tokens.saturating_sub(slice.tokens_before);
+                let mut try_piece = |keep| -> Result<_, E> {
+                    let Some(item) = window.make(keep) else {
+                        return Ok(None);
+                    };
+                    let cost = payload_cost(&item)?;
+                    if cost > remaining && !(keep == 1 && self.placed.is_empty()) {
+                        return Ok(None);
+                    }
+                    let (lower, until) = match &item.kind {
+                        ItemKind::Fragment {
+                            position, until, ..
+                        }
+                        | ItemKind::TextPiece {
+                            position, until, ..
+                        } => (*position, *until),
+                        _ => unreachable!(),
+                    };
+                    let next = ItemPlace {
+                        character: until,
+                        ..lower
+                    };
+                    // A transfer-sized source can run out of tokens first.
+                    // Include the actual stopping reason in the sized frame.
+                    let bound = if cost > remaining
+                        || (remaining < self.budget.bytes.get() as u64
+                            && text_cost(&slice.body[window.range(keep + 1)])? > remaining)
+                    {
+                        self.token_end()
+                    } else {
+                        self.byte_end()
+                    };
+                    self.trial(Some((lower, item)), Some(next), Some(bound), &mut footer)
                 };
-                continue;
-            }
-            let Some(item) = self.items.first_mut() else {
-                return Err(PageError::MetadataTooLarge);
-            };
-            let boundary = *self
-                .boundaries
-                .first()
-                .expect("accepted item has a boundary");
-            let (text, position, total) = match &item.kind {
-                ItemKind::Fragment {
-                    text,
-                    position,
-                    total,
-                    ..
-                } => (text.clone(), *position, *total),
-                _ => {
-                    let text =
-                        String::from_utf8(crate::encode::json_bytes(item).map_err(serialization)?)
-                            .expect("JSON is UTF-8");
-                    let total = text.chars().count() as u64;
-                    (text, boundary, total)
+                // The uncut interval either failed or is too large even
+                // without a footer. Search only within the byte ceiling.
+                let mut high = (slice.len() - 1).min(self.budget.bytes.get());
+                let mut low = 0;
+                let mut best = None;
+                while low < high {
+                    let mid = low + (high - low).div_ceil(2);
+                    if let Some(trial) = try_piece(mid)? {
+                        low = mid;
+                        best = Some(trial);
+                    } else {
+                        high = mid - 1;
+                    }
                 }
-            };
-            let count = text.chars().count();
-            if count <= 1 {
-                return Err(PageError::MetadataTooLarge);
+                // A shorter backward piece may acquire a longer opener.
+                if let Some(keep) = window.preferred(low)
+                    && keep != low
+                    && let Some(preferred) = try_piece(keep)?
+                {
+                    return Ok(preferred);
+                }
+                if let Some(result) = best {
+                    return Ok(result);
+                }
+                if self.placed.is_empty() {
+                    return Err(PageError::MetadataTooLarge.into());
+                }
+                self.more = Some(slice.lower);
             }
-            let keep = count.div_ceil(2);
-            if self.before.is_some() {
-                let drop = count - keep;
-                let begin = text
-                    .char_indices()
-                    .nth(drop)
-                    .map_or(text.len(), |(index, _)| index);
-                let until = position.character + count as u64;
-                let lower = ItemPlace {
-                    character: position.character + drop as u64,
-                    ..position
-                };
-                item.source = self.framing.source();
-                item.kind = ItemKind::Fragment {
-                    text: text[begin..].into(),
-                    position: lower,
-                    until,
-                    total,
-                };
-                self.boundaries[0] = lower;
-                self.next = Some(lower);
-                continue;
+            if let Some(result) = self.trial(None, self.more, self.ended_by, &mut footer)? {
+                return Ok(result);
             }
-            let until = position.character + keep as u64;
-            let end = text
-                .char_indices()
-                .nth(keep)
-                .map_or(text.len(), |(index, _)| index);
-            item.source = self.framing.source();
-            item.kind = ItemKind::Fragment {
-                text: text[..end].into(),
-                position,
-                until,
-                total,
+            self.ended_by = Some(self.byte_end());
+            let Some(last) = self.placed.pop() else {
+                return Err(PageError::MetadataTooLarge.into());
             };
-            self.next = Some(ItemPlace {
-                character: until,
-                ..boundary
-            });
+            self.more = Some(last.lower);
+            if self.transcript || self.placed.is_empty() {
+                if let Some(slice) = last.resumed {
+                    self.pending = Some(slice);
+                } else if !matches!(&last.item.kind,ItemKind::Text{text} if text.is_empty() && self.transcript)
+                {
+                    let bytes = json_bytes(&last.item).map_err(serialization)?;
+                    self.pending = Some(Slice::new(
+                        last.item,
+                        bytes,
+                        last.lower,
+                        &self,
+                        last.tokens_before,
+                    )?);
+                }
+            }
+            if self.pending.is_none() && self.placed.is_empty() {
+                return Err(PageError::MetadataTooLarge.into());
+            }
         }
     }
-    fn stop(&mut self, position: ItemPlace) {
-        self.next = Some(position);
-    }
-    /// Where the next page resumes, once the page is full.
-    pub fn position(&self) -> Option<&ItemPlace> {
-        self.next.as_ref()
+
+    fn trial<E: From<PageError>>(
+        &self,
+        extra: Option<(ItemPlace, ReadItem)>,
+        more: Option<ItemPlace>,
+        ended_by: Option<PageEnd>,
+        footer: &mut impl FnMut(&Interval) -> Result<ReadFooter, E>,
+    ) -> Result<Option<(ReadPage, Interval)>, E> {
+        let near = self
+            .placed
+            .first()
+            .map(|p| p.lower)
+            .or_else(|| extra.as_ref().map(|p| p.0));
+        let far = extra
+            .as_ref()
+            .map(|p| p.0)
+            .or_else(|| self.placed.last().map(|p| p.lower));
+        let (first, last) = if self.backwards {
+            (far, near)
+        } else {
+            (near, far)
+        };
+        let mut completed = Vec::new();
+        if self.transcript {
+            let upper = if self.backwards { self.origin } else { more };
+            for place in self
+                .placed
+                .iter()
+                .map(|p| p.lower)
+                .chain(extra.as_ref().map(|p| p.0))
+            {
+                if place.selection.record.kind != ReadRecordKind::Presentation
+                    && upper.is_none_or(|p| p.selection != place.selection)
+                    && completed.last() != Some(&place.selection)
+                {
+                    completed.push(place.selection);
+                }
+            }
+        }
+        let interval = Interval {
+            completed,
+            first,
+            last,
+            more: if self.backwards && more.is_some() {
+                first
+            } else {
+                more
+            },
+            ended_by: if self.backwards { None } else { ended_by },
+        };
+        let mut footer = footer(&interval)?;
+        let mut items: Vec<_> = self.placed.iter().map(|p| p.item.clone()).collect();
+        if let Some((_, item)) = extra {
+            items.push(item);
+        }
+        if self.backwards {
+            items.reverse();
+            if !self.transcript
+                && let Some(first) = first
+            {
+                for item in &mut items {
+                    if let ItemKind::Fragment { position, .. } = &mut item.kind {
+                        position.selection.row = first
+                            .selection
+                            .row
+                            .checked_sub(position.selection.row)
+                            .ok_or(PageError::InvalidPosition)?;
+                    }
+                }
+            }
+        }
+        footer.shown = items.len() as u64;
+        footer.estimator = Some(TOKEN_ESTIMATOR.into());
+        footer.ended_by = interval.ended_by;
+        let page = ReadPage {
+            format: self.frame.format,
+            snapshot: self.frame.snapshot.clone(),
+            document: ReadDocument {
+                header: self.frame.header.clone(),
+                items,
+                footer,
+            },
+        };
+        Ok(
+            (json_size(&page).map_err(serialization)? <= self.budget.bytes.get())
+                .then_some((page, interval)),
+        )
     }
 }
-/// Where an input of a backward page comes in its input order: rows count
-/// up going back, records and items within a row count down.
+
 fn backward_order(
     selection: SelectionLocator,
     ordinal: u64,
@@ -441,11 +729,6 @@ fn backward_order(
     (std::cmp::Reverse(selection.row), selection.record, ordinal)
 }
 
-/// Bytes kept free for the footer when the header is measured.
-const FOOTER_RESERVE: usize = 512;
-
-/// The token estimate of a whole item from its encoding. An empty text item
-/// costs nothing.
 fn item_cost(item: &ReadItem, encoded: &[u8]) -> u64 {
     if matches!(&item.kind, ItemKind::Text { text } if text.is_empty()) {
         0
@@ -454,43 +737,16 @@ fn item_cost(item: &ReadItem, encoded: &[u8]) -> u64 {
     }
 }
 
-/// An item's JSON encoding and the hash a position checks it against.
-fn encode_item(item: &ReadItem) -> Result<(Vec<u8>, BlobHash), PageError> {
-    let encoded = crate::encode::json_bytes(item).map_err(serialization)?;
-    let hash = BlobHash::of(&encoded);
-    Ok((encoded, hash))
+fn payload_cost(item: &ReadItem) -> Result<u64, PageError> {
+    let text = match &item.kind {
+        ItemKind::TextPiece { text, .. } | ItemKind::Fragment { text, .. } => text,
+        _ => unreachable!("only fragments are charged by payload"),
+    };
+    text_cost(text)
 }
-
-/// The token estimate of a fragment's text as it is encoded in the page.
-fn payload_cost(text: &str) -> Result<u64, PageError> {
-    let bytes = crate::encode::json_bytes(&text).map_err(serialization)?;
+fn text_cost(text: &str) -> Result<u64, PageError> {
+    let bytes = json_bytes(&text).map_err(serialization)?;
     Ok(estimate_tokens(std::str::from_utf8(&bytes).expect("JSON is UTF-8")) as u64)
-}
-
-/// The byte offset of every character of `text`, then its length.
-fn char_boundaries(text: &str) -> Vec<usize> {
-    text.char_indices()
-        .map(|(index, _)| index)
-        .chain(std::iter::once(text.len()))
-        .collect()
-}
-
-/// The largest size in `lo..=hi` that fits, where `lo` fits and a size that
-/// fits implies every smaller one does.
-fn largest_fitting(
-    mut lo: usize,
-    mut hi: usize,
-    mut fits: impl FnMut(usize) -> Result<bool, PageError>,
-) -> Result<usize, PageError> {
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        if fits(mid)? {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    Ok(lo)
 }
 
 fn serialization(error: std::io::Error) -> PageError {

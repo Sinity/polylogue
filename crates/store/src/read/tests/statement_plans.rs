@@ -1,13 +1,14 @@
-//! The readers of message and event statements find them by key. A
-//! statement is on its message's or event's row or in the table beside it,
-//! so every reader reads both tables by an index and scans neither: checked
+//! Reads of particular statements and projections use keys, as checked
 //! with `EXPLAIN QUERY PLAN` against the production schema.
 
 use crate::fixture::writer::WriterArchive;
 
 /// The steps of `sql`'s plan.
 pub(crate) fn plan(sql: &str) -> Vec<String> {
-    let f = WriterArchive::new();
+    explain(&WriterArchive::new(), sql)
+}
+
+fn explain(f: &WriterArchive, sql: &str) -> Vec<String> {
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     reader
@@ -22,14 +23,17 @@ pub(crate) fn plan(sql: &str) -> Vec<String> {
 /// by.
 const STATEMENT_TABLES: &[&str] = &[
     "m",
-    "o",
     "e",
-    "own",
-    "beside",
+    "claim",
+    "fo",
+    "source",
+    "donor",
+    "chosen",
+    "t",
     "message",
-    "message_other_parse",
+    "message_parse",
     "event",
-    "event_other_parse",
+    "event_parse",
 ];
 
 /// The steps of a plan that read every row of a statement table.
@@ -63,13 +67,13 @@ fn the_events_that_state_a_session_are_found_by_the_session() {
 fn the_sessions_an_input_states_are_found_by_the_inputs_key() {
     let plan = plan(&super::super::import_counts::pending_import_summaries().replace("?1", "'[]'"));
     assert_eq!(scans(&plan), Vec::<String>::new(), "{plan:#?}");
-    for search in [
-        "SEARCH t USING INDEX event_input (input_pk=?)",
-        "SEARCH t USING PRIMARY KEY (input_pk=?)",
-        "SEARCH t USING INDEX message_source (input_pk=?)",
-        "SEARCH t USING INDEX message_other_parse_source (input_pk=?)",
-    ] {
-        assert!(plan.iter().any(|step| step.contains(search)), "{plan:#?}");
+    for table in ["message_parse", "event_parse"] {
+        assert!(
+            plan.iter().any(|step| step.starts_with("SEARCH t ")
+                && step.contains(table)
+                && step.contains("(input_pk=?)")),
+            "{table}: {plan:#?}"
+        );
     }
 }
 
@@ -77,13 +81,13 @@ fn the_sessions_an_input_states_are_found_by_the_inputs_key() {
 /// version's sources, of the sessions that state a message and of its
 /// inputs ask for them.
 #[test]
-fn statements_named_by_a_message_id_are_found_by_it_in_every_arm() {
+fn statements_named_by_a_message_id_are_found_by_it() {
     for sql in [
-        "SELECT * FROM message_parse r WHERE r.message_id='x' AND r.hash=X'00'",
+        "SELECT * FROM message_parse WHERE message_id='x' AND hash=X'00'",
         "SELECT DISTINCT input_pk FROM message_parse WHERE message_id='x'",
-        "SELECT * FROM current_message_parse r WHERE r.message_id='x'",
-        "SELECT count(*) FROM message_parse s JOIN input_key r ON r.pk = s.input_pk
-         WHERE s.message_id = 'x'",
+        "SELECT * FROM current_message_parse WHERE message_id='x'",
+        "SELECT count(*) FROM message_parse source JOIN input_key r ON r.pk=source.input_pk
+         WHERE source.message_id='x'",
         "SELECT DISTINCT session.id FROM message_parse source
          JOIN session_name stated ON stated.stated_id=source.session_id
          JOIN session ON session.pk=stated.session_pk WHERE source.message_id='x'",
@@ -119,12 +123,11 @@ fn the_statements_of_one_shown_message_are_found_by_its_row() {
     ));
 }
 
-/// The writer's own reads of statements: a chain's, a session's, those
-/// under a step's stated IDs, and where a chain's messages of a session
-/// end. A step appended to a long session reads that end by its key, and
-/// nothing reads a chain's or a session's statements by walking a table.
+/// Lookups use the source order index in both directions. SQLite can
+/// sort the last component within a tied position.
 #[test]
 fn the_writer_finds_statements_by_chain_session_and_stated_id() {
+    let archive = WriterArchive::new();
     let reads = crate::writer::session_rows::message_statement_reads()
         .into_iter()
         .chain(crate::writer::session_rows::event_statement_reads());
@@ -133,8 +136,13 @@ fn the_writer_finds_statements_by_chain_session_and_stated_id() {
             .replace("json_each(?1)", "json_each('[1]')")
             .replace("?1", "1")
             .replace("?2", "1")
-            .replace("?3", "'s'");
-        let plan = plan(&sql);
+            .replace("?3", "'s'")
+            .replace("?4", "9")
+            .replace("?5", "0")
+            .replace("?6", "'m'")
+            .replace("?7", "NULL")
+            .replace("?8", "256");
+        let plan = explain(&archive, &sql);
         assert!(
             !plan
                 .iter()
@@ -142,11 +150,20 @@ fn the_writer_finds_statements_by_chain_session_and_stated_id() {
             "{sql}\n{plan:#?}"
         );
     }
-    let end = plan(
-        "SELECT position FROM chain_session_end WHERE input_pk=1 AND chain=1 AND session_id='s'",
-    );
-    assert_eq!(
-        end,
-        ["SEARCH chain_session_end USING PRIMARY KEY (input_pk=? AND chain=? AND session_id=?)"]
-    );
+    for seek in ["<", ">="] {
+        let plan = explain(
+            &archive,
+            &format!(
+                "SELECT order_time FROM message_parse
+            WHERE input_pk=1 AND chain=1 AND session_id='s'
+            AND (position,record_position,message_id){seek}(9,0,'m')
+            ORDER BY position,record_position,message_id LIMIT 1"
+            ),
+        );
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("message_parse_session") && step.contains("position")),
+            "{plan:#?}"
+        );
+    }
 }

@@ -1,5 +1,5 @@
 //! The daemon's state for live-session acts: the mailbox directory, the
-//! claim lock, resumed runs in progress, and hosted sessions, the
+//! resumed runs in progress, and hosted sessions, the
 //! sessions Polylogue started or attached to through a harness's control
 //! protocol and holds a connection to. The acts themselves are in
 //! `daemon::service::acts`.
@@ -14,8 +14,8 @@ use polylogue_model::live::channel::Probe;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(test)]
 mod tests;
@@ -217,14 +217,12 @@ impl HostedCodex {
     fn shown(&mut self) -> Option<ShownRequest> {
         self.absorb();
         let (id, method, params) = self.requests.front()?;
-        Some(ShownRequest {
+        Some(ShownRequest::Codex(SeenRequest {
             id: shown_id(id),
-            seen: Some(SeenRequest {
-                connection: self.connection_number,
-                method: method.clone(),
-                params: params.clone(),
-            }),
-        })
+            connection: self.connection_number,
+            method: method.clone(),
+            params: params.clone(),
+        }))
     }
 
     /// Answers the request `shown` names, and no other: the pending request
@@ -239,10 +237,11 @@ impl HostedCodex {
         approve: bool,
         text: Option<&str>,
     ) -> std::io::Result<()> {
-        let seen = shown
-            .seen
-            .as_ref()
-            .ok_or_else(|| std::io::Error::other("the request was not shown by this thread"))?;
+        let ShownRequest::Codex(seen) = shown else {
+            return Err(std::io::Error::other(
+                "the request was not shown by this thread",
+            ));
+        };
         self.connect_again()?;
         self.absorb();
         let same_connection = self.connection_number == seen.connection;
@@ -256,12 +255,12 @@ impl HostedCodex {
             .position(|(id, method, params)| {
                 *method == seen.method
                     && *params == seen.params
-                    && (!same_connection || shown_id(id) == shown.id)
+                    && (!same_connection || shown_id(id) == seen.id)
             })
             .ok_or_else(|| {
                 std::io::Error::other(format!(
                     "request {} is no longer pending on the hosted thread; nothing was answered",
-                    shown.id
+                    seen.id
                 ))
             })?;
         let (id, method, params) = &self.requests[at];
@@ -271,13 +270,16 @@ impl HostedCodex {
         Ok(())
     }
 
-    pub(crate) fn interrupt(&mut self) -> std::io::Result<()> {
+    fn interrupt(&mut self, bound: Option<&str>) -> std::io::Result<()> {
         self.connect_again()?;
         self.absorb();
         let turn = self
             .turn
             .clone()
             .ok_or_else(|| std::io::Error::other("no turn is running"))?;
+        if bound.is_some_and(|id| id != turn) {
+            return Err(std::io::Error::other("the bound turn is no longer running"));
+        }
         self.connection
             .call(
                 "turn/interrupt",
@@ -336,11 +338,13 @@ impl HostedSession {
     fn send(
         &mut self,
         text: &str,
-        delivery: Option<&str>,
-        before: Option<&BeforeSend<'_>>,
+        delivery: &str,
+        before: Option<(polylogue_model::Timestamp, &BeforeSend<'_>)>,
     ) -> Result<bool, SendFailure> {
         match self {
-            Self::Codex(h) => h.send_before(text, before).map(|()| true),
+            Self::Codex(h) => h
+                .send_before(text, before.map(|(_, check)| check))
+                .map(|()| true),
             Self::Stdio(h) => h.send_before(text, delivery, before),
         }
     }
@@ -352,26 +356,34 @@ impl HostedSession {
         approve: bool,
         text: Option<&str>,
     ) -> Result<Option<crate::protocol::acts::AnswerCancellation>, SendFailure> {
-        match self {
-            Self::Codex(h) => h.answer(shown, approve, text).map(|()| None),
-            // A host's connection is never made again: its IDs are its own.
-            Self::Stdio(h) if h.request().as_deref() != Some(shown.id.as_str()) => {
-                Err(std::io::Error::other(format!(
-                    "request {} is no longer the pending one; nothing was answered",
-                    shown.id
-                )))
-            }
-            Self::Stdio(h) => h.answer(approve, text),
+        match (self, shown) {
+            (Self::Codex(h), _) => h
+                .answer(shown, approve, text)
+                .map(|()| None)
+                .map_err(act_failure),
+            (Self::Stdio(h), ShownRequest::Stdio(question)) => h.answer(question, approve, text),
+            _ => Err(SendFailure::NotSent(
+                "the question belongs to another protocol".into(),
+            )),
         }
-        .map_err(act_failure)
     }
 
-    fn interrupt(&mut self) -> Result<(), SendFailure> {
+    fn turn(&mut self) -> Result<Option<String>, SendFailure> {
         match self {
-            Self::Codex(h) => h.interrupt(),
-            Self::Stdio(h) => h.interrupt(),
+            Self::Codex(h) => {
+                h.connect_again().map_err(act_failure)?;
+                h.absorb();
+                Ok(h.turn.clone())
+            }
+            Self::Stdio(h) => h.turn(),
         }
-        .map_err(act_failure)
+    }
+
+    fn interrupt(&mut self, bound: Option<String>) -> Result<(), SendFailure> {
+        match self {
+            Self::Codex(h) => h.interrupt(bound.as_deref()).map_err(act_failure),
+            Self::Stdio(h) => h.interrupt(bound),
+        }
     }
 
     /// Ends a session that never got its first turn.
@@ -393,10 +405,10 @@ impl HostedSession {
         }
     }
 
-    fn request(&mut self) -> Option<ShownRequest> {
+    fn request(&mut self) -> Result<Option<ShownRequest>, SendFailure> {
         match self {
-            Self::Codex(h) => h.shown(),
-            Self::Stdio(h) => h.request().map(|id| ShownRequest { id, seen: None }),
+            Self::Codex(h) => Ok(h.shown()),
+            Self::Stdio(h) => Ok(h.request()?.map(ShownRequest::Stdio)),
         }
     }
 }
@@ -404,13 +416,26 @@ impl HostedSession {
 /// A pending request as it was shown, which an answer names: its ID, and
 /// for a Codex thread what identifies it beyond the connection's numbering.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ShownRequest {
-    pub(crate) id: String,
-    seen: Option<SeenRequest>,
+pub(crate) enum ShownRequest {
+    Codex(SeenRequest),
+    Stdio(crate::hosting::Question),
+}
+
+impl ShownRequest {
+    pub(crate) fn reference(&self, session: &SessionId) -> String {
+        match self {
+            Self::Codex(request) => format!("request:{session}#{}", request.id),
+            Self::Stdio(question) => format!(
+                "request:{session}#{}.{}",
+                question.incarnation, question.ordinal
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct SeenRequest {
+pub(crate) struct SeenRequest {
+    id: String,
     connection: u64,
     method: String,
     params: Value,
@@ -445,6 +470,8 @@ fn act_failure(error: std::io::Error) -> SendFailure {
 /// records outcomes and runs resumes; the acts hold no reference to the
 /// daemon.
 pub(crate) enum Report {
+    /// The acts worker alone reads Claude transcripts and publishes evidence.
+    Observe(crate::daemon::service::acts::Observation),
     /// A delivered prompt the harness answered with an error.
     Failed { delivery: String, detail: String },
     /// A message that waited for a running prompt was written, or dropped.
@@ -452,8 +479,6 @@ pub(crate) enum Report {
         delivery: String,
         sent: Result<(), SendFailure>,
     },
-    /// How many messages of a hosted session wait behind its running turn.
-    Queued { session: SessionId, queued: usize },
     /// A resumed run to start; no run of its session is in progress.
     Resume(ResumeRun, std::sync::mpsc::Sender<Result<(), String>>),
     /// The archive writer's result for a queued delivery record.
@@ -467,8 +492,44 @@ pub(crate) enum Report {
             >,
         >,
     },
-    /// The daemon stops.
-    Stop,
+}
+
+/// One revocable sender per run. Callback clones never own a sender
+/// themselves. Taking it closes admission and leaves the receiver every
+/// accepted report, in order, before disconnect.
+#[derive(Clone)]
+pub(crate) struct Reports(Arc<std::sync::RwLock<Option<std::sync::mpsc::Sender<Report>>>>);
+
+impl Reports {
+    pub(crate) fn new(sender: std::sync::mpsc::Sender<Report>) -> Self {
+        Self(Arc::new(std::sync::RwLock::new(Some(sender))))
+    }
+
+    pub(crate) fn close(&self) {
+        self.0.write().unwrap_or_else(|e| e.into_inner()).take();
+    }
+
+    pub(crate) fn send(&self, report: Report) -> bool {
+        self.with_sender(|sender| sender.send(report).is_ok())
+            .unwrap_or(false)
+    }
+
+    /// A resume may own a launch or a mailbox handoff, never a child's
+    /// lifetime. Closing waits only for these short decisions.
+    pub(crate) fn while_open<T>(&self, work: impl FnOnce() -> T) -> Option<T> {
+        self.with_sender(|_| work())
+    }
+
+    fn with_sender<T>(
+        &self,
+        work: impl FnOnce(&std::sync::mpsc::Sender<Report>) -> T,
+    ) -> Option<T> {
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(work)
+    }
 }
 
 /// One hosted session's connection. Each session has its own lock, so an
@@ -483,31 +544,8 @@ pub(crate) struct Reattached {
     pub start_request: Option<String>,
     /// Deliveries the host can identify as accepted.
     pub accepted: Vec<String>,
-    /// Turns its relay was ever given; `None` when the protocol does not say.
+    /// Submissions the host began; `None` when the protocol does not say.
     pub submitted: Option<u64>,
-}
-
-/// The set of deliveries handed out, held: one claim decides at a time.
-pub(crate) struct Claims<'a>(MutexGuard<'a, std::collections::BTreeSet<String>>);
-
-impl Claims<'_> {
-    /// Marks deliveries handed out; returns those not handed out before.
-    pub(crate) fn take<T>(&mut self, pending: Vec<(String, T)>) -> Vec<(String, T)> {
-        pending
-            .into_iter()
-            .filter(|(id, _)| self.0.insert(id.clone()))
-            .collect()
-    }
-
-    /// Gives a delivery back to the mailbox.
-    pub(crate) fn release(&mut self, id: &str) {
-        self.0.remove(id);
-    }
-
-    /// Whether a delivery was handed out.
-    pub(crate) fn handed_out(&self, id: &str) -> bool {
-        self.0.contains(id)
-    }
 }
 
 /// Holds one request ID's act while it runs: a second call with the same
@@ -534,9 +572,6 @@ pub(crate) const INBOX_SEEN_WAIT: std::time::Duration = std::time::Duration::fro
 
 pub(crate) struct LiveActs {
     mail: PathBuf,
-    /// Deliveries handed to a hook or a resumed run and not yet recorded:
-    /// never handed out again while the daemon runs ([`Claims`]).
-    claimed: Mutex<std::collections::BTreeSet<String>>,
     /// Sessions with a resumed run in progress, each with the runs queued
     /// behind it: one resumed run per session at a time, in order.
     resuming: Mutex<BTreeMap<String, VecDeque<ResumeRun>>>,
@@ -560,14 +595,11 @@ pub(crate) struct LiveActs {
     inbox_seen_wait: Mutex<std::time::Duration>,
     /// The hook spool, whose `registry/` hosts write status lines to.
     pub(crate) spool: PathBuf,
-    reports: std::sync::mpsc::Sender<Report>,
+    pub(crate) reports: Reports,
     pub(crate) delivery_write_failures: AtomicU64,
     pub(crate) mailbox_failures: AtomicU64,
+    pub(crate) retry_mail: AtomicBool,
     pub(crate) host_reattachment_failures: AtomicU64,
-    /// What the daemon's settle pass last saw of each session's
-    /// handed-over record ([`crate::daemon::service::acts::HandedOverSeen`]).
-    pub(crate) handed_over_seen:
-        Mutex<BTreeMap<String, crate::daemon::service::acts::HandedOverSeen>>,
 }
 
 impl LiveActs {
@@ -585,7 +617,6 @@ impl LiveActs {
             hosts,
             spool,
             mail,
-            claimed: Mutex::new(std::collections::BTreeSet::new()),
             resuming: Mutex::new(BTreeMap::new()),
             hosted: Mutex::new(BTreeMap::new()),
             acting: Mutex::new(std::collections::BTreeSet::new()),
@@ -593,11 +624,11 @@ impl LiveActs {
             permission_hook: OnceLock::new(),
             codex: codex_socket,
             codex_reach: crate::live_events::CodexReach::default(),
-            reports,
+            reports: Reports::new(reports),
             delivery_write_failures: AtomicU64::new(0),
             mailbox_failures: AtomicU64::new(0),
+            retry_mail: AtomicBool::new(false),
             host_reattachment_failures: AtomicU64::new(0),
-            handed_over_seen: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -654,23 +685,16 @@ impl LiveActs {
         }
     }
 
-    fn report(&self, report: Report) -> bool {
-        self.reports.send(report).is_ok()
-    }
-
-    /// Ends the acts worker.
+    /// Disconnect this run's callbacks before dropping control connections.
+    /// Native hosts and their reattachment records belong to the next run.
     pub(crate) fn stop_reports(&self) {
-        let _ = self.report(Report::Stop);
+        self.reports.close();
+        let detached = std::mem::take(&mut *self.hosted.locked());
+        drop(detached);
     }
 
     pub(crate) fn mail(&self) -> &Path {
         &self.mail
-    }
-
-    /// The deliveries handed out, held while a claim decides what to hand
-    /// out, so concurrent claims never take the same delivery.
-    pub(crate) fn claims(&self) -> Claims<'_> {
-        Claims(self.claimed.locked())
     }
 
     /// Waits until no act of `request` runs, then holds it.
@@ -686,21 +710,21 @@ impl LiveActs {
         }
     }
 
-    /// Makes a delivery claimable and tells the session's hook. It is
-    /// released first: a claim running in between then takes it, and the
-    /// flag raised after is harmless, whereas the other order lets that
-    /// claim lower the flag and leaves the delivery pending with no flag.
-    pub(crate) fn hand_to_hook(&self, id: &str, session: &SessionId) -> std::io::Result<()> {
-        self.claims().release(id);
-        crate::mailbox::raise(&self.mail, session)
+    /// The authored route already permits a claim. The flag only saves
+    /// an empty hook exchange and is rebuilt after a failed write.
+    pub(crate) fn hand_to_hook(&self, session: &SessionId) -> std::io::Result<()> {
+        crate::mailbox::raise(&self.mail, session).inspect_err(|error| {
+            self.retry_mail.store(true, Ordering::Relaxed);
+            self.mailbox_failed("raise mail flag", error);
+        })
     }
 
-    /// The oldest request a hosted session waits on, by its protocol's
-    /// request ID.
-    pub(crate) fn host_request(&self, session: &SessionId) -> Option<ShownRequest> {
-        self.with_hosted(session, |h| Ok(h.request()))
-            .ok()
-            .flatten()
+    /// The oldest pending occurrence. A failed view does not establish absence.
+    pub(crate) fn host_request(
+        &self,
+        session: &SessionId,
+    ) -> Result<Option<ShownRequest>, SendFailure> {
+        self.with_hosted(session, HostedSession::request)
     }
 
     /// Whether the installed Claude Code asks the synchronous permission
@@ -763,7 +787,7 @@ impl LiveActs {
             &crate::hosting::Record {
                 session: session.to_string(),
                 protocol: polylogue_model::live::channel::HostProtocol::CodexAppServer,
-                protocol_session: Some(hosted.thread().to_owned()),
+                incarnation: None,
                 started_by: started_by.clone(),
                 start_request: Some(start_request.to_owned()),
             },
@@ -784,54 +808,30 @@ impl LiveActs {
 
     /// Takes a hosted session's connection in.
     pub(crate) fn hold(&self, session: &SessionId, hosted: HostedSession) {
-        if let HostedSession::Stdio(stdio) = &hosted {
-            // A message that waited for the running prompt is recorded
-            // when it is written, or `not_sent` when it is dropped.
-            let reports = self.reports.clone();
-            stdio.on_sent(Arc::new(move |delivery: &str, sent| {
-                let _ = reports.send(Report::Sent {
-                    delivery: delivery.to_owned(),
-                    sent,
-                });
-            }));
-            let reports = self.reports.clone();
-            stdio.on_failed(Arc::new(move |delivery: &str, detail| {
-                let _ = reports.send(Report::Failed {
-                    delivery: delivery.to_owned(),
-                    detail,
-                });
-            }));
-            let reports = self.reports.clone();
-            let session = session.clone();
-            stdio.on_queue(Arc::new(move |queued| {
-                let _ = reports.send(Report::Queued {
-                    session: session.clone(),
-                    queued,
-                });
-            }));
-        }
-        self.hosted
-            .locked()
-            .insert(session.to_string(), Arc::new(Mutex::new(hosted)));
+        let handle = Arc::new(Mutex::new(hosted));
+        self.reports
+            .while_open(|| self.hosted.locked().insert(session.to_string(), handle));
     }
 
-    pub(crate) fn watch_delivery(
+    /// Admit the write and its completion together. A late hook receipt
+    /// cannot claim to have queued a result past this generation's cutoff.
+    pub(crate) fn queue_delivery(
         &self,
+        writer: &polylogue_store::archive::writer::ArchiveSender,
         id: &str,
-        written: std::sync::mpsc::Receiver<
-            polylogue_store::Result<
-                polylogue_store::archive::writer::Committed<
-                    polylogue_store::user_writes::WriteResult,
-                >,
-            >,
-        >,
-    ) {
-        if !self.report(Report::DeliveryWrite {
-            id: id.into(),
-            written,
-        }) {
-            self.delivery_write_failed(id, "the acts worker stopped");
-        }
+        request: polylogue_model::user::UserRequest,
+    ) -> polylogue_store::Result<()> {
+        self.reports
+            .with_sender(|sender| {
+                let written = writer.accept_delivery(request)?;
+                sender
+                    .send(Report::DeliveryWrite {
+                        id: id.into(),
+                        written,
+                    })
+                    .map_err(|_| polylogue_store::StoreError::WriterGone)
+            })
+            .unwrap_or(Err(polylogue_store::StoreError::Stopped))
     }
 
     pub(crate) fn delivery_write_failed(&self, id: &str, error: impl std::fmt::Display) {
@@ -879,12 +879,7 @@ impl LiveActs {
                 HostProtocol::CodexAppServer => codex_socket
                     .as_ref()
                     .map_err(|error| std::io::Error::new(error.kind(), error.to_string()))
-                    .and_then(|socket| {
-                        HostedCodex::reattach(
-                            socket,
-                            record.protocol_session.as_deref().unwrap_or_default(),
-                        )
-                    })
+                    .and_then(|socket| HostedCodex::reattach(socket, session.native().as_str()))
                     .map(|(hosted, accepted)| {
                         (HostedSession::Codex(Box::new(hosted)), accepted, None)
                     }),
@@ -892,9 +887,14 @@ impl LiveActs {
                     crate::hosting::HostedStdio::reattach(
                         &crate::hosting::socket_path(&self.hosts, &key),
                         &record,
+                        self.reports.clone(),
                     )
                     .map(|(hosted, hello)| {
-                        (HostedSession::Stdio(hosted), hello.active, hello.submitted)
+                        (
+                            HostedSession::Stdio(hosted),
+                            hello.active.into_iter().collect(),
+                            Some(hello.submitted),
+                        )
                     })
                 }
             };
@@ -936,11 +936,26 @@ impl LiveActs {
     }
 
     /// Who started the hosted session `session` here, from its record.
-    pub(crate) fn host_starter(&self, session: &SessionId) -> Option<polylogue_model::Author> {
+    pub(crate) fn host_starter(
+        &self,
+        session: &SessionId,
+        shown: &ShownRequest,
+    ) -> Option<polylogue_model::Author> {
         crate::hosting::records(&self.hosts)
             .into_iter()
             .flatten()
-            .find(|(_, record)| record.session == session.to_string())
+            .find(|(_, record)| {
+                record.session == session.to_string()
+                    && match shown {
+                        ShownRequest::Codex(_) => {
+                            record.protocol
+                                == polylogue_model::live::channel::HostProtocol::CodexAppServer
+                        }
+                        ShownRequest::Stdio(question) => {
+                            record.incarnation.as_ref() == Some(&question.incarnation)
+                        }
+                    }
+            })
             .map(|(_, record)| record.started_by)
     }
 
@@ -965,6 +980,14 @@ impl LiveActs {
             .handle(session)
             .ok_or_else(|| SendFailure::NotSent("the session is not hosted".into()))?;
         let mut connection = handle.locked();
+        if !self
+            .handle(session)
+            .is_some_and(|current| Arc::ptr_eq(&current, &handle))
+        {
+            return Err(SendFailure::NotSent(
+                "the hosted connection was released".into(),
+            ));
+        }
         act(&mut connection)
     }
 
@@ -975,13 +998,13 @@ impl LiveActs {
         &self,
         session: &SessionId,
         text: &str,
-        delivery: Option<&str>,
-        before: Option<&BeforeSend<'_>>,
+        delivery: &str,
+        before: Option<(polylogue_model::Timestamp, &BeforeSend<'_>)>,
     ) -> Result<bool, SendFailure> {
         let handle = self
             .handle(session)
             .ok_or_else(|| SendFailure::NotSent("the session is not hosted".into()))?;
-        let Some(before) = before else {
+        let Some((deadline, before)) = before else {
             return handle.locked().send(text, delivery, None);
         };
         let connected = || {
@@ -1000,7 +1023,7 @@ impl LiveActs {
                 return Err(SendFailure::NotSent("the hosted connection is busy".into()));
             }
         };
-        hosted.send(text, delivery, Some(&connected))
+        hosted.send(text, delivery, Some((deadline, &connected)))
     }
 
     pub(crate) fn host_queued(&self, session: &SessionId, delivery: &str) -> bool {
@@ -1023,8 +1046,22 @@ impl LiveActs {
         self.with_hosted(session, |h| h.answer(shown, approve, text))
     }
 
-    pub(crate) fn host_interrupt(&self, session: &SessionId) -> Result<(), SendFailure> {
-        self.with_hosted(session, HostedSession::interrupt)
+    pub(crate) fn source_turn(&self, session: &SessionId) -> Result<String, SendFailure> {
+        self.with_hosted(session, HostedSession::turn)
+            .map_err(|error| {
+                SendFailure::NotSent(format!("could not identify the source turn: {error}"))
+            })?
+            .ok_or_else(|| {
+                SendFailure::NotSent("the source has no identifiable active turn".into())
+            })
+    }
+
+    pub(crate) fn host_interrupt(
+        &self,
+        session: &SessionId,
+        bound: Option<String>,
+    ) -> Result<(), SendFailure> {
+        self.with_hosted(session, |h| h.interrupt(bound))
     }
 
     /// Starts a resumed run, or queues it behind the session's run in
@@ -1033,37 +1070,22 @@ impl LiveActs {
         &self,
         run: ResumeRun,
     ) -> Result<Option<std::sync::mpsc::Receiver<Result<(), String>>>, String> {
-        {
-            let mut resuming = self.resuming.locked();
-            let key = run.session.to_string();
-            if let Some(queue) = resuming.get_mut(&key) {
-                queue.push_back(run);
-                return Ok(None);
-            }
-            resuming.insert(key, VecDeque::new());
-        }
-        let delivery = run.delivery.clone();
-        let session = run.session.clone();
-        let (started, wait) = std::sync::mpsc::channel();
-        if !self.report(Report::Resume(run, started)) {
-            // Nothing runs: the messages go back to the mailbox, where they
-            // are handled like any other.
-            self.claims().release(&delivery);
-            while let Some(queued) = self.resume_finished(&session) {
-                self.claims().release(&queued.delivery);
-            }
-            return Err("the daemon's resume worker is unavailable".into());
-        }
-        Ok(Some(wait))
-    }
-
-    /// Whether a delivery waits behind its session's running resume.
-    pub(crate) fn resume_queued(&self, delivery: &str) -> bool {
-        self.resuming
-            .locked()
-            .values()
-            .flatten()
-            .any(|run| run.delivery == delivery)
+        self.reports
+            .with_sender(|sender| {
+                let mut resuming = self.resuming.locked();
+                let key = run.session.to_string();
+                if let Some(queue) = resuming.get_mut(&key) {
+                    queue.push_back(run);
+                    return Ok(None);
+                }
+                let (started, wait) = std::sync::mpsc::channel();
+                if sender.send(Report::Resume(run, started)).is_err() {
+                    return Err("the daemon's resume worker is unavailable".into());
+                }
+                resuming.insert(key, VecDeque::new());
+                Ok(Some(wait))
+            })
+            .unwrap_or_else(|| Err("the daemon's resume worker is unavailable".into()))
     }
 
     /// The next run queued for a session, left in the queue; with none

@@ -93,11 +93,8 @@ fn filled() -> TestArchive {
     w.store_reading(detached, Some(&SOURCE_RECORD)).unwrap();
     for id in ["first-document", "second-document"] {
         let doc = super::documents::document(id, "this document has no session", 1);
-        w.store_reading(
-            super::documents::doc_batch(id, doc, true),
-            Some(&SOURCE_RECORD),
-        )
-        .unwrap();
+        w.store_reading(super::documents::doc_batch(id, doc), Some(&SOURCE_RECORD))
+            .unwrap();
     }
     settled(&w);
     w
@@ -128,11 +125,8 @@ fn tables(group: &str) -> Vec<&'static str> {
 /// commit numbers a row was written at are left out, and a column naming a
 /// session, message, event, document or block row names its ID. What the
 /// summary worker keeps to continue later runs depends on how the rows
-/// arrived, not on what they are, and is left out too: its fold checkpoints
-/// (`summary_resume`, one per run's end) and the state a summary keeps beside
-/// its rows (`summary_state.state`, with the transcript lines' cursor
-/// versions, which count appends and rewrites). The summaries' outputs are
-/// compared whole.
+/// arrived. Omit its fold checkpoints (`summary_resume`, one per run's end)
+/// and compare the summaries' outputs whole.
 fn rows(w: &TestArchive, groups: &[&str]) -> Vec<String> {
     let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
     crate::search::files::attach(&conn).unwrap();
@@ -155,7 +149,6 @@ fn rows(w: &TestArchive, groups: &[&str]) -> Vec<String> {
                     *c != "pk"
                         && *c != "marked"
                         && !c.ends_with("commit_number")
-                        && !(table == "summary_state" && *c == "state")
                 })
                 .map(|c| match c.as_str() {
                     "session_pk" => "(SELECT id FROM session WHERE pk=t.session_pk)".to_owned(),
@@ -239,43 +232,15 @@ fn rows(w: &TestArchive, groups: &[&str]) -> Vec<String> {
 /// whose rule for the group changed opens it, and runs the recompute the
 /// open queued to its end, one row per step.
 pub(super) fn recomputed(w: TestArchive, group: &str) -> (TestArchive, Vec<String>) {
-    let TestArchive {
-        mut writer,
-        _lock,
-        archive,
-        _dir,
-    } = w;
-    writer.stop();
-    drop(writer);
-    let root = archive.root.clone();
-    let index = archive.paths.index_db();
-    drop(archive);
-    drop(_lock);
-    let conn = rusqlite::Connection::open(&index).unwrap();
-    conn.execute(
-        "UPDATE meta SET value = json_set(value, '$.' || ?1 || '.rule', 0) WHERE key = 'group_versions'",
-        [group],
-    )
-    .unwrap();
-    drop(conn);
-    // In a test process that runs many archives at once, another thread
-    // may be starting a child process, which holds a copy of the lock's
-    // file until its program starts: the lock is free a moment later.
-    let (archive, lock) = loop {
-        match Archive::open_or_create(&root) {
-            Err(StoreError::Locked { .. }) => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            opened => break opened.unwrap(),
-        }
-    };
-    let writer = Writer::start(&archive).unwrap();
-    let w = TestArchive {
-        writer,
-        _lock: lock,
-        archive,
-        _dir,
-    };
+    let w = w.reopen_after(|index| {
+        let conn = rusqlite::Connection::open(index).unwrap();
+        conn.execute(
+            "UPDATE meta SET value = json_set(value, '$.' || ?1 || '.rule', 0)
+             WHERE key = 'group_versions'",
+            [group],
+        )
+        .unwrap();
+    });
     let mut groups = Vec::new();
     let mut steps = 0;
     while let Some(progress) = w.writer.recompute_step(1).unwrap() {
@@ -360,13 +325,29 @@ fn a_summary_recompute_equals_a_fresh_fill() {
 }
 
 #[test]
-fn an_active_path_recompute_equals_a_fresh_fill() {
+fn rebuilding_summaries_preserves_path_dependencies_and_transcript_versions() {
     let fresh = branched();
-    assert_eq!(
-        rows(&fresh, &["active_path"]),
-        [r#"active_path_elsewhere ["claude-code:shared","claude-code:first"]"#]
-    );
-    check_over(fresh, "active_path", &["active_path"]);
+    let layout = |w: &TestArchive| {
+        let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
+        let paths = conn.prepare("SELECT p.message_id, s.id FROM active_path_elsewhere p JOIN session s ON s.pk = p.session_pk")
+            .unwrap().query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(
+            paths,
+            [(
+                "claude-code:shared".to_owned(),
+                "claude-code:first".to_owned()
+            )]
+        );
+        conn.prepare("SELECT s.id, t.state, l.position, l.body FROM transcript_state t JOIN session s ON s.pk = t.session_pk JOIN transcript_line l ON l.session_pk = s.pk ORDER BY s.id, l.position")
+            .unwrap().query_map([], |row| Ok((row.get::<_, String>(0)?,row.get::<_, Vec<u8>>(1)?,row.get::<_, i64>(2)?,row.get::<_, Vec<u8>>(3)?)))
+            .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    };
+    let expected = layout(&fresh);
+    assert!(expected.iter().any(|row| row.0 == "claude-code:first"));
+    let (w, queued) = recomputed(fresh, "summary");
+    assert_eq!(queued, ["summary"]);
+    assert_eq!(layout(&w), expected);
 }
 
 #[test]
@@ -398,31 +379,12 @@ fn a_search_recompute_equals_a_fresh_fill() {
 fn invalid_search_files_recompute_search_and_keep_the_index() {
     let fresh = filled();
     let expected = rows(&fresh, &["parse", "search"]);
-    let TestArchive {
-        mut writer,
-        _lock,
-        archive,
-        _dir,
-    } = fresh;
-    writer.stop();
-    drop(writer);
-    let root = archive.root.clone();
-    let index = archive.paths.index_db();
-    drop(archive);
-    drop(_lock);
-    let conn = rusqlite::Connection::open(&index).unwrap();
-    crate::search::files::attach(&conn).unwrap();
-    conn.execute("UPDATE search_0.search_file SET number = 7", [])
-        .unwrap();
-    drop(conn);
-    let (archive, lock) = Archive::open_or_create(&root).unwrap();
-    let writer = Writer::start(&archive).unwrap();
-    let w = TestArchive {
-        writer,
-        _lock: lock,
-        archive,
-        _dir,
-    };
+    let w = fresh.reopen_after(|index| {
+        let conn = rusqlite::Connection::open(index).unwrap();
+        crate::search::files::attach(&conn).unwrap();
+        conn.execute("UPDATE search_0.search_file SET number = 7", [])
+            .unwrap();
+    });
     let mut queued = Vec::new();
     while let Some(progress) = w.writer.recompute_step(1).unwrap() {
         queued.push(progress.group);
@@ -438,12 +400,7 @@ fn invalid_search_files_recompute_search_and_keep_the_index() {
 /// every step reads the newest facts as of the last commit.
 #[test]
 fn capture_facts_taken_in_steps_in_either_direction_equal_one_pass() {
-    let TestArchive {
-        mut writer,
-        _lock,
-        archive,
-        _dir,
-    } = filled();
+    let (mut writer, archive, _lock, _dir) = filled().into_parts();
     writer.stop();
     drop(writer);
     let mut conn = rusqlite::Connection::open(archive.paths.index_db()).unwrap();

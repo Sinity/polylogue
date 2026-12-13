@@ -20,12 +20,13 @@ fn cli_read_shows_hook_error_events_in_every_format() {
     // The daemon has caught up: the pass that stored the summary has also
     // derived from it.
     let id = polylogue_model::SessionId::parse("claude-code:hooks").unwrap();
-    let stored = polylogue_store::ReadPool::open(&polylogue_store::Archive::at(&archive))
-        .unwrap()
-        .reader()
-        .unwrap()
-        .events(&id)
-        .unwrap();
+    let stored =
+        polylogue_store::ReadPool::observe(&polylogue_store::paths::HomePaths::of(&archive))
+            .unwrap()
+            .reader()
+            .unwrap()
+            .events(&id)
+            .unwrap();
     assert!(
         stored.iter().any(|event| event.data == summary),
         "{stored:?}"
@@ -121,14 +122,14 @@ fn hook_items(
     );
     assert!(output.status.success(), "{output:?}");
     let mut page = read_page(json(&output));
-    let mut items = super::read_current::Items::default();
+    let mut items = Items::default();
     let mut seen = std::collections::BTreeSet::new();
     loop {
         assert!(
             !page.document.items.is_empty(),
             "hook read made no progress"
         );
-        items.push(&page);
+        items.extend(&page.document.items);
         let Some(next) = page.document.footer.next else {
             break;
         };
@@ -138,5 +139,5 @@ fn hook_items(
         );
         page = followed_page(fixture, &next);
     }
-    items.into_values()
+    items.finish()
 }

@@ -11,6 +11,8 @@ fn first_page(daemon: &Daemon) -> String {
     let answer = test_daemon::read_call(polylogue_reading::ReadRequest {
         start: Default::default(),
         references: None,
+        accepted_question: None,
+        fixed_run: None,
         target: SESSION.into(),
         options: ReadOptions::default(),
         delivery: ReadDelivery::Page,
@@ -24,11 +26,7 @@ fn first_page(daemon: &Daemon) -> String {
 }
 
 fn resident(daemon: &Daemon) -> crate::protocol::status::Resident {
-    daemon
-        .warm
-        .summary(true)
-        .resident
-        .expect("a preparation ran")
+    daemon.warm.summary().resident.expect("a preparation ran")
 }
 
 #[test]

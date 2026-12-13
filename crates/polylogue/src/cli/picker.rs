@@ -7,20 +7,23 @@ use std::{future::Future, sync::Arc, time::Duration};
 mod matching;
 mod screen;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-pub use matching::{CANDIDATE_PAGE, FuzzyRows, fuzzy_page};
+pub use matching::Spool;
+#[cfg(test)]
+use matching::{CANDIDATE_PAGE, FuzzyRows, fuzzy_page};
 use screen::Screen;
 use std::sync::mpsc;
 
 pub type Result<T> = std::result::Result<T, Failure>;
 
-/// One selectable row, including the text used by fuzzy filtering.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Candidate {
-    pub reference: String,
-    pub title: String,
-    pub first_prompt: String,
-    pub repository: String,
-    pub description: String,
+pub use crate::protocol::line::Candidate;
+
+/// Server continuations are complete admitted calls. Ranks are private to
+/// this picker and never cross the daemon boundary.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub enum Cursor {
+    Call(Box<polylogue_model::read::ReadyCall>, usize),
+    Rank(matching::Rank),
+    File { byte: u64, ordinal: usize },
 }
 
 /// A transfer page, not a limit on the selection's size.
@@ -28,16 +31,17 @@ pub struct Candidate {
 pub struct Page {
     pub rows: Vec<Candidate>,
     pub count: Option<u64>,
-    pub next: Option<String>,
+    pub next: Option<Cursor>,
+    pub incomplete: bool,
 }
 
-#[derive(Clone, Debug)]
-pub enum Selection {
-    Query(String),
-    Ambiguous {
-        selection: String,
-        candidates: Vec<Candidate>,
-    },
+impl Page {
+    pub fn singleton(&self) -> bool {
+        !self.incomplete
+            && self.next.is_none()
+            && matches!(self.rows.as_slice(), [row] if row.ordinal == 0)
+            && self.count.is_none_or(|count| count == 1)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,7 +54,7 @@ pub enum Mode {
 #[derive(Clone, Debug)]
 pub struct PageRequest {
     pub selection: String,
-    pub cursor: Option<String>,
+    pub cursor: Option<Cursor>,
     /// Some text asks for catalog candidates through `fuzzy_page`; None asks
     /// the daemon to evaluate `selection` in query mode.
     pub fuzzy: Option<String>,
@@ -64,27 +68,19 @@ pub struct PreviewRequest {
     pub deadline: Duration,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Action {
-    Enter,
-    Read,
-    Browser,
-    Copy,
-}
-
 /// Pages and previews are cancellable futures. Actions run with the terminal
 /// restored, so a pager can take input and return to this same selection.
 pub trait Source: Send + Sync + 'static {
     fn page(&self, request: PageRequest) -> impl Future<Output = Result<Page>> + Send;
     fn preview(&self, request: PreviewRequest) -> impl Future<Output = Result<String>> + Send;
-    fn act(&self, action: Action, references: &[String]) -> Result<()>;
+    fn read(&self, reference: &str) -> Result<()>;
     /// Replaces the terminal's row list, in displayed order, with its question.
     fn shown(&self, selection: &str, rows: &[Candidate]) -> Result<()>;
 }
 
 #[derive(Clone, Debug)]
 pub struct Options {
-    pub selection: Selection,
+    pub selection: String,
     /// The words Enter will run, or empty to print references.
     pub enter: String,
     pub multiple: bool,
@@ -92,16 +88,15 @@ pub struct Options {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Choice {
-    Selected(Vec<String>),
+    Selected(Vec<(usize, String)>),
     Cancelled,
     Empty,
 }
 
-/// Opens over query rows or an ambiguity's candidates and returns references.
-/// A complete one-row selection runs the supplied Enter action directly.
-pub fn open<S: Source>(source: Arc<S>, options: Options) -> Result<Choice> {
+/// Returns occurrences in mark order. Only the caller runs the suffix.
+pub fn open<S: Source>(source: Arc<S>, options: Options, page: Page) -> Result<Choice> {
     let mut screen = Screen::terminal();
-    run(source, options, &mut screen)
+    run(source, options, page, &mut screen)
 }
 
 const PREVIEW_DEADLINE: Duration = Duration::from_millis(100);
@@ -114,8 +109,6 @@ enum Command {
     Mark,
     Enter,
     Read,
-    Browser,
-    Copy,
     Print,
     Mode,
     Preview,
@@ -169,7 +162,6 @@ fn keys() -> &'static [Key] {
         for (action, label, command) in [
             (web_shell::keys::KeyAction::Next, "^j down", Next),
             (web_shell::keys::KeyAction::Previous, "^k up", Previous),
-            (web_shell::keys::KeyAction::CopyMenu, "^y copy", Copy),
         ] {
             let key = web_shell::keys::KEYS
                 .iter()
@@ -184,7 +176,6 @@ fn keys() -> &'static [Key] {
         }
         for (letter, label, command) in [
             ('r', "^r read", Read),
-            ('o', "^o browser", Browser),
             ('p', "^p print", Print),
             ('e', "^e query/fuzzy", Mode),
             ('/', "^/ preview", Preview),
@@ -342,39 +333,72 @@ impl Overview {
     }
 }
 
+/// Resume and local ranks have forward-only cursors. A cursor can include
+/// a whole admitted call, so keep the path back in an anonymous file, with
+/// one trailing length per entry for reverse traversal.
+#[derive(Default)]
+struct BackPages(Option<std::fs::File>);
+
+impl BackPages {
+    fn push(&mut self, cursor: &Cursor) -> std::io::Result<()> {
+        use std::io::Write;
+        if self.0.is_none() {
+            self.0 = Some(tempfile::tempfile()?);
+        }
+        let file = self.0.as_mut().expect("opened history");
+        let bytes = serde_json::to_vec(cursor)?;
+        file.write_all(&bytes)?;
+        file.write_all(&(bytes.len() as u64).to_le_bytes())
+    }
+
+    fn pop(&mut self) -> std::io::Result<Option<Cursor>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let Some(file) = &mut self.0 else {
+            return Ok(None);
+        };
+        if file.stream_position()? == 0 {
+            return Ok(None);
+        }
+        let end = file.seek(SeekFrom::Current(-8))?;
+        let mut length = [0; 8];
+        file.read_exact(&mut length)?;
+        let size = u64::from_le_bytes(length);
+        let start = end
+            .checked_sub(size)
+            .ok_or_else(|| std::io::Error::other("invalid picker history"))?;
+        file.seek(SeekFrom::Start(start))?;
+        let cursor = serde_json::from_reader(std::io::BufReader::new((&mut *file).take(size)))?;
+        file.seek(SeekFrom::Start(start))?;
+        Ok(Some(cursor))
+    }
+}
+
 struct State {
     selection: String,
-    ambiguous: Option<Vec<Candidate>>,
     mode: Mode,
     fuzzy: String,
     query: String,
     page: CurrentPage,
-    cursors: Vec<Option<String>>,
-    page_number: usize,
-    marked: Vec<String>,
+    cursor: Option<Cursor>,
+    back: BackPages,
+    marked: Vec<(usize, String)>,
     preview: bool,
     overview: Overview,
     /// Why the last action failed.
     message: String,
-    shown: (String, Vec<String>),
+    shown: (String, Vec<Candidate>),
 }
 impl State {
     /// The picker opens on a loaded page, read at `cursor`.
-    fn new(
-        selection: String,
-        ambiguous: Option<Vec<Candidate>>,
-        cursor: Option<String>,
-        page: Page,
-    ) -> Self {
+    fn new(selection: String, cursor: Option<Cursor>, page: Page) -> Self {
         Self {
             query: selection.clone(),
             selection,
-            ambiguous,
             mode: Mode::Fuzzy,
             fuzzy: String::new(),
             page: CurrentPage::loaded(page, Highlight::First),
-            cursors: vec![cursor],
-            page_number: 0,
+            cursor,
+            back: BackPages::default(),
             marked: Vec::new(),
             preview: true,
             overview: Overview::Absent,
@@ -406,7 +430,7 @@ impl State {
         PageRequest {
             selection: self.selection().to_owned(),
             fuzzy: (self.mode == Mode::Fuzzy).then(|| self.fuzzy.clone()),
-            cursor: self.cursors[self.page_number].clone(),
+            cursor: self.cursor.clone(),
         }
     }
     fn highlighted(&self) -> Option<&Candidate> {
@@ -417,10 +441,13 @@ impl State {
             CurrentPage::Loading { .. } | CurrentPage::Failed(_) => None,
         }
     }
-    fn chosen(&self) -> Vec<String> {
+    fn chosen(&self) -> Vec<(usize, String)> {
+        if self.highlighted().is_none() {
+            return Vec::new();
+        }
         if self.marked.is_empty() {
             self.highlighted()
-                .map(|row| vec![row.reference.clone()])
+                .map(|row| vec![(row.ordinal, row.reference.clone())])
                 .unwrap_or_default()
         } else {
             self.marked.clone()
@@ -432,14 +459,6 @@ impl State {
         runtime: &tokio::runtime::Runtime,
     ) -> PickerWork<Page> {
         let request = self.request();
-        if self.mode == Mode::Fuzzy
-            && let Some(rows) = &self.ambiguous
-        {
-            let rows = rows.clone();
-            return PickerWork::start(runtime, async move {
-                fuzzy_page(rows, &request, CANDIDATE_PAGE)
-            });
-        }
         PickerWork::start(runtime, async move { source.page(request).await })
     }
 
@@ -447,7 +466,7 @@ impl State {
     // loading to loaded or failed. `restart` and `move_row` decide which page
     // to load and call `load`.
 
-    /// Asks for the page `page_number` names, in place of whatever was shown
+    /// Asks for the page at the current cursor, in place of whatever was shown
     /// or on its way.
     fn load<S: Source>(
         &mut self,
@@ -471,7 +490,10 @@ impl State {
         };
         self.page = match reply {
             Ok(page) => CurrentPage::loaded(page, *highlight),
-            Err(error) => CurrentPage::Failed(error.message.clone()),
+            Err(error) => {
+                self.marked.clear();
+                CurrentPage::Failed(error.message.clone())
+            }
         };
         self.message.clear();
         self.overview = Overview::Absent;
@@ -479,8 +501,8 @@ impl State {
     }
     /// A changed filter, query or mode starts again from the first page.
     fn restart<S: Source>(&mut self, source: &Arc<S>, runtime: &tokio::runtime::Runtime) {
-        self.cursors = vec![None];
-        self.page_number = 0;
+        self.cursor = None;
+        self.back = BackPages::default();
         self.marked.clear();
         self.message.clear();
         self.load(source, runtime, Highlight::First);
@@ -492,7 +514,7 @@ impl State {
         next: bool,
         source: &Arc<S>,
         runtime: &tokio::runtime::Runtime,
-    ) {
+    ) -> Result<()> {
         self.overview = Overview::Absent;
         let later = match &mut self.page {
             CurrentPage::Loaded {
@@ -500,63 +522,56 @@ impl State {
             } => {
                 if next && *highlighted + 1 < page.rows.len() {
                     *highlighted += 1;
-                    return;
+                    return Ok(());
                 }
                 if !next && *highlighted > 0 {
                     *highlighted -= 1;
-                    return;
+                    return Ok(());
                 }
                 page.next.clone()
             }
             CurrentPage::Loading { .. } | CurrentPage::Failed(_) => None,
         };
         if next {
-            let Some(cursor) = later else { return };
-            self.cursors.truncate(self.page_number + 1);
-            self.cursors.push(Some(cursor));
-            self.page_number += 1;
+            let Some(cursor) = later else { return Ok(()) };
+            if let Some(current) = &self.cursor {
+                self.back.push(current).map_err(Failure::io)?;
+            }
+            self.cursor = Some(cursor);
             self.load(source, runtime, Highlight::First);
-        } else if self.page_number > 0 {
-            self.page_number -= 1;
+        } else if self.cursor.is_some() {
+            self.cursor = self.back.pop().map_err(Failure::io)?;
             self.load(source, runtime, Highlight::Last);
         }
+        Ok(())
     }
 }
 
-fn run<S: Source>(source: Arc<S>, options: Options, screen: &mut Screen) -> Result<Choice> {
+fn run<S: Source>(
+    source: Arc<S>,
+    options: Options,
+    page: Page,
+    screen: &mut Screen,
+) -> Result<Choice> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
         .build()
         .map_err(Failure::io)?;
-    let (selection, ambiguous) = match options.selection.clone() {
-        Selection::Query(selection) => (selection, None),
-        Selection::Ambiguous {
-            selection,
-            candidates,
-        } => (selection, Some(candidates)),
-    };
-    // No terminal mode is changed until the cardinality is known.
-    let mut request = PageRequest {
-        selection: selection.clone(),
-        cursor: None,
-        fuzzy: Some(String::new()),
-    };
-    let mut page = if let Some(rows) = &ambiguous {
-        fuzzy_page(rows.clone(), &request, CANDIDATE_PAGE)?
-    } else {
-        runtime.block_on(source.page(request.clone()))?
-    };
-    // Empty transfer pages do not imply that a selection is empty.
-    while page.rows.is_empty() && page.next.is_some() {
-        request.cursor = page.next;
-        page = runtime.block_on(source.page(request.clone()))?;
-    }
+    let selection = options.selection.clone();
     if page.rows.is_empty() {
+        if page.incomplete {
+            return Err(Failure::not_yet_available(
+                "the picker received incomplete rows",
+            ));
+        }
         return Ok(Choice::Empty);
     }
-    if page.rows.len() == 1 && page.next.is_none() {
-        return finish(&*source, &options, vec![page.rows[0].reference.clone()]);
+    if page.singleton() {
+        return Ok(Choice::Selected(vec![(
+            page.rows[0].ordinal,
+            page.rows[0].reference.clone(),
+        )]));
     }
     if !screen.is_terminal() {
         let candidates = page
@@ -584,23 +599,13 @@ fn run<S: Source>(source: Arc<S>, options: Options, screen: &mut Screen) -> Resu
         failure.error = failure.error.with_candidates(candidates);
         return Err(failure);
     }
-    let mut state = State::new(selection, ambiguous, request.cursor, page);
+    let mut state = State::new(selection, None, page);
     screen.enter()?;
-    let result = interact(source.clone(), &options, screen, &runtime, &mut state);
+    let result = interact(source, &options, screen, &runtime, &mut state);
     let restored = screen.leave();
     let choice = result?;
     restored?;
-    match choice {
-        Choice::Selected(references) => finish(&*source, &options, references),
-        Choice::Cancelled | Choice::Empty => Ok(choice),
-    }
-}
-
-fn finish(source: &impl Source, options: &Options, references: Vec<String>) -> Result<Choice> {
-    if !options.enter.is_empty() {
-        source.act(Action::Enter, &references)?;
-    }
-    Ok(Choice::Selected(references))
+    Ok(choice)
 }
 
 fn interact<S: Source>(
@@ -661,28 +666,26 @@ fn interact<S: Source>(
             Some(Command::Cancel) => return Ok(Choice::Cancelled),
             Some(Command::Enter) => {
                 let chosen = state.chosen();
-                if !chosen.is_empty() && !matches!(state.page, CurrentPage::Loading { .. }) {
+                if !chosen.is_empty() {
                     return Ok(Choice::Selected(chosen));
                 }
             }
             Some(Command::Next | Command::Previous) => {
-                state.move_row(matches!(command, Some(Command::Next)), &source, runtime);
+                state.move_row(matches!(command, Some(Command::Next)), &source, runtime)?;
             }
             Some(Command::Mark) => {
                 if let Some(row) = state.highlighted().cloned() {
-                    if let Some(index) = state
-                        .marked
-                        .iter()
-                        .position(|reference| reference == &row.reference)
-                    {
+                    if let Some(index) = state.marked.iter().position(|(ordinal, reference)| {
+                        *ordinal == row.ordinal && reference == &row.reference
+                    }) {
                         state.marked.remove(index);
                     } else {
                         if !options.multiple {
                             state.marked.clear();
                         }
-                        state.marked.push(row.reference);
+                        state.marked.push((row.ordinal, row.reference));
                     }
-                    state.move_row(true, &source, runtime);
+                    state.move_row(true, &source, runtime)?;
                 }
             }
             Some(Command::Mode) => {
@@ -695,17 +698,12 @@ fn interact<S: Source>(
             Some(Command::Preview) => {
                 state.preview = !state.preview;
             }
-            Some(Command::Read | Command::Browser | Command::Copy) => {
+            Some(Command::Read) => {
                 if let Some(row) = state.highlighted() {
                     let reference = row.reference.clone();
-                    let action = match command {
-                        Some(Command::Read) => Action::Read,
-                        Some(Command::Browser) => Action::Browser,
-                        _ => Action::Copy,
-                    };
                     state.overview = Overview::Absent;
                     screen.leave()?;
-                    let result = source.act(action, &[reference]);
+                    let result = source.read(&reference);
                     screen.enter()?;
                     if let Err(error) = result {
                         state.message = error.message.clone();
@@ -798,7 +796,13 @@ fn draw(
     height: u16,
 ) -> Result<()> {
     let width = width.saturating_sub(1).max(4) as usize;
-    let footer = wrapped(&screen::safe_line(&footer(&options.enter)), width);
+    if height < 5 || width < 6 {
+        return Err(Failure::bad_request(
+            "terminal too small to display picker rows",
+        ));
+    }
+    let mut footer = wrapped(&screen::safe_line(&footer(&options.enter)), width);
+    footer.truncate(usize::from(height) - 4);
     let available = (height as usize).saturating_sub(footer.len() + 3);
     let preview_lines = if state.preview {
         (available / 2).min(6)
@@ -826,15 +830,6 @@ fn draw(
         } => {
             let shown =
                 &page.rows[(*top).min(page.rows.len())..(*top + row_lines).min(page.rows.len())];
-            // Only a loaded page replaces the terminal's row list.
-            let remembered = (
-                selection.to_owned(),
-                shown.iter().map(|row| row.reference.clone()).collect(),
-            );
-            if remembered != state.shown {
-                source.shown(selection, shown)?;
-                state.shown = remembered;
-            }
             let count = page
                 .count
                 .map_or_else(|| "?".into(), |count| count.to_string());
@@ -842,7 +837,11 @@ fn draw(
                 shown,
                 Some(*highlighted),
                 *top,
-                format!("{count} rows"),
+                if page.incomplete {
+                    format!("{count} rows (incomplete)")
+                } else {
+                    format!("{count} rows")
+                },
                 &state.message,
             )
         }
@@ -868,13 +867,21 @@ fn draw(
             } else {
                 " "
             },
-            if state.marked.contains(&row.reference) {
+            if state
+                .marked
+                .iter()
+                .any(|(ordinal, target)| *ordinal == row.ordinal && target == &row.reference)
+            {
                 "*"
             } else {
                 " "
             },
             index + 1,
-            screen::safe_line(&row.title),
+            screen::safe_line(if row.title.is_empty() {
+                &row.reference
+            } else {
+                &row.title
+            }),
             screen::safe_line(&row.repository),
             screen::safe_line(&row.description)
         ));
@@ -898,7 +905,17 @@ fn draw(
     }
     lines.push(screen::safe_line(message));
     lines.extend(footer);
-    screen.draw(&lines)
+    if let Err(error) = screen.draw(&lines) {
+        source.shown(selection, &[])?;
+        return Err(error);
+    }
+    if matches!(state.page, CurrentPage::Loaded { .. })
+        && (state.shown.0 != selection || state.shown.1 != shown)
+    {
+        source.shown(selection, shown)?;
+        state.shown = (selection.to_owned(), shown.to_vec());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

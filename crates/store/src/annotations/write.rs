@@ -16,13 +16,14 @@ use std::collections::HashMap;
 type Hash<'a> = dyn Fn(&Reference) -> Result<Option<BlobHash>> + 'a;
 type QuoteOf<'a> = dyn Fn(&Reference) -> Result<Option<Quote>> + 'a;
 
-#[derive(Clone, Copy)]
 pub(crate) struct WriteContext<'a> {
     pub request: &'a UserRequest,
     pub counter: i64,
     pub hash: &'a Hash<'a>,
     pub quote: &'a QuoteOf<'a>,
     pub mode: SettingMode,
+    pub facts: &'a mut Vec<AnnotationFact>,
+    pub reused_page: Option<&'a str>,
 }
 
 fn exact_fact(conn: &Connection, reference: &Reference) -> Result<AnnotationFact> {
@@ -181,7 +182,8 @@ fn validate_value(
 
 /// Withdrawals of alternates are checked here; withdrawals of annotations are
 /// checked by the request rules, which see this request's earlier writes.
-fn check_alternate_targets(conn: &Connection, statement: &NewAnnotation) -> Result<()> {
+fn alternate_targets(conn: &Connection, statement: &NewAnnotation) -> Result<BTreeSet<String>> {
+    let mut roots = BTreeSet::new();
     for link in &statement.links {
         let (
             LinkRole::Withdraws,
@@ -193,23 +195,20 @@ fn check_alternate_targets(conn: &Connection, statement: &NewAnnotation) -> Resu
         else {
             continue;
         };
-        let revisions = AlternateLinks::new(conn)?.revisions(&revision.root)?;
         let found = match &revision.revision {
-            None => !revisions.is_empty(),
-            Some(id) => revisions.iter().any(|known| known.rev == *id),
+            None => conn
+                .prepare_cached("SELECT 1 FROM authored.alternate WHERE root=?1 LIMIT 1")?
+                .exists([&revision.root])?,
+            Some(id) => conn
+                .prepare_cached("SELECT 1 FROM authored.alternate WHERE id=?1 AND root=?2")?
+                .exists(params![id, revision.root])?,
         };
         if !found {
             return Err(StoreError::NotFound(link.reference.to_string()));
         }
+        roots.insert(Entity::Alternate.key(&revision.root));
     }
-    Ok(())
-}
-
-/// A statement ready to place: its validated content and its slots.
-struct PreparedStatement {
-    statement: NewAnnotation,
-    unique: Option<authored::Unique>,
-    span_quotes: HashMap<Reference, Vec<String>>,
+    Ok(roots)
 }
 
 fn refusal(kind: &NewAnnotation, refused: Refused<StoreError>) -> StoreError {
@@ -245,7 +244,7 @@ fn refusal(kind: &NewAnnotation, refused: Refused<StoreError>) -> StoreError {
             crate::StoreError::internal(format!("write {write} of this request was refused"))
         }
         Refusal::Cycle(revision) => Reason::WithdrawalCycle {
-            revision: revision.to_string(),
+            revision: reference(&revision).to_string(),
         }
         .into(),
         Refusal::Links(error) => error,
@@ -303,38 +302,80 @@ pub(crate) fn write_parts_preparing(
     accept(conn, statements, true, context, saved).map(|(_, parts)| parts)
 }
 
-/// Inserts one write of the request being checked, under the ID it will
-/// take, and recomputes its family's current revisions. Only `accept` calls
-/// this, inside a savepoint it rolls back.
-fn preview(
-    conn: &Connection,
-    request: &UserRequest,
-    id: &str,
-    statement: &NewAnnotation,
-    counter: i64,
-) -> Result<()> {
-    let mut root = id.to_owned();
-    for link in &statement.links {
-        if let (LinkRole::Revises, Reference::Annotation(base)) = (link.role, &link.reference) {
-            root = base.root.clone();
+fn text_and_relations(statement: &mut NewAnnotation) -> Result<HashMap<Reference, Vec<String>>> {
+    let text_links = statement
+        .text()
+        .map(polylogue_model::markdown::links)
+        .transpose()
+        .map_err(|error| crate::StoreError::Selection {
+            code: match &error {
+                polylogue_model::markdown::TextError::NotBuilt { .. } => {
+                    polylogue_model::Code::NotBuilt
+                }
+                _ => polylogue_model::Code::BadValue,
+            },
+            message: error.to_string(),
+        })?
+        .unwrap_or_default();
+    // These links follow the text, including when an edit clears it.
+    statement.links.retain(|link| {
+        !matches!(
+            link.role,
+            LinkRole::Mentions | LinkRole::Cites | LinkRole::Embeds
+        )
+    });
+    let mut span_quotes = HashMap::<Reference, Vec<String>>::new();
+    for link in text_links {
+        if matches!(link.reference, Reference::Span { .. }) && !link.quotes.is_empty() {
+            span_quotes
+                .entry(link.reference.clone())
+                .or_default()
+                .extend(link.quotes);
         }
+        statement.links.push(NewAnnotationLink {
+            role: link.role,
+            reference: link.reference,
+        });
     }
-    let links = statement
+    // A relation is a statement about the revision it relates to, so it
+    // also points `about` it; "everything about X" is then one lookup.
+    let relations: Vec<Reference> = statement
         .links
         .iter()
-        .map(|link| AnnotationLink {
-            role: link.role,
-            reference: link.reference.clone(),
-            seen_hash: None,
-            quote: None,
-        })
+        .filter(|link| link.role.is_relation())
+        .map(|link| link.reference.clone())
         .collect();
-    let fact =
-        AnnotationFact::from_request(id.into(), root.clone(), statement.clone(), links, request);
-    insert(conn, &fact, &[], counter)?;
-    current_revisions::recompute(conn, [root].into())
+    for reference in relations {
+        if !statement
+            .links
+            .iter()
+            .any(|link| link.role == LinkRole::About && link.reference == reference)
+        {
+            statement.links.push(NewAnnotationLink {
+                role: LinkRole::About,
+                reference,
+            });
+        }
+    }
+    Ok(span_quotes)
 }
 
+/// Only saved definitions and links to current text read the currency
+/// index. Placement reads the actual revision graph directly.
+fn needs_current(statement: &NewAnnotation) -> bool {
+    statement.kind == AnnotationKind::SavedQuery
+        || statement.links.iter().any(|link| {
+            link.role.uses_text_hash()
+                && matches!(
+                    &link.reference,
+                    Reference::Annotation(RevisionReference { revision: None, .. })
+                        | Reference::Span { .. }
+                )
+        })
+}
+
+/// The caller owns the transaction. Insert each witnessed fact before
+/// resolving the next statement, so skipped ordinals have no presence.
 fn accept(
     conn: &Connection,
     statements: &[NewAnnotation],
@@ -348,114 +389,12 @@ fn accept(
         hash,
         quote,
         mode,
+        facts,
+        reused_page,
     } = context;
     if statements.is_empty() {
         return Err(Reason::NoStatements {}.into());
     }
-    let operator = request.authorship.author == polylogue_model::Author::Operator;
-    // Each write is checked against the archive as it stands after the
-    // request's earlier writes, so a later write may name an earlier one (a
-    // saved query using one defined before it, an annotation of a rubric
-    // written before it). The earlier writes are previewed under their final
-    // IDs inside a savepoint that is rolled back before the plan below places
-    // them all against the archive as it was.
-    conn.execute_batch("SAVEPOINT preview")?;
-    let previewed = (|| -> Result<Vec<PreparedStatement>> {
-        let mut prepared = Vec::with_capacity(statements.len());
-        for (index, original) in statements.iter().enumerate() {
-            let mut statement = original.clone();
-            let text_links = statement
-                .text()
-                .map(polylogue_model::markdown::links)
-                .transpose()
-                .map_err(|error| crate::StoreError::Selection {
-                    code: match &error {
-                        polylogue_model::markdown::TextError::NotBuilt { .. } => {
-                            polylogue_model::Code::NotBuilt
-                        }
-                        _ => polylogue_model::Code::BadValue,
-                    },
-                    message: error.to_string(),
-                })?
-                .unwrap_or_default();
-            // These links follow the text, including when an edit clears it.
-            statement.links.retain(|link| {
-                !matches!(
-                    link.role,
-                    LinkRole::Mentions | LinkRole::Cites | LinkRole::Embeds
-                )
-            });
-            let mut span_quotes = HashMap::new();
-            for link in text_links {
-                if matches!(link.reference, Reference::Span { .. }) && !link.quotes.is_empty() {
-                    span_quotes.insert(link.reference.clone(), link.quotes);
-                }
-                statement.links.push(NewAnnotationLink {
-                    role: link.role,
-                    reference: link.reference,
-                });
-            }
-            // A relation is a statement about the revision it relates to, so it
-            // also points `about` it; "everything about X" is then one lookup.
-            let relations: Vec<Reference> = statement
-                .links
-                .iter()
-                .filter(|link| link.role.is_relation())
-                .map(|link| link.reference.clone())
-                .collect();
-            for reference in relations {
-                if !statement
-                    .links
-                    .iter()
-                    .any(|link| link.role == LinkRole::About && link.reference == reference)
-                {
-                    statement.links.push(NewAnnotationLink {
-                        role: LinkRole::About,
-                        reference,
-                    });
-                }
-            }
-            if statement.kind == AnnotationKind::Setting
-                && let Some(key) = statement.key.as_deref()
-            {
-                polylogue_model::settings::authorize_change(key, &request.authorship.author)?;
-            }
-            let (value, rubric) =
-                validate_value(conn, request, &mut statement, live_value, mode, saved)?;
-            check_alternate_targets(conn, &statement)?;
-            for link in &statement.links {
-                if link.role != LinkRole::Revises {
-                    continue;
-                }
-                if let Reference::Annotation(RevisionReference {
-                    revision: Some(id), ..
-                }) = &link.reference
-                    && let Some(base) = get(conn, id)?
-                    && base.fact.kind != statement.kind
-                {
-                    return Err(Reason::RevisionChangesKind {}.into());
-                }
-            }
-            let unique = statement
-                .unique(&value, &request.authorship.author, rubric.as_ref())
-                .map_err(|error| Reason::BadAnnotation {
-                    problem: error.to_string(),
-                })?;
-            // Only a write that a later one could name is previewed.
-            if index + 1 < statements.len() {
-                let id = authored::write_id(&request.id, index + 1, statements.len());
-                preview(conn, request, &id, &statement, counter)?;
-            }
-            prepared.push(PreparedStatement {
-                statement,
-                unique,
-                span_quotes,
-            });
-        }
-        Ok(prepared)
-    })();
-    conn.execute_batch("ROLLBACK TO preview; RELEASE preview")?;
-    let prepared = previewed?;
     let arrival = Arrival {
         author: request.authorship.author.to_string(),
         via: request.authorship.via.as_str().into(),
@@ -467,35 +406,40 @@ fn accept(
         },
     };
     let mut store = StoredLinks::new(conn)?;
-    let mut plan = Plan::new(request.id.clone(), prepared.len(), arrival, &mut store);
-    let mut first = None;
-    let mut written = false;
     let mut parts = Vec::with_capacity(statements.len());
-    let mut pages = pages::PlannedPages::new(
-        &request.id,
-        &prepared
-            .iter()
-            .map(|prepared| &prepared.statement)
-            .collect::<Vec<_>>(),
-    );
+    let mut affected = BTreeSet::new();
+    let mut dirty = BTreeSet::new();
     let mut withdrew = false;
-    for (
-        index,
-        PreparedStatement {
-            mut statement,
-            mut unique,
-            span_quotes,
-        },
-    ) in prepared.into_iter().enumerate()
-    {
-        // A page record that later records of the request are placed on
-        // makes the page only when no page has the name; it never revises
-        // the record of the page that has it.
-        if pages.before(conn, index, &mut statement)?
-            && let Some(unique) = &mut unique
+    let mut revised = false;
+    for (index, original) in statements.iter().enumerate() {
+        if index == 0
+            && let Some(id) = reused_page
         {
-            unique.when_held = authored::WhenHeld::Already;
+            parts.push(UserOutcome {
+                id: id.into(),
+                repeat: true,
+            });
+            continue;
         }
+        let mut statement = original.clone();
+        let span_quotes = text_and_relations(&mut statement)?;
+        if !dirty.is_empty() && needs_current(&statement) {
+            current_revisions::recompute(conn, std::mem::take(&mut dirty))?;
+        }
+        if statement.kind == AnnotationKind::Setting
+            && let Some(key) = statement.key.as_deref()
+        {
+            polylogue_model::settings::authorize_change(key, &request.authorship.author)?;
+        }
+        let (value, rubric) =
+            validate_value(conn, request, &mut statement, live_value, mode, saved)?;
+        pages::bind_links(conn, &mut statement, counter)?;
+        let alternates = alternate_targets(conn, &statement)?;
+        let unique = statement
+            .unique(&value, &request.authorship.author, rubric.as_ref())
+            .map_err(|error| Reason::BadAnnotation {
+                problem: error.to_string(),
+            })?;
         let mut revises = Vec::new();
         let mut withdraws = Vec::new();
         for link in &statement.links {
@@ -506,70 +450,57 @@ fn accept(
                         root,
                         revision: Some(id),
                     }),
-                ) => revises.push(Revision::new(root, id)),
+                ) => revises.push(Entity::Annotation.revision(root, id)),
                 (LinkRole::Withdraws, Reference::Annotation(revision)) => {
-                    withdraws.push(target(revision))
+                    withdraws.push(Entity::Annotation.target(revision))
                 }
                 _ => {}
             }
         }
-        withdrew |= !withdraws.is_empty();
-        let write = Write {
-            kind: statement.kind.as_str().into(),
-            key: statement.key.clone(),
-            value: statement.value.clone(),
-            body: (statement.clone(), span_quotes),
-            revises,
-            withdraws,
-            unique,
-        };
+        let id = authored::write_id(&request.id, index + 1, statements.len());
+        let mut plan = Plan::new(Entity::Annotation.key(&id), 1, arrival.clone(), &mut store);
         let placed = plan
-            .add(write)
-            .map_err(|refused| refusal(&statement, refused))?;
-        pages.after(index, &statement, &placed)?;
+            .add(Write {
+                kind: statement.kind.as_str().into(),
+                key: statement.key.clone(),
+                value: statement.value.clone(),
+                body: (),
+                revises,
+                withdraws,
+                unique,
+            })
+            .map_err(|error| refusal(&statement, error))?;
+        let mut planned = plan.finish().map_err(|error| refusal(&statement, error))?;
         match placed {
-            Placed::Written { revision, .. } => {
-                first.get_or_insert_with(|| revision.rev.clone());
+            Placed::Already { heads } => {
+                let head = heads.first().expect("an occupied slot has a holder");
                 parts.push(UserOutcome {
-                    id: revision.rev,
+                    id: native(&head.rev).into(),
+                    repeat: true,
+                });
+                continue;
+            }
+            Placed::Written { revision, .. } => {
+                parts.push(UserOutcome {
+                    id: native(&revision.rev).into(),
                     repeat: false,
                 });
-                written = true;
-            }
-            Placed::Already { heads } => {
-                if let Some(head) = heads.first() {
-                    first.get_or_insert(head.rev.clone());
-                    parts.push(UserOutcome {
-                        id: head.rev.clone(),
-                        repeat: true,
-                    });
-                }
             }
         }
-    }
-    let planned = plan
-        .finish()
-        .map_err(|refused| refusal(statements.first().expect("a nonempty request"), refused))?;
-    if !operator
-        && planned
-            .records
-            .iter()
-            .any(|record| !record.header.revises.is_empty() || !record.header.withdraws.is_empty())
-    {
-        // A family withdrawal or a withdrawal of a withdrawal can change
-        // the current setting. Check the same roots we will recompute.
-        let mut settings = conn.prepare_cached(
-            "SELECT DISTINCT key FROM authored.annotation WHERE root=?1 AND kind='setting' AND key IS NOT NULL",
-        )?;
-        for root in &planned.affected_roots {
-            for key in settings.query_map([root], |row| row.get::<_, String>(0))? {
-                polylogue_model::settings::authorize_change(&key?, &request.authorship.author)?;
-            }
-        }
-    }
-    for record in &planned.records {
+        let record = planned.records.pop().expect("one placed record");
         let header = &record.header;
-        let (statement, span_quotes) = &record.body;
+        // Alternate edges stay inside one family and never withdraw
+        // anything themselves. Undo through an annotation, in contrast,
+        // follows all of its outgoing targets in Plan's affected_roots.
+        dirty.extend(alternates);
+        withdrew |= !header.withdraws.is_empty();
+        revised |= !header.revises.is_empty();
+        if conn
+            .prepare_cached("SELECT 1 FROM authored.annotation WHERE id=?1")?
+            .exists([&id])?
+        {
+            return Err(StoreError::Conflict(id.clone()));
+        }
         let mut links = Vec::with_capacity(statement.links.len() + header.revises.len());
         for link in statement
             .links
@@ -591,9 +522,10 @@ fn accept(
                 && matches!(reference, Reference::Session(_));
             let source_quote = quote(&reference)?;
             if let LinkRole::Cites = role
-                && let Some(actual) = &source_quote
                 && let Some(quotes) = span_quotes.get(&reference)
-                && quotes.iter().any(|written| written != &actual.exact)
+                && source_quote
+                    .as_ref()
+                    .is_some_and(|actual| quotes.iter().any(|written| written != &actual.exact))
             {
                 return Err(StoreError::Selection {
                     code: polylogue_model::Code::BadValue,
@@ -612,32 +544,38 @@ fn accept(
             });
         }
         let fact = canonical_fact(&AnnotationFact::from_request(
-            header.rev.clone(),
-            header.root.clone(),
-            statement.clone(),
+            id,
+            native(&header.root).into(),
+            statement,
             links,
             request,
         ))?;
-        insert(conn, &fact, &record.slots, counter)?;
-        // A later record of this request may name a family this one starts
-        // (a slot showing the note written before it); the text hash of that
-        // link reads the family's current revision. A new family holds this
-        // one revision, so recomputing it alone moves no other root's rows.
-        if fact.id == fact.root {
-            current_revisions::recompute(conn, [fact.root.clone()].into())?;
+        insert(conn, &fact, header, &record.slots, counter)?;
+        facts.push(fact);
+        dirty.extend(planned.affected_roots.iter().cloned());
+        affected.extend(planned.affected_roots);
+    }
+    let affected = annotation_roots(affected);
+    if request.authorship.author != Author::Operator && (revised || withdrew) {
+        // A family withdrawal or a withdrawal of a withdrawal can change
+        // the current setting. Check the same roots we will recompute.
+        let mut settings = conn.prepare_cached(
+            "SELECT DISTINCT key FROM authored.annotation WHERE root=?1 AND kind='setting' AND key IS NOT NULL",
+        )?;
+        for root in &affected {
+            for key in settings.query_map([root], |row| row.get::<_, String>(0))? {
+                polylogue_model::settings::authorize_change(&key?, &request.authorship.author)?;
+            }
         }
     }
-    let restored = if withdrew {
-        planned.affected_roots.clone()
-    } else {
-        Default::default()
-    };
-    current_revisions::recompute(conn, planned.affected_roots)?;
-    pages::check_restored_names(conn, &restored)?;
+    current_revisions::recompute(conn, dirty)?;
+    if withdrew {
+        pages::check_restored_names(conn, &affected)?;
+    }
     Ok((
         UserOutcome {
-            id: first.expect("a nonempty request places at least one write"),
-            repeat: !written,
+            id: parts[0].id.clone(),
+            repeat: parts.iter().all(|part| part.repeat),
         },
         parts,
     ))

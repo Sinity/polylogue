@@ -2,12 +2,10 @@
 //! step makes, and starting the replacement of a parse. Every statement
 //! names its input and chain and holds what the chain's records say about
 //! one thing, so writing or replacing a parse changes exactly the
-//! statements that name it. The statements of messages and events are
-//! stored with their rows ([`super::session_rows`]). What a step changed is
-//! collected in [`ChangedNames`]; the session rows of those things are
-//! computed afterwards from the statements present.
+//! statements that name it. [`ChangedNames`] names the affected projections
+//! for [`super::session_rows`] to compute from the statements present.
 use super::*;
-use polylogue_model::Route;
+use polylogue_model::{Route, statement as compose};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The things whose statements a transaction changed, by the names their
@@ -20,8 +18,8 @@ pub(crate) struct ChangedNames {
     pub sessions: BTreeSet<String>,
     /// Sessions to compose whole, by the names statements give them and by
     /// the sessions those names were shown as when each was named
-    /// ([`ChangedNames::compose_whole`]): every change that is not an
-    /// append to the end of a chain names the sessions it reaches here.
+    /// ([`ChangedNames::compose_whole`]). Used when a change can affect
+    /// every claim in the session, such as a new alias.
     pub whole: BTreeSet<String>,
     /// Sessions a chain began to state before any message of theirs, as
     /// stated.
@@ -29,21 +27,20 @@ pub(crate) struct ChangedNames {
     /// Messages whose statements changed, by stated message ID.
     pub messages: BTreeMap<String, super::session_rows::ChangedMessage>,
     /// Sessions whose stated message membership or ancestry has changed.
-    pub message_facts: BTreeSet<String>,
+    pub message_facts: BTreeMap<String, super::session_rows::MessageScope>,
     /// Events whose statements changed, by stated event ID.
-    pub events: BTreeMap<String, super::session_rows::ChangedEvent>,
+    pub events: BTreeSet<String>,
     /// Chains whose parse is being replaced, with what each has stated
     /// again since: when the transaction's rows are finished, the
     /// statements a chain made before and has not made again are withdrawn.
-    pub replaced: BTreeMap<(i64, i64), super::session_rows::Restated>,
+    pub replaced: BTreeMap<(i64, i64), super::statements::ReplacedChain>,
     /// Link statements, as stated.
     pub links: BTreeSet<Vec<u8>>,
     pub documents: BTreeSet<String>,
     /// Calls whose background outcomes changed: (stated session, call ID).
     pub calls: BTreeSet<(String, String)>,
-    /// Calls written whose pairing reads stored rows: (session row, call
-    /// ID).
-    pub unpaired: BTreeSet<(i64, String)>,
+    /// Source coordinates changed inside the current savepoint.
+    pub order: super::session_rows::OrderChanges,
     /// Text rows a withdrawn statement listed; those nothing holds any
     /// more leave before the commit.
     pub released_texts: BTreeSet<i64>,
@@ -51,14 +48,33 @@ pub(crate) struct ChangedNames {
     /// nothing names any more leave before the commit, once the session
     /// rows name the statements present.
     pub released_groups: BTreeSet<i64>,
-    /// Messages inserted as their own statements show them; they are not
-    /// among `messages`.
-    pub inserted: u64,
-    /// A stored row read by capture diagnostics was inserted, changed or removed.
-    pub capture_counts_changed: bool,
 }
 
 impl ChangedNames {
+    /// Fold a released savepoint into the open transaction. Replacement
+    /// inventories never cross this boundary, only their actual withdrawals.
+    pub(super) fn merge(&mut self, unit: Self) {
+        debug_assert!(unit.replaced.is_empty());
+        self.counter = unit.counter;
+        self.sessions.extend(unit.sessions);
+        self.whole.extend(unit.whole);
+        self.newly_stated.extend(unit.newly_stated);
+        for (id, change) in unit.messages {
+            self.messages.entry(id).or_default().merge(change);
+        }
+        for (id, scope) in unit.message_facts {
+            let held = self.message_facts.entry(id).or_insert(scope);
+            *held = (*held).max(scope);
+        }
+        self.events.extend(unit.events);
+        self.links.extend(unit.links);
+        self.documents.extend(unit.documents);
+        self.calls.extend(unit.calls);
+        debug_assert!(unit.order.is_empty());
+        self.released_texts.extend(unit.released_texts);
+        self.released_groups.extend(unit.released_groups);
+    }
+
     /// Names for whole composition the session statements call `stated`:
     /// every message, event and link stated under its names is composed
     /// again from the statements present, and its summaries are computed
@@ -108,7 +124,7 @@ pub(crate) fn link_statement(link: &Link) -> Result<Vec<u8>> {
 pub(crate) fn event_id(
     input: &str,
     chain: i64,
-    event: &Event,
+    event: &EventFacts,
     content_id: &str,
     occurrence: u64,
     record_identity: bool,
@@ -154,9 +170,7 @@ pub(super) fn position(value: u64) -> Result<i64> {
 /// replaced whole are removed ([`super::statements::TABLES`]). Its message
 /// and event statements stay where they are: the steps that follow compare
 /// what they state with them, and those not stated again are withdrawn
-/// when the transaction's rows are finished. A replacement that then
-/// states anything else than the parse before it composes every session
-/// either names whole ([`finish_replacement`]).
+/// when the transaction's rows are finished ([`finish_replacement`]).
 pub(crate) fn start_replacement(
     tx: &Connection,
     changes: &crate::change_summary::ChangeSummary,
@@ -164,21 +178,14 @@ pub(crate) fn start_replacement(
     chain: i64,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    let scope = super::statements::Scope::ReplacedChain(input_pk, chain);
-    if let std::collections::btree_map::Entry::Vacant(first) =
-        touched.replaced.entry((input_pk, chain))
+    // A chain that has stated nothing has no parse to replace: what its
+    // first parse states is appended.
+    if !touched.replaced.contains_key(&(input_pk, chain))
+        && !super::statements::states_anything(tx, input_pk, chain)?
     {
-        // A chain that has stated nothing has no parse to replace: what
-        // its first parse states is appended.
-        if !super::statements::states_anything(tx, input_pk, chain)? {
-            return Ok(());
-        }
-        first.insert(super::session_rows::Restated {
-            named: super::statements::Named::read(tx, changes, scope)?,
-            stated: super::statements::stated_outside_rows(tx, input_pk, chain)?,
-            ..Default::default()
-        });
+        return Ok(());
     }
+    super::statements::ReplacedChain::start(tx, changes, input_pk, chain, touched)?;
     for declared in super::statements::TABLES
         .iter()
         .filter(|declared| declared.replaced_whole)
@@ -188,30 +195,18 @@ pub(crate) fn start_replacement(
     Ok(())
 }
 
-/// Ends the replacement of a chain's parse, once the statements it did not
-/// make again are withdrawn (`differ` says whether its messages and events
-/// differ from those of the parse before): when the
-/// new parse states anything else than the one before it, every session
-/// either names is composed whole and what either states outside sessions
-/// is composed by name. A parse that states the same changes nothing.
-pub(crate) fn finish_replacement(
+/// A replacement adds only withdrawals to the normal row changes. Facts
+/// outside those rows can change the interpretation of either population,
+/// including sessions and names the new parse no longer mentions.
+pub(super) fn finish_replacement(
     tx: &Connection,
-    changes: &crate::change_summary::ChangeSummary,
     (input_pk, chain): (i64, i64),
-    restated: super::session_rows::Restated,
-    differ: bool,
+    prior: super::statements::ReplacedChain,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    if differ || super::statements::stated_outside_rows(tx, input_pk, chain)? != restated.stated {
-        restated.named.changed(tx, touched)?;
-        super::statements::Named::read(
-            tx,
-            changes,
-            super::statements::Scope::ReplacedChain(input_pk, chain),
-        )?
-        .changed(tx, touched)?;
-    }
-    Ok(())
+    super::session_rows::withdraw_unrestated_messages(tx, input_pk, chain, &prior.rows, touched)?;
+    super::session_rows::withdraw_unrestated_events(tx, input_pk, chain, &prior.rows, touched)?;
+    prior.finish(tx, input_pk, chain, touched)
 }
 
 /// A copy's name gained or lost a recording session: the copy and every
@@ -233,18 +228,15 @@ pub(crate) fn write(
     tx: &Connection,
     chain: &Chain<'_>,
     batch: &Batch,
-    step: &ParsePart,
+    step: &PreparedPart,
     touched: &mut ChangedNames,
 ) -> Result<()> {
     write_sessions(tx, chain, step, touched)?;
-    let mut messages = super::session_rows::read_messages_of_step(tx, chain, step, touched)?;
-    let repacked = std::mem::take(&mut messages.repacked);
-    let mut groups = crate::content::StoredGroupRows::new(&step.prepared.content);
-    groups.use_repacked(&repacked);
-    super::session_rows::write_messages_of_step(tx, chain, step, messages, &mut groups, touched)?;
+    let mut groups = crate::content::StoredGroupRows::new(&step.rows.content);
+    super::session_rows::write_messages_of_step(tx, chain, step, &mut groups, touched)?;
     write_documents(tx, chain, step, touched)?;
     super::session_rows::write_events(tx, chain, step, &mut groups, touched)?;
-    for alias in &step.output.aliases {
+    for alias in &step.rows.aliases {
         tx.prepare_cached(
             "INSERT INTO message_alias(input_pk,chain,name,target,source_start,source_length) VALUES (?1,?2,?3,?4,?5,?6-?5)
              ON CONFLICT(input_pk,chain,name) DO UPDATE SET target=excluded.target,source_start=excluded.source_start,source_length=excluded.source_length",
@@ -259,41 +251,16 @@ pub(crate) fn write(
         ])?;
     }
     write_links(tx, chain, step, touched)?;
-    for prefix in &step.output.prefix_copies {
-        write_prefix_copy(
-            tx,
-            chain,
-            &prefix.parent.to_string(),
-            &prefix.child.to_string(),
-            prefix.explicit_members,
-            touched,
-        )?;
-    }
-    for member in &step.output.prefix_members {
-        let (parent, child) = (member.parent.to_string(), member.child.to_string());
-        let source = member
-            .source
-            .clone()
-            .unwrap_or_else(|| polylogue_model::PrefixSource {
-                input: chain.input.to_owned(),
-                chain: chain.chain,
-                parse_version: step.parse_version.clone(),
-            });
-        tx.prepare_cached("INSERT INTO shared_prefix_message(input_pk,chain,parent_id,child_id,message_id,source_input,source_chain,source_version,position,record_position,commit_number) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT DO UPDATE SET commit_number=coalesce(max(shared_prefix_message.commit_number,excluded.commit_number),shared_prefix_message.commit_number,excluded.commit_number)")?
-            .execute(params![chain.input_pk,chain.chain,parent,child,member.message.to_string(),source.input,source.chain,source.parse_version,member.position[0].to_string(),member.position[1].to_string(),chain.committed])?;
-        write_prefix_copy(tx, chain, &parent, &child, true, touched)?;
-    }
+    write_copies(tx, chain, step, touched)?;
     if batch
         .input
         .route
         .lists_every_conversation(&batch.input.format)
     {
         let mut latest = HashMap::<&str, i64>::new();
-        for row in &step.output.messages {
-            if let Some(at) = row.message.at.map(Timestamp::unix_ms) {
-                let origin = latest
-                    .entry(row.message.session.origin().as_str())
-                    .or_insert(at);
+        for (row, _) in &step.rows.messages {
+            if let Some(at) = row.at.map(Timestamp::unix_ms) {
+                let origin = latest.entry(row.session().origin().as_str()).or_insert(at);
                 *origin = (*origin).max(at);
             }
         }
@@ -305,7 +272,7 @@ pub(crate) fn write(
             .execute(params![chain.input_pk, chain.chain, origin, at])?;
         }
     }
-    for lookup in &step.output.repo_lookups {
+    for lookup in &step.rows.repo_lookups {
         crate::repo_lookup::upsert_lookup(tx, lookup, chain.input_pk, chain.chain)?;
     }
     write_background_outcomes(tx, chain, step, touched)?;
@@ -316,10 +283,7 @@ pub(crate) fn write(
         // of the input is composed again.
         let held: Vec<(String, String)> = tx
             .prepare_cached(
-                "SELECT coalesce(m.stated_id,m.id), coalesce(m.stated_session,s.id)
-                 FROM message m JOIN session s ON s.pk=m.session_pk
-                 WHERE m.input_pk=?1 AND m.source_chain<>?2 AND m.id_kind='content'
-                 UNION ALL SELECT message_id, session_id FROM message_other_parse
+                "SELECT message_id, session_id FROM message_parse
                  WHERE input_pk=?1 AND chain<>?2 AND id_kind='content'",
             )?
             .query_map(params![chain.input_pk, chain.chain], |row| {
@@ -337,11 +301,11 @@ pub(crate) fn write(
 fn write_background_outcomes(
     tx: &Connection,
     chain: &Chain<'_>,
-    step: &ParsePart,
+    step: &PreparedPart,
     touched: &mut ChangedNames,
 ) -> Result<()> {
     let mut named = step
-        .output
+        .rows
         .background
         .iter()
         .enumerate()
@@ -377,36 +341,111 @@ fn write_background_outcomes(
     Ok(())
 }
 
-fn write_prefix_copy(
+/// Admit each reading once per step, whether the declaration or one of
+/// its members arrived first. A declaration with zero members is evidence.
+fn write_copies(
     tx: &Connection,
     chain: &Chain<'_>,
-    parent: &str,
-    child: &str,
-    explicit_members: bool,
+    step: &PreparedPart,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    chain.changes.link_child(tx, child)?;
-    tx.prepare_cached(
-        "INSERT INTO shared_prefix(input_pk,chain,parent_id,child_id,commit_number,explicit_members) VALUES (?1,?2,?3,?4,?5,?6)
-         ON CONFLICT DO UPDATE SET explicit_members=max(explicit_members,excluded.explicit_members),
-         commit_number=coalesce(max(shared_prefix.commit_number,excluded.commit_number),shared_prefix.commit_number,excluded.commit_number)",
-    )?
-    .execute(params![chain.input_pk, chain.chain, parent, child, chain.committed, explicit_members])?;
-    touched.sessions.insert(parent.to_owned());
-    touched.sessions.insert(child.to_owned());
+    use polylogue_model::{CopyMode, CopyObservation};
+    let mut runs = HashMap::new();
+    for observation in &step.rows.copies {
+        let (run, expected) = match observation {
+            CopyObservation::Source {
+                run,
+                expected_members,
+            } => (run, *expected_members),
+            CopyObservation::Member { run, .. } => (run, None),
+        };
+        let key = match runs.get(run) {
+            Some(&key) if expected.is_none() => key,
+            _ => {
+                let (parent, child) = (run.parent.to_string(), run.child.to_string());
+                let (input, number, version) = match &run.source {
+                    Some(source) => (
+                        source.input.as_str(),
+                        source.chain,
+                        source.parse_version.as_str(),
+                    ),
+                    None => (chain.input, chain.chain, step.parse_version.as_str()),
+                };
+                chain.changes.link_child(tx, &child)?;
+                let key: i64 = tx.prepare_cached(
+                    "INSERT INTO shared_prefix(input_pk,chain,parent_id,child_id,mode,source_input,source_chain,source_version,expected_members,commit_number)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+                     ON CONFLICT DO UPDATE SET
+                       expected_members=coalesce(max(expected_members,excluded.expected_members),expected_members,excluded.expected_members),
+                       commit_number=coalesce(max(commit_number,excluded.commit_number),commit_number,excluded.commit_number)
+                     RETURNING pk",
+                )?.query_row(params![
+                    chain.input_pk, chain.chain, parent, child, run.mode.as_str(), input, number,
+                    version, expected, chain.committed
+                ], |row| row.get(0))?;
+                touched.sessions.insert(parent);
+                touched.sessions.insert(child);
+                runs.insert(run, key);
+                key
+            }
+        };
+        let CopyObservation::Member {
+            message,
+            position,
+            agreeing_blocks,
+            ..
+        } = observation
+        else {
+            continue;
+        };
+        let id = message.to_string();
+        let admitted = tx.prepare_cached(
+            "INSERT INTO shared_prefix_message(prefix_pk,message_id,position,record_position,agreeing_blocks)
+             VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT DO UPDATE SET agreeing_blocks=excluded.agreeing_blocks
+             WHERE agreeing_blocks IS excluded.agreeing_blocks",
+        )?.execute(params![key,id,position[0].to_string(),position[1].to_string(),agreeing_blocks.as_ref().map(|hash| hash.0.as_slice())])?;
+        if admitted == 0 {
+            return Err(StoreError::Invalid(
+                "one copy witness gives conflicting block evidence".into(),
+            ));
+        }
+
+        // Only a listed copy names the original owner. A late observation
+        // can settle a contest. Replacement compares membership at its end.
+        if run.mode == CopyMode::Listed
+            && message.origin().as_str() == "chatgpt"
+            && !touched
+                .replaced
+                .contains_key(&(chain.input_pk, chain.chain))
+            && !touched.messages.contains_key(&id)
+            && tx.exists(
+                "SELECT EXISTS(SELECT 1 FROM message_parse WHERE message_id=?1 LIMIT 1 OFFSET 1)",
+                [&id],
+            )?
+        {
+            touched.messages.entry(id).or_default();
+        }
+    }
     Ok(())
+}
+
+pub(super) fn intrinsic_start(session: &Session) -> Option<Timestamp> {
+    session
+        .started
+        .filter(|_| session.started_quality == polylogue_model::TimeQuality::Intrinsic)
 }
 
 fn write_sessions(
     tx: &Connection,
     chain: &Chain<'_>,
-    step: &ParsePart,
+    step: &PreparedPart,
     touched: &mut ChangedNames,
 ) -> Result<()> {
     let replacing = touched
         .replaced
         .contains_key(&(chain.input_pk, chain.chain));
-    for session in &step.output.sessions {
+    for session in &step.rows.sessions {
         let id = session.id.to_string();
         let stored: Option<String> = tx.scalar_optional(
             "SELECT session_json FROM session_parse WHERE input_pk=?1 AND chain=?2 AND session_id=?3",
@@ -439,7 +478,7 @@ fn write_sessions(
                 )?
                 .execute(params![chain.input_pk, chain.chain, id, alias])?;
             }
-            // A parse being replaced is compared whole when it ends
+            // A replacement compares the final aliases when it ends
             // ([`finish_replacement`]).
             if !replacing {
                 for alias in before.symmetric_difference(&after) {
@@ -447,18 +486,13 @@ fn write_sessions(
                 }
             }
         }
-        // Whether the chain states the session, and with which kind,
-        // decides whether its messages' statements come from a main session
-        // and whether the session was explicitly recorded. A session the
-        // index knows already, stated by the chain for the first time or
-        // with another kind, is composed whole; a session new with this
-        // step has only what the step appends, and a parse being replaced
-        // is compared whole when it ends ([`finish_replacement`]).
-        let kind_before = stored
-            .as_ref()
-            .map(|stored| super::session_rows::name(&stored.kind));
+        // The reducer reads session presence and kind for route precedence,
+        // and a ChatGPT conversation's intrinsic start for shared ownership.
+        // A later header can change those facts without stating a message.
         if !replacing
-            && kind_before.as_deref() != Some(super::session_rows::name(&merged.kind).as_str())
+            && stored
+                .as_ref()
+                .is_none_or(|old| super::statements::rank(old) != super::statements::rank(&merged))
             && tx.exists(
                 "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1)",
                 [super::identity::Identities::new(tx).session(&id)?],
@@ -471,7 +505,7 @@ fn write_sessions(
             // cost a build its length for every chain that states it.
             if stored.is_none()
                 && !tx.exists(
-                    "SELECT EXISTS(SELECT 1 FROM chain_session_end
+                    "SELECT EXISTS(SELECT 1 FROM message_parse
                      WHERE input_pk=?1 AND chain=?2 AND session_id=?3)",
                     params![chain.input_pk, chain.chain, id],
                 )?
@@ -486,9 +520,9 @@ fn write_sessions(
     Ok(())
 }
 
-/// Resolves a document body's text keys in local block order. Positions
+/// Resolves a body's text keys in local block order. Positions
 /// with no separate text need no entry.
-fn resolve_text_keys(
+pub(super) fn resolve_text_keys(
     tx: &Connection,
     texts: &[Option<[u8; 32]>],
     packed: &crate::text_rows::PreparedTexts,
@@ -502,7 +536,7 @@ fn resolve_text_keys(
     Ok(serde_json::to_string(&keys)?)
 }
 
-fn release_text_keys(touched: &mut ChangedNames, keys: &str) -> Result<()> {
+pub(super) fn release_text_keys(touched: &mut ChangedNames, keys: &str) -> Result<()> {
     touched
         .released_texts
         .extend(serde_json::from_str::<BTreeMap<usize, i64>>(keys)?.into_values());
@@ -538,11 +572,10 @@ pub(crate) fn insert_rows<T: rusqlite::ToSql>(
 
 /// Writes the hook fields a step's message states, replacing those its
 /// chain stated of it before.
-pub(super) fn write_hook_fields(
+pub(super) fn write_hook_fields<'a>(
     tx: &Connection,
     chain: &Chain<'_>,
-    step: &ParsePart,
-    index: usize,
+    facts: impl Iterator<Item = &'a MessageFacts>,
     message: &str,
     replaces: bool,
 ) -> Result<()> {
@@ -562,25 +595,27 @@ pub(super) fn write_hook_fields(
         .execute(params![chain.input_pk, chain.chain, message, block.to_string(), serde_json::to_string(&field)?])?;
         Ok(())
     };
-    let attributes = &step.output.messages[index].attributes;
-    for stated_field in &attributes.hook_fields {
-        insert(
-            stated_field.block,
-            StatedHookField {
-                input: chain.input.into(),
-                chain: chain.chain,
-                start: stated_field.start,
-                end: stated_field.end,
-                pointer: stated_field.pointer.clone(),
-            },
-        )?;
-    }
-    for injection in &attributes.declared_injections {
-        // A forged observed member stays a declaration from another source
-        // even if an importer skipped its into_declared conversion.
-        let declared = injection.clone().into_declared();
-        for field in declared.declared {
-            insert(declared.block, field)?;
+    for fact in facts {
+        let attributes = &fact.attributes;
+        for stated_field in &attributes.hook_fields {
+            insert(
+                stated_field.block,
+                StatedHookField {
+                    input: chain.input.into(),
+                    chain: chain.chain,
+                    start: stated_field.start,
+                    end: stated_field.end,
+                    pointer: stated_field.pointer.clone(),
+                },
+            )?;
+        }
+        for injection in &attributes.declared_injections {
+            // A forged observed member stays a declaration from another source
+            // even if an importer skipped its into_declared conversion.
+            let declared = injection.clone().into_declared();
+            for field in declared.declared {
+                insert(declared.block, field)?;
+            }
         }
     }
     Ok(())
@@ -589,12 +624,12 @@ pub(super) fn write_hook_fields(
 fn write_documents(
     tx: &Connection,
     chain: &Chain<'_>,
-    step: &ParsePart,
+    step: &PreparedPart,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    for (row, prepared) in step.output.documents.iter().zip(&step.prepared.documents) {
-        let id = row.document.id.to_string();
-        let time = row.document.source_time;
+    for (row, prepared) in &step.rows.documents {
+        let id = row.id.to_string();
+        let time = row.source_time;
         let stored: Option<(String, Vec<u8>, String, Vec<u8>)> = tx
             .prepare_cached(
                 "SELECT route,hash,text_keys,body FROM document_parse WHERE input_pk=?1 AND chain=?2 AND document_id=?3",
@@ -608,19 +643,16 @@ fn write_documents(
                 .ok_or_else(|| StoreError::stored(0, "unknown stored route"))?;
             let order = document_source_order(body)?;
             let parses = [
-                compose::DocumentParse {
+                compose::DocumentClaim {
                     input: chain.input,
                     source_order: order.revision(),
                     time: order.source_time,
                     route: stored_route,
                     hash: stored_hash,
                 },
-                compose::DocumentParse {
+                compose::DocumentClaim {
                     input: chain.input,
-                    source_order: row
-                        .document
-                        .source_sequence
-                        .or(row.document.source_revision),
+                    source_order: row.source_sequence.or(row.source_revision),
                     time,
                     route: chain.route,
                     hash: &prepared.hash,
@@ -630,7 +662,7 @@ fn write_documents(
                 continue;
             }
         }
-        let text_keys = resolve_text_keys(tx, &prepared.texts, &step.prepared.texts)?;
+        let text_keys = resolve_text_keys(tx, &prepared.texts, &step.rows.texts)?;
         if let Some((_, _, old, _)) = &stored
             && *old != text_keys
         {
@@ -664,10 +696,10 @@ fn write_documents(
 fn write_links(
     tx: &Connection,
     chain: &Chain<'_>,
-    step: &ParsePart,
+    step: &PreparedPart,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    for link in &step.output.links {
+    for link in &step.rows.links {
         let statement = link_statement(link)?;
         let stored: Option<Vec<u8>> = tx.scalar_optional(
             "SELECT link_json FROM link_parse WHERE input_pk=?1 AND chain=?2 AND statement=?3",
@@ -719,45 +751,6 @@ pub(crate) struct StoredParse {
     pub text_ids: Vec<Option<i64>>,
 }
 
-/// A message parse's value and block layout, with its texts restored.
-pub(crate) fn read_message(
-    conn: &Connection,
-    input_pk: i64,
-    chain: i64,
-    message: &str,
-) -> Result<Option<(Message, polylogue_model::bundle::ShownBlocks)>> {
-    Ok(read_parse(
-        conn,
-        &mut crate::content::Reader::default(),
-        input_pk,
-        chain,
-        message,
-    )?
-    .map(|stored| (stored.message, stored.selection)))
-}
-
-/// A chain's statement of a message as stored ([`StoredParse`]).
-pub(crate) fn read_parse(
-    conn: &Connection,
-    reader: &mut crate::content::Reader,
-    input_pk: i64,
-    chain: i64,
-    message: &str,
-) -> Result<Option<StoredParse>> {
-    let Some(held) = super::session_rows::message_statement(conn, input_pk, chain, message)? else {
-        return Ok(None);
-    };
-    read_known_parse(
-        conn,
-        reader,
-        &held.texts(conn)?,
-        &held.layout,
-        &held.hash,
-        held.stored,
-    )
-    .map(Some)
-}
-
 /// Reads a parse whose layout, version and content location are known.
 pub(crate) fn read_known_parse(
     conn: &Connection,
@@ -769,8 +762,7 @@ pub(crate) fn read_known_parse(
 ) -> Result<StoredParse> {
     let (mut message, pieces) =
         crate::encoding::read_message_content(reader.bytes(conn, content)?, true)?;
-    let mut text_ids = vec![None; message.blocks.len()];
-    restore_texts(conn, text_keys, &mut message.blocks, &mut text_ids)?;
+    let text_ids = restore_texts(conn, reader, text_keys, &mut message.blocks)?;
     layout.check_count(message.blocks.len())?;
     let selection = layout.selection(hash)?;
     selection.validate(message.blocks.len())?;
@@ -817,57 +809,48 @@ pub(super) fn document_source_order(body: &[u8]) -> Result<DocumentSourceOrder> 
     crate::encoding::unpack_json(body)
 }
 
-/// A document parse's body, with its texts restored.
-pub(super) fn read_document(
+/// Text keys name local positions, even in a sparse parse. Keep dangling
+/// keys visible and let the same reader share groups across statements.
+pub(super) fn restore_texts(
     conn: &Connection,
-    input_pk: i64,
-    chain: i64,
-    document: &str,
-) -> Result<Option<(polylogue_model::Document, Vec<Option<i64>>)>> {
-    let stored: Option<(Vec<u8>, String)> = conn
-        .prepare_cached("SELECT body,text_keys FROM document_parse WHERE input_pk=?1 AND chain=?2 AND document_id=?3")?
-        .query_row(params![input_pk, chain, document], |r| <(_, _)>::try_from(r))
-        .optional()?;
-    stored
-        .map(|(body, keys)| {
-            let mut read: polylogue_model::Document = crate::encoding::unpack_json(&body)?;
-            let mut text_ids = vec![None; read.blocks.len()];
-            restore_texts(conn, &keys, &mut read.blocks, &mut text_ids)?;
-            Ok((read, text_ids))
-        })
-        .transpose()
-}
-
-fn restore_texts(
-    conn: &Connection,
+    reader: &mut crate::content::Reader,
     keys: &str,
     blocks: &mut [Block],
-    text_ids: &mut [Option<i64>],
-) -> Result<()> {
+) -> Result<Vec<Option<i64>>> {
+    let mut text_ids = vec![None; blocks.len()];
     if keys == "{}" {
-        return Ok(());
+        return Ok(text_ids);
     }
     let mut statement = conn.prepare_cached(
-        "SELECT k.key,k.value,pl_group_body(g.body,g.at,g.length),t.start,t.length
-         FROM json_each(?1) k LEFT JOIN text t ON t.id=k.value
-         LEFT JOIN content_group g ON g.id=t.group_id",
+        "SELECT k.key,k.value,t.group_id,t.start,t.length
+         FROM json_each(?1) k LEFT JOIN text t ON t.id=k.value",
     )?;
     let mut rows = statement.query([keys])?;
     while let Some(row) = rows.next()? {
-        let position: String = row.get(0)?;
-        let idx = position
-            .parse::<usize>()
-            .map_err(|_| StoreError::stored_data("a stored text has an invalid block position"))?;
-        let text = crate::text_rows::joined(row, 2)?;
+        let idx = row
+            .get_ref(0)?
+            .as_str()
+            .ok()
+            .and_then(|position| position.parse::<usize>().ok())
+            .ok_or_else(|| {
+                StoreError::stored_data("a stored text has an invalid block position")
+            })?;
         let block = blocks
             .get_mut(idx)
             .ok_or_else(|| StoreError::stored(0, "a stored text names a block the body lacks"))?;
-        crate::encoding::restore_text(block, text);
+        let range = crate::content::ContentRange {
+            group: row
+                .get::<_, Option<i64>>(2)?
+                .ok_or_else(|| StoreError::stored(2, "a text row has no group"))?,
+            start: row.get(3)?,
+            length: row.get(4)?,
+        };
+        crate::encoding::restore_text(block, reader.text(conn, range)?);
         if crate::encoding::block_text(block).is_some() {
             text_ids[idx] = Some(row.get(1)?);
         }
     }
-    Ok(())
+    Ok(text_ids)
 }
 
 /// Removes the released content groups nothing names any more.
@@ -902,6 +885,7 @@ pub(crate) fn remove_released_texts(tx: &Connection, released: &BTreeSet<i64>) -
 /// (sparse exports) together hold every block any of them holds, and each
 /// block is named in the content of a statement that holds it. `ids` are
 /// the message's IDs as its statements name it.
+#[cfg(test)]
 pub(crate) fn read_version_parse(
     conn: &Connection,
     reader: &mut crate::content::Reader,
@@ -912,48 +896,37 @@ pub(crate) fn read_version_parse(
     for id in ids {
         for held in super::session_rows::message_statements(conn, id)? {
             if held.hash == hash {
-                found.push((
-                    (held.input.clone(), held.chain, held.input_pk, id),
-                    (held.texts(conn)?, held.layout, held.stored),
-                ));
+                found.push(held);
             }
         }
     }
-    found.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    merge_version(
-        conn,
-        reader,
-        hash,
-        found.into_iter().map(|(_, version)| version).collect(),
-    )
+    if found.is_empty() {
+        return Ok(None);
+    }
+    found.sort_unstable_by(|a, b| a.source_order().cmp(&b.source_order()));
+    merge_version(conn, reader, &found.iter().collect::<Vec<_>>()).map(Some)
 }
 
-/// One version of a message from the statements that hold it, each given
-/// as its text keys, block layout and content: statements that each hold
-/// some of the version's blocks together hold every block any of them
-/// holds.
-pub(crate) fn merge_version(
+/// Read all suppliers of one version in stable source order. The first
+/// supplier of each ordinal owns its piece and text together. Every later
+/// supplier still has to agree, including complete views.
+pub(super) fn merge_version(
     conn: &Connection,
     reader: &mut crate::content::Reader,
-    hash: &[u8],
-    versions: Vec<(
-        String,
-        crate::encoding::ParseLayout,
-        crate::content::ContentRange,
-    )>,
-) -> Result<Option<StoredParse>> {
-    let mut versions = versions.into_iter().map(|(keys, layout, content)| {
-        read_known_parse(conn, reader, &keys, &layout, hash, content)
-    });
-    let Some(mut stored) = versions.next().transpose()? else {
-        return Ok(None);
-    };
-    if stored.selection.block_count == stored.message.blocks.len() as u64 {
-        return Ok(Some(stored));
-    }
-    let mut merged: Option<(Message, polylogue_model::bundle::ShownBlocks)> = None;
-    let mut blocks = HashMap::new();
-    loop {
+    sources: &[&super::session_rows::MessageStatement],
+) -> Result<StoredParse> {
+    use polylogue_model::bundle::BlockUnion;
+    let mut merged: Option<BlockUnion> = None;
+    let mut locations = HashMap::new();
+    for held in sources {
+        let stored = read_known_parse(
+            conn,
+            reader,
+            &held.text_keys,
+            &held.layout,
+            &held.hash,
+            held.stored,
+        )?;
         for ((&ordinal, piece), text_id) in stored
             .selection
             .block_ordinals
@@ -961,52 +934,26 @@ pub(crate) fn merge_version(
             .zip(stored.pieces)
             .zip(stored.text_ids)
         {
-            blocks.entry(ordinal).or_insert((piece, text_id));
+            locations.entry(ordinal).or_insert((piece, text_id));
         }
-        let (message, selection) = (stored.message, stored.selection);
-        let complete = selection.block_count == message.blocks.len() as u64;
-        merged = Some(match merged {
-            None => (message, selection),
-            Some(_) if complete => (message, selection),
-            Some((held, held_selection)) => {
-                if held_selection.block_count == held.blocks.len() as u64 {
-                    (held, held_selection)
-                } else {
-                    held_selection
-                        .merge(&held, &selection, &message)?
-                        .ok_or(polylogue_model::bundle::BundleError::SourceVersionMismatch)?
-                }
-            }
-        });
-        if let Some((held, held_selection)) = &merged
-            && held_selection.block_count == held.blocks.len() as u64
-        {
-            break;
+        if let Some(union) = &mut merged {
+            union.add(stored.message, stored.selection)?;
+        } else {
+            merged = Some(BlockUnion::new(stored.message, stored.selection)?);
         }
-        let Some(next) = versions.next().transpose()? else {
-            break;
-        };
-        stored = next;
     }
-    merged
-        .map(|(message, selection)| {
-            let mut pieces = Vec::with_capacity(selection.block_ordinals.len());
-            let mut text_ids = Vec::with_capacity(selection.block_ordinals.len());
-            for ordinal in &selection.block_ordinals {
-                let (piece, text_id) = blocks.get(ordinal).ok_or_else(|| {
-                    StoreError::Invalid("a merged block has no stored piece".into())
-                })?;
-                pieces.push(*piece);
-                text_ids.push(*text_id);
-            }
-            Ok(StoredParse {
-                message,
-                selection,
-                pieces,
-                text_ids,
-            })
-        })
-        .transpose()
+    let (message, selection) = merged.expect("a version has a supplier").finish()?;
+    let (pieces, text_ids) = selection
+        .block_ordinals
+        .iter()
+        .map(|ordinal| locations[ordinal])
+        .unzip();
+    Ok(StoredParse {
+        message,
+        selection,
+        pieces,
+        text_ids,
+    })
 }
 
 /// An event as a stored piece holds it: its fields, then its data.

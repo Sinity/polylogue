@@ -74,20 +74,6 @@ pub struct ChatFile {
     pub bytes: Vec<u8>,
 }
 
-/// What the extension instance holding an action reports.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct Update {
-    /// The extension instance holding the claim.
-    pub by: String,
-    /// `progress` renews the claim; anything else is an outcome.
-    pub outcome: String,
-    pub phase: String,
-    #[serde(default)]
-    pub detail: Option<String>,
-    #[serde(default)]
-    pub receipt: Option<Value>,
-}
-
 /// An attachment's name must be a plain file name, so it cannot name a path.
 pub fn check_file_name(name: &str) -> Result<(), ChatActionRefusal> {
     let basename = Path::new(name).file_name().is_some_and(|n| n == name);
@@ -115,14 +101,13 @@ pub(crate) fn check_request(req: &ChatRequest) -> Result<(), ChatActionRefusal> 
 }
 
 /// Checks a request and makes the row the writer stores. `files` are the
-/// attachments already stored as blobs, with their names and media types;
-/// a `held` action waits for the operator's answer before the extension
-/// takes it.
+/// attachments already stored as blobs. The destination and authenticated
+/// author determine whether the operator must approve a submit.
 pub fn new_action(
     request_key: &str,
     req: &ChatRequest,
     files: Vec<ChatAttachment>,
-    held: bool,
+    author: &polylogue_model::Author,
 ) -> Result<NewChatAction, ChatActionRefusal> {
     check_request(req)?;
     for file in &files {
@@ -152,7 +137,8 @@ pub fn new_action(
         request_hash,
         request,
         stage_only: !req.submit,
-        needs_approval: held,
+        needs_approval: req.submit
+            && (req.conversation.is_some() || *author != polylogue_model::Author::Operator),
         attachments: files,
     })
 }
@@ -219,7 +205,12 @@ pub fn view(a: &ChatAction, now: i64) -> Result<ActionSummary, serde_json::Error
         .events
         .iter()
         .rev()
-        .find(|e| matches!(e.kind.as_str(), "claimed" | "progress"))
+        .find(|e| {
+            matches!(
+                e.kind.as_str(),
+                "claimed" | "progress" | "renew" | "begin_submit"
+            )
+        })
         .filter(|_| holder.is_some());
     let failure = a
         .events
@@ -228,7 +219,7 @@ pub fn view(a: &ChatAction, now: i64) -> Result<ActionSummary, serde_json::Error
         .find(|e| {
             matches!(
                 polylogue_model::user::chat_outcome(&e.kind),
-                Some(Some(ChatStatus::Failed | ChatStatus::Blocked))
+                Some(ChatStatus::Failed | ChatStatus::Blocked)
             )
         })
         .map(|e| e.detail.clone().unwrap_or_else(|| e.kind.clone()));
@@ -251,7 +242,7 @@ pub fn view(a: &ChatAction, now: i64) -> Result<ActionSummary, serde_json::Error
         created_at: iso(a.created_at),
         updated_at: iso(last.map_or(a.created_at, |e| e.at)),
         claimed_by: holder.map(str::to_owned),
-        claim_expires_at: claim.and_then(|e| iso(e.at + CHAT_CLAIM_MS)),
+        claim_expires_at: claim.and_then(|e| iso(e.at.saturating_add(CHAT_CLAIM_MS))),
         needs_approval: a.needs_approval,
         last_error: failure,
         receipt: a.events.iter().rev().find_map(|e| e.receipt.clone()),

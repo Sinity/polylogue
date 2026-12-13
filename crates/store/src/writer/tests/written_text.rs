@@ -1,5 +1,4 @@
 use super::*;
-use crate::writer::attachments::{normalize, normalize_known};
 
 fn call(text: Option<&str>) -> Block {
     Block::ToolCall {
@@ -33,26 +32,20 @@ fn changing_an_attachment_keeps_other_blocks_exact() {
     };
     attachment.size = Some(19);
 
-    for replacement in [false, true] {
-        let mut batch = batch("i", Route::Live, 0, vec![row(0, message.clone())], &["s"]);
-        batch.parse[0].prepare();
-        if replacement {
-            normalize_known(&mut batch.parse[0], &HashMap::from([(hash, Some(19))])).unwrap();
-        } else {
-            let archive = Connection::open_in_memory().unwrap();
-            normalize(&mut batch, &archive, &HashMap::from([(hash, 19)])).unwrap();
-        }
-        let step = &batch.parse[0];
-        assert_eq!(step.output.messages[0].message, expected);
-        assert_eq!(
-            step.prepared.messages[0].hash,
-            expected.content_hash().unwrap().0
-        );
-        assert_eq!(
-            step.complete_output().unwrap().messages[0].message,
-            expected
-        );
-    }
+    let mut batch = batch("i", Route::Live, 0, vec![row(0, message)], &["s"]);
+    let step = batch
+        .parse
+        .remove(0)
+        .prepare(|wanted| {
+            assert_eq!(wanted, hash);
+            Ok(Some(19))
+        })
+        .unwrap();
+    assert_eq!(
+        step.rows.messages[0].1.hash,
+        expected.content_hash().unwrap().0
+    );
+    assert_eq!(step.rows.message_value(0).unwrap(), expected);
 }
 
 #[test]

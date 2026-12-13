@@ -12,6 +12,8 @@ fn cursor() -> PageCursor {
             attachments: None,
         }]),
         position: PagePosition::Entry {
+            owner: crate::SessionId::parse("test:one").unwrap(),
+            occurrence: 1,
             key: EntryKey::Message {
                 message: crate::MessageId::parse("test:one:m2").unwrap(),
                 block: Some(1),
@@ -243,4 +245,27 @@ fn composed_session_bounds_survive_sealing_without_changing_physical_defaults() 
     });
     let key = seal(7, "g1");
     assert_eq!(PageCursor::open(&bound.seal(&key), &key).unwrap(), bound);
+}
+
+#[test]
+fn only_authenticated_incompatible_bodies_are_earlier_builds() {
+    let current = seal(7, "generation");
+    let mut old = serde_json::to_value(cursor()).unwrap();
+    old["position"]
+        .as_object_mut()
+        .unwrap()
+        .remove("occurrence");
+    let token = current.seal(SEAL_CONTEXT, &old);
+    assert_eq!(
+        PageCursor::open(&token, &current),
+        Err(CursorError::EarlierBuild)
+    );
+    assert_eq!(
+        PageCursor::open(&token, &seal(8, "generation")),
+        Err(CursorError::Invalid)
+    );
+    assert_eq!(
+        PageCursor::open(&token, &seal(7, "restored")),
+        Err(CursorError::Stale)
+    );
 }

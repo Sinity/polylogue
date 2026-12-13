@@ -45,28 +45,32 @@
   }
 
   /** Sends a body (a Blob, or a fetch Response read as it arrives). */
-  async function sendBody(port, body) {
+  async function sendBody(body, send) {
     if (body instanceof Blob) {
       for (let at = 0; at < body.size; at += CHUNK_BYTES) {
         const chunk = new Uint8Array(await body.slice(at, at + CHUNK_BYTES).arrayBuffer());
-        port.postMessage({ type: "chunk", data: base64(chunk) });
+        await send({ type: "chunk", data: base64(chunk) });
       }
       return;
     }
     if (body.body === null) return;
     const reader = body.body.getReader();
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      for (let at = 0; at < value.length; at += CHUNK_BYTES) {
-        const chunk = value.subarray(at, at + CHUNK_BYTES);
-        port.postMessage({ type: "chunk", data: base64(chunk) });
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        for (let at = 0; at < value.length; at += CHUNK_BYTES) {
+          const chunk = value.subarray(at, at + CHUNK_BYTES);
+          await send({ type: "chunk", data: base64(chunk) });
+        }
       }
-    }
+    } finally { await reader.cancel().catch(() => {}); }
   }
 
   async function answer(request) {
     switch (request.type) {
+      case "action_scope":
+        return provider.actionScope(request);
       case "conversation":
         return provider.fetchConversation(request.id || null, request.scope);
       case "list":
@@ -86,18 +90,35 @@
     if (port.name !== "polylogue") return;
     let open = true;
     let requested = false;
-    port.onDisconnect.addListener(() => { open = false; });
+    let waiting;
+    let stream = false;
+    function send(message) {
+      if (!open) throw new Error("page_closed");
+      if (!stream) return port.postMessage(message);
+      return new Promise((resolve, reject) => {
+        waiting = { resolve, reject };
+        port.postMessage(message);
+      });
+    }
+    port.onDisconnect.addListener(() => { open = false; waiting?.reject(new Error("page_closed")); });
     port.onMessage.addListener(async (request) => {
+      if (request.type === "next" && waiting) {
+        waiting.resolve();
+        waiting = null;
+        return;
+      }
       if (requested) {
         if (open) port.postMessage({ type: "failed", error: "duplicate_page_request" });
         return;
       }
       requested = true;
       try {
+        stream = request.type === "file";
         const { body = null, ...facts } = await answer(request);
         if (!open) return;
-        port.postMessage({ type: "facts", ...facts, has_body: body !== null });
-        if (body) await sendBody(port, body);
+        await send({ type: "facts", ...facts, has_body: body !== null });
+        if (body) await sendBody(body, send);
+        if (stream && body && provider.checkScope) await provider.checkScope(request.scope);
         if (open) port.postMessage({ type: "end" });
       } catch (error) {
         if (open) port.postMessage({ type: "failed", error: String(error?.message || error), until: error?.until ?? null, status: error?.status ?? null, retry_after: error?.retryAfter ?? null });

@@ -29,25 +29,8 @@ pub fn daemon(
             polylogue_engine::Lifetime::UntilStopped
         },
     };
-    let served = crate::daemon::server::serve(startup, run);
-    let end = DaemonEnd::of(&served, polylogue_store::storage_failure::recorded());
-    if let Some(ended) = end.recorded(&served) {
-        let socket = startup.config.paths.socket(&startup.config.archive);
-        let path = crate::daemon::phase::path(&socket);
-        if let Err(error) = crate::daemon::phase::publish(
-            &path,
-            crate::daemon::phase::Phase::Ended,
-            None,
-            None,
-            Some(ended),
-        ) {
-            eprintln!(
-                "polylogue: record how the run ended at {}: {error}",
-                path.display()
-            );
-        }
-    }
-    match &served {
+    let outcome = crate::daemon::server::serve(startup, run);
+    match &outcome.result {
         Ok(None) => {}
         Ok(Some(summary)) => {
             if json {
@@ -69,155 +52,7 @@ pub fn daemon(
             )
         ),
     }
-    if let DaemonEnd::StorageFailed(failure) = &end {
-        // A run that ended without an error still says why its exit is 74.
-        if served.is_ok() {
-            eprint!(
-                "{}",
-                super::print::diagnostic(
-                    "",
-                    &failure.to_string(),
-                    None,
-                    startup.client.output.stderr_color()
-                )
-            );
-        }
-        crate::daemon::storage_stop::remember(
-            &startup.config.paths,
-            &startup.config.archive,
-            failure,
-        );
-    }
-    ExitCode::from(end.exit_code())
-}
-
-/// How a daemon run ended. One value decides the exit status and whether
-/// the boot is remembered as failed, so no way of stopping can skip either.
-#[derive(Debug, PartialEq, Eq)]
-enum DaemonEnd {
-    /// This process recorded a failed sync of the archive. It comes first
-    /// whatever else ended the run: a stop signal that arrives with the
-    /// failure must not let the next start write again in this boot.
-    StorageFailed(polylogue_store::storage_failure::StorageFailure),
-    /// The start was refused because an earlier process of this boot
-    /// recorded a storage failure.
-    StorageFailedEarlier,
-    /// The archive or the embeddings are in a format this build refuses,
-    /// or `sinex.toml` asks for a mode this build does not run.
-    ArchiveRefused,
-    /// Another process holds the archive lock, or another archive's daemon
-    /// reads the sources of this state directory.
-    Locked,
-    /// The daemon could not start serving, for a reason the failure table
-    /// classifies: an archive directory it cannot create or open is `io`.
-    StartFailed(command_surface::FailureKind),
-    /// A run that served and then failed.
-    Failed,
-    /// Stopped by a signal, with nothing to report.
-    Stopped,
-    /// A run until idle ended; `complete` when it met no errors, since a
-    /// run that met errors did not process everything it was given.
-    Idle { complete: bool },
-}
-
-impl DaemonEnd {
-    fn of(
-        served: &Result<Option<polylogue_engine::RunSummary>, crate::daemon::server::ServeFailure>,
-        recorded: Option<polylogue_store::storage_failure::StorageFailure>,
-    ) -> Self {
-        use crate::daemon::server::ServeFailure;
-        if let Some(failure) = recorded {
-            return Self::StorageFailed(failure);
-        }
-        let failed = match served {
-            Ok(None) => return Self::Stopped,
-            Ok(Some(summary)) => {
-                return Self::Idle {
-                    complete: summary.work.errors.is_empty(),
-                };
-            }
-            Err(failed) => failed,
-        };
-        let inner = failed.error().get_ref();
-        if inner.is_some_and(|inner| inner.is::<crate::daemon::storage_stop::StorageStopped>()) {
-            return Self::StorageFailedEarlier;
-        }
-        if inner.is_some_and(|inner| inner.is::<crate::daemon::service::ModeRefused>()) {
-            return Self::ArchiveRefused;
-        }
-        if inner.is_some_and(|inner| inner.is::<crate::daemon::state_lock::StateInUse>()) {
-            return Self::Locked;
-        }
-        let store = inner.and_then(|inner| inner.downcast_ref::<polylogue_store::StoreError>());
-        match store {
-            Some(
-                polylogue_store::StoreError::NewerSchema { .. }
-                | polylogue_store::StoreError::OtherFormat { .. }
-                | polylogue_store::StoreError::SchemaDiffers { .. }
-                | polylogue_store::StoreError::ConversionRefused { .. }
-                | polylogue_store::StoreError::OtherArchive { .. }
-                | polylogue_store::StoreError::EarlierLayout { .. },
-            ) => return Self::ArchiveRefused,
-            Some(polylogue_store::StoreError::Locked { .. }) => return Self::Locked,
-            _ => {}
-        }
-        match failed {
-            ServeFailure::Run(_) => Self::Failed,
-            ServeFailure::Start(error) => Self::StartFailed(match store {
-                Some(store) => crate::protocol::store_failure(store).kind,
-                None => crate::protocol::failure(polylogue_model::Code::Io, error.to_string()).kind,
-            }),
-        }
-    }
-
-    /// How the run ended, as the next start reports it; `None` where this
-    /// process must not replace what is published: another daemon runs
-    /// (`Locked`), or a storage failure is kept for the boot.
-    fn recorded(
-        &self,
-        served: &Result<Option<polylogue_engine::RunSummary>, crate::daemon::server::ServeFailure>,
-    ) -> Option<crate::protocol::status::RunEnd> {
-        use crate::protocol::status::RunEnd;
-        let message = || {
-            served
-                .as_ref()
-                .err()
-                .map(|failed| failed.to_string())
-                .unwrap_or_default()
-        };
-        Some(match self {
-            Self::Stopped | Self::Idle { .. } => RunEnd::Clean,
-            Self::ArchiveRefused => RunEnd::Refused { reason: message() },
-            Self::StartFailed(kind) => RunEnd::Failed {
-                kind: kind.name().into(),
-                message: message(),
-            },
-            Self::Failed => RunEnd::Failed {
-                kind: served
-                    .as_ref()
-                    .err()
-                    .and_then(|failed| failed.error().get_ref())
-                    .and_then(|inner| inner.downcast_ref::<polylogue_store::StoreError>())
-                    .map_or(command_surface::FailureKind::Io, |store| {
-                        crate::protocol::store_failure(store).kind
-                    })
-                    .name()
-                    .into(),
-                message: message(),
-            },
-            Self::Locked | Self::StorageFailed(_) | Self::StorageFailedEarlier => return None,
-        })
-    }
-
-    fn exit_code(&self) -> u8 {
-        match self {
-            Self::StorageFailed(_) | Self::StorageFailedEarlier => crate::EXIT_STORAGE_FAILED,
-            Self::ArchiveRefused => crate::EXIT_SCHEMA_REFUSED,
-            Self::StartFailed(kind) => kind.exit_code(),
-            Self::Stopped | Self::Idle { complete: true } => 0,
-            Self::Locked | Self::Failed | Self::Idle { complete: false } => 1,
-        }
-    }
+    ExitCode::from(outcome.exit)
 }
 
 pub fn mcp(
@@ -271,66 +106,27 @@ pub fn hook(
     crate::hook::run(arguments.harness, &arguments.event, startup)
 }
 
-pub fn assistant_event(
-    _: &Command,
-    parsed: &command_surface::ParsedCommand,
-    client: &crate::config::Client,
-    json: bool,
-) -> ExitCode {
-    use polylogue_model::Code;
+pub(crate) fn assistant_frame() -> Result<serde_json::Value, crate::daemon::Failure> {
+    use crate::daemon::Failure;
+    use polylogue_sources::assistant::{Frame, MAX_FRAME};
     use std::io::Read as _;
-    let args: arguments::AssistantEvent =
-        serde_json::from_value(parsed.request.arguments.clone()).expect("validated arguments");
-    if !args.stdin {
-        return fail(
-            client.output,
-            json,
-            Code::BadRequest,
-            "assistant-event requires --stdin",
-        );
-    }
     let mut bytes = Vec::new();
-    let max = polylogue_sources::assistant::MAX_FRAME;
-    if let Err(error) = std::io::stdin()
+    std::io::stdin()
         .lock()
-        .take((max + 1) as u64)
+        .take((MAX_FRAME + 1) as u64)
         .read_to_end(&mut bytes)
-    {
-        return fail(client.output, json, Code::Io, &error.to_string());
+        .map_err(Failure::io)?;
+    if bytes.len() > MAX_FRAME {
+        return Err(Failure::bad_request("assistant frame exceeds 512 KiB"));
     }
-    if bytes.len() > max {
-        return fail(
-            client.output,
-            json,
-            Code::BadRequest,
-            "assistant frame exceeds 512 KiB",
-        );
-    }
-    let arguments = match serde_json::from_slice::<polylogue_sources::assistant::Frame>(&bytes) {
-        Ok(frame) => serde_json::to_value(frame).expect("assistant frame serializes"),
-        Err(error) => return fail(client.output, json, Code::BadRequest, &error.to_string()),
-    };
-    let request = command_surface::RunnableRequest {
-        operation: "internal assistant-event".into(),
-        arguments,
-        ..parsed.request.clone()
-    };
-    let daemon = crate::client::Address::of(&client.paths, &client.archive);
-    match crate::client::call_ready(&daemon, &request) {
-        Ok(answer) if answer.is_error() => super::fail_answer(client.output, json, &answer),
-        Ok(answer) => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string(&answer).expect("answer serializes")
-                );
-            } else if let Some(receipt) = answer.value() {
-                println!("{}", receipt);
-            }
-            ExitCode::from(answer.exit_code())
-        }
-        Err(error) => fail(client.output, json, Code::Io, &error.to_string()),
-    }
+    let frame = serde_json::from_slice::<Frame>(&bytes).map_err(|error| {
+        Failure::bad_request(format!(
+            "invalid assistant frame at line {}, column {}",
+            error.line(),
+            error.column()
+        ))
+    })?;
+    serde_json::to_value(frame).map_err(Failure::internal)
 }
 
 pub fn web(
@@ -574,20 +370,21 @@ fn install_drive(
     drive: &crate::auth::Drive,
 ) -> ExitCode {
     let result = (|| -> std::io::Result<()> {
-        let archive = polylogue_store::Archive::at(&startup.config.archive);
+        let archive = polylogue_store::paths::HomePaths::of(&startup.config.archive);
         let state = startup.engine.state_dir();
         let path = polylogue_engine::collectors::drive::token_path(&state);
         let (client_id, client_secret) =
-            if arguments.remove || path.exists() || !archive.root.exists() {
+            if arguments.remove || path.exists() || !archive.home().exists() {
                 (None, None)
             } else {
-                let pool = polylogue_store::ReadPool::with_budget(
+                let pool = polylogue_store::ReadPool::observe_with_budget(
                     &archive,
                     1,
                     startup
                         .engine
                         .reader_memory_per_connection()
                         .map_err(std::io::Error::other)?,
+                    startup.config.price_catalog(),
                 )
                 .map_err(std::io::Error::other)?;
                 let reader = pool.reader().map_err(std::io::Error::other)?;

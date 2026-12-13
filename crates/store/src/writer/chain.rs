@@ -1,19 +1,21 @@
-//! Parsed parses wait on disk before their single replacement transaction.
+//! Prepared callbacks wait on disk before their single replacement transaction.
 use super::*;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 
 /// Independently compressed parser steps bound memory before one replacement transaction.
 pub struct Replacement {
+    checkpoint: Option<ParseCheckpoint>,
     file: Option<BufWriter<std::fs::File>>,
     path: tempfile::TempPath,
-    first: bool,
-    pub(crate) decoded: Vec<crate::staging::PreparedBatch>,
+    snapshot: attachments::Snapshot,
+    pub(crate) decoded: Vec<crate::staging::PreparedBytes>,
     /// The chain this replacement ends into, for [`Self::end`].
     target: Option<Target>,
     /// What its parts say, noted as each is pushed: the writer checks a
     /// replacement and learns which stored bytes it names without reading
     /// its parts back.
     facts: PartFacts,
+    sidecar: Option<crate::assets::ParsedSidecar>,
 }
 
 /// What the parts of a replacement say of it as a whole.
@@ -24,10 +26,10 @@ struct PartFacts {
     failed: bool,
     /// Some part is not an export's delivery.
     local_parts: bool,
-    /// Whether the last part read to the end of its bytes, and to where.
-    last: Option<(bool, u64)>,
-    /// The stored bytes its attachments name.
-    blobs: std::collections::BTreeSet<BlobHash>,
+    rows: usize,
+    /// Whether the last part read to the end of its bytes.
+    at_end: bool,
+    parts: u64,
     /// The events about their input that it holds.
     input_events: crate::writer::batch::InputEvents,
 }
@@ -54,10 +56,12 @@ impl Replacement {
         Ok(Self {
             file: Some(BufWriter::new(file)),
             path,
-            first: true,
+            snapshot: Default::default(),
             decoded: Vec::new(),
             target: None,
+            checkpoint: None,
             facts: PartFacts::default(),
+            sidecar: None,
         })
     }
 
@@ -85,15 +89,72 @@ impl Replacement {
         });
         Ok((replacement, wait))
     }
-    pub fn push(&mut self, step: &mut ParsePart) -> Result<()> {
-        step.start_chain_part(self.first)?;
-        write_append(
-            self.file.as_mut().ok_or_else(|| {
-                StoreError::Invalid("a completed parse cannot be extended".into())
-            })?,
-            step,
+    /// Replace only the generation and parse this scan was planned from.
+    pub fn continuing(mut self, checkpoint: ParseCheckpoint) -> Self {
+        self.checkpoint = Some(checkpoint);
+        self
+    }
+
+    /// A sidecar occupies the same on-disk replacement and publication
+    /// fence as other whole parses, without changing the transcript state.
+    pub fn parse_sidecar(
+        &mut self,
+        role: crate::assets::Sidecar,
+        blobs: Arc<crate::blobs::Blobs>,
+    ) -> Result<Option<String>> {
+        if self.facts.parts != 0 || self.sidecar.is_some() || self.checkpoint.is_some() {
+            return Err(StoreError::invalid("a sidecar needs its own parse"));
+        }
+        let target = self
+            .target
+            .as_ref()
+            .or_internal("a sidecar needs a receiving input")?;
+        let archive = &target.writer.index.location;
+        let stored = archive.open_chain(&target.input.id, target.chain, target.length)?;
+        let file = self
+            .file
+            .as_mut()
+            .or_internal("a completed parse cannot be extended")?;
+        let parsed = role.parse(
+            &target.input.id,
+            target.length,
+            &stored,
+            blobs,
+            archive,
+            file,
         )?;
-        self.first = false;
+        self.facts.rows = parsed.rows;
+        let error = parsed.error.clone();
+        self.sidecar = Some(parsed);
+        Ok(error)
+    }
+
+    pub fn push(&mut self, mut step: ParsePart) -> Result<()> {
+        if self.sidecar.is_some() {
+            return Err(StoreError::invalid(
+                "a sidecar cannot contain transcript rows",
+            ));
+        }
+        if self.facts.failed {
+            return Err(StoreError::invalid(
+                "a chain cannot continue past its failed part",
+            ));
+        }
+        let first = self.facts.parts == 0;
+        if step.delivery.is_none() {
+            step.reset = first;
+        } else if step.reset != first {
+            return Err(StoreError::invalid(
+                "an export replacement must reset exactly on its first callback",
+            ));
+        }
+        let writer = self.target.as_ref().map(|target| &target.writer);
+        let step = step.prepare(|hash| self.snapshot.available(writer, hash))?;
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| StoreError::invalid("a completed parse cannot be extended"))?;
+        write_append(file, self.facts.parts, &step)?;
         let facts = &mut self.facts;
         facts.several_versions |= facts
             .parse_version
@@ -102,87 +163,89 @@ impl Replacement {
         facts
             .parse_version
             .get_or_insert_with(|| step.parse_version.clone());
-        facts.failed |= step.failure.is_some();
+        facts.failed = step.failure.is_some();
         facts.local_parts |= step.delivery.is_none();
-        facts.last = Some((step.at_end, step.parsed_upto));
+        facts.rows = facts.rows.saturating_add(super::part_weight(&step));
+        facts.at_end = step.at_end;
         facts.input_events.add(step.input_events());
-        for block in step
-            .output
-            .messages
-            .iter()
-            .flat_map(|row| &row.message.blocks)
-            .chain(
-                step.output
-                    .documents
-                    .iter()
-                    .flat_map(|row| &row.document.blocks),
-            )
-        {
-            facts.blobs.extend(
-                block
-                    .attachments()
-                    .iter()
-                    .filter_map(|attachment| attachment.blob),
-            );
-        }
+        facts.parts += 1;
         Ok(())
     }
     pub fn finish(&mut self) -> Result<()> {
+        self.snapshot = Default::default();
         if let Some(file) = self.file.take() {
             drop(file.into_inner().map_err(|error| error.into_error())?);
         }
         Ok(())
     }
-    pub fn decoded(&mut self, batch: crate::staging::PreparedBatch) {
-        self.decoded.push(batch);
+    pub fn decoded(&mut self, files: Vec<crate::staging::PreparedBytes>) {
+        self.snapshot.pending(&files);
+        self.decoded.extend(files);
     }
 
-    /// Complete parse steps are read without resolving local cache keys first.
-    #[cfg(test)]
-    pub(crate) fn visit_source(
-        &mut self,
-        mut apply: impl FnMut(&ParsePart) -> Result<()>,
-    ) -> Result<()> {
-        self.finish()?;
+    pub(super) fn weight(&self) -> usize {
+        self.facts.rows.saturating_add(1)
+    }
+
+    /// Consume exactly the frames written, including the last callback.
+    /// A missing whole frame must fail just like a short read within one.
+    fn read_parts(&self, mut visit: impl FnMut(&PreparedPart) -> Result<bool>) -> Result<bool> {
         let mut input = BufReader::new(std::fs::File::open(&self.path)?);
-        while let Some(step) = read_append(&mut input)? {
-            apply(&step)?;
+        for ordinal in 0..self.facts.parts {
+            if !visit(&read_append(&mut input, ordinal)?)? {
+                return Ok(false);
+            }
         }
-        Ok(())
+        if input.read(&mut [0])? != 0 {
+            return Err(StoreError::invalid(
+                "unexpected bytes after the replacement's last part",
+            ));
+        }
+        Ok(true)
     }
 
     /// A replacement names a valid chain and holds a parse whose events
     /// name their records.
-    pub(crate) fn check(&mut self, input: &str, chain: i64) -> Result<()> {
+    pub(crate) fn check(&self, input: &str, chain: i64) -> Result<()> {
         if chain < 1 {
             return Err(StoreError::Invalid(
                 "a parse must name a valid input chain".into(),
             ));
         }
-        if self.first {
-            return Err(StoreError::Invalid(
-                "a chain replacement has no parse".into(),
-            ));
+        if self.facts.parts == 0 && self.sidecar.is_none() {
+            return Err(StoreError::invalid("a chain replacement has no parse"));
         }
         self.facts.input_events.check(input)
     }
 }
 
-/// Writes one step record with its prepared rows.
-fn write_append(file: &mut BufWriter<std::fs::File>, step: &ParsePart) -> Result<()> {
+/// Writes the compressed step metadata followed by the content and text
+/// frames the parser has already compressed.
+fn write_append(
+    file: &mut BufWriter<std::fs::File>,
+    ordinal: u64,
+    step: &PreparedPart,
+) -> Result<()> {
+    let groups = step.rows.content.as_slice();
+    let texts = step.rows.texts.groups();
+    let frames = |groups: &[crate::content::Group]| {
+        groups
+            .iter()
+            .map(|group| (group.hash, group.body.len() as u64))
+            .collect::<Vec<_>>()
+    };
     let start = file.stream_position()?;
     file.write_all(&0u64.to_le_bytes())?;
     let mut encoder = zstd::stream::write::Encoder::new(&mut *file, 1)?;
+    encoder.include_checksum(true)?;
     serde_json::to_writer(
         &mut encoder,
         &(
+            ordinal,
             step,
-            &step.prepared.messages,
-            &step.prepared.documents,
-            &step.prepared.events,
-            &step.prepared.texts,
-            &step.prepared.content,
-            step.prepared.released,
+            step.rows.texts.locations().collect::<Vec<_>>(),
+            frames(groups),
+            frames(texts),
         ),
     )?;
     encoder.finish()?;
@@ -190,43 +253,59 @@ fn write_append(file: &mut BufWriter<std::fs::File>, step: &ParsePart) -> Result
     file.seek(SeekFrom::Start(start))?;
     file.write_all(&(end - start - 8).to_le_bytes())?;
     file.seek(SeekFrom::Start(end))?;
+    for group in groups.iter().chain(texts) {
+        file.write_all(&group.body)?;
+    }
     Ok(())
 }
 
-fn read_append(reader: &mut BufReader<std::fs::File>) -> Result<Option<ParsePart>> {
-    let mut size = [0u8; 8];
-    let read = reader.read(&mut size[..1])?;
-    if read == 0 {
-        return Ok(None);
-    }
-    reader.read_exact(&mut size[1..])?;
-    let size = u64::from_le_bytes(size);
-    let mut decoder = zstd::stream::read::Decoder::new(reader.take(size))?;
-    let mut bytes = Vec::new();
-    decoder.read_to_end(&mut bytes)?;
-    let StoredAppend(mut step, messages, documents, events, texts, content, released) =
-        crate::encoding::read_json(&bytes)?;
-    step.prepared = batch::PreparedRows {
-        messages,
-        documents,
-        events,
-        texts,
-        content,
-        released,
-    };
-    Ok(Some(step))
-}
-
+/// The checksummed metadata binds each payload length and digest to its
+/// ordinal, so a corrupt size cannot consume the rest of a long spool.
 #[derive(serde::Deserialize)]
 struct StoredAppend(
-    ParsePart,
-    Vec<PreparedMessage>,
-    Vec<PreparedDocument>,
-    Vec<crate::encoding::PreparedEvent>,
-    crate::text_rows::PreparedTexts,
-    crate::content::Groups,
-    bool,
+    u64,
+    PreparedPart,
+    Vec<([u8; 32], crate::text_rows::PreparedText)>,
+    Vec<([u8; 32], u64)>,
+    Vec<([u8; 32], u64)>,
 );
+
+fn read_append(reader: &mut impl Read, ordinal: u64) -> Result<PreparedPart> {
+    let mut size = [0u8; 8];
+    reader.read_exact(&mut size)?;
+    let StoredAppend(stored, mut step, texts, content, groups) = {
+        let mut decoder = zstd::stream::read::Decoder::new(reader.take(u64::from_le_bytes(size)))?;
+        let mut bytes = Vec::new();
+        decoder.read_to_end(&mut bytes)?;
+        crate::encoding::read_json(&bytes)?
+    };
+    if stored != ordinal || step.reset != (ordinal == 0) {
+        return Err(StoreError::invalid("out-of-order replacement part"));
+    }
+    step.rows.content = read_groups(reader, content)?.into();
+    step.rows.texts =
+        crate::text_rows::PreparedTexts::from_staged(texts, read_groups(reader, groups)?)?;
+    Ok(step)
+}
+
+fn read_groups(
+    file: &mut impl Read,
+    frames: Vec<([u8; 32], u64)>,
+) -> Result<Vec<crate::content::Group>> {
+    let mut groups = Vec::with_capacity(frames.len());
+    for (hash, length) in frames {
+        let mut body = Vec::new();
+        file.take(length).read_to_end(&mut body)?;
+        if body.len() as u64 != length {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
+        if blake3::hash(&body).as_bytes() != &hash {
+            return Err(StoreError::invalid("corrupt replacement content group"));
+        }
+        groups.push(crate::content::Group { hash, body });
+    }
+    Ok(groups)
+}
 impl IndexWriterThread {
     pub(crate) fn replace_chain(
         &mut self,
@@ -259,7 +338,7 @@ impl IndexWriterThread {
         // The last part read through the end of the stored bytes (a suffix
         // past it is a record still being written), or the parser could
         // not go on.
-        let complete = facts.last.is_some_and(|(at_end, _)| at_end) || facts.failed;
+        let complete = facts.at_end || facts.failed;
         if facts.local_parts && !complete {
             return Err(StoreError::Invalid(
                 "a chain replacement with non-export steps must read its stored bytes to their end"
@@ -268,7 +347,11 @@ impl IndexWriterThread {
         }
         let refused_or_failed = facts.failed;
         if refused_or_failed {
-            self.replace_index(input, chain, length, replacement)
+            let written = self.replace_index(input, chain, length, replacement)?;
+            if let Some(batch) = &mut self.batch {
+                batch.cancellable = false;
+            }
+            Ok(written)
         } else {
             self.until_stopped(|inner| inner.replace_index(input, chain, length, replacement))?
                 .ok_or(StoreError::Stopped)
@@ -282,58 +365,92 @@ impl IndexWriterThread {
         length: u64,
         replacement: Replacement,
     ) -> Result<u64> {
-        let file = std::fs::File::open(&replacement.path)?;
-        let mut reader = BufReader::new(file);
-        let mut all_applied = true;
-        let mut has_step = false;
-        while let Some(step) = read_append(&mut reader)? {
-            has_step = true;
-            if !self.export_applied(&input.id, chain, length, &step)? {
-                all_applied = false;
-                break;
-            }
+        if let Some(checkpoint) = &replacement.checkpoint {
+            checkpoint.check_state(&self.index)?;
+            checkpoint.check(
+                self,
+                &input,
+                chain,
+                length,
+                replacement
+                    .facts
+                    .parse_version
+                    .as_deref()
+                    .unwrap_or_default(),
+            )?;
         }
-        if has_step && all_applied {
+        if let Some(sidecar) = &replacement.sidecar {
+            return self.commit_parse_rows(
+                &[input.id.as_str()],
+                Some(&input.id),
+                super::Settling::default(),
+                |tx, _, _, _| sidecar.apply(tx, &input.id, chain, length, &replacement.path),
+            );
+        }
+        // Only export deliveries can already have been applied. A byte
+        // replacement is read once, in the transaction that consumes it.
+        if !replacement.facts.local_parts
+            && replacement.read_parts(|step| self.export_applied(&input.id, chain, length, step))?
+        {
+            if let Some(checkpoint) = &replacement.checkpoint {
+                checkpoint.check_source(&self.archive_reads)?;
+            }
             return Ok(0);
         }
-        drop(reader);
         // A replacement reads its chain whole: its sessions wait for nothing.
         self.commit_parse_rows(
             &[input.id.as_str()],
             Some(&input.id),
-            &super::Settling::default(),
+            super::Settling::default(),
             |tx, archive, changes, touched| {
+                if let Some(checkpoint) = &replacement.checkpoint {
+                    checkpoint.check_source(archive)?;
+                }
                 changes.observed(super::activity_time(tx, archive, &input.id)?);
-                write_parse(
-                    tx,
-                    ParseWrite {
-                        inputs: archive,
-                        changes,
-                    },
-                    &input,
-                    chain,
+                let batch = Batch {
+                    input: input.clone(),
+                    change: Change::Reparse { chain },
                     length,
-                    &replacement,
-                    touched,
-                )
+                    observation: None,
+                    continues: false,
+                    new_blob: None,
+                    blobs: Vec::new(),
+                    parse: Vec::new(),
+                    capture_read: None,
+                    release: Default::default(),
+                };
+                replacement.read_parts(|step| {
+                    let mode = if step.delivery.is_some() {
+                        rows::AppendMode::Step
+                    } else if step.reset {
+                        rows::AppendMode::ReplacementStart
+                    } else {
+                        rows::AppendMode::ReplacementPart
+                    };
+                    let source_commit =
+                        crate::source::parse_commit(archive, &input.id, chain, step.parsed_upto)?;
+                    rows::write_append(
+                        tx,
+                        &batch,
+                        step,
+                        rows::AppendWrite {
+                            chain,
+                            source_commit: &source_commit,
+                            inputs: archive,
+                            mode,
+                            changes,
+                        },
+                        touched,
+                    )?;
+                    Ok(true)
+                })?;
+                Ok(())
             },
         )
     }
 }
 
-/// What a chain's parse is written with.
-pub(crate) struct ParseWrite<'a> {
-    /// Answers which attachment bytes the archive holds.
-    pub inputs: &'a Connection,
-    pub changes: &'a crate::change_summary::ChangeSummary,
-}
-
 impl Replacement {
-    /// The chain's next part, in byte order from its first byte.
-    pub fn part(&mut self, mut part: ParsePart) -> Result<()> {
-        self.push(&mut part)
-    }
-
     /// The chain's parts are all given: the replacement is queued for its
     /// one index transaction. One dropped without this discards what it
     /// was given: nothing of it reaches the index.
@@ -351,127 +468,5 @@ impl Replacement {
     }
 }
 
-/// A chain's steps written in order into the parse tables of an index.
-pub(crate) struct ChainAppends {
-    batch: Batch,
-    chain: i64,
-    /// Attachment references name only bytes the archive holds, as of the
-    /// transaction the steps are written in.
-    known: HashMap<BlobHash, Option<u64>>,
-    first: bool,
-}
-
-impl ChainAppends {
-    pub(crate) fn new(input: &InputKey, chain: i64, length: u64) -> Self {
-        Self {
-            batch: Batch {
-                input: input.clone(),
-                change: Change::Reparse { chain },
-                observation: None,
-                continues: false,
-                new_blob: None,
-                blobs: Vec::new(),
-                length,
-                parse: Vec::new(),
-                capture_read: None,
-                release: Default::default(),
-            },
-            chain,
-            known: HashMap::new(),
-            first: true,
-        }
-    }
-
-    /// Notes the bytes `step` names before any step is written, so every
-    /// step is written against the same view of the archive.
-    pub(crate) fn remember(&mut self, w: &ParseWrite<'_>, step: &ParsePart) -> Result<()> {
-        attachments::remember(step, w.inputs, &HashMap::new(), &mut self.known)
-    }
-
-    /// Writes the next step, which resets the chain's parse when it is the
-    /// first.
-    pub(crate) fn write(
-        &mut self,
-        tx: &Connection,
-        w: &ParseWrite<'_>,
-        step: &mut ParsePart,
-        touched: &mut super::parses::ChangedNames,
-    ) -> Result<()> {
-        if self.first && !step.reset {
-            return Err(StoreError::Invalid(
-                "a chain replacement must start at its first record".into(),
-            ));
-        }
-        if !self.first && step.reset {
-            return Err(StoreError::Invalid(
-                "a chain replacement resets twice".into(),
-            ));
-        }
-        self.remember(w, step)?;
-        attachments::normalize_known(step, &self.known)?;
-        let mode = if step.delivery.is_some() {
-            rows::AppendMode::Step
-        } else if self.first {
-            rows::AppendMode::ReplacementStart
-        } else {
-            rows::AppendMode::ReplacementPart
-        };
-        self.first = false;
-        let source_commit = crate::source::parse_commit(
-            w.inputs,
-            &self.batch.input.id,
-            self.chain,
-            step.parsed_upto,
-        )?;
-        rows::write_append(
-            tx,
-            &self.batch,
-            step,
-            rows::AppendWrite {
-                chain: self.chain,
-                source_commit: &source_commit,
-                inputs: w.inputs,
-                mode,
-                changes: w.changes,
-            },
-            touched,
-        )
-        .map(drop)
-    }
-
-    pub(crate) fn finish(&self) -> Result<()> {
-        if self.first {
-            return Err(StoreError::Invalid(
-                "a chain replacement has no parse".into(),
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// Writes a chain's parse, step by step from its first record, into the
-/// reading tables of `tx`'s index, recording what it states in `touched`.
-fn write_parse(
-    tx: &Connection,
-    w: ParseWrite<'_>,
-    input: &InputKey,
-    chain: i64,
-    length: u64,
-    replacement: &Replacement,
-    touched: &mut super::parses::ChangedNames,
-) -> Result<()> {
-    let mut steps = ChainAppends::new(input, chain, length);
-    // Whether the archive holds the bytes the parts name is noted before any
-    // part is written, so every part is written against the same view of
-    // the archive.
-    attachments::remember_hashes(
-        replacement.facts.blobs.iter().copied(),
-        w.inputs,
-        &mut steps.known,
-    )?;
-    let mut reader = BufReader::new(std::fs::File::open(&replacement.path)?);
-    while let Some(mut step) = read_append(&mut reader)? {
-        steps.write(tx, &w, &mut step, touched)?;
-    }
-    steps.finish()
-}
+#[cfg(test)]
+mod tests;

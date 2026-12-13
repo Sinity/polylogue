@@ -1,10 +1,10 @@
 """Public client contracts against a real synthetic daemon, started by e2e."""
 
 import base64
-import io
 import json
-import sys
 import socket
+import subprocess
+import sys
 import threading
 import tempfile
 import unittest
@@ -12,7 +12,7 @@ from dataclasses import FrozenInstanceError
 from pathlib import Path
 
 from polylogue.models import Answer
-from polylogue.client import IGNORES_UNKNOWN_FIELDS, Client, Refused, read_answer
+from polylogue.client import Client, Refused
 
 ARCHIVE, EXECUTABLE = sys.argv[1:3]
 del sys.argv[1:3]
@@ -66,44 +66,146 @@ class ClientTests(unittest.TestCase):
         return answer
 
     def checked_follow(self, request):
-        # Forward this execution to the real daemon, recording both sides of
-        # the socket boundary independently of Client's JSON handling.
-        with tempfile.TemporaryDirectory() as directory:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
-                listener.bind(str(Path(directory) / "daemon.sock"))
-                listener.listen(1)
-                observed = {}
-                def forward():
+        # Record CLI output, without interposing a different socket peer.
+        try:
+            answer = self.client.follow_read(request).json()
+        except Refused as error:
+            self.assertEqual(error.answer.json(), json.loads(self.capture.read_bytes()))
+            raise
+        self.assertEqual(answer, json.loads(self.capture.read_bytes()))
+        self.assertEqual(json.loads(self.arguments.read_text())[2:],
+                         ["--json", "--request", "-", "--read-only"])
+        return answer
+
+    def test_ready_envelopes_reach_the_explicit_socket_without_rewriting_options(self):
+        protocol = self.direct.status().json()["value"]["version"]["protocol"]
+        request = {
+            "operation": "rows", "request_id": "fb419d18-41fd-434b-89bf-d0d27f140a7d",
+            "cursor": "outer",
+            "arguments": {
+                "selection": "sessions\nread --help " + "λ" * 131072,
+                "page_size": 2**64 - 1,
+                "steps": [{"verb": "read", "budget": 600, "cursor": "inner"}],
+            },
+        }
+        answer = {"outcome": "ok", "value": {"kind": "listing", "reply": {"rows": []}}}
+        with tempfile.TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX) as listener:
+            target = str(Path(directory) / "chosen.sock")
+            listener.bind(target)
+            listener.listen()
+            listener.settimeout(10)
+            client = Client(self.archive_alias, executable=EXECUTABLE, socket=target)
+            for options in [{}, {"deadline": None, "budget_tokens": None},
+                            {"deadline": 30000, "budget_tokens": 17, "format": "json"}]:
+                original = {**request, **options}
+                observed = []
+                def serve():
                     with listener.accept()[0] as connection:
                         with connection.makefile("rb") as incoming:
-                            raw = incoming.readline()
-                        observed["request"] = json.loads(raw)
-                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as upstream:
-                            upstream.connect(self.direct.status().json()["value"]["socket"])
-                            upstream.sendall(raw)
-                            upstream.shutdown(socket.SHUT_WR)
-                            with upstream.makefile("rb") as response:
-                                raw_answer = response.read()
-                        observed["answer"] = read_answer(io.BytesIO(raw_answer))
-                        connection.sendall(raw_answer)
-                worker = threading.Thread(target=forward, daemon=True)
+                            observed.append(json.loads(incoming.readline()))
+                        connection.sendall(b"id: reply-one\nevent: answer\ndata: " + json.dumps(answer).encode() + b"\n\n")
+                        connection.settimeout(10)
+                        observed.append(connection.recv(1))
+                worker = threading.Thread(target=serve, daemon=True)
                 worker.start()
-                client = Client(
-                    self.archive_alias,
-                    executable=EXECUTABLE,
-                    socket=Path(directory) / "daemon.sock",
-                )
-                refusal = None
-                try:
-                    answer = client.follow_read(request).json()
-                except Refused as error:
-                    refusal, answer = error, error.answer.json()
-                worker.join()
-                self.assertEqual(observed["request"], {**request, "protocol": IGNORES_UNKNOWN_FIELDS})
-                self.assertEqual(answer, observed["answer"])
-                if refusal is not None:
-                    raise refusal
-                return answer
+                self.assertEqual(client.follow_read(Answer(original).data).json(), answer)
+                worker.join(10)
+                self.assertFalse(worker.is_alive())
+                wire, acknowledgement = observed
+                self.assertEqual(acknowledgement, b"", "piped answers are not displays")
+                self.assertEqual(wire.pop("protocol"), protocol)
+                self.assertIsInstance(wire.pop("caller"), dict)
+                wire.pop("revision", None)
+                self.assertEqual(wire, original)
+
+    def test_ready_admission_precedes_connection_on_both_routes(self):
+        request = {"operation": "rows", "arguments": {}, "request_id": "mcp-derived:test"}
+        for invalid in [None, [], {}, {"operation": "set"}]:
+            with self.assertRaises(ValueError):
+                self.direct.follow_read(invalid)
+        # Both endpoints are absent. Connecting before admission would
+        # report not_running instead of a request error.
+        with tempfile.TemporaryDirectory() as directory:
+            for path in [None, Path(directory) / "absent.sock"]:
+                client = Client(directory, executable=EXECUTABLE, socket=path)
+                with self.assertRaises(Refused) as down:
+                    client.follow_read(request)
+                self.assertEqual(down.exception.answer.data["error"]["code"], "not_running")
+                self.assertIsNone(down.exception.returncode)
+                for fields in [
+                    {"request_id": ""}, {"caller": {}}, {"protocol": "other"},
+                    {"parent_deadline_ms": 1}, {"revision": "other"}, {"fresh": True},
+                    {"arguments": {"wait": "1s"}},
+                    {"arguments": {"steps": [{"verb": "read", "follow": True}]}},
+                    {"arguments": {"steps": [{"verb": "read", "delivery": "stream"}]}},
+                    {"arguments": {"steps": [{"verb": "read", "delivery": "bundle"}]}},
+                    {"arguments": {"dry_run": True, "steps": [{"verb": "send", "text": "preview"}]}},
+                    {"arguments": {"steps": [{"verb": "read"}, {"verb": "note", "text": "write"}]}},
+                ]:
+                    with self.subTest(fields=fields, socket=path), self.assertRaises(Refused) as refused:
+                        client.follow_read({**request, **fields})
+                    self.assertEqual(refused.exception.kind, "bad_request")
+                    self.assertIsNone(refused.exception.returncode)
+
+    def test_stdin_is_one_envelope_and_row_local_request_is_still_arguments(self):
+        raw = b'{"operation":"rows","arguments":{},"request_id":"one"}'
+        result = subprocess.run(self.direct._arguments("--request", "-", "--json"),
+                                input=raw + b"\n{}", capture_output=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(json.loads(result.stdout)["error"]["kind"], "bad_request")
+        status = self.direct.call("status", "--request", "{}")
+        self.assertIn("version", status.data["value"])
+
+    def test_ready_stream_finishes_once(self):
+        request = {"operation": "rows", "request_id": "stream-ready",
+                   "arguments": {"selection": PYTHON_SESSION,
+                                 "steps": [{"verb": "read", "delivery": "stream", "format": "json"}]}}
+        events = list(self.direct.stream("--request=" + json.dumps(request)))
+        names = [event["event"] for event in events]
+        self.assertEqual(names.count("complete"), 1)
+        self.assertEqual(names.count("answer"), 1)
+        self.assertEqual(names[-1], "answer")
+
+    def test_outer_failure_retains_partial_answer_and_only_the_terminal_event_decides(self):
+        refusal = {"kind": "bad_request", "message": "failed step"}
+        reports = {"kind": "steps", "reply": {"steps": [
+            {"outcome": {"status": "done", "undo": ["undo one"]}},
+            {"outcome": {"status": "failed", "error": refusal}},
+            {"outcome": {"status": "not_run"}},
+        ]}}
+        partial = {"outcome": "error", "error": refusal, "value": reports, "notes": ["retained"]}
+        prefix = {"event": "steps", "data": {"outcome": "ok", "value": reports}}
+        preview = {"outcome": "ok", "value": {"kind": "steps", "reply": {"steps": [
+            {"outcome": {"status": "would_do", "refusal": refusal}}
+        ]}}}
+        with tempfile.TemporaryDirectory() as directory:
+            fake = Path(directory) / "polylogue"
+            client = Client(directory, executable=fake)
+            def reply(*lines, code):
+                fake.write_text("#!/usr/bin/env python3\n" + "".join(
+                    f"print({json.dumps(line)!r})\n" for line in lines) + f"raise SystemExit({code})\n")
+                fake.chmod(0o700)
+            reply(partial, code=2)
+            with self.assertRaises(Refused) as caught:
+                client.follow_read({"operation": "rows"})
+            self.assertEqual(caught.exception.answer.json(), partial)
+            self.assertIsNone(caught.exception.returncode)
+            with self.assertRaises(Refused) as caught:
+                list(client.stream())
+            self.assertEqual(caught.exception.returncode, 2)
+            for answer, code in [(partial, 2), (preview, 0)]:
+                terminal = {"event": "answer", "data": answer}
+                reply(prefix, terminal, code=code)
+                events = client.stream()
+                self.assertEqual(next(events), prefix)
+                self.assertEqual(next(events), terminal)
+                if code:
+                    with self.assertRaises(Refused) as caught:
+                        next(events)
+                    self.assertEqual(caught.exception.answer.json(), partial)
+                    self.assertEqual(caught.exception.returncode, 2)
+                else:
+                    self.assertEqual(list(events), [])
 
     def test_declared_archive_alias_is_preserved_for_calls_and_feeds(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -310,7 +412,9 @@ class ClientTests(unittest.TestCase):
     def test_resent_write_is_idempotent(self):
         arguments = ("set", "notice.interrupts_per_hour", "9", "--request-id", "python-write")
         first = self.checked(lambda: self.client.call(*arguments))["value"]
-        again = self.checked(lambda: self.client.call(*arguments))["value"]
+        request = {"operation": "set", "request_id": "python-write", "format": "json",
+                   "arguments": {"key": "notice.interrupts_per_hour", "value": "9"}}
+        again = self.checked(lambda: self.client.call("--request", json.dumps(request)))["value"]
         self.assertEqual(first["id"], again["id"])
         self.assertFalse(first["repeat"])
         self.assertTrue(again["repeat"])

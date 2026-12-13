@@ -37,7 +37,7 @@ fn ready(arguments: serde_json::Value) -> ReadyCall {
 }
 use std::{
     io::{self, Write},
-    num::{NonZeroU64, NonZeroUsize},
+    num::NonZeroUsize,
 };
 fn message(blocks: Vec<Block>) -> Record {
     let message = Message {
@@ -62,6 +62,7 @@ fn message(blocks: Vec<Block>) -> Record {
     Record::Message(Box::new(MessageRecord {
         reference: format!("message:{}", message.id),
         commit: 1,
+        owner: message.session.clone(),
         order: 0,
         source_version: message.content_hash().unwrap(),
         block_count: message.blocks.len() as u64,
@@ -689,10 +690,33 @@ fn model_notice_precedes_every_prose_record() {
     .unwrap();
     assert!(output.starts_with(crate::encode::ARCHIVE_NOTICE.as_bytes()));
 }
+fn frame() -> pager::Frame {
+    pager::Frame {
+        header: header(),
+        format: Format::Json,
+        snapshot: ReadPageSnapshot {
+            selection: SelectionKey::Fixed {
+                identity: polylogue_model::BlobHash::of(b"selection"),
+            },
+            execution: None,
+            ran_at: polylogue_model::Timestamp::from_unix_ms(0).unwrap(),
+            read_position: polylogue_model::ReadPosition::new("test".into(), 1, 2, 3, 4).unwrap(),
+            missing: vec![],
+            incomplete: vec![],
+        },
+    }
+}
+
+fn finish(builder: pager::PageBuilder) -> (ReadPage, pager::Interval) {
+    builder
+        .finish_with(|_| Ok::<_, pager::PageError>(ReadFooter::default()))
+        .unwrap()
+}
+
 fn budget() -> PageBudget {
     PageBudget {
         items: NonZeroUsize::new(1).unwrap(),
-        tokens: NonZeroU64::new(1800).unwrap(),
+        tokens: 1800,
         bytes: NonZeroUsize::new(1600).unwrap(),
     }
 }
@@ -717,14 +741,18 @@ fn fragments(original: ReadItem) -> Vec<ReadItem> {
     let mut position = None;
     let mut fragments = vec![];
     for _ in 0..1000 {
-        let mut builder = pager::PageBuilder::new(header(), budget(), position, framing()).unwrap();
-        let status = builder.push_at(selection(), 3, original.clone()).unwrap();
-        let next = builder.position().copied();
-        let doc = builder.finish_with(|_| Ok(ReadFooter::default())).unwrap();
+        let mut builder =
+            pager::PageBuilder::new(frame(), budget(), ReadDirection::After, position, framing())
+                .unwrap();
+        builder.push_at(selection(), 3, original.clone()).unwrap();
+        let (page, interval) = finish(builder);
+        assert!(crate::json_bytes(&page).unwrap().len() <= budget().bytes.get());
+        let next = interval.more;
+        let doc = page.document;
         assert!(!doc.items.is_empty());
         assert!(serde_json::to_vec(&doc).unwrap().len() <= budget().bytes.get());
         fragments.extend(doc.items);
-        if status == pager::PagerPush::Accepted {
+        if next.is_none() {
             return fragments;
         }
         let next = next.unwrap();
@@ -772,7 +800,8 @@ fn huge_structured_items_round_trip_without_dropping_any_fields() {
 }
 #[test]
 fn page_break_uses_source_record_position() {
-    let mut builder = pager::PageBuilder::new(header(), budget(), None, framing()).unwrap();
+    let mut builder =
+        pager::PageBuilder::new(frame(), budget(), ReadDirection::After, None, framing()).unwrap();
     assert_eq!(
         builder.push_at(selection(), 0, text("first")).unwrap(),
         pager::PagerPush::Accepted
@@ -782,7 +811,7 @@ fn page_break_uses_source_record_position() {
         pager::PagerPush::Full
     );
     assert_eq!(
-        builder.position(),
+        finish(builder).1.more.as_ref(),
         Some(&ItemPlace {
             selection: selection(),
             item: 1,
@@ -794,8 +823,9 @@ fn page_break_uses_source_record_position() {
 #[test]
 fn missing_or_invalid_cursor_is_an_error_never_a_shifted_page() {
     let mut builder = pager::PageBuilder::new(
-        header(),
+        frame(),
         budget(),
+        ReadDirection::After,
         Some(ItemPlace {
             selection: SelectionLocator {
                 row: 99,
@@ -878,7 +908,7 @@ fn summary_cards_show_header_facts_without_source_instructions() {
     );
     session.instructions = Some("HARNESS_INSTRUCTIONS_NOT_SUMMARY".into());
     let record = Record::Session(polylogue_model::bundle::SessionRecord {
-        copied_prefixes: Vec::new(),
+        copy_sources: Vec::new(),
         reference: "session:test:session".into(),
         commit: 1,
         session,
@@ -1378,9 +1408,10 @@ fn orphan_result_names_its_recorded_call_id_in_every_prose_format() {
 }
 #[test]
 fn budgeted_pages_name_the_token_estimator() {
-    let mut builder = pager::PageBuilder::new(header(), budget(), None, framing()).unwrap();
+    let mut builder =
+        pager::PageBuilder::new(frame(), budget(), ReadDirection::After, None, framing()).unwrap();
     builder.push_at(selection(), 0, text("item")).unwrap();
-    let doc = builder.finish_with(|_| Ok(ReadFooter::default())).unwrap();
+    let doc = finish(builder).0.document;
     assert_eq!(doc.footer.estimator.as_deref(), Some(TOKEN_ESTIMATOR));
 }
 
@@ -1484,12 +1515,14 @@ fn encoded_control_expansion_is_included_in_the_page_byte_budget() {
     let mut position = None;
     let mut restored = String::new();
     for _ in 0..1000 {
-        let mut builder = pager::PageBuilder::new(header(), budget(), position, framing()).unwrap();
-        let state = builder.push_at(selection(), 0, original.clone()).unwrap();
-        let next = builder.position().copied();
-        let document = builder.finish_with(|_| Ok(ReadFooter::default())).unwrap();
-        let encoded = encode(&document, Format::Json);
+        let mut builder =
+            pager::PageBuilder::new(frame(), budget(), ReadDirection::After, position, framing())
+                .unwrap();
+        builder.push_at(selection(), 0, original.clone()).unwrap();
+        let (page, interval) = finish(builder);
+        let encoded = crate::json_bytes(&page).unwrap();
         assert!(encoded.len() <= budget().bytes.get());
+        let document = page.document;
         for item in document.items {
             match item.kind {
                 ItemKind::Fragment { text, .. } | ItemKind::Text { text } => {
@@ -1498,10 +1531,10 @@ fn encoded_control_expansion_is_included_in_the_page_byte_budget() {
                 _ => panic!(),
             }
         }
-        if state == pager::PagerPush::Accepted {
+        if interval.more.is_none() {
             break;
         }
-        position = next;
+        position = interval.more;
     }
     assert_eq!(
         serde_json::from_str::<ReadItem>(&restored).unwrap(),
@@ -1617,28 +1650,24 @@ fn paired_off_page_result_attachments_use_their_own_original_ordinal() {
 #[test]
 fn one_token_pages_and_accessible_empty_text_always_make_progress() {
     let mut limits = budget();
-    limits.tokens = NonZeroU64::new(1).unwrap();
-    let mut builder = pager::PageBuilder::new(header(), limits, None, framing()).unwrap();
+    limits.tokens = 1;
+    let mut builder =
+        pager::PageBuilder::new(frame(), limits, ReadDirection::After, None, framing()).unwrap();
     assert_eq!(
         builder.push_at(selection(), 0, text("λ🙂more")).unwrap(),
         pager::PagerPush::Full
     );
-    let position = builder.position().unwrap();
-    assert!(position.character > 0);
-    let document = builder.finish_with(|_| Ok(ReadFooter::default())).unwrap();
+    let (page, interval) = finish(builder);
+    assert!(interval.more.unwrap().character > 0);
+    let document = page.document;
     assert!(!document.items.is_empty());
-    let mut builder = pager::PageBuilder::new(header(), limits, None, framing()).unwrap();
+    let mut builder =
+        pager::PageBuilder::new(frame(), limits, ReadDirection::After, None, framing()).unwrap();
     assert_eq!(
         builder.push_at(selection(), 0, text("")).unwrap(),
         pager::PagerPush::Accepted
     );
-    assert_eq!(
-        builder
-            .finish_with(|_| Ok(ReadFooter::default()))
-            .unwrap()
-            .items,
-        vec![text("")]
-    );
+    assert_eq!(finish(builder).0.document.items, vec![text("")]);
 }
 fn large_footer(position: Option<&ItemPlace>) -> Result<ReadFooter, pager::PageError> {
     let mut footer = ReadFooter {
@@ -1652,11 +1681,35 @@ fn large_footer(position: Option<&ItemPlace>) -> Result<ReadFooter, pager::PageE
     footer.next = position.map(|position| ready(json!({"position":position})));
     Ok(footer)
 }
+// Set the ceiling one byte below the complete uncut wire reply. The
+// continuation takes more room than any extra item used as lookahead.
+fn below_whole(items: Vec<ReadItem>, next: ItemPlace) -> NonZeroUsize {
+    let frame = frame();
+    let mut footer = large_footer(Some(&next)).unwrap();
+    footer.shown = items.len() as u64;
+    footer.estimator = Some(TOKEN_ESTIMATOR.into());
+    let page = ReadPage {
+        format: frame.format,
+        snapshot: frame.snapshot,
+        document: ReadDocument {
+            header: frame.header,
+            items,
+            footer,
+        },
+    };
+    NonZeroUsize::new(crate::json_bytes(&page).unwrap().len() - 1).unwrap()
+}
+
 #[test]
 fn final_footer_size_can_trim_items_and_regenerate_the_boundary() {
     let mut limits = budget();
+    limits.bytes = below_whole(
+        vec![text(&"a".repeat(100)); 3],
+        upper_place(&text("next"), 3, 0),
+    );
     limits.items = NonZeroUsize::new(3).unwrap();
-    let mut builder = pager::PageBuilder::new(header(), limits, None, framing()).unwrap();
+    let mut builder =
+        pager::PageBuilder::new(frame(), limits, ReadDirection::After, None, framing()).unwrap();
     for n in 0..3 {
         assert_eq!(
             builder
@@ -1670,18 +1723,19 @@ fn final_footer_size_can_trim_items_and_regenerate_the_boundary() {
         pager::PagerPush::Full
     );
     let mut attempts = 0;
-    let mut last = None;
-    let doc = builder
-        .finish_with(|position| {
+    let (page, interval) = builder
+        .finish_with(|cut| {
+            let position = cut.more.as_ref();
             attempts += 1;
-            last = position.copied();
             large_footer(position)
         })
         .unwrap();
+    assert!(crate::json_bytes(&page).unwrap().len() <= limits.bytes.get());
+    let doc = page.document;
     assert!(attempts > 1);
     assert!(!doc.items.is_empty());
     assert!(doc.items.len() < 3);
-    let position = last.as_ref().unwrap();
+    let position = interval.more.as_ref().unwrap();
     assert_eq!(position.item, doc.items.len() as u64);
     assert_eq!(
         doc.footer.next.as_ref().unwrap().request.arguments["position"],
@@ -1692,9 +1746,13 @@ fn final_footer_size_can_trim_items_and_regenerate_the_boundary() {
 #[test]
 fn final_footer_size_can_shorten_a_single_item_without_skipping_its_middle() {
     let mut limits = budget();
-    limits.bytes = NonZeroUsize::new(1800).unwrap();
+    limits.bytes = below_whole(
+        vec![text(&"λ".repeat(300))],
+        upper_place(&text(&"n".repeat(2400)), 1, 0),
+    );
     limits.items = NonZeroUsize::new(2).unwrap();
-    let mut builder = pager::PageBuilder::new(header(), limits, None, framing()).unwrap();
+    let mut builder =
+        pager::PageBuilder::new(frame(), limits, ReadDirection::After, None, framing()).unwrap();
     assert_eq!(
         builder
             .push_at(selection(), 0, text(&"λ".repeat(300)))
@@ -1703,17 +1761,18 @@ fn final_footer_size_can_shorten_a_single_item_without_skipping_its_middle() {
     );
     assert_eq!(
         builder
-            .push_at(selection(), 1, text(&"n".repeat(600)))
+            .push_at(selection(), 1, text(&"n".repeat(2400)))
             .unwrap(),
         pager::PagerPush::Full
     );
-    let mut last = None;
-    let doc = builder
-        .finish_with(|position| {
-            last = position.copied();
+    let (page, interval) = builder
+        .finish_with(|cut| {
+            let position = cut.more.as_ref();
             large_footer(position)
         })
         .unwrap();
+    assert!(crate::json_bytes(&page).unwrap().len() <= limits.bytes.get());
+    let doc = page.document;
     let ItemKind::Fragment {
         text: payload,
         position,
@@ -1733,8 +1792,8 @@ fn final_footer_size_can_shorten_a_single_item_without_skipping_its_middle() {
             .count() as u64
     );
     assert_eq!(payload.chars().count() as u64, *until);
-    assert_eq!(last.as_ref().unwrap().character, *until);
-    assert_eq!(last.as_ref().unwrap().item, 0);
+    assert_eq!(interval.more.unwrap().character, *until);
+    assert_eq!(interval.more.unwrap().item, 0);
     assert!(encode(&doc, Format::Json).len() <= limits.bytes.get());
 }
 
@@ -2438,14 +2497,21 @@ fn unbounded_reference_fits_lossless_bounded_frames() {
 #[test]
 fn resumed_item_digest_rejects_late_layout_changes() {
     let original = text(&"visible".repeat(1000));
-    let mut first = pager::PageBuilder::new(header(), budget(), None, framing()).unwrap();
+    let mut first =
+        pager::PageBuilder::new(frame(), budget(), ReadDirection::After, None, framing()).unwrap();
     assert_eq!(
         first.push_at(selection(), 0, original.clone()).unwrap(),
         pager::PagerPush::Full
     );
-    let position = *first.position().unwrap();
-    let mut changed =
-        pager::PageBuilder::new(header(), budget(), Some(position), framing()).unwrap();
+    let position = finish(first).1.more.unwrap();
+    let mut changed = pager::PageBuilder::new(
+        frame(),
+        budget(),
+        ReadDirection::After,
+        Some(position),
+        framing(),
+    )
+    .unwrap();
     assert_eq!(
         changed.push_at(
             selection(),
@@ -2454,14 +2520,26 @@ fn resumed_item_digest_rejects_late_layout_changes() {
         ),
         Err(pager::PageError::ItemChanged)
     );
-    let mut shifted =
-        pager::PageBuilder::new(header(), budget(), Some(position), framing()).unwrap();
+    let mut shifted = pager::PageBuilder::new(
+        frame(),
+        budget(),
+        ReadDirection::After,
+        Some(position),
+        framing(),
+    )
+    .unwrap();
     assert_eq!(
         shifted.push_at(selection(), 1, original.clone()),
         Err(pager::PageError::InvalidPosition)
     );
-    let mut other_record =
-        pager::PageBuilder::new(header(), budget(), Some(position), framing()).unwrap();
+    let mut other_record = pager::PageBuilder::new(
+        frame(),
+        budget(),
+        ReadDirection::After,
+        Some(position),
+        framing(),
+    )
+    .unwrap();
     let next_record = SelectionLocator {
         record: ReadRecordLocator {
             ordinal: 5,
@@ -2473,9 +2551,16 @@ fn resumed_item_digest_rejects_late_layout_changes() {
         other_record.push_at(next_record, 0, original),
         Err(pager::PageError::InvalidPosition)
     );
-    let missing = pager::PageBuilder::new(header(), budget(), Some(position), framing()).unwrap();
+    let missing = pager::PageBuilder::new(
+        frame(),
+        budget(),
+        ReadDirection::After,
+        Some(position),
+        framing(),
+    )
+    .unwrap();
     assert!(matches!(
-        missing.finish_with(|_| Ok(ReadFooter::default())),
+        missing.finish_with(|_| Ok::<_, pager::PageError>(ReadFooter::default())),
         Err(pager::PageError::InvalidPosition)
     ));
 }
@@ -2666,14 +2751,8 @@ fn authored_selection_keeps_the_stored_request_and_coverage() {
     assert_eq!(restored, doc);
 }
 
-fn selected_fragment(text: &str, start: u64) -> Record {
-    selected_fragment_in(
-        polylogue_model::Reference::Message(MessageId::parse("test:session:message").unwrap()),
-        text,
-        start,
-    )
-}
-fn selected_fragment_in(container: polylogue_model::Reference, text: &str, start: u64) -> Record {
+#[test]
+fn imported_fragment_records_are_refused_at_read_boundaries() {
     use polylogue_model::{
         BlobHash, Reference, SpanUnit,
         bundle::{
@@ -2681,6 +2760,9 @@ fn selected_fragment_in(container: polylogue_model::Reference, text: &str, start
             TextSourceVersion, TextSpanOrigin,
         },
     };
+    let container = Reference::Message(MessageId::parse("test:session:message").unwrap());
+    let text = "selected text";
+    let start = 9;
     let end = start + text.len() as u64;
     let span = Reference::Span {
         container: Box::new(container.clone()),
@@ -2688,7 +2770,7 @@ fn selected_fragment_in(container: polylogue_model::Reference, text: &str, start
         start,
         end,
     };
-    Record::TextFragment(Box::new(TextFragmentRecord {
+    let record = Record::TextFragment(Box::new(TextFragmentRecord {
         reference: span.to_string(),
         commit: 7,
         fragment: TextFragment {
@@ -2714,299 +2796,23 @@ fn selected_fragment_in(container: polylogue_model::Reference, text: &str, start
                 imports: vec![],
             },
         },
-    }))
-}
-fn known_fragment_origin(kind: polylogue_model::BlockKind, start: u64, end: u64) -> FragmentOrigin {
-    FragmentOrigin {
-        message: Some(FragmentMessageOrigin {
-            role: Role::Assistant,
-            prompt_kind: None,
-        }),
-        bodies: vec![FragmentBodyOrigin { start, end, kind }],
-    }
-}
-#[test]
-fn partial_stated_sources_do_not_invent_roles() {
-    use polylogue_model::BlockKind;
-    let record = selected_fragment("<script>\u{9b}quote</script>", 9);
+    }));
     record.validate().unwrap();
-    let stated = known_fragment_origin(BlockKind::Text, 9, 42);
-    for (origin, classification) in [
-        (ValueState::default(), "unknown"),
-        (
-            ValueState::Unavailable {
-                reason: "source unavailable".into(),
-            },
-            "unavailable (source unavailable)",
-        ),
-        (
-            ValueState::Partial {
-                value: stated.clone(),
-                unknown: 1,
-            },
-            "≥ assistant message · text (1 unknown)",
-        ),
-        (
-            ValueState::Inferred {
-                value: stated.clone(),
-            },
-            "≈ assistant message · text",
-        ),
-        (
-            ValueState::Stale {
-                value: Some(stated.clone()),
-                reason: "source changed".into(),
-            },
-            "stale: assistant message · text (source changed)",
-        ),
-        (
-            ValueState::Inherited { value: stated },
-            "↳ assistant message · text",
-        ),
-    ] {
-        let facts = LayoutFacts {
-            fragment_origin: origin.clone(),
-            ..Default::default()
-        };
-        let projected = project_record(record.clone(), &ReadOptions::default(), &facts)
-            .unwrap()
-            .unwrap();
-        assert_eq!(projected, record);
-        let items = layout(projected, &ReadOptions::default(), &facts);
-        assert_eq!(items.len(), 1);
-        assert!(
-            matches!(&items[0].kind,ItemKind::TextFragment {origin:actual,..} if actual==&origin)
-        );
-        let doc = document(items);
-        let encoded = encode(&doc, Format::Json);
-        assert_eq!(serde_json::from_str::<ReadDocument>(&encoded).unwrap(), doc);
-        let parts: Vec<ReadPart> = encode(&doc, Format::Jsonl)
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(parts, doc.clone().into_parts().collect::<Vec<_>>());
-        assert_eq!(
-            encode(&doc, Format::Html),
-            format!(
-                concat!(
-                    "<article class=\"read-document\"><header class=\"read-header\"><h1>session:test:session</h1>",
-                    "<p class=\"meta\"><code>session:test:session</code> · transcript</p><dl></dl></header>",
-                    "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"span:message:test:session:message#b=9-33\">",
-                    "<aside class=\"partial-source\"><p>Selected source text · <code>span:message:test:session:message#b=9-33</code> · bytes 9..33</p>",
-                    "<p>Source classification: {} · recorded source length: unknown</p><pre class=\"archived-text\">&lt;script&gt;\\x9bquote&lt;/script&gt;</pre></aside></section></article>"
-                ),
-                classification
-            )
-        );
-        assert_eq!(
-            encode(&doc, Format::Markdown),
-            format!(
-                concat!(
-                    "# session:test:session\nsession:test:session · transcript\n\n",
-                    "Selected source text · span:message:test:session:message#b=9-33 · bytes 9..33\n",
-                    "Source classification: {} · recorded source length: unknown\n",
-                    "```text\n<script>\\x9bquote</script>\n```\n\n"
-                ),
-                classification
-            )
-        );
-        for view in [View::Dialogue, View::Context] {
-            assert!(matches!(
-                project_record(
-                    record.clone(),
-                    &ReadOptions {
-                        view,
-                        ..Default::default()
-                    },
-                    &facts
-                ),
-                Err(ReadError::MissingPreparedData { .. })
-            ));
-        }
-    }
-}
-#[test]
-fn known_fragment_origins_apply_existing_view_and_expansion_rules_without_mutation() {
-    use polylogue_model::BlockKind;
-    let record = selected_fragment("selected", 12);
-    for (kind, option) in [
-        (BlockKind::Thinking, "thinking"),
-        (BlockKind::ToolResult, "tools"),
-    ] {
-        let facts = LayoutFacts {
-            fragment_origin: ValueState::known(known_fragment_origin(kind, 10, 30)),
+    let facts = LayoutFacts::default();
+    for view in [View::Transcript, View::Raw] {
+        let options = ReadOptions {
+            view,
             ..Default::default()
         };
         assert!(matches!(
-            project_record(record.clone(), &ReadOptions::default(), &facts),
-            Err(ReadError::RequiredExpansion { .. })
+            project_record(record.clone(), &options, &facts),
+            Err(ReadError::InvalidPreparedData(_))
         ));
         assert!(matches!(
-            project_record(
-                record.clone(),
-                &ReadOptions {
-                    view: View::Dialogue,
-                    ..Default::default()
-                },
-                &facts
-            ),
-            Err(ReadError::UnsupportedTarget { .. })
+            crate::layout_record(&record, &options, &facts),
+            Err(ReadError::InvalidPreparedData(_))
         ));
-        let full = ReadOptions {
-            show: vec![format!("{option}:full")],
-            ..ReadOptions::default()
-        };
-        assert_eq!(
-            project_record(record.clone(), &full, &facts).unwrap(),
-            Some(record.clone())
-        );
-        let items = layout(record.clone(), &full, &facts);
-        assert!(matches!(&items[0].kind, ItemKind::TextFragment { .. }));
     }
-    let text = LayoutFacts {
-        fragment_origin: ValueState::known(known_fragment_origin(BlockKind::Text, 10, 30)),
-        ..Default::default()
-    };
-    assert_eq!(
-        project_record(
-            record.clone(),
-            &ReadOptions {
-                view: View::Dialogue,
-                ..Default::default()
-            },
-            &text
-        )
-        .unwrap(),
-        Some(record.clone())
-    );
-    let mut harness = text.clone();
-    let ValueState::Value { value: origin } = &mut harness.fragment_origin else {
-        panic!()
-    };
-    origin.message.as_mut().unwrap().prompt_kind = Some(polylogue_model::PromptKind::Harness);
-    assert!(matches!(
-        project_record(record.clone(), &ReadOptions::default(), &harness),
-        Err(ReadError::RequiredExpansion { .. })
-    ));
-    assert_eq!(
-        project_record(
-            record.clone(),
-            &ReadOptions {
-                show: vec!["harness:full".into()],
-                ..Default::default()
-            },
-            &harness
-        )
-        .unwrap(),
-        Some(record.clone())
-    );
-    assert!(matches!(
-        project_record(
-            record.clone(),
-            &ReadOptions {
-                view: View::Dialogue,
-                ..Default::default()
-            },
-            &harness
-        ),
-        Err(ReadError::UnsupportedTarget { .. })
-    ));
-    let record = selected_fragment_in(
-        polylogue_model::Reference::Document(
-            polylogue_model::DocumentId::parse("test:document").unwrap(),
-        ),
-        "selected",
-        12,
-    );
-    let mut document = text;
-    let ValueState::Value { value: origin } = &mut document.fragment_origin else {
-        panic!()
-    };
-    origin.message = None;
-    assert!(matches!(
-        project_record(
-            record,
-            &ReadOptions {
-                view: View::Dialogue,
-                ..Default::default()
-            },
-            &document
-        ),
-        Err(ReadError::UnsupportedTarget { .. })
-    ));
-}
-#[test]
-fn separator_ranges_need_complete_adjacent_bodies() {
-    use polylogue_model::BlockKind;
-    let record = selected_fragment("\n\n", 2);
-    let mut origin = FragmentOrigin {
-        message: Some(FragmentMessageOrigin {
-            role: Role::Assistant,
-            prompt_kind: None,
-        }),
-        bodies: vec![
-            FragmentBodyOrigin {
-                start: 0,
-                end: 2,
-                kind: BlockKind::Text,
-            },
-            FragmentBodyOrigin {
-                start: 4,
-                end: 9,
-                kind: BlockKind::Thinking,
-            },
-        ],
-    };
-    let dialogue = ReadOptions {
-        view: View::Dialogue,
-        ..Default::default()
-    };
-    assert_eq!(
-        project_record(
-            record.clone(),
-            &dialogue,
-            &LayoutFacts {
-                fragment_origin: ValueState::known(origin.clone()),
-                ..Default::default()
-            }
-        )
-        .unwrap(),
-        Some(record.clone())
-    );
-    origin.bodies[1].start = 5;
-    assert!(matches!(
-        project_record(
-            record,
-            &dialogue,
-            &LayoutFacts {
-                fragment_origin: ValueState::known(origin),
-                ..Default::default()
-            }
-        ),
-        Err(ReadError::InvalidPreparedData(_))
-    ));
-    let empty = selected_fragment_in(
-        polylogue_model::Reference::Document(
-            polylogue_model::DocumentId::parse("test:empty").unwrap(),
-        ),
-        "",
-        0,
-    );
-    let bodyless = LayoutFacts {
-        fragment_origin: ValueState::known(FragmentOrigin {
-            message: None,
-            bodies: vec![],
-        }),
-        ..Default::default()
-    };
-    assert_eq!(
-        project_record(empty.clone(), &ReadOptions::default(), &bodyless).unwrap(),
-        Some(empty.clone())
-    );
-    assert!(matches!(
-        project_record(empty, &dialogue, &bodyless),
-        Err(ReadError::UnsupportedTarget { .. })
-    ));
 }
 
 fn upper_place(item: &ReadItem, ordinal: u64, character: u64) -> ItemPlace {
@@ -3030,15 +2836,20 @@ fn before_unicode_fragments_reconstruct_complete_json_without_overlap_or_gaps() 
     let mut page_start = upper_place(&original, 3, encoded.chars().count() as u64);
     let mut chunks = Vec::new();
     for _ in 0..1000 {
-        let mut page =
-            pager::PageBuilder::new_before(header(), budget(), page_start, framing()).unwrap();
-        assert_eq!(page.upper_position(), Some(&page_start));
-        let status = page.push_at(selection(), 3, original.clone()).unwrap();
-        let lower = *page.first_position().unwrap();
-        let previous = page.position().copied();
-        assert_eq!(page.upper_position(), Some(&page_start));
-        let doc = page.finish_with(|_| Ok(ReadFooter::default())).unwrap();
-        assert!(encode(&doc, Format::Json).len() <= budget().bytes.get());
+        let mut page = pager::PageBuilder::new(
+            frame(),
+            budget(),
+            ReadDirection::Before,
+            Some(page_start),
+            framing(),
+        )
+        .unwrap();
+        page.push_at(selection(), 3, original.clone()).unwrap();
+        let (page, interval) = finish(page);
+        assert!(crate::json_bytes(&page).unwrap().len() <= budget().bytes.get());
+        let lower = interval.first.unwrap();
+        let previous = interval.more;
+        let doc = page.document;
         let [item] = doc.items.as_slice() else {
             panic!()
         };
@@ -3052,14 +2863,24 @@ fn before_unicode_fragments_reconstruct_complete_json_without_overlap_or_gaps() 
         else {
             panic!()
         };
-        assert_eq!(*position, lower);
+        assert_eq!(position.selection.row, 0);
+        assert_eq!(
+            *position,
+            ItemPlace {
+                selection: SelectionLocator {
+                    row: 0,
+                    ..lower.selection
+                },
+                ..lower
+            }
+        );
         assert_eq!(position.item_hash, item_hash(&original));
         assert_eq!(*until, page_start.character);
         assert_eq!(*total, encoded.chars().count() as u64);
         assert_eq!(text.chars().count() as u64, until - position.character);
         assert!(position.character < *until);
         chunks.push(text.clone());
-        if status == pager::PagerPush::Accepted {
+        if previous.is_none() {
             assert_eq!(lower.character, 0);
             break;
         }
@@ -3080,12 +2901,18 @@ fn before_zero_excludes_the_page_start_and_outputs_forward() {
     let upper = upper_place(&upper_item, 5, 0);
     let mut limits = budget();
     limits.items = NonZeroUsize::new(2).unwrap();
-    let mut page = pager::PageBuilder::new_before(header(), limits, upper, framing()).unwrap();
+    let mut page = pager::PageBuilder::new(
+        frame(),
+        limits,
+        ReadDirection::Before,
+        Some(upper),
+        framing(),
+    )
+    .unwrap();
     assert_eq!(
         page.push_at(selection(), 5, upper_item.clone()).unwrap(),
         pager::PagerPush::Accepted
     );
-    assert_eq!(page.first_position(), None);
     assert_eq!(
         page.push_at(selection(), 4, text("four")).unwrap(),
         pager::PagerPush::Accepted
@@ -3098,22 +2925,43 @@ fn before_zero_excludes_the_page_start_and_outputs_forward() {
         page.push_at(selection(), 2, text("two")).unwrap(),
         pager::PagerPush::Full
     );
-    assert_eq!(page.first_position().unwrap().item, 3);
-    assert_eq!(page.position(), page.first_position());
-    assert_eq!(page.upper_position(), Some(&upper));
-    let doc = page.finish_with(|_| Ok(ReadFooter::default())).unwrap();
+    let (page, interval) = finish(page);
+    assert_eq!(interval.first.unwrap().item, 3);
+    assert_eq!(interval.more, interval.first);
+    let doc = page.document;
     assert_eq!(doc.items, vec![text("three"), text("four")]);
-    let mut changed = pager::PageBuilder::new_before(header(), limits, upper, framing()).unwrap();
+    let mut changed = pager::PageBuilder::new(
+        frame(),
+        limits,
+        ReadDirection::Before,
+        Some(upper),
+        framing(),
+    )
+    .unwrap();
     assert_eq!(
         changed.push_at(selection(), 5, text("late availability changed")),
         Err(pager::PageError::ItemChanged)
     );
-    let mut missing = pager::PageBuilder::new_before(header(), limits, upper, framing()).unwrap();
+    let mut missing = pager::PageBuilder::new(
+        frame(),
+        limits,
+        ReadDirection::Before,
+        Some(upper),
+        framing(),
+    )
+    .unwrap();
     assert_eq!(
         missing.push_at(selection(), 4, upper_item.clone()),
         Err(pager::PageError::InvalidPosition)
     );
-    let mut duplicate = pager::PageBuilder::new_before(header(), limits, upper, framing()).unwrap();
+    let mut duplicate = pager::PageBuilder::new(
+        frame(),
+        limits,
+        ReadDirection::Before,
+        Some(upper),
+        framing(),
+    )
+    .unwrap();
     duplicate.push_at(selection(), 5, upper_item).unwrap();
     assert_eq!(
         duplicate.push_at(selection(), 5, text("same ordinal")),
@@ -3127,7 +2975,14 @@ fn before_footer_trim_evicts_earliest_output_and_moves_lower_bound() {
     let mut limits = budget();
     limits.items = NonZeroUsize::new(3).unwrap();
     limits.bytes = NonZeroUsize::new(2200).unwrap();
-    let mut page = pager::PageBuilder::new_before(header(), limits, upper, framing()).unwrap();
+    let mut page = pager::PageBuilder::new(
+        frame(),
+        limits,
+        ReadDirection::Before,
+        Some(upper),
+        framing(),
+    )
+    .unwrap();
     page.push_at(selection(), 3, upper_item).unwrap();
     for n in (0..3).rev() {
         assert_eq!(
@@ -3136,8 +2991,6 @@ fn before_footer_trim_evicts_earliest_output_and_moves_lower_bound() {
             pager::PagerPush::Accepted
         );
     }
-    assert_eq!(page.first_position().unwrap().item, 0);
-    assert_eq!(page.upper_position(), Some(&upper));
     // A backward page numbers its rows from its end: an earlier row is one more.
     let earlier_row = SelectionLocator {
         row: selection().row + 1,
@@ -3147,8 +3000,7 @@ fn before_footer_trim_evicts_earliest_output_and_moves_lower_bound() {
         page.push_at(earlier_row, 0, text("earlier row")).unwrap(),
         pager::PagerPush::Full
     );
-    let initial_lower = *page.first_position().unwrap();
-    assert_eq!(page.position(), Some(&initial_lower));
+    let initial_lower = upper_place(&text(&format!("0{}", "a".repeat(350))), 0, 0);
     let mut initial_footer = large_footer(Some(&initial_lower)).unwrap();
     initial_footer.shown = 3;
     initial_footer.estimator = Some(TOKEN_ESTIMATOR.into());
@@ -3160,21 +3012,29 @@ fn before_footer_trim_evicts_earliest_output_and_moves_lower_bound() {
         footer: initial_footer,
     };
     assert!(
-        encode(&untrimmed, Format::Json).len() > limits.bytes.get(),
+        crate::json_bytes(&ReadPage {
+            format: Format::Json,
+            snapshot: frame().snapshot,
+            document: untrimmed
+        })
+        .unwrap()
+        .len()
+            > limits.bytes.get(),
         "fixture must require footer trimming"
     );
     let mut attempts = 0;
-    let mut final_lower = None;
-    let doc = page
-        .finish_with(|lower| {
+    let (page, interval) = page
+        .finish_with(|cut| {
+            let lower = cut.more.as_ref();
             attempts += 1;
-            final_lower = lower.copied();
             large_footer(lower)
         })
         .unwrap();
+    assert!(crate::json_bytes(&page).unwrap().len() <= limits.bytes.get());
+    let doc = page.document;
     assert!(attempts > 1);
     assert!(!doc.items.is_empty() && doc.items.len() < 3);
-    let lower = final_lower.unwrap();
+    let lower = interval.more.unwrap();
     assert_eq!(lower.item, 3 - doc.items.len() as u64);
     let ItemKind::Text { text: first } = &doc.items[0].kind else {
         panic!()
@@ -3197,8 +3057,15 @@ fn before_footer_trim_advances_only_the_left_fragment_edge() {
     let upper = upper_place(&original, 1, encoded.chars().count() as u64);
     let mut limits = budget();
     limits.items = NonZeroUsize::new(2).unwrap();
-    limits.bytes = NonZeroUsize::new(1900).unwrap();
-    let mut page = pager::PageBuilder::new_before(header(), limits, upper, framing()).unwrap();
+    limits.bytes = NonZeroUsize::new(2300).unwrap();
+    let mut page = pager::PageBuilder::new(
+        frame(),
+        limits,
+        ReadDirection::Before,
+        Some(upper),
+        framing(),
+    )
+    .unwrap();
     assert_eq!(
         page.push_at(selection(), 1, original.clone()).unwrap(),
         pager::PagerPush::Accepted
@@ -3208,14 +3075,14 @@ fn before_footer_trim_advances_only_the_left_fragment_edge() {
             .unwrap(),
         pager::PagerPush::Full
     );
-    assert_eq!(page.upper_position(), Some(&upper));
-    let mut final_lower = None;
-    let doc = page
-        .finish_with(|lower| {
-            final_lower = lower.copied();
+    let (page, interval) = page
+        .finish_with(|cut| {
+            let lower = cut.more.as_ref();
             large_footer(lower)
         })
         .unwrap();
+    assert!(crate::json_bytes(&page).unwrap().len() <= limits.bytes.get());
+    let doc = page.document;
     let ItemKind::Fragment {
         text,
         position,
@@ -3229,7 +3096,8 @@ fn before_footer_trim_advances_only_the_left_fragment_edge() {
     assert_eq!(*until, upper.character);
     assert_eq!(*total, upper.character);
     assert_eq!(position.item_hash, upper.item_hash);
-    assert_eq!(final_lower, Some(*position));
+    assert_eq!(interval.more.unwrap().character, position.character);
+    assert_eq!(position.selection.row, 0);
     assert_eq!(
         text,
         &encoded
@@ -3288,8 +3156,14 @@ fn before_input_must_go_back_across_rows_families_and_record_ordinals() {
         ),
         (start_selection, 6),
     ] {
-        let mut page =
-            pager::PageBuilder::new_before(header(), budget(), page_start, framing()).unwrap();
+        let mut page = pager::PageBuilder::new(
+            frame(),
+            budget(),
+            ReadDirection::Before,
+            Some(page_start),
+            framing(),
+        )
+        .unwrap();
         page.push_at(start_selection, 5, start_item.clone())
             .unwrap();
         assert_eq!(
@@ -3300,7 +3174,14 @@ fn before_input_must_go_back_across_rows_families_and_record_ordinals() {
     let mut limits = budget();
     limits.items = NonZeroUsize::new(8).unwrap();
     limits.bytes = NonZeroUsize::new(5000).unwrap();
-    let mut page = pager::PageBuilder::new_before(header(), limits, page_start, framing()).unwrap();
+    let mut page = pager::PageBuilder::new(
+        frame(),
+        limits,
+        ReadDirection::Before,
+        Some(page_start),
+        framing(),
+    )
+    .unwrap();
     page.push_at(start_selection, 5, start_item).unwrap();
     for selection in [
         SelectionLocator {
@@ -3330,7 +3211,6 @@ fn before_input_must_go_back_across_rows_families_and_record_ordinals() {
             pager::PagerPush::Accepted
         );
     }
-    assert_eq!(page.first_position().unwrap().selection.row, 3);
     let later_family = SelectionLocator {
         row: 3,
         record: ReadRecordLocator {
@@ -3836,12 +3716,6 @@ fn every_kind_document() -> ReadDocument {
         role: "cites".into(),
         open: None,
     }];
-    doc.footer.coverage = vec![OmissionCount {
-        target: TargetKind::TextFragment,
-        view: View::Transcript,
-        omitted: 2,
-        accepted_views: vec![View::Transcript],
-    }];
     doc
 }
 
@@ -4243,4 +4117,121 @@ fn a_saved_result_link_quotes_the_opaque_key_for_the_query_reader() {
         uri,
         "/search?q=result%3A%22kept%23source.matches%22%20%7C%20offset%202%20%7C%20limit%201"
     );
+}
+
+#[test]
+fn the_final_signed_wire_includes_backward_row_numbers_and_control_escapes() {
+    let original = text(&"λ🙂".repeat(500));
+    let upper = ItemPlace {
+        selection: SelectionLocator {
+            row: 0,
+            ..selection()
+        },
+        ..upper_place(&original, 0, 16)
+    };
+    let pack = |bytes| {
+        let limits = PageBudget {
+            bytes: NonZeroUsize::new(bytes).unwrap(),
+            ..PageBudget::default().with_tokens(ReadBudget::Unlimited)
+        };
+        let mut frame = frame();
+        frame.header.target = "row\u{9b}\u{202e}".repeat(5);
+        let mut pager =
+            pager::PageBuilder::new(frame, limits, ReadDirection::Before, Some(upper), framing())
+                .unwrap();
+        assert_eq!(
+            pager.push_at(upper.selection, 0, original.clone()).unwrap(),
+            pager::PagerPush::Accepted
+        );
+        for row in 1..=12 {
+            let at = SelectionLocator {
+                row,
+                ..upper.selection
+            };
+            assert_eq!(
+                pager
+                    .push_at(at, 0, text(&format!("row {row} {}", "x".repeat(180))))
+                    .unwrap(),
+                pager::PagerPush::Accepted
+            );
+        }
+        let seal = CursorSeal {
+            key: [42; 32],
+            index_instance: "test".into(),
+        };
+        pager
+            .finish_records(ReadFooter::default(), |place, direction| {
+                Ok(ready(
+                    json!({"cursor":seal.seal(b"reading-test",&(place,direction))}),
+                ))
+            })
+            .unwrap()
+    };
+    let full = pack(21000);
+    let size = crate::json_bytes(&full).unwrap().len();
+    assert!(size > serde_json::to_vec(&full).unwrap().len());
+    let ItemKind::Fragment { position, .. } = &full.document.items.last().unwrap().kind else {
+        panic!()
+    };
+    assert_eq!(position.selection.row, 12);
+    assert_eq!(pack(size), full);
+    let smaller = pack(size - 1);
+    assert!(crate::json_bytes(&smaller).unwrap().len() < size);
+    assert!(smaller.document.items.len() < full.document.items.len());
+    let ItemKind::Fragment { position, .. } = &smaller.document.items.last().unwrap().kind else {
+        panic!()
+    };
+    assert_eq!(
+        position.selection.row,
+        smaller.document.items.len() as u64 - 1
+    );
+    assert_eq!(smaller.document.footer.next, full.document.footer.next);
+    assert!(smaller.document.footer.previous.is_some());
+}
+
+#[test]
+fn transcript_fragment_charges_only_the_remaining_tokens_and_completes_on_resume() {
+    let mut limits = PageBudget::default().with_tokens(ReadBudget::Tokens(11));
+    limits.bytes = NonZeroUsize::new(2200).unwrap();
+    let at = selection();
+    let next = SelectionLocator {
+        record: ReadRecordLocator {
+            ordinal: at.record.ordinal + 1,
+            ..at.record
+        },
+        ..at
+    };
+    let body = text(&"a".repeat(3000));
+    let mut page =
+        pager::PageBuilder::new(frame(), limits, ReadDirection::After, None, framing()).unwrap();
+    page.push_entry(at, Some(8), vec![text("first"), text("decoration")])
+        .unwrap();
+    assert_eq!(
+        page.push_entry(next, Some(3), vec![body.clone()]).unwrap(),
+        pager::PagerPush::Full
+    );
+    let (page, interval) = finish(page);
+    assert_eq!(interval.completed, [at]);
+    assert_eq!(
+        page.document.footer.ended_by,
+        Some(PageEnd::Tokens { limit: 11 })
+    );
+    let edge = interval.more.unwrap();
+    let ItemKind::TextPiece { text, until, .. } = &page.document.items.last().unwrap().kind else {
+        panic!()
+    };
+    assert!(!text.is_empty() && estimate_tokens(&serde_json::to_string(text).unwrap()) <= 3);
+    assert_eq!(*until, edge.character);
+    let mut resumed = pager::PageBuilder::new(
+        frame(),
+        PageBudget::default(),
+        ReadDirection::After,
+        Some(edge),
+        framing(),
+    )
+    .unwrap();
+    resumed.push_entry(next, Some(3), vec![body]).unwrap();
+    let (_, interval) = finish(resumed);
+    assert_eq!(interval.completed, [next]);
+    assert!(interval.more.is_none());
 }

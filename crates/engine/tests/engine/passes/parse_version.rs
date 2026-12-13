@@ -19,7 +19,8 @@ fn changed_reading_replaces_its_chains_and_the_next_pass_is_quiet() {
         )
         .unwrap();
     drop(engine);
-    let archive = Archive::at(&w.root);
+    drop(lock);
+    let (archive, lock) = Archive::open_or_create(&w.root).unwrap();
     let (chains, bytes) = polylogue_store::fixture::older_parse(&archive, "claude-code").unwrap();
     assert_eq!(chains, 1);
     assert!(bytes > 0);
@@ -193,7 +194,8 @@ fn a_loop_run_until_idle_ends_once_its_new_index_serves() {
 /// request to parse again does (`dev reparse` writes a version no parser
 /// has).
 fn another_version(root: &Path) {
-    let index = rusqlite::Connection::open(Archive::at(root).paths.index_db()).unwrap();
+    let index =
+        rusqlite::Connection::open(polylogue_store::paths::HomePaths::of(root).index_db()).unwrap();
     let marked = index
         .execute("UPDATE parse_state SET parser_version = 'older parse'", [])
         .unwrap();
@@ -206,7 +208,7 @@ fn waiting(root: &Path) -> Vec<(String, i64, String)> {
         .iter()
         .map(|origin| (origin.name.to_owned(), origin.parse_version()))
         .collect();
-    let reads = ReadPool::open(&Archive::at(root)).unwrap();
+    let reads = ReadPool::observe(&polylogue_store::paths::HomePaths::of(root)).unwrap();
     let reader = reads.reader().unwrap();
     let mut after = None;
     let mut waiting = Vec::new();
@@ -235,7 +237,7 @@ fn every_chain_takes_the_new_version(
     engine: impl Fn() -> (Engine, polylogue_store::ArchiveLock),
 ) {
     let rows = |sql: &str| {
-        ReadPool::open(&Archive::at(root))
+        ReadPool::observe(&polylogue_store::paths::HomePaths::of(root))
             .unwrap()
             .reader()
             .unwrap()
@@ -361,7 +363,7 @@ fn a_refused_input_takes_a_new_parser_version() {
         let (mut engine, _lock) = w.engine(64 << 20);
         engine.run_until_idle().unwrap();
     }
-    let states = ReadPool::open(&Archive::at(&w.root))
+    let states = ReadPool::observe(&polylogue_store::paths::HomePaths::of(&w.root))
         .unwrap()
         .reader()
         .unwrap()

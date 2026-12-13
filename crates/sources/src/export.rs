@@ -4,16 +4,15 @@
 /// change here changes the rows a parser yields.
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("export-reader", 2);
 
-mod keyed;
 mod nested;
 mod objects;
 mod path;
 mod state;
 
 use crate::document::{BYTE_ORDER_MARK, after_byte_order_mark};
-use polylogue_model::Json;
+use polylogue_model::{CopyObservation, Json};
 use serde::Deserialize;
-use serde::de::{DeserializeSeed, SeqAccess, Visitor};
+use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -121,8 +120,7 @@ pub struct ScanStats {
     pub peak_element_bytes: usize,
 }
 
-pub(crate) use keyed::scan_map;
-pub(crate) use nested::{scan_array_or_nested, scan_nested, scan_nested_unique};
+pub(crate) use nested::{scan_array_or_nested, scan_map, scan_nested, scan_nested_unique};
 pub(crate) use objects::{FieldShape, scan_objects};
 pub(crate) use path::scan_path;
 pub use state::MemoryState;
@@ -279,6 +277,49 @@ fn map_value<
     )
 }
 
+#[derive(Clone, Copy)]
+enum DuplicateKeys {
+    EmitAll,
+    Refuse,
+}
+
+struct MapSeed<'a, F> {
+    scan_state: &'a Rc<RefCell<ScanState>>,
+    duplicates: DuplicateKeys,
+    item: &'a mut F,
+}
+
+impl<'de, F: FnMut(Range<u64>, &str, &RawValue) -> Result<(), String>> DeserializeSeed<'de>
+    for MapSeed<'_, F>
+{
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<(), D::Error> {
+        de.deserialize_map(self)
+    }
+}
+
+impl<'de, F: FnMut(Range<u64>, &str, &RawValue) -> Result<(), String>> Visitor<'de>
+    for MapSeed<'_, F>
+{
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a map of export records")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        use serde::de::Error as _;
+        let mut seen = std::collections::HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if matches!(self.duplicates, DuplicateKeys::Refuse) && !seen.insert(key.clone()) {
+                return Err(A::Error::custom("duplicate export map key"));
+            }
+            map_value(&mut map, self.scan_state, &mut |range, raw| {
+                (self.item)(range, &key, raw)
+            })?;
+        }
+        Ok(())
+    }
+}
+
 struct ArraySeed<'a, F> {
     scan_state: &'a Rc<RefCell<ScanState>>,
     item: &'a mut F,
@@ -358,17 +399,20 @@ pub(crate) fn number_order(value: Option<f64>) -> Vec<u8> {
     key
 }
 
-/// Stages original record bytes and their byte spans. Order keys compare
-/// lexicographically. Reusing a source key replaces a prior value only for
-/// formats whose object entries have last-value semantics.
+/// Scan-local ordering and activity of one candidate.
+#[derive(Default)]
+pub struct ItemOrder<'a> {
+    /// Order keys compare lexicographically, with source order for ties.
+    pub sort: Vec<u8>,
+    /// Replaces an earlier entry with this key for last-value maps.
+    pub replace: Option<&'a str>,
+    /// Provider-stated activity in Unix milliseconds, before replacement or rollback.
+    pub newest_at: Option<i64>,
+}
+
+/// Stages original record bytes and their byte spans.
 pub trait ItemSink {
-    fn push(
-        &mut self,
-        range: Range<u64>,
-        order: Vec<u8>,
-        source_key: Option<&str>,
-        raw: &[u8],
-    ) -> Result<(), String>;
+    fn push(&mut self, range: Range<u64>, order: ItemOrder<'_>, raw: &[u8]) -> Result<(), String>;
     /// Stages a lookup beside the source records in the current scan group.
     /// Of the values for a key, retain the one with the lowest rank.
     fn stage_metadata(&mut self, _key: &str, _rank: &[u8], _data: &[u8]) -> Result<(), String> {
@@ -387,24 +431,18 @@ pub trait ItemSink {
 
 impl<F> ItemSink for F
 where
-    F: FnMut(Range<u64>, Vec<u8>, Option<&str>, &[u8]) -> Result<(), String>,
+    F: FnMut(Range<u64>, ItemOrder<'_>, &[u8]) -> Result<(), String>,
 {
-    fn push(
-        &mut self,
-        range: Range<u64>,
-        order: Vec<u8>,
-        source_key: Option<&str>,
-        raw: &[u8],
-    ) -> Result<(), String> {
-        self(range, order, source_key, raw)
+    fn push(&mut self, range: Range<u64>, order: ItemOrder<'_>, raw: &[u8]) -> Result<(), String> {
+        self(range, order, raw)
     }
 }
 
-/// Visits each line and its original byte range. Undecodable lines have no
-/// value but can still be staged as unkeyed items for unreadable accounting.
+/// Visits every original row-dump line, including its delimiter when present.
+/// Consumers choose whether to interpret the line or only stage its bytes.
 pub(crate) fn scan_row_dump(
     reader: &mut dyn Input,
-    mut visit: impl FnMut(Range<u64>, Option<&Json>, &[u8]) -> Result<(), String>,
+    mut visit: impl FnMut(Range<u64>, &[u8]) -> Result<(), String>,
 ) -> Result<ScanStats, ScanError> {
     let mut bytes = Vec::new();
     let mut offset = 0;
@@ -424,10 +462,9 @@ pub(crate) fn scan_row_dump(
         if size == 0 {
             break;
         }
-        let value = serde_json::from_slice(&bytes).ok();
         stats.elements += 1;
         stats.peak_element_bytes = stats.peak_element_bytes.max(bytes.len());
-        visit(offset..offset + size as u64, value.as_ref(), &bytes).map_err(ScanError::Callback)?;
+        visit(offset..offset + size as u64, &bytes).map_err(ScanError::Callback)?;
         offset += size as u64;
     }
     Ok(stats)
@@ -460,19 +497,15 @@ impl<R: Read + std::io::Seek> Input for BufReader<R> {
     }
 }
 
-/// Splits an export into records, then parses each in staged order. The
-/// default scanner reads JSON array elements; other origins split their own.
+/// Splits an export into records, then parses each in staged order.
 pub trait ExportParser: Send {
     fn scan(
         &mut self,
-        _input: &str,
+        input: &str,
         reader: &mut dyn Input,
         item: &mut dyn ItemSink,
-    ) -> Result<ScanStats, ScanError> {
-        scan(reader, |range, raw| {
-            item.push(range, self.order_key(raw), None, raw.get().as_bytes())
-        })
-    }
+    ) -> Result<ScanStats, ScanError>;
+
     /// File-level output after validation and ordering, before its items. `first`
     /// is the selected first record after any keyed replacements. A step with
     /// `repeats_whole_conversations` set makes every later item repeat whole records; the owning
@@ -483,17 +516,6 @@ pub trait ExportParser: Send {
         _first: Option<&[u8]>,
     ) -> Result<Option<crate::parse::ParseStep>, String> {
         Ok(None)
-    }
-    /// The newest activity time (Unix ms) one scanned item states, read from
-    /// its raw bytes: a header time where the format has one (such as a
-    /// conversation's update time), else the newest message time inside the
-    /// item. The engine keeps the maximum over all items, so an export's newest
-    /// time is known before its first delivery. A format whose items state no
-    /// time returns `|_| None`, with a one-line comment saying why.
-    fn newest_time(&self) -> fn(&[u8]) -> Option<i64>;
-    /// File order unless the format defines another ordering.
-    fn order_key(&self, _raw: &RawValue) -> Vec<u8> {
-        Vec::new()
     }
     fn item(
         &mut self,
@@ -556,9 +578,11 @@ pub fn parse_item(
         row.offset = source.start;
         row.end = source.end;
     }
-    for member in &mut output.prefix_members {
-        if member.source.is_none() {
-            member.position[0] = range.start;
+    for copy in &mut output.copies {
+        if let CopyObservation::Member { run, position, .. } = copy
+            && run.source.is_none()
+        {
+            position[0] = range.start;
         }
     }
     for row in &mut output.documents {

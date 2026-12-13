@@ -1,9 +1,8 @@
 //! Selected text is a partial source observation, never a shortened stored
-//! Message or Block. Checking the complete source belongs to the Store reader.
-pub mod seek;
+//! Message or Block. Import validates the selected bytes and their stated provenance.
 
 use super::StatedSource;
-use crate::{BlobHash, Reference, SpanBounds, SpanUnit, authored::ImportAttribution};
+use crate::{BlobHash, Reference, SpanUnit, authored::ImportAttribution};
 use serde::{Deserialize, Serialize};
 
 #[derive(
@@ -47,8 +46,7 @@ pub struct TextSpanOrigin {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TextFragmentSource {
-    /// Requests that contributed to this coverage, not permissions or proof
-    /// that any one sender observed the whole union.
+    /// Stated requests covering these bytes. They confer no access permissions.
     pub spans: Vec<TextSpanOrigin>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<StatedSource>,
@@ -93,12 +91,6 @@ pub enum TextFragmentError {
     Origin,
     #[error("text fragment stated source is invalid: {0}")]
     StatedSource(String),
-    #[error("same-version text observations conflict")]
-    Conflict,
-    #[error("text fragment bounds split a UTF-8 character")]
-    CharacterBoundary,
-    #[error("complete source text disagrees with the fragment or its stated spans")]
-    CompleteSource,
 }
 
 type Result<T> = std::result::Result<T, TextFragmentError>;
@@ -248,208 +240,6 @@ impl TextFragment {
             source
                 .validate()
                 .map_err(|error| TextFragmentError::StatedSource(error.to_string()))?;
-        }
-        Ok(())
-    }
-
-    /// Compare touching or overlapping observations without copying text.
-    /// Different domains/versions and disjoint coverage return None.
-    fn overlap<'a>(&'a self, other: &'a Self) -> Result<Option<(&'a Self, &'a Self, usize)>> {
-        self.validate()?;
-        other.validate()?;
-        if self.container != other.container || self.source_version != other.source_version {
-            return Ok(None);
-        }
-        if self
-            .coverage
-            .total_bytes
-            .zip(other.coverage.total_bytes)
-            .is_some_and(|(left, right)| left != right)
-        {
-            return Err(TextFragmentError::Conflict);
-        }
-        if self.coverage.start > other.coverage.end || other.coverage.start > self.coverage.end {
-            return Ok(None);
-        }
-        // A total declared by one side bounds the other's coverage too.
-        if self
-            .coverage
-            .total_bytes
-            .or(other.coverage.total_bytes)
-            .is_some_and(|total| self.coverage.end.max(other.coverage.end) > total)
-        {
-            return Err(TextFragmentError::Coverage);
-        }
-        let (left, right) = if self.coverage.start <= other.coverage.start {
-            (self, other)
-        } else {
-            (other, self)
-        };
-        let overlap_end = left.coverage.end.min(right.coverage.end);
-        let left_start = usize::try_from(right.coverage.start - left.coverage.start)
-            .map_err(|_| TextFragmentError::Coverage)?;
-        let left_end = usize::try_from(overlap_end - left.coverage.start)
-            .map_err(|_| TextFragmentError::Coverage)?;
-        let right_end = usize::try_from(overlap_end - right.coverage.start)
-            .map_err(|_| TextFragmentError::Coverage)?;
-        let left_overlap = left
-            .text
-            .get(left_start..left_end)
-            .ok_or(TextFragmentError::CharacterBoundary)?;
-        let right_overlap = right
-            .text
-            .get(..right_end)
-            .ok_or(TextFragmentError::CharacterBoundary)?;
-        if left_overlap != right_overlap {
-            return Err(TextFragmentError::Conflict);
-        }
-        Ok(Some((left, right, right_end)))
-    }
-
-    /// Merge data only. Commits stated on the wire stay values that each
-    /// receiving source reading keeps, never a clock that decides which side wins.
-    pub fn merge(&self, other: &Self) -> Result<Option<Self>> {
-        let Some((left, right, right_end)) = self.overlap(other)? else {
-            return Ok(None);
-        };
-        let mut text = left.text.clone();
-        if right.coverage.end > left.coverage.end {
-            text.push_str(
-                right
-                    .text
-                    .get(right_end..)
-                    .ok_or(TextFragmentError::CharacterBoundary)?,
-            );
-        }
-        let mut source = self.provenance.clone();
-        source.spans.extend(other.provenance.spans.iter().cloned());
-        source.spans.sort();
-        source.spans.dedup();
-        source
-            .sources
-            .extend(other.provenance.sources.iter().cloned());
-        source.sources.sort();
-        source.sources.dedup();
-        source
-            .imports
-            .extend(other.provenance.imports.iter().cloned());
-        source.imports.sort_by_cached_key(|import| {
-            (
-                import.machine.clone(),
-                import.input.clone(),
-                import.chain,
-                import.actor.to_string(),
-                import.at.unix_ns(),
-            )
-        });
-        source.imports.dedup();
-        let merged = Self {
-            container: self.container.clone(),
-            source_version: self.source_version.clone(),
-            coverage: TextFragmentRange {
-                start: left.coverage.start,
-                end: left.coverage.end.max(right.coverage.end),
-                total_bytes: self.coverage.total_bytes.or(other.coverage.total_bytes),
-            },
-            text_hash: BlobHash::of(text.as_bytes()),
-            text,
-            provenance: source,
-        };
-        merged.validate()?;
-        Ok(Some(merged))
-    }
-
-    /// Checks the reference-text stream against a version the caller supplies.
-    /// This does not show a complete Message/Document hash from text: Store
-    /// must first validate the complete source identity itself.
-    pub fn check_source<'a>(
-        &'a self,
-        version: &TextSourceVersion,
-    ) -> Result<TextFragmentSourceCheck<'a>> {
-        self.validate()?;
-        if version != &self.source_version {
-            return Err(TextFragmentError::SourceVersion);
-        }
-        let origins = self
-            .provenance
-            .spans
-            .iter()
-            .map(|origin| {
-                let Reference::Span {
-                    unit, start, end, ..
-                } = origin.reference
-                else {
-                    return Err(TextFragmentError::Origin);
-                };
-                SpanBounds::new(unit, start, end).map_err(|_| TextFragmentError::Origin)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(TextFragmentSourceCheck {
-            fragment: self,
-            position: 0,
-            origins,
-        })
-    }
-}
-
-pub struct TextFragmentSourceCheck<'a> {
-    fragment: &'a TextFragment,
-    position: u64,
-    origins: Vec<SpanBounds>,
-}
-impl TextFragmentSourceCheck<'_> {
-    pub fn push(&mut self, text: &str) -> Result<()> {
-        let end = self
-            .position
-            .checked_add(text.len() as u64)
-            .ok_or(TextFragmentError::Coverage)?;
-        let from = self.position.max(self.fragment.coverage.start);
-        let until = end.min(self.fragment.coverage.end);
-        if from <= until && from >= self.position && until <= end {
-            let source = text
-                .get((from - self.position) as usize..(until - self.position) as usize)
-                .ok_or(TextFragmentError::CharacterBoundary)?;
-            let expected = self
-                .fragment
-                .text
-                .get(
-                    (from - self.fragment.coverage.start) as usize
-                        ..(until - self.fragment.coverage.start) as usize,
-                )
-                .ok_or(TextFragmentError::CharacterBoundary)?;
-            if source != expected {
-                return Err(TextFragmentError::CompleteSource);
-            }
-        }
-        for origin in &mut self.origins {
-            origin
-                .push(text)
-                .map_err(|_| TextFragmentError::CharacterBoundary)?;
-        }
-        self.position = end;
-        Ok(())
-    }
-    pub fn finish(self) -> Result<()> {
-        if self.fragment.coverage.end > self.position
-            || self
-                .fragment
-                .coverage
-                .total_bytes
-                .is_some_and(|total| total != self.position)
-        {
-            return Err(TextFragmentError::CompleteSource);
-        }
-        for (origin, declared) in self
-            .origins
-            .into_iter()
-            .zip(&self.fragment.provenance.spans)
-        {
-            let normalized = origin
-                .finish()
-                .map_err(|_| TextFragmentError::CompleteSource)?;
-            if normalized.start != declared.start || normalized.end != declared.end {
-                return Err(TextFragmentError::CompleteSource);
-            }
         }
         Ok(())
     }

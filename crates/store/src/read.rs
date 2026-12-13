@@ -41,7 +41,7 @@ mod hook_fields;
 mod import_counts;
 mod input_totals;
 mod known_inputs;
-pub use import_counts::{ImportCounts, ImportRecordOutcomes};
+pub use import_counts::{ImportCounts, ImportRecordOutcomes, ImportedInput};
 mod parents;
 mod revisions;
 mod trace;
@@ -49,7 +49,7 @@ pub use revisions::RevisionPoint;
 #[cfg(any(test, feature = "fixture"))]
 mod tool_outcomes;
 mod tool_pairs;
-pub use captured::{CapturedSession, StoredFile};
+pub use captured::CapturedSession;
 pub use pending_chains::{ChainCensus, FailedChain, OrderKey, Page, PendingChain};
 pub(crate) use tool_pairs::tool_result_reference;
 mod order;
@@ -61,14 +61,13 @@ pub(crate) mod session_counts;
 mod snapshot_cache;
 mod span;
 mod status_totals;
-pub use span::SpanSource;
 pub use status_totals::{OriginSessions, SideFiles};
 #[cfg(any(test, feature = "fixture"))]
 mod source_observation;
 use order::RecordOrder;
 
-pub(crate) use parents::compare_session_messages;
 pub use parents::{MessagePosition, MessageSelection, ParentIssue, Parents};
+pub(crate) use parents::{compare_session_messages, composed_keys};
 
 /// Where a visit starts and which way it walks.
 /// First, At and After walk forward; Before and Last walk backward.
@@ -85,36 +84,12 @@ pub struct MessageParse {
     pub blocks: ShownBlocks,
     pub committed: Option<u64>,
     pub ordinal: u64,
+    /// Membership in the selected history is independent of the session
+    /// named by the content statement.
+    pub inherited: bool,
     /// Whether the message is on its session's active path; unknown when
     /// the session marks no active leaf.
     pub on_active_path: Option<bool>,
-}
-
-/// Where a shown message sits, and the version its commit is read for.
-struct MessageArrival {
-    order: Option<i64>,
-    /// The message's ID and shown version, when it has one.
-    version: Option<(String, Vec<u8>)>,
-    on_active_path: Option<bool>,
-}
-
-impl MessageArrival {
-    /// The commit, the snapshot ordinal and the active-path state.
-    fn record(self, conn: &Connection) -> Result<(Option<u64>, u64, Option<bool>)> {
-        let order =
-            order::checked(self.order.ok_or_else(|| {
-                StoreError::stored(0, "message snapshot ordinal was not selected")
-            })?)?;
-        let on_active_path = self.on_active_path;
-        Ok((self.resolve(conn)?, order, on_active_path))
-    }
-
-    fn resolve(self, conn: &Connection) -> Result<Option<u64>> {
-        let Some((id, hash)) = self.version else {
-            return Ok(None);
-        };
-        version_commit(conn, &id, &hash)
-    }
 }
 
 row! {
@@ -126,7 +101,7 @@ row! {
     }
     statements {
         const OF_VERSION = "SELECT i.id AS input, r.chain, r.source_start + r.source_length AS source_end
-            FROM message_parse r JOIN input_key i ON i.pk=r.input_pk WHERE r.message_id=?1 AND r.hash=?2";
+            FROM message_parse r JOIN input_key i ON i.pk=r.input_pk WHERE r.message_pk=?1 AND r.hash=?2";
     }
 }
 
@@ -134,11 +109,11 @@ row! {
 /// parses that state it, since a shown version can join the blocks of
 /// several (a sparse export's union). Each parse's commit is the
 /// archive's for its byte range.
-fn version_commit(conn: &Connection, id: &str, hash: &[u8]) -> Result<Option<u64>> {
+fn version_commit(conn: &Connection, pk: MessagePk, hash: &[u8]) -> Result<Option<u64>> {
     let mut latest = None;
     for parse in conn.all(
         &MessageVersionParse::OF_VERSION,
-        rusqlite::params![id, hash],
+        rusqlite::params![pk, hash],
     )? {
         let end = u64::try_from(parse.source_end)
             .map_err(|_| StoreError::stored(0, "negative message source endpoint"))?;
@@ -146,6 +121,32 @@ fn version_commit(conn: &Connection, id: &str, hash: &[u8]) -> Result<Option<u64
         latest = latest.max(commit);
     }
     Ok(latest)
+}
+
+/// Decode one exact statement, including its original block layout and texts.
+pub(crate) fn read_statement(
+    conn: &Connection,
+    reader: &mut crate::content::Reader,
+    statement_pk: i64,
+) -> Result<crate::writer::parses::StoredParse> {
+    let (keys, layout, hash, content) = conn
+        .prepare_cached(
+            "SELECT text_keys,block_shape,hash,content_group,content_start,content_length
+             FROM message_parse WHERE pk=?1",
+        )?
+        .query_row([statement_pk], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                crate::content::ContentRange {
+                    group: row.get(3)?,
+                    start: row.get(4)?,
+                    length: row.get(5)?,
+                },
+            ))
+        })?;
+    crate::writer::parses::read_known_parse(conn, reader, &keys, &layout, &hash, content)
 }
 
 row! {
@@ -170,18 +171,23 @@ row! {
 row! {
     /// The shown message and the input and chain its parse came from.
     pub(crate) struct SessionMessageSource {
+        pk: MessagePk,
         pub(crate) input_pk: i64,
         pub(crate) input: String,
-        pub(crate) source_chain: Option<i64>,
-        stated_id: Option<String>,
-        version_hash: Option<Vec<u8>>,
-        pub(crate) source_start: Option<i64>,
-        pub(crate) source_end: Option<i64>,
+        pub(crate) source_chain: i64,
+        pub(crate) source_start: i64,
+        pub(crate) source_end: i64,
+        version_hash: Vec<u8>,
+        original_blocks: Option<String>,
+        content_group: i64,
+        content_start: i64,
+        content_length: i64,
     }
     statements {
-        pub(crate) const OF_MESSAGE = "SELECT m.input_pk, i.id AS input, m.source_chain, m.stated_id,
-            m.version_hash, m.source_start, m.source_start+m.source_length AS source_end
-            FROM message m JOIN input_key i ON i.pk=m.input_pk
+        pub(crate) const OF_MESSAGE = "SELECT m.pk, p.input_pk, i.id AS input, p.chain AS source_chain,
+            p.source_start, p.source_start+p.source_length AS source_end, p.hash AS version_hash,
+            m.original_blocks, p.content_group, p.content_start, p.content_length
+            FROM message m JOIN message_parse p ON p.pk=m.statement_pk JOIN input_key i ON i.pk=p.input_pk
             WHERE m.id=?1";
     }
 }
@@ -189,10 +195,28 @@ row! {
 row! {
     /// A shown message's version.
     struct MessageCommit {
+        pk: MessagePk,
         version_hash: Vec<u8>,
     }
     statements {
-        const OF_MESSAGE = "SELECT m.version_hash FROM message m WHERE m.id=?1 AND m.version_hash IS NOT NULL";
+        const OF_MESSAGE = "SELECT m.pk, p.hash AS version_hash
+            FROM message m JOIN message_parse p ON p.pk=m.statement_pk WHERE m.id=?1";
+    }
+}
+
+row! {
+    /// The composed fields shown on a transcript header for a source record.
+    struct ShownHeader {
+        at_time: Json<(Option<polylogue_model::Timestamp>, polylogue_model::TimeAccuracy)>,
+        model: Option<String>,
+    }
+    statements {
+        const OF_VERSION = "SELECT m.at_time, m.model
+            FROM message m JOIN message_parse p ON p.pk=m.statement_pk
+            WHERE m.id=?1 AND p.hash=?2";
+        const OF_STATED_VERSION = "SELECT m.at_time, m.model
+            FROM message_parse p JOIN message m ON m.statement_pk=p.pk
+            WHERE p.message_id=?1 AND p.hash=?2 ORDER BY m.id LIMIT 1";
     }
 }
 
@@ -213,10 +237,9 @@ macro_rules! message_columns {
         "SELECT m.pk, m.id, m.role, m.prompt_kind, m.model, m.at_time, m.parent_id,
             m.input_tokens, m.cache_read_tokens, m.cache_write_tokens, m.output_tokens,
             m.reasoning_tokens, m.service_tier, m.stop_reason, m.duration_ms, m.attrs_json,
-            m.cache_write_1h_tokens, m.speed, m.version_hash, m.original_blocks,
-            CASE WHEN m.version_hash IS NOT NULL THEN source_input.id END AS source_input,
-            CASE WHEN m.version_hash IS NOT NULL THEN m.source_chain END AS source_chain,
-            m.on_active_path,
+            m.cache_write_1h_tokens, m.speed, p.hash AS version_hash, m.original_blocks,
+            source_input.id AS source_input, p.chain AS source_chain,
+            m.on_active_path, p.content_group, p.content_start, p.content_length,
             "
     };
 }
@@ -242,11 +265,14 @@ row! {
         attrs_json: Option<String>,
         cache_write_1h_tokens: Option<u64>,
         speed: Option<String>,
-        version_hash: Option<Vec<u8>>,
+        version_hash: Vec<u8>,
         original_blocks: Option<String>,
-        source_input: Option<String>,
-        source_chain: Option<i64>,
+        source_input: String,
+        source_chain: i64,
         on_active_path: Option<bool>,
+        content_group: i64,
+        content_start: i64,
+        content_length: i64,
         record_order: Option<i64>,
     }
     statements {
@@ -255,27 +281,18 @@ row! {
         const GIVEN_ORDER = concat!(
             message_columns!(),
             "?2 AS record_order
-            FROM message m LEFT JOIN input_key source_input ON source_input.pk=m.input_pk
+            FROM message m JOIN message_parse p ON p.pk=m.statement_pk JOIN input_key source_input ON source_input.pk=p.input_pk
             WHERE m.session_pk = ?1 AND m.duplicate_of IS NULL ORDER BY m.session_order, m.id"
         );
         const GIVEN_ORDER_FROM = concat!(
             message_columns!(),
             "?4 AS record_order
-            FROM message m LEFT JOIN input_key source_input ON source_input.pk=m.input_pk
+            FROM message m JOIN message_parse p ON p.pk=m.statement_pk JOIN input_key source_input ON source_input.pk=p.input_pk
             WHERE m.session_pk = ?1 AND m.duplicate_of IS NULL AND (m.session_order, m.id) >= (?2, ?3)
             ORDER BY m.session_order, m.id"
         );
     }
 }
-
-/// Stored item kinds read by capture diagnostics. Writer invalidation uses
-/// the same predicate, including newly stored zero-count rows.
-macro_rules! capture_count_item {
-    () => {
-        "(item GLOB 'field:*' OR item GLOB 'unreadable:*' OR item GLOB 'fault:*')"
-    };
-}
-pub(crate) use capture_count_item;
 
 row! {
     /// A count kept under a name.
@@ -284,11 +301,10 @@ row! {
         n: u64,
     }
     statements {
-        const CAPTURE = concat!(
-            "SELECT item AS name, sum(count) AS n FROM parse_unused WHERE ",
-            capture_count_item!(),
-            " GROUP BY item HAVING sum(count) > 0 ORDER BY n DESC, item"
-        );
+        const FIELDS = "SELECT item AS name, count AS n FROM capture_total
+            WHERE is_field = 1 ORDER BY count DESC, item LIMIT 20";
+        const FAULTS = "SELECT item AS name, count AS n FROM capture_total
+            WHERE is_field = 0 ORDER BY count DESC, item";
     }
 }
 
@@ -299,9 +315,10 @@ row! {
         length: u64,
         produced: String,
         chain: i64,
+        number: i64,
     }
     statements {
-        const OF_INPUT = "SELECT length, kind AS produced, chain FROM inputs.revision
+        const OF_INPUT = "SELECT length, kind AS produced, chain, number FROM inputs.revision
             WHERE input = ?1 ORDER BY number DESC LIMIT 1";
     }
 }
@@ -312,18 +329,15 @@ row! {
 /// never wait behind a full pool.
 pub struct ReadPool {
     archive: Archive,
+    local_observer: bool,
     state: Arc<Mutex<PoolState>>,
     available: Arc<Condvar>,
     max_readers: usize,
     cache_kib: i64,
     counts: Mutex<crate::query::execute::CountCache>,
-    /// Capture counts change only when a chain is parsed: held with the
-    /// parsing position they were read at.
-    capture_counts: snapshot_cache::SnapshotCache<(i64, Arc<CaptureCounts>)>,
     side_files: snapshot_cache::SnapshotCache<(i64, Vec<SideFiles>)>,
     input_totals: snapshot_cache::SnapshotCache<input_totals::InputTotalsAt>,
     session_counts: snapshot_cache::SnapshotCache<session_counts::Count>,
-    activity_counts: snapshot_cache::SnapshotCache<status_totals::SessionTotalsAt>,
     /// Wakes waiting checkouts when the access scope changes.
     _scope_wake: Arc<scope::ResetWake>,
     /// The writer's file set, or none for reads that follow publication.
@@ -345,7 +359,9 @@ pub enum ConnectionClass {
 
 #[derive(Default)]
 struct PoolState {
-    idle: Vec<IndexConnection>,
+    // Calendar functions are installed once on a physical connection.
+    // Keep their scope with it so a checkout can reuse compiled statements.
+    idle: Vec<(IndexConnection, crate::sql_functions::CalendarContext)>,
     closed: bool,
     /// Includes idle, checked-out and still-opening connections.
     live: usize,
@@ -387,8 +403,6 @@ pub struct Reader<'a> {
     /// Sessions whose resident lines this read checked, and what it found.
     pub(crate) resident_seen:
         std::cell::RefCell<HashMap<i64, Option<Arc<crate::resident::ResidentSession>>>>,
-    /// How many times the read was ended for a newer one ([`Self::restarts`]).
-    restarts: std::cell::Cell<u64>,
     /// The read was ended ([`Self::restart`]); the next access starts a new
     /// one on the same connection.
     ended: std::cell::Cell<bool>,
@@ -444,6 +458,8 @@ pub struct KnownInput {
 /// The archive's latest revision of an input, without its index state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArchivedChain {
+    /// The observed head, including appends and returns to a prior chain.
+    pub revision: i64,
     pub chain: i64,
     pub imported: bool,
     pub stored: u64,
@@ -455,6 +471,7 @@ impl ArchivedChain {
             length,
             produced,
             chain,
+            number,
         }) = conn.maybe(&LatestRevisionOf::OF_INPUT, [id])?
         else {
             return Ok(None);
@@ -463,6 +480,7 @@ impl ArchivedChain {
             .ok_or_else(|| StoreError::stored(1, format!("unknown revision source: {produced}")))?
             == crate::input_rows::RevisionKind::Imported;
         Ok(Some(ArchivedChain {
+            revision: number,
             chain,
             imported,
             stored: length,
@@ -495,13 +513,11 @@ fn search_pending(conn: &Connection, bound: u64) -> Result<(u64, bool)> {
     Ok((found.min(bound), found > bound))
 }
 
-/// The parse transaction that last changed stored rows read by capture diagnostics.
-pub(crate) const CAPTURE_COUNTS_POSITION: &str = "capture_counts_position";
 /// Changes in the transaction that inserts or reclassifies side files.
 pub(crate) const SIDE_FILES_POSITION: &str = "side_files_position";
 
 /// The capture counts as status shows them.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct CaptureCounts {
     top: Vec<(String, u64)>,
     fields: u64,
@@ -606,7 +622,28 @@ impl ReadPool {
     /// so mapped pages cannot multiply outside that allocation.
     /// This is not a process RSS limit: result values and SQLite work space vary.
     pub fn with_budget(archive: &Archive, max_readers: usize, memory_bytes: u64) -> Result<Self> {
-        Self::with_files(archive, None, max_readers, memory_bytes)
+        Self::with_files(archive, None, max_readers, memory_bytes, false)
+    }
+
+    /// Local operator observation of the installed index. It uses disk
+    /// publication fences and cannot issue an owner-bound write.
+    pub fn observe(paths: &crate::paths::HomePaths) -> Result<Self> {
+        Self::observe_with_budget(
+            paths,
+            4,
+            128 << 20,
+            polylogue_model::Catalog::builtin_shared(),
+        )
+    }
+
+    pub fn observe_with_budget(
+        paths: &crate::paths::HomePaths,
+        max_readers: usize,
+        memory_bytes: u64,
+        catalog: Arc<polylogue_model::Catalog>,
+    ) -> Result<Self> {
+        let local = Archive::with_catalog(paths.clone(), catalog);
+        Self::with_files(&local, None, max_readers, memory_bytes, true)
     }
 
     pub(crate) fn for_index(
@@ -615,7 +652,7 @@ impl ReadPool {
         max_readers: usize,
         memory_bytes: u64,
     ) -> Result<Self> {
-        Self::with_files(archive, Some(files), max_readers, memory_bytes)
+        Self::with_files(archive, Some(files), max_readers, memory_bytes, false)
     }
 
     fn with_files(
@@ -623,6 +660,7 @@ impl ReadPool {
         index_files: Option<Arc<IndexFiles>>,
         max_readers: usize,
         memory_bytes: u64,
+        local_observer: bool,
     ) -> Result<Self> {
         let divisor = u64::try_from(max_readers)
             .ok()
@@ -644,19 +682,18 @@ impl ReadPool {
             let (state, available) = (Arc::clone(&state), Arc::clone(&available));
             Arc::new(move || wake_all(&state, &available))
         };
-        archive.read_scope.on_reset(&scope_wake);
+        archive.state.scope.on_reset(&scope_wake);
         Ok(Self {
             archive: archive.clone(),
+            local_observer,
             state,
             available,
             max_readers,
             cache_kib,
             counts: Mutex::default(),
-            capture_counts: Default::default(),
             side_files: Default::default(),
             input_totals: Default::default(),
             session_counts: Default::default(),
-            activity_counts: Default::default(),
             _scope_wake: scope_wake,
             index_files,
             #[cfg(any(test, feature = "fixture"))]
@@ -711,6 +748,9 @@ impl ReadPool {
 
     fn connect(&self, path: &Path) -> Result<Connection> {
         let conn = self.archive.open_index_connection(path)?;
+        // A complete status refresh crosses the default 16-statement
+        // capacity. Retain its queries together on the pooled reader.
+        conn.set_prepared_statement_cache_capacity(32);
         // Set temp storage before creating views: changing it drops TEMP objects.
         conn.pragma_update(None, "temp_store", "file")?;
         conn.pragma_update(Some("temp"), "cache_size", -1024)?;
@@ -751,7 +791,11 @@ impl ReadPool {
 
     /// Pins the commit scope without acquiring a SQL reader.
     pub fn scope_token(&self) -> Result<scope::ReadScopeToken> {
-        self.archive.read_scope.token()
+        // Releasing the owner stops reads, then invalidates every delivery
+        // token. A new read must see the stop even if it raced that reset.
+        let scope = self.archive.scope_token();
+        self.archive.stop().check()?;
+        scope
     }
 
     /// A request's reader: waits for a connection of its lane until the
@@ -820,7 +864,7 @@ impl ReadPool {
         reuse_idle: bool,
         connect: impl FnOnce(&Path) -> Result<Connection>,
     ) -> Result<Reader<'_>> {
-        let scope = self.archive.read_scope.token()?;
+        let scope = self.scope_token()?;
         if let Some(limit) = &limit {
             limit.bind_scope(scope.clone())?;
         }
@@ -891,6 +935,10 @@ impl ReadPool {
                 }
             }
         };
+        let (idle, calendar) = match idle {
+            Some((connection, calendar)) => (Some(connection), calendar),
+            None => (None, crate::sql_functions::CalendarContext::new()),
+        };
         // Hold the slot before the open and BEGIN, which can fail. Every
         // failure releases the slot and wakes a waiter, including a racing close.
         let reader = Reader {
@@ -905,10 +953,9 @@ impl ReadPool {
             scope,
             thread_bound: std::marker::PhantomData,
             vectors: std::cell::RefCell::new(None),
-            calendar: crate::sql_functions::CalendarContext::new(),
+            calendar,
             annotation_history_ready: std::cell::RefCell::new(Default::default()),
             resident_seen: Default::default(),
-            restarts: std::cell::Cell::new(0),
             ended: std::cell::Cell::new(false),
         };
         // A replaced index is a new file, never an old inode reused. Compare
@@ -931,7 +978,7 @@ impl ReadPool {
         let idle_before = state.idle.len();
         state
             .idle
-            .retain(|(_, idle)| idle.identity == files.identity);
+            .retain(|((_, idle), _)| idle.identity == files.identity);
         state.live -= idle_before - state.idle.len();
         *reader.opened.borrow_mut() = Some((conn, files));
         drop(state);
@@ -1005,7 +1052,7 @@ impl Drop for Reader<'_> {
                         .index_identity()
                         .is_ok_and(|now| now == files.identity) =>
             {
-                state.idle.push((conn, files));
+                state.idle.push(((conn, files), self.calendar.clone()));
             }
             _ => state.live -= 1,
         }
@@ -1037,6 +1084,7 @@ impl rusqlite::ToSql for SqlValue {
 }
 
 struct MessageContent<'a> {
+    /// A portable source record carries its order. A composed visit skips both.
     order: RecordOrder,
     structured: bool,
     visibility: Option<&'a parents::Visibility>,
@@ -1101,6 +1149,11 @@ impl Reader<'_> {
 
     /// An embedding build uses the same connection and cache share.
     pub fn vectors_writer(&self) -> Result<std::cell::RefMut<'_, crate::vectors::Vectors>> {
+        if self.pool.local_observer {
+            return Err(StoreError::invalid(
+                "a local observation cannot write vectors",
+            ));
+        }
         self.vectors_access(true)
     }
 
@@ -1188,7 +1241,9 @@ impl Reader<'_> {
             None => connect(&files.path),
         };
         if self.pool.index_identity()? == files.identity {
-            Ok(Some((conn?, files)))
+            let conn = conn?;
+            crate::sql_functions::register_calendar(&conn, &self.calendar)?;
+            Ok(Some((conn, files)))
         } else {
             Ok(None)
         }
@@ -1214,7 +1269,6 @@ impl Reader<'_> {
                 .map_or(Ok(()), limit::ReadLimit::count_and_check)
         })?;
         self.check()?;
-        crate::sql_functions::register_calendar(conn, &self.calendar)?;
         conn.execute_batch("BEGIN")?;
         Ok(())
     }
@@ -1320,15 +1374,8 @@ impl Reader<'_> {
         Ok(true)
     }
 
-    /// How many times this reader ended its read so that the next access
-    /// starts a newer one: a transcript read waits for a due session's
-    /// summary that way. Work that read several things before must read
-    /// them again when this moved, so that all of it comes from one read.
-    pub fn restarts(&self) -> u64 {
-        self.restarts.get()
-    }
-
-    /// Ends the read in progress; the next access starts a new one.
+    /// End the current snapshot between independent status queries or
+    /// before waiting for import summaries. The next access opens a new one.
     pub fn restart(&self) -> Result<()> {
         if let Some(started) = self.started.get()
             && !self.ended.get()
@@ -1339,7 +1386,6 @@ impl Reader<'_> {
             self.annotation_history_ready.borrow_mut().clear();
             self.resident_seen.borrow_mut().clear();
         }
-        self.restarts.set(self.restarts.get() + 1);
         Ok(())
     }
 
@@ -1385,8 +1431,7 @@ impl Reader<'_> {
         )
             -> std::result::Result<jiff::tz::TimeZone, query_language::Error>,
         available: impl FnOnce(&query_language::cursor::CursorContext) -> bool,
-    ) -> std::result::Result<query_language::cursor::Continuation, crate::selection::SelectionError>
-    {
+    ) -> std::result::Result<query_language::cursor::Continuation, crate::StoreError> {
         let seal = query_language::cursor::CursorSeal::new(self.cursor_key()?);
         let index_instance = self.read_position()?.index_instance;
         Ok(open_cursor(
@@ -1487,7 +1532,9 @@ impl Reader<'_> {
         Ok(out)
     }
 
-    /// The shown reading and its original block positions in this snapshot.
+    /// The content statement and its original block positions in this snapshot.
+    /// Its header belongs to the source version, even when the session shows
+    /// fields supplied by another statement.
     pub fn message_with_block_selection(
         &self,
         id: &MessageId,
@@ -1497,24 +1544,31 @@ impl Reader<'_> {
         let Some(source) = conn.maybe(&SessionMessageSource::OF_MESSAGE, [id.to_string()])? else {
             return Ok(None);
         };
-        let missing = || StoreError::stored(0, "the message has no source parse");
-        let hash = source.version_hash.ok_or_else(missing)?;
-        let mut ids = vec![id.to_string()];
-        if let Some(stated) = source.stated_id {
-            ids.push(stated);
-        }
         let mut content = crate::content::Reader::with_resident(Arc::clone(self.resident_groups()));
-        let (mut message, selection) =
-            crate::writer::parses::read_version_parse(conn, &mut content, &ids, &hash)?
-                .map(|stored| (stored.message, stored.selection))
-                .ok_or_else(missing)?;
+        let bytes = content.bytes(
+            conn,
+            crate::content::ContentRange {
+                group: source.content_group,
+                start: source.content_start,
+                length: source.content_length,
+            },
+        )?;
+        let (mut message, _) = crate::encoding::read_message_fields(bytes)?;
+        message.blocks = crate::ordered_blocks::message(conn, source.pk.0, true, &mut content)?;
+        let selection = crate::ordered_blocks::selection(
+            conn,
+            source.pk.0,
+            &source.version_hash,
+            source.original_blocks.as_deref(),
+            message.blocks.len(),
+            true,
+        )?;
         // A message read whole shows what its parse left in the stored
         // bytes. Reading a message does not depend on those bytes being at
         // hand (docs/archive.md, text): without them the value keeps its
         // place, which still reads as encrypted reasoning or restated history.
-        if let Some(chain) = source.source_chain
-            && let Err(error) =
-                self.resolve_stored_blocks(&source.input, chain, &mut message.blocks)
+        if let Err(error) =
+            self.resolve_stored_blocks(&source.input, source.source_chain, &mut message.blocks)
         {
             crate::log!(
                 warning,
@@ -1524,6 +1578,29 @@ impl Reader<'_> {
         Ok(Some((message, selection)))
     }
 
+    /// Display time and model for the selected source version. A different
+    /// version under the same name cannot supply its presentation.
+    pub fn message_header(
+        &self,
+        id: &MessageId,
+        version: polylogue_model::BlobHash,
+    ) -> Result<Option<(polylogue_model::read::TimeValue, Option<String>)>> {
+        let conn = self.conn()?;
+        let name = id.to_string();
+        let key = params![name, version.0.as_slice()];
+        let header = match conn.maybe(&ShownHeader::OF_VERSION, key)? {
+            Some(header) => Some(header),
+            None => conn.maybe(&ShownHeader::OF_STATED_VERSION, key)?,
+        };
+        Ok(header.map(|header| {
+            let Json((at, evidence)) = header.at_time;
+            (
+                polylogue_model::read::TimeValue { at, evidence },
+                header.model,
+            )
+        }))
+    }
+
     /// Commit of the shown stored rows, including all contributing sparse
     /// parses. A parse of a source file uses its source extent commit; an
     /// older record without one stays unknown.
@@ -1531,12 +1608,7 @@ impl Reader<'_> {
         let conn = self.conn()?;
         let id = crate::chain_names::resolved_message(conn, id)?;
         match conn.maybe(&MessageCommit::OF_MESSAGE, [id.to_string()])? {
-            Some(commit) => MessageArrival {
-                order: None,
-                version: Some((id.to_string(), commit.version_hash)),
-                on_active_path: None,
-            }
-            .resolve(conn),
+            Some(commit) => version_commit(conn, commit.pk, &commit.version_hash),
             None => Ok(None),
         }
     }
@@ -1574,14 +1646,6 @@ impl Reader<'_> {
         parents::own_keys(self.conn()?, session)
     }
 
-    /// A message's blocks; without `structured`, tool results lack their
-    /// structured data (`block.data`), which is then neither read nor decoded.
-    fn message_blocks(&self, message: MessagePk, structured: bool) -> Result<Vec<Block>> {
-        let conn = self.conn()?;
-        let mut reader = crate::content::Reader::with_resident(Arc::clone(self.resident_groups()));
-        crate::ordered_blocks::message(conn, message.0, structured, &mut reader)
-    }
-
     fn resident_groups(&self) -> &Arc<crate::content::ResidentGroups> {
         &self
             .started
@@ -1602,12 +1666,7 @@ impl Reader<'_> {
         from: Option<MessagePk>,
         content: MessageContent<'_>,
         mut keep: impl FnMut(MessagePk) -> bool,
-        visit: &mut impl FnMut(
-            MessagePk,
-            Message,
-            Option<ShownBlocks>,
-            MessageArrival,
-        ) -> std::ops::ControlFlow<()>,
+        visit: &mut impl FnMut(MessagePk, Message, Option<MessageParse>) -> std::ops::ControlFlow<()>,
     ) -> Result<std::ops::ControlFlow<()>> {
         use rusqlite::types::Value;
         let start = match from {
@@ -1660,14 +1719,6 @@ impl Reader<'_> {
             if !keep(pk) {
                 return Ok(std::ops::ControlFlow::Continue(()));
             }
-            let named = row.id.to_string();
-            let unreadable =
-                |what: &str| StoreError::stored(0, format!("message {named} has {what}"));
-            let attrs: Option<serde_json::Value> = row
-                .attrs_json
-                .map(|attrs| serde_json::from_str(&attrs))
-                .transpose()
-                .map_err(|_| unreadable("unparseable attributes"))?;
             let (role, kind) = (row.role, row.prompt_kind);
             let visible = match content.visibility {
                 None => true,
@@ -1684,18 +1735,56 @@ impl Reader<'_> {
                     )?
                     .unwrap_or(false),
             };
+            let mut reader = crate::content::Reader::with_resident(Arc::clone(self.resident_groups()));
             let mut blocks = if visible {
-                self.message_blocks(pk, content.structured)?
+                crate::ordered_blocks::message(self.conn()?, pk.0, content.structured, &mut reader)?
             } else {
                 Vec::new()
             };
             // A read of whole values shows what the parse left in the
             // stored bytes.
-            if content.structured
-                && let (Some(input), Some(chain)) = (&row.source_input, row.source_chain)
-            {
-                self.resolve_stored_blocks(input, chain, &mut blocks)?;
+            if content.structured {
+                self.resolve_stored_blocks(&row.source_input, row.source_chain, &mut blocks)?;
             }
+            // Sourced visits emit portable records. The content version
+            // identifies its own header, even when placement or fields differ.
+            if let Some(ordinal) = record_order {
+                let bytes = reader.bytes(self.conn()?, crate::content::ContentRange {
+                    group: row.content_group,
+                    start: row.content_start,
+                    length: row.content_length,
+                })?;
+                let (mut original, _) = crate::encoding::read_message_fields(bytes)?;
+                let hash = row.version_hash;
+                let stored = match (visible, &row.original_blocks) {
+                    (true, _) => blocks.len(),
+                    (false, Some(_)) => 0,
+                    (false, None) => self.conn()?.query_row(
+                        "SELECT count(*) FROM block WHERE message_pk=?1",
+                        [pk],
+                        |row| row.get(0),
+                    )?,
+                };
+                original.blocks = blocks;
+                let parse = MessageParse {
+                    blocks: crate::ordered_blocks::selection(
+                        self.conn()?, pk.0, &hash, row.original_blocks.as_deref(), stored, visible,
+                    )?,
+                    committed: version_commit(self.conn()?, pk, &hash)?,
+                    ordinal: order::checked(ordinal)?,
+                    on_active_path: row.on_active_path,
+                    inherited: false,
+                };
+                return Ok(visit(pk, original, Some(parse)));
+            }
+            let named = row.id.to_string();
+            let unreadable =
+                |what: &str| StoreError::stored(0, format!("message {named} has {what}"));
+            let attrs: Option<serde_json::Value> = row
+                .attrs_json
+                .map(|attrs| serde_json::from_str(&attrs))
+                .transpose()
+                .map_err(|_| unreadable("unparseable attributes"))?;
             let Json((at, accuracy)) = row.at_time;
             let message = Message {
                 id: row.id,
@@ -1739,57 +1828,29 @@ impl Reader<'_> {
                     .map_err(|_| unreadable("an unparseable production record"))?
                     .unwrap_or_default(),
             };
-            let version = row.version_hash.clone().map(|hash| (named.clone(), hash));
-            let block_selection = row
-                .version_hash
-                .map(|hash| {
-                    let stored = match (visible, &row.original_blocks) {
-                        (true, _) => message.blocks.len(),
-                        (false, Some(_)) => 0,
-                        (false, None) => self.conn()?.query_row(
-                            "SELECT count(*) FROM block WHERE message_pk=?1",
-                            [pk],
-                            |row| row.get(0),
-                        )?,
-                    };
-                    crate::ordered_blocks::selection(
-                        self.conn()?, pk.0, &hash, row.original_blocks.as_deref(), stored, visible,
-                    )
-                })
-                .transpose()?;
-            let commit = MessageArrival {
-                order: record_order,
-                version,
-                on_active_path: row.on_active_path,
-            };
-            Ok(visit(pk, message, block_selection, commit))
+            Ok(visit(pk, message, None))
         })
     }
 
-    /// Capture counts, read once for each change to their stored evidence.
-    fn capture_counts_at_position(&self) -> Result<Arc<CaptureCounts>> {
-        self.pool
-            .capture_counts
-            .at_position(self, CAPTURE_COUNTS_POSITION, || self.read_capture_counts())
-    }
-
-    fn read_capture_counts(&self) -> Result<Arc<CaptureCounts>> {
-        let mut counts = CaptureCounts::default();
+    fn read_capture_counts(&self) -> Result<CaptureCounts> {
+        let conn = self.conn()?;
+        // SQLite can count the whole tree without visiting each field.
+        // Subtract each non-field as we read it, before grouping reasons.
+        let mut fields: u64 = conn.scalar("SELECT count(*) FROM capture_total", [])?;
+        let top = conn
+            .all(&NamedCount::FIELDS, [])?
+            .into_iter()
+            .map(|row| (row.name, row.n))
+            .collect();
         let mut faults = BTreeMap::new();
-        let _ = self.conn()?.each(&NamedCount::CAPTURE, [], |row| {
+        let _ = conn.each(&NamedCount::FAULTS, [], |row| {
             use std::ops::ControlFlow::Continue;
 
+            fields -= 1;
             let Some((category, item)) = row.name.split_once(':') else {
                 return Ok(Continue(()));
             };
             let category = match category {
-                "field" => {
-                    counts.fields += 1;
-                    if counts.top.len() < 20 {
-                        counts.top.push((row.name, row.n));
-                    }
-                    return Ok(Continue(()));
-                }
                 "fault" => CaptureFaultCategory::FieldFault,
                 "unreadable" => CaptureFaultCategory::UnreadableRecord,
                 _ => return Ok(Continue(())),
@@ -1804,7 +1865,7 @@ impl Reader<'_> {
             }
             Ok(Continue(()))
         })?;
-        counts.faults = faults
+        let faults = faults
             .into_iter()
             .map(
                 |((category, kind), (count, most_common_reason))| CaptureFault {
@@ -1815,7 +1876,11 @@ impl Reader<'_> {
                 },
             )
             .collect();
-        Ok(Arc::new(counts))
+        Ok(CaptureCounts {
+            top,
+            fields,
+            faults,
+        })
     }
 
     /// Totals for `status`, with every chain shown as the model judges it
@@ -1827,7 +1892,7 @@ impl Reader<'_> {
         let count = |sql: &str| -> Result<u64> { c.scalar::<u64>(sql, []) };
         let (messages, tool_calls, transcripts) = self.visible_activity_counts()?;
         let (sessions, sessions_physical) = self.session_counts(transcripts)?;
-        let capture = self.capture_counts_at_position()?;
+        let capture = self.read_capture_counts()?;
         let inputs = self.input_totals()?;
         let (search_pending, search_pending_is_minimum) = search_pending(c, SEARCH_PENDING_BOUND)?;
         Ok(Status {
@@ -1844,9 +1909,9 @@ impl Reader<'_> {
             revisions: inputs.revisions,
             stored_bytes: inputs.stored_bytes,
             parse_states,
-            unused: capture.top.clone(),
+            unused: capture.top,
             unused_fields: capture.fields,
-            capture_faults: capture.faults.clone(),
+            capture_faults: capture.faults,
             search_pending,
             search_pending_is_minimum,
             summaries_pending: count("SELECT count(*) FROM main.summary_pending")?,
@@ -1966,29 +2031,15 @@ impl Reader<'_> {
             .read_range(store, start, end)
     }
 
-    fn current_attachment(&self, asset: &crate::assets::AssetMatch) -> Result<()> {
-        let current = if asset.size == 0 {
-            let latest = self
-                .conn()?
-                .maybe(&LatestRevisionOf::OF_INPUT, [&asset.input])?;
-            if !latest.is_some_and(|latest| latest.chain == asset.chain && latest.length == 0) {
-                return Err(polylogue_model::Reason::AttachmentChanged {
+    fn current_attachment(
+        &self,
+        asset: &crate::assets::AssetMatch,
+    ) -> Result<crate::assets::AssetSource> {
+        let current =
+            crate::assets::received_source(self.conn()?, &asset.input, &asset.observation)?
+                .ok_or_else(|| polylogue_model::Reason::AttachmentChanged {
                     input: asset.input.clone(),
-                }
-                .into());
-            }
-            crate::assets::empty::source(
-                self.conn()?,
-                self.conn()?,
-                &asset.input,
-                asset.chain,
-                None,
-                Some(&asset.source_version),
-            )?
-        } else {
-            self.asset_source(&asset.input)?
-        }
-        .ok_or_else(|| StoreError::NotFound("attachment input".into()))?;
+                })?;
         if current.chain != asset.chain
             || current.length != asset.size
             || current.version != asset.source_version
@@ -1998,7 +2049,7 @@ impl Reader<'_> {
                 "the attachment's stored bytes changed; select it again".into(),
             ));
         }
-        Ok(())
+        Ok(current)
     }
 
     /// Use the byte catalog belonging to this reader's index snapshot.
@@ -2013,20 +2064,17 @@ impl Reader<'_> {
         asset: &crate::assets::AssetMatch,
         range: std::ops::Range<u64>,
     ) -> Result<Vec<u8>> {
-        self.current_attachment(asset)?;
         if range.start > range.end || range.end > asset.size {
             return Err(StoreError::stored_data(
                 "attachment range is outside the stored bytes",
             ));
         }
-        if asset.size == 0 {
-            let source = crate::assets::AssetSource {
-                chain: asset.chain,
-                length: 0,
-                version: asset.source_version.clone(),
-                blob: asset.blob,
-            };
-            return crate::assets::empty::read(self, &source);
+        if asset.body_offset.is_some() {
+            return crate::assets::browser_file::range(self, asset, range);
+        }
+        let source = self.current_attachment(asset)?;
+        if source.length == 0 {
+            return crate::assets::received::read(self, &source);
         }
         let store = self.blob_reader()?;
         self.stored_range(&asset.input, asset.chain, range.start, range.end, &store)
@@ -2037,6 +2085,9 @@ impl Reader<'_> {
         &self,
         asset: &crate::assets::AssetMatch,
     ) -> Result<crate::blobs::ChainReader> {
+        if asset.body_offset.is_some() {
+            return crate::assets::browser_file::open(self, asset);
+        }
         let chain = if asset.size == 0 {
             self.attachment_range(asset, 0..0)?;
             crate::blobs::StoredChain::default()
@@ -2072,7 +2123,19 @@ impl Reader<'_> {
                 "the stored attachment length differs",
             ));
         }
-        Ok(polylogue_model::BlobHash(*hasher.finalize().as_bytes()))
+        let hash = polylogue_model::BlobHash(*hasher.finalize().as_bytes());
+        if asset.blob.is_none() {
+            let expected: Option<Vec<u8>> = self.conn()?.scalar_optional(
+                "SELECT body_hash FROM import_member WHERE observation=?1 AND input=?2 AND body_hash IS NOT NULL",
+                params![asset.observation,asset.input],
+            )?;
+            if expected.is_some_and(|expected| expected != hash.0) {
+                return Err(StoreError::stored_data(
+                    "the received member digest differs",
+                ));
+            }
+        }
+        Ok(hash)
     }
 
     /// The latest committed chain, for callers comparing source bytes.
@@ -2086,6 +2149,7 @@ impl Reader<'_> {
             chain,
             imported,
             stored,
+            ..
         }) = self.latest_stored_chain(id)?
         else {
             return Ok(None);
@@ -2138,6 +2202,7 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<ReadPosition>();
     check.row::<SessionMessageSource>();
     check.row::<MessageCommit>();
+    check.row::<ShownHeader>();
     check.row::<MessageStart>();
     check.row::<MessageRow>();
     check.row::<NamedCount>();
@@ -2164,23 +2229,4 @@ impl Reader<'_> {
     pub fn with_clock<T>(&self, clock: &query_language::time::Clock, f: impl FnOnce() -> T) -> T {
         self.calendar.with_clock(clock, f)
     }
-}
-
-/// The sessions whose authored titles changed after archive position
-/// `after`: a title written, revised or withdrawn changes how its session is
-/// shown, though no session row changed.
-pub(crate) fn retitled_sessions(
-    conn: &rusqlite::Connection,
-    after: i64,
-) -> Result<std::collections::BTreeSet<String>> {
-    let mut sessions = std::collections::BTreeSet::new();
-    for root in crate::annotations::changed_roots(conn, after)? {
-        sessions.extend(conn.values::<String>(
-            "SELECT DISTINCT pl_reference_session(l.ref) FROM authored.annotation a \
-             JOIN authored.annotation_link l ON l.annotation = a.id AND l.role = 'about' \
-             WHERE a.root = ?1 AND a.kind = 'title' AND l.ref >= 'session:' AND l.ref < 'session;'",
-            [&root],
-        )?);
-    }
-    Ok(sessions)
 }

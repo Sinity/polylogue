@@ -1,7 +1,7 @@
 //! One selected call and its recorded counterpart, inside the Reader snapshot.
 //! The indexed foreign-key relation decides pairing; neither arrival order nor
 //! a matching name elsewhere in the archive supplies a result.
-use crate::row::{BlockPk, Rows as _, row};
+use crate::row::{BlockPk, Rows as _, Statement, row};
 use crate::{Reader, Result, StoreError};
 use polylogue_model::{
     Block, ErrorReason, MessageId, Reference, SessionId, ToolOutcome,
@@ -13,12 +13,6 @@ row! {
     pub(super) struct CallSource {
         pub(super) message: MessageId,
         ordinal: String,
-    }
-    statements {
-        const OF_CALL = "SELECT m.id AS message, coalesce(b.source_position,cast(b.position AS TEXT)) AS ordinal
-            FROM tool_call t JOIN block b ON b.pk=t.call_block_pk
-            JOIN message m ON m.pk=b.message_pk JOIN session s ON s.pk=t.session_pk
-            WHERE s.id=?1 AND t.call_id=?2 ORDER BY t.pk LIMIT 2";
     }
 }
 
@@ -35,7 +29,22 @@ pub(super) fn call_source(
     session: &SessionId,
     call: &str,
 ) -> Result<Option<CallSource>> {
-    let rows = conn.all(&CallSource::OF_CALL, params![session.to_string(), call])?;
+    let session_text = session.to_string();
+    let keys = params![session_text, call];
+    let members = crate::session_sql::tool_call_membership(
+        "?1",
+        "?2",
+        session.origin().as_str() == "chatgpt",
+    );
+    let rows = conn.all(
+        &Statement::<CallSource>::built(format!(
+            "SELECT m.id AS message, coalesce(b.source_position,cast(b.position AS TEXT)) AS ordinal
+             FROM ({members}) picked JOIN tool_call t ON t.pk=picked.pk
+             JOIN block b ON b.pk=t.call_block_pk JOIN message m ON m.pk=b.message_pk
+             ORDER BY t.pk LIMIT 2"
+        )),
+        keys,
+    )?;
     if rows.len() > 1 {
         return Err(StoreError::Ambiguous {
             reference: Reference::ToolCall(session.clone(), call.into()).to_string(),
@@ -103,7 +112,7 @@ fn failure_line(output: &str) -> Option<String> {
 }
 /// The columns of one shown block of a pair, before `matched`.
 macro_rules! block_columns {
-    ($block:literal, $message:literal, $session:literal, $as:literal) => {
+    ($block:literal, $message:literal, $session:literal, $statement:literal, $as:literal) => {
         concat!(
             $block,
             ".pk AS ",
@@ -132,8 +141,8 @@ macro_rules! block_columns {
             ".call_id AS ",
             $as,
             "call_id, ",
-            $message,
-            ".version_hash AS ",
+            $statement,
+            ".hash AS ",
             $as,
             "version, ",
             $message,
@@ -159,8 +168,9 @@ row! {
     statements {
         const OF_MESSAGE = concat!(
             "SELECT ",
-            block_columns!("b", "m", "s", ""),
+            block_columns!("b", "m", "s", "p", ""),
             " FROM message m JOIN session s ON s.pk=m.session_pk
+            JOIN message_parse p ON p.pk=m.statement_pk
             JOIN block b ON b.session_pk=m.session_pk AND b.pk IN (",
             crate::ordered_blocks::block_ids_at_source_position!("m.pk"),
             ") WHERE m.id=?1 AND m.duplicate_of IS NULL"
@@ -193,16 +203,18 @@ row! {
     statements {
         const OF_BLOCK = concat!(
             "SELECT ",
-            block_columns!("cb", "cm", "cs", ""),
+            block_columns!("cb", "cm", "cs", "cp", ""),
             ", ",
-            block_columns!("rb", "rm", "rs", "result_"),
+            block_columns!("rb", "rm", "rs", "rp", "result_"),
             ", rb.kind='tool_result' AND rb.session_pk=t.session_pk AND rm.session_pk=t.session_pk
               AND rm.duplicate_of IS NULL AND cb.call_id IS NOT NULL AND rb.call_id=cb.call_id AS matched
             FROM tool_call t
             JOIN block cb ON cb.pk=t.call_block_pk AND cb.session_pk=t.session_pk AND cb.kind='tool_call'
             JOIN message cm ON cm.pk=cb.message_pk AND cm.session_pk=t.session_pk
+            JOIN message_parse cp ON cp.pk=cm.statement_pk
             JOIN session cs ON cs.pk=cm.session_pk
             LEFT JOIN message rm ON rm.id=t.result_message_id
+            LEFT JOIN message_parse rp ON rp.pk=rm.statement_pk
             LEFT JOIN block rb ON rb.message_pk=rm.pk AND rb.position=t.result_position
             LEFT JOIN session rs ON rs.pk=rm.session_pk
             WHERE (t.call_block_pk=?1 OR t.pk IN (SELECT t2.pk FROM block b2 JOIN message m2 ON m2.pk=b2.message_pk
@@ -552,7 +564,6 @@ fn tool_pair_fact(
 #[cfg(test)]
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<BlockAt>();
-    check.row::<CallSource>();
     check.row::<CallAndResult>();
 }
 

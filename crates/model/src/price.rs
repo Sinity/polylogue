@@ -7,9 +7,7 @@ use crate::Usage;
 use query_language::number::{Decimal, decimal_text};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
-
-static ACTIVE: OnceLock<Catalog> = OnceLock::new();
+use std::sync::{Arc, OnceLock};
 
 /// A list price, written in the catalog as USD per million tokens and held
 /// exactly as integer pico-USD per token (`0.01875` USD/M is 18 750 pico-USD
@@ -278,33 +276,21 @@ pub struct Catalog {
 impl Catalog {
     /// The catalog compiled into this build.
     pub fn builtin() -> &'static Catalog {
-        static CATALOG: OnceLock<Catalog> = OnceLock::new();
+        Self::built_in()
+    }
+
+    fn built_in() -> &'static Arc<Catalog> {
+        static CATALOG: OnceLock<Arc<Catalog>> = OnceLock::new();
         CATALOG.get_or_init(|| {
-            serde_json::from_str(include_str!("prices.json")).expect("prices.json is valid")
+            Arc::new(
+                serde_json::from_str(include_str!("prices.json")).expect("prices.json is valid"),
+            )
         })
     }
 
-    /// The catalog this process prices with: the one [`Catalog::install`]
-    /// set, else the built-in table. It is fixed at its first use, so every
-    /// cost a process computes and every summary version it records come
-    /// from one catalog.
-    pub fn active() -> &'static Catalog {
-        ACTIVE.get_or_init(|| Catalog::builtin().clone())
-    }
-
-    /// Makes `catalog` this process's [`Catalog::active`] one. Refused once
-    /// a cost has been computed with another catalog.
-    pub fn install(catalog: Catalog) -> Result<(), String> {
-        let mut wanted = Some(catalog);
-        let active = ACTIVE.get_or_init(|| wanted.take().expect("taken once"));
-        match wanted {
-            None => Ok(()),
-            Some(wanted) if wanted == *active => Ok(()),
-            Some(_) => Err(format!(
-                "prices were already in use under catalog {:?}",
-                active.version
-            )),
-        }
+    /// Share the immutable built-in table with an archive that uses it.
+    pub fn builtin_shared() -> Arc<Catalog> {
+        Arc::clone(Self::built_in())
     }
 
     /// The catalog's version: the BLAKE3 hash of its whole content, in hex.

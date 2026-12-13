@@ -716,32 +716,31 @@ pub(crate) fn read(
 /// session; in a larger selection its span is `None` and `computed_at_read`
 /// is false.
 pub fn times(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<SessionTime>> {
-    let (condition, params) = selection.session_condition("s.pk")?;
+    let (page, params) = selection.session_page()?;
+    let single = selection.single(reader)?.is_some();
     let conn = reader.conn()?;
-    let rows = conn
-        .prepare(&format!(
-            "SELECT s.pk,s.id FROM session s WHERE {condition} ORDER BY s.id"
-        ))?
-        .query_map(rusqlite::params_from_iter(params.iter()), |r| {
-            <(i64, String)>::try_from(r)
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let single = rows.len() == 1;
-    rows.into_iter()
-        .map(|(pk, session)| {
-            let (span, parties, computed_at_read) = read(conn, pk, single)?;
-            Ok(SessionTime {
-                session,
-                span,
-                parties,
-                computed_at_read,
-                parameters: polylogue_model::derived::TIME_PARAMETERS,
-            })
+    let mut statement = conn.prepare(&format!("SELECT s.pk,s.id {page}"))?;
+    let rows = statement.query_map(rusqlite::params_from_iter(params), |r| {
+        <(i64, String)>::try_from(r)
+    })?;
+    rows.map(|row| {
+        let (pk, session) = row?;
+        let (span, parties, computed_at_read) = read(conn, pk, single)?;
+        Ok(SessionTime {
+            session,
+            span,
+            parties,
+            computed_at_read,
+            parameters: polylogue_model::derived::TIME_PARAMETERS,
         })
-        .collect()
+    })
+    .collect()
 }
 
 pub fn pending(reader: &Reader<'_>, selection: &Selection) -> Result<u64> {
+    if selection.single(reader)?.is_some() {
+        return Ok(0);
+    }
     let (condition, params) = selection.session_condition("s.pk")?;
     Ok(reader.conn()?.query_row(
         &format!(

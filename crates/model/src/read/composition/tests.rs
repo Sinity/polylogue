@@ -48,6 +48,7 @@ fn whole(session: &str, entries: &[IndexEntry]) -> CompositionPart {
         start: 0,
         end: entries.len(),
         inherited: false,
+        inherited_branch: None,
         joined_by: None,
     }
 }

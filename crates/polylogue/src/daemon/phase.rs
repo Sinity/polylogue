@@ -14,33 +14,21 @@ use polylogue_model::live::ProcessIdentity;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-polylogue_model::stored_names! {
-    /// The daemon's phase.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(crate) enum Phase {
-        Opening => "opening",
-        Serving => "serving",
-        Stopping => "stopping",
-        StoppedForStorage => "stopped_for_storage",
-        Ended => "ended",
-    }
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub(crate) enum Phase {
+    Opening { step: String },
+    Serving,
+    Stopping { step: String },
+    StoppedForStorage { failure: String },
+    Ended { end: RunEnd },
 }
 
-/// One published phase.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Record {
+pub(super) struct Record {
+    #[serde(flatten)]
     pub phase: Phase,
-    /// The step of opening or stopping in progress.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub step: Option<String>,
-    /// The daemon process that published it.
     pub process: ProcessIdentity,
-    /// For a storage failure, what failed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failure: Option<String>,
-    /// For an ended run, how it ended.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub end: Option<RunEnd>,
 }
 
 /// Where the phase of the daemon answering on `socket` is published: beside
@@ -57,7 +45,7 @@ pub(crate) fn path(socket: &Path) -> PathBuf {
 }
 
 /// The record at `path`; `Err` when one is there and cannot be read.
-pub(crate) fn read(path: &Path) -> std::io::Result<Option<Record>> {
+pub(super) fn read(path: &Path) -> std::io::Result<Option<Record>> {
     match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
@@ -69,13 +57,7 @@ pub(crate) fn read(path: &Path) -> std::io::Result<Option<Record>> {
 
 /// Publishes this process's `phase` at `path`. A machine that names no boot
 /// publishes nothing: no record could be told apart from a later boot's.
-pub(crate) fn publish(
-    path: &Path,
-    phase: Phase,
-    step: Option<&str>,
-    failure: Option<String>,
-    end: Option<RunEnd>,
-) -> std::io::Result<()> {
+pub(super) fn publish(path: &Path, phase: Phase) -> std::io::Result<()> {
     let Some(process) = crate::live_events::identity(std::process::id()) else {
         return Ok(());
     };
@@ -85,21 +67,15 @@ pub(crate) fn publish(
     if let Some(directory) = directory {
         crate::config::create_private_dir(directory)?;
     }
-    let record = Record {
-        phase,
-        step: step.map(str::to_owned),
-        process,
-        failure,
-        end,
-    };
+    let record = Record { phase, process };
     let bytes = serde_json::to_vec(&record).map_err(std::io::Error::other)?;
-    match phase {
-        Phase::Ended | Phase::StoppedForStorage => {
+    match record.phase {
+        Phase::Ended { .. } | Phase::StoppedForStorage { .. } => {
             polylogue_engine::atomic_write::write_atomic(path, &bytes, None)
         }
         // Clients use these reports while the daemon runs. Atomic replacement
         // also leaves the last report visible after a process crash in this boot.
-        Phase::Opening | Phase::Serving | Phase::Stopping => {
+        Phase::Opening { .. } | Phase::Serving | Phase::Stopping { .. } => {
             let mut report = tempfile::NamedTempFile::new_in(directory.unwrap_or(Path::new(".")))?;
             report.write_all(&bytes)?;
             report.persist(path).map_err(|error| error.error)?;
@@ -110,15 +86,15 @@ pub(crate) fn publish(
 
 /// What the record at `path` says now: a storage failure of this boot, or
 /// the phase of a daemon process that still runs; `None` for anything else.
-pub(crate) fn current(path: &Path) -> std::io::Result<Option<Record>> {
+fn current(path: &Path) -> std::io::Result<Option<Record>> {
     let Some(record) = read(path)? else {
         return Ok(None);
     };
     let holds = match record.phase {
-        Phase::StoppedForStorage => {
+        Phase::StoppedForStorage { .. } => {
             crate::live_events::boot_id().as_deref() == Some(record.process.boot.as_str())
         }
-        Phase::Opening | Phase::Serving | Phase::Stopping | Phase::Ended => {
+        Phase::Opening { .. } | Phase::Serving | Phase::Stopping { .. } | Phase::Ended { .. } => {
             crate::live_events::live_identity(record.process.pid).as_ref() == Some(&record.process)
         }
     };
@@ -128,18 +104,13 @@ pub(crate) fn current(path: &Path) -> std::io::Result<Option<Record>> {
 /// Why nothing answers on `socket`, as the reason every client reports.
 pub(crate) fn not_running(socket: &Path) -> polylogue_model::Reason {
     use polylogue_model::Reason;
-    let step = |record: &Record| record.step.clone().unwrap_or_default();
     match current(&path(socket)) {
         Ok(Some(record)) => match record.phase {
-            Phase::StoppedForStorage => Reason::DaemonStoppedForStorage {
-                failure: record.failure.unwrap_or_default(),
-            },
-            Phase::Opening => Reason::DaemonOpening {
-                step: step(&record),
-            },
-            // A daemon that still runs and no longer listens is closing.
-            Phase::Stopping | Phase::Serving | Phase::Ended => Reason::DaemonStopping {
-                step: step(&record),
+            Phase::StoppedForStorage { failure } => Reason::DaemonStoppedForStorage { failure },
+            Phase::Opening { step } => Reason::DaemonOpening { step },
+            Phase::Stopping { step } => Reason::DaemonStopping { step },
+            Phase::Serving | Phase::Ended { .. } => Reason::DaemonStopping {
+                step: String::new(),
             },
         },
         Ok(None) => Reason::DaemonNotRunning {
@@ -149,35 +120,6 @@ pub(crate) fn not_running(socket: &Path) -> polylogue_model::Reason {
             problem: error.to_string(),
         },
     }
-}
-
-/// How the run that last published at `path` ended: what it recorded, or
-/// `unknown` when it claimed a phase and never recorded an end; `None` when
-/// nothing was published since the machine started (the runtime directory
-/// is emptied at a restart), or the record cannot be read.
-pub(crate) fn ended(path: &Path) -> Option<RunEnd> {
-    let record = read(path).ok()??;
-    Some(match record.phase {
-        Phase::Ended => record.end.unwrap_or(RunEnd::Unknown),
-        Phase::StoppedForStorage => RunEnd::Failed {
-            kind: "io".into(),
-            message: record.failure.unwrap_or_default(),
-        },
-        Phase::Opening | Phase::Serving | Phase::Stopping => RunEnd::Unknown,
-    })
-}
-
-/// How this process's previous daemon run ended, read once by
-/// [`remember_previous_run`] before this run publishes anything; one daemon
-/// runs per process.
-static PREVIOUS_RUN: std::sync::OnceLock<Option<RunEnd>> = std::sync::OnceLock::new();
-
-pub(crate) fn remember_previous_run(path: &Path) {
-    let _ = PREVIOUS_RUN.set(ended(path));
-}
-
-pub(crate) fn previous_run() -> Option<RunEnd> {
-    PREVIOUS_RUN.get().cloned().flatten()
 }
 
 #[cfg(test)]

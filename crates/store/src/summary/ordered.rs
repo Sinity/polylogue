@@ -66,47 +66,42 @@ const END_STATES_BYTES: usize = 256 << 20;
 /// resumes from before that call, and reads again only the rows since.
 #[derive(Default)]
 pub(crate) struct EndStates {
-    instance: Option<String>,
-    states: std::collections::HashMap<i64, Vec<ResumeState>>,
+    states: std::collections::HashMap<i64, (EndStateVersion, Vec<ResumeState>)>,
+    next_candidate: u64,
     order: std::collections::VecDeque<i64>,
     bytes: usize,
 }
 
-impl EndStates {
-    /// Forgets every state when the index is another one: session keys of
-    /// a rebuilt index name other sessions.
-    pub(crate) fn for_index(&mut self, instance: Option<String>) {
-        if self.instance != instance {
-            *self = Self {
-                instance,
-                ..Self::default()
-            };
-        }
-    }
+#[derive(PartialEq, Eq)]
+enum EndStateVersion {
+    Candidate(u64),
+    Published(i64),
+}
 
-    /// The session's latest state before `from`.
-    fn before(&self, session_pk: i64, from: &Key) -> Option<&ResumeState> {
-        self.states
-            .get(&session_pk)?
+impl EndStates {
+    /// Reads only an end state from the publication this snapshot sees.
+    fn before(&self, session_pk: i64, commit: Option<i64>, from: &Key) -> Option<&ResumeState> {
+        let (published, states) = self.states.get(&session_pk)?;
+        if !commit.is_some_and(|commit| *published == EndStateVersion::Published(commit)) {
+            return None;
+        }
+        states
             .iter()
             .filter(|state| state.after < *from)
             .max_by(|a, b| a.after.cmp(&b.after))
     }
 
-    /// Forgets the session's states after `after`: a run that began there
-    /// and read no row found the rows they were folded over gone.
-    fn forget_after(&mut self, session_pk: i64, after: &Key) {
-        if let Some(states) = self.states.get_mut(&session_pk) {
-            let before: usize = states.iter().map(|s| s.state.len()).sum();
-            states.retain(|state| state.after <= *after);
-            self.bytes -= before - states.iter().map(|s| s.state.len()).sum::<usize>();
-        }
-    }
-
-    fn put(&mut self, session_pk: i64, states: Vec<ResumeState>) {
+    /// Candidates share the cache bound with published states. Other folds
+    /// can evict a candidate before its write commits.
+    fn put(&mut self, session_pk: i64, states: Vec<ResumeState>) -> u64 {
+        self.next_candidate += 1;
+        let candidate = self.next_candidate;
         let size = |states: &[ResumeState]| states.iter().map(|s| s.state.len()).sum::<usize>();
         self.bytes += size(&states);
-        if let Some(old) = self.states.insert(session_pk, states) {
+        if let Some((_, old)) = self
+            .states
+            .insert(session_pk, (EndStateVersion::Candidate(candidate), states))
+        {
             self.bytes -= size(&old);
         } else {
             self.order.push_back(session_pk);
@@ -115,9 +110,18 @@ impl EndStates {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
-            if let Some(old) = self.states.remove(&oldest) {
+            if let Some((_, old)) = self.states.remove(&oldest) {
                 self.bytes -= size(&old);
             }
+        }
+        candidate
+    }
+
+    pub(super) fn publish(&mut self, session_pk: i64, candidate: u64, commit: i64) {
+        if let Some((version, _)) = self.states.get_mut(&session_pk)
+            && *version == EndStateVersion::Candidate(candidate)
+        {
+            *version = EndStateVersion::Published(commit);
         }
     }
 }
@@ -231,7 +235,7 @@ pub(crate) struct MessageRow {
     /// Shown in the session's own population: not a duplicate, and not off
     /// the active path.
     pub own: bool,
-    /// Its blocks in order: key, kind and whether a text row holds its text.
+    /// Its blocks in order.
     pub blocks: Vec<BlockRow>,
     pub calls: Vec<CallRow>,
     /// The inputs whose parses state the message.
@@ -241,7 +245,6 @@ pub(crate) struct MessageRow {
 pub(crate) struct BlockRow {
     pub pk: i64,
     pub kind: String,
-    pub has_text: bool,
 }
 
 /// A tool call of a message, with its result's place.
@@ -292,6 +295,7 @@ pub(crate) struct EventRow {
 /// connection.
 pub(crate) struct Context<'c> {
     pub conn: &'c Connection,
+    pub session_pk: i64,
     reader: RefCell<crate::content::Reader>,
 }
 
@@ -477,6 +481,7 @@ pub(crate) struct OrderedSummaryRun {
     pub after: Key,
     pub output: super::Output,
     pub kept: Vec<ResumeState>,
+    pub(super) end: Option<u64>,
     /// The rows it read.
     pub read: u64,
     /// Where it started.
@@ -488,21 +493,30 @@ pub(crate) struct OrderedSummaryRun {
 /// The driver: folds a session's rows on a connection that holds them.
 pub(crate) struct OrderedSummaryDriver<'c> {
     pub conn: &'c Connection,
-    /// The summary thread's end states, which a run resumes from and
-    /// leaves its own in; none outside the summary thread.
+    /// End states that the index writer has published.
     pub end_states: Option<&'c std::sync::Mutex<EndStates>>,
 }
 
 impl OrderedSummaryDriver<'_> {
     /// Folds every fold over the session from the nearest stored state
     /// before `from` (from its first row when `from` is the start).
+    #[cfg(test)]
     pub(crate) fn session(&self, session_pk: i64, from: &Key) -> Result<OrderedSummaryRun> {
-        match self.run_ordered_summaries(session_pk, from, true)? {
+        self.resume(session_pk, from, None)
+    }
+
+    pub(super) fn resume(
+        &self,
+        session_pk: i64,
+        from: &Key,
+        resume_at: Option<i64>,
+    ) -> Result<OrderedSummaryRun> {
+        match self.run_ordered_summaries(session_pk, from, resume_at, true)? {
             Ok(folded) => Ok(folded),
             // A fold could not go on from a stored state: from the start,
             // keeping no state until the end, so nothing settles early.
             Err(run_ordered_summaries) => {
-                match self.run_ordered_summaries(session_pk, &Key::start(), false)? {
+                match self.run_ordered_summaries(session_pk, &Key::start(), resume_at, false)? {
                     Ok(folded) => Ok(OrderedSummaryRun {
                         began: RunStart::First(RecomputeCause::Restart(run_ordered_summaries)),
                         ..folded
@@ -521,6 +535,7 @@ impl OrderedSummaryDriver<'_> {
         &self,
         session_pk: i64,
         from: &Key,
+        resume_at: Option<i64>,
         sparse: bool,
     ) -> Result<std::result::Result<OrderedSummaryRun, &'static str>> {
         let resumed: Option<(Key, u64, Vec<u8>)> = if from.is_start() {
@@ -543,7 +558,7 @@ impl OrderedSummaryDriver<'_> {
                 let end_states = end_states
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match end_states.before(session_pk, from) {
+                match end_states.before(session_pk, resume_at, from) {
                     Some(end)
                         if resumed
                             .as_ref()
@@ -567,6 +582,7 @@ impl OrderedSummaryDriver<'_> {
         };
         let cx = Context {
             conn: self.conn,
+            session_pk,
             reader: RefCell::default(),
         };
         let mut output = super::Output::default();
@@ -574,7 +590,7 @@ impl OrderedSummaryDriver<'_> {
         let mut dense_from = None;
         let mut last = None;
         let mut read = 0;
-        let mut reader = Rows::after(self.conn, session_pk, &after)?;
+        let mut reader = Rows::after(session_pk, &after);
         // The state before the run's first row holding a call no result
         // names yet: where the run after a result's arrival resumes from.
         let mut open: Option<ResumeState> = None;
@@ -644,35 +660,30 @@ impl OrderedSummaryDriver<'_> {
             }
             last = Some(row.key().clone());
         }
+        let mut end = None;
         if let Some(last) = last {
             let state = rest(&mut states)?;
-            if let Some(end_states) = self.end_states {
-                end_states
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .put(
-                        session_pk,
-                        open.into_iter()
-                            .chain([ResumeState {
-                                after: last.clone(),
-                                rows,
-                                state: state.clone(),
-                            }])
-                            .collect(),
-                    );
-            }
             if state.len() <= END_STATE_LIMIT && kept.last().is_none_or(|k| k.after != last) {
                 kept.push(ResumeState {
-                    after: last,
+                    after: last.clone(),
                     rows,
                     state: crate::encoding::pack_bytes(&state)?,
                 });
             }
-        } else if let Some(end_states) = self.end_states {
-            end_states
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .forget_after(session_pk, &after);
+            if let Some(end_states) = self.end_states {
+                end = Some(
+                    polylogue_model::LockExt::locked(end_states).put(
+                        session_pk,
+                        open.into_iter()
+                            .chain([ResumeState {
+                                after: last,
+                                rows,
+                                state,
+                            }])
+                            .collect(),
+                    ),
+                );
+            }
         }
         states.each(&mut End {
             cx: &cx,
@@ -682,6 +693,7 @@ impl OrderedSummaryDriver<'_> {
             after,
             output,
             kept,
+            end,
             read,
             began,
             rows,
@@ -742,14 +754,11 @@ const PAGE: i64 = 256;
 /// A session's rows after a key, messages and events merged in key order,
 /// read a page at a time. The narrow columns of a page are read at once; a
 /// message's blocks, calls and parses when it is reached.
-struct Rows<'c> {
+struct Rows {
     session_pk: i64,
     after: Key,
     messages: Page<MessageRow>,
     events: Page<EventRow>,
-    /// The message IDs a shown message's parses name it by: a copy's
-    /// content-named messages keep the copy's ID in its parses.
-    ids: crate::writer::identity::Identities<'c>,
 }
 
 /// The rows of one table read so far and not yet folded, and where the
@@ -770,16 +779,14 @@ impl<R> Page<R> {
     }
 }
 
-impl<'c> Rows<'c> {
-    fn after(conn: &'c Connection, session_pk: i64, after: &Key) -> Result<Self> {
-        let order = after.order();
-        Ok(Self {
+impl Rows {
+    fn after(session_pk: i64, after: &Key) -> Self {
+        Self {
             session_pk,
             after: after.clone(),
-            messages: Page::new(order),
-            events: Page::new(order),
-            ids: crate::writer::identity::Identities::new(conn),
-        })
+            messages: Page::new(after.order()),
+            events: Page::new(after.order()),
+        }
     }
 
     /// Reads the next page of messages when none is left unread.
@@ -806,8 +813,9 @@ impl<'c> Rows<'c> {
                     |r| {
                         let id: String = r.get(1)?;
                         let order: Vec<u8> = r.get(2)?;
+                        let key = Key::message(&order, &id);
                         Ok(MessageRow {
-                            key: Key::message(&order, &id),
+                            key,
                             pk: r.get(0)?,
                             id,
                             order,
@@ -845,9 +853,10 @@ impl<'c> Rows<'c> {
         while self.events.rows.is_empty() && !self.events.done {
             let page: Vec<(String, EventRow)> = conn
                 .prepare_cached(
-                    "SELECT e.id, e.session_order, e.kind, e.at, e.content_group,
-                            e.content_start + e.content_length, e.data_length
+                    "SELECT e.id, e.session_order, e.kind, e.at, s.content_group,
+                            s.content_start + s.content_length, s.data_length
                      FROM event e INDEXED BY event_session_order
+                     JOIN event_parse s ON s.pk = e.statement_pk
                      WHERE e.session_pk = ?1 AND (e.session_order, e.id) > (?2, ?3)
                      ORDER BY e.session_order, e.id LIMIT ?4",
                 )?
@@ -901,65 +910,70 @@ impl<'c> Rows<'c> {
         if !message_first {
             return Ok(self.events.rows.pop_front().map(SessionRow::Event));
         }
-        let mut m = self.messages.rows.pop_front().expect("looked at");
-        m.blocks = conn
-            .prepare_cached(
-                "SELECT pk, kind, text_id IS NOT NULL FROM block WHERE message_pk = ?1 ORDER BY position",
-            )?
-            .query_map([m.pk], |r| {
+        let mut message = self.messages.rows.pop_front().expect("looked at");
+        message.blocks = conn
+            .prepare_cached("SELECT pk, kind FROM block WHERE message_pk = ?1 ORDER BY position")?
+            .query_map([message.pk], |r| {
                 Ok(BlockRow {
                     pk: r.get(0)?,
                     kind: r.get(1)?,
-                    has_text: r.get(2)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
-        m.calls = conn
-            .prepare_cached(&format!(
-                "SELECT t.pk, t.call_block_pk, t.tool, t.action, t.command, t.command_norm,
-                        t.run_by_script, coalesce(t.at, ?2), t.outcome,
-                        rm.session_order, rm.id,
-                        CASE WHEN {} THEN rm.at END,
-                        t.result_message_id IS NOT NULL
-                 FROM block b CROSS JOIN tool_call t ON t.call_block_pk = b.pk
-                 LEFT JOIN message rm ON rm.id = t.result_message_id
-                 WHERE b.message_pk = ?1 AND t.session_pk = ?3
-                 ORDER BY b.position, t.call_id, t.command_norm, t.tool",
-                crate::session_sql::own_messages("rm", None)
-            ))?
-            .query_map(params![m.pk, m.at, self.session_pk], |r| {
-                let order: Option<Vec<u8>> = r.get(9)?;
-                Ok(CallRow {
-                    pk: r.get(0)?,
-                    block_pk: r.get(1)?,
-                    tool: r.get(2)?,
-                    action: r.get(3)?,
-                    command: r.get(4)?,
-                    command_norm: r.get(5)?,
-                    run_by_script: r.get(6)?,
-                    at: r.get(7)?,
-                    outcome: r.get(8)?,
-                    paired: r.get(12)?,
-                    result: match order {
-                        Some(order) => Some(ResultRow {
-                            order,
-                            id: r.get(10)?,
-                            own_at: r.get(11)?,
-                        }),
-                        None => None,
-                    },
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        let mut inputs = std::collections::BTreeSet::new();
-        let mut of_id = conn
-            .prepare_cached("SELECT DISTINCT input_pk FROM message_parse WHERE message_id = ?1")?;
-        for stated in self.ids.stated_messages(&m.id)? {
-            for input in of_id.query_map([&stated], |r| r.get::<_, i64>(0))? {
-                inputs.insert(input?);
-            }
+        self.fold_fields(conn, &mut message)?;
+        Ok(Some(SessionRow::Message(Box::new(message))))
+    }
+
+    fn fold_fields(&self, conn: &Connection, m: &mut MessageRow) -> Result<()> {
+        // Every tool-call row belongs to a tool-call block. The block scan
+        // has already told us which messages can have calls.
+        if m.blocks.iter().any(|block| block.kind == "tool_call") {
+            m.calls = conn
+                .prepare_cached(&format!(
+                    "SELECT t.pk, t.call_block_pk, t.tool, t.action, t.command, t.command_norm,
+                            t.run_by_script, coalesce(t.at, ?2), t.outcome,
+                            rm.session_order, rm.id,
+                            CASE WHEN {} THEN rm.at END,
+                            t.result_message_id IS NOT NULL
+                     FROM block b CROSS JOIN tool_call t ON t.call_block_pk = b.pk
+                     LEFT JOIN message rm ON rm.id = t.result_message_id
+                     WHERE b.message_pk = ?1 AND t.session_pk = ?3
+                     ORDER BY b.position, t.call_id, t.command_norm, t.tool",
+                    crate::session_sql::own_messages("rm", None)
+                ))?
+                .query_map(params![m.pk, m.at, self.session_pk], |r| {
+                    let order: Option<Vec<u8>> = r.get(9)?;
+                    Ok(CallRow {
+                        pk: r.get(0)?,
+                        block_pk: r.get(1)?,
+                        tool: r.get(2)?,
+                        action: r.get(3)?,
+                        command: r.get(4)?,
+                        command_norm: r.get(5)?,
+                        run_by_script: r.get(6)?,
+                        at: r.get(7)?,
+                        outcome: r.get(8)?,
+                        paired: r.get(12)?,
+                        result: match order {
+                            Some(order) => Some(ResultRow {
+                                order,
+                                id: r.get(10)?,
+                                own_at: r.get(11)?,
+                            }),
+                            None => None,
+                        },
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
         }
-        m.inputs = inputs.into_iter().collect();
-        Ok(Some(SessionRow::Message(Box::new(m))))
+        if m.at.is_some() {
+            m.inputs = conn
+                .prepare_cached(
+                    "SELECT DISTINCT input_pk FROM message_parse WHERE message_pk = ?1 ORDER BY input_pk",
+                )?
+                .query_map([m.pk], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+        }
+        Ok(())
     }
 }

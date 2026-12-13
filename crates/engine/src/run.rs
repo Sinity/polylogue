@@ -14,8 +14,8 @@ pub(crate) const RECOMPUTE_STEP_ROWS: usize = 2_000;
 /// How often `status` is told of work still going on.
 const PUBLISH_EVERY: Duration = Duration::from_secs(1);
 /// How often the loop looks again while something is in hand that sends
-/// no event when it is ready: an index taking in the archive, a
-/// tool-database read with no loop to wake.
+/// no event, such as request expiry or a tool-database read with no
+/// loop to wake. Workers also signal the bounded results inbox.
 const POLL: Duration = Duration::from_millis(20);
 
 /// What the loop thread is doing between two idle points: one phase at a
@@ -163,28 +163,30 @@ impl Engine {
         stopping: bool,
     ) -> Result<bool, EngineError> {
         let mut again = false;
-        // While a new index is being selected, capture starts nothing: the
-        // archive stands still until the index holds all of it.
-        let held = self.new_index_holds_capture();
-        if stopping || (captures && held) {
+        if stopping {
             self.capture.take_results(report);
         } else if captures {
             again = self.capture.step(&self.pool, report, &mut self.phases)?;
         }
-        // The pool has just become idle: no part is coming to the writers,
-        // and each catch-up tells its own.
-        let idle = self.pool.idle();
-        let went_idle = idle && !self.pool_idle;
-        self.pool_idle = idle;
+        if !stopping
+            && self
+                .new_index
+                .as_ref()
+                .is_some_and(new_index::NewIndex::prepared)
+        {
+            self.step_new_index()?;
+            return Ok(false);
+        }
         self.catch_up.step(
             &self.pool,
             self.new_index.is_some(),
             stopping,
-            went_idle,
             report,
             &mut self.phases,
         )?;
-        self.step_new_index(stopping, went_idle)?;
+        if !stopping {
+            self.step_new_index()?;
+        }
         let waiting = !stopping
             && (!captures || self.capture.quiet())
             && self.catch_up.quiet()
@@ -263,7 +265,9 @@ impl Engine {
         deadline: Option<Instant>,
         ended: impl Fn(&Self) -> bool,
     ) -> Result<(), EngineError> {
-        self.drive_halves(report, deadline, self.config.captures, ended)
+        self.drive_halves(report, deadline, self.config.captures, |engine| {
+            Ok(ended(engine))
+        })
     }
 
     /// As [`Self::drive`], with capture left where it stands: an import
@@ -272,7 +276,7 @@ impl Engine {
         &mut self,
         report: &mut Report,
         deadline: Option<Instant>,
-        ended: impl Fn(&Self) -> bool,
+        ended: impl FnMut(&Self) -> Result<bool, EngineError>,
     ) -> Result<(), EngineError> {
         self.drive_halves(report, deadline, false, ended)
     }
@@ -282,7 +286,7 @@ impl Engine {
         report: &mut Report,
         deadline: Option<Instant>,
         captures: bool,
-        ended: impl Fn(&Self) -> bool,
+        mut ended: impl FnMut(&Self) -> Result<bool, EngineError>,
     ) -> Result<(), EngineError> {
         loop {
             if self.archive.stop().is_cancelled() {
@@ -296,7 +300,7 @@ impl Engine {
                     return Err(error);
                 }
             };
-            if ended(self) || deadline.is_some_and(|at| Instant::now() >= at) {
+            if ended(self)? || deadline.is_some_and(|at| Instant::now() >= at) {
                 return Ok(());
             }
             let until = [self.next_look(again), deadline]
@@ -732,44 +736,15 @@ impl Engine {
                 let _ = reply.send(outcome);
                 true
             }
-            LoopMsg::Import {
-                paths,
-                format,
-                dry_run,
-                authorship,
-                parent,
-                reply,
-            } => {
-                // Queue waits belong to the producing transport. Once the
-                // import is taken, the engine owns its answer.
-                let imported = parent
-                    .as_ref()
-                    .map_or(Ok(()), |parent| parent.check())
-                    .map_err(ImportFailure::Parent)
-                    .and_then(|()| {
-                        status.update(|status| status.busy = true);
-                        let options = ImportOptions {
-                            authorship: Some(authorship),
-                            origin: format,
-                            dry_run,
-                        };
-                        self.import_with_options(&paths, &options)
-                            .map_err(ImportFailure::Import)
-                    });
+            LoopMsg::Received(group) => {
+                status.update(|status| status.busy = true);
+                self.received_files(group);
+                true
+            }
+            LoopMsg::ImportWork(mut work) => {
                 summary.imports += 1;
-                match &imported {
-                    Ok(imported) => {
-                        let mut counted = imported.work.clone();
-                        counted.errors.clear();
-                        report.add(counted);
-                        summary.work.errors.extend(imported.work.errors.clone());
-                    }
-                    Err(ImportFailure::Import(error)) => {
-                        summary.work.errors.push(Failure::new("import", error));
-                    }
-                    Err(ImportFailure::Parent(_)) => {}
-                }
-                let _ = reply.send(imported);
+                summary.work.errors.append(&mut work.errors);
+                report.add(*work);
                 true
             }
         }

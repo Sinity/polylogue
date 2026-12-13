@@ -82,7 +82,7 @@ fn declared_names_are_the_serde_form() {
 fn record_and_bundle_names_keep_their_wire_bytes() {
     use crate::annotation::values::{FieldType, Layout, Outcome, SlotMode};
     use crate::block::{AttachmentDirection, UnknownReason};
-    use crate::bundle::{Format, MemberKind, fragments::seek::TextField};
+    use crate::bundle::{Format, MemberKind};
 
     fn matches_wire<T>(variants: &[T], wire: &str)
     where
@@ -106,5 +106,4 @@ fn record_and_bundle_names_keep_their_wire_bytes() {
     );
     matches_wire(Format::ALL, r#"["json","jsonl","markdown","html"]"#);
     matches_wire(MemberKind::ALL, r#"["records","rendered","blob"]"#);
-    matches_wire(TextField::ALL, r#"["text","thinking","tool_output"]"#);
 }

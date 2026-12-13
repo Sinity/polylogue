@@ -92,24 +92,27 @@ fn import_provider_wait_continuations_observe_the_same_finished_or_parked_job() 
         assert_eq!(next.operation, "import");
         assert_eq!(next.arguments["job"], id);
         assert_eq!(next.arguments["since"], Value::Null);
-        assert_eq!(claim(&d, "ext-1")["job"]["id"], id);
-        crate::test_answers::ok(
-            Call::new(
-                "internal import report",
-                json!({
-                    "id": id, "by": "ext-1",
-                    "report": {"kind": kind, "position": "0:0",
-                        "counts": {"listed": 3, "captured": 1, "unchanged": 2, "failed": 0}},
-                }),
-            )
-            .answer(&d.daemon),
-        );
+        let claimed = claim(&d, "ext-1");
+        assert_eq!(claimed["job"]["id"], id);
+        for report in ["verified", kind] {
+            crate::test_answers::ok(
+                Call::new(
+                    "internal import report",
+                    json!({
+                        "id": id, "by": "ext-1",
+                        "report": {"kind": report, "generation": claimed["claim"]["generation"],
+                            "counts": {"listed": 3, "captured": 1, "unchanged": 2, "failed": 0}},
+                    }),
+                )
+                .answer(&d.daemon),
+            );
+        }
         let done = crate::test_answers::ok(Call::from_request(&next).answer(&d.daemon));
         assert_eq!(done["job"]["id"], id);
         assert_eq!(done["job"]["status"], kind);
         let jobs = d.daemon.reads.reader().unwrap().import_jobs().unwrap();
         assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].events.len(), 3);
+        assert_eq!(jobs[0].events.len(), 4);
     }
 }
 

@@ -6,6 +6,8 @@
 use crate::commands::Command;
 use crate::config::{EnvSnapshot, Overrides};
 use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::PathBuf;
 
 /// An option every invocation accepts, whatever its words.
 #[derive(Debug, Clone, Copy)]
@@ -51,7 +53,7 @@ pub(crate) const GLOBAL_OPTIONS: [GlobalOption; 13] = [
     GlobalOption {
         name: "request",
         value: Some("JSON"),
-        help: "The operation's complete typed argument object",
+        help: "At the root, a full request (- for stdin, --read-only for finite rows, optionally --socket PATH). After a command, its argument object",
         owner: Owner::Line,
     },
     GlobalOption {
@@ -185,19 +187,25 @@ fn push_word(words: &mut Vec<String>, problem: &mut Option<String>, argument: &O
 pub(crate) struct Invocation {
     /// The deployment options it names.
     pub overrides: Overrides,
-    /// Every argument after the program name except the deployment
-    /// options: the words the line and command parsers read.
+    /// The words for the line and command parsers, without deployment or ready options.
     pub words: Vec<String>,
     /// `--json` stands among the words, so a refusal before any parser ran
     /// is printed for a program.
     pub json: bool,
     pub shape: Shape,
-    /// Why the arguments cannot run: a word that is not UTF-8, or a
-    /// deployment option without a valid value. Completion ignores it.
+    /// Unreadable words or invalid startup or ready options. Completion ignores this.
     pub problem: Option<String>,
 }
 
+/// A root request carries no options for the operation outside its envelope.
+pub(crate) struct Ready {
+    pub payload: String,
+    pub read_only: bool,
+    pub socket: Option<PathBuf>,
+}
+
 pub(crate) enum Shape {
+    Ready(Ready),
     /// A shell asking for completions (`COMPLETE` is set).
     Completion(Completion),
     /// Chrome starting the native-messaging host with an extension origin.
@@ -209,7 +217,7 @@ pub(crate) enum Shape {
     /// A table command, `None` for words that name no row (`--version`,
     /// a group such as `dev`).
     Command(Option<&'static Command>),
-    /// A line: a selection and its verbs, or nothing.
+    /// A selection and its verbs, or nothing.
     Line,
 }
 
@@ -217,6 +225,7 @@ impl std::fmt::Debug for Shape {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Completion(completion) => f.debug_tuple("Completion").field(completion).finish(),
+            Self::Ready(_) => f.write_str("Ready"),
             Self::NativeHost => f.write_str("NativeHost"),
             Self::Hook => f.write_str("Hook"),
             Self::Help => f.write_str("Help"),
@@ -270,6 +279,9 @@ pub(crate) fn scan(arguments: &[OsString], environment: &EnvSnapshot) -> Invocat
     let mut overrides = Overrides::default();
     let mut words = Vec::new();
     let mut json = false;
+    let mut payload = None;
+    let mut socket = None;
+    let mut read_only = false;
     let mut problem = None;
     // The first words that are neither options nor their values: the
     // command they name.
@@ -277,6 +289,25 @@ pub(crate) fn scan(arguments: &[OsString], environment: &EnvSnapshot) -> Invocat
     let mut leading_ended = false;
     let mut rest = arguments.iter().skip(1);
     while let Some(argument) = rest.next() {
+        // A command can have its own --socket (the hosted harness, for
+        // example). Only a root socket selects the target of a ready read.
+        let root = leading.is_empty() && !leading_ended;
+        if root && (argument == "--socket" || argument.as_bytes().starts_with(b"--socket=")) {
+            let path = argument
+                .as_bytes()
+                .strip_prefix(b"--socket=")
+                .map(OsStr::from_bytes)
+                .or_else(|| rest.next().map(OsString::as_os_str));
+            match path {
+                Some(path) if !path.is_empty() && socket.is_none() => {
+                    socket = Some(PathBuf::from(path))
+                }
+                _ => {
+                    problem.get_or_insert_with(|| "--socket needs one path".into());
+                }
+            }
+            continue;
+        }
         let Some(word) = argument.to_str() else {
             push_word(&mut words, &mut problem, argument);
             continue;
@@ -298,6 +329,23 @@ pub(crate) fn scan(arguments: &[OsString], environment: &EnvSnapshot) -> Invocat
             },
             None => ("", None),
         };
+        if root && name == "request" {
+            let value = assigned.or_else(|| rest.next().and_then(|arg| arg.to_str()));
+            match value {
+                Some(value) if payload.is_none() => payload = Some(value.to_owned()),
+                _ => {
+                    problem.get_or_insert_with(|| "--request needs one UTF-8 payload".into());
+                }
+            }
+            continue;
+        }
+        if root && name == "read-only" {
+            if read_only || assigned.is_some() {
+                problem.get_or_insert_with(|| "--read-only is a single flag".into());
+            }
+            read_only = true;
+            continue;
+        }
         match global(name) {
             Some(GlobalOption {
                 owner: Owner::Deployment(deployment),
@@ -335,6 +383,22 @@ pub(crate) fn scan(arguments: &[OsString], environment: &EnvSnapshot) -> Invocat
     }
     let shape = match completion {
         Some(completion) => Shape::Completion(completion),
+        None if payload.is_some() || read_only || socket.is_some() => {
+            if payload.is_none() || !(words.is_empty() || words == ["--json"]) {
+                problem.get_or_insert_with(|| {
+                    "use --request JSON|- with only --json, --read-only and deployment options"
+                        .into()
+                });
+            }
+            if socket.is_some() && !read_only {
+                problem.get_or_insert_with(|| "--socket requires --read-only".into());
+            }
+            Shape::Ready(Ready {
+                payload: payload.unwrap_or_default(),
+                read_only,
+                socket,
+            })
+        }
         None => shape(&words, &leading),
     };
     Invocation {

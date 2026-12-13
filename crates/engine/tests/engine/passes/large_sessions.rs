@@ -44,34 +44,23 @@ fn a_session_past_the_parameter_limit_exports_whole() {
     assert_eq!(w.texts("small"), ["kept"]);
 }
 
-/// A long session two files state, parsed into a fresh index in many parts
-/// under a workers' share of two parts beside many short chains, is
-/// composed whole once for each batch the writer commits, and no batch
-/// ends because a part waits for room: the writer is told nothing more is
-/// coming only once the pool is idle (docs/architecture.md, When a batch
-/// commits). Summary writes that later folds read still end batches.
-///
-/// Each part of the copy waits for the part before it to commit, which a
-/// batch nobody waits for does after the writer's idle wait: the test takes
-/// about that wait per part whatever the machine, and each whole
-/// composition reads the whole session. So the session is a few dozen small
-/// parts of a short file, not a hundred parts of most of a megabyte.
+/// Give the parsers room for two parts. The ready queue can drain
+/// repeatedly as hundreds of short chains finish alongside the two
+/// copies. Only the final drain can ask for a commit. Identical source
+/// claims need no whole-session composition.
 #[test]
-fn a_long_session_in_many_parts_is_composed_whole_once_per_batch() {
+fn refilling_parse_workers_keeps_a_multipart_session_in_the_open_batch() {
     const CHUNK: u64 = 2 << 10;
     const MESSAGES: usize = 100;
     const SHORT: usize = 400;
     let w = ClaudeHome::new();
+    let expected: Vec<_> = (0..MESSAGES)
+        .map(|i| format!("quokka prompt {i} {}", "x".repeat(600)))
+        .collect();
     let mut lines = String::new();
-    for i in 0..MESSAGES {
-        lines += &user(
-            &format!("u{i}"),
-            "copied",
-            &format!("quokka prompt {i} {}", "x".repeat(600)),
-        );
+    for (i, text) in expected.iter().enumerate() {
+        lines += &user(&format!("u{i}"), "copied", text);
     }
-    // The second file states every message the first does: each part of
-    // whichever is parsed second names the session for whole composition.
     w.append("first.jsonl", &lines);
     w.append("copy.jsonl", &lines);
     // Short chains parsed beside them end often, and each end is a step of
@@ -98,18 +87,14 @@ fn a_long_session_in_many_parts_is_composed_whole_once_per_batch() {
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     let after = polylogue_store::writer::record();
     let composed = after.sessions_composed_whole - before.sessions_composed_whole;
-    let batches = after.batches - before.batches;
     // Batches ended because nothing more was coming (`Ended::NothingComing`).
     let idle_ends = after.batches_ended[3] - before.batches_ended[3];
     let parts = lines.len() as u64 / CHUNK;
     assert!(parts >= 24, "{parts} parts of each file");
-    assert!(
-        composed <= batches,
-        "the session was composed whole {composed} times in {batches} batches"
-    );
+    assert_eq!(composed, 0);
     assert!(
         idle_ends <= 1,
         "{idle_ends} batches ended as if nothing more were coming, over {parts} parts of each file"
     );
-    assert_eq!(w.texts("copied").len(), MESSAGES);
+    assert_eq!(w.texts("copied"), expected);
 }

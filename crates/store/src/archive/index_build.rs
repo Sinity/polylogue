@@ -4,7 +4,7 @@
 //! Catch-up fills it newest first through the ordinary writer.
 //!
 //! The files and what they mean are [`crate::index::file`]'s. This module
-//! keeps, per archive and process, the index state as the archive's holder
+//! keeps the index state as the archive's holder
 //! found or made it; a process that does not hold the archive derives it
 //! from disk on each use.
 
@@ -17,12 +17,11 @@ use rusqlite::{Connection, OpenFlags};
 use std::fs::{self, File, TryLockError};
 use std::os::unix::fs::{MetadataExt as _, symlink};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
-/// The index state of one archive in this process, shared by every
-/// [`Archive`] value for the same root.
+/// Index state held by one archive owner and its handle clones.
+#[derive(Default)]
 pub(crate) struct State {
-    root: PathBuf,
     inner: Mutex<IndexFilesState>,
 }
 
@@ -50,9 +49,40 @@ pub(super) struct PreparedIndex {
     identity: (u64, u64),
 }
 
-fn file_identity(path: &Path) -> Option<(u64, u64)> {
-    let metadata = std::fs::metadata(path).ok()?;
-    Some((metadata.dev(), metadata.ino()))
+fn file_identity(path: &Path) -> Result<Option<(u64, u64)>> {
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(Some((metadata.dev(), metadata.ino()))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Once selected, even a directory sync failure leaves routing on the new
+/// generation. Only a moved archive goes back to catch-up.
+#[derive(Debug)]
+pub enum Selection {
+    Moved,
+    Selected(Result<()>),
+}
+
+/// A checked, synced candidate. Keep its files pinned until selection and
+/// bind the result to the writer that settled this generation.
+pub struct ReadyIndex {
+    files: Arc<IndexFiles>,
+    checked: IndexState,
+    selection: Option<PathBuf>,
+    replayed: Position,
+}
+
+impl ReadyIndex {
+    /// The input and authored history this candidate settled.
+    pub fn position(&self) -> Position {
+        self.replayed
+    }
+}
+
+pub(crate) fn same_cut(left: Position, right: Position) -> bool {
+    (left.inputs, left.authored) == (right.inputs, right.authored)
 }
 
 /// One physical index catalog and the directory containing its side files.
@@ -69,9 +99,8 @@ impl IndexFiles {
     /// Makes the built index, its text entries and content durable before
     /// changing the selector. A SQLite checkpoint may be copying a WAL into
     /// its database, so sync both files and let SQLite order that copy.
-    pub(crate) fn sync(&self) -> Result<()> {
-        let index = super::open_read_connection(&self.path)?;
-        let search = crate::search::files::paths(&index)?
+    fn sync(&self, index: &Connection) -> Result<()> {
+        let search = crate::search::files::paths(index)?
             .ok_or_else(|| StoreError::internal("the replacement has no full-text files"))?;
         for path in std::iter::once(&self.path).chain(search.iter()) {
             sync_if_present(&file::with_suffix(path, "-wal"))?;
@@ -99,40 +128,24 @@ fn sync_if_present(path: &Path) -> Result<()> {
     }
 }
 
-pub(crate) fn state(root: &Path) -> Arc<State> {
-    static ARCHIVES: OnceLock<Mutex<std::collections::HashMap<PathBuf, Weak<State>>>> =
-        OnceLock::new();
-    let key = crate::read::scope::root_key(root);
-    let mut archives = ARCHIVES.get_or_init(Default::default).locked();
-    archives.retain(|_, state| state.strong_count() > 0);
-    if let Some(state) = archives.get(&key).and_then(Weak::upgrade) {
-        return state;
-    }
-    let state = Arc::new(State {
-        root: root.to_path_buf(),
-        inner: Mutex::default(),
-    });
-    archives.insert(key, Arc::downgrade(&state));
-    state
-}
-
 impl State {
-    fn files(&self) -> Result<IndexState> {
+    fn files(&self, paths: &crate::paths::HomePaths) -> Result<IndexState> {
         let known = self.inner.locked().files.clone();
         match known {
             Some(files) => Ok(files),
-            None => IndexState::read_paths(&crate::paths::HomePaths::of(&self.root)),
+            None => IndexState::read_paths(paths),
         }
     }
 
-    fn opened(&self, files: IndexState, index: Connection) {
-        let identity = index.path().and_then(|path| file_identity(Path::new(path)));
+    fn opened(&self, files: IndexState, index: Connection) -> Result<()> {
+        let identity = file_identity(Path::new(index.path().expect("a catalog on disk")))?;
         let mut state = self.inner.locked();
         state.files = Some(files);
         state.prepared_index = identity.map(|identity| PreparedIndex {
             connection: index,
             identity,
         });
+        Ok(())
     }
 
     pub(super) fn take_prepared_index(&self) -> Option<PreparedIndex> {
@@ -170,15 +183,11 @@ impl Archive {
         let directory = path
             .parent()
             .ok_or_else(|| StoreError::internal("the index file has no directory"))?;
-        let pin = if directory == root {
-            admission
-        } else {
-            let pin = File::open(directory)?;
-            pin.lock_shared()?;
-            pin
-        };
+        let pin = File::open(directory)?;
+        pin.lock_shared()?;
+        drop(admission);
         let identity = (metadata.dev(), metadata.ino());
-        let mut state = self.index_build.inner.locked();
+        let mut state = self.state.index.inner.locked();
         if let Some(held) = state.held_files.get(&identity).and_then(Weak::upgrade) {
             return Ok(held);
         }
@@ -197,6 +206,10 @@ impl Archive {
 
     /// Makes a second index to read and write without selecting it.
     pub(crate) fn prepare_replacement(&self) -> Result<Arc<IndexFiles>> {
+        // Cancellation may resume collection before the creating thread
+        // has handed its directory over to the normal generation pin.
+        let admission = File::open(self.paths.index_dir())?;
+        admission.lock_shared()?;
         let archive = super::metadata::read(&self.paths)?
             .ok_or_else(|| StoreError::internal("the archive has no metadata"))?;
         let directory = create_empty(self, &IndexStart::NoIndex, &archive.archive_id, |_| {})?;
@@ -211,34 +224,79 @@ impl Archive {
         Ok(files)
     }
 
-    /// Installs a replacement only if the archive still matches the replayed
-    /// position. The callback switches writer routing before new reads start.
-    pub(crate) fn publish_replacement(
+    /// Check history and make the files durable outside the publication
+    /// lock. The archive can move during this work.
+    pub(crate) fn prepare_selection(
         &self,
-        files: &IndexFiles,
-        position: Position,
-        on_selected: impl FnOnce(),
-    ) -> Result<bool> {
-        let archive = super::metadata::read(&self.paths)?
-            .ok_or_else(|| StoreError::internal("the archive has no metadata"))?
-            .archive_id;
-        let selection = prepare_selector(&self.paths, &files.path)?;
-        let published = select(self, &selection, false, Some(position), || {
-            {
-                let mut state = self.index_build.inner.locked();
-                state.files = Some(IndexState {
-                    installed: InstalledIndex::Current { archive, position },
-                });
-                state.prepared_index = None;
-            }
-            on_selected();
-        });
-        if matches!(published, Ok(true)) {
-            // Rename made the selection visible. A failed directory sync
-            // cannot put the old writer back in service in this process.
-            finish_selection(&self.paths)?;
+        files: Arc<IndexFiles>,
+        replayed: Position,
+    ) -> Result<Option<ReadyIndex>> {
+        let index = super::open_read(&files.path)?;
+        let checked = IndexState::check(&self.paths, Some(&index))?;
+        let InstalledIndex::Current { position, .. } = &checked.installed else {
+            return Err(StoreError::invalid(
+                "the candidate has unverified archive history",
+            ));
+        };
+        if !same_cut(*position, replayed) || crate::writer::taking_in(&index)?.is_some() {
+            return Ok(None);
         }
-        published
+        crate::search::files::verify_identity(&index)?;
+        files.sync(&index)?;
+        let already_selected = file_identity(&self.index_db())? == Some(files.identity);
+        let selection = if already_selected {
+            None
+        } else {
+            Some(prepare_selector(&self.paths, &files.path)?)
+        };
+        Ok(Some(ReadyIndex {
+            files,
+            checked,
+            selection,
+            replayed,
+        }))
+    }
+
+    /// Switch routing before new reads start. A candidate from another
+    /// generation cannot authorize a switch, even at an identical cut.
+    pub(crate) fn select_ready(
+        &self,
+        files: &Arc<IndexFiles>,
+        ready: ReadyIndex,
+        parent: Option<&crate::writer::ParentLifetime>,
+        on_selected: impl FnOnce(),
+    ) -> Result<Selection> {
+        if !Arc::ptr_eq(files, &ready.files) {
+            return Err(StoreError::invalid(
+                "another index was prepared for selection",
+            ));
+        }
+        let ReadyIndex {
+            checked,
+            selection,
+            replayed,
+            ..
+        } = ready;
+        let selected = select(
+            self,
+            selection.as_deref(),
+            false,
+            Some(replayed),
+            parent,
+            || {
+                {
+                    let mut state = self.state.index.inner.locked();
+                    state.files = Some(checked);
+                    state.prepared_index = None;
+                }
+                on_selected();
+            },
+        )?;
+        Ok(if selected {
+            Selection::Selected(finish_selection(&self.paths))
+        } else {
+            Selection::Moved
+        })
     }
 
     /// The index file: `index/index.db`.
@@ -253,7 +311,7 @@ impl Archive {
         files: &IndexFiles,
         cache_mib: i64,
     ) -> Result<Connection> {
-        if let Some(prepared) = self.index_build.prepared_index_for(files.identity) {
+        if let Some(prepared) = self.state.index.prepared_index_for(files.identity) {
             super::writer_settings(&prepared.connection, cache_mib)?;
             return Ok(prepared.connection);
         }
@@ -271,8 +329,8 @@ impl Archive {
     /// An internal read connection with TEMP writes available to hydration.
     /// Its facade owns application-write refusal.
     pub(crate) fn open_index_connection(&self, path: &Path) -> Result<Connection> {
-        if self.index_build.holds() {
-            return super::open_read_connection(path);
+        if self.state.index.holds() {
+            return super::open_read_connection(path, Arc::clone(&self.state.prices));
         }
         // A separate process's install cannot be excluded with the local
         // state: wait while the holder replaces the file.
@@ -288,14 +346,17 @@ impl Archive {
             std::thread::sleep(std::time::Duration::from_millis(5));
             Ok(())
         })?;
-        let conn = super::open_read_connection(path)?;
+        let conn = super::open_read_connection(path, Arc::clone(&self.state.prices))?;
+        if let Some(why) = IndexState::check(&self.paths, Some(&conn))?.reason() {
+            return Err(StoreError::IndexBuilding(why));
+        }
         crate::search::files::verify_identity(&conn)?;
         Ok(conn)
     }
 
     /// The index file readers open, or why there is none to read.
     pub(crate) fn served_index(&self) -> Result<PathBuf> {
-        let files = self.index_build.files()?;
+        let files = self.state.index.files(&self.paths)?;
         if files.serves() {
             return Ok(self.index_db());
         }
@@ -306,7 +367,7 @@ impl Archive {
 
     /// The installed index and what it means.
     pub fn index_state(&self) -> Result<IndexState> {
-        self.index_build.files()
+        self.state.index.files(&self.paths)
     }
 
     /// What `status` shows of the index. The position the index was opened
@@ -350,34 +411,25 @@ pub(super) fn open_prepared(
             "the prepared index must be a generation directory in index/",
         ));
     }
-    let archive_id = super::metadata::read(paths)?
-        .ok_or_else(|| StoreError::internal("the archive was opened without archive.json"))?
-        .archive_id;
-    let position = file::archive_position(paths)?;
-    let InstalledIndex::Current {
-        position: index_position,
-        ..
-    } = file::installed(&path, Some((&archive_id, position)))?
-    else {
-        return Err(StoreError::invalid(
-            "the prepared index does not match this archive",
-        ));
-    };
     let files = archive.index_files_at(&path)?;
     {
-        let index = super::open_read_connection(&path)?;
-        super::commit_identity::verify(&index, paths, index_position)?;
+        let index = super::open_read_connection(&path, Arc::clone(&archive.state.prices))?;
+        if !IndexState::check(paths, Some(&index))?.serves() {
+            return Err(StoreError::invalid(
+                "the prepared index does not match this archive",
+            ));
+        }
         if !crate::schema::groups::prepared(&index)? || crate::writer::taking_in(&index)?.is_some()
         {
             return Err(StoreError::invalid(
                 "the prepared index does not match this release",
             ));
         }
-        crate::search::files::attach(&index)?;
         crate::search::files::verify_identity(&index)?;
     }
-    if file_identity(&paths.index_db()) != Some(files.identity) {
-        let index = super::open_runtime_writer(&path, super::cache::SETUP)?;
+    let index = super::open_runtime_writer(&path, super::cache::SETUP)?;
+    super::index_instance::open(&index, Some(&archive.state.scope))?;
+    if file_identity(&paths.index_db())? != Some(files.identity) {
         let tx = index.unchecked_transaction()?;
         super::index_instance::rotate(&tx)?;
         tx.commit()?;
@@ -390,18 +442,17 @@ pub(super) fn open_prepared(
 /// an empty one is installed for catch-up.
 pub(crate) fn prepare(archive: &Archive, mut step: impl FnMut(&'static str)) -> Result<()> {
     step("reading the archive position");
-    drop(archive.index_build.take_prepared_index());
+    drop(archive.state.index.take_prepared_index());
     let paths = &archive.paths;
     std::fs::create_dir_all(paths.index_dir())?;
     let id = crate::archive::metadata::read(paths)?
         .ok_or_else(|| StoreError::internal("the archive was opened without archive.json"))?
         .archive_id;
-    let position = file::archive_position(paths)?;
     let file::Inspected {
         files,
         connection: inspected,
         search_files_invalid,
-    } = IndexState::inspect(paths, &id, position, &mut step)?;
+    } = IndexState::inspect(paths, &id, &mut step)?;
     let start = match &files.installed {
         InstalledIndex::Current { .. } => {
             if search_files_invalid {
@@ -425,8 +476,8 @@ pub(crate) fn prepare(archive: &Archive, mut step: impl FnMut(&'static str)) -> 
                 Ok(_) => {
                     crate::fault::check("index.after_creation", "")?;
                     step("checking the index read generation");
-                    crate::archive::index_instance::open(&index, Some(&archive.read_scope))?;
-                    archive.index_build.opened(files, index);
+                    crate::archive::index_instance::open(&index, Some(&archive.state.scope))?;
+                    archive.state.index.opened(files, index)?;
                     return Ok(());
                 }
                 Err(error) => match IndexStart::of(&error) {
@@ -446,14 +497,14 @@ pub(crate) fn prepare(archive: &Archive, mut step: impl FnMut(&'static str)) -> 
     };
     let index = install_empty(archive, &start, &id, &mut step)?;
     crate::fault::check("index.after_creation", "")?;
-    crate::archive::index_instance::open(&index, Some(&archive.read_scope))?;
+    crate::archive::index_instance::open(&index, Some(&archive.state.scope))?;
     let files = IndexState {
         installed: InstalledIndex::Current {
             archive: id,
             position: Default::default(),
         },
     };
-    archive.index_build.opened(files, index);
+    archive.state.index.opened(files, index)?;
     Ok(())
 }
 
@@ -497,7 +548,7 @@ fn install_empty(
     step("installing the empty index");
     // The archive is unchanged when only its index schema changes.
     let reset_scope = !matches!(start, IndexStart::TablesChanged);
-    select(archive, &selection, reset_scope, None, || {})?;
+    select(archive, Some(&selection), reset_scope, None, None, || {})?;
     // On a sync failure the selector still names this directory.
     let _ = generation.keep();
     finish_selection(paths)?;
@@ -529,9 +580,10 @@ fn prepare_selector(paths: &crate::paths::HomePaths, candidate: &Path) -> Result
 /// the candidate, it keeps the old selection and the caller keeps replaying.
 fn select(
     archive: &Archive,
-    selection: &Path,
+    selection: Option<&Path>,
     reset_scope: bool,
     replayed: Option<Position>,
+    parent: Option<&crate::writer::ParentLifetime>,
     on_selected: impl FnOnce(),
 ) -> Result<bool> {
     let paths = &archive.paths;
@@ -539,19 +591,25 @@ fn select(
         "index.install.before_rename",
         &paths.home().to_string_lossy(),
     )?;
+    let sources = replayed.map(|_| file::archive_sources(paths)).transpose()?;
     let _publication = crate::write_lock::hold(paths)?;
-    if let Some(position) = replayed {
-        let current = file::archive_position(paths)?;
-        if !current.index_covers(&position) || !position.index_covers(&current) {
-            return Ok(false);
-        }
+    if let (Some(position), Some(sources)) = (replayed, sources)
+        && !same_cut(file::position(&sources)?, position)
+    {
+        return Ok(false);
+    }
+    archive.stop().check()?;
+    if let Some(parent) = parent {
+        parent.check()?;
     }
     if reset_scope {
-        archive.read_scope.begin_reset()?;
+        archive.state.scope.begin_reset()?;
     }
-    let published = fs::rename(selection, paths.index_db());
+    let published = selection
+        .map(|link| fs::rename(link, paths.index_db()))
+        .transpose();
     if reset_scope {
-        archive.read_scope.finish_reset();
+        archive.state.scope.finish_reset();
     }
     published?;
     on_selected();
@@ -615,26 +673,9 @@ pub(crate) fn sweep(archive: &Archive) -> Result<bool> {
             }
         }
     }
-    if selected_directory.parent() == Some(root.as_path())
-        && selected_directory.file_name().is_some_and(generation_name)
-    {
-        for suffix in [crate::content::CONTENT_SUFFIX, "-journal", "-wal", "-shm"] {
-            file::remove(&file::with_suffix(&paths.index_db(), suffix))?;
-        }
-        let search = root.join("search");
-        if search.is_dir() {
-            fs::remove_dir_all(search)?;
-        }
-    }
-    // Earlier binaries staged an empty index by this name.
-    file::remove_database(&root.join("catch-up.db"))?;
-    if selected_directory == root {
+    let selected_files = File::open(selected_directory)?;
+    if can_collect(&selected_files)? {
         crate::search::files::sweep(&selected)?;
-    } else {
-        let selected_files = File::open(selected_directory)?;
-        if can_collect(&selected_files)? {
-            crate::search::files::sweep(&selected)?;
-        }
     }
     Ok(all_released)
 }

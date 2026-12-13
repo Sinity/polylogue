@@ -186,8 +186,7 @@ fn socket_answer_to(env: &crate::Fixture, line: &Value) -> Value {
     serde_json::to_value(super::socket_answer(socket)).unwrap()
 }
 
-/// The daemon serves a request of its own socket protocol, and one of a
-/// client that ignores fields it does not know; it refuses another
+/// The daemon serves its own socket protocol. It refuses another
 /// protocol before decoding the request, naming both revisions, and a
 /// request naming none as an older client's (interfaces.md, the socket
 /// protocol). No sentence asks anyone to restart the daemon.
@@ -235,14 +234,17 @@ fn the_daemon_refuses_a_client_of_another_protocol_by_its_identity() {
             ),
         )
     );
-    for protocol in [super::protocol(&env), "ignores_unknown_fields"] {
-        let served = socket_answer_to(&env, &status(Some(protocol)));
-        assert_eq!(
-            served["value"]["archive"],
-            env.archive().to_str().unwrap(),
-            "{served}"
-        );
-    }
+    let (reason, _) = refusal(&socket_answer_to(
+        &env,
+        &status(Some("ignores_unknown_fields")),
+    ));
+    assert_eq!(reason["name"], "other_build");
+    let served = socket_answer_to(&env, &status(Some(super::protocol(&env))));
+    assert_eq!(
+        served["value"]["archive"],
+        env.archive().to_str().unwrap(),
+        "{served}"
+    );
 }
 
 /// A daemon built before protocol identities decodes requests refusing

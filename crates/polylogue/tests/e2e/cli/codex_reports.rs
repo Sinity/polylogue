@@ -95,7 +95,8 @@ fn codex_counts_usage_and_keeps_recorded_text() {
         selected["blocks"][0]["text"],
         "synthetic-private-tail -----END PRIVATE KEY----- publicneedle"
     );
-    let pool = polylogue_store::ReadPool::open(&polylogue_store::Archive::at(&archive)).unwrap();
+    let pool = polylogue_store::ReadPool::observe(&polylogue_store::paths::HomePaths::of(&archive))
+        .unwrap();
     let reader = pool.reader().unwrap();
     let raw = reader
         .messages(&polylogue_model::SessionId::parse(&id).unwrap(), false)

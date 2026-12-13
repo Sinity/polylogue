@@ -3,11 +3,8 @@ use super::*;
 use polylogue_store::selection::SelectionRow;
 
 pub(crate) enum Rows<'a> {
-    Selection(&'a PreparedSelection<'a>),
-    SavedQuery(
-        &'a PreparedSelection<'a>,
-        &'a crate::saved_query::SavedQuery,
-    ),
+    Selection(&'a ReadSelection<'a>),
+    SavedQuery(&'a ReadSelection<'a>, &'a crate::saved_query::SavedQuery),
     Object(&'a ReadRecord, ReadRecordKind),
 }
 
@@ -59,12 +56,13 @@ pub(crate) fn visit_rows(
                 ));
             }
             if !rendering.page {
-                emit(record, at, None)?;
+                emit(Emission::Record(record, None))?;
                 return Ok(());
             }
             let selected = |_: &Source| Ok(false);
             let empty_facts = LayoutFacts::default();
             let layout = layout_facts::Layout {
+                attachments: None,
                 options: rendering.options,
                 facts: rendering.object_facts.unwrap_or(&empty_facts),
                 selected: &selected,
@@ -113,8 +111,8 @@ pub(crate) fn visit_rows(
         .map_or(u64::from(prefix_start), |place| place.selection.row);
     if backwards {
         let mut current = None;
-        reader.visit_selection::<Error>(
-            selection,
+        selection.visit(
+            reader,
             start.row.as_ref().map_or(
                 polylogue_store::read::VisitFrom::First,
                 polylogue_store::read::VisitFrom::At,
@@ -139,8 +137,8 @@ pub(crate) fn visit_rows(
             return Ok(());
         }
         let mut full = false;
-        reader.visit_selection::<Error>(
-            selection,
+        selection.visit(
+            reader,
             polylogue_store::read::VisitFrom::Before(&row_position),
             rendering.near,
             |row| {
@@ -163,8 +161,8 @@ pub(crate) fn visit_rows(
             visit_history(reader, history, rendering, None, row, true, emit)?;
         }
     } else {
-        reader.visit_selection::<Error>(
-            selection,
+        selection.visit(
+            reader,
             start.row.as_ref().map_or(
                 polylogue_store::read::VisitFrom::First,
                 polylogue_store::read::VisitFrom::At,
@@ -230,14 +228,9 @@ fn visit_history(
             "the saved-query history position changed",
         ));
     }
-    let selected = |_: &Source| Ok(false);
-    let facts = LayoutFacts::default();
     let mut index = first;
     loop {
         reader.check()?;
-        let record = ReadRecord::Presentation {
-            parts: vec![ReadPart::Item(history.item(index, seed)?)],
-        };
         let at = SelectionLocator {
             row,
             record: ReadRecordLocator {
@@ -245,21 +238,7 @@ fn visit_history(
                 ordinal: index as u64,
             },
         };
-        let keep = if rendering.page {
-            let layout = layout_facts::Layout {
-                options: rendering.options,
-                facts: &facts,
-                selected: &selected,
-                ready_attachment: rendering.ready_attachment,
-                per_item_source: false,
-                backwards,
-                page_start: from.filter(|_| index == first).map(|place| place.item),
-            };
-            output::emit_record(reader, &record, at, &layout, emit)?
-        } else {
-            emit(&record, at, None)?
-        };
-        if !keep {
+        if !emit(Emission::Item(at, 0, history.item(index, seed)?))? {
             return Ok(false);
         }
         if backwards {
@@ -286,7 +265,7 @@ fn missing_row(target: &str) -> Error {
 
 struct Walk<'a, 'pool, 'read, 'emit> {
     reader: &'a Reader<'pool>,
-    selection: &'a PreparedSelection<'read>,
+    selection: &'a ReadSelection<'read>,
     rendering: &'a Rendering<'a>,
     footer: &'a mut ReadFooter,
     emit: &'a mut EmitRecord<'emit>,
@@ -312,11 +291,15 @@ impl Walk<'_, '_, '_, '_> {
             if place.is_some_and(|place| place.selection != at) {
                 return Err(Error::stale_cursor("a result row on this page changed"));
             }
-            return (self.emit)(&presentation(self.selection, &row.values), at, Some(0));
+            return (self.emit)(Emission::Item(
+                at,
+                0,
+                presentation(self.selection, &row.values),
+            ));
         };
         let options = self.rendering.options;
         let mixed = self.selection.direct_target().is_none();
-        let clock = &self.selection.cursor_context().clock;
+        let clock = self.selection.clock();
         if options.view == View::Live
             && let ReadTarget::Session(id) = &target
             && self.reader.session_commit(id)?.is_none()
@@ -338,18 +321,16 @@ impl Walk<'_, '_, '_, '_> {
                 clock.now.as_millisecond(),
                 clock.day.zone(),
             )?;
-            return (self.emit)(
-                &ReadRecord::Presentation {
-                    parts: vec![ReadPart::Item(ReadItem {
-                        source: Source::record(target.to_string()),
-                        kind: ItemKind::Card {
-                            card: Box::new(card),
-                        },
-                    })],
-                },
+            return (self.emit)(Emission::Item(
                 at,
-                Some(0),
-            );
+                0,
+                ReadItem {
+                    source: Source::record(target.to_string()),
+                    kind: ItemKind::Card {
+                        card: Box::new(card),
+                    },
+                },
+            ));
         }
         if self.rendering.page
             && let ReadTarget::Document(id) = &target
@@ -357,6 +338,7 @@ impl Walk<'_, '_, '_, '_> {
             let selected = |_: &Source| Ok(false);
             let facts = LayoutFacts::default();
             let layout = layout_facts::Layout {
+                attachments: None,
                 options,
                 facts: &facts,
                 selected: &selected,
@@ -380,7 +362,7 @@ impl Walk<'_, '_, '_, '_> {
                         "the document omitted on this page changed",
                     ));
                 }
-                return (self.emit)(&record, at, Some(0));
+                return output::emit_record(self.reader, &record, at, &layout, self.emit);
             }
             return documents::visit(self.reader, id, ordinal, place, &layout, self.emit);
         }
@@ -431,7 +413,7 @@ impl Walk<'_, '_, '_, '_> {
                 )?;
             }
             polylogue_store::read::limit::ReadLimit::set_stage("read layout");
-            let Some(record) = output::project(record, options, &facts, mixed, footer)? else {
+            let Some(mut record) = output::project(record, options, &facts, mixed, footer)? else {
                 if place.is_some_and(|place| place.selection.record == position) {
                     return Err(Error::stale_cursor(
                         "the record this page continues from is no longer shown",
@@ -454,7 +436,13 @@ impl Walk<'_, '_, '_, '_> {
                     source,
                 )
             };
+            let attachments = if rendering.page {
+                None
+            } else {
+                output::attachments(reader, &mut record)?
+            };
             let layout = layout_facts::Layout {
+                attachments: attachments.as_ref(),
                 options,
                 facts: &facts,
                 selected: &selected,
@@ -493,17 +481,15 @@ impl Walk<'_, '_, '_, '_> {
     }
 }
 
-fn presentation(selection: &PreparedSelection<'_>, values: &serde_json::Value) -> ReadRecord {
-    ReadRecord::Presentation {
-        parts: vec![ReadPart::Item(ReadItem {
-            source: Source::record(format!("query:{}", selection.query_id())),
-            kind: ItemKind::Card {
-                card: Box::new(Card::Fields {
-                    title: "Query result".into(),
-                    figures: figures(values),
-                }),
-            },
-        })],
+fn presentation(selection: &ReadSelection<'_>, values: &serde_json::Value) -> ReadItem {
+    ReadItem {
+        source: Source::record(format!("query:{}", selection.query_id())),
+        kind: ItemKind::Card {
+            card: Box::new(Card::Fields {
+                title: "Query result".into(),
+                figures: figures(values),
+            }),
+        },
     }
 }
 

@@ -186,8 +186,8 @@ The archive files, each written by exactly one writer
 
 | File | Holds | Writer |
 |---|---|---|
-| `segments/NNNNNNNN.seg` | the bytes of every input revision, as content-addressed blobs in seekable zstd frames; a new segment starts after about 4 GiB | the segment writer |
-| `inputs.db` | the capture record: segments and blobs, inputs, revisions, chains, extents, observations, container members, machines | the segment writer (blob rows) and the capture writer |
+| `segments/NNNNNNNN.seg` | the bytes of every input revision, as content-addressed blobs in seekable zstd frames; a new segment starts after about 4 GiB | the inputs writer |
+| `inputs.db` | the capture record: segments and blobs, inputs, revisions, chains, extents, observations, container members, machines | the inputs writer |
 | `authored.db` | everything people and agents wrote: requests, annotations and their links, alternates, saved results, deliveries, notices, chat actions and import jobs | the authored writer |
 | `queries.db` | query objects, their dependencies, and every query run | the query writer |
 | `vectors.db` | paid embedding vectors, the texts a provider refused and the requests sent to paid providers | the vector writer |
@@ -206,9 +206,11 @@ identity, so a release that changes one group recomputes that group alone
 ([index groups](#the-indexs-table-groups)). The full-text files beside it are
 named by the index and replaced with it.
 
-The index stores each message, event and block once. A thing one chain
-states is one row. Further statements of the same thing are stored beside
-it, and only where they exist.
+The index retains the statements each parse made about a message or event,
+including their source positions. The selection names the winning statement
+and any other statements supplying individual fields. Physical placement
+is independent of the selected body. Replacing a parse removes its claims
+and recomputes the affected selections ([composition](#composition)).
 
 The segment container, blob hashing and member access are the common
 [`hashed-blobs`](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/hashed-blobs/README.md)
@@ -220,19 +222,16 @@ bytes Sinex has not acknowledged yet ([primary mode](primary-mode.md#local-state
 
 Writes reach disk in one order:
 
-1. Bytes are stored: appended to the current segment and synced once per
-   capture commit. A capture commit takes every group of stores waiting, and
-   keeps taking groups as they arrive while the index writer has not yet
-   taken in the groups stored before them, up to 64 MiB of new bytes; a live
-   file's group closes it and is stored next on its own.
-2. The bytes' `blob` rows, with how far the segment is committed, and the
-   capture rows that cite them (extents, revisions, chains and observations)
-   commit in one `inputs.db` transaction of the capture writer, before any of
-   those stores returns or their parsed rows go to the index writer.
-   If the capture rows are refused, the byte store commits the synced blobs
-   on their own before the refusal returns.
-   Authored records commit in `authored.db` transactions, query objects and
-   runs in `queries.db` transactions, each on its own writer.
+1. The inputs writer takes a bounded group of queued submissions. It stops
+   taking more when the queue is empty, the group reaches 64 MiB or a live
+   submission joins it. It appends the new bodies and syncs the segments
+   before committing any references to those bytes.
+2. One `inputs.db` transaction records the synced blobs, the committed
+   segment lengths and the accepted sources. A savepoint protects each
+   source unit. Refusing a unit leaves its synced blobs in the catalog and
+   rolls back all of that unit's source rows. A successful receipt identifies
+   the committed original independently of any serving index.
+   Authored facts and query definitions commit on their respective writers.
 3. `index.db` commits a parse's rows, read from bytes `inputs.db` already
    names, together with the state of the chain they were read from, the
    session rows they change, and the `inputs.db` commit number the index has
@@ -388,6 +387,23 @@ store's module documentation, not of this page.
   transaction; a chain that grows commits record by record, each record whole
   and together with the length it advances. A session is never shown half
   through one parse and half through its replacement.
+- **Appends and replacements follow the same dependencies.** A replacement
+  compares messages and events against the chain's own saved statements
+  and withdraws keys missing after its last part. A changed claim reaches
+  its own key and the facts it added or removed. A newly resolvable parent
+  can affect a message shown in another session, even when the claim that
+  names the parent supplies the displayed content. A changed ancestry edge
+  can also decide between competing parents in the same session. Sharing
+  a session alone does not require composing it again. Ordered summaries
+  resume from before the earliest affected row.
+  A change to wider facts such as session aliases can require composing
+  whole sessions and restarting their summaries. Each replacement owns
+  a unit inside the batch and its reply waits for the outer commit.
+- **Capture diagnostics follow their chain evidence.** Each chain keeps
+  its own counts, including skipped records and zero counts. In the same
+  transaction, its changes adjust the positive totals for unread fields,
+  unreadable records and field faults. Status reads the ranked totals
+  from its index snapshot.
 
 ### Parsers
 
@@ -418,42 +434,37 @@ store's module documentation, not of this page.
 
 ### Composition
 
-- **A session's rows are a function of the parses that state it**, by the
-  composition rules of
-  [sessions.md](sessions.md#one-conversation-through-several-routes): which
-  session an ID names, which parse supplies each field group of a message,
-  where each message is placed.
-- **Session rows are computed, never adjusted.** When a parse is added,
-  extended, replaced or removed, the rows of the sessions it states are
-  computed again from the parses then present, in the same transaction.
-  Nothing is corrected by the difference a step made, so there is no case in
-  which the rows depend on the order of the steps.
-- **An append is composed by itself; every other change composes its
-  sessions whole.** A step that appends to the end of a chain composes the
-  messages and events it states, each with what is computed from it (the
-  events that follow a message, the pairing of its calls), and its sessions
-  are summarized again from the earliest place the step reached. Every
-  other change composes every message, event and link of the sessions it
-  names from the statements present, and starts their summaries again from
-  the first row: a parse replaced by one that states anything else, also by
-  one that fails; a file rewritten or saved back to earlier contents; a
-  second chain stating a message or an event another chain states; a
-  statement withdrawn; a copy's name gaining or losing the session that
-  records it; a chain stating a session after messages of it, or as another
-  kind than before. (A chain's first statement of a session it has stated
-  no message of composes nothing: only the marks of repeated messages are
-  computed again.) A parse replaced by one that states the same (a
-  parser version that reads the chain as the version before it did) changes
-  nothing: each message and event is compared by what the chain's last
-  statement of it says, wherever its content is stored (a chain that restates
-  whole conversations states a message many times on its way there), and the
-  rows the replacement removes and writes again by a digest of what they held.
-- **A session is composed whole once for a batch.** The units of one writer
-  batch (each a group of parsed chains) only name the sessions to compose
-  whole; a unit composes what its own statements changed, and the named
-  sessions are composed once before the batch commits and their summaries
-  folded once after it, however many of a session's chains the batch
-  replaced.
+- **Composition is a deterministic function of the retained statements at
+  an accepted cut.** [Session composition](sessions.md#one-conversation-through-several-routes)
+  defines identity, ownership, field provenance, order and missingness.
+  A fresh build and an incremental update at the same cut give the same
+  results, including original byte ranges and cross-session links.
+- **Follow the affected dependencies.** Additions, removals, changed claims,
+  and changed interpretation rules can each change a result. Use the
+  stable keys they affect and follow their dependencies, including alias
+  and parent lookups and consumers in other sessions. Reuse a result when
+  its inputs and rules still agree. A scope that cannot be proved smaller
+  can be recomposed as a whole. The current writer has both a changed-row
+  path and a whole-session fallback.
+- **Give all execution strategies the same composition rules.** The
+  model selects message placement, field provenance and the winning
+  document, event or link statement from supplied claims. The store
+  supplies retained claims and supporting facts from the accepted cut
+  and publishes the result. A transactional update can reconcile
+  changed keys, defer shared work to
+  the end of a bounded batch, or consume results prepared in parallel.
+  An empty generation can build through bounded ordered runs and resolve
+  shared keys before publication. The work commits its results and the
+  parse positions they describe together. Preparation against an earlier
+  cut must be validated against the changed keys or advanced to the
+  accepted cut before it can serve. Temporary construction state is
+  disposable and uses the ordinary catch-up and publication authority.
+- **A contribution keeps its recorded identity whichever row stores it.**
+  Sharing storage between a primary statement and the composed output is
+  a layout choice. Compare layouts on working set, access locality and
+  the cost of retaining and replacing competing statements. Both the
+  original contribution and the composed value must remain independently
+  readable with exact provenance.
 - **What a chain can state is declared once**
   (`crates/store/src/writer/statements.rs`): each table of chain rows with
   what its rows are and the columns that name its input, its chain and the
@@ -466,26 +477,30 @@ store's module documentation, not of this page.
   whatever order they arrived: with every message composed from its
   statements, the same inputs give the same index, row for row
   ([testing](testing.md#properties)).
-- **Composition writes the session rows and nothing else.** What follows
-  from them (search membership, the trigram index on tool calls) is kept by
-  the index schema as they change ([search](search.md#index-maintenance));
-  session summaries are computed by their own worker.
-- **Session-grain values have one mechanism.** A value of one session that
-  is not a column of one of its rows (its counts, spans, values, live facts,
-  active path, links, the place of each transcript entry among the others) is
-  a session summary: declared, versioned, computed from the session's rows
-  beside the writer, and never kept by adding and subtracting what a change
-  contributed. The commit that composes a session marks it pending with the
-  earliest place its change reached; a session summary that depends on the
-  rows in order is an ordered summary, resumed from the state stored before
-  that place ([measures](measures.md#session-summaries)).
+- **A session and its transcript commit together.** Once the writer has
+  composed the transaction's rows it resolves duplicates and active paths,
+  including any paths through changed messages in other sessions. It writes
+  the affected [lines](transcripts.md#transcript-lines), counts and cursor
+  versions before commit. A reader can page through that snapshot while
+  delayed figures are pending. The schema maintains search membership and
+  the tool-call trigram index ([search](search.md#index-maintenance)).
+- **Session summaries use declared dependencies.** Each has one versioned
+  definition over the session's rows. An exact aggregate can update from
+  the removed and added contributions when its saved state supports both
+  operations, including unknowns and ties, and the result commits at the
+  same position as the change. An ordered summary or a value that needs
+  other facts is invalidated from the earliest affected dependency.
+  Until it settles, reads disclose that it is pending. The current summary
+  worker resumes ordered folds from before that point
+  ([measures](measures.md#session-summaries)).
 
 ### One path
 
-An index is brought to its archive one way, catch-up: pending chains are
-parsed from stored bytes into it, by the same code whether a file just grew,
-the daemon started on an archive it has not read, a release raised a parser
-version, or the index is being built again. There is no second builder.
+Catch-up owns how an index reaches the archive. A file that grew, a new
+archive, a release upgrade and a new generation all use the same pending
+chain rules, source interpretation and publication contract. Catch-up may
+use different physical strategies for a small change and a large
+population. All publish through the same archive cut and reader fence.
 
 - **Pending is computed, never recorded.** A chain is pending when its
   state in the index differs from what the archive says of it
@@ -564,12 +579,14 @@ version, or the index is being built again. There is no second builder.
   files are still being stored, and files are stored while a long session is
   parsed. A chain is parsed from whatever length is stored of it, so a file
   that keeps changing is parsed while it changes. Nothing of this blocks the
-  loop that watches files and answers requests. Capture waits for parsing
-  in one case: while a new index that was already finished once is being
-  selected, capture starts nothing (below).
-- **An import is a capture.** It answers once its bytes are committed and
-  it has waited, within its own deadline, for the serving index to parse
-  them.
+  loop that watches files and answers requests. Capture continues while a
+  replacement index catches up and settles.
+- **An import is a capture.** File preparation runs outside the service loop.
+  The inputs writer returns the receipt for each original. The caller can
+  then wait up to two seconds within its deadline to observe those exact
+  members in the serving index. The reply distinguishes accepted originals
+  from what is already readable. The ordinary scheduler follows any remaining
+  work.
 - **Exports do not hold up other sources.** An export is stored like any file,
   then parsed on one worker, its conversations delivered newest first where
   the scan gives their times, each delivery committed like any other batch.
@@ -582,22 +599,19 @@ version, or the index is being built again. There is no second builder.
   served from what is already committed. Replies say what they are missing
   until it is done ([query](query.md#replies)). `rebuild-index` on a running
   daemon is a second catch-up, on a new index beside the serving one, with
-  its own writer and the same workers; the new index serves once it holds
-  every archive commit, and nothing parsed for one index can reach the other.
-  While it is built, the serving index parses what the archive commits and
-  leaves the chains its own walk found to the new index, which will hold
-  them. The new index comes to serve although the archive keeps committing:
-  once it has been finished and the archive had moved meanwhile, or a
-  capture was under way that may commit through the writer it took,
-  capture starts nothing until it serves, which takes the time to parse
-  what was committed since. The build belongs to the request that asked for it: when
-  that request is cancelled or its deadline passes, the build is given up
-  and its files are removed. A chain whose parse fails for a cause other
-  than its bytes does not keep the new index from serving: it stays pending
-  there and is tried again, as in any index. `status` shows it as failing
-  in the index being built. The new index then serves without that chain's
-  sessions, which the index it replaces may have shown, until the parse
-  succeeds.
+  its own writer and the same workers. Each parse belongs to one generation.
+  Prepared startup and online replacement share one publication rule.
+  Once the candidate covers the input and authored commits, it stops
+  dispatching parses for that generation, finishes derived work, verifies
+  archive history and search identity, then syncs its files. These steps run
+  outside the publication lock. Under that lock it checks both commit
+  positions again. If either advanced, the candidate resumes catch-up.
+  Otherwise the selector changes and new reads use the new generation.
+  Existing readers finish on the files they pinned. A queued capture
+  neither blocks selection nor loses its place when the generation changes.
+  Cancellation or expiry before selection abandons the online build.
+  Retryable parse failures remain visible in status and follow the selected
+  generation until those chains succeed.
 - **A part read from an earlier state changes nothing.** The writer commits
   a part only where the chain's state ends ([Parses](#parses)). A part
   refused for that is not a failure and is not reported: the chain is still
@@ -631,9 +645,12 @@ which it advances. Bytes stored without parsed rows change nothing in the
 index: whether their chain is pending is judged from its state and the
 archive's facts.
 
-One connection writes the index's parse group: the index writer's. Session summaries
-and full-text entries are computed beside it. See [search publication](search.md#index-maintenance)
-for the lock that coordinates full-text commits with reader startup.
+The index writer owns changes visible in the parse group. Independent
+decode, composition and ordering can run before publication when they use
+an exact cut. The publication fence checks the cut and chooses what serves.
+Session summaries and full-text entries are computed beside it.
+[Search publication](search.md#index-maintenance) describes how full-text
+commits and reader startup share the fence.
 
 **Memory is bounded by streaming.** Memory does not grow with the number of
 chains, sessions or texts: the largest single record, text or message is the
@@ -652,8 +669,26 @@ takes: a batch. Each group of parsed rows, each summary write and each
 settled search entry is a unit inside it, undone alone when it fails, so one
 refused input costs only itself. The first parse can roll back its whole
 empty transaction. Later units use savepoints to preserve earlier writes.
-This is the one write path: a single live
-append is a batch of one group, a catch-up is batches of many.
+A single live append can be a batch of one group. Catch-up and construction
+of a private replacement use the same bounded batches.
+
+Each unit writes its statements, checks overlapping sparse views and
+withdraws missing claims inside its savepoint. A sparse view must agree
+with the other statements of its version even after their blocks form a
+complete message. Every message or event statement has one row with the
+names, coordinates and content its chain supplied. The writer can display
+an uncontested message immediately. It can also replace or withdraw a
+statement while a projection still names it inside the transaction. Later
+units read the current statements directly. They need no record of previous
+withdrawals.
+
+Only successful units contribute changed names and the earliest affected
+positions to the batch. Before commit the writer resolves the final aliases,
+combines direct changes with dependent keys and whole sessions, and composes
+each affected message once from the standing statements. It settles each
+affected session once and marks summaries pending in that transaction.
+The batch retains keys and positions while the ordinary index tables hold
+the statements. No work crosses the commit on behalf of a later batch.
 
 **What a reader sees.** Nothing of the open batch until it commits, then all
 of it at once. A reader never sees part of a group, and never rows without
@@ -665,11 +700,13 @@ holds: a live capture, a write a caller waits on, a flush, a read that waits
 for the index to follow the archive or for a session's summary, a stop. As
 soon as the writer has taken everything that was waiting, when a sender
 waits for the commit before sending more (an export hands over a delivery
-after the one before it committed, a database capture its next batch), or
+after the one before it committed, a database capture its next batch, a
+parser its next part after releasing the names it kept between parts), or
 when a group brought no rows and is answered once the index has followed the
-archive commit that stored it. Otherwise, during catch-up, when the parse
-pool has nothing more in flight, when no group has come for 250 ms, or when
-the batch covers 200,000 rows, 512 MB of input, 20 seconds, or the rows that
+archive commit that stored it. Otherwise, during catch-up, when the last parse
+for this index returns and dispatch has no more ready work, when no group
+has come for 250 ms, or when the batch covers 200,000 rows, 512 MB of
+input, 20 seconds, or the rows that
 at the previous batch's pages per row write 256 MiB of log. A commit writes
 every page the batch changed, so without that last bound a batch's log is as
 large as the writer's page cache (a quarter of the memory budget), and its
@@ -743,9 +780,8 @@ open path does only that work:
 | Group | Holds | Depends on |
 |---|---|---|
 | `base` | the index's meta, the key of each input, earlier runs' stage rates | — |
-| `parse` | each chain's state and what its parse states, texts and content groups, field shapes, and the sessions, messages, blocks, tool calls, events, documents and links composed from the parses | `base` |
-| `summary` | session summaries, transcript lines | `parse` |
-| `active_path` | the messages outside a session that its active path walked through | `parse` |
+| `parse` | each chain's state and what its parse states, texts and content groups, field shapes, and the sessions, messages, blocks, tool calls, events, documents and links composed from the parses, including duplicate marks, active paths and their cross-session dependencies, transcript lines and cursor state | `base` |
+| `summary` | delayed session summaries and fold checkpoints | `parse` |
 | `live` | live intervals and processes | `parse` |
 | `search` | search membership, the tool-call trigram index, alternate text, and the full-text files | `parse` |
 | `capture_facts` | inputs' activity order, side files and the sessions they belong to, repositories, import members | `base` |
@@ -756,10 +792,24 @@ What a change costs:
 |---|---|---|
 | a parser fix (one origin's parser version) | that origin's chains are parsed again, newest first | the earlier parses serve until each chain's new parse replaces it |
 | a session summary rule | that summary is computed again for every session, newest first | sessions show without that value until computed; replies say so |
-| a group's tables or what its rows mean (its SQL or its rule version) | the group and the groups that depend on it are emptied and recomputed, newest first; a stored group is never converted in place | the other groups serve; replies name what is missing |
+| a group's tables or what its rows mean (its SQL or its rule version) | the group and the groups that depend on it are ordinarily emptied and recomputed, newest first | the other groups serve; replies name what is missing |
 | the `base` or the `parse` group | rebuilding the index: catch-up from empty, in a new index file | sessions appear newest first as their rows commit |
 | a table added to an archive file | added in place at open; stored rows are untouched | down for the restart |
 | anything else in an archive file | not done: archive files only gain tables, indexes and nullable columns | — |
+
+A message statement is keyed by input, chain, stated message and stated
+conversation. Two ChatGPT conversations can name the same node in one
+export and both statements survive. An event statement is keyed by input,
+chain and stated event. The displayed row selects one statement. The
+session, position and names shown can differ from those the source stated.
+The message's selected statement and the sources of fields supplied by
+other statements must all belong to that message when the transaction
+commits. Reassigning the display leaves the original evidence in place.
+
+On an explicit reread the old parser's
+version remains attached to the visible rows until their replacement
+commits. A parser change can also change which conversation owns a shared
+node even when the underlying statements compare equal.
 
 Every group but `base` and `capture_facts` depends on `parse`, so a changed
 `parse` group would leave only rows computed again from inputs.db, at the
@@ -767,9 +817,8 @@ price of dropping most of the index: SQLite frees a dropped table's pages one
 by one, minutes for an index of a few GB. A new index file costs nothing and
 fills the same way. A group recompute runs at idle priority after live
 inputs. A stop during it leaves the group partly filled, and the next start
-continues it. The session
-rows are in the `parse` group because each holds what a chain states of it:
-they are made again by parsing the chains again, and from nothing else. An
+continues it. The `parse` group owns the chain statements and their
+projections together. Both are reconstructed from stored originals. An
 emptied `search` group starts with a new, empty set of full-text files; its
 entries name text rows, and the rows of an emptied `parse` group are
 numbered again from the start.
@@ -790,16 +839,28 @@ cache state. Two different starting points matter.
   where it overlaps other work.
 
 Stop both clocks when the expected messages are visible, search covers the
-population and session summaries have settled. Identify any failures or
-exclusions. Make recent sessions readable within the first minutes,
+population and session summaries have settled. Ten-minute evaluations are
+obsolete as full-convergence targets. An early cutoff records the elapsed
+time and work observed at that boundary. Identify any failures or exclusions.
+Make recent sessions readable within the first minutes,
 measure foreground latency and verify that new arrivals remain
 safe and catch up. Report the live tail separately from the frozen population.
+
+The former ten-minute full-convergence target and its pass/fail evaluations
+are obsolete. Keep earlier measured durations with their original workloads
+and timing boundaries.
 
 Compare matched representative inputs before a costly full run. Report
 absolute times and coverage for each sample. A sample or a rate projection
 cannot establish a full-population time. Use throughput, including the
 40 MB/s fresh-file benchmark, to diagnose stages. Release decisions use the
 end-to-end measurements above alongside correctness, custody and latency.
+
+For parser changes that invalidate a substantial population, compare ordinary
+replacement from a complete predecessor index against fresh construction
+over the same originals. Check stable rows, source ranges, search and
+summaries. Report the measured costs of composing, committing and copying
+the log separately, with the population and limits of the comparison.
 
 The [benchmarks](testing.md#benchmarks) exercise both paths. Report CPU
 seconds per logical input GB, physical reads and writes per input byte on
@@ -844,6 +905,15 @@ daemon refuses to start; paths are absolute.
 A query resolves to a closed `Plan`, which the store executes. All SQL lives in
 the `store` crate; no other crate opens SQLite. Clients of the daemon receive typed
 replies, never connections or SQL.
+
+An archive location names the files and the native lock. Opening the archive
+under that lock gives the owner shared read-scope and index-publication state.
+Every serving pool uses a clone of that owner, so a scope reset invalidates
+its prepared reads across pools, including reads on a pinned older generation.
+A local operator observation opens the installed index under the normal disk
+publication fences with its own leases. It cannot supply a serving scope
+or write vectors. Releasing the native archive lock cancels the owner's
+remaining reads.
 
 Every connection names an archive table by its file: `inputs.observation`,
 `authored.annotation`, `queries.query_run`, `vectors.vector`. The archive files

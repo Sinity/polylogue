@@ -136,6 +136,18 @@ pub(crate) fn validate_run(run: &QueryRun) -> Result<()> {
     }
     match &run.binding {
         RunBinding::Original { execution } => validate_execution(run, execution),
+        RunBinding::FixedRead { population } => {
+            if run.query_id.is_some() || population.references.is_empty() {
+                return Err(StoreError::internal(
+                    "a fixed read requires a population and no query",
+                ));
+            }
+            for reference in &population.references {
+                polylogue_model::read::ReadTarget::try_from(reference.clone())
+                    .map_err(|error| StoreError::internal(error.to_string()))?;
+            }
+            Ok(())
+        }
         RunBinding::OriginalObject { execution } => {
             if run.query_id.is_some() {
                 return Err(crate::StoreError::internal("an object read has no query"));
@@ -178,25 +190,25 @@ fn validate_execution(run: &QueryRun, execution: &ExecutionBinding) -> Result<()
 }
 
 pub(crate) fn equivalent(left: &QueryObject, right: &QueryObject) -> bool {
-    // Alias labels and source spans do not create a second query.
+    // Spans and display aliases may differ. The typed closure and source
+    // declarations are evidence beyond the top-level normal form.
     left.id == right.id
         && left.normal_form == right.normal_form
         && left.parameters == right.parameters
-}
-
-pub(crate) fn known_object(conn: &Connection, object: &QueryObject) -> Result<bool> {
-    let bytes: Option<Vec<u8>> = conn.scalar_optional(
-        "SELECT definition FROM queries.query WHERE hash=?1",
-        [object.id.to_string()],
-    )?;
-    let Some(bytes) = bytes else {
-        return Ok(false);
-    };
-    let existing: QueryObject = crate::encoding::unpack_json(&bytes)?;
-    if !equivalent(&existing, object) {
-        return Err(StoreError::Conflict(format!("query:{}", object.id)));
-    }
-    Ok(true)
+        && left.source_outputs == right.source_outputs
+        && left.edges == right.edges
+        && left.dependencies == right.dependencies
+        && left.definitions.len() == right.definitions.len()
+        && left
+            .definitions
+            .iter()
+            .zip(&right.definitions)
+            .all(|(a, b)| {
+                a.query_id == b.query_id
+                    && a.normal_form == b.normal_form
+                    && a.parameters == b.parameters
+                    && a.source_outputs == b.source_outputs
+            })
 }
 
 /// The outcome stored for a run.
@@ -229,21 +241,33 @@ pub(crate) fn first_run(conn: &Connection, query_id: &str) -> Result<Option<Stri
 }
 
 /// Stores a query and its dependencies in the caller's queries.db transaction.
+/// Return a different winning body so the authored writer can check its own view.
 pub(crate) fn apply_object(
     conn: &Connection,
     object: &QueryObject,
     commit_number: i64,
-) -> Result<()> {
+) -> Result<Option<QueryObject>> {
     validate_integrity(object)?;
     if commit_number <= 0 {
         return Err(StoreError::internal(
             "query commit position must be positive",
         ));
     }
-    if known_object(conn, object)? {
-        return Ok(());
-    }
     let id = object.id.to_string();
+    if let Some(bytes) = conn
+        .scalar_optional::<Vec<u8>>("SELECT definition FROM queries.query WHERE hash=?1", [&id])?
+    {
+        let existing: QueryObject = crate::encoding::unpack_json(&bytes)?;
+        if existing == *object {
+            return Ok(None);
+        }
+        if !equivalent(&existing, object) {
+            return Err(StoreError::Conflict(format!("query:{id}")));
+        }
+        validate_object(&existing)?;
+        validate_result_bindings(conn, &existing)?;
+        return Ok(Some(existing));
+    }
     conn.execute(
         "INSERT INTO queries.query(hash,normal_form,definition,commit_number) VALUES (?1,?2,?3,?4)",
         params![
@@ -266,7 +290,7 @@ pub(crate) fn apply_object(
             params![id, depends_on, kind, pack(edge)?],
         )?;
     }
-    Ok(())
+    Ok(None)
 }
 
 struct StoredExecution {
@@ -430,6 +454,89 @@ pub(crate) fn query_object_on(conn: &Connection, key: &str) -> Result<Option<Que
 }
 
 impl Reader<'_> {
+    /// Visit the names that were supplied, without executing the question
+    /// again or decoding its request envelope, dependencies and presentation.
+    pub(crate) fn visit_recent_names(
+        &self,
+        since: i64,
+        mut visit: impl FnMut(i64, &polylogue_model::Reference) -> Result<()>,
+    ) -> Result<()> {
+        use polylogue_model::query_objects::{FixedReadPopulation, QueryExecutionOptions};
+        use serde::Deserialize;
+
+        // Project the begin record. A query's syntax is shared across runs,
+        // but each accepted population belongs to just one execution.
+        #[derive(Deserialize)]
+        struct Begin<'a> {
+            query_id: Option<QueryId>,
+            #[serde(borrow)]
+            binding: Binding<'a>,
+        }
+        #[derive(Deserialize)]
+        struct Binding<'a> {
+            population: Option<FixedReadPopulation>,
+            #[serde(borrow)]
+            execution: Option<Execution<'a>>,
+        }
+        #[derive(Deserialize)]
+        struct Execution<'a> {
+            query_options: QueryExecutionOptions,
+            #[serde(borrow)]
+            replay: Replay<'a>,
+        }
+        #[derive(Deserialize)]
+        struct Replay<'a> {
+            #[serde(borrow)]
+            bound_ast: &'a serde_json::value::RawValue,
+        }
+
+        // Check the cutoff in the covering index before fetching a body.
+        // Object reads address the stored request or run, not its contents.
+        let mut runs = self.conn()?.prepare(
+            "SELECT recent.started_at, r.begin_record
+             FROM queries.query_run recent INDEXED BY query_run_query
+             CROSS JOIN queries.query_run r ON r.id=recent.id
+             WHERE recent.started_at >= ?1 AND r.query_reference IS NULL
+             ORDER BY recent.query DESC, recent.started_at DESC",
+        )?;
+        let mut rows = runs.query([since])?;
+        let mut previous = None;
+        while let Some(row) = rows.next()? {
+            self.check()?;
+            let at = row.get(0)?;
+            let packed = row.get_ref(1)?.as_blob().map_err(StoreError::stored_data)?;
+            let bytes = crate::encoding::unpack_bytes(packed)?;
+            let begin: Begin<'_> = serde_json::from_slice(&bytes)?;
+            let references = match (
+                begin.query_id,
+                begin.binding.population,
+                begin.binding.execution,
+            ) {
+                (None, Some(population), None) => population.references,
+                (Some(query_id), None, Some(execution)) => {
+                    if let Some(references) = execution.query_options.references {
+                        references
+                    } else {
+                        if previous == Some(query_id) {
+                            continue;
+                        }
+                        previous = Some(query_id);
+                        let query = crate::encoding::read_json(
+                            execution.replay.bound_ast.get().as_bytes(),
+                        )?;
+                        polylogue_query::plan::named_references(query)
+                    }
+                }
+                _ => return Err(StoreError::stored_data("invalid query run binding")),
+            };
+            for reference in &references {
+                self.check()?;
+                visit(at, reference)?;
+            }
+        }
+        self.check()
+    }
+
     pub fn query_object(&self, key: &str) -> Result<Option<QueryObject>> {
         let found = query_object_on(self.conn()?, key)?;
         self.check()?;
@@ -440,6 +547,31 @@ impl Reader<'_> {
         let found = lookup_run(self.conn()?, id)?;
         self.check()?;
         Ok(found)
+    }
+
+    /// Retrieve a fixed population for the principal who accepted it.
+    /// Returning references here does not grant access to their records.
+    pub fn fixed_read_population(
+        &self,
+        id: &polylogue_model::RunId,
+        machine: &str,
+        authorship: &polylogue_model::authorship::Authorship,
+    ) -> Result<polylogue_model::query_objects::FixedReadPopulation> {
+        let unavailable = || StoreError::NotFound(format!("fixed read {id}"));
+        let run = self
+            .query_run(id)?
+            .filter(|run| run.machine == machine && &run.authorship == authorship)
+            .ok_or_else(unavailable)?;
+        if &run.id != id {
+            return Err(StoreError::stored_data(
+                "fixed read beginning names another run",
+            ));
+        }
+        validate_run(&run)?;
+        match run.binding {
+            RunBinding::FixedRead { population } => Ok(population),
+            _ => Err(unavailable()),
+        }
     }
 
     /// The ID of a query's first run, if it has run.
@@ -460,4 +592,4 @@ impl Reader<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

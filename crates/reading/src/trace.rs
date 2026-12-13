@@ -25,15 +25,7 @@ fn prepare(
         text: request.target.clone(),
         problem: error.to_string(),
     })?;
-    let supported = match &item {
-        Reference::Message(_) | Reference::Block { .. } | Reference::ToolCall(..) => true,
-        Reference::Span { container, .. } => matches!(
-            container.as_ref(),
-            Reference::Message(_) | Reference::Block { .. } | Reference::ToolCall(..)
-        ),
-        _ => false,
-    };
-    if !supported {
+    if !item.is_message_item() {
         return Err(Error::invalid_query(format!(
             "trace reads a message, block, tool call, text span or file line, not {item}"
         )));
@@ -79,7 +71,10 @@ fn trace_header(
         .selection
         .direct_target()
         .ok_or_else(|| Error::internal("trace has no concrete message selection"))?;
-    if !reader.selection_contains(compiled.selection, &target.reference(), near)? {
+    if !compiled
+        .selection
+        .contains(reader, &target.reference(), near)?
+    {
         return Err(Error::not_found(&request.target));
     }
     header.target = request.target.clone();
@@ -102,7 +97,8 @@ pub(super) fn page(
         services,
         operation,
         &reading,
-        |compiled, snapshot, header, near| {
+        |compiled, mut snapshot, header, near| {
+            snapshot.selector.clone_from(&request.target);
             let header = trace_header(reader, request, compiled, header, near)?;
             let page = rows_page(
                 reader,
@@ -113,9 +109,6 @@ pub(super) fn page(
                 &rows::Rows::Object(&record, ReadRecordKind::Presentation),
                 snapshot,
                 header,
-                ReadFraming::Query {
-                    query_id: compiled.selection.query_id(),
-                },
                 digest,
                 None,
                 None,
@@ -144,7 +137,8 @@ pub(super) fn stream(
         services,
         operation,
         &reading,
-        |compiled, snapshot, header, near| {
+        |compiled, mut snapshot, header, near| {
+            snapshot.selector.clone_from(&request.target);
             let header = trace_header(reader, request, compiled, header, near)?;
             rows_stream(
                 reader,

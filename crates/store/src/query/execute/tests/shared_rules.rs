@@ -37,6 +37,10 @@ fn an_idle_live_root_is_running_in_every_live_read() {
     let candidates = r.running_candidates(now).unwrap();
     assert_eq!(candidates.at(now)[0].state, live::LiveState::Idle);
     assert_eq!(candidates.roots()[0].session, "test:idle");
+    let peers = r.live_under(&["/a".into()], None, now).unwrap();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].state, live::LiveState::Idle);
+    assert_eq!(peers[0].session.session.id.to_string(), "test:idle");
     assert_eq!(candidates.edited_files(now)[0].files, ["src/main.rs"]);
     assert!(candidates.untils(now).is_empty());
     assert_eq!(
@@ -202,7 +206,6 @@ fn path_under_agrees_in_every_read() {
     }
     let pool = crate::ReadPool::open(&w.archive).unwrap();
     let r = pool.reader().unwrap();
-    let index = crate::SessionsByDirectory::new(r.scope_changes(None).unwrap());
     for (directory, expected) in [
         ("/", vec![0, 1, 2, 3, 4]),
         ("/a/b", vec![1, 2, 3]),
@@ -232,8 +235,9 @@ fn path_under_agrees_in_every_read() {
                 .collect::<Vec<_>>(),
             wanted
         );
-        let mut scoped: Vec<_> = index
-            .sessions_under(&[directory.into()], None)
+        let mut scoped: Vec<_> = r
+            .sessions_under(&[directory.into()], None, None)
+            .unwrap()
             .iter()
             .map(|s| s.session.id.to_string())
             .collect();
@@ -258,21 +262,29 @@ fn path_under_agrees_in_every_read() {
         ["root", "nested", "nested", "nested", "root"]
             .map(|root| serde_json::json!({"repo_root":root}))
     );
-    let facets = crate::measure::facets::query(
-        "SELECT pk AS _pk FROM session",
-        "SELECT pk AS _pk FROM session",
-        "repositories",
-    )
-    .unwrap();
+    use crate::measure::{Access, Grain, Page, Paging};
+    let mut opts = options();
+    opts.fields.clear();
+    let program = crate::query::compile("sessions | measure facets:repositories", &opts).unwrap();
+    let page = Page::default();
     let counts: Vec<(String, i64)> = r
-        .conn()
+        .with_measure(
+            &program,
+            Grain::Sessions,
+            Access::Page(Paging::Facets),
+            page,
+            |scope| Paging::Facets.project(&r, scope, page, "repositories"),
+        )
         .unwrap()
-        .prepare(&facets)
-        .unwrap()
-        .query_map([], |row| Ok((row.get(1)?, row.get(2)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
+        .rows
+        .into_iter()
+        .map(|row| {
+            (
+                row["value"].as_str().unwrap().to_owned(),
+                row["selected_count"].as_i64().unwrap(),
+            )
+        })
+        .collect();
     assert_eq!(counts, [("nested".into(), 3), ("root".into(), 2)]);
 }
 

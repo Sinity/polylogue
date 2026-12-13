@@ -11,6 +11,7 @@ pub fn default_read_deadline() -> Duration {
     Duration::from_millis(DEFAULT_READ_DEADLINE_MS)
 }
 
+#[cfg(test)]
 pub fn deadline(duration: Duration) -> i64 {
     jiff::Timestamp::now()
         .as_millisecond()
@@ -37,11 +38,23 @@ pub fn stopped_read<T>(
     text: Option<&str>,
     limit: &ReadLimit,
 ) -> Answer<T> {
+    let (failure, notes) = describe_stop(crate::protocol::store_failure(error), stage, text, limit);
+    let mut answer = Answer::error(failure);
+    answer.envelope.notes = notes;
+    answer
+}
+
+/// A failed step needs the same guidance without replacing the line's receipts.
+pub(crate) fn describe_stop(
+    mut failure: command_surface::Failure,
+    stage: &str,
+    text: Option<&str>,
+    limit: &ReadLimit,
+) -> (command_surface::Failure, Vec<String>) {
     let context = stage == "context";
     let stage = limit
         .stage()
         .map_or_else(|| stage.to_owned(), str::to_owned);
-    let mut failure = crate::protocol::store_failure(error);
     let query = (!context && matches!(stage.as_str(), "page" | "similarity"))
         .then(|| text.and_then(narrower))
         .flatten();
@@ -65,14 +78,7 @@ pub fn stopped_read<T>(
             .into_iter()
             .map(|(stage, spent)| format!("{stage} took {:.1} ms", spent.as_secs_f64() * 1000.0)),
     );
-    command_surface::Answer {
-        outcome: command_surface::Outcome::Error(failure),
-        envelope: command_surface::Envelope {
-            notes,
-            next: vec![],
-            ..Default::default()
-        },
-    }
+    (failure, notes)
 }
 
 /// The costliest statements a read record lists, and how much of each
@@ -100,11 +106,12 @@ pub(crate) fn read_record(
         |_| blake3::hash(request_id.as_bytes()).to_hex()[..16].to_owned(),
         |uuid| uuid.to_string(),
     );
+    // Each static stage occurs once, even across many pages. A short
+    // stage must not disappear when another one takes longer.
     let mut stages = limit.stage_timings();
     stages.sort_by_key(|(_, elapsed)| std::cmp::Reverse(*elapsed));
     let stages = stages
         .into_iter()
-        .take(8)
         .map(|(name, elapsed)| format!("{name} {:.1} ms", elapsed.as_secs_f64() * 1000.0))
         .collect::<Vec<_>>()
         .join(", ");

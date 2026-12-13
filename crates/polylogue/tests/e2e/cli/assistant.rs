@@ -3,15 +3,66 @@ use serde_json::json;
 use std::process::Stdio;
 
 fn submit(env: &crate::Fixture, frame: &serde_json::Value) -> Output {
+    submit_body(env, &["--json"], &serde_json::to_vec(frame).unwrap())
+}
+
+fn submit_body(env: &crate::Fixture, options: &[&str], body: &[u8]) -> Output {
+    use std::io::Write as _;
+
     let mut child = command(env)
-        .args(["--json", "assistant-event", "--stdin"])
+        .arg("assistant-event")
+        .args(options)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    serde_json::to_writer(child.stdin.take().unwrap(), frame).unwrap();
+    child.stdin.take().unwrap().write_all(body).unwrap();
     child.wait_with_output().unwrap()
+}
+
+#[test]
+fn assistant_event_requires_one_bounded_stdin_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = crate::Fixture::new(
+        &dir.path().join("archive"),
+        &dir.path().join("home"),
+        &dir.path().join("config"),
+    );
+    let frame = r#"{"version":1,"session":"shell-example","turn":"turn-1","attempt":"attempt-1","sequence":0,"event":{"kind":"request","prompt":"Synthetic question","provider":"example","raw_base64":"eA=="}}"#;
+    let argv = cli(&env, &["--json", "assistant-event", "--request", frame]);
+    assert!(!argv.status.success(), "{argv:?}");
+    let error = json(&argv);
+    assert_eq!(error["error"]["code"], "bad_request");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("from standard input"),
+        "{error}"
+    );
+
+    let trailing = format!("{frame}\n{frame}");
+    let claimed_author = frame.replacen('{', r#"{"author":"operator","#, 1);
+    let oversized = vec![b' '; polylogue_sources::assistant::MAX_FRAME + 1];
+    for (body, message) in [
+        (b"".as_slice(), "invalid assistant frame"),
+        (trailing.as_bytes(), "invalid assistant frame"),
+        (claimed_author.as_bytes(), "invalid assistant frame"),
+        (&oversized, "exceeds 512 KiB"),
+    ] {
+        let out = submit_body(&env, &["--json"], body);
+        assert!(!out.status.success(), "{out:?}");
+        let error = json(&out);
+        assert_eq!(error["error"]["code"], "bad_request");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(message),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -108,12 +159,15 @@ fn native_assistant_attempt_receipts_and_transcript_survive_restart() {
 
     let _resumed = start_daemon(&env);
     let replay = accepted(&chunk);
-    assert_eq!(replay["duplicate"], true);
-    for field in [
-        "request", "input", "chain", "position", "hash", "session", "event_id", "start", "end",
-    ] {
-        assert_eq!(replay[field], first_chunk[field], "{field}");
-    }
+    let mut expected_replay = first_chunk.clone();
+    expected_replay["duplicate"] = true.into();
+    assert_eq!(replay, expected_replay);
+    let text = submit_body(&env, &[], &serde_json::to_vec(&chunk).unwrap());
+    assert!(text.status.success(), "{text:?}");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&text.stdout).unwrap(),
+        expected_replay
+    );
     accepted(&terminal);
     let mut retry = request.clone();
     retry["attempt"] = json!("attempt-2");

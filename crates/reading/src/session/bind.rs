@@ -74,6 +74,22 @@ pub(super) fn session_read(request: &ReadRequest) -> Option<&SessionRead> {
     }
 }
 
+/// A historical session context uses a message selector to resume its
+/// layout. Its authenticated session start still names the accepted source.
+pub(super) fn addressed(
+    request: &ReadRequest,
+    scope: &super::Scope,
+    opened: Option<&PageCursor>,
+) -> Reference {
+    if let Some(bound) = opened.and_then(|cursor| cursor.session_read.as_ref())
+        && request.options.view == View::Context
+        && request.options.annotation_at().is_some()
+    {
+        return Reference::Session(bound.session.clone());
+    }
+    crate::addressed_source(scope)
+}
+
 /// Snapshot each physical owner's mark once. Root and continuation content
 /// remains independently unread even when a later part has already been read.
 pub(super) fn bind_seen(
@@ -253,7 +269,6 @@ pub(super) fn seen_marks(
     composed: &ComposedSession,
     request: &ReadRequest,
     kept: &[PageEntry],
-    unfinished: Option<&EntryKey>,
     positions: &polylogue_model::ReadPosition,
 ) -> Result<Vec<polylogue_model::user::SeenMark>, Error> {
     let options = &request.options;
@@ -280,9 +295,6 @@ pub(super) fn seen_marks(
                 &bound.session
             };
             if marked.contains(owner) {
-                continue;
-            }
-            if unfinished.is_some_and(|key| *key == entry.entry.key) {
                 continue;
             }
             let EntryKey::Message { message, block } = &entry.entry.key else {

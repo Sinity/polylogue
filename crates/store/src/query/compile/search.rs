@@ -111,7 +111,7 @@ impl Compiler<'_> {
         search_scope: Option<&SearchScope>,
         keys: impl Fn(&str, Option<&str>, Option<&str>) -> String,
     ) -> TextSearch {
-        let input = format!("?{}", self.params.len() + 1);
+        let input = format!("?{}", self.parameter_count() + 1);
         let mut indexed = self.ctes.clone();
         // Rank through one extra text so the page can prove its score
         // boundary without a second ranked scan.
@@ -189,7 +189,7 @@ impl Compiler<'_> {
                 polylogue_query::search::SnippetIndex::Prose => Index::Prose,
                 polylogue_query::search::SnippetIndex::Output => Index::Output,
             },
-            source: false,
+            rank: units::HitRank::None,
             scope: None,
         };
         let kind = hits.block_kind("b");

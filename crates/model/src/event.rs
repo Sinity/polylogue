@@ -111,17 +111,6 @@ pub struct Link {
     pub evidence: String,
 }
 
-/// One input holds messages from the parent in the child's prefix. This
-/// observation supplies no provider relationship between the sessions.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct PrefixCopy {
-    pub parent: SessionId,
-    pub child: SessionId,
-    /// Explicit members replace inference from this input's message rows.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub explicit_members: bool,
-}
-
 /// Original reading coordinates keep independently observed copy orders separate.
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema,
@@ -132,17 +121,59 @@ pub struct PrefixSource {
     pub parse_version: String,
 }
 
-/// One copied message, independent of any provider relationship.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct PrefixMember {
+crate::stored_names! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum CopyMode {
+        Listed => "listed",
+        FromChain => "from_chain",
+        Restated => "restated",
+    }
+}
+
+/// One reading's observations of the same pair. A restatement records the
+/// conversation that restated the message as `child`; its `parent` is the
+/// owner at the time of projection and supplies no relationship or vote.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct CopyRun<S = Option<PrefixSource>> {
     pub parent: SessionId,
     pub child: SessionId,
-    pub message: MessageId,
-    /// Native parsers leave this absent; admission supplies their own reading.
-    pub source: Option<PrefixSource>,
-    /// Source record coordinate and position within that record. Export
-    /// framing supplies the first coordinate for native parser observations.
-    pub position: [u64; 2],
+    pub mode: CopyMode,
+    pub source: S,
+}
+
+impl<S> CopyRun<S> {
+    pub fn map_source<T>(self, map: impl FnOnce(S) -> T) -> CopyRun<T> {
+        CopyRun {
+            parent: self.parent,
+            child: self.child,
+            mode: self.mode,
+            source: map(self.source),
+        }
+    }
+}
+
+/// Declarations and member observations can arrive in separate parse steps.
+/// For a native observation, the writer supplies the emitting reading.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CopyObservation {
+    Source {
+        run: CopyRun,
+        /// A projected bundle can carry fewer witnesses than this reading.
+        expected_members: Option<u64>,
+    },
+    Member {
+        run: CopyRun,
+        message: MessageId,
+        /// Source record coordinate and position within that record. Export
+        /// framing supplies the first coordinate for native observations.
+        position: [u64; 2],
+        /// Block agreement recorded for a restatement at the source cut.
+        agreeing_blocks: Option<crate::BlobHash>,
+    },
 }
 
 impl Link {

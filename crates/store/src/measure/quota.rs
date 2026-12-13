@@ -641,9 +641,10 @@ pub fn current_cached(
         // recent event to find the quota reports.
         let mut stmt = conn.prepare(&format!(
             "SELECT s.origin, m.at, {} FROM event m INDEXED BY event_kind
+             CROSS JOIN event_parse p ON p.pk=m.statement_pk
              CROSS JOIN session s ON s.pk = m.session_pk
              WHERE m.kind = ?1 AND m.at >= ?2 ORDER BY m.at DESC, m.id DESC",
-            crate::content::sql_for(crate::content::DATA_BYTES_SQL, "m"),
+            crate::content::sql_for(crate::content::DATA_BYTES_SQL, "p"),
         ))?;
         let mut rows = stmt.query(rusqlite::params![
             polylogue_model::reports::QUOTA_REPORT,

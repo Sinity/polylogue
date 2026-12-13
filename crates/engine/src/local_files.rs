@@ -164,14 +164,11 @@ impl ReferenceCapture {
     }
 }
 
-/// One scan's collection: the archive, the serving writer and a reader of
-/// which inputs the archive already holds.
+/// The archive and its inputs writer for one scan.
 pub(crate) struct Collector<'a> {
     capture: &'a ReferenceCapture,
     archive: &'a Archive,
-    writer: polylogue_store::WriterSender,
-    read_memory: u64,
-    reads: Option<ReadPool>,
+    writer: &'a polylogue_store::archive::writer::ArchiveSender,
 }
 
 impl<'a> Collector<'a> {
@@ -179,19 +176,22 @@ impl<'a> Collector<'a> {
         Self {
             capture,
             archive: &context.archive,
-            writer: context.writer(),
-            read_memory: context.read_memory,
-            reads: None,
+            writer: &context.originals,
         }
     }
 
-    /// Whether the archive holds input `id`.
-    fn holds(&mut self, id: &str) -> Result<bool, EngineError> {
-        if self.reads.is_none() {
-            self.reads = Some(self.writer.read_pool(1, self.read_memory)?);
-        }
-        let reads = self.reads.as_ref().expect("opened above");
-        Ok(reads.reader()?.latest_chain(id)?.is_some())
+    fn store(
+        &self,
+        prepared: polylogue_store::staging::PreparedBytes,
+        batch: polylogue_store::Batch,
+    ) -> Result<polylogue_store::staging::StoredInput, EngineError> {
+        let item = polylogue_store::staging::PreparedBatch::new(batch, vec![prepared]);
+        Ok(self
+            .writer
+            .admit_group(vec![item])?
+            .outcome
+            .pop()
+            .ok_or_else(|| EngineError::internal("local file admission returned no input"))??)
     }
 
     /// Reads the records of `source`, which starts at byte `start` of
@@ -282,46 +282,20 @@ impl<'a> Collector<'a> {
     ) -> Result<(), EngineError> {
         manifest.rewind()?;
         let prepared = self.archive.prepare_bytes(&mut manifest)?;
-        let hash = prepared.hash();
-        let id = hash.to_string();
-        if !self.holds(&id)? {
-            let origin =
-                polylogue_sources::origin::by_name(polylogue_sources::origin::TOOL_CONTEXT)
-                    .expect("declared origin");
-            let observation = crate::capture::observation(
-                &self.capture.config,
-                Path::new(&format!("codex-local-references/{transcript}.jsonl")),
-                None,
-            );
-            let batch = polylogue_store::Batch {
-                input: InputKey {
-                    id,
-                    format: origin.name.into(),
-                    route: polylogue_model::Route::Copy,
-                },
-                change: Change::First,
-                observation: Some(observation),
-                continues: false,
-                new_blob: Some(polylogue_store::NewBlob::whole(
-                    prepared.hash(),
-                    prepared.len(),
-                )),
-                blobs: Vec::new(),
-                length: prepared.len(),
-                // A local file is kept, not parsed: it has no parse state.
-                parse: Vec::new(),
-                capture_read: None,
-                release: Default::default(),
-            };
-            self.writer
-                .store_group(vec![polylogue_store::staging::PreparedBatch {
-                    batch,
-                    files: vec![prepared],
-                }])?
-                .pop()
-                .expect("coverage result")?;
-        }
-
+        let mut batch = crate::capture::batch(
+            InputKey {
+                id: prepared.hash().to_string(),
+                format: polylogue_sources::origin::TOOL_CONTEXT.into(),
+                route: polylogue_model::Route::Copy,
+            },
+            Change::First,
+            prepared.len(),
+        );
+        batch.observation = Some(self.capture.config.observation(
+            Path::new(&format!("codex-local-references/{transcript}.jsonl")),
+            None,
+        ));
+        self.store(prepared, batch)?;
         Ok(())
     }
 
@@ -363,59 +337,38 @@ impl<'a> Collector<'a> {
         }
         let facts = FileFacts::of(&before);
         let prepared = self.archive.prepare_bytes(&mut file)?;
-        if facts != FileFacts::of(&file.metadata()?) || facts.size != prepared.len() {
+        crate::read::check_source(&file, path, facts)?;
+        if facts.size != prepared.len() {
             return Err(polylogue_store::StoreError::SourceChanged(
                 "local file changed during capture",
             )
             .into());
         }
-        let id = prepared.hash().to_string();
         counts.read += prepared.len();
-        let exists = self.holds(&id)?;
-        let observation = crate::capture::observation(&self.capture.config, path, Some(facts));
-        let source_read = context.finish(
+        let mut batch = crate::capture::batch(
+            InputKey {
+                id: prepared.hash().to_string(),
+                format: origin.name.into(),
+                route: polylogue_model::Route::Copy,
+            },
+            Change::First,
+            prepared.len(),
+        );
+        batch.observation = Some(self.capture.config.observation(path, Some(facts)));
+        batch.capture_read = Some(context.finish(
             polylogue_store::source_read::RawRange {
                 start: 0,
                 end: prepared.len(),
             },
             prepared.hash(),
-        );
-        let batch = polylogue_store::Batch {
-            input: InputKey {
-                id: id.clone(),
-                format: origin.name.into(),
-                route: polylogue_model::Route::Copy,
-            },
-            change: if exists {
-                Change::Unchanged
-            } else {
-                Change::First
-            },
-            observation: Some(observation),
-            continues: false,
-            new_blob: None,
-            blobs: Vec::new(),
-            length: prepared.len(),
-            parse: Vec::new(),
-            capture_read: Some(source_read),
-            release: Default::default(),
-        };
-        if !exists {
-            counts.stored += prepared.len();
+        ));
+        // The receiving transaction checks the content identity and
+        // records the observed path even when it already has the bytes.
+        let stored = self.store(prepared, batch)?;
+        if !stored.already_stored {
+            counts.stored += stored.length;
         }
-        // Equal content may have another observed source path.
-        if exists {
-            self.writer
-                .store_group(vec![polylogue_store::staging::PreparedBatch {
-                    batch,
-                    files: Vec::new(),
-                }])?
-                .pop()
-                .expect("one local result")?;
-        } else {
-            self.writer.store_bytes(prepared, batch)?;
-        }
-        Ok(Some(id))
+        Ok(Some(stored.input))
     }
 }
 

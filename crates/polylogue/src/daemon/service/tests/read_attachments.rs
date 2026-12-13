@@ -153,7 +153,7 @@ fn a_displayed_attachment_action_refuses_a_changed_or_removed_slot() {
         )
     };
     let bytes = |mut call: test_daemon::Call| {
-        call.arguments["steps"][0]["budget"] = serde_json::json!(3);
+        call.request.arguments["steps"][0]["budget"] = serde_json::json!(3);
         let mut bytes = Vec::new();
         loop {
             let answer = call.clone().answer(&daemon.daemon);
@@ -166,7 +166,7 @@ fn a_displayed_attachment_action_refuses_a_changed_or_removed_slot() {
             assert!(!part.is_empty() && part.len() <= 9);
             bytes.extend(part);
             let Some(next) = page.next else { return bytes };
-            call.arguments["steps"][0]["cursor"] = serde_json::json!(next);
+            call.request.arguments["steps"][0]["cursor"] = serde_json::json!(next);
         }
     };
     let refusal = |call: test_daemon::Call, code: &str| {

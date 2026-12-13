@@ -4,7 +4,7 @@ use polylogue_model::{
     Author,
     annotation::{AnnotationKind, NewAnnotation},
     authorship::{Authorship, Channel},
-    bundle::Record,
+    bundle::{Record, SelectionProof},
     user::UserWrite,
 };
 use polylogue_model::{
@@ -76,8 +76,7 @@ fn frames(bytes: &[u8]) -> Vec<(String, serde_json::Value)> {
 /// begin, its one record and its completion (docs/interfaces.md, finite
 /// transfers), then the line's step report and answer.
 fn streamed(d: &test_daemon::TestDaemon, id: &str) -> (ReadHeader, ReadRecord, ReadFooter) {
-    let request =
-        command_surface::RunnableRequest::new("rows", read(id).arguments, format!("stream-{id}"));
+    let request = read(id).id(&format!("stream-{id}")).request;
     let mut frames = Vec::new();
     let answer = crate::client::call_streaming(
         &d.daemon.address(),
@@ -112,16 +111,18 @@ fn assert_single_object_run(d: &Daemon, reference: &str, begin: &ReadHeader) {
         )
         .unwrap();
     assert_eq!(count[0]["n"], 1);
-    let Reference::Run(id) = Reference::parse(&begin.snapshot.as_ref().unwrap().query).unwrap()
-    else {
-        panic!("object reading must cite its real Run, not a question")
-    };
-    let run = reader.query_run(&id).unwrap().unwrap();
+    let snapshot = begin.snapshot.as_ref().unwrap();
+    assert!(
+        matches!(&snapshot.selection, SelectionProof::Fixed { references, .. }
+        if references == &[Reference::parse(reference).unwrap()])
+    );
+    let id = snapshot.execution.as_ref().expect("object read execution");
+    let run = reader.query_run(id).unwrap().unwrap();
     assert_eq!(run.query_id, None);
     assert!(
         matches!(run.binding, RunBinding::OriginalObject { execution } if execution.reference.to_string() == reference)
     );
-    let outcome = reader.query_run_outcome(&id).unwrap().unwrap();
+    let outcome = reader.query_run_outcome(id).unwrap().unwrap();
     assert_eq!(outcome.outcome, RunOutcome::Ok);
     assert_eq!(outcome.count, Some(1));
     assert!(outcome.exact);
@@ -252,23 +253,30 @@ fn object_stream_stops_on_scope_reset_and_cancellation_before_record_body() {
 }
 
 fn assert_object_page_run(daemon: &Daemon, page: &ReadPage) {
-    assert_eq!(page.document.header.target, page.snapshot.query);
-    let Reference::Run(id) = Reference::parse(&page.snapshot.query).unwrap() else {
-        panic!("an object page names its committed run")
-    };
+    let id = page
+        .snapshot
+        .execution
+        .as_ref()
+        .expect("committed object read execution");
+    let execution = format!("run:{id}");
+    assert_eq!(page.document.header.target, execution);
+    assert_eq!(
+        page.snapshot.selection,
+        SelectionKey::address(&Reference::Request("large-object".into())).unwrap()
+    );
     let reader = daemon.reads.reader().unwrap();
-    let run = reader.query_run(&id).unwrap().unwrap();
+    let run = reader.query_run(id).unwrap().unwrap();
     assert!(
         matches!(run.binding, RunBinding::OriginalObject { execution }
         if execution.reference == Reference::Request("large-object".into()))
     );
-    let outcome = reader.query_run_outcome(&id).unwrap().unwrap();
+    let outcome = reader.query_run_outcome(id).unwrap().unwrap();
     assert_eq!(outcome.outcome, RunOutcome::Ok);
     assert_eq!(outcome.count, Some(1));
     assert!(outcome.exact);
     for item in &page.document.items {
         if matches!(item.kind, ItemKind::Fragment { .. }) {
-            assert_eq!(item.source, Source::record(page.snapshot.query.clone()));
+            assert_eq!(item.source, Source::record(execution.clone()));
         }
     }
 }
@@ -329,8 +337,7 @@ fn object_read_pages_past_its_budget() {
         "rows",
         serde_json::json!({"selection":"request:large-object", "steps":[{"verb":"read", "budget":64}]}),
     );
-    let mut pending = String::new();
-    let mut items = Vec::new();
+    let mut items = polylogue_testkit::read::Items::default();
     let mut first: Option<Vec<ReadItem>> = None;
     let mut pages = 0;
     loop {
@@ -350,7 +357,10 @@ fn object_read_pages_past_its_budget() {
             let mut expected = first.clone().unwrap();
             for item in &mut expected {
                 if matches!(item.kind, ItemKind::Fragment { .. }) {
-                    item.source = Source::record(before.snapshot.query.clone());
+                    item.source = Source::record(format!(
+                        "run:{}",
+                        before.snapshot.execution.as_ref().unwrap()
+                    ));
                 }
             }
             assert_eq!(before.document.items, expected);
@@ -358,32 +368,7 @@ fn object_read_pages_past_its_budget() {
         if pages == 0 {
             first = Some(page.document.items.clone());
         }
-        for item in &page.document.items {
-            match &item.kind {
-                ItemKind::Fragment {
-                    text,
-                    position,
-                    until,
-                    total,
-                } => {
-                    assert_eq!(position.character, pending.chars().count() as u64);
-                    pending.push_str(text);
-                    assert_eq!(*until, pending.chars().count() as u64);
-                    if until == total {
-                        assert_eq!(
-                            position.item_hash,
-                            polylogue_model::BlobHash::of(pending.as_bytes())
-                        );
-                        items.push(serde_json::from_str::<ReadItem>(&pending).unwrap());
-                        pending.clear();
-                    }
-                }
-                _ => {
-                    assert!(pending.is_empty());
-                    items.push(item.clone());
-                }
-            }
-        }
+        items.extend(&page.document.items);
         pages += 1;
         let Some(next) = page.document.footer.next else {
             break;
@@ -391,6 +376,5 @@ fn object_read_pages_past_its_budget() {
         call = test_daemon::Call::from_request(&next.request);
     }
     assert!(pages > 1);
-    assert!(pending.is_empty());
-    assert_eq!(items, [expected]);
+    assert_eq!(items.finish(), [expected]);
 }

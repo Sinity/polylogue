@@ -13,33 +13,18 @@ use selection::{AffectedTests, Base, Selection};
 use std::path::Path;
 use std::process::ExitCode;
 
-/// Every workspace package's test features: the whole workspace's test build
-/// enables all of them, and a build of selected packages the ones Cargo
-/// reaches from them (`selection`), which compiles the same units.
-const FEATURES: &str = "polylogue-model/fixture,polylogue-query/fixture,polylogue-engine/faults,polylogue-engine/fixture,polylogue-store/faults,polylogue-store/fixture";
-
-/// Clippy over every target with every test feature.
+/// Clippy over every target.
 const CLIPPY: &[&str] = &[
     "clippy",
     "--locked",
     "--workspace",
     "--all-targets",
-    "--features",
-    FEATURES,
     "--",
     "-D",
     "warnings",
 ];
-/// Every test binary of the workspace feature graph.
-const BUILD_TESTS: &[&str] = &[
-    "test",
-    "--no-run",
-    "--locked",
-    "--workspace",
-    "--features",
-    FEATURES,
-    "--tests",
-];
+/// Every test binary in the workspace.
+const BUILD_TESTS: &[&str] = &["test", "--no-run", "--locked", "--workspace", "--tests"];
 /// The xtask binary `cargo xtask` runs.
 const BUILD_XTASK: &[&str] = &["build", "--locked", "-p", "xtask"];
 
@@ -51,11 +36,8 @@ enum Cli {
     Fast,
     /// Every part of the hosted check in sequence: formatting, the
     /// workspace-hack verification when unlinked, the Nix checks, Clippy and
-    /// the tests. With `--changed` or `--base` it runs the
-    /// tests those changes can affect and the Nix checks when their inputs
-    /// changed. Clippy reuses
-    /// every unchanged crate's result, so `check --changed` costs what the
-    /// change touches.
+    /// the tests. With `--changed` or `--base` it runs the tests those changes
+    /// can affect. Nix determines which checks need rebuilding.
     Check {
         #[command(flatten)]
         base: Base,
@@ -83,23 +65,17 @@ enum Cli {
     },
     /// Build the full suite once for hosted test shards.
     TestArchive { file: std::path::PathBuf },
-    /// The flake's formatting, settings and module checks. With a base, they
-    /// run only when the changes touch `nix/`, `flake.nix` or `flake.lock`.
-    Nix {
-        #[command(flatten)]
-        base: Base,
-    },
     /// Remove from the target directory every artifact that Clippy, the test
     /// build and xtask's own build do not use:
     /// master's saved build, before it is saved.
     PruneBuild,
-    /// Whether HEAD's recorded schema goes back from `--base`: the newest
-    /// recorded snapshot, or an archive file's format number or an index
-    /// group's rule version, lower than the base's. Retiring an old snapshot
-    /// does not.
+    /// Check that schema numbers move forward from `--base` to HEAD,
+    /// or at every first-parent transition of a landing queue batch.
     SchemaHistory {
+        #[arg(long, required_unless_present = "staging", conflicts_with = "staging")]
+        base: Option<String>,
         #[arg(long)]
-        base: String,
+        staging: bool,
     },
     /// Representative measurements of the shipped binary: population
     /// inventory, nested samples, workloads, paired comparison, profiles.
@@ -218,15 +194,6 @@ fn affected_changes(run: &mut Run, base: &Base) -> devkit::Result<Option<Changes
             })
         })
         .transpose()
-}
-
-/// The Nix checks, unless a base is given and the changes since it leave
-/// their inputs alone.
-fn nix_checks(run: &mut Run, changes: Option<&Changes>) -> devkit::Result {
-    if changes.is_none_or(|changes| changes.files().iter().any(|file| nix::is_nix_input(file))) {
-        nix::check(run)?;
-    }
-    Ok(())
 }
 
 /// Appends failed and slow tests to the GitHub Actions job summary, so a
@@ -429,8 +396,7 @@ fn parse(args: Vec<String>) -> Result<Cli, clap::Error> {
         return Cli::try_parse_from(args);
     }
     // What follows `--` passes to nextest as written.
-    let (mut cli, after) =
-        devkit::cli::parse_with_pass_through::<Cli>(args, &["-p", "-E", "-F", "-j"])?;
+    let (mut cli, after) = devkit::cli::parse_with_pass_through::<Cli>(args, &["-p", "-E", "-j"])?;
     if let (Cli::Test { selection, .. }, Some(after)) = (&mut cli, after) {
         selection.pass_through(after);
     }
@@ -449,11 +415,11 @@ fn main() -> ExitCode {
             let changes = affected_changes(run, &base)?;
             fmt_check(run)?;
             workspace_hack(run)?;
-            nix_checks(run, changes.as_ref())?;
-            // A diff confined to the Nix inputs has no Rust to build or test.
+            nix::check(run)?;
+            // A diff confined to Nix sources has no Rust to build or test.
             let files = changes.as_ref().map(Changes::files);
             if !files.is_some_and(|files| {
-                !files.is_empty() && files.iter().all(|file| nix::is_nix_input(file))
+                !files.is_empty() && files.iter().all(|file| nix::is_nix_source(file))
             }) {
                 clippy(run)?;
                 test(run, changes.as_ref(), &Selection::default())?;
@@ -481,8 +447,6 @@ fn main() -> ExitCode {
                     "archive",
                     "--locked",
                     "--workspace",
-                    "--features",
-                    FEATURES,
                     "--tests",
                     "--archive-file",
                 ])
@@ -498,17 +462,13 @@ fn main() -> ExitCode {
                 test(run, changes.as_ref(), &selection)
             })
         }
-        Cli::Nix { base } => run("nix", &base.arguments(), |run| {
-            let changes = affected_changes(run, &base)?;
-            nix_checks(run, changes.as_ref())
-        }),
-        Cli::SchemaHistory { base } => match schema_history::check(&base) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::FAILURE
+        Cli::SchemaHistory { base, staging } => {
+            if staging {
+                exit_code(schema_history::check_staging(Path::new(".")))
+            } else {
+                exit_code(schema_history::check(&base.expect("required by clap")))
             }
-        },
+        }
         Cli::PruneBuild => run("prune-build", &[], |run| {
             let target = run.target_dir()?;
             run.step("prune", |run| {

@@ -1,20 +1,32 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 
-impl HostedStdio {
-    fn connect(
-        socket: &Path,
-        protocol: StdioProtocol,
-        protocol_session: String,
-    ) -> std::io::Result<Self> {
-        Self::connected(crate::socket::connect(socket)?, protocol, protocol_session)
-            .map(|(hosted, _)| hosted)
-    }
+use super::wire::HostHello;
+use crate::live_acts::Report;
+use std::sync::mpsc;
+
+fn question(client: &HostedStdio) -> Question {
+    wait_until("the native permission", || {
+        client.request().unwrap().is_some()
+    });
+    client.request().unwrap().unwrap()
+}
+
+fn first_prompt(client: &HostedStdio) -> Result<Reply, SendFailure> {
+    client.exchange(
+        Call::Send {
+            delivery: "first-delivery".into(),
+            text: "first turn".into(),
+            first: true,
+            before: None,
+        },
+        None,
+    )
 }
 
 /// A fixture ACP agent: answers `initialize` and `session/new`, and for
 /// each prompt counts it in `prompts`, asks a permission, and finishes the
-/// prompt once the permission is answered. `polylogue_test/quit` exits.
+/// prompt once the permission is answered.
 const ACP_AGENT: &str = r#"#!/bin/sh
 count="$1"
 n=0
@@ -22,7 +34,6 @@ prompt=
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\("[^"]*"\).*/\1/p')
   case "$line" in
-    *polylogue_test/quit*) exit 0 ;;
     *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
     *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1"}}\n' "$id" ;;
     *'"method":"session/prompt"'*)
@@ -43,7 +54,6 @@ log="$1"
 n=0
 while IFS= read -r line; do
   case "$line" in
-    *polylogue_test/quit*) exit 0 ;;
     *'"type":"user"'*)
       n=$((n+1))
       printf '{"type":"control_request","request_id":"r%s","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}}\n' "$n" ;;
@@ -70,25 +80,22 @@ fn hosted_statuses_survive_a_failed_spool_and_are_written_once_after_recovery() 
         Some("s1"),
     );
     std::fs::write(hosting.spool(), b"blocked").unwrap();
-    let client = HostedStdio::connect(
-        &hosting.config.socket,
-        StdioProtocol::ClaudeStreamJson,
-        String::new(),
-    )
-    .unwrap();
-    client.send("synthetic turn", None).unwrap();
+    let client = hosting.connect().0;
+    client
+        .send_before("synthetic turn", "synthetic turn", None)
+        .unwrap();
     wait_until("the permission after failed status writes", || {
-        client.request().is_some()
+        client.request().unwrap().is_some()
     });
     assert!(status_lines(hosting.spool()).is_empty());
     std::fs::remove_file(hosting.spool()).unwrap();
-    client.answer(true, None).unwrap();
+    client.answer(&question(&client), true, None).unwrap();
     wait_until("the recovered status writes", || {
         status_lines(hosting.spool())
             .iter()
             .any(|(_, word)| word.as_deref() == Some("idle"))
     });
-    hosting.quit(&client);
+    hosting.quit();
     let lines = status_lines(hosting.spool());
     let words: Vec<_> = lines
         .iter()
@@ -113,22 +120,14 @@ fn a_host_reports_a_failed_final_spool_flush_after_stopping_its_producers() {
         Some("s1"),
     );
     std::fs::write(hosting.spool(), b"blocked").unwrap();
-    let client = HostedStdio::connect(
-        &hosting.config.socket,
-        StdioProtocol::ClaudeStreamJson,
-        String::new(),
-    )
-    .unwrap();
-    client.send("synthetic turn", None).unwrap();
-    wait_until("the permission after failed status writes", || {
-        client.request().is_some()
-    });
+    let client = hosting.connect().0;
     client
-        .state
-        .0
-        .locked()
-        .write(&json!({"method":"polylogue_test/quit"}))
+        .send_before("synthetic turn", "synthetic turn", None)
         .unwrap();
+    wait_until("the permission after failed status writes", || {
+        client.request().unwrap().is_some()
+    });
+    hosting.stop_agent();
     let error = hosting.server.take().unwrap().join().unwrap().unwrap_err();
     assert!(
         error.to_string().contains("host live event spool drain"),
@@ -173,13 +172,9 @@ while [ ! -f "$1.exit" ]; do sleep 0.01; done
             .parse()
             .unwrap(),
     );
-    let client = HostedStdio::connect(
-        &hosting.config.socket,
-        StdioProtocol::ClaudeStreamJson,
-        String::new(),
-    )
-    .unwrap();
-    client.send(&"x".repeat(256 * 1024), None).unwrap();
+    let client = hosting.connect().0;
+    let sending =
+        std::thread::spawn(move || client.send_before(&"x".repeat(256 * 1024), "large", None));
     // One byte read by the agent proves the producer has reached the pipe.
     // Its remaining payload exceeds the pipe capacity; the holder reads none.
     wait_until("the blocked pipe write", || {
@@ -209,7 +204,10 @@ while [ ! -f "$1.exit" ]; do sleep 0.01; done
     );
     assert_eq!(lines.last().unwrap().0, "HostedEnded");
     assert!(!hosting.config.socket.exists());
-    drop(client);
+    assert!(matches!(
+        sending.join().unwrap(),
+        Err(SendFailure::Unknown(_))
+    ));
 }
 
 #[test]
@@ -225,10 +223,7 @@ fn a_stopped_host_appends_neither_late_status_nor_a_late_retry() {
         session_id: Some("s1".into()),
     };
     let session = SessionId::parse("claude-code:s1").unwrap();
-    let relay = Mutex::new(Relay {
-        client: None,
-        tracker: Tracker::new(config.protocol),
-        session: Some(session.clone()),
+    let relay = Mutex::new(Status {
         spool: crate::live_events::PendingLines::new("registry", "host", Default::default()),
         boot: "synthetic-boot".into(),
         stopping: Arc::new(AtomicBool::new(false)),
@@ -241,6 +236,7 @@ fn a_stopped_host_appends_neither_late_status_nor_a_late_retry() {
         None,
         "HostedStatus",
         Some("busy"),
+        None,
     );
     {
         let relay = relay.locked();
@@ -259,6 +255,7 @@ fn a_stopped_host_appends_neither_late_status_nor_a_late_retry() {
         None,
         "HostedEnded",
         None,
+        None,
     );
     let expected = status_lines(config.spool.as_deref().unwrap());
     assert_eq!(
@@ -275,6 +272,7 @@ fn a_stopped_host_appends_neither_late_status_nor_a_late_retry() {
         None,
         "HostedStatus",
         Some("idle"),
+        None,
     );
     retry_status(&mut relay.locked(), &config);
     assert_eq!(status_lines(config.spool.as_deref().unwrap()), expected);
@@ -417,6 +415,8 @@ struct Hosting {
     dir: tempfile::TempDir,
     config: HostConfig,
     server: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    reports: Reports,
+    events: mpsc::Receiver<Report>,
 }
 
 impl Hosting {
@@ -426,7 +426,12 @@ impl Hosting {
 
     fn start(harness: &str, protocol: StdioProtocol, agent: &str, session: Option<&str>) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let program = script(dir.path(), "agent", agent);
+        let program = script(
+            dir.path(),
+            "agent",
+            &agent.replacen("#!/bin/sh", "#!/bin/sh\necho $$ > agent.pid", 1),
+        );
+        let (tx, events) = mpsc::channel();
         let config = HostConfig {
             harness: harness.into(),
             protocol,
@@ -444,12 +449,14 @@ impl Hosting {
             std::thread::spawn(move || serve(&config))
         };
         wait_until("the host's socket", || {
-            UnixStream::connect(&config.socket).is_ok()
+            config.socket.exists() && dir.path().join("agent.pid").exists()
         });
         Self {
             dir,
             config,
             server: Some(server),
+            reports: Reports::new(tx),
+            events,
         }
     }
 
@@ -457,25 +464,66 @@ impl Hosting {
         std::fs::read_to_string(self.dir.path().join("log")).unwrap_or_default()
     }
 
-    /// Ends the agent and waits for its host to exit.
-    fn quit(&mut self, through: &HostedStdio) {
-        through
-            .state
-            .0
-            .locked()
-            .write(&json!({"method": "polylogue_test/quit"}))
+    fn connect(&self) -> (HostedStdio, HostHello) {
+        HostedStdio::connected(
+            crate::socket::connect(&self.config.socket).unwrap(),
+            Join {
+                protocol: self.config.protocol,
+                resume: None,
+            },
+            self.reports.clone(),
+            Instant::now() + HOST_WAIT,
+        )
+        .unwrap()
+    }
+
+    fn record(&self, hello: &HostHello) -> Record {
+        Record {
+            session: hello.session.clone(),
+            protocol: self.config.protocol.host(),
+            incarnation: Some(hello.incarnation.clone()),
+            started_by: polylogue_model::Author::Operator,
+            start_request: None,
+        }
+    }
+
+    fn reconnect(&self, hello: &HostHello) -> (HostedStdio, HostHello) {
+        HostedStdio::reattach(
+            &self.config.socket,
+            &self.record(hello),
+            self.reports.clone(),
+        )
+        .unwrap()
+    }
+
+    fn stop_agent(&self) {
+        let pid = std::fs::read_to_string(self.dir.path().join("agent.pid"))
+            .unwrap()
+            .trim()
+            .parse()
             .unwrap();
+        stop_agent(pid);
+    }
+
+    fn quit(&mut self) {
+        self.stop_agent();
         self.server.take().unwrap().join().unwrap().unwrap();
     }
-}
 
-fn record() -> Record {
-    Record {
-        session: "gemini-cli:s1".into(),
-        protocol: HostProtocol::Acp,
-        protocol_session: Some("s1".into()),
-        started_by: polylogue_model::Author::Operator,
-        start_request: None,
+    fn outcome(&self) -> (String, Result<(), SendFailure>) {
+        let Report::Sent { delivery, sent } = self.events.recv_timeout(HOST_WAIT).unwrap() else {
+            panic!("expected a queued prompt outcome")
+        };
+        (delivery, sent)
+    }
+
+    fn failure(&self, expected: &str) {
+        let Report::Failed { delivery, detail } = self.events.recv_timeout(HOST_WAIT).unwrap()
+        else {
+            panic!("expected a failed prompt")
+        };
+        assert_eq!(delivery, expected);
+        assert!(detail.contains("prompt failed"), "{detail}");
     }
 }
 
@@ -502,64 +550,56 @@ fn an_attached_acp_session_accepts_the_next_prompt_after_a_result_or_error() {
 
 fn finish_prompt(first_succeeds: bool, reattach: bool) {
     let mut hosting = Hosting::start("gemini-cli", StdioProtocol::Acp, ACP_AGENT, None);
-    let first =
-        HostedStdio::connect(&hosting.config.socket, StdioProtocol::Acp, String::new()).unwrap();
-    first
-        .call("initialize", json!({"protocolVersion": 1}))
-        .unwrap();
-    let created = first
-        .call("session/new", json!({"cwd": "/", "mcpServers": []}))
-        .unwrap();
-    assert_eq!(created["sessionId"], "s1");
-    first.state.0.locked().protocol_session = "s1".into();
-    first.send("first turn", Some("first-delivery")).unwrap();
-    wait_until("the permission request", || first.request().is_some());
+    let (first, start) = hosting.connect();
+    assert_eq!(start.session, "gemini-cli:s1");
+    assert!(matches!(first_prompt(&first), Ok(Reply::Sent(true))));
+    let shown = question(&first);
+    let turn = first.turn().unwrap().unwrap();
     let second = if reattach {
+        assert!(
+            !first
+                .send_before("drop on disconnect", "discard", None)
+                .unwrap()
+        );
         drop(first);
-        let (second, hello) = HostedStdio::reattach(&hosting.config.socket, &record()).unwrap();
-        assert_eq!(hello.active, ["first-delivery"]);
-        assert_eq!(hello.submitted, Some(1));
+        let (second, hello) = hosting.reconnect(&start);
+        assert_eq!(hello.active.as_deref(), Some("first-delivery"));
+        assert_eq!(hello.submitted, 1);
+        assert_eq!(hello.view.question.as_ref(), Some(&shown));
+        assert_eq!(hello.view.waiting, 0);
+        assert!(!second.queued("discard"));
         second
     } else {
         first
     };
+    assert_eq!(question(&second), shown);
     assert!(
-        second.request().is_some(),
-        "the handover includes the unanswered request"
+        !second
+            .send_before("second turn", "queued-success", None)
+            .unwrap()
     );
-    assert_eq!(second.state.0.locked().prompts.len(), 1);
-    let (sent, outcomes) = std::sync::mpsc::channel();
-    second.on_sent(Arc::new(move |delivery, result| {
-        // A failed test may already have dropped its observer during unwind.
-        let _ = sent.send((delivery.to_owned(), result));
-    }));
-    // A message sent while the turn runs waits for it.
-    assert!(!second.send("second turn", Some("queued-success")).unwrap());
-    assert_eq!(second.state.0.locked().queued.len(), 1);
-    second.answer(first_succeeds, None).unwrap();
+    assert!(second.queued("queued-success"));
+    second.answer(&shown, first_succeeds, None).unwrap();
     // The first prompt finishes and the queued one is sent.
     wait_until("the second prompt", || {
         std::fs::read_to_string(hosting.dir.path().join("log")).is_ok_and(|n| n.trim() == "2")
     });
-    wait_until("its permission request", || second.request().is_some());
-    assert_eq!(
-        outcomes.try_recv().unwrap(),
-        ("queued-success".into(), Ok(()))
-    );
-    second.answer(true, None).unwrap();
-    wait_until("the second turn's end", || {
-        second.state.0.locked().prompts.is_empty()
-    });
+    let next = question(&second);
+    if !first_succeeds {
+        hosting.failure("first-delivery");
+    }
+    assert_eq!(hosting.outcome(), ("queued-success".into(), Ok(())));
+    assert!(matches!(
+        second.interrupt(Some(turn)),
+        Err(SendFailure::NotSent(_))
+    ));
+    assert_eq!(question(&second), next);
+    second.answer(&next, true, None).unwrap();
+    wait_until("the second turn's end", || !second.view().unwrap().busy);
     assert_eq!(hosting.log().trim(), "2", "every prompt ran exactly once");
-    hosting.quit(&second);
+    hosting.quit();
     wait_until("the closed host connection", || !second.open());
-    assert!(
-        matches!(
-            outcomes.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Empty)
-        ),
-        "a sent prompt has no drop outcome"
-    );
+    assert!(hosting.events.try_recv().is_err());
     // The host wrote the session's statuses, then its end, and left.
     let lines = status_lines(hosting.spool());
     let words: Vec<&str> = lines.iter().filter_map(|(_, w)| w.as_deref()).collect();
@@ -579,78 +619,69 @@ fn finish_prompt(first_succeeds: bool, reattach: bool) {
 #[test]
 fn acp_eof_reports_unsent_queued_deliveries_once() {
     let mut hosting = Hosting::start("gemini-cli", StdioProtocol::Acp, ACP_AGENT, None);
-    let client =
-        HostedStdio::connect(&hosting.config.socket, StdioProtocol::Acp, "s1".into()).unwrap();
-    let (sent, outcomes) = std::sync::mpsc::channel();
-    client.on_sent(Arc::new(move |delivery, result| {
-        // A failed test may already have dropped its observer during unwind.
-        let _ = sent.send((delivery.to_owned(), result));
-    }));
+    let client = hosting.connect().0;
     assert!(
         client
-            .send("running turn", Some("already-written"))
+            .send_before("running turn", "already-written", None)
             .unwrap()
     );
-    wait_until("the running prompt's permission", || {
-        client.request().is_some()
-    });
-    assert!(!client.send("waiting one", Some("queued-one")).unwrap());
-    assert!(!client.send("waiting two", Some("queued-two")).unwrap());
-    assert!(!client.send("waiting without a delivery", None).unwrap());
-    hosting.quit(&client);
-    wait_until("EOF from the host", || !client.open());
-    assert_eq!(
-        hosting.log().trim(),
-        "1",
-        "only the running prompt reached the agent"
-    );
-    let reported: Vec<_> = outcomes.try_iter().collect();
-    assert_eq!(reported.len(), 2, "only queued deliveries are reported");
-    for ((delivery, result), expected) in reported.iter().zip(["queued-one", "queued-two"]) {
-        assert_eq!(delivery, expected);
-        assert_eq!(
-            result,
-            &Err(SendFailure::NotSent(
-                "the host connection closed before the queued prompt was sent".into()
-            ))
-        );
-    }
-    assert!(client.state.0.locked().queued.is_empty());
-    assert_eq!(
-        client
-            .send("after EOF", Some("rejected"))
-            .unwrap_err()
-            .to_string(),
-        "the hosted session's host is gone"
-    );
-    drop(client);
+    let _ = question(&client);
     assert!(
-        matches!(
-            outcomes.recv_timeout(Duration::from_secs(5)),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
-        ),
-        "closing twice reports nothing again"
+        !client
+            .send_before("waiting one", "queued-one", None)
+            .unwrap()
     );
+    assert!(
+        !client
+            .send_before("waiting two", "queued-two", None)
+            .unwrap()
+    );
+    hosting.quit();
+    wait_until("EOF from the host", || !client.open());
+    assert_eq!(hosting.log().trim(), "1");
+    for expected in ["queued-one", "queued-two"] {
+        let (id, result) = hosting.outcome();
+        assert_eq!(id, expected);
+        assert!(matches!(result, Err(SendFailure::NotSent(_))));
+    }
+    assert!(matches!(
+        client.send_before("after EOF", "rejected", None),
+        Err(SendFailure::NotSent(_))
+    ));
+    assert!(hosting.events.try_recv().is_err());
 }
 
 /// Messages waiting behind a running prompt are counted as they join the
-/// queue, and the count drops to zero when the connection closes and drops
-/// them.
+/// queue, and the count drops to zero when an interrupt drops them.
 #[test]
 fn the_waiting_messages_are_reported_each_time_their_number_changes() {
     let mut hosting = Hosting::start("gemini-cli", StdioProtocol::Acp, ACP_AGENT, None);
-    let client =
-        HostedStdio::connect(&hosting.config.socket, StdioProtocol::Acp, "s1".into()).unwrap();
-    let (changes, counts) = std::sync::mpsc::channel();
-    client.on_queue(Arc::new(move |waiting| {
-        let _ = changes.send(waiting);
-    }));
-    assert!(client.send("running turn", None).unwrap());
-    assert!(!client.send("waiting one", None).unwrap());
-    assert!(!client.send("waiting two", None).unwrap());
-    hosting.quit(&client);
-    wait_until("EOF from the host", || !client.open());
-    assert_eq!(counts.try_iter().collect::<Vec<_>>(), [1, 2, 0]);
+    let client = hosting.connect().0;
+    assert!(client.send_before("running turn", "running", None).unwrap());
+    assert!(!client.send_before("waiting one", "one", None).unwrap());
+    assert!(!client.send_before("waiting two", "two", None).unwrap());
+    client.interrupt(None).unwrap();
+    for id in ["one", "two"] {
+        let (delivery, result) = hosting.outcome();
+        assert_eq!(delivery, id);
+        assert!(matches!(result, Err(SendFailure::NotSent(_))));
+    }
+    hosting.quit();
+    let counts: Vec<_> = std::fs::read_dir(hosting.spool().join("registry"))
+        .unwrap()
+        .flatten()
+        .flat_map(|entry| {
+            std::fs::read_to_string(entry.path())
+                .unwrap()
+                .lines()
+                .filter_map(|line| {
+                    let event: Value = serde_json::from_str(line).unwrap();
+                    event["payload"]["queued"].as_u64()
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(counts, [1, 2, 0]);
 }
 
 /// ACP round trips: a message prompts an idle agent, an interrupt cancels the
@@ -658,17 +689,18 @@ fn the_waiting_messages_are_reported_each_time_their_number_changes() {
 #[test]
 fn acp_prompts_cancels_and_answers_through_the_protocol() {
     let mut hosting = Hosting::start("gemini-cli", StdioProtocol::Acp, ACP_AGENT, None);
-    let client =
-        HostedStdio::connect(&hosting.config.socket, StdioProtocol::Acp, "s1".into()).unwrap();
+    let client = hosting.connect().0;
     assert_eq!(
-        client.interrupt().unwrap_err().to_string(),
+        client.interrupt(None).unwrap_err().to_string(),
         "no prompt is running"
     );
-    client.send("work", None).unwrap();
-    wait_until("the permission request", || client.request().is_some());
-    client.interrupt().unwrap();
+    client.send_before("work", "work", None).unwrap();
+    wait_until("the permission request", || {
+        client.request().unwrap().is_some()
+    });
+    client.interrupt(None).unwrap();
     wait_until("the cancelled prompt's end", || {
-        client.state.0.locked().prompts.is_empty()
+        !client.view().unwrap().busy
     });
     // The cancel came first, then the pending permission was answered
     // `cancelled`, and only then did the agent end the prompt.
@@ -676,7 +708,7 @@ fn acp_prompts_cancels_and_answers_through_the_protocol() {
         std::fs::read_to_string(hosting.dir.path().join("log.cancel")).unwrap(),
         "cancel\ncancelled\n"
     );
-    assert!(client.request().is_none());
+    assert!(client.request().unwrap().is_none());
     let request = json!({"id": 7, "params": {"options": [
         {"optionId": "always", "kind": "allow_always"},
         {"optionId": "never", "kind": "reject_once"}]}});
@@ -693,7 +725,7 @@ fn acp_prompts_cancels_and_answers_through_the_protocol() {
         ),
         json!({"jsonrpc": "2.0", "id": 8, "result": {"outcome": {"outcome": "cancelled"}}})
     );
-    hosting.quit(&client);
+    hosting.quit();
 }
 
 /// Claude Code stream-json round trips: a message is a user message, the
@@ -709,16 +741,15 @@ fn claude_stream_json_steers_answers_and_interrupts() {
         CLAUDE_AGENT,
         Some(id),
     );
-    let client = HostedStdio::connect(
-        &hosting.config.socket,
-        StdioProtocol::ClaudeStreamJson,
-        String::new(),
-    )
-    .unwrap();
-    client.send("look around", None).unwrap();
-    wait_until("the tool permission", || client.request().is_some());
-    assert_eq!(client.request().unwrap(), "r1");
-    client.answer(true, None).unwrap();
+    let client = hosting.connect().0;
+    client
+        .send_before("look around", "look around", None)
+        .unwrap();
+    wait_until("the tool permission", || {
+        client.request().unwrap().is_some()
+    });
+
+    client.answer(&question(&client), true, None).unwrap();
     wait_until("the approval", || hosting.log().contains("allow"));
     let approval: Value = serde_json::from_str(hosting.log().lines().next().unwrap()).unwrap();
     assert_eq!(approval["response"]["request_id"], "r1");
@@ -732,13 +763,17 @@ fn claude_stream_json_steers_answers_and_interrupts() {
             .iter()
             .any(|(_, word)| word.as_deref() == Some("idle"))
     });
-    client.send("and again", None).unwrap();
-    wait_until("the second permission", || client.request().is_some());
-    client.answer(false, Some("not now")).unwrap();
+    client.send_before("and again", "and again", None).unwrap();
+    wait_until("the second permission", || {
+        client.request().unwrap().is_some()
+    });
+    client
+        .answer(&question(&client), false, Some("not now"))
+        .unwrap();
     wait_until("the denial", || hosting.log().contains("not now"));
-    client.interrupt().unwrap();
+    client.interrupt(None).unwrap();
     wait_until("the interrupt", || hosting.log().contains("interrupted"));
-    hosting.quit(&client);
+    hosting.quit();
     let lines = status_lines(hosting.spool());
     let words: Vec<&str> = lines.iter().filter_map(|(_, w)| w.as_deref()).collect();
     assert_eq!(
@@ -771,7 +806,6 @@ fn claude_reattachment_keeps_the_current_permission_after_an_earlier_result() {
 n=0
 while IFS= read -r line; do
   case "$line" in
-    *polylogue_test/quit*) exit 0 ;;
     *'"type":"user"'*)
       n=$((n+1))
       if [ "$n" -eq 2 ]; then
@@ -794,17 +828,11 @@ done
         agent,
         Some(id),
     );
-    let first = HostedStdio::connect(
-        &hosting.config.socket,
-        StdioProtocol::ClaudeStreamJson,
-        String::new(),
-    )
-    .unwrap();
-    first.send("first turn", None).unwrap();
-    wait_until("the earlier permission", || {
-        first.request().as_deref() == Some("r1")
-    });
-    first.send("second turn", None).unwrap();
+    let (first, start) = hosting.connect();
+    first.send_before("first turn", "a", None).unwrap();
+    let old = question(&first);
+    first.send_before("second turn", "b", None).unwrap();
+    assert_eq!(first.view().unwrap().waiting, 1);
     drop(first);
     std::fs::write(hosting.dir.path().join("finish-first"), "").unwrap();
     wait_until("the current permission", || {
@@ -815,57 +843,18 @@ done
             == 2
     });
 
-    let (second, hello) = HostedStdio::reattach(
-        &hosting.config.socket,
-        &Record {
-            session: format!("claude-code:{id}"),
-            protocol: HostProtocol::ClaudeStreamJson,
-            protocol_session: None,
-            started_by: polylogue_model::Author::Operator,
-            start_request: None,
-        },
-    )
-    .unwrap();
-    assert!(hello.active.is_empty());
-    assert_eq!(hello.submitted, Some(2));
-    assert_eq!(second.request().as_deref(), Some("r2"));
-    second.answer(true, None).unwrap();
+    let (second, hello) = hosting.reconnect(&start);
+    assert!(hello.active.is_none());
+    assert_eq!(hello.submitted, 2);
+    let current = question(&second);
+    assert_ne!(current, old);
+    assert!(matches!(
+        second.answer(&old, true, None),
+        Err(SendFailure::NotSent(_))
+    ));
+    second.answer(&current, true, None).unwrap();
     wait_until("the current approval", || hosting.log().contains("r2"));
-    hosting.quit(&second);
-}
-
-/// The host's status follows the protocol: a turn is busy from its prompt
-/// to its end, blocked while the agent's request is unanswered, and the
-/// unanswered request is what a new connection gets again.
-#[test]
-fn the_tracker_follows_turns_and_unanswered_requests() {
-    let mut acp = Tracker::new(StdioProtocol::Acp);
-    assert_eq!(
-        acp.client_sent(&json!({"id": "a", "method": "session/prompt"})),
-        Some("busy")
-    );
-    let ask = json!({"id": 5, "method": "session/request_permission"});
-    assert_eq!(acp.agent_sent(&ask), Some("blocked"));
-    assert_eq!(acp.open, [ask]);
-    assert_eq!(acp.agent_sent(&json!({"method": "session/update"})), None);
-    assert_eq!(
-        acp.client_sent(&json!({"id": 5, "result": {}})),
-        Some("busy")
-    );
-    assert!(acp.open.is_empty());
-    assert_eq!(
-        acp.agent_sent(&json!({"id": "a", "result": {"stopReason": "end_turn"}})),
-        Some("idle")
-    );
-    let mut claude = Tracker::new(StdioProtocol::ClaudeStreamJson);
-    assert_eq!(claude.client_sent(&json!({"type": "user"})), Some("busy"));
-    assert_eq!(claude.client_sent(&json!({"type": "user"})), None);
-    assert_eq!(
-        claude.agent_sent(&json!({"type": "result"})),
-        None,
-        "the second message's turn runs next"
-    );
-    assert_eq!(claude.agent_sent(&json!({"type": "result"})), Some("idle"));
+    hosting.quit();
 }
 
 /// Records round-trip, and removing one takes its socket with it.
@@ -875,7 +864,7 @@ fn records_list_every_hosted_session() {
     let codex = Record {
         session: "codex:t1".into(),
         protocol: HostProtocol::CodexAppServer,
-        protocol_session: Some("t1".into()),
+        incarnation: None,
         started_by: polylogue_model::Author::Operator,
         start_request: None,
     };
@@ -884,7 +873,7 @@ fn records_list_every_hosted_session() {
     let hermes = Record {
         session: "hermes:x".into(),
         protocol: HostProtocol::Acp,
-        protocol_session: Some("x".into()),
+        incarnation: Some("launch".into()),
         started_by: polylogue_model::Author::Unattributed,
         start_request: None,
     };
@@ -923,57 +912,264 @@ fn records_list_every_hosted_session() {
     assert_eq!(agent_command("hermes", None).unwrap(), ["hermes", "acp"]);
 }
 
-/// A delivered ACP prompt the agent answers with an error is reported as
-/// failed, with the agent's error, under its delivery: also when the error
-/// arrived right behind the host's hello, before the failure callback was
-/// given (a reattachment, or a first turn that failed at once).
 #[test]
-fn a_delivered_prompt_answered_with_an_error_is_reported_failed() {
-    use std::io::Write as _;
-    let (daemon_side, mut host_side) = UnixStream::pair().unwrap();
-    writeln!(
-        host_side,
-        "{}",
-        json!({"polylogue_host": {"turns": ["delivery:d1", "delivery:d2"], "requests": [], "submitted": 2}})
-    )
-    .unwrap();
-    // The error, then a permission request that shows it was read.
-    writeln!(
-        host_side,
-        "{}\n{}",
-        json!({"jsonrpc": "2.0", "id": "delivery:d1", "error": {"code": -32603, "message": "model overloaded"}}),
-        json!({"jsonrpc": "2.0", "id": "p1", "method": "session/request_permission", "params": {}})
-    )
-    .unwrap();
-    let (hosted, hello) =
-        HostedStdio::connected(daemon_side, StdioProtocol::Acp, "s1".into()).unwrap();
-    assert_eq!(hello.active, ["d1", "d2"]);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while hosted.request().is_none() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the lines were never read"
-        );
-        std::thread::yield_now();
+fn a_cancelled_claude_question_cannot_answer_a_reused_wire_id_or_another_host() {
+    let agent = r#"#!/bin/sh
+ask() {
+  printf '%s\n' '{"type":"control_request","request_id":"same","request":{"subtype":"can_use_tool","input":{"command":"ls"}}}'
+}
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"user"'*) ask ;;
+    *'"subtype":"interrupt"'*)
+      printf '%s\n' '{"type":"control_cancel_request","request_id":"same"}'
+      ask ;;
+    *'"type":"control_response"'*) echo "$line" >> "$1" ;;
+  esac
+done
+"#;
+    let start = || {
+        Hosting::start(
+            "claude-code",
+            StdioProtocol::ClaudeStreamJson,
+            agent,
+            Some("s1"),
+        )
+    };
+    let mut one = start();
+    let (first, hello) = one.connect();
+    assert!(matches!(first_prompt(&first), Ok(Reply::Sent(true))));
+    let old = question(&first);
+    first.interrupt(None).unwrap();
+    wait_until("the replacement request", || {
+        first.request().unwrap().is_some_and(|id| id != old)
+    });
+    let replacement = question(&first);
+    let (client, view) = one.reconnect(&hello);
+    assert_eq!(view.view.question.as_ref(), Some(&replacement));
+    assert!(matches!(
+        client.answer(&old, true, None),
+        Err(SendFailure::NotSent(_))
+    ));
+    assert_eq!(question(&client), replacement);
+    assert!(one.log().is_empty());
+    client
+        .answer(&replacement, false, Some("deny replacement"))
+        .unwrap();
+    assert!(matches!(
+        client.answer(&replacement, true, None),
+        Err(SendFailure::NotSent(_))
+    ));
+    wait_until("the exact answer", || {
+        one.log().contains("deny replacement")
+    });
+    assert_eq!(one.log().lines().count(), 1);
+    one.quit();
+
+    let mut two = start();
+    let (second, new) = two.connect();
+    assert_ne!(new.incarnation, hello.incarnation);
+    assert!(
+        HostedStdio::reattach(&two.config.socket, &one.record(&hello), two.reports.clone())
+            .is_err()
+    );
+    assert!(matches!(first_prompt(&second), Ok(Reply::Sent(true))));
+    assert!(matches!(
+        second.answer(&old, true, None),
+        Err(SendFailure::NotSent(_))
+    ));
+    assert!(second.request().unwrap().is_some());
+    assert!(two.log().is_empty());
+    two.quit();
+}
+
+#[test]
+fn acp_lost_reply_after_handoff_retains_only_active_submission_evidence() {
+    let mut hosting = Hosting::start("gemini-cli", StdioProtocol::Acp, ACP_AGENT, None);
+    let (client, hello) = hosting.connect();
+    let (next, empty) = hosting.reconnect(&hello);
+    wait_until("old connection was fenced", || !client.open());
+    assert_eq!(empty.submitted, 0);
+    assert!(matches!(
+        client.send_before("stale", "never", None),
+        Err(SendFailure::NotSent(_))
+    ));
+    let expired = polylogue_model::Timestamp::from_unix_ms(0).unwrap();
+    assert!(matches!(
+        next.send_before("late", "late", Some((expired, &|| Ok(())))),
+        Err(SendFailure::NotSent(_))
+    ));
+    drop(next);
+
+    // Write a complete call but never read its reply. The actual harness
+    // log proves the handoff occurred before the socket was dropped.
+    let socket = crate::socket::connect(&hosting.config.socket).unwrap();
+    let send = |bytes: Vec<u8>| {
+        crate::socket::send_until(&socket, &bytes, Instant::now() + HOST_WAIT).unwrap()
+    };
+    send(
+        wire::frame(&Join {
+            protocol: StdioProtocol::Acp,
+            resume: Some((hello.session.clone(), hello.incarnation.clone())),
+        })
+        .unwrap(),
+    );
+    assert!(matches!(
+        wire::receive::<Event>(&socket, Some(Instant::now() + HOST_WAIT)),
+        Ok(Event::Hello(_))
+    ));
+    send(
+        wire::frame(&Call::Send {
+            delivery: "lost".into(),
+            text: "one".into(),
+            first: true,
+            before: None,
+        })
+        .unwrap(),
+    );
+    wait_until("the issued prompt", || hosting.log().trim() == "1");
+    drop(socket);
+    let (last, proof) = hosting.reconnect(&hello);
+    assert_eq!(proof.submitted, 1);
+    assert_eq!(proof.active.as_deref(), Some("lost"));
+    last.answer(&question(&last), true, None).unwrap();
+    wait_until("the completed prompt", || !last.view().unwrap().busy);
+    let (_, finished) = hosting.reconnect(&hello);
+    assert_eq!(finished.submitted, 1);
+    assert_eq!(finished.active, None);
+    assert_eq!(hosting.log().trim(), "1");
+    hosting.quit();
+}
+
+#[test]
+fn acp_rejects_an_unsupported_method_and_distinguishes_first_from_late_errors() {
+    let agent = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\("[^"]*"\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1"}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      prompt=$id
+      printf '%s\n' '{"jsonrpc":"2.0","id":7,"method":"fs/read_text_file","params":{}}' ;;
+    *'-32601'*)
+      echo "$line" >> "$1"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"another"}}'
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"prompt failed"}}\n' "$prompt" ;;
+  esac
+done
+"#;
+    for update in [false, true] {
+        let agent = if update {
+            agent.replace("another", "s1")
+        } else {
+            agent.into()
+        };
+        let mut hosting = Hosting::start("gemini-cli", StdioProtocol::Acp, &agent, None);
+        let (client, _) = hosting.connect();
+        let reply = first_prompt(&client).unwrap();
+        if update {
+            assert!(matches!(reply, Reply::Sent(true)));
+            hosting.failure("first-delivery");
+        } else {
+            assert!(matches!(reply,Reply::FirstFailed(detail) if detail.contains("prompt failed")));
+        }
+        assert_eq!(client.request().unwrap(), None);
+        let refusal: Value = serde_json::from_str(&hosting.log()).unwrap();
+        assert_eq!(refusal["id"], 7);
+        assert_eq!(refusal["error"]["code"], -32601);
+        hosting.quit();
     }
-    let (failed, reported) = std::sync::mpsc::channel();
-    hosted.on_failed(Arc::new(move |delivery: &str, detail| {
-        let _ = failed.send((delivery.to_owned(), detail));
-    }));
-    let (delivery, detail) = reported
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .unwrap();
-    assert_eq!(delivery, "d1");
-    assert!(detail.contains("model overloaded"), "{detail}");
-    writeln!(
-        host_side,
-        "{}",
-        json!({"jsonrpc": "2.0", "id": "delivery:d2", "error": {"code": -32603, "message": "context too long"}})
-    )
-    .unwrap();
-    let (delivery, detail) = reported
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .unwrap();
-    assert_eq!(delivery, "d2");
-    assert!(detail.contains("context too long"), "{detail}");
+}
+
+#[test]
+fn a_first_output_stands_even_when_the_agent_exits_immediately_after_it() {
+    let mut hosting = Hosting::start(
+        "claude-code",
+        StdioProtocol::ClaudeStreamJson,
+        r#"#!/bin/sh
+IFS= read -r line
+printf '%s\n' '{"type":"system","subtype":"init"}'
+echo 'later error' >&2
+exit 3
+"#,
+        Some("s1"),
+    );
+    let (client, _) = hosting.connect();
+    assert!(matches!(first_prompt(&client), Ok(Reply::Sent(true))));
+    hosting.server.take().unwrap().join().unwrap().unwrap();
+    wait_until("the host exit", || !client.open());
+    assert_eq!(
+        status_lines(hosting.spool()).last().unwrap().0,
+        "HostedEnded"
+    );
+}
+
+#[test]
+fn incomplete_frames_expire_and_cannot_be_used_as_calls() {
+    let (mut writer, reader) = UnixStream::pair().unwrap();
+    writer.write_all(&u32::MAX.to_be_bytes()).unwrap();
+    writer.write_all(b"{").unwrap();
+    let now = Instant::now();
+    let error =
+        wire::receive::<Event>(&reader, Some(now + Duration::from_millis(100))).unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ));
+    assert!(now.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn an_old_readers_late_receipt_cannot_reach_the_next_run() {
+    let mut hosting = Hosting::start("gemini-cli", StdioProtocol::Acp, ACP_AGENT, None);
+    let (first, start) = hosting.connect();
+    assert!(matches!(first_prompt(&first), Ok(Reply::Sent(true))));
+    let pending = question(&first);
+    assert!(!first.send_before("queued", "after-first", None).unwrap());
+    // A call that already holds the connection can finish across the
+    // cutoff. Neither its queued handoff nor the subsequent failure can
+    // enter the old run after report admission closes.
+    hosting.reports.close();
+    first.answer(&pending, false, None).unwrap();
+    let next = question(&first);
+    assert!(matches!(
+        hosting.events.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
+    let (tx, events) = mpsc::channel();
+    hosting.reports = Reports::new(tx);
+    hosting.events = events;
+    let (second, hello) = hosting.reconnect(&start);
+    assert_eq!(hello.active.as_deref(), Some("after-first"));
+    assert_eq!(hello.submitted, 2);
+    assert!(hosting.events.try_recv().is_err());
+    second.answer(&next, false, None).unwrap();
+    hosting.failure("after-first");
+    assert_eq!(hosting.log().trim(), "2");
+    hosting.quit();
+}
+
+#[test]
+fn an_empty_host_can_be_retired_but_a_submitted_turn_cannot() {
+    let mut empty = Hosting::start("gemini-cli", StdioProtocol::Acp, ACP_AGENT, None);
+    let (client, start) = empty.connect();
+    let (replacement, hello) = empty.reconnect(&start);
+    assert_eq!(hello.submitted, 0);
+    replacement.stop();
+    empty.server.take().unwrap().join().unwrap().unwrap();
+    assert!(empty.log().is_empty());
+    assert!(!empty.config.socket.exists());
+    drop(client);
+
+    let mut running = Hosting::start("gemini-cli", StdioProtocol::Acp, ACP_AGENT, None);
+    let (client, _) = running.connect();
+    assert!(matches!(first_prompt(&client), Ok(Reply::Sent(true))));
+    let pending = question(&client);
+    assert!(matches!(
+        client.exchange(Call::StopEmpty, None),
+        Err(SendFailure::NotSent(_))
+    ));
+    assert_eq!(question(&client), pending);
+    running.quit();
 }

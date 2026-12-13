@@ -48,26 +48,21 @@ impl<F: FnMut() -> R, R: std::io::Read> export::Input for CountingReader<F, R> {
     }
 }
 
-/// Stages the scanned items, and keeps the newest activity time their
-/// headers state ([`ExportParser::newest_time`]).
+/// Stages original items and keeps the newest activity reported by the scan.
 struct ItemWriter<'a> {
     items: &'a mut ExportItems,
-    newest_of: fn(&[u8]) -> Option<i64>,
     newest: Option<i64>,
 }
 impl export::ItemSink for ItemWriter<'_> {
     fn push(
         &mut self,
         range: std::ops::Range<u64>,
-        key: Vec<u8>,
-        source_key: Option<&str>,
+        order: export::ItemOrder<'_>,
         raw: &[u8],
     ) -> Result<(), String> {
-        if let Some(at) = (self.newest_of)(raw) {
-            self.newest = Some(self.newest.map_or(at, |newest| newest.max(at)));
-        }
+        self.newest = self.newest.max(order.newest_at);
         self.items
-            .push(range, key, source_key, raw)
+            .push(range, order.sort, order.replace, raw)
             .map_err(|e| e.to_string())
     }
     fn stage_metadata(&mut self, key: &str, rank: &[u8], data: &[u8]) -> Result<(), String> {
@@ -277,7 +272,6 @@ impl ExportScan {
         let mut reader = CountingReader::new(open);
         let mut writer = ItemWriter {
             items: &mut scratch,
-            newest_of: parser.newest_time(),
             newest: None,
         };
         let scanned = parser.scan(source.id, &mut reader, &mut writer);

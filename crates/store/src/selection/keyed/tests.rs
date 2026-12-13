@@ -62,7 +62,7 @@ fn kinds_from(
 ) -> Vec<String> {
     let mut out = vec![];
     reader
-        .visit_selection::<SelectionError>(
+        .visit_selection::<StoreError>(
             selection,
             from.map_or(crate::read::VisitFrom::First, crate::read::VisitFrom::At),
             None,
@@ -78,12 +78,25 @@ fn kinds_from(
 fn positions(reader: &Reader<'_>, selection: &PreparedSelection<'_>) -> Vec<OrderPosition> {
     let mut out = vec![];
     reader
-        .visit_selection::<SelectionError>(selection, crate::read::VisitFrom::First, None, |row| {
+        .visit_selection::<StoreError>(selection, crate::read::VisitFrom::First, None, |row| {
             out.push(row.position);
             Ok(ControlFlow::Continue(()))
         })
         .unwrap();
     out
+}
+
+fn poison_first_event(conn: &rusqlite::Connection) {
+    assert_eq!(
+        crate::content::poison_data(
+            conn,
+            "event_parse",
+            "pk = (SELECT statement_pk FROM event ORDER BY id LIMIT 1)",
+            [],
+        )
+        .unwrap(),
+        1,
+    );
 }
 
 #[test]
@@ -100,19 +113,19 @@ fn row_continuation_resumes_at_its_start_key() {
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let selection = reader
-        .prepare_selection("events | sort by id", &options())
+        .prepare_query_selection("events | sort by id", &options())
         .unwrap();
     let keys = positions(&reader, &selection);
     drop(reader);
     drop(pool);
     // An earlier body that cannot decode is never read by a continuation.
     let conn = crate::archive::open_write(&fixture.archive.index_db(), 1).unwrap();
-    crate::content::poison_data(&conn, "event", "id=(SELECT min(id) FROM event)", []).unwrap();
+    poison_first_event(&conn);
     drop(conn);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let selection = reader
-        .prepare_selection("events | sort by id", &options())
+        .prepare_query_selection("events | sort by id", &options())
         .unwrap();
     assert_eq!(kinds_from(&reader, &selection, Some(&keys[1])), order[1..]);
     assert_eq!(kinds_from(&reader, &selection, Some(&keys[2])), order[2..]);
@@ -158,13 +171,13 @@ fn reverse_selection_mirrors_nulls_ties_and_selection_stages() {
             vec![late(true)[1], "early", unknown(true)[0]],
         ),
     ] {
-        let selection = reader.prepare_selection(query, &options).unwrap();
+        let selection = reader.prepare_query_selection(query, &options).unwrap();
         let keys = positions(&reader, &selection);
         assert_eq!(kinds_from(&reader, &selection, None), expected, "{query}");
         for (end, key) in keys.iter().enumerate() {
             let mut reverse = vec![];
             reader
-                .visit_selection::<SelectionError>(
+                .visit_selection::<StoreError>(
                     &selection,
                     crate::read::VisitFrom::Before(key),
                     None,
@@ -207,21 +220,21 @@ fn reverse_callback_stops_before_poisoned_earlier_body() {
         ["events | sort by id", "events | sort by id | limit 3"]
             .into_iter()
             .map(|query| {
-                let selection = reader.prepare_selection(query, &options()).unwrap();
+                let selection = reader.prepare_query_selection(query, &options()).unwrap();
                 (query.to_owned(), positions(&reader, &selection)[2].clone())
             })
             .collect()
     };
     let conn = crate::archive::open_write(&fixture.archive.index_db(), 1).unwrap();
-    crate::content::poison_data(&conn, "event", "id=(SELECT min(id) FROM event)", []).unwrap();
+    poison_first_event(&conn);
     drop(conn);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     for (query, start) in starts {
-        let selection = reader.prepare_selection(&query, &options()).unwrap();
+        let selection = reader.prepare_query_selection(&query, &options()).unwrap();
         let mut found = vec![];
         reader
-            .visit_selection::<SelectionError>(
+            .visit_selection::<StoreError>(
                 &selection,
                 crate::read::VisitFrom::Before(&start),
                 None,
@@ -234,7 +247,7 @@ fn reverse_callback_stops_before_poisoned_earlier_body() {
         assert_eq!(found, vec![Value::String(order[1].clone())]);
         assert!(
             reader
-                .visit_selection::<SelectionError>(
+                .visit_selection::<StoreError>(
                     &selection,
                     crate::read::VisitFrom::Before(&start),
                     None,
@@ -269,20 +282,15 @@ fn last_selection_visit_reverses_the_complete_forward_order() {
             vec![late[1], "early"],
         ),
     ] {
-        let selection = reader.prepare_selection(query, &options()).unwrap();
+        let selection = reader.prepare_query_selection(query, &options()).unwrap();
         let forward = kinds_from(&reader, &selection, None);
         assert_eq!(forward, expected, "{query}");
         let mut reverse = Vec::new();
         reader
-            .visit_selection::<SelectionError>(
-                &selection,
-                crate::read::VisitFrom::Last,
-                None,
-                |row| {
-                    reverse.push(row.values["kind"].as_str().unwrap().to_owned());
-                    Ok(ControlFlow::Continue(()))
-                },
-            )
+            .visit_selection::<StoreError>(&selection, crate::read::VisitFrom::Last, None, |row| {
+                reverse.push(row.values["kind"].as_str().unwrap().to_owned());
+                Ok(ControlFlow::Continue(()))
+            })
             .unwrap();
         assert_eq!(
             reverse,

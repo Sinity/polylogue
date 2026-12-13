@@ -4,7 +4,8 @@
 //! (`facts.json`, checked in `facts.rs`). A parser bug is fixed by adding
 //! its input as a case.
 
-use polylogue_sources::origin::by_name;
+use polylogue_sources::origin::{OriginSpec, Support, by_name};
+use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -17,6 +18,9 @@ pub(super) fn cases() -> Vec<(String, PathBuf)> {
     for origin in fs::read_dir(examples()).expect("examples/sources exists") {
         let origin = origin.unwrap().path();
         let name = origin.file_name().unwrap().to_str().unwrap().to_owned();
+        if by_name(&name).is_some_and(|origin| origin.support == Support::Kept) {
+            continue;
+        }
         for case in fs::read_dir(&origin).unwrap() {
             cases.push((name.clone(), case.unwrap().path()));
         }
@@ -191,6 +195,78 @@ fn sorted(v: serde_json::Value) -> serde_json::Value {
     }
 }
 
+fn browser_file_outcome(origin: &OriginSpec, case: &Path) -> Value {
+    use polylogue_sources::{browser_file, document::Head};
+
+    assert_eq!(origin.name, browser_file::ORIGIN);
+    let path = fs::read_to_string(case.join("path")).unwrap();
+    let path = Path::new(path.trim());
+    let bytes = source_bytes(case).unwrap();
+    let head = Head::new(&bytes[..bytes.len().min(64)]);
+    assert!(
+        origin
+            .recognizes_input(path, &head, &mut std::io::Cursor::new(&bytes))
+            .unwrap(),
+        "{} does not recognize {}",
+        origin.name,
+        path.display()
+    );
+    let verified = browser_file::verify(bytes.as_slice()).unwrap();
+    let available =
+        browser_file::has_body(bytes.as_slice(), verified.body_offset, &verified.body).unwrap();
+    let output = json!({
+        "result": verified.result,
+        "body_offset": verified.body_offset,
+        "body_length": verified.body.length,
+        "body_digest": verified.body.digest,
+        "attachment_hex": available.then(|| hex::encode(&bytes[verified.body_offset as usize..])),
+    });
+    let expected: Value =
+        serde_json::from_slice(&fs::read(case.join("facts.json")).unwrap()).unwrap();
+    assert_eq!(output, expected, "{}", case.display());
+    output
+}
+
+#[test]
+fn browser_file_receipts_name_the_observation_and_native_slot() {
+    use polylogue_model::capture_log::Slot;
+    use polylogue_sources::{browser_capture, browser_file};
+
+    let observation = examples().join("browser-capture/observation");
+    let input = source_bytes(&observation).unwrap();
+    let step = parse_case(browser_capture::ORIGIN, &observation).unwrap();
+    let event = &step
+        .output
+        .events
+        .iter()
+        .find(|row| row.event.kind == "browser_capture")
+        .unwrap()
+        .event;
+    let (start, end) = event.range.unwrap();
+    let listed = browser_capture::files(&input[start as usize..end as usize]).unwrap();
+    let slot: Slot = serde_json::from_value(listed["files"][0]["slot"].clone()).unwrap();
+    assert_eq!(event.data["slots"].as_array().unwrap().len(), 1);
+    assert_eq!(event.data["slots"][0]["slot"], listed["files"][0]["slot"]);
+    assert!(step.output.blobs.is_empty());
+
+    for name in ["held", "empty", "refused"] {
+        let bytes = source_bytes(&examples().join("browser-file").join(name)).unwrap();
+        let outcome = browser_file::verify(bytes.as_slice()).unwrap().result;
+        let receipt = outcome.receipt;
+        assert_eq!(event.data["provider"], receipt.provider);
+        assert_eq!(event.data["conversation"], receipt.conversation);
+        assert_eq!(event.data["observation_id"], receipt.observation_id);
+        assert_eq!(event.data["digest"], receipt.digest);
+        assert_eq!(event.data["provenance"]["scope"], json!(outcome.scope));
+        assert_eq!((start, end), (receipt.start, receipt.end));
+        assert_eq!(
+            browser_capture::capture_log_path(&receipt.provider, &receipt.conversation),
+            receipt.input
+        );
+        assert_eq!(slot, outcome.slot);
+    }
+}
+
 #[test]
 fn every_declaration_checks_its_parse_version() {
     use std::collections::BTreeMap;
@@ -198,10 +274,9 @@ fn every_declaration_checks_its_parse_version() {
     let saved: BTreeMap<String, (String, String)> =
         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let mut current = BTreeMap::new();
-    for origin in polylogue_sources::ORIGINS
-        .iter()
-        .filter(|o| o.support == polylogue_sources::Support::Parsed)
-    {
+    for origin in polylogue_sources::ORIGINS.iter().filter(|o| {
+        o.support == Support::Parsed || (o.support == Support::Kept && !o.parts.is_empty())
+    }) {
         assert!(
             !origin.parts.is_empty(),
             "{} declares no parser parts",
@@ -219,30 +294,34 @@ fn every_declaration_checks_its_parse_version() {
             origin.name
         );
         let mut hash = blake3::Hasher::new();
-        let mut parsed_rows = 0;
+        let mut witnessed = 0;
         for case in cases {
-            let recorded = fs::read_to_string(case.join("path")).unwrap();
-            let input = fs::read_dir(&case)
-                .unwrap()
-                .map(|e| e.unwrap().path())
-                .find(|p| p.file_stem().is_some_and(|s| s == "input"))
-                .unwrap();
-            let bytes = fs::read(input).unwrap();
-            let mut parser = (origin.open)(Path::new(recorded.trim())).unwrap();
-            let step = super::support::array_fixture::parse(&mut parser, &bytes).unwrap();
-            parsed_rows += step.output.sessions.len()
-                + step.output.messages.len()
-                + step.output.documents.len()
-                + step.output.events.len()
-                + step.output.links.len()
-                + step.output.prefix_copies.len()
-                + step.output.prefix_members.len()
-                + step.output.repo_lookups.len();
-            let output = serde_json::to_vec(&sorted(serde_json::to_value(step).unwrap())).unwrap();
+            let output = if origin.support == Support::Kept {
+                witnessed += 1;
+                browser_file_outcome(origin, &case)
+            } else {
+                let recorded = fs::read_to_string(case.join("path")).unwrap();
+                let bytes = source_bytes(&case).unwrap();
+                let mut parser = (origin.open)(Path::new(recorded.trim())).unwrap();
+                let step = super::support::array_fixture::parse(&mut parser, &bytes).unwrap();
+                witnessed += step.output.sessions.len()
+                    + step.output.messages.len()
+                    + step.output.documents.len()
+                    + step.output.events.len()
+                    + step.output.links.len()
+                    + step.output.copies.len()
+                    + step.output.repo_lookups.len();
+                serde_json::to_value(step).unwrap()
+            };
+            let output = serde_json::to_vec(&sorted(output)).unwrap();
             hash.update(&(output.len() as u64).to_le_bytes());
             hash.update(&output);
         }
-        assert!(parsed_rows > 0, "{} fixtures produce no rows", origin.name);
+        assert!(
+            witnessed > 0,
+            "{} fixtures produce no evidence",
+            origin.name
+        );
         let tuple = (origin.parse_version(), hash.finalize().to_hex().to_string());
         if let Some(previous) = saved.get(origin.name) {
             assert!(

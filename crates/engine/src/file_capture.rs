@@ -1,11 +1,11 @@
 //! Acquisition of a pinned observation. Its only writes are archive facts.
 
 use crate::{CaptureTimes, EngineError, read};
-use polylogue_sources::{OriginSpec, Parse};
+use polylogue_sources::{Arrival, OriginSpec, Parse, Support};
 use polylogue_store::blobs::Blobs;
 use polylogue_store::source_read::{RawRange, RawStreamRole};
-use polylogue_store::staging::PreparedBatch;
-use polylogue_store::{Archive, Change, FileFacts, InputKey, NewBlob, Observation};
+use polylogue_store::staging::PreparedBody;
+use polylogue_store::{Archive, Change, FileFacts, InputKey, Observation};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,10 +20,12 @@ pub(crate) struct FileCapture {
     pub observation: Observation,
     pub stored: u64,
     pub chain: Option<i64>,
+    /// The point compared before reading, even when a rewrite starts at zero.
+    pub expected_head: Option<polylogue_store::read::RevisionPoint>,
     pub frozen: Option<read::FrozenFile>,
     pub chunk: u64,
     pub framing: Framing,
-    /// The serving writer, whose archive half commits the bytes.
+    /// Source facts sampled before reading.
     pub context: crate::source_read::SourceReadContext,
     /// For an origin whose records name local files: they are collected
     /// from each range before its commit.
@@ -36,13 +38,19 @@ pub(crate) struct FileCapture {
 pub(crate) enum Framing {
     Ranges,
     Document,
-    Export,
+    Stream,
 }
 
 impl Framing {
     pub(crate) fn of(origin: &OriginSpec, path: &std::path::Path) -> Self {
         match (origin.open)(path) {
-            Some(Parse::Export(_)) => Self::Export,
+            Some(Parse::Export(_)) => Self::Stream,
+            // A received attachment needs one complete observation. A
+            // range continuation extends the revision, but leaves the
+            // original observation at its first committed prefix.
+            None if origin.arrival == Arrival::Spool && origin.support == Support::Kept => {
+                Self::Stream
+            }
             Some(parser) if parser.is_document() => Self::Document,
             _ => Self::Ranges,
         }
@@ -59,14 +67,9 @@ pub(crate) struct CapturedFile {
 }
 
 struct CaptureWrite {
-    through: u64,
     queued: std::time::Instant,
-    reply: Answer,
+    reply: std::sync::mpsc::Receiver<polylogue_store::archive::writer::Admission>,
 }
-
-/// The writer's answer to a group handed over: one outcome per batch.
-type Answer =
-    std::sync::mpsc::Receiver<Vec<polylogue_store::Result<polylogue_store::writer::Committed>>>;
 
 impl CaptureWrite {
     fn answer(
@@ -79,13 +82,21 @@ impl CaptureWrite {
             .reply
             .recv()
             .map_err(|_| polylogue_store::StoreError::WriterGone)?
+            .outcome
             .into_iter()
             .next()
             .ok_or_else(|| EngineError::internal("capture answered without its stored input"))??;
         times.write_ack_seconds += self.queued.elapsed().as_secs_f64();
-        *stored += committed.stored.bytes_written;
-        file.stored = self.through;
-        file.chain = Some(committed.stored.chain);
+        *stored += committed.bytes_written;
+        file.stored = committed.length;
+        file.expected_head = Some(polylogue_store::read::RevisionPoint {
+            number: committed
+                .revision
+                .ok_or_else(|| EngineError::internal("file admission did not name a revision"))?,
+            chain: committed.chain,
+            length: committed.length,
+        });
+        file.chain = Some(committed.chain);
         Ok(())
     }
 }
@@ -211,10 +222,10 @@ impl CapturedFile {
 }
 
 impl FileCapture {
-    /// Charge one range at a time. An export streams directly to staging.
+    /// Charge one range at a time. Streams go directly to staging.
     pub(crate) fn memory(&self) -> u64 {
         match self.framing {
-            Framing::Export => 0,
+            Framing::Stream => 0,
             Framing::Document => self.facts.size - self.stored,
             Framing::Ranges => self.chunk.min(self.facts.size - self.stored),
         }
@@ -230,7 +241,7 @@ impl FileCapture {
 
     pub(crate) fn holds_worker(&self) -> bool {
         match self.framing {
-            Framing::Export => true,
+            Framing::Stream => true,
             // A document is stored whole, in one part: a large one holds
             // its worker as long as a stream does.
             Framing::Document | Framing::Ranges => self.facts.size - self.stored > self.chunk,
@@ -275,7 +286,7 @@ impl FileCapture {
             archive.stop().check()?;
             let from = self.stored;
             let end = match self.framing {
-                Framing::Document | Framing::Export => total,
+                Framing::Document | Framing::Stream => total,
                 Framing::Ranges => total.min(from.saturating_add(self.chunk)),
             };
             let mut batch = crate::capture::batch(self.input.clone(), self.change.clone(), end);
@@ -283,14 +294,16 @@ impl FileCapture {
             if first {
                 batch.observation = Some(self.observation.clone());
             }
-            let (blob, files, record) = if matches!(self.framing, Framing::Export) {
-                let mut file = match &self.frozen {
-                    Some(snapshot) => snapshot.open()?,
-                    None => read::open_source(&self.path)?,
+            let (body, observed) = if matches!(self.framing, Framing::Stream) {
+                let (mut file, observed) = match &self.frozen {
+                    Some(snapshot) => (snapshot.open()?, snapshot.observed.clone()),
+                    None => {
+                        let file = read::open_source(&self.path)?;
+                        let observed = read::file_snapshot(&file.metadata()?)?;
+                        read::check_source(&file, &self.path, self.facts)?;
+                        (file, observed)
+                    }
                 };
-                if self.frozen.is_none() {
-                    read::check_source(&file, &self.path, self.facts)?;
-                }
                 file.seek(SeekFrom::Start(from))?;
                 let prepared = time(TimedStage::Store, || {
                     archive.prepare_bytes((&mut file).take(end - from))
@@ -300,16 +313,12 @@ impl FileCapture {
                 }
                 if prepared.len() != end - from {
                     return Err(polylogue_store::StoreError::SourceChanged(
-                        "source ended during export capture",
+                        "source ended during streaming capture",
                     )
                     .into());
                 }
                 *read += prepared.len();
-                let blob = NewBlob::whole(prepared.hash(), prepared.len());
-                let record = self
-                    .context
-                    .finish(RawRange { start: from, end }, prepared.hash());
-                (blob, vec![prepared], record)
+                (PreparedBody::from(prepared), observed)
             } else {
                 let started = std::time::Instant::now();
                 let (bytes, observed) =
@@ -326,7 +335,7 @@ impl FileCapture {
                         &mut self.collected,
                     )?;
                 }
-                let (blob, files) = time(TimedStage::Store, || {
+                let body = time(TimedStage::Store, || {
                     if matches!(self.framing, Framing::Document)
                         && from == 0
                         && matches!(self.change, Change::First | Change::Rewritten)
@@ -334,50 +343,33 @@ impl FileCapture {
                         archive.prepare_chunked(bytes.as_slice())
                     } else {
                         archive
-                            .prepare_blob(&bytes)
-                            .map(|(blob, file)| (blob, file.into_iter().collect()))
+                            .prepare_bytes(bytes.as_slice())
+                            .map(PreparedBody::from)
                     }
                 })?;
-                let mut record = self.context.finish_file(
-                    RawRange { start: from, end },
-                    blob.hash,
-                    self.input.clone(),
-                    observed,
-                    RawStreamRole::ProviderBytes,
-                    RawRange { start, end: total },
-                );
-                record.chunks = blob.chunks.clone();
-                (blob, files, record)
+                (body, observed)
             };
-            batch.new_blob = Some(blob);
-            batch.capture_read = Some(record);
+            batch.capture_read = Some(self.context.finish_file(
+                RawRange { start: from, end },
+                body.hash(),
+                self.input.clone(),
+                observed,
+                RawStreamRole::ProviderBytes,
+                RawRange { start, end: total },
+            ));
             if end == total {
                 batch.release = crate::pool::hold(hand, end - from);
             }
-            let group = vec![PreparedBatch { batch, files }];
+            let item = body.place(batch);
+            let group = vec![match self.expected_head {
+                Some(head) => item.with_expected_head(head.number, head.chain, head.length),
+                None => item.expect_missing(),
+            }];
             let queued = std::time::Instant::now();
-            // The writer of the index that serves now, not of the one
-            // that served when the file was compared.
-            let writer = context.writer();
+            let writer = &context.originals;
             polylogue_store::fault::check("capture.writer_taken", &self.path.to_string_lossy())?;
-            let reply = if self.at_once {
-                writer.enqueue_live_group(group)?
-            } else {
-                use polylogue_store::writer::Waits;
-                writer.enqueue_group(
-                    group,
-                    if end == total {
-                        Waits::Nobody
-                    } else {
-                        Waits::Sender
-                    },
-                )?
-            };
-            let pending = CaptureWrite {
-                through: end,
-                queued,
-                reply,
-            };
+            let reply = writer.enqueue_originals(vec![group], self.at_once)?;
+            let pending = CaptureWrite { queued, reply };
             if end == total {
                 return Ok(Some(pending));
             }

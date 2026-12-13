@@ -38,10 +38,27 @@ fn start(writer: &Writer, id: &str, provider: &str) -> polylogue_model::user::Us
     .unwrap()
 }
 
-fn progress(position: &str, captured: u64) -> ImportJobReport {
+fn generation(reads: &ReadPool, job: &str) -> String {
+    reads
+        .reader()
+        .unwrap()
+        .import_job(job)
+        .unwrap()
+        .unwrap()
+        .events
+        .into_iter()
+        .rev()
+        .find(|e| e.kind == "claimed")
+        .unwrap()
+        .request
+}
+
+fn report(generation: &str, kind: &str, captured: u64) -> ImportJobReport {
     ImportJobReport {
-        kind: "progress".into(),
-        position: Some(position.into()),
+        kind: kind.into(),
+        generation: generation.into(),
+        scope: Some("workspace-a".into()),
+        historical_position: None,
         counts: ImportJobCounts {
             listed: captured + 1,
             captured,
@@ -69,12 +86,13 @@ fn one_job_runs_per_provider_and_a_restarted_instance_continues_where_it_reporte
     )
     .unwrap();
     assert_eq!(claimed.id, "j1");
+    let first = generation(&reads, "j1");
     write(
         &writer,
         UserWrite::ImportJobReport {
             job: "j1".into(),
             by: "ext-1".into(),
-            report: progress("0:56", 3),
+            report: report(&first, "verified", 3),
         },
     )
     .unwrap();
@@ -85,7 +103,7 @@ fn one_job_runs_per_provider_and_a_restarted_instance_continues_where_it_reporte
             UserWrite::ImportJobReport {
                 job: "j1".into(),
                 by: "ext-2".into(),
-                report: progress("0:84", 9),
+                report: report(&first, "progress", 9),
             }
         ),
         Err(StoreError::ImportJob("not_the_claimant"))
@@ -101,8 +119,54 @@ fn one_job_runs_per_provider_and_a_restarted_instance_continues_where_it_reporte
     .unwrap();
     assert_eq!(reclaimed.id, "j1");
     let job = reads.reader().unwrap().import_job("j1").unwrap().unwrap();
-    let (counts, position) = job.progress();
-    assert_eq!((counts.captured, position), (3, Some("0:56")));
+    assert_eq!(job.progress().captured, 3);
+    let next = generation(&reads, "j1");
+    assert_ne!(next, first);
+    let claim = reads.reader().unwrap().import_claim("j1", &next).unwrap();
+    assert_eq!(
+        claim.binding,
+        ImportBinding::Provider {
+            scope: "workspace-a".into()
+        }
+    );
+    let send = |report| {
+        write(
+            &writer,
+            UserWrite::ImportJobReport {
+                job: "j1".into(),
+                by: "ext-1".into(),
+                report,
+            },
+        )
+    };
+    assert!(matches!(
+        send(report(&first, "finished", 7)),
+        Err(StoreError::ImportJob("not_the_claimant"))
+    ));
+    assert!(matches!(
+        send(report(&next, "finished", 7)),
+        Err(StoreError::ImportJob("scope_changed"))
+    ));
+    for scope in [None, Some("workspace-b".into())] {
+        let mut changed = report(&next, "verified", 0);
+        changed.scope = scope;
+        assert!(matches!(
+            send(changed),
+            Err(StoreError::ImportJob("scope_changed"))
+        ));
+    }
+    assert_eq!(
+        reads
+            .reader()
+            .unwrap()
+            .current_import_job("j1")
+            .unwrap()
+            .unwrap()
+            .progress()
+            .captured,
+        3
+    );
+    send(report(&next, "verified", 0)).unwrap();
     assert_eq!(
         job.status(job.events.last().unwrap().at).0,
         ImportJobStatus::Running
@@ -123,17 +187,13 @@ fn one_job_runs_per_provider_and_a_restarted_instance_continues_where_it_reporte
         Err(StoreError::NotFound(message)) if message == "a waiting import job"
     ));
 
-    let mut finished = progress("done", 7);
-    finished.kind = "finished".into();
-    write(
-        &writer,
-        UserWrite::ImportJobReport {
-            job: "j1".into(),
-            by: "ext-1".into(),
-            report: finished,
-        },
-    )
-    .unwrap();
+    let mut changed = report(&next, "finished", 7);
+    changed.scope = Some("workspace-b".into());
+    assert!(matches!(
+        send(changed),
+        Err(StoreError::ImportJob("scope_changed"))
+    ));
+    send(report(&next, "finished", 7)).unwrap();
     let job = reads.reader().unwrap().import_job("j1").unwrap().unwrap();
     assert_eq!(job.status(i64::MAX).0, ImportJobStatus::Finished);
     // A finished job lets the provider start a new one.
@@ -206,8 +266,17 @@ fn a_paused_job_is_not_claimed_until_the_import_is_started_again_and_then_resume
         },
     )
     .unwrap();
-    let mut paused = progress("200", 150);
-    paused.kind = "paused".into();
+    let first = generation(&reads, "j1");
+    write(
+        &writer,
+        UserWrite::ImportJobReport {
+            job: "j1".into(),
+            by: "ext-1".into(),
+            report: report(&first, "verified", 150),
+        },
+    )
+    .unwrap();
+    let mut paused = report(&first, "paused", 150);
     paused.detail = Some("Sign in to claude-ai in this browser".into());
     write(
         &writer,
@@ -240,11 +309,33 @@ fn a_paused_job_is_not_claimed_until_the_import_is_started_again_and_then_resume
     .unwrap();
     assert_eq!(claimed.id, "j1");
     let job = reads.reader().unwrap().import_job("j1").unwrap().unwrap();
-    let (counts, position) = job.progress();
+    let counts = job.progress();
     assert_eq!(
-        (counts.listed, counts.captured, counts.unchanged, position),
-        (151, 150, 1, Some("200"))
+        (counts.listed, counts.captured, counts.unchanged),
+        (151, 150, 1)
     );
+    let next = generation(&reads, "j1");
+    let send = |report| {
+        write(
+            &writer,
+            UserWrite::ImportJobReport {
+                job: "j1".into(),
+                by: "ext-2".into(),
+                report,
+            },
+        )
+    };
+    let mut changed = report(&next, "verified", 0);
+    changed.scope = Some("workspace-b".into());
+    assert!(matches!(
+        send(changed),
+        Err(StoreError::ImportJob("scope_changed"))
+    ));
+    send(report(&next, "verified", 0)).unwrap();
+    send(report(&next, "finished", 2)).unwrap();
+    let job = reads.reader().unwrap().import_job("j1").unwrap().unwrap();
+    assert_eq!(job.progress().listed, 3);
+    assert_eq!(job.status(i64::MAX).0, ImportJobStatus::Finished);
 }
 
 #[test]
@@ -273,4 +364,65 @@ fn a_deferred_provider_does_not_claim_the_next_provider_slot() {
     let jobs = reads.reader().unwrap().import_jobs().unwrap();
     assert_eq!(jobs[0].events.len(), 2);
     assert_eq!(jobs[1].events.len(), 2);
+}
+
+#[test]
+fn an_expired_unscoped_import_cannot_finish_under_another_profile() {
+    let (_dir, _archive, _lock, writer, reads) = setup();
+    start(&writer, "j1", "grok");
+    let claim = |by: &str| UserWrite::ImportJobClaim {
+        by: by.into(),
+        deferred: vec![],
+    };
+    let unscoped = |by: &str, generation: &str, kind: &str| {
+        let mut report = report(generation, kind, 1);
+        report.scope = None;
+        UserWrite::ImportJobReport {
+            job: "j1".into(),
+            by: by.into(),
+            report,
+        }
+    };
+    write(&writer, claim("first")).unwrap();
+    write(
+        &writer,
+        unscoped("first", &generation(&reads, "j1"), "verified"),
+    )
+    .unwrap();
+
+    let later = |write| {
+        let mut request =
+            crate::fixture::authored::operator_request(crate::user_writes::new_request_id(), write);
+        request.at = polylogue_model::Timestamp::from_unix_ms(IMPORT_JOB_CLAIM_MS + 2).unwrap();
+        writer.archive().user(request)
+    };
+    later(claim("second")).unwrap();
+    let next = generation(&reads, "j1");
+    assert_eq!(
+        reads
+            .reader()
+            .unwrap()
+            .import_claim("j1", &next)
+            .unwrap()
+            .binding,
+        ImportBinding::Local { by: "first".into() }
+    );
+    for kind in ["verified", "finished"] {
+        assert!(matches!(
+            later(unscoped("second", &next, kind)),
+            Err(StoreError::ImportJob("scope_changed"))
+        ));
+    }
+    later(unscoped("second", &next, "incomplete")).unwrap();
+    assert_eq!(
+        reads
+            .reader()
+            .unwrap()
+            .current_import_job("j1")
+            .unwrap()
+            .unwrap()
+            .status(i64::MAX)
+            .0,
+        ImportJobStatus::Incomplete
+    );
 }

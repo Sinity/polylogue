@@ -24,17 +24,14 @@
 //! service seals that position with the selection, options and source revision,
 //! and constructs every `ReadyCall` through the command table.
 //!
-//! An oversized item becomes `fragment` items (a session page cuts a text
-//! item in its text instead, in the reading crate). Concatenating
-//! their `text` values reconstructs the item's complete JSON encoding;
-//! `position.character`, `until` and `total` count Unicode characters. Fragment
-//! positions never change a stored block ordinal. The byte budget includes
-//! the page document. `finish_with` regenerates the footer from the final
-//! unread position, removing trailing items or shortening the first fragment
-//! when follow-up metadata needs more room. The service reserves room for the
-//! transport's answer metadata. A one-token budget still advances by a minimum
-//! source fragment; accessible-empty text remains an item. Mandatory metadata that
-//! cannot fit without any source content is reported explicitly.
+//! Transcript text splits at Unicode scalar positions in the original text.
+//! Other items split in their complete, control-safe JSON encoding. Both
+//! forms carry that encoding's digest. The indexed entry supplies one charge
+//! for its whole layout. A row item or authored slot has its own charge.
+//! `finish_with` fits the entire compact `ReadPage`, including snapshot and
+//! signed calls, after numbering rows in reading order. Only the unanchored
+//! edge can move. A zero-token read advances one scalar or one accessible
+//! empty item, or fails explicitly if even that cannot fit.
 //!
 //! Expanded tool output keeps its first and last N lines (`--show tools:N`,
 //! 100 by default), with counts for the omitted middle. A line over 4,000

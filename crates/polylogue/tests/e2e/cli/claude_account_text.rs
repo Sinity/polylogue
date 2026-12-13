@@ -130,12 +130,12 @@ pub(super) fn joined_items_with_options(
     let mut page_options = options.to_vec();
     page_options.extend(["--budget", budget]);
     let mut page = reading(env, reference, &page_options);
-    let mut items = super::read_current::Items::default();
+    let mut items = Items::default();
     let mut seen = std::collections::BTreeSet::new();
     for _ in 0..=bound {
-        items.push(&page);
+        items.extend(&page.document.items);
         let Some(next) = page.document.footer.next else {
-            return items.into_values();
+            return items.finish();
         };
         assert!(
             seen.insert(serde_json::to_string(&next.request).unwrap()),

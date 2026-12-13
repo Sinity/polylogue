@@ -48,7 +48,7 @@ pub const VIEWS: &[(&str, &str)] = &[
         "SELECT a.id,a.root,a.kind,a.key,a.value,a.author,a.via,a.machine,a.created_at,a.valid_until, \
          (SELECT json_group_array(ref) FROM (SELECT ref FROM authored.annotation_link WHERE annotation=a.id AND role='about' ORDER BY ref)) AS about, \
          rs.state='current' AS current,rs.state='withdrawn' AS withdrawn,{conflict} AS conflict \
-         FROM authored.annotation a JOIN authored.annotation_current rs ON rs.id=a.id",
+         FROM authored.annotation a JOIN authored.revision_standing rs ON rs.kind='annotation' AND rs.id=a.id",
     ),
 ];
 

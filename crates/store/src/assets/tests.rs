@@ -8,8 +8,9 @@ fn segmented_asset_ranges_and_hashes_match_and_old_selections_refuse_rewrites() 
     let dir = tempfile::tempdir().unwrap();
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
     let writer = Writer::start(&archive).unwrap();
+    let original = "prefix λ🙂 suffix".as_bytes();
     let input = InputKey {
-        id: "synthetic-segmented-asset".into(),
+        id: BlobHash::of(original).to_string(),
         format: "export-file".into(),
         route: polylogue_model::Route::Live,
     };
@@ -25,40 +26,86 @@ fn segmented_asset_ranges_and_hashes_match_and_old_selections_refuse_rewrites() 
         container: None,
         database: None,
     };
-    let original = "prefix λ🙂 suffix".as_bytes();
     let split = 8; // Inside the UTF-8 sequence; this API delivers bytes.
     for (start, end, continues) in [(0, split, false), (split, original.len(), true)] {
-        let (new_blob, file) = archive.prepare_blob(&original[start..end]).unwrap();
+        let file = archive.prepare_bytes(&original[start..end]).unwrap();
         let mut stored = sender
-            .store_group(vec![crate::staging::PreparedBatch {
-                batch: Batch {
+            .store_group(vec![crate::staging::PreparedBatch::new(
+                Batch {
                     input: input.clone(),
                     change: Change::First,
                     observation: Some(observation.clone()),
                     continues,
-                    new_blob: Some(new_blob),
+                    new_blob: None,
                     blobs: vec![],
                     length: end as u64,
                     parse: vec![],
                     capture_read: None,
                     release: Default::default(),
                 },
-                files: file.into_iter().collect(),
-            }])
+                vec![file],
+            )])
             .unwrap();
         stored.pop().expect("one captured source chunk").unwrap();
     }
+    // A separate receiving observation names this complete split original.
+    let member = ImportMember {
+        version: 1,
+        import_id: "scope".into(),
+        member: "file-Example.dat".into(),
+        authorship: None,
+        not_expanded: None,
+        format: Some(input.format.clone()),
+    };
+    sender
+        .store_group(vec![crate::staging::PreparedBatch::new(
+            Batch {
+                input: input.clone(),
+                change: Change::Observed {
+                    revision: 1,
+                    chain: 1,
+                },
+                observation: Some(Observation {
+                    import: Some(member),
+                    ..observation.clone()
+                }),
+                continues: false,
+                new_blob: None,
+                blobs: vec![],
+                length: original.len() as u64,
+                parse: vec![],
+                capture_read: None,
+                release: Default::default(),
+            },
+            vec![],
+        )])
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
     assert!(writer.flush().unwrap().errors.is_empty());
     let pool = ReadPool::open(&archive).unwrap();
     let asset = {
         let reader = pool.reader().unwrap();
-        let source = reader.asset_source(&input.id).unwrap().unwrap();
+        let receipt: String = reader
+            .conn()
+            .unwrap()
+            .scalar(
+                "SELECT observation FROM import_member WHERE import_id='scope'",
+                [],
+            )
+            .unwrap();
+        let source = received_source(reader.conn().unwrap(), &input.id, &receipt)
+            .unwrap()
+            .unwrap();
         assert!(
             source.blob.is_none(),
             "segmented bytes must not pretend to be one stored blob"
         );
         let asset = AssetMatch {
             input: input.id.clone(),
+            observation: receipt,
+            body_offset: None,
             chain: source.chain,
             blob: source.blob,
             source_version: source.version,
@@ -87,10 +134,10 @@ fn segmented_asset_ranges_and_hashes_match_and_old_selections_refuse_rewrites() 
         asset
     };
     let replacement = b"replacement body";
-    let (new_blob, file) = archive.prepare_blob(replacement).unwrap();
+    let file = archive.prepare_bytes(replacement.as_slice()).unwrap();
     let mut stored = sender
-        .store_group(vec![crate::staging::PreparedBatch {
-            batch: Batch {
+        .store_group(vec![crate::staging::PreparedBatch::new(
+            Batch {
                 input: input.clone(),
                 change: Change::Rewritten,
                 observation: Some(Observation {
@@ -98,270 +145,121 @@ fn segmented_asset_ranges_and_hashes_match_and_old_selections_refuse_rewrites() 
                     ..observation
                 }),
                 continues: false,
-                new_blob: Some(new_blob),
+                new_blob: None,
                 blobs: vec![],
                 length: replacement.len() as u64,
                 parse: vec![],
                 capture_read: None,
                 release: Default::default(),
             },
-            files: file.into_iter().collect(),
-        }])
+            vec![file],
+        )])
         .unwrap();
     stored.pop().expect("one captured rewrite").unwrap();
     assert!(writer.flush().unwrap().errors.is_empty());
     let reader = pool.reader().unwrap();
     assert!(matches!(
         reader.attachment_hash(&asset),
-        Err(StoreError::Conflict(_))
+        Err(StoreError::Refused(
+            polylogue_model::Reason::AttachmentChanged { .. }
+        ))
     ));
     assert!(matches!(
         reader.attachment_range(&asset, 0..asset.size),
-        Err(StoreError::Conflict(_))
+        Err(StoreError::Refused(
+            polylogue_model::Reason::AttachmentChanged { .. }
+        ))
     ));
 }
 
-// These fixtures exercise source metadata discovery, not byte commits or availability.
-// An import's members are its observations; a container is no input, so no
-// member is left out as a container's original.
-fn member_scan_fixture() -> Connection {
+/// Apply disjoint slices newest first, as the writer does after a restart.
+#[test]
+fn receiving_observations_are_scoped_and_idempotent_across_follow_slices() {
     let conn = Connection::open_in_memory().unwrap();
+    crate::schema::ensure_index(&conn).unwrap();
     conn.execute_batch(
         "ATTACH DATABASE ':memory:' AS inputs;
-         CREATE TABLE inputs.observation(id TEXT PRIMARY KEY,input TEXT NOT NULL,details_json TEXT,commit_number INTEGER NOT NULL);
-         CREATE TABLE inputs.input(id TEXT PRIMARY KEY,origin TEXT NOT NULL);
-         INSERT INTO inputs.input VALUES ('archive','chatgpt'),('asset','export-file'),('other','export-file'),('unrelated','chatgpt');",
-    )
-    .unwrap();
-    for (seq, (id, input, namespace, member)) in [
-        ("root-a", "archive", "scope-a", "original.zip"),
-        ("member-a", "asset", "scope-a", "assets/a.bin"),
-        ("root-b", "archive", "scope-b", "received.zip"),
-        ("member-b", "other", "scope-b", "assets/b.bin"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let details = serde_json::json!({"import":{
-            "version":1,"import_id":namespace,"member":member
-        }});
+         CREATE TABLE inputs.observation(id TEXT PRIMARY KEY,input TEXT,details_json TEXT,commit_number INTEGER,
+            machine TEXT,path_bytes BLOB,revision INTEGER,chain INTEGER,length INTEGER);
+         CREATE TABLE inputs.input(id TEXT PRIMARY KEY,origin TEXT);
+         CREATE TABLE inputs.revision(input TEXT,number INTEGER,chain INTEGER,length INTEGER,commit_number INTEGER);
+         INSERT INTO inputs.input VALUES ('shared','export-file'),('other','export-file');
+         INSERT INTO inputs.revision VALUES ('shared',1,1,0,1),('other',1,1,0,3);"
+    ).unwrap();
+    for (commit, input, import, member) in [
+        (1, "shared", "a", "file-First.dat"),
+        (2, "shared", "b", "library_files.json"),
+        (3, "other", "c", "other.dat"),
+    ] {
+        let details = serde_json::json!({"import":{"version":1,"import_id":import,"member":member},"import_format":"export-file"});
         conn.execute(
-            "INSERT INTO inputs.observation VALUES (?1,?2,?3,?4)",
-            params![id, input, details.to_string(), seq as i64 + 1],
+            "INSERT INTO inputs.observation VALUES (?1,?2,?3,?4,'machine',x'61',1,NULL,0)",
+            params![import, input, details.to_string(), commit],
         )
         .unwrap();
     }
-    conn.execute(
-        "INSERT INTO inputs.observation VALUES ('no-import','unrelated',NULL,5)",
-        [],
-    )
-    .unwrap();
-    conn
-}
-
-#[test]
-fn member_discovery_replays_selected_inputs_without_borrowing_another_import_namespace() {
-    let conn = member_scan_fixture();
-    let mut all = Vec::new();
-    let through = visit_import_members(&conn, 0, None, None, |source| {
-        all.push((
-            source.observation,
-            source.input,
-            source.membership.import_id,
-        ));
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(through, Some(5));
-    assert_eq!(
-        all,
-        vec![
-            (
-                "root-a".to_owned(),
-                "archive".to_owned(),
-                "scope-a".to_owned()
-            ),
-            (
-                "member-a".to_owned(),
-                "asset".to_owned(),
-                "scope-a".to_owned()
-            ),
-            (
-                "root-b".to_owned(),
-                "archive".to_owned(),
-                "scope-b".to_owned()
-            ),
-            (
-                "member-b".to_owned(),
-                "other".to_owned(),
-                "scope-b".to_owned()
-            ),
-        ]
-    );
-    assert_eq!(
-        visit_import_members(&conn, 5, None, None, |_| panic!(
-            "nothing is newer than the scan cursor"
-        ))
-        .unwrap(),
-        None
-    );
-    let mut replayed = Vec::new();
-    visit_import_members(&conn, 0, Some("archive"), None, |source| {
-        replayed.push((source.observation, source.membership.import_id));
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(
-        replayed,
-        vec![
-            ("root-a".to_owned(), "scope-a".to_owned()),
-            ("root-b".to_owned(), "scope-b".to_owned())
-        ]
-    );
-    let mut replayed = Vec::new();
-    visit_import_members(&conn, 0, Some("asset"), None, |source| {
-        replayed.push(source.observation);
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(replayed, vec!["member-a"]);
-}
-
-#[test]
-fn member_discovery_filters_before_decoding_and_propagates_visitor_refusal() {
-    let conn = member_scan_fixture();
-    conn.execute(
-        "UPDATE inputs.observation SET details_json=?1 WHERE id='member-b'",
-        [r#"{"import":{"version":99,"import_id":"scope-b","member":"assets/b.bin"}}"#],
-    )
-    .unwrap();
-    let mut selected = Vec::new();
-    visit_import_members(&conn, 0, Some("asset"), None, |source| {
-        selected.push(source.observation);
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(selected, vec!["member-a"]);
-    assert!(matches!(
-        visit_import_members(&conn, 0, Some("other"), None, |_| Ok(())),
-        Err(StoreError::Internal(_))
-    ));
-    let mut visited = Vec::new();
-    let error = visit_import_members(&conn, 0, None, None, |source| {
-        visited.push(source.observation);
-        Err(StoreError::Conflict("synthetic visitor refusal".into()))
-    });
-    assert!(matches!(error, Err(StoreError::Conflict(_))));
-    // The visit stops at the first member it refuses, in commit order.
-    assert_eq!(visited, vec!["root-a"]);
-}
-
-#[test]
-fn import_members_move_their_import_counters() {
-    let conn = Connection::open_in_memory().unwrap();
-    crate::schema::ensure_index(&conn).unwrap();
-    let counter = |import: &str| -> Option<i64> {
-        conn.query_row(
-            "SELECT commit_number FROM import_change WHERE import_id=?1",
-            [import],
-            |row| row.get(0),
+    take_in_members(&conn, 1, 2).unwrap();
+    let rows = || {
+        conn.prepare(
+            "SELECT import_id,source_id,sidecar,commit_number FROM import_member
+        JOIN import_change USING(import_id) ORDER BY import_id",
         )
-        .optional()
+        .unwrap()
+        .query_map([], |r| {
+            <(String, Option<String>, Option<String>, i64)>::try_from(r)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap()
     };
-    for (observation, import) in [("one", "import-a"), ("two", "import-b")] {
-        let member = ObservedMember {
-            observation: observation.into(),
-            input: "shared-input".into(),
-            origin: "chatgpt".into(),
-            membership: crate::ImportMember {
-                version: 1,
-                import_id: import.into(),
-                member: format!("{observation}.bin"),
-                authorship: None,
-                format: None,
-            },
-        };
-        project_member(&conn, &member, None, None).unwrap();
-    }
     assert_eq!(
-        (counter("import-a"), counter("import-b")),
-        (Some(1), Some(1))
+        rows(),
+        [("b".into(), None, Some("library_files.json".into()), 1)]
     );
-    count_input_change(&conn, "shared-input").unwrap();
+    take_in_members(&conn, 0, 2).unwrap();
+    take_in_members(&conn, 0, 2).unwrap();
     assert_eq!(
-        (counter("import-a"), counter("import-b")),
-        (Some(2), Some(2))
+        rows(),
+        [
+            ("a".into(), Some("file-First".into()), None, 1),
+            ("b".into(), None, Some("library_files.json".into()), 1)
+        ]
     );
-    count_input_change(&conn, "unrelated-input").unwrap();
-    assert_eq!(
-        (counter("import-a"), counter("import-b")),
-        (Some(2), Some(2))
-    );
+    conn.execute(
+        "UPDATE inputs.observation SET details_json=?1 WHERE id='c'",
+        [r#"{"import":{"version":99,"import_id":"c","member":"other.dat"}}"#],
+    )
+    .unwrap();
+    assert!(take_in_members(&conn, 2, 3).is_err());
+    assert_eq!(rows().len(), 2);
 }
 
 #[test]
-fn an_identical_reimport_is_not_counted_and_asset_rows_report_only_real_changes() {
+fn ranged_observations_cover_completion_and_appends_only_at_the_same_location() {
     let conn = Connection::open_in_memory().unwrap();
-    crate::schema::ensure_index(&conn).unwrap();
-    let counter = || -> Option<i64> {
-        conn.query_row(
-            "SELECT commit_number FROM import_change WHERE import_id='import-a'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()
-        .unwrap()
-    };
-    let member = ObservedMember {
-        observation: "one".into(),
-        input: "input-a".into(),
-        origin: "chatgpt".into(),
-        membership: crate::ImportMember {
-            version: 1,
-            import_id: "import-a".into(),
-            member: "one.bin".into(),
-            authorship: None,
-            format: None,
-        },
-    };
-    // First sight counts; seeing the same member again does not.
-    project_member(&conn, &member, None, None).unwrap();
-    assert_eq!(counter(), Some(1));
-    project_member(&conn, &member, None, None).unwrap();
-    assert_eq!(counter(), Some(1));
-    // Learning a source identity is a real change.
-    project_member(&conn, &member, Some("source-1"), None).unwrap();
-    assert_eq!(counter(), Some(2));
-    project_member(&conn, &member, Some("source-1"), None).unwrap();
-    assert_eq!(counter(), Some(2));
-
-    // Asset metadata and sidecars: only a different stored row changes.
-    let row = |name: &'static str| MetadataRow {
-        input: "input-a",
-        sidecar: "sidecar.json",
-        ordinal: 0,
-        source_id: "source-1",
-        name: Some(name),
-        media_type: Some("image/png"),
-        size: Some("10".into()),
-        target: None,
-    };
-    assert!(put_metadata(&conn, &row("a.png")).unwrap());
-    assert!(!put_metadata(&conn, &row("a.png")).unwrap());
-    assert!(put_metadata(&conn, &row("b.png")).unwrap());
-    assert!(put_sidecar(&conn, "input-a", "sidecar.json", "v1", None).unwrap());
-    assert!(!put_sidecar(&conn, "input-a", "sidecar.json", "v1", None).unwrap());
-    assert!(put_sidecar(&conn, "input-a", "sidecar.json", "v1", Some("bad json")).unwrap());
-    assert!(reset_metadata(&conn, "input-a", "sidecar.json").unwrap());
-    assert!(!reset_metadata(&conn, "input-a", "sidecar.json").unwrap());
+    conn.execute_batch(
+        "ATTACH DATABASE ':memory:' AS inputs;
+         CREATE TABLE inputs.revision(input TEXT,number INTEGER,chain INTEGER,length INTEGER,commit_number INTEGER);
+         CREATE TABLE inputs.observation(id TEXT,input TEXT,revision INTEGER,chain INTEGER,length INTEGER,
+             commit_number INTEGER,kind TEXT,machine TEXT,path_bytes BLOB,file_length INTEGER);
+         INSERT INTO inputs.revision VALUES ('body',1,1,10,1),('body',2,1,12,2),('body',3,1,14,4);
+         INSERT INTO inputs.observation VALUES
+             ('a','body',1,NULL,3,1,'first','machine',x'61',10),
+             ('b','body',2,NULL,12,3,'back','machine',x'62',12);"
+    ).unwrap();
+    assert!(!received::observed_length(&conn, "a", 3).unwrap());
+    assert!(received::observed_length(&conn, "a", 10).unwrap());
+    assert!(received::observed_length(&conn, "a", 12).unwrap());
+    assert!(!received::observed_length(&conn, "a", 14).unwrap());
+    assert!(received::observed_length(&conn, "b", 14).unwrap());
 }
 
 /// The imports of the inputs of a session's messages, walking every message.
 const BY_MESSAGES: &str =
     "SELECT DISTINCT im.import_id, coalesce(c.commit_number,0) AS commit_number
      FROM session s JOIN message m ON m.session_pk=s.pk
-     JOIN input_key i ON i.pk=m.input_pk
+     JOIN message_parse p ON p.pk=m.statement_pk AND p.message_pk=m.pk
+     JOIN input_key i ON i.pk=p.input_pk
      JOIN import_member im ON im.input=i.id
      LEFT JOIN import_change c ON c.import_id=im.import_id
      WHERE s.id=?1 ORDER BY im.import_id";
@@ -392,7 +290,7 @@ fn a_session_attachment_version_reads_its_inputs_not_its_messages() {
     let index = crate::archive::open_write(&archive.archive.index_db(), 64).unwrap();
     index
         .execute_batch(
-            "INSERT INTO import_member VALUES
+            "INSERT INTO import_member(observation,import_id,input,member,source_id,sidecar) VALUES
                ('observation-small','import-small','input-small','member-small',NULL,NULL),
                ('observation-large','import-large','input-large','member-large',NULL,NULL),
                ('observation-both','import-both','input-small','member-both',NULL,NULL);

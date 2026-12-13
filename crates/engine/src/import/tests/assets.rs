@@ -23,6 +23,93 @@ fn message_id() -> polylogue_model::MessageId {
 }
 
 #[test]
+fn admitted_package_resolves_sidecars_in_an_already_caught_up_index() {
+    let w = ClaudeHome::new();
+    let package = |directory: &str, attachment_name: &str| {
+        let directory = w.dir.path().join(directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("conversations.json"), conversation()).unwrap();
+        std::fs::write(directory.join("file-Native.dat"), b"native bytes").unwrap();
+        std::fs::write(
+            directory.join("conversation_asset_file_names.json"),
+            serde_json::to_vec(&serde_json::json!({"file-Native.dat":attachment_name})).unwrap(),
+        )
+        .unwrap();
+        directory
+    };
+    let (mut engine, _lock) = engine(&w, 1024);
+    let first = engine.import(&[package("first", "first.png")]).unwrap();
+    assert_eq!(first.readable, Readable::Now);
+    engine.run_until_idle().unwrap();
+
+    let mut accepted = engine
+        .file_import()
+        .admit(
+            &[package("second", "named.png")],
+            &ImportOptions::default(),
+            || Ok(()),
+            |group| {
+                engine.received_files(group);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        accepted
+            .report
+            .members
+            .iter()
+            .filter(|member| member.accepted.is_some())
+            .count(),
+        3
+    );
+    assert_eq!(accepted.report.already_stored.len(), 2);
+    // The index has taken in the archive commit and has a current parse of
+    // the same transcript. This import's attachment namespace is still new.
+    engine
+        .writer
+        .followed(accepted.report.position, None)
+        .unwrap();
+    assert!(!accepted.observe(&engine.reads.reader().unwrap()).unwrap());
+    assert_eq!(accepted.report.packages[0].sessions, 1);
+    assert!(matches!(
+        &accepted.report.readable,
+        Readable::Incomplete { .. }
+    ));
+    let mut work = Report::default();
+    let through = accepted.report.position.inputs;
+    engine
+        .drive_catch_up(
+            &mut work,
+            Some(Instant::now() + Duration::from_secs(10)),
+            |engine| Ok(engine.catch_up.caught_up(through)),
+        )
+        .unwrap();
+    engine.flush(&mut work).unwrap();
+    engine.writer.summarize().unwrap();
+    assert!(work.errors.is_empty(), "{work:?}");
+
+    let reader = engine.reads.reader().unwrap();
+    assert!(accepted.observe(&reader).unwrap());
+    assert_eq!(accepted.into_report().readable, Readable::Now);
+    let resolution = reader.attachment(&message_id(), 0, 0).unwrap();
+    assert_eq!(
+        resolution.state,
+        polylogue_store::assets::AttachmentState::Available
+    );
+    assert!(
+        resolution.matches[0]
+            .names
+            .iter()
+            .any(|name| name == "named.png")
+    );
+    assert_eq!(
+        resolution.matches[0].blob,
+        Some(polylogue_model::BlobHash::of(b"native bytes"))
+    );
+}
+
+#[test]
 fn source_scoped_assets_survive_provider_removal_and_rebuild_without_changing_messages() {
     let w = ClaudeHome::new();
     let directory = w.dir.path().join("account");
@@ -69,7 +156,13 @@ fn source_scoped_assets_survive_provider_removal_and_rebuild_without_changing_me
             resolution.source.blob, None,
             "source Attachment must remain unchanged"
         );
-        let hash=reader.query("SELECT hex(m.version_hash) AS hash FROM message m WHERE m.id='chatgpt:asset-message'",&[]).unwrap();
+        let hash = reader
+            .query(
+                "SELECT hex(p.hash) AS hash FROM message m
+                 JOIN message_parse p ON p.pk=m.statement_pk WHERE m.id='chatgpt:asset-message'",
+                &[],
+            )
+            .unwrap();
         if let Some(previous) = &previous {
             assert_eq!(previous, &hash);
         } else {
@@ -142,13 +235,15 @@ fn same_chatgpt_export_member_must_match_the_declared_attachment_size() {
             assert_eq!(state, AttachmentState::Unavailable);
         }
         let (message, shown) = reader.message_with_block_selection(&id).unwrap().unwrap();
-        let slots = polylogue_model::attachment_binding::attachment_slots(
-            &message.blocks,
-            &shown.block_ordinals,
-        );
-        let bindings = reader
-            .current_attachment_bindings(&id, shown.source_version, &slots)
+        let export = reader
+            .export_attachments(&message, shown.source_version, &shown.block_ordinals)
             .unwrap();
+        assert_eq!(export.slots[&(0, 0)].binding, resolution.binding);
+        assert_eq!(
+            export.bodies.len(),
+            usize::from(state == AttachmentState::Available)
+        );
+        let bindings = export.bindings;
         let [binding] = bindings.as_slice() else {
             panic!("expected one attachment namespace: {bindings:?}");
         };
@@ -207,7 +302,8 @@ fn chatgpt_attachment_uses_only_compatible_current_export_sources() {
     assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
     assert_eq!(
         w.count(&format!(
-            "SELECT count(*) AS n FROM message m JOIN input_key i ON i.pk=m.input_pk
+            "SELECT count(*) AS n FROM message m JOIN message_parse p ON p.pk=m.statement_pk
+             JOIN input_key i ON i.pk=p.input_pk
              WHERE m.id='chatgpt:asset-message' AND i.id='{chosen_input}'"
         )),
         1,
@@ -224,6 +320,19 @@ fn chatgpt_attachment_uses_only_compatible_current_export_sources() {
             reader.attachment_range(asset, 0..asset.size).unwrap(),
             bytes
         );
+        // An agreeing export can supply bytes locally without turning its
+        // unrelated receiving namespace into a claim of the selected input.
+        let (message, shown) = reader
+            .message_with_block_selection(&message_id())
+            .unwrap()
+            .unwrap();
+        let export = reader
+            .export_attachments(&message, shown.source_version, &shown.block_ordinals)
+            .unwrap();
+        assert_eq!(export.slots[&(0, 0)].binding, resolution.binding);
+        assert!(export.bodies.is_empty());
+        assert_eq!(export.bindings.len(), 1);
+        assert!(export.bindings[0].candidates.is_empty());
     }
 
     let (conflict, _) = package(

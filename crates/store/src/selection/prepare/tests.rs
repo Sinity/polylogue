@@ -120,12 +120,6 @@ fn accepting_preparation_uses_original_rows() {
             .code(),
         polylogue_model::Code::NotYetAvailable
     );
-    let refused =
-        prepare_query_plan_on(original, &tx, &missing, &Bindings::default(), None).unwrap_err();
-    let message = refused.to_string();
-    let roundtrip = SelectionError::from(refused.into_store_error());
-    assert_eq!(roundtrip.code(), polylogue_model::Code::NotYetAvailable);
-    assert_eq!(roundtrip.to_string(), message);
     let mut supplied = Bindings {
         origins: vec!["test".into()],
         ..Default::default()
@@ -142,6 +136,7 @@ fn accepting_preparation_uses_original_rows() {
     let prepared = prepare_query_plan_on(original, &tx, "query:focus", &supplied, None).unwrap();
     let loaded = named_definitions(original, &tx, "query:focus", &[], None)
         .unwrap()
+        .1
         .saved;
     assert_eq!(loaded["focus"][0].hash, object.id);
     assert_eq!(loaded["focus"][0].denominator, Some(object.id));
@@ -319,6 +314,7 @@ fn numeric_saved_revision_binds_the_original_recorded_question_and_body() {
         let text = format!("query:{spelling}");
         let loaded = named_definitions(conn, conn, &text, &[], None)
             .unwrap()
+            .1
             .saved;
         let definition = &loaded[spelling][0];
         assert_eq!(definition.revision, id);
@@ -359,25 +355,32 @@ fn numeric_saved_revision_binds_the_original_recorded_question_and_body() {
     );
 }
 
-/// Two prepared queries sharing a prefix are ambiguous, as stored ones are
-/// (docs/references.md, hash prefixes).
 #[test]
-fn provisional_prefix_shared_by_two_questions_is_ambiguous() {
+fn provisional_prefix_counts_distinct_hashes_across_both_sources() {
     let plan =
-        polylogue_query::plan::prepare("sessions where repo:new", &Bindings::default(), |_| Ok(()))
-            .unwrap();
-    let mut provisional = ProvisionalQueries::default();
-    provisional.record(&plan).unwrap();
-    let prefix = plan.query_id().to_string()[..12].to_owned();
+        |text| polylogue_query::plan::prepare(text, &Bindings::default(), |_| Ok(())).unwrap();
+    let first = plan("sessions | limit 27438");
+    let second = plan("sessions | limit 90630");
+    let prefix = "de3cc785";
+    for query in [&first, &second] {
+        assert!(query.query_id().to_string().starts_with(prefix));
+    }
+    let mut pending = ProvisionalQueries::default();
+    pending.record(&first).unwrap();
     assert_eq!(
-        provisional.by_prefix(&prefix).unwrap(),
-        Some(plan.query_id())
+        pending.by_prefix(prefix, Some(first.query_id())).unwrap(),
+        Some(first.query_id())
     );
-    assert_eq!(provisional.by_prefix("ffffffffffff").unwrap(), None);
-    let twin = provisional.object(plan.query_id()).unwrap().clone();
-    provisional.objects.insert("twin".into(), twin);
     assert_eq!(
-        provisional.by_prefix(&prefix).unwrap_err().kind(),
+        pending
+            .by_prefix(prefix, Some(second.query_id()))
+            .unwrap_err()
+            .kind(),
+        polylogue_model::Code::Ambiguous
+    );
+    pending.record(&second).unwrap();
+    assert_eq!(
+        pending.by_prefix(prefix, None).unwrap_err().kind(),
         polylogue_model::Code::Ambiguous
     );
 }

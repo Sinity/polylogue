@@ -1,9 +1,6 @@
-//! Reading transcript lines (`transcript_line`), which the
-//! session summary writes ([`crate::summary::lines`]): a session's lines in
-//! a range either way, their counts before a place, the lines of one kind,
-//! and a call's lines. A read of a session whose summary is pending asks the
-//! summary worker for that session first and waits for it, so a read made
-//! right after a commit shows what the commit wrote.
+//! Read transcript lines and counters in the same snapshot as their source
+//! rows. Composition publishes them together, independently of pending
+//! session figures.
 use crate::ConnExt as _;
 use crate::read::SessionMessageSource;
 use crate::row::Rows as _;
@@ -15,7 +12,7 @@ use polylogue_model::{
     read::{EntryClass, IndexEntry, ItemCounts},
 };
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 pub(crate) mod entry_bytes;
 
@@ -100,11 +97,6 @@ pub(crate) fn line_version(conn: &Connection, session_pk: i64) -> Result<Option<
         })
         .transpose()
 }
-
-/// How many times one reader waits for summaries before it reads the lines
-/// as stored: a session written to faster than its summary is computed
-/// does not hold a read without a deadline forever.
-const SUMMARY_WAITS: u64 = 8;
 
 /// The stored entries of a session from `from` on.
 pub(crate) fn stored_entries(
@@ -411,26 +403,6 @@ pub struct StoredRecord {
 }
 
 impl Reader<'_> {
-    /// Source-declared copied prefixes of this physical session, independent
-    /// of whether a provider relationship is recorded.
-    pub fn copied_prefixes(&self, id: &SessionId) -> Result<Vec<SessionId>> {
-        let conn = self.conn()?;
-        let mut parents: BTreeSet<String> = conn
-            .prepare_cached("SELECT DISTINCT parent_id FROM shared_prefix WHERE child_id=?1")?
-            .query_map([id.to_string()], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        parents.extend(
-            crate::lineage::inherited_prefixes(conn, &id.to_string())?
-                .into_iter()
-                .filter(|(_, branch_point, copies)| *copies && branch_point.is_none())
-                .map(|(parent, _, _)| parent),
-        );
-        parents
-            .iter()
-            .map(|parent| SessionId::parse(parent).map_err(StoreError::stored_data))
-            .collect()
-    }
-
     /// A session's own message count, as derived, when it is stored and
     /// counted.
     pub fn own_message_count(&self, id: &SessionId) -> Result<Option<u64>> {
@@ -457,17 +429,17 @@ impl Reader<'_> {
                         (
                             row.input_pk,
                             row.input,
-                            row.source_chain,
-                            row.source_start,
-                            row.source_end,
+                            Some(row.source_chain),
+                            Some(row.source_start),
+                            Some(row.source_end),
                         )
                     })
             }
             RecordTable::Event => {
                 let key = crate::row_keys::read_rows(conn, crate::row_keys::Keyed::Event, id)?;
                 conn.prepare_cached(
-                    "SELECT e.input_pk, i.id, e.source_chain, e.source_start, e.source_start+e.source_length
-                     FROM event e JOIN input_key i ON i.pk=e.input_pk
+                    "SELECT p.input_pk, i.id, p.chain, p.source_start, p.source_start+p.source_length
+                     FROM event e JOIN event_parse p ON p.pk=e.statement_pk JOIN input_key i ON i.pk=p.input_pk
                      WHERE e.pk IN (SELECT value FROM json_each(?1))",
                 )?
                 .query_row([key], |row| <(_, _, _, _, _)>::try_from(row))
@@ -481,11 +453,9 @@ impl Reader<'_> {
             Some(end) => end,
             None => conn.scalar("SELECT coalesce(
                     (SELECT min(s) FROM (
-                        SELECT source_start AS s FROM message WHERE input_pk = ?1 AND source_chain = ?2 AND source_start > ?3
+                        SELECT min(source_start) AS s FROM message_parse WHERE input_pk = ?1 AND chain = ?2 AND source_start > ?3
                         UNION ALL
-                        SELECT source_start FROM message_other_parse WHERE input_pk = ?1 AND chain = ?2 AND source_start > ?3
-                        UNION ALL
-                        SELECT source_start FROM event WHERE input_pk = ?1 AND source_chain = ?2 AND source_start > ?3)),
+                        SELECT min(source_start) FROM event_parse WHERE input_pk = ?1 AND chain = ?2 AND source_start > ?3)),
                     (SELECT parsed_length FROM parse_state WHERE input_pk = ?1 AND chain = ?2),
                     ?3)", params![input_pk, chain, start])?,
         };
@@ -498,12 +468,10 @@ impl Reader<'_> {
         Ok(Some(StoredRecord { input, bytes }))
     }
 
-    /// A session's lines, or `None` when the session is not stored. One
-    /// range scan, after the session's summary when it is pending. A stored
-    /// session with no lines (none summarized, or its last line moved to
-    /// another session) reads as empty.
+    /// A stored session with no lines reads as empty. Only a missing
+    /// session returns `None`.
     pub fn item_index(&self, id: &SessionId) -> Result<Option<StoredItems>> {
-        let Some(pk) = self.summarized(id)? else {
+        let Some(crate::row::SessionPk(pk)) = self.session_pk(id)? else {
             return Ok(None);
         };
         let Some(state) = crate::summary::lines::state(self.conn()?, pk)? else {
@@ -524,10 +492,9 @@ impl Reader<'_> {
     }
 
     /// What a session parse needs of a session before reading any of its
-    /// lines, or `None` when the session is not stored: read after the
-    /// session's summary when it is pending.
+    /// lines, or `None` when the session is not stored.
     pub fn item_state(&self, id: &SessionId) -> Result<Option<ItemState>> {
-        let Some(pk) = self.summarized(id)? else {
+        let Some(crate::row::SessionPk(pk)) = self.session_pk(id)? else {
             return Ok(None);
         };
         let Some(state) = crate::summary::lines::state(self.conn()?, pk)? else {
@@ -547,38 +514,6 @@ impl Reader<'_> {
             entries: counter(state.entries)?,
             counts: decode_counts(&state.counts)?,
         }))
-    }
-
-    /// Waits for the summary of a session that is pending: the summary worker
-    /// for the reader's index is asked for it, this reader's read ends, and the
-    /// next access starts a read that sees what the summary wrote. Without
-    /// a worker (no writer in this process), the lines are read as stored. The wait ends with the reader's limit.
-    fn summarized(&self, session: &SessionId) -> Result<Option<i64>> {
-        while self.restarts() < SUMMARY_WAITS {
-            let Some(crate::row::SessionPk(session_pk)) = self.session_pk(session)? else {
-                return Ok(None);
-            };
-            let pending: bool = self
-                .conn()?
-                .prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM summary_pending WHERE session_pk = ?1)",
-                )?
-                .query_row([session_pk], |row| row.get(0))?;
-            if !pending {
-                return Ok(Some(session_pk));
-            }
-            let files = self.index_files()?;
-            let Some(answer) = files.summaries.ask(session.clone()) else {
-                return Ok(Some(session_pk));
-            };
-            let index = files.identity;
-            self.restart()?;
-            if !answer.wait(self.limit(), self.archive().stop())? && self.index_identity()? == index
-            {
-                break;
-            }
-        }
-        Ok(self.session_pk(session)?.map(|pk| pk.0))
     }
 
     /// Entries in `from..until`, forward from `from` or backward from

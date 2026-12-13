@@ -127,7 +127,7 @@ fn fixture(dir: &std::path::Path) -> crate::Fixture {
     crate::Fixture::new(&dir.join("archive"), &dir.join("home"), &dir.join("config"))
 }
 fn capture(id: &str, text: &str) -> serde_json::Value {
-    serde_json::json!({"schema_version":1,"polylogue_capture_kind":"browser_llm_session",
+    serde_json::json!({"capture_id":"extension-01800000-0000-7000-8000-000000000000:01800000-0000-7000-8000-000000000001","schema_version":2,"polylogue_capture_kind":"browser_llm_session",
         "provenance":{"captured_at":"2026-10-24T00:00:00Z","source_url":format!("https://chatgpt.com/c/{id}")},
         "session":{"provider":"chatgpt","provider_session_id":id,"turns":[{"provider_turn_id":"m1","role":"user","text":text}]}})
 }
@@ -144,6 +144,11 @@ fn capture_with_daemon_down_is_spooled() {
     );
     assert_eq!(saved["outcome"], "ok");
     assert_eq!(saved["value"]["new"], true);
+    let inspected = native(
+        &environment,
+        &json!({"version":2,"type":"inspect","receipt":saved["value"]["receipt"]}),
+    );
+    assert_eq!(inspected["value"]["conversation"]["messages"], 1);
     let spool = native(
         &environment,
         &json!({"version":2,"type":"spooled","provider":"chatgpt","ids":["offline","absent"]}),
@@ -192,7 +197,7 @@ fn capture_over_one_megabyte_arrives_in_parts_and_is_stored_whole() {
         polylogue_model::capture_log::MAGIC.len() + polylogue_model::capture_log::HEADER_LEN;
     assert_eq!(&stored[start..], body.as_bytes());
     assert_eq!(
-        saved["value"]["hash"],
+        saved["value"]["receipt"]["digest"],
         blake3::hash(body.as_bytes()).to_hex().as_str()
     );
 }
@@ -214,13 +219,6 @@ fn host_forwards_an_operation_by_name() {
         answer["value"],
         json!({"provider":"chatgpt","conversations":[{"id":"not-captured","session":"chatgpt:not-captured","messages":null,"downloading":null,"files_missing":null,"last_captured_at":null}]})
     );
-    let refused = native(
-        &environment,
-        &json!({"version":2,"type":"call","operation":"internal capture-files",
-        "arguments":{"capture":"{}"},"request_id":"invalid-capture"}),
-    );
-    assert_eq!(refused["outcome"], "error");
-    assert_eq!(refused["error"]["reason"]["name"], "capture_unreadable");
 }
 
 #[test]
@@ -304,7 +302,7 @@ fn a_native_selection_note_is_readable_by_cli_after_daemon_restart() {
         }
     };
     let daemon = start();
-    let capture = json!({"schema_version":1,"polylogue_capture_kind":"browser_llm_session",
+    let capture = json!({"capture_id":"extension-01800000-0000-7000-8000-000000000000:01800000-0000-7000-8000-000000000002","schema_version":2,"polylogue_capture_kind":"browser_llm_session",
         "provenance":{"captured_at":"2026-10-24T00:00:00Z","source_url":"https://chatgpt.com/c/passage"},
         "session":{"provider":"chatgpt","provider_session_id":"passage","turns":[{"provider_turn_id":"native-message","role":"assistant","text":"Exact  selected\nquote"}]}});
     assert_eq!(native("capture", &capture).0, 200);
@@ -353,7 +351,7 @@ fn a_native_selection_note_is_readable_by_cli_after_daemon_restart() {
 
 /// Web chats driven as a person drives them: `send`, `answer`, `start --in`
 /// and `import PROVIDER` on the command line against a running daemon, and
-/// the popup's Allow through the shared operation.
+/// the popup's Deny through the shared operation.
 #[test]
 fn web_chat_acts_run_through_the_command_line_and_the_popup() {
     use serde_json::{Value, json};
@@ -391,7 +389,16 @@ fn web_chat_acts_run_through_the_command_line_and_the_popup() {
         "a turn the operator approves",
     ]);
     assert!(found(&held, "status", "awaiting_approval"), "{held}");
-    let allowed = json_of(&["session:chatgpt:conv-1", "answer", "allow"]);
+    let answer = ["--json", "session:chatgpt:conv-1", "answer", "allow"];
+    let unattended = environment.command().args(answer).output().unwrap();
+    assert!(!unattended.status.success(), "{unattended:?}");
+    let refusal: Value = serde_json::from_slice(&unattended.stdout).unwrap();
+    assert_eq!(refusal["error"]["code"], "refused", "{refusal}");
+
+    // The refused answer leaves the original turn available to the operator.
+    let approved = environment.operator_output(&answer);
+    assert!(approved.status.success(), "{approved:?}");
+    let allowed: Value = serde_json::from_slice(&approved.stdout).unwrap();
     assert!(found(&allowed, "status", "queued"), "{allowed}");
 
     let draft = json_of(&[

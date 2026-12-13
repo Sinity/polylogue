@@ -1,7 +1,7 @@
 use super::*;
 use polylogue_model::{BlobHash, MessageId};
 use polylogue_store::Batch;
-use polylogue_store::assets::{AssetMatch, AttachmentState, ObservedMember};
+use polylogue_store::assets::{AssetMatch, AttachmentState};
 use polylogue_store::source_read::{RawRange, ReadRoute};
 use polylogue_testkit::ClaudeHome;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -60,23 +60,18 @@ fn import(engine: &mut Engine, path: &Path) {
     assert!(report.work.errors.is_empty(), "{report:?}");
 }
 
-fn observed(reader: &polylogue_store::Reader<'_>, member: &str) -> ObservedMember {
+fn observed(reader: &polylogue_store::Reader<'_>, member: &str) -> polylogue_store::ImportMember {
     let rows = reader.query(
-        "SELECT id,input,details_json FROM inputs.observation WHERE json_extract(details_json,'$.import.member')=?1",
+        "SELECT details_json FROM inputs.observation WHERE json_extract(details_json,'$.import.member')=?1",
         &[polylogue_store::SqlValue::Text(member.into())],
     ).unwrap();
     assert_eq!(rows.len(), 1);
     let details: serde_json::Value =
         serde_json::from_str(rows[0]["details_json"].as_str().unwrap()).unwrap();
-    ObservedMember {
-        observation: rows[0]["id"].as_str().unwrap().into(),
-        input: rows[0]["input"].as_str().unwrap().into(),
-        origin: crate::import::KEPT.into(),
-        membership: serde_json::from_value(details["import"].clone()).unwrap(),
-    }
+    serde_json::from_value(details["import"].clone()).unwrap()
 }
 
-fn available(engine: &Engine) -> (AssetMatch, ObservedMember) {
+fn available(engine: &Engine) -> AssetMatch {
     let reader = engine.reads.reader().unwrap();
     let selected = reader.attachment(&message(), 0, 0).unwrap();
     assert_eq!(selected.state, AttachmentState::Available);
@@ -88,8 +83,7 @@ fn available(engine: &Engine) -> (AssetMatch, ObservedMember) {
     assert_eq!(reader.attachment_hash(&asset).unwrap(), BlobHash::of(b""));
     assert!(reader.attachment_range(&asset, 0..0).unwrap().is_empty());
     assert!(reader.attachment_range(&asset, 0..1).is_err());
-    let member = observed(&reader, MEMBER);
-    (asset, member)
+    asset
 }
 
 #[test]
@@ -100,7 +94,7 @@ fn real_directory_and_zip_empty_members_survive_provider_removal_reopen_and_rebu
         let expected = {
             let (mut engine, _lock) = engine(&home, 1024);
             import(&mut engine, &provider);
-            available(&engine).0
+            available(&engine)
         };
         if zipped {
             std::fs::remove_file(&provider).unwrap();
@@ -114,7 +108,7 @@ fn real_directory_and_zip_empty_members_survive_provider_removal_reopen_and_rebu
             let (mut engine, _lock) = engine(&home, 1024);
             let pass = engine.run_until_idle().unwrap();
             assert!(pass.errors.is_empty(), "{pass:?}");
-            assert_eq!(available(&engine).0, expected);
+            assert_eq!(available(&engine), expected);
             assert_eq!(
                 home.count("SELECT count(*) AS n FROM inputs.extent WHERE length=0"),
                 0
@@ -130,7 +124,7 @@ fn missing_or_corrupt_empty_frames_are_refused() {
         let provider = package(&home, false, true);
         let (mut engine, _lock) = engine(&home, 1024);
         import(&mut engine, &provider);
-        let (asset, _) = available(&engine);
+        let asset = available(&engine);
         let extent = engine
             .blobs
             .extent(&hashed_blobs::Hash(BlobHash::of(b"").0))
@@ -171,19 +165,13 @@ fn missing_or_corrupt_empty_frames_are_refused() {
             file.sync_all().unwrap();
         }
         assert!(rejected.into_iter().all(|rejected| rejected));
-        assert_eq!(available(&engine).0, asset);
+        assert_eq!(available(&engine), asset);
     }
 }
 
 fn unrelated_empty_blob(engine: &Engine) {
     let prepared = engine.archive.prepare_bytes(b"".as_slice()).unwrap();
-    engine
-        .writer
-        .store_blob(
-            polylogue_store::NewBlob::whole(prepared.hash(), prepared.len()),
-            Some(prepared),
-        )
-        .unwrap();
+    engine.writer.store_blob(prepared).unwrap();
 }
 
 fn unavailable(engine: &Engine) {
@@ -195,12 +183,15 @@ fn unavailable(engine: &Engine) {
 
 fn no_empty_input(engine: &Engine) {
     let reader = engine.reads.reader().unwrap();
-    assert!(
-        reader
-            .asset_source(&BlobHash::of(b"").to_string())
-            .unwrap()
-            .is_none()
-    );
+    let rows = reader
+        .query(
+            "SELECT member FROM import_member WHERE input=?1 AND body_hash IS NOT NULL",
+            &[polylogue_store::SqlValue::Text(
+                BlobHash::of(b"").to_string(),
+            )],
+        )
+        .unwrap();
+    assert!(rows.is_empty());
 }
 
 #[test]
@@ -221,17 +212,16 @@ fn mismatched_source_reads_cannot_borrow_an_empty_body() {
         let (mut engine, _lock) = engine(&home, 1024);
         import(&mut engine, &provider);
         unrelated_empty_blob(&engine);
-        let namespace = observed(&engine.reads.reader().unwrap(), "conversations.json")
-            .membership
-            .import_id;
+        let namespace = observed(&engine.reads.reader().unwrap(), "conversations.json").import_id;
         let path = home.dir.path().join(MEMBER);
         std::fs::write(&path, b"").unwrap();
         let prepared = engine
             .archive
             .prepare_bytes(std::fs::File::open(&path).unwrap())
             .unwrap();
-        let mut observation = engine.observation(&path, None);
+        let mut observation = engine.config.observation(&path, None);
         observation.import = Some(polylogue_store::ImportMember {
+            not_expanded: None,
             version: 1,
             import_id: namespace,
             member: MEMBER.into(),
@@ -271,16 +261,17 @@ fn mismatched_source_reads_cannot_borrow_an_empty_body() {
                 release: Default::default(),
             },
         );
-        if matches!(invalid, "machine" | "path") {
+        if invalid != "absent" {
             assert!(
                 result.is_err(),
                 "mismatched {invalid} source read was accepted"
             );
         } else {
-            // The writer accepts these; the reader refuses the mismatch.
+            // Without a read, the reader cannot attribute an empty blob.
             result.unwrap();
             engine
-                .refresh_import_assets(&mut Report::default())
+                .writer
+                .followed(engine.writer.archive().committed_position(), None)
                 .unwrap();
         }
         unavailable(&engine);
@@ -294,7 +285,7 @@ fn saved_empty_selection_refuses_a_real_nonempty_source_rewrite() {
     let provider = package(&home, false, true);
     let (mut engine, _lock) = engine(&home, 1024);
     import(&mut engine, &provider);
-    let (asset, _) = available(&engine);
+    let asset = available(&engine);
     let path = home.dir.path().join("actual-rewrite.dat");
     std::fs::write(&path, b"replacement bytes").unwrap();
     let prepared = engine
@@ -312,7 +303,7 @@ fn saved_empty_selection_refuses_a_real_nonempty_source_rewrite() {
                     route: polylogue_model::Route::Live,
                 },
                 change: Change::Rewritten,
-                observation: Some(engine.observation(&path, None)),
+                observation: Some(engine.config.observation(&path, None)),
                 continues: false,
                 new_blob: None,
                 blobs: vec![],

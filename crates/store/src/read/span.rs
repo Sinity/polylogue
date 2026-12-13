@@ -1,118 +1,12 @@
-//! A portable span observes only selected original bytes. Resolving a known
-//! prefix never establishes completeness or hashes the unavailable remainder.
-use crate::ConnExt as _;
-use crate::OptionExt as _;
-use crate::{Reader, Result, StoreError};
-use polylogue_model::bundle::{
-    TextSpanOrigin,
-    fragments::seek::{SourceSpanSeek, SourceTextPiece, SourceTextPosition},
-};
-use polylogue_model::{
-    BlobHash, Reference, SpanBounds,
-    bundle::{TextFragmentRange, TextSourceVersion},
-};
+//! Find a trace anchor by checking both bounds against native source text.
+use crate::{OptionExt as _, Reader, Result};
+use polylogue_model::{MessageId, Reason, Reference, SpanBounds, SpanError};
 use std::ops::ControlFlow;
 
-/// Keeps the Reader snapshot that resolved both coordinate bounds.
-/// The version identifies the original value; selected bytes cannot verify it.
-pub struct SpanSource<'reader, 'pool> {
-    reader: &'reader Reader<'pool>,
-    origin: TextSpanOrigin,
-    version: TextSourceVersion,
-    coverage: TextFragmentRange,
-    committed: Option<u64>,
-    seek: SourceSpanSeek,
-}
-impl SpanSource<'_, '_> {
-    pub fn container(&self) -> &Reference {
-        let Reference::Span { container, .. } = &self.origin.reference else {
-            unreachable!("a selected span has a span reference")
-        };
-        container
-    }
-    /// The original coordinates of the selected source, bound to the concrete
-    /// message or tool result block before source evidence is stored.
-    pub fn origin(&self) -> &TextSpanOrigin {
-        &self.origin
-    }
-    pub fn version(&self) -> &TextSourceVersion {
-        &self.version
-    }
-    pub fn coverage(&self) -> TextFragmentRange {
-        self.coverage
-    }
-    pub fn committed(&self) -> Option<u64> {
-        self.committed
-    }
-
-    pub fn seek(&self) -> SourceSpanSeek {
-        self.seek
-    }
-
-    /// Seeks directly to the bound source-text piece, never decoding earlier bodies.
-    pub fn visit_text(
-        &self,
-        mut visit: impl FnMut(&str) -> Result<ControlFlow<()>>,
-    ) -> Result<ControlFlow<()>> {
-        self.reader.check()?;
-        if self.seek.start.piece == SourceTextPiece::Empty {
-            return Ok(ControlFlow::Continue(()));
-        }
-        let mut first = true;
-        let mut ended = false;
-        let mut cancelled = false;
-        let mut selected = 0u64;
-        self.reader.source_text_while(
-            self.container(),
-            false,
-            Some(&self.seek.start),
-            &mut |piece, text| {
-                self.reader.check()?;
-                let start = if first { self.seek.start.byte } else { 0 };
-                first = false;
-                let end = if piece == self.seek.end.piece {
-                    ended = true;
-                    self.seek.end.byte
-                } else {
-                    text.len() as u64
-                };
-                let start = usize::try_from(start).map_err(|_| stale(self.container()))?;
-                let end = usize::try_from(end).map_err(|_| stale(self.container()))?;
-                let text = text
-                    .get(start..end)
-                    .ok_or_else(|| stale(self.container()))?;
-                selected = selected
-                    .checked_add(text.len() as u64)
-                    .ok_or_else(|| stale(self.container()))?;
-                if !text.is_empty() && visit(text)?.is_break() {
-                    cancelled = true;
-                    return Ok(ControlFlow::Break(()));
-                }
-                Ok(if ended {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                })
-            },
-        )?;
-        self.reader.check()?;
-        if cancelled {
-            return Ok(ControlFlow::Break(()));
-        }
-        if !ended || selected != self.coverage.end - self.coverage.start {
-            return Err(stale(self.container()));
-        }
-        Ok(ControlFlow::Continue(()))
-    }
-}
-impl<'pool> Reader<'pool> {
-    /// Resolves absolute byte/codepoint/UTF-16 bounds in the known original
-    /// prefix. Missing text before either bound remains unavailable. Text after
-    /// the resolved end is not inspected; its bytes and total remain unknown.
-    pub fn select_span_source<'reader>(
-        &'reader self,
-        span: &Reference,
-    ) -> Result<Option<SpanSource<'reader, 'pool>>> {
+impl Reader<'_> {
+    /// Resolve both bounds in the known prefix and report the original block
+    /// at the start. An empty container has no starting block.
+    pub(super) fn span_start(&self, span: &Reference) -> Result<Option<(MessageId, Option<u64>)>> {
         let Reference::Span {
             container,
             unit,
@@ -120,160 +14,59 @@ impl<'pool> Reader<'pool> {
             end,
         } = span
         else {
-            return Err(StoreError::internal("a span source needs a Span reference"));
+            return Err(Reason::TraceTarget {}.into());
         };
-        let bound;
+        let result;
         let container = match container.as_ref() {
-            Reference::Message(id) => {
-                bound = Reference::Message(crate::chain_names::resolved_message(self.conn()?, id)?);
-                &bound
-            }
-            Reference::Block { message, n } => {
-                bound = Reference::Block {
-                    message: crate::chain_names::resolved_message(self.conn()?, message)?,
-                    n: *n,
-                };
-                &bound
-            }
+            Reference::Message(_) | Reference::Block { .. } => container.as_ref(),
             Reference::ToolCall(session, call) => {
                 let Some(block) = super::tool_result_reference(self.conn()?, session, call)? else {
                     return Ok(None);
                 };
-                bound = block;
-                &bound
+                result = block;
+                &result
             }
-            other => other,
-        };
-        let Some((version, committed)) = self.span_identity(container)? else {
-            return Ok(None);
+            _ => return Err(Reason::TraceTarget {}.into()),
         };
         let mut bounds = SpanBounds::new(*unit, *start, *end).map_err(bad_span)?;
         let mut bytes = 0u64;
-        let mut stopped = false;
-        let mut start_position = None;
-        let mut end_position = None;
-        let found = self.source_text_while(container, false, None, &mut |piece, text| {
+        let mut block = None;
+        let source = self.source_text_while(container, &mut |ordinal, text| {
             bounds.push(text).map_err(bad_span)?;
             let next = bytes
                 .checked_add(text.len() as u64)
                 .or_internal("span text length overflows")?;
-            if let Some(bound) = bounds.resolved_start()
-                && bound >= bytes
-                && bound <= next
-                && (start_position.is_none() || bound == bytes)
+            if let Some(start) = bounds.resolved_start()
+                && (bytes..=next).contains(&start)
+                && (block.is_none() || start == bytes)
             {
-                start_position = Some(SourceTextPosition {
-                    piece,
-                    byte: bound - bytes,
-                });
-            }
-            if let Some(bound) = bounds.resolved_end()
-                && bound >= bytes
-                && bound <= next
-                && end_position.is_none()
-            {
-                end_position = Some(SourceTextPosition {
-                    piece,
-                    byte: bound - bytes,
-                });
+                // Prefer the next chunk when the checked end reached it.
+                block = Some(ordinal);
             }
             bytes = next;
-            stopped = bounds.resolved().is_some();
-            Ok(if stopped {
+            Ok(if bounds.resolved().is_some() {
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(())
             })
         })?;
-        if !found {
+        let Some(source) = source else {
             return Ok(None);
-        }
-        let range = bounds.finish().map_err(bad_span)?;
-        let empty = SourceTextPosition {
-            piece: SourceTextPiece::Empty,
-            byte: 0,
         };
-        let seek = SourceSpanSeek {
-            start: start_position.unwrap_or(empty),
-            end: end_position.unwrap_or(empty),
+        bounds.finish().map_err(bad_span)?;
+        let message = match source {
+            Reference::Message(id) | Reference::Block { message: id, .. } => id,
+            _ => return Err(Reason::TraceTarget {}.into()),
         };
-        Ok(Some(SpanSource {
-            reader: self,
-            origin: TextSpanOrigin {
-                reference: Reference::Span {
-                    container: Box::new(container.clone()),
-                    unit: *unit,
-                    start: *start,
-                    end: *end,
-                },
-                start: range.start,
-                end: range.end,
-            },
-            version,
-            coverage: TextFragmentRange {
-                start: range.start,
-                end: range.end,
-                total_bytes: (!stopped).then_some(bytes),
-            },
-            committed,
-            seek,
-        }))
-    }
-    fn span_identity(
-        &self,
-        container: &Reference,
-    ) -> Result<Option<(TextSourceVersion, Option<u64>)>> {
-        match container {
-            Reference::Message(id) | Reference::Block { message: id, .. } => {
-                let pk: Option<i64> = self
-                    .conn()?
-                    .scalar_optional("SELECT pk FROM message WHERE id=?1", [id.to_string()])?;
-                let Some(pk) = pk else { return Ok(None) };
-                let block_selection = self.source_block_selection(pk, container)?;
-                Ok(Some((
-                    TextSourceVersion::ContentHash {
-                        record: Reference::Message(id.clone()),
-                        hash: block_selection.source_version,
-                    },
-                    self.message_commit(id)?,
-                )))
-            }
-            Reference::Document(id) => {
-                let Some(document) = self.select_document(id)? else {
-                    return Ok(None);
-                };
-                let hash =
-                    BlobHash::parse(&document.version()).map_err(crate::StoreError::stored_data)?;
-                Ok(Some((
-                    TextSourceVersion::ContentHash {
-                        record: container.clone(),
-                        hash,
-                    },
-                    self.document_commit(id)?,
-                )))
-            }
-            _ => Err(StoreError::ReferenceUnavailable {
-                reference: container.to_string(),
-                reason: "portable span source needs an available source version and its commit"
-                    .into(),
-            }),
-        }
+        Ok(Some((message, block)))
     }
 }
 
-fn stale(reference: &Reference) -> StoreError {
-    StoreError::Stale {
-        reference: reference.to_string(),
-        current: Vec::new(),
+fn bad_span(error: SpanError) -> Reason {
+    Reason::BadSpan {
+        problem: error.to_string(),
     }
 }
 
 #[cfg(test)]
 mod tests;
-
-fn bad_span(error: impl ToString) -> StoreError {
-    polylogue_model::Reason::BadSpan {
-        problem: error.to_string(),
-    }
-    .into()
-}

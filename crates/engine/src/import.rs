@@ -3,16 +3,13 @@
 //! fixes the origins of its members before any bytes are committed.
 
 use super::*;
-use polylogue_model::HasCause;
 use polylogue_model::chain::{ChainFacts, ChainState, ChainStatus};
 use polylogue_sources::origin::Arrival;
 use polylogue_store::Change;
-use polylogue_store::staging::StoredInput;
+use polylogue_store::staging::{PreparedBatch, StoredInput};
 use std::collections::HashSet;
 
-pub(crate) mod assets;
 mod authored;
-mod bundle;
 pub(crate) mod exports;
 mod package;
 mod recognition;
@@ -21,9 +18,23 @@ struct StoredImport {
     path: PathBuf,
     origin: &'static OriginSpec,
     stored: StoredInput,
+    asset: Option<ImportAssetMember>,
+}
+
+struct ImportAssetMember {
+    import_id: String,
+    member: String,
+    sidecar: Option<String>,
+}
+
+/// An admitted import and the exact population its readability describes.
+pub struct AcceptedImport {
+    pub(crate) report: ImportReport,
+    packages: Vec<Vec<StoredImport>>,
 }
 
 struct ImportItem {
+    classification: Option<usize>,
     path: PathBuf,
     origin: &'static OriginSpec,
     facts: Option<FileFacts>,
@@ -40,9 +51,6 @@ struct ImportRun {
     stored: Vec<StoredImport>,
     /// Members handed on, refused ones included.
     members: usize,
-    /// Members kept as their bytes because they could not be read as the
-    /// archive they look like, with the reader's reason.
-    not_expanded: BTreeMap<String, String>,
 }
 
 /// Most members of one import committed in one group.
@@ -50,7 +58,59 @@ const IMPORT_GROUP_MEMBERS: usize = 4096;
 /// Most input bytes of one import's group, past which the group closes.
 const IMPORT_GROUP_BYTES: u64 = 64 << 20;
 
+/// Acquisition sends original bytes and observations straight to the
+/// archive. No generation or reader is kept alive by a package walk.
+pub struct FileImport {
+    pub archive: Archive,
+    pub machine: String,
+    pub host: String,
+    pub clock: polylogue_model::WallClock,
+    pub writer: polylogue_store::archive::writer::ArchiveSender,
+}
+
+/// Scheduling hint for one bounded admission. The inputs commit itself is
+/// discoverable even if the caller disappears before sending this hint.
+pub struct ReceivedFiles {
+    pub(crate) through: u64,
+    pub(crate) inputs: Vec<String>,
+    pub(crate) retry_authored: bool,
+}
+
 impl Engine {
+    /// A stopped import can leave its original bundle committed before
+    /// restoring its authored records. Reopen that acquisition from the
+    /// archive's record of it.
+    /// Index-only workers never restore authored state.
+    pub(crate) fn resume_bundle_imports(&mut self, report: &mut Report) -> Result<(), EngineError> {
+        if !self.bundles_to_restore {
+            return Ok(());
+        }
+        let receiver = self.file_import();
+        let pending = self.reads.reader()?.authored_bundles()?;
+        let mut authored_position = 0;
+        for (input, chain, length) in pending {
+            self.archive.stop().check()?;
+            match receiver.restore_bundle_records(
+                &input,
+                chain,
+                length,
+                report,
+                &mut authored_position,
+            ) {
+                Ok(()) => {}
+                Err(EngineError::Chain(failure)) => {
+                    report.errors.push(
+                        polylogue_model::Failure::new(&input, &failure)
+                            .doing("restore authored records"),
+                    );
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.bundles_to_restore = false;
+        Ok(())
+    }
+
     /// Imports immutable content identified by the BLAKE3 of its original
     /// bytes. The writer confirms a matching stored extent or commits the
     /// newly prepared bytes before they are parsed.
@@ -59,18 +119,114 @@ impl Engine {
         self.import_with_options(paths, &ImportOptions::default())
     }
 
-    /// An import is a capture: it commits its files to the archive, and
-    /// catch-up finds them there like any commit. It answers once its bytes
-    /// are committed and it has waited up to `live_every` for the serving
-    /// index to parse them; what is not parsed by then is still pending,
-    /// and the report's position is the one a client waits on to read it.
-    /// Catch-up goes on while an import is taken; capture looks at its
-    /// sources again when the import has answered.
+    pub fn file_import(&self) -> FileImport {
+        FileImport {
+            archive: self.archive.clone(),
+            machine: self.config.machine.clone(),
+            host: self.config.host.clone(),
+            clock: self.config.clock.clone(),
+            writer: self.writer.archive().clone(),
+        }
+    }
+
+    /// Offline callers drive the ordinary scheduler between bounded groups.
     pub fn import_with_options(
         &mut self,
         paths: &[PathBuf],
         options: &ImportOptions,
     ) -> Result<ImportReport, EngineError> {
+        let started = Instant::now();
+        let mut progress = Report::default();
+        let mut deadline = None;
+        let mut admission = self.file_import().admit(
+            paths,
+            options,
+            || Ok(()),
+            |group| {
+                let through = group.through;
+                self.received_files(group);
+                // Dispatch work while the package reader is still producing.
+                // A single tick can run before the index follows this commit.
+                let until =
+                    *deadline.get_or_insert_with(|| Instant::now() + self.config.live_every);
+                self.drive_catch_up(&mut progress, Some(until), |engine| {
+                    Ok(engine.catch_up.looked_through() >= through)
+                })
+            },
+        )?;
+        if !options.dry_run && admission.has_members() {
+            self.drive_catch_up(&mut progress, deadline, |engine| {
+                Ok(admission.observe_for_reply(&engine.import_reads.reader()?)?)
+            })?;
+            self.flush(&mut progress)?;
+            // The scheduler serves other inputs too. Attribute only failures
+            // of this import to the caller.
+            let own: HashSet<_> = admission
+                .packages
+                .iter()
+                .flatten()
+                .flat_map(|member| {
+                    [
+                        member.path.display().to_string(),
+                        member.stored.input.clone(),
+                    ]
+                })
+                .collect();
+            progress
+                .errors
+                .retain(|failure| own.contains(&failure.subject));
+            admission.report.work.add(progress);
+            admission.observe_for_reply(&self.import_reads.reader()?)?;
+            // Readability is local to this request. The work report also
+            // tells an offline caller if background summaries remain.
+            admission.report.work.summaries_pending = self.writer.summaries_pending()? > 0;
+        }
+        admission.report.work.seconds = started.elapsed().as_secs_f64();
+        Ok(admission.into_report())
+    }
+
+    pub(crate) fn received_files(&mut self, group: ReceivedFiles) {
+        self.bundles_to_restore |= group.retry_authored;
+        self.catch_up.judge(group.inputs);
+    }
+}
+
+impl FileImport {
+    /// An online caller prepares files in its own background turn. The
+    /// loop learns of already-committed work and never waits on a path.
+    pub fn submit(
+        &self,
+        paths: &[PathBuf],
+        options: &ImportOptions,
+        inbox: &crossbeam_channel::Sender<LoopMsg>,
+        check: impl Fn() -> polylogue_store::Result<()>,
+    ) -> Result<AcceptedImport, EngineError> {
+        let accepted = self.admit(paths, options, check, |group| {
+            // The producer still owns a committed receipt even if the
+            // scheduler stops before it can use a notice.
+            let _ = inbox.send(LoopMsg::Received(group));
+            Ok(())
+        });
+        let work = match &accepted {
+            Ok(receipt) => receipt.report.work.clone(),
+            Err(error) => Report {
+                errors: vec![polylogue_model::Failure::new("import", error)],
+                ..Report::default()
+            },
+        };
+        let _ = inbox.send(LoopMsg::ImportWork(Box::new(work)));
+        accepted
+    }
+
+    /// Walk, prepare and admit without borrowing the engine or waiting
+    /// for interpretation. Check the caller again before each handover.
+    fn admit(
+        &self,
+        paths: &[PathBuf],
+        options: &ImportOptions,
+        check: impl Fn() -> polylogue_store::Result<()>,
+        mut received: impl FnMut(ReceivedFiles) -> Result<(), EngineError>,
+    ) -> Result<AcceptedImport, EngineError> {
         let started = Instant::now();
         let mut report = ImportReport::default();
         // One write group may contain members of several paths. Each path
@@ -78,49 +234,49 @@ impl Engine {
         let mut runs = Vec::<ImportRun>::new();
         let mut queued = Vec::new();
         let mut queued_bytes = 0;
-        let mut parse_deadline = None;
         for path in paths {
-            let archive = self.archive.clone();
+            check()?;
+            self.archive.stop().check()?;
             let mut current = None;
             let mut failed = None;
-            let walked =
-                package::walk(
-                    path,
-                    &archive,
-                    options.origin.as_deref(),
-                    &mut |walked| match walked {
-                        package::Walked::Top(top) => {
-                            current = Some(runs.len());
-                            runs.push(self.begin_import(path, &top, options));
-                            Ok(())
-                        }
-                        package::Walked::Member(member) => {
-                            let at = current.expect("the top is walked before its members");
-                            if let Some(item) =
-                                Self::import_member(&mut runs[at], *member, options, &mut report)
+            let walked = package::walk(
+                path,
+                self.archive.paths(),
+                options.origin.as_deref(),
+                &mut |walked| match walked {
+                    package::Walked::Top(top) => {
+                        current = Some(runs.len());
+                        runs.push(self.begin_import(path, &top, options));
+                        Ok(())
+                    }
+                    package::Walked::Member(member) => {
+                        let at = current.expect("the top is walked before its members");
+                        if let Some(item) =
+                            Self::import_member(&mut runs[at], *member, options, &mut report)
+                        {
+                            queued_bytes += item.staged.prepared.len();
+                            queued.push((at, item));
+                            if queued.len() >= IMPORT_GROUP_MEMBERS
+                                || queued_bytes >= IMPORT_GROUP_BYTES
                             {
-                                queued_bytes += item.staged.prepared.len();
-                                queued.push((at, item));
-                                if queued.len() >= IMPORT_GROUP_MEMBERS
-                                    || queued_bytes >= IMPORT_GROUP_BYTES
-                                {
-                                    queued_bytes = 0;
-                                    self.store_queued_imports(
-                                        &mut runs,
-                                        std::mem::take(&mut queued),
-                                        &mut report,
-                                        &mut parse_deadline,
-                                    )
-                                    .map_err(|error| {
-                                        failed = Some(error);
-                                        std::io::Error::other("the import stopped")
-                                    })?;
-                                }
+                                queued_bytes = 0;
+                                self.store_queued_imports(
+                                    &mut runs,
+                                    std::mem::take(&mut queued),
+                                    &mut report,
+                                    &check,
+                                    &mut received,
+                                )
+                                .map_err(|error| {
+                                    failed = Some(error);
+                                    std::io::Error::other("the import stopped")
+                                })?;
                             }
-                            Ok(())
                         }
-                    },
-                );
+                        Ok(())
+                    }
+                },
+            );
             if let Some(error) = failed {
                 return Err(error);
             }
@@ -139,7 +295,7 @@ impl Engine {
                 runs.pop();
             }
         }
-        self.store_queued_imports(&mut runs, queued, &mut report, &mut parse_deadline)?;
+        self.store_queued_imports(&mut runs, queued, &mut report, &check, &mut received)?;
         let mut stored_packages = Vec::with_capacity(runs.len());
         for mut run in runs {
             if run.original_stored {
@@ -148,97 +304,121 @@ impl Engine {
             report.packages.push(run.package);
             stored_packages.push(run.stored);
         }
-        if options.dry_run {
-            report.work.seconds = started.elapsed().as_secs_f64();
-            return Ok(report);
-        }
-        // The import waits, until its deadline, for the serving index to
-        // hold what it committed: the same wait a read makes for the index
-        // to take in an archive commit.
-        let parsed: HashSet<String> = stored_packages
+        report.user_state.applied = report.work.authored.applied;
+        report.user_state.present = report.work.authored.present;
+        let pending = stored_packages
             .iter()
             .flatten()
-            .filter(|member| has_parse(member.origin))
-            .map(|member| member.stored.input.clone())
-            .collect();
-        let committed = self.writer.archive().committed_position().inputs;
-        if !parsed.is_empty() {
-            // A file imported before commits nothing new; its chain may
-            // still be pending.
-            self.catch_up.judge(parsed.iter().cloned());
-            let before = report.work.errors.len();
-            self.drive_catch_up(&mut report.work, parse_deadline, |engine| {
-                !engine.catch_up.behind(&parsed, committed)
-            })?;
-            // Catch-up parsed whatever was pending while the import
-            // waited. A failure of another input is not the import's: it is
-            // that chain's state or a retry, which `status` shows.
-            let own: HashSet<String> = stored_packages
-                .iter()
-                .flatten()
-                .flat_map(|member| {
-                    [
-                        member.path.display().to_string(),
-                        member.stored.input.clone(),
-                    ]
-                })
-                .collect();
-            let mut seen = 0;
-            report.work.errors.retain(|failure| {
-                seen += 1;
-                seen <= before || own.contains(&failure.subject)
-            });
-        }
-        self.flush(&mut report.work)?;
-        report.user_state.applied += report.work.authored.applied;
-        report.user_state.present += report.work.authored.present;
-        self.refresh_import_assets(&mut report.work)?;
-        report.position = self.writer.archive().committed_position();
-        if stored_packages.iter().any(|package| !package.is_empty()) {
-            self.read_import_outcome(&stored_packages, &mut report)?;
-            // The writer's summary worker computes the imported sessions'
-            // summaries beside their parses, newest first.
-            report.work.summaries_pending = self.writer.summaries_pending()? > 0;
+            .filter(|member| has_parse(member.origin) || member.asset.is_some())
+            .map(|member| member.path.clone())
+            .collect::<Vec<_>>();
+        if !pending.is_empty() {
+            report.readable = Readable::Incomplete {
+                pending,
+                failed: Vec::new(),
+            };
         }
         report.work.seconds = started.elapsed().as_secs_f64();
-        Ok(report)
+        Ok(AcceptedImport {
+            report,
+            packages: stored_packages,
+        })
+    }
+}
+
+impl AcceptedImport {
+    pub fn into_report(self) -> ImportReport {
+        self.report
     }
 
-    fn read_import_outcome(
-        &self,
-        packages: &[Vec<StoredImport>],
-        report: &mut ImportReport,
-    ) -> polylogue_store::Result<()> {
-        let reader = self.import_reads.reader()?;
-        let inputs = packages
-            .iter()
-            .flatten()
-            .filter(|member| member.origin.support == Support::Parsed)
-            .map(|member| member.stored.input.clone())
-            .collect::<Vec<_>>();
-        report.work.sessions_summarized = reader.summarize_import(&inputs)?;
+    pub fn has_members(&self) -> bool {
+        self.packages.iter().any(|package| !package.is_empty())
+    }
 
-        // Summary writes end the earlier read. All evidence for the report
-        // comes from one subsequent snapshot of the installed index.
-        let inputs_position = reader.read_position()?.inputs;
-        let includes_import =
-            u64::try_from(inputs_position).is_ok_and(|position| position >= report.position.inputs);
+    fn parsed_inputs(&self) -> Option<Vec<String>> {
+        self.has_members().then(|| {
+            self.packages
+                .iter()
+                .flatten()
+                .filter(|member| has_parse(member.origin))
+                .map(|member| member.stored.input.clone())
+                .collect()
+        })
+    }
+
+    /// Observe under the request's read limit. If derived summaries
+    /// are pending, use the ordinary summary worker's exact-input priority path.
+    pub fn observe_for_reply(
+        &mut self,
+        reader: &polylogue_store::Reader<'_>,
+    ) -> polylogue_store::Result<bool> {
+        let settled = self.observe(reader)?;
+        if self.report.work.summaries_pending
+            && let Some(inputs) = self.parsed_inputs()
+        {
+            self.report.work.sessions_summarized += reader.summarize_import(&inputs)?;
+            return self.observe(reader);
+        }
+        Ok(settled)
+    }
+
+    /// Refreshes this receipt from one read-only snapshot. Returns true when
+    /// no accepted member still needs parsing or summaries.
+    pub fn observe(
+        &mut self,
+        reader: &polylogue_store::Reader<'_>,
+    ) -> polylogue_store::Result<bool> {
+        let Some(inputs) = self.parsed_inputs() else {
+            return Ok(true);
+        };
+        let report = &mut self.report;
+        if !reader
+            .projected_archive_position()?
+            .index_covers(&report.position)
+        {
+            return Ok(false);
+        }
         let summaries_pending = reader.import_inputs_with_pending_summaries(&inputs)?;
         let mut pending = Vec::new();
         let mut failed = Vec::new();
-        for (package, members) in report.packages.iter_mut().zip(packages) {
+        let mut counts = Vec::new();
+        let mut record_outcomes = Vec::new();
+        for members in &self.packages {
             let inputs = members
                 .iter()
                 .map(|member| member.stored.input.clone())
                 .collect::<Vec<_>>();
-            let counts = reader.import_counts(&inputs)?;
-            package.sessions = counts.sessions;
-            package.documents = counts.documents;
-            for member in members
-                .iter()
-                .filter(|member| member.origin.support == Support::Parsed)
-            {
+            counts.push(reader.import_counts(&inputs)?);
+            for member in members {
+                use polylogue_store::assets::ImportAssetState;
+
                 let input = &member.stored.input;
+                let mut waits_for_assets = false;
+                if let Some(asset) = &member.asset {
+                    match reader.import_asset_state(
+                        &member.stored,
+                        &asset.import_id,
+                        &asset.member,
+                        asset.sidecar.as_deref(),
+                    )? {
+                        ImportAssetState::Pending => waits_for_assets = true,
+                        ImportAssetState::Ready => {}
+                        ImportAssetState::Failed(error) => {
+                            failed.push(polylogue_model::Failure::stated(
+                                member.path.display(),
+                                polylogue_model::Cause::Content,
+                                polylogue_model::Code::Import,
+                                error,
+                            ))
+                        }
+                    }
+                }
+                if !has_parse(member.origin) {
+                    if waits_for_assets {
+                        pending.push(member.path.clone());
+                    }
+                    continue;
+                }
                 let state = reader.chain_state(input, member.stored.chain)?;
                 let mut facts = import_chain_facts(member.origin, &member.stored);
                 if member.origin.name == polylogue_sources::hook_spool::ORIGIN {
@@ -254,11 +434,10 @@ impl Engine {
                     );
                 }
                 let outcomes = state.counts();
-                if includes_import
-                    && state.version() == facts.parser.as_deref()
+                if state.version() == facts.parser.as_deref()
                     && (outcomes.skipped != 0 || outcomes.unreadable != 0)
                 {
-                    report.record_outcomes.push(ImportRecordOutcome {
+                    record_outcomes.push(ImportRecordOutcome {
                         path: member.path.clone(),
                         records: reader.import_record_outcomes(
                             input,
@@ -268,8 +447,9 @@ impl Engine {
                     });
                 }
                 match polylogue_model::chain::status(&state, &facts) {
-                    ChainStatus::Done if includes_import && !summaries_pending.contains(input) => {}
-                    ChainStatus::Refused { .. } | ChainStatus::Failed { .. } if includes_import => {
+                    ChainStatus::Done
+                        if !waits_for_assets && !summaries_pending.contains(input) => {}
+                    ChainStatus::Refused { .. } | ChainStatus::Failed { .. } => {
                         if let ChainState::Failed { failure, .. } = state {
                             failed.push(polylogue_model::Failure::new(
                                 member.path.display(),
@@ -281,18 +461,27 @@ impl Engine {
                 }
             }
         }
-        if !pending.is_empty()
-            || !failed.is_empty()
-            || report
-                .record_outcomes
-                .iter()
-                .any(|outcome| outcome.records.counts.unreadable > 0)
-        {
-            report.readable = Readable::Incomplete { pending, failed };
+        for (package, counts) in report.packages.iter_mut().zip(counts) {
+            package.sessions = counts.sessions;
+            package.documents = counts.documents;
         }
-        Ok(())
+        report.record_outcomes = record_outcomes;
+        report.work.summaries_pending = !summaries_pending.is_empty();
+        let settled = pending.is_empty();
+        let unreadable = report
+            .record_outcomes
+            .iter()
+            .any(|outcome| outcome.records.counts.unreadable > 0);
+        report.readable = if settled && failed.is_empty() && !unreadable {
+            Readable::Now
+        } else {
+            Readable::Incomplete { pending, failed }
+        };
+        Ok(settled)
     }
+}
 
+impl FileImport {
     /// An import of `path` begins once the walk has read what was given:
     /// its identity follows the path, the receiver and those bytes (a
     /// container by its own bytes, so a changed container holding the same
@@ -310,7 +499,7 @@ impl Engine {
             },
             path: path.to_path_buf(),
             import_id: import_identity(
-                &self.config.machine,
+                &self.machine,
                 path,
                 options.authorship.as_ref(),
                 top.iter().map(|(at, hash)| (at.as_path(), *hash)),
@@ -319,7 +508,6 @@ impl Engine {
             stored: Vec::new(),
             original_stored: false,
             members: 0,
-            not_expanded: BTreeMap::new(),
         }
     }
 
@@ -352,9 +540,11 @@ impl Engine {
                 origin: None,
                 class: "refused".into(),
                 reason: Some(reason),
+                accepted: None,
             });
             return None;
         };
+        let classification = report.members.len();
         classify_accepted(
             report,
             &mut run.package,
@@ -365,8 +555,6 @@ impl Engine {
         // A damaged archive kept as its bytes is said so, with the reader's
         // reason: a person learns their download is broken.
         if let Some(reason) = &member.not_expanded {
-            run.not_expanded
-                .insert(member.bytes.hash().to_string(), reason.clone());
             if let Some(classification) = report.members.last_mut() {
                 classification.class = "kept as a file, not expanded".into();
                 classification.reason = Some(reason.clone());
@@ -391,20 +579,20 @@ impl Engine {
             run.original = Some(member.bytes.hash());
         }
         let name = member.container_name();
-        let mut captured = StagedImport {
+        let captured = StagedImport {
             prepared: member.bytes,
-            member: None,
-            container: None,
+            member: Some(import_member(
+                &run.path,
+                &member.path,
+                name,
+                run.import_id.clone(),
+                member.not_expanded,
+                options,
+            )),
+            container: member.in_container,
         };
-        captured.member = Some(import_member(
-            &run.path,
-            &member.path,
-            name,
-            run.import_id.clone(),
-            options,
-        ));
-        captured.container = member.in_container;
         Some(ImportItem {
+            classification: Some(classification),
             path: member.path,
             origin,
             facts: None,
@@ -414,11 +602,12 @@ impl Engine {
 
     /// Stores a bounded group and returns its results to each path's report.
     fn store_queued_imports(
-        &mut self,
+        &self,
         runs: &mut [ImportRun],
         queued: Vec<(usize, ImportItem)>,
         report: &mut ImportReport,
-        deadline: &mut Option<Instant>,
+        check: &impl Fn() -> polylogue_store::Result<()>,
+        received: &mut impl FnMut(ReceivedFiles) -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
         if queued.is_empty() {
             return Ok(());
@@ -426,66 +615,69 @@ impl Engine {
         report.scratch_peak = report
             .scratch_peak
             .max(polylogue_store::staging::held_bytes());
-        let path_counts: Vec<_> = queued
-            .chunk_by(|left, right| left.0 == right.0)
-            .map(|members| members.len())
-            .collect();
-        let (paths, items): (Vec<_>, Vec<_>) = queued.into_iter().unzip();
-        let stored = self.store_import_group(items, &path_counts, report, deadline)?;
+        self.archive.stop().check()?;
+        check()?;
+        let paths: Vec<_> = queued.iter().map(|(path, _)| *path).collect();
+        let stored = self.store_import_groups(queued, report)?;
+        let mut group = ReceivedFiles {
+            through: report.position.inputs,
+            inputs: Vec::new(),
+            retry_authored: false,
+        };
+        let mut any = false;
         for (at, member) in paths.into_iter().zip(stored) {
             let Some(member) = member else { continue };
+            any = true;
+            if has_parse(member.origin) {
+                group.inputs.push(member.stored.input.clone());
+            }
+            if member.origin.name == polylogue_sources::polylogue_bundle::ORIGIN
+                && let Err(error) = self.restore_bundle_records(
+                    &member.stored.input,
+                    member.stored.chain,
+                    member.stored.length,
+                    &mut report.work,
+                    &mut report.position.authored,
+                )
+            {
+                group.retry_authored = true;
+                report.work.errors.push(
+                    polylogue_model::Failure::new(member.path.display(), &error)
+                        .doing("restore authored records"),
+                );
+            }
             let run = &mut runs[at];
             run.original_stored |= member.path == run.path;
-            // The chain keeps why a damaged archive was stored as a file.
-            if let Some(reason) = run.not_expanded.remove(&member.stored.input) {
-                self.record_not_expanded(&member, reason)?;
-            }
             run.stored.push(member);
+        }
+        if any {
+            received(group)?;
         }
         Ok(())
     }
 
-    /// Records a kept archive's refusal on the chain its bytes are in.
-    fn record_not_expanded(
-        &mut self,
-        member: &StoredImport,
-        reason: String,
-    ) -> Result<(), EngineError> {
-        let mut batch = crate::capture::batch(
-            crate::parse::input_key(member.stored.input.clone(), member.origin, true),
-            Change::Reparse {
-                chain: member.stored.chain,
-            },
-            member.stored.length,
-        );
-        batch.parse = vec![crate::parse::failed_part(
-            member.origin,
-            0,
-            polylogue_model::ChainFailure::refused(reason),
-        )];
-        self.writer.send(batch)?;
-        Ok(())
-    }
-
-    fn store_import_group(
-        &mut self,
-        items: Vec<ImportItem>,
-        path_counts: &[usize],
+    fn store_import_groups(
+        &self,
+        items: Vec<(usize, ImportItem)>,
         report: &mut ImportReport,
-        deadline: &mut Option<Instant>,
     ) -> Result<Vec<Option<StoredImport>>, EngineError> {
-        // Every explicit import reaches the writer, including stored bytes:
-        // it checks the format and records this receiver's observation.
-        // The blob writer deduplicates bytes within the same transaction.
-        let mut metadata = Vec::new();
-        let mut group = Vec::new();
-        for ImportItem {
-            path: at,
-            origin,
-            facts,
-            staged: captured,
-        } in items
-        {
+        let mut metadata = Vec::with_capacity(items.len());
+        // Each path is an independent admission unit. The writer commits the
+        // accepted units in one turn and replies in their submission order.
+        let mut groups = Vec::<Vec<_>>::new();
+        let mut current = None;
+        for (run, item) in items {
+            if current != Some(run) {
+                groups.push(Vec::new());
+                current = Some(run);
+            }
+            let ImportItem {
+                classification,
+                path: at,
+                origin,
+                facts,
+                staged: captured,
+            } = item;
             let mut batch = self.import_batch(
                 &at,
                 origin,
@@ -499,63 +691,42 @@ impl Engine {
                 .as_mut()
                 .expect("import observation")
                 .container = captured.container;
-            batch.new_blob = Some(polylogue_store::NewBlob::whole(
-                captured.prepared.hash(),
-                captured.prepared.len(),
-            ));
-            metadata.push((at, origin, batch.input.clone()));
-            group.push(polylogue_store::staging::PreparedBatch {
-                batch,
-                files: vec![captured.prepared],
-            });
-        }
-        // Independently submitted paths share the normal commit. If a
-        // member's refusal rolled that commit back, retry each path as its
-        // own group so the other paths can still commit. Prepared bytes are
-        // shared, so retaining them for a retry doesn't encode them twice.
-        let written = if path_counts.len() == 1 {
-            self.writer.store_group(group)?
-        } else {
-            let written = self.writer.store_group(
-                group
-                    .iter()
-                    .map(|item| polylogue_store::staging::PreparedBatch {
-                        batch: item.batch.clone(),
-                        files: item.files.clone(),
+            let asset = batch
+                .observation
+                .as_ref()
+                .and_then(|observation| observation.import.as_ref())
+                .and_then(|membership| {
+                    let (_, sidecar) =
+                        polylogue_store::assets::member_projection(origin.name, membership)?;
+                    Some(ImportAssetMember {
+                        import_id: membership.import_id.clone(),
+                        member: membership.member.clone(),
+                        sidecar,
                     })
-                    .collect(),
-            )?;
-            if written.len() == metadata.len()
-                && written
-                    .iter()
-                    .all(|outcome| outcome.as_ref().is_err_and(|error| error.cause().recurs()))
-            {
-                let mut group = group.into_iter();
-                let mut retried = Vec::with_capacity(written.len());
-                for &count in path_counts {
-                    retried.extend(
-                        self.writer
-                            .store_group(group.by_ref().take(count).collect())?,
-                    );
-                }
-                retried
-            } else {
-                written
-            }
-        };
-        let outcomes = written
-            .into_iter()
-            .map(|outcome| outcome.map(|committed| committed.stored))
-            .collect();
-        self.finish_import_group(metadata, outcomes, report, deadline)
+                });
+            metadata.push((at, origin, classification, asset));
+            groups
+                .last_mut()
+                .expect("the path has an admission unit")
+                .push(PreparedBatch::new(batch, vec![captured.prepared]));
+        }
+        let admitted = self.writer.admit_groups(groups)?;
+        if admitted.outcome.iter().any(Result::is_ok) {
+            report.position.inputs = report.position.inputs.max(admitted.position.inputs);
+        }
+        self.finish_import_group(metadata, admitted.outcome, report)
     }
 
     fn finish_import_group(
-        &mut self,
-        metadata: Vec<(PathBuf, &'static OriginSpec, InputKey)>,
+        &self,
+        metadata: Vec<(
+            PathBuf,
+            &'static OriginSpec,
+            Option<usize>,
+            Option<ImportAssetMember>,
+        )>,
         outcomes: Vec<polylogue_store::Result<StoredInput>>,
         report: &mut ImportReport,
-        deadline: &mut Option<Instant>,
     ) -> Result<Vec<Option<StoredImport>>, EngineError> {
         // The writer answers one outcome per batch, in order: a short or
         // long answer would pair members with other members' outcomes.
@@ -566,11 +737,8 @@ impl Engine {
                 metadata.len()
             )));
         }
-        // The bytes are committed: their parse gets until `live_every` from
-        // now, and begins while the import's later members are stored.
-        deadline.get_or_insert_with(|| Instant::now() + self.config.live_every);
         let mut accepted = Vec::with_capacity(metadata.len());
-        for ((at, origin, _), outcome) in metadata.into_iter().zip(outcomes) {
+        for ((at, origin, classification, asset), outcome) in metadata.into_iter().zip(outcomes) {
             let stored = match outcome {
                 Ok(stored) => stored,
                 Err(error) => {
@@ -582,82 +750,49 @@ impl Engine {
                     continue;
                 }
             };
+            if let Some(classification) = classification {
+                report.members[classification].accepted = Some(ImportMemberReceipt {
+                    input: stored.input.clone(),
+                    chain: stored.chain,
+                    bytes: stored.length,
+                });
+            }
             if stored.already_stored {
                 report.already_stored.push(at.clone());
             } else {
                 report.imported.push(at.clone());
-                report.work.bytes_stored += stored.length;
-            }
-            if origin.name == polylogue_sources::polylogue_bundle::ORIGIN
-                && let Err(error) = self.restore_bundle_records(
-                    &stored.input,
-                    stored.chain,
-                    stored.length,
-                    &mut report.work,
-                )
-            {
-                self.bundles_to_restore = true;
-                report.work.errors.push(
-                    polylogue_model::Failure::new(at.display(), &error)
-                        .doing("restore authored records"),
-                );
+                report.work.bytes_stored += stored.bytes_written;
             }
             accepted.push(Some(StoredImport {
                 path: at,
                 origin,
                 stored,
+                asset,
             }));
         }
-        // Catch-up takes up what was committed while later members are
-        // stored.
-        self.drive_catch_up(&mut report.work, Some(Instant::now()), |_| true)?;
         Ok(accepted)
     }
 
-    /// A stopped import can leave its original bundle committed before
-    /// restoring its authored records. Reopen that acquisition from the
-    /// archive's record of it.
-    /// Index-only workers never restore authored state.
-    pub(crate) fn resume_bundle_imports(&mut self, report: &mut Report) -> Result<(), EngineError> {
-        if !self.bundles_to_restore {
-            return Ok(());
-        }
-        let pending = self.reads.reader()?.authored_bundles()?;
-        for (input, chain, length) in pending {
-            self.archive.stop().check()?;
-            match self.restore_bundle_records(&input, chain, length, report) {
-                Ok(()) => {}
-                Err(EngineError::Chain(failure)) => {
-                    report.errors.push(
-                        polylogue_model::Failure::new(&input, &failure)
-                            .doing("restore authored records"),
-                    );
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        self.bundles_to_restore = false;
-        Ok(())
-    }
-
     fn restore_bundle_records(
-        &mut self,
+        &self,
         input: &str,
         chain: i64,
         length: u64,
         report: &mut Report,
+        authored_position: &mut u64,
     ) -> Result<(), EngineError> {
-        let stored = self.reads.reader()?.stored_chain(input, chain, length)?;
+        let stored = self.archive.stored_chain(input, chain, length)?;
         polylogue_store::fault::check("import.before_authored_restore", input)?;
         let mut restore_failed = None;
         let restored =
-            authored::read_authored_log(stored.reader(Arc::clone(&self.blobs)), |entry| {
+            authored::read_authored_log(stored.reader(Arc::new(self.archive.blobs()?)), |entry| {
                 let outcome = entry.restore(&self.writer).map_err(|error| {
                     let text = error.to_string();
                     restore_failed = Some(error);
                     text
                 })?;
-                if outcome.repeat {
+                *authored_position = (*authored_position).max(outcome.position.authored);
+                if outcome.outcome.repeat {
                     report.authored.present += 1;
                 } else {
                     report.authored.applied += 1;
@@ -681,7 +816,8 @@ impl Engine {
         hash: polylogue_model::BlobHash,
         size: u64,
     ) -> polylogue_store::Batch {
-        let mut observation = self.observation(path, facts);
+        let mut observation =
+            crate::capture::observation(&self.machine, &self.host, &self.clock, path, facts);
         observation.import = member.map(|mut member| {
             member.format = Some(origin.name.into());
             member
@@ -693,8 +829,9 @@ impl Engine {
         );
         batch.observation = Some(observation);
         batch.capture_read = Some(
-            crate::source_read::SourceReadContext::of(
-                &self.config,
+            crate::source_read::SourceReadContext::new(
+                &self.machine,
+                &self.clock,
                 path,
                 origin.name,
                 polylogue_store::source_read::ReadRoute::ExplicitImport,
@@ -713,6 +850,7 @@ impl Engine {
 
 fn import_chain_facts(origin: &OriginSpec, stored: &StoredInput) -> ChainFacts {
     ChainFacts {
+        not_expanded: None,
         stored: stored.length,
         parser: Some(origin.parse_version()),
         finished: true,
@@ -736,9 +874,11 @@ fn import_member(
     at: &Path,
     container_name: Option<String>,
     import_id: String,
+    not_expanded: Option<String>,
     options: &ImportOptions,
 ) -> polylogue_store::ImportMember {
     polylogue_store::ImportMember {
+        not_expanded,
         version: 1,
         import_id,
         authorship: Some(
@@ -783,6 +923,7 @@ fn classify_accepted(
         }
         .into(),
         reason: None,
+        accepted: None,
     });
     if origin.support == Support::Kept {
         package.assets += 1;

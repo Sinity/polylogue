@@ -99,26 +99,18 @@ fn malformed_fragments_fail_before_writer_apply() {
 }
 
 #[test]
-fn streamed_chain_scratch_keeps_stated_fragments() {
-    let output = output(record(
+fn replacement_rejects_invalid_fragment_before_spooling() {
+    let mut output = output(record(
         0,
         "selected",
         None,
         BlobHash::of(b"complete source"),
     ));
-    let expected = output.clone();
-    let mut step = crate::ParsePart::new(output, Default::default(), 0..9, true);
+    output.fragments[0].end = u64::MAX;
+    let step = crate::ParsePart::new(output, Default::default(), 0..9, true);
     let mut replacement = crate::writer::Replacement::new().unwrap();
-    replacement.push(&mut step).unwrap();
-    let mut visits = 0;
-    replacement
-        .visit_source(|step| {
-            assert_eq!(step.complete_output()?, expected);
-            visits += 1;
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(visits, 1);
+    assert!(replacement.push(step).is_err());
+    assert!(replacement.check("fixture", 1).is_err());
 }
 
 /// A chain whose parse states only fragments leaves no rows beyond the
@@ -160,7 +152,9 @@ fn a_chain_of_fragments_alone_keeps_only_its_parse_record_when_replaced() {
                 &format!(
                     "SELECT count(*) FROM {} t WHERE {}",
                     declared.table,
-                    declared.in_scope()
+                    declared.in_scope(crate::writer::statements::Scope::ReplacedChain(
+                        input_pk, chain
+                    ))
                 ),
                 rusqlite::params![input_pk, Some(chain)],
                 |r| r.get(0),

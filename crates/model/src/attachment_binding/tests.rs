@@ -12,7 +12,7 @@ fn record() -> MessageRecord {
     })).unwrap();
     let source_version = message.content_hash().unwrap();
     serde_json::from_value(json!({
-        "ref":"message:codex:binding", "commit":1, "order":0,
+        "ref":"message:codex:binding", "commit":1, "order":0, "owner":"codex:session",
         "source_version":source_version, "block_count":2, "block_ordinals":[0,1],
         "message":message,
         "bindings":[{"source_version":source_version,

@@ -126,6 +126,8 @@ pub struct ChainFacts {
     /// An import or export member: the end of its bytes ends its last
     /// record.
     pub finished: bool,
+    /// Why the chosen import kept a member intact instead of expanding it.
+    pub not_expanded: Option<String>,
 }
 
 /// What a chain needs, from its state and the archive's facts.
@@ -236,15 +238,11 @@ impl ChainStatus {
 /// its state at the stored length.
 pub fn status<Continuation>(state: &ChainState<Continuation>, facts: &ChainFacts) -> ChainStatus {
     if facts.parser.is_none() {
-        // A file kept as its bytes can still carry why it could not be read
-        // as what it looked like (a damaged archive): that is its status.
-        return match state {
-            ChainState::Failed { failure, .. } if failure.kind == ChainFailureKind::Refused => {
-                ChainStatus::Refused {
-                    reason: failure.detail.clone(),
-                }
-            }
-            _ => ChainStatus::NoParser,
+        return match &facts.not_expanded {
+            Some(reason) => ChainStatus::Refused {
+                reason: reason.clone(),
+            },
+            None => ChainStatus::NoParser,
         };
     }
     if parse_need(state, facts) != ParseNeed::No {

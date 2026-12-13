@@ -22,6 +22,14 @@ pub struct ImportRecordOutcomes {
     pub unreadable_reasons: BTreeMap<String, u64>,
 }
 
+/// The effective reading of a committed import and its index checkpoint.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportedInput {
+    pub origin: String,
+    pub not_expanded: Option<String>,
+    pub chain: LatestChain,
+}
+
 impl Reader<'_> {
     pub fn import_record_outcomes(
         &self,
@@ -53,15 +61,21 @@ impl Reader<'_> {
         Ok(outcomes)
     }
 
-    /// The declared origin and checkpoint of a confirmed immutable import.
-    pub fn imported_input(&self, input: &str) -> Result<Option<(String, LatestChain)>> {
+    /// The current interpretation, including a refusal to expand an opaque
+    /// member, and the checkpoint of a confirmed immutable import.
+    pub fn imported_input(&self, input: &str) -> Result<Option<ImportedInput>> {
         let Some(chain) = self.latest_chain(input)?.filter(|chain| chain.imported) else {
             return Ok(None);
         };
-        let origin = self
+        let (origin, not_expanded) = self
             .conn()?
-            .scalar("SELECT origin FROM inputs.input WHERE id=?1", [input])?;
-        Ok(Some((origin, chain)))
+            .prepare_cached("SELECT format, not_expanded FROM inputs.input_reading WHERE id = ?1")?
+            .query_row([input], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(Some(ImportedInput {
+            origin,
+            not_expanded,
+            chain,
+        }))
     }
 
     pub fn import_counts(&self, inputs: &[String]) -> Result<ImportCounts> {
@@ -74,7 +88,7 @@ impl Reader<'_> {
         })
     }
 
-    /// Asks the ordinary summary worker for the sessions this import read.
+    /// Asks for summaries for the sessions this import read.
     /// The reader's next access starts a fresh read after those answers.
     pub fn summarize_import(&self, inputs: &[String]) -> Result<u64> {
         let sessions = self
@@ -87,18 +101,18 @@ impl Reader<'_> {
         }
         let files = self.index_files()?;
         self.restart()?;
-        let answers = sessions
+        let mut derived = 0;
+        // Submit one session at a time so other receipts can make progress.
+        for answer in sessions
             .into_iter()
             .filter_map(|session| files.summaries.ask(session))
-            .collect::<Vec<_>>();
-        let mut derived = 0;
-        for answer in answers {
+        {
             derived += u64::from(answer.wait(self.limit(), self.archive().stop())?);
         }
         Ok(derived)
     }
 
-    /// The import inputs with transcript summaries still pending in this read.
+    /// Inputs that state a transcript session whose figures are still pending.
     pub fn import_inputs_with_pending_summaries(
         &self,
         inputs: &[String],

@@ -7,7 +7,7 @@ use super::*;
 fn link(html: &str, label: &str) -> Option<String> {
     let end = html.find(&format!("\">{label}</a>"))?;
     let (_, path) = html[..end].rsplit_once("href=\"")?;
-    Some(path.replace("&amp;", "&"))
+    Some(path.split('"').next()?.replace("&amp;", "&"))
 }
 
 /// The rows of a listing: a table's, or the hits of rows found by their text.
@@ -69,10 +69,12 @@ fn results_page_both_ways_and_say_which_rows_they_show() {
 
         let second = page(&r, &link(&first, "Next").unwrap()).await;
         assert_eq!(range(&second), format!("Rows {}–{}", size + 1, 2 * size));
+        let first_call = linked_request(&link(&second, "First").unwrap());
         assert_eq!(
-            link(&second, "First").as_deref(),
-            Some("/search?q=messages&fields=%2Bmessages")
+            first_call.arguments,
+            serde_json::json!({"selection":"messages","fields":["+messages"]})
         );
+        assert_eq!(first_call.cursor, None);
         // Back from the second page is the first page's rows and range.
         let start = page(&r, &link(&second, "Previous").unwrap()).await;
         assert_eq!(rows(&start), rows(&first));
@@ -111,10 +113,12 @@ fn a_section_of_home_continues_in_search_with_the_options_it_was_listed_with() {
         let home = page(&r, "/").await;
         assert_eq!(rows(&home).len(), 30, "{home}");
         let next = link(&home, "Next").expect("Home continues");
-        assert!(
-            next.starts_with("/search?q=query%3Arecent&page_size=30&cursor="),
-            "{next}"
+        let request = linked_request(&next);
+        assert_eq!(
+            request.arguments,
+            serde_json::json!({"selection":"query:recent","page_size":30})
         );
+        assert!(request.cursor.is_some());
         let more = page(&r, &next).await;
         assert_eq!(rows(&more).len(), 11, "{more}");
         assert_eq!(range(&more), "Rows 31–41");
@@ -135,7 +139,8 @@ fn a_hit_opens_at_its_message_with_the_messages_around_it() {
         .unwrap();
     source
         .write_all(
-            polylogue_testkit::claude_assistant("a1", "s1", "a later synthetic reply").as_bytes(),
+            polylogue_testkit::claude_assistant("a1", "s1", &"a later synthetic reply. ".repeat(8))
+                .as_bytes(),
         )
         .unwrap();
     r.w.wait_for(|data| data["store"]["messages"] == 2);
@@ -158,6 +163,32 @@ fn a_hit_opens_at_its_message_with_the_messages_around_it() {
 
         let explicit = page(&r, "/m/claude-code%3Au1?view=context&around=3").await;
         assert!(explicit.contains("a later synthetic reply"), "{explicit}");
+
+        // Navigate to a page whose first entry follows the selected message.
+        let mut current = read_page(
+            &r,
+            "message:claude-code:u1",
+            &[("around", "3"), ("budget", "8")],
+        ).await;
+        let later = loop {
+            let next = current.document.footer.next.expect("a later reply");
+            current = follow_read(&r, &next).await;
+            if current.document.footer.place.as_ref().is_some_and(|id| id.to_string() == "claude-code:a1") {
+                break polylogue_render::ready::reader_url(
+                    crate::commands::declarations(), &next.request,
+                ).unwrap();
+            }
+        };
+        let continued = page(&r, &later).await;
+        let context = link(&continued, "context").unwrap();
+        let request = linked_request(&context);
+        let step = &request.arguments["steps"][0];
+        assert_eq!(step["view"], "context");
+        for field in ["from", "around", "cursor"] {
+            assert!(step.get(field).is_none(), "{request:?}");
+        }
+        let shown = page(&r, &context).await;
+        assert!(shown.contains(r#"aria-current="page">context"#), "{shown}");
     });
 }
 
@@ -227,6 +258,15 @@ fn another_view_of_a_continued_page_starts_at_the_same_message() {
         let path =
             polylogue_render::ready::http_url(crate::commands::declarations(), &next.request)
                 .unwrap();
+        assert_eq!(
+            current
+                .document
+                .footer
+                .place
+                .as_ref()
+                .map(ToString::to_string),
+            Some(starts_at.clone())
+        );
         let body = page(&r, &path).await;
         let views = html_elements(&body, "<nav class=\"read-views\"", "</nav>")[0];
         let view = |name: &str| {
@@ -303,8 +343,15 @@ fn a_read_stopped_by_its_deadline_offers_the_rerun_as_a_link() {
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
         let rerun = link(&body, "complete without a deadline").expect("a link");
         assert!(rerun.starts_with("/rows?"), "{rerun}");
+        let request_id = rerun
+            .split(['?', '&'])
+            .find_map(|field| field.strip_prefix("request_id="))
+            .expect("rerun link carries the request identity");
+        uuid::Uuid::parse_str(request_id).expect("generated request ID is a UUID");
         assert!(
-            body.contains("<code>polylogue --deadline none -- messages</code>"),
+            body.contains(&format!(
+                "<code>polylogue --request-id {request_id} --deadline none -- messages</code>"
+            )),
             "{body}"
         );
         let listed = page(&r, &rerun).await;
@@ -460,5 +507,184 @@ fn only_the_page_asked_for_is_where_sign_in_returns_to() {
         )
         .await;
         assert_eq!(headers.get(header::SET_COOKIE), None);
+    });
+}
+
+#[test]
+fn listing_links_execute_with_the_accepted_options_and_exact_identity() {
+    let r = reader_with(2);
+    rt().block_on(async {
+        let tail = "/rows?selection=messages&fields=id&page_size=1&request_id=web-listing&budget_tokens=null&deadline=null";
+        let first = page(&r, tail).await;
+        let next = link(&first, "Next").unwrap();
+        let accepted = linked_request(tail);
+        assert_eq!(linked_request(&link(&first, "Rerun").unwrap()), accepted);
+        let mut continued = linked_request(&next);
+        let cursor = continued.cursor.take().expect("signed cursor");
+        assert_eq!(continued, accepted);
+        let second = page(&r, &next).await;
+        assert_eq!(range(&second), "Rows 2–2");
+        assert_eq!(linked_request(&link(&second, "First").unwrap()), accepted);
+        let previous = link(&second, "Previous").unwrap();
+        let mut back = linked_request(&previous);
+        assert_ne!(back.cursor.take().unwrap(), cursor);
+        assert_eq!(back, accepted);
+        assert_eq!(rows(&page(&r, &previous).await), rows(&first));
+        let mut why = linked_request(&link(&second, "Explain from the first page").unwrap());
+        assert_eq!(why.arguments.as_object_mut().unwrap().remove("why"), Some(Value::Bool(true)));
+        assert_eq!(why, accepted);
+    });
+}
+
+#[test]
+fn projected_session_cell_does_not_replace_the_message_action() {
+    let r = reader();
+    rt().block_on(async {
+        let html = page(
+            &r,
+            "/rows?selection=messages%20%7C%20fields%20session%2C%20id",
+        )
+        .await;
+        let row = rows(&html)[0];
+        assert!(
+            row.contains(r#"data-reference="message:claude-code:u1""#),
+            "{row}"
+        );
+        let first_link = row
+            .split_once("href=\"")
+            .unwrap()
+            .1
+            .split_once('"')
+            .unwrap()
+            .0;
+        assert_eq!(first_link, "/m/claude-code%3Au1");
+        assert_eq!(session_hrefs(row), ["/s/claude-code%3As1"]);
+        let grouped = page(&r, "/rows?selection=messages%20%7C%20group%20by%20session").await;
+        let group = rows(&grouped)[0];
+        assert_eq!(session_hrefs(group), ["/s/claude-code%3As1"]);
+        assert!(!group.contains("data-row"), "{group}");
+    });
+}
+
+#[test]
+fn alternate_views_use_the_named_place_even_when_the_payload_cites_another_message() {
+    use polylogue_model::read::View;
+    let r = reader();
+    rt().block_on(async {
+        let mut page = read_page(&r, "session:claude-code:s1", &[]).await;
+        let place = polylogue_model::MessageId::parse("claude-code:u1").unwrap();
+        page.document.footer.place = Some(place);
+        for item in &mut page.document.items {
+            item.source.message =
+                Some(polylogue_model::MessageId::parse("claude-code:quoted").unwrap());
+        }
+        let accepted = linked_request(
+            "/rows?selection=session%3Aclaude-code%3As1&steps=read&cursor=opaque&budget=128",
+        );
+        let rows = Rows::deserialize(&accepted.arguments).unwrap();
+        let calls =
+            crate::daemon::verbs::read::views::calls(&r.web.daemon, &page, &accepted, &rows)
+                .unwrap();
+        let dialogue = &calls
+            .iter()
+            .find(|(view, _)| *view == View::Dialogue)
+            .unwrap()
+            .1
+            .request;
+        assert_eq!(dialogue.arguments["selection"], "session:claude-code:s1");
+        let step = &dialogue.arguments["steps"][0];
+        assert_eq!(step["from"], "message:claude-code:u1");
+        assert!(step.get("cursor").is_none());
+        assert_eq!(step["budget"], 128);
+        assert!(dialogue.cursor.is_none());
+        let overview = &calls
+            .iter()
+            .find(|(view, _)| *view == View::Overview)
+            .unwrap()
+            .1
+            .request;
+        assert!(overview.arguments["steps"][0].get("from").is_none());
+    });
+}
+
+#[test]
+fn stale_listing_restarts_the_accepted_request_from_the_first_row() {
+    let r = reader_with(2);
+    rt().block_on(async {
+        let path = "/rows?selection=messages&fields=id&page_size=1&why=true&deadline=null&budget_tokens=0&request_id=listing";
+        let first = page(&r, path).await;
+        let next = link(&first, "Next").unwrap();
+        assert_eq!(range(&first), "Rows 1–1");
+        // The cursor is authentic but names a previous index generation.
+        let conn = rusqlite::Connection::open(r.w.daemon.archive.index_db()).unwrap();
+        conn.execute(
+            "UPDATE meta SET value=?1 WHERE key='index_instance'",
+            [uuid::Uuid::now_v7().to_string()],
+        ).unwrap();
+        let (status, _, failed) = send_html(&r, &next).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{failed}");
+        assert!(failed.contains("stale_cursor"), "{failed}");
+        let retry = link(&failed, "this request").expect("restart the listing");
+        let request = linked_request(&retry);
+        assert_ne!(request.request_id, "listing");
+        assert!(request.cursor.is_none());
+        assert_eq!(request.arguments, serde_json::json!({
+            "selection":"messages", "fields":["id"], "page_size":1, "why":true
+        }));
+        assert_eq!(request.deadline, command_surface::Deadline::None);
+        assert_eq!(request.budget_tokens, command_surface::TokenBudget::Tokens(0));
+        let restarted = page(&r, &retry).await;
+        assert_eq!(rows(&restarted), rows(&first));
+        assert_eq!(range(&restarted), "Rows 1–1");
+        assert_eq!(range(&page(&r, &link(&restarted, "Next").unwrap()).await), "Rows 2–2");
+    });
+}
+
+#[test]
+fn changed_page_restarts_the_read_without_its_expired_step_cursor() {
+    use serde_json::json;
+    let r = reader();
+    let write = |step| {
+        crate::test_answers::step(
+            test_daemon::Call::new("rows", json!({"selection":"page:triage","steps":[step]}))
+                .answer(&r.web.daemon),
+        );
+    };
+    write(json!({"verb":"note","as":"page","text":"Triage"}));
+    write(json!({"verb":"note","as":"heading","text":"Review the evidence. ".repeat(120)}));
+    r.w.wait_for_notice_checkpoint();
+    rt().block_on(async {
+        let url = polylogue_render::html::reference_url("page:triage").unwrap();
+        assert_eq!(url, "/rows?selection=page%3Atriage&steps=read");
+        let first = page(
+            &r,
+            &format!("{url}&budget=16&budget_tokens=500&deadline=null"),
+        )
+        .await;
+        let next = link(&first, "Next").unwrap();
+        let mut expected = linked_request(&next);
+        assert!(
+            expected.arguments["steps"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("cursor")
+                .is_some()
+        );
+        write(json!({"verb":"note","as":"heading","text":"New slot"}));
+        r.w.wait_for_notice_checkpoint();
+        let (status, _, failed) = send_html(&r, &next).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{failed}");
+        assert!(failed.contains("stale_cursor"), "{failed}");
+        let retry = link(&failed, "this request").expect("restart the Page");
+        let request = linked_request(&retry);
+        assert_ne!(request.request_id, expected.request_id);
+        expected.request_id.clone_from(&request.request_id);
+        assert_eq!(request, expected);
+        assert_eq!(request.arguments["steps"][0]["budget"], 16);
+        let restarted = page(&r, &retry).await;
+        let next = link(&restarted, "Next").unwrap();
+        assert!(link(&restarted, "Previous").is_none());
+        let continued = page(&r, &next).await;
+        assert!(link(&continued, "Previous").is_some(), "{continued}");
     });
 }

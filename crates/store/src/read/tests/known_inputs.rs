@@ -75,6 +75,7 @@ fn known_inputs_choose_the_latest_usable_observation() {
     let mut import = observed("m", SESSION, 300, Some((5, 6, 5, 7, 8)));
     if let Some(observation) = &mut import {
         observation.import = Some(crate::ImportMember {
+            not_expanded: None,
             version: 1,
             import_id: "import-manual".into(),
             member: "session.jsonl".into(),

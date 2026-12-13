@@ -6,28 +6,38 @@ fn session(id: &str, kind: SessionKind) -> Session {
     Session::new(SessionId::parse(id).unwrap(), kind)
 }
 
-fn all(reader: &Reader<'_>, selection: &str, options: &str) -> Vec<Value> {
-    let clock = query_language::time::Clock::new(
-        "2026-10-07T10:00:00Z".parse().unwrap(),
-        query_language::time::DaySetting::new(
-            jiff::tz::TimeZone::UTC,
-            jiff::civil::Time::midnight(),
-        )
-        .unwrap(),
+fn all(reader: &Reader<'_>, selection: &str, options: &str) -> (Vec<Value>, Summary) {
+    use crate::measure::{Access, Grain, Page, Paging};
+    let opts = crate::fixture::options::query_options(
+        "2026-10-07T10:00:00Z",
+        "UTC",
+        0,
+        &["claude-code", "codex"],
     );
-    reader.with_clock(&clock, || {
-        reader
-            .query(
-                &query(
-                    selection,
-                    "SELECT pk AS _pk FROM session WHERE kind='main' AND has_transcript=1",
-                    options,
-                )
-                .unwrap(),
-                &[],
+    let mut program = crate::query::compile("sessions | measure facets", &opts).unwrap();
+    // These family fixtures choose a physical set and denominator explicitly.
+    program.statements = crate::query::Statements::Derived(crate::query::DerivedRows {
+        rows: selection.into(),
+        count: None,
+        members: None,
+    });
+    program.measure.as_mut().unwrap().population_sql =
+        Some("SELECT pk AS _pk FROM session WHERE kind='main' AND has_transcript=1".into());
+    let page = Page::default();
+    reader
+        .with_query_context(&program, None, || {
+            reader.with_measure(
+                &program,
+                Grain::Sessions,
+                Access::Page(Paging::Facets),
+                page,
+                |scope| {
+                    let rows = Paging::Facets.project(reader, scope, page, options)?.rows;
+                    Ok::<_, crate::StoreError>((rows, summary(reader)?))
+                },
             )
-            .unwrap()
-    })
+        })
+        .unwrap()
 }
 
 fn find<'a>(rows: &'a [Value], family: &str, value: Option<&str>) -> &'a Value {
@@ -89,17 +99,12 @@ fn facets_group_distinct_sessions_and_compute_idf_and_lift_at_read() {
     f.note("tag", Some("rare"), None, "session:codex:a");
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let mut rows = all(
+    let (mut rows, summary) = all(
         &reader,
         "SELECT pk AS _pk FROM session WHERE id='codex:a'",
         "deep",
     );
-    let summary = Summary {
-        outcome: "ok",
-        selected_sessions: 1,
-        global_sessions: 3,
-        pending: 0,
-    };
+    assert_eq!((summary.selected_sessions, summary.global_sessions), (1, 3));
     weights(&mut rows, &summary);
     assert_eq!(find(&rows, "tags", Some("rare"))["selected_count"], 1);
     assert_eq!(find(&rows, "tags", Some("rare"))["global_count"], 1);
@@ -131,22 +136,15 @@ fn empty_selection_keeps_global_counts_and_unknowns() {
             }],
         )],
     );
-    let s = f.session_pk("codex:empty");
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let scope = Selection {
-        sessions: Some(vec![]),
-        population: Some(vec![s]),
-        ..Default::default()
-    };
-    let summary = summary(&reader, &scope).unwrap();
+    let (mut rows, summary) = all(&reader, "SELECT pk AS _pk FROM session WHERE 0", "basic");
     assert_eq!(summary.outcome, "empty");
-    let mut rows = all(&reader, "SELECT pk AS _pk FROM session WHERE 0", "basic");
     weights(&mut rows, &summary);
     assert_eq!(find(&rows, "origins", Some("codex"))["selected_count"], 0);
     assert_eq!(find(&rows, "repositories", None)["global_count"], 1);
     assert!(rows.iter().all(|r| r["lift"].is_null()));
-    assert!(query("SELECT 1 AS _pk", "SELECT 1 AS _pk", "unsupported").is_err());
+    assert!(query("unsupported").is_err());
 }
 
 #[test]
@@ -180,7 +178,7 @@ fn withdrawn_and_revised_tags_change_counts_without_derivation() {
     .unwrap();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let rows = all(&reader, "SELECT pk AS _pk FROM session", "tags");
+    let (rows, _) = all(&reader, "SELECT pk AS _pk FROM session", "tags");
     assert!(rows.iter().all(|r| r["value"] != "old"));
     assert_eq!(find(&rows, "tags", Some("new"))["selected_count"], 1);
     drop(reader);
@@ -195,7 +193,11 @@ fn withdrawn_and_revised_tags_change_counts_without_derivation() {
     .unwrap();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
-    assert!(all(&reader, "SELECT pk AS _pk FROM session", "tags").is_empty());
+    assert!(
+        all(&reader, "SELECT pk AS _pk FROM session", "tags")
+            .0
+            .is_empty()
+    );
 }
 
 /// Two inputs state which repository one directory is, one by its remote
@@ -233,7 +235,7 @@ fn a_directory_two_lookups_state_counts_its_session_under_one_repository() {
     f.write_session(elsewhere, text("claude-code:b"));
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let rows = all(
+    let (rows, _) = all(
         &reader,
         "SELECT pk AS _pk FROM session WHERE id='claude-code:a'",
         "repositories",

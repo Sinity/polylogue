@@ -20,6 +20,10 @@ fn invocation(d: &test_daemon::TestDaemon) -> Invocation {
 
 /// A prepared message to `s1`, as a message to a running session leaves it.
 fn prepared(d: &test_daemon::TestDaemon, id: &str, text: &str) {
+    prepared_on(d, id, text, Channel::Hook);
+}
+
+fn prepared_on(d: &test_daemon::TestDaemon, id: &str, text: &str, channel: Channel) {
     author(
         &d.daemon,
         &invocation(d),
@@ -34,7 +38,7 @@ fn prepared(d: &test_daemon::TestDaemon, id: &str, text: &str) {
             refs: vec![],
             left_out: vec![],
             read_position: None,
-            channel: Some(Channel::Hook),
+            channel: Some(channel),
             control: None,
         }),
     )
@@ -942,6 +946,62 @@ fn decision(d: &test_daemon::TestDaemon, tool: &str, input: Value) -> Value {
     )
 }
 
+#[test]
+fn standing_permissions_are_exact_one_shot_and_compete_at_admission() {
+    let mut d = test_daemon::start_with_clock("permission owner", at("2026-03-01T10:05:00Z"));
+    let input = json!({"path":"notes","change":{"from":1,"to":2}});
+    standing_answer(&d, "allow-first", "Edit", input.clone());
+    standing_answer(&d, "duplicate", "Edit", input);
+    assert_eq!(outcome(&d, "duplicate"), "not_sent");
+    let reordered = json!({"change":{"to":2,"from":1},"path":"notes"});
+    assert_eq!(
+        decision(&d, "Write", reordered.clone())["decision"],
+        Value::Null
+    );
+    assert_eq!(
+        decision(
+            &d,
+            "Edit",
+            json!({"path":"notes","change":{"to":2,"from":"1"}})
+        )["decision"],
+        Value::Null
+    );
+    let winners = std::thread::scope(|scope| {
+        let a = scope.spawn(|| decision(&d, "Edit", reordered.clone()));
+        let b = scope.spawn(|| decision(&d, "Edit", reordered.clone()));
+        [a.join().unwrap(), b.join().unwrap()]
+    });
+    assert_eq!(
+        winners
+            .iter()
+            .filter(|r| r["delivery"] == "allow-first")
+            .count(),
+        1
+    );
+    assert_eq!(
+        winners.iter().filter(|r| r["decision"].is_null()).count(),
+        1
+    );
+    d.restart();
+    assert!(decision(&d, "Edit", reordered)["decision"].is_null());
+    assert_eq!(outcome(&d, "allow-first"), "unknown");
+}
+
+#[test]
+fn a_failed_flag_write_leaves_the_committed_message_for_refresh() {
+    let d = test_daemon::start_with_clock("hint", at("2026-03-01T10:05:00Z"));
+    let dir = d.daemon.acts.mail();
+    std::fs::create_dir_all(dir).unwrap();
+    let parent = dir.join("claude-code");
+    std::fs::write(&parent, b"blocked").unwrap();
+    prepared(&d, "waiting", "first");
+    assert!(d.daemon.acts.hand_to_hook(&s1()).is_err());
+    std::fs::remove_file(parent).unwrap();
+    finish_ended(&d.daemon, d.daemon.clock.now_ms(), false);
+    assert!(crate::mailbox::raised(dir, &s1()));
+    assert_eq!(claim_ids(&d), ["waiting"]);
+}
+
 /// What a bundle restores is history: a message still pending when it was
 /// exported and an untaken standing answer reach no hook and approve
 /// nothing here, and the start's sweep leaves them as they were, while the
@@ -1429,19 +1489,51 @@ fn a_live_recompute_ends_no_message_or_host_of_a_running_session() {
     assert_eq!(row.events, Vec::<String>::new());
 }
 
-/// A message to `s1` claimed for a headless resume, as `send` leaves one.
-fn claimed_for_resume(d: &test_daemon::TestDaemon, id: &str) {
-    {
-        d.daemon.acts.claims().take(vec![(id.to_owned(), ())]);
-    }
-    prepared(d, id, id);
+/// A delivery durably enqueued, before its launch attempt.
+fn queued_for_resume(d: &test_daemon::TestDaemon, id: &str) {
+    prepared_on(d, id, id, Channel::Resume);
+    record_outcome(
+        &d.daemon,
+        &invocation(d),
+        id,
+        DeliveryFacts::new(DeliveryOutcome::Routed, Some(Channel::Resume), "queued"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_restart_transfers_only_proven_unstarted_resumes() {
+    let mut d = test_daemon::start_with_clock("launch fence", at("2026-03-01T10:05:00Z"));
+    prepared_on(&d, "unproven", "unproven", Channel::Resume);
+    queued_for_resume(&d, "spent");
+    queued_for_resume(&d, "queued");
+    consume(
+        &d.daemon,
+        &invocation(&d),
+        "launch",
+        &s1(),
+        Mailbox::BeginResume { id: "spent".into() },
+    )
+    .unwrap();
+    assert!(claim_ids(&d).is_empty());
+    d.restart();
+    assert_eq!(claim_ids(&d), ["queued"]);
+    assert!(claim_ids(&d).is_empty());
+    assert_eq!(outcome(&d, "spent"), "unknown");
+    assert_eq!(
+        previous_send(&d.daemon, &invocation(&d), "unproven", &s1())
+            .unwrap()
+            .unwrap()
+            .outcome,
+        ActOutcome::Unknown
+    );
 }
 
 /// Starts a resumed run of `s1` that runs until `go` appears in `dir`, and
 /// queues behind it a run that leaves `resumed-b` in `dir` when it starts.
 fn queue_behind_a_run(d: &test_daemon::TestDaemon, dir: &std::path::Path) {
-    claimed_for_resume(d, "message-a");
-    claimed_for_resume(d, "message-b");
+    queued_for_resume(d, "message-a");
+    queued_for_resume(d, "message-b");
     let run = |delivery: &str, script: &str| ResumeRun {
         session: s1(),
         delivery: delivery.into(),
@@ -1557,15 +1649,15 @@ fn a_live_recompute_resumes_no_queued_message_to_a_running_session() {
         QueuedRun::Hook
     );
     until(&d, || {
-        crate::mailbox::raised(d.daemon.acts.mail(), &s1()) || !outcomes(&d, "message-b").is_empty()
+        crate::mailbox::raised(d.daemon.acts.mail(), &s1())
+            || outcome(&d, "message-b") != "prepared"
     });
     assert_eq!(
         (
             outcomes(&d, "message-b"),
-            d.daemon.acts.claims().handed_out("message-b"),
             work.path().join("resumed-b").exists(),
         ),
-        (Vec::<String>::new(), false, false),
+        (vec!["routed".to_owned(), "routed".to_owned()], false),
         "the hook takes the message and no harness started"
     );
     assert_eq!(claim_ids(&d), ["message-b"]);
@@ -1615,9 +1707,11 @@ fn a_queued_message_waits_for_the_previous_runs_end_then_resumes() {
         QueuedRun::Resume
     );
     until(&d, || {
-        crate::mailbox::raised(d.daemon.acts.mail(), &s1()) || !outcomes(&d, "message-b").is_empty()
+        crate::mailbox::raised(d.daemon.acts.mail(), &s1())
+            || outcome(&d, "message-b") != "prepared"
     });
-    assert_eq!(outcomes(&d, "message-b"), ["delivered"]);
+    until(&d, || outcome(&d, "message-b") == "delivered");
+    assert!(outcomes(&d, "message-b").iter().any(|v| v == "unknown"));
     until(&d, || work.path().join("resumed-b").exists());
     assert!(!crate::mailbox::raised(d.daemon.acts.mail(), &s1()));
 }
@@ -2022,7 +2116,7 @@ fn acts_wait_while_the_index_is_behind_whatever_the_cached_status_says() {
     assert_eq!((reach().state, reach().settled), (LiveState::Ended, true));
     // The status snapshot is not read again (its worker halts at its next
     // pass), and a new session's transcript is stored but its parse held.
-    fault::arm("scope_index.apply", "", Action::Fail, 0, u32::MAX);
+    fault::arm("status_snapshot.refresh", "", Action::Fail, 0, u32::MAX);
     fault::arm("parse", "s2.jsonl", Action::Hold, 0, u32::MAX);
     std::fs::write(
         d.home.join(".claude/projects/-p/s2.jsonl"),
@@ -2079,7 +2173,7 @@ fn acts_wait_while_the_index_is_behind_whatever_the_cached_status_says() {
 fn inbox_turn(written: &str) -> String {
     let line: Value = serde_json::from_str(written.trim()).unwrap();
     let text = line["message"]["content"].as_str().unwrap();
-    let turn = json!({"type": "user", "isMeta": true,
+    let turn = json!({"type": "user", "sessionId":"s1","isMeta": true,
         "origin": {"kind": "peer", "from": "unknown", "verifiedPeerPid": 4242},
         "message": {"role": "user",
             "content": format!("Another Claude session sent a message:\n{text}\n\nThis came from another Claude session.")}});
@@ -2166,12 +2260,26 @@ fn an_inbox_send_reports_what_the_session_showed_within_the_wait() {
     let row = crate::test_answers::json(answer)["deliveries"][0].clone();
     assert_eq!(row["channel"], "inbox", "{row}");
     assert_eq!(row["outcome"], "in_conversation", "{row}");
-    assert_eq!(outcomes(&d, "seen-0"), ["unknown", "in_conversation"]);
+    assert_eq!(outcome(&d, "seen-0"), "in_conversation");
+    assert_eq!(
+        outcomes(&d, "seen-0")
+            .iter()
+            .filter(|e| *e == "in_conversation")
+            .count(),
+        1
+    );
     // The daemon's settle pass afterwards finds nothing left to record: the
-    // send settled it through the same hand-over note.
+    // acts worker committed the observation before the reply.
     super::finish_ended(&d.daemon, d.daemon.clock.now_ms(), false);
     d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
-    assert_eq!(outcomes(&d, "seen-0"), ["unknown", "in_conversation"]);
+    assert_eq!(outcome(&d, "seen-0"), "in_conversation");
+    assert_eq!(
+        outcomes(&d, "seen-0")
+            .iter()
+            .filter(|e| *e == "in_conversation")
+            .count(),
+        1
+    );
     let received = shown.join().unwrap();
 
     d.daemon
@@ -2204,7 +2312,8 @@ fn an_inbox_send_reports_what_the_session_showed_within_the_wait() {
             .ends_with("; not shown within 0.2 s of the write"),
         "{row}"
     );
-    assert_eq!(outcomes(&d, "unseen-0"), ["unknown"]);
+    assert_eq!(outcome(&d, "unseen-0"), "unknown");
+    assert!(watching(&d, "unseen-0"));
 }
 
 /// A message to an idle session without a hook goes to its inbox when the
@@ -2439,7 +2548,7 @@ fn the_harnesss_live_record_chooses_the_inbox() {
 
 /// A message the inbox of a session without a hook took is recorded
 /// `in_conversation` by the daemon once the session's transcript shows the
-/// user turn the harness made of it; the handed-over record goes then, and
+/// user turn the harness made of it. The watch ends then, and
 /// a record of a session that no longer runs goes at the next sweep, so
 /// none outlives its session (agent-context.md, delivery outcomes). A
 /// session that has not written its transcript yet is watched where the
@@ -2471,67 +2580,56 @@ fn the_daemon_settles_what_an_inbox_took() {
             .unwrap();
         (row["delivery"].as_str().unwrap().to_owned(), written)
     };
-    let record = crate::mailbox::flag(d.daemon.acts.mail(), &s1()).with_extension("handed-over");
     let (shown, written) = send("shown");
-    assert!(record.exists());
-    assert!(!transcript.exists(), "a fresh session: no transcript yet");
+    assert!(watching(&d, &shown));
+    assert!(!transcript.exists());
     super::finish_ended(&d.daemon, now, false);
-    assert!(record.exists(), "kept until the transcript can be read");
+    assert!(watching(&d, &shown));
     std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
     std::fs::write(&transcript, inbox_turn(&written)).unwrap();
     super::finish_ended(&d.daemon, now, false);
-    d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
-    assert_eq!(outcomes(&d, &shown), ["unknown", "in_conversation"]);
-    assert!(!record.exists());
-
+    assert_eq!(outcome(&d, &shown), "in_conversation");
+    assert!(!watching(&d, &shown));
     let (held, _) = send("held");
-    assert!(record.exists());
-    // The session's process ends: its registry record goes with it.
+    assert!(watching(&d, &held));
     for entry in std::fs::read_dir(fixture.path().join("sessions")).unwrap() {
         std::fs::remove_file(entry.unwrap().path()).unwrap();
     }
     super::finish_ended(&d.daemon, now, false);
-    assert!(!record.exists(), "no record outlives its session");
-    d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
-    assert_eq!(outcomes(&d, &held), ["unknown"]);
+    assert!(!watching(&d, &held));
+    assert_eq!(outcome(&d, &held), "unknown");
 }
 
-/// The daemon drops a handed-over record only for a session it knows has
-/// stopped, once it read every transcript in it: a session with no live
-/// state in the index (not captured yet), or one whose transcript cannot
-/// be read now, keeps its record for a later sweep.
+fn watching(d: &test_daemon::TestDaemon, id: &str) -> bool {
+    d.daemon
+        .writer()
+        .archive()
+        .transcript_watches()
+        .unwrap()
+        .iter()
+        .any(|w| w.delivery == id)
+}
+
 #[test]
-fn settling_keeps_a_record_it_cannot_decide() {
-    let d = test_daemon::start_with_clock("undecided", at("2026-03-01T10:20:00Z"));
-    let now = d.daemon.clock.now_ms();
-    d.wait_for(|_| !d.daemon.status_snapshot.catching_up());
-    let dir = tempfile::tempdir().unwrap();
-    let readable = dir.path().join("s.jsonl");
-    std::fs::write(&readable, "").unwrap();
-    let note = |session: &SessionId, transcript: &std::path::Path| {
-        crate::mailbox::update_handed_over(d.daemon.acts.mail(), session, true, |mut entries| {
-            entries.push(crate::mailbox::HandedOver {
-                transcript: transcript.to_owned(),
-                offset: 0,
-                deliveries: vec!["d1".into()],
-            });
-            (entries, ())
-        })
-        .unwrap();
-        crate::mailbox::flag(d.daemon.acts.mail(), session).with_extension("handed-over")
-    };
-    let uncaptured = SessionId::parse("claude-code:not-captured").unwrap();
-    let unknown = note(&uncaptured, &readable);
-    // `s1` ended long ago by settled live state; its transcript is a
-    // directory, which cannot be read.
-    let unread = note(&s1(), dir.path());
-    super::finish_ended(&d.daemon, now, false);
-    assert!(unknown.exists(), "a session whose live state is unknown");
-    assert!(unread.exists(), "a transcript that could not be read");
-    std::fs::remove_file(&unread).unwrap();
-    let read = note(&s1(), &readable);
-    super::finish_ended(&d.daemon, now, false);
-    assert!(!read.exists(), "an ended session whose transcript was read");
+fn the_observer_survives_restart_and_late_native_placement() {
+    let mut d = test_daemon::start_with_clock("late evidence", at("2026-03-01T10:05:00Z"));
+    let (fixture, received) = inbox_fixture(&d);
+    let (id, written) = send_to_inbox(&d, &received);
+    d.restart();
+    assert!(watching(&d, &id));
+    let other = fixture.path().join("projects/elsewhere/s1.jsonl");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    std::fs::write(&other, inbox_turn(&written).replace("\"s1\"", "\"s2\"")).unwrap();
+    finish_ended(&d.daemon, d.daemon.clock.now_ms(), false);
+    assert_eq!(outcome(&d, &id), "unknown");
+    let actual = fixture
+        .path()
+        .join("projects/-home-op-fresh-suffix/s1.jsonl");
+    std::fs::create_dir_all(actual.parent().unwrap()).unwrap();
+    std::fs::write(&actual, inbox_turn(&written)).unwrap();
+    finish_ended(&d.daemon, d.daemon.clock.now_ms(), false);
+    assert_eq!(outcome(&d, &id), "in_conversation");
+    assert!(!watching(&d, &id));
 }
 
 /// A session its harness's own live record names runs, whatever its
@@ -2578,7 +2676,7 @@ fn a_live_record_keeps_a_session_from_being_resumed_or_replaced() {
         }),
     )
     .unwrap();
-    super::outcome_event(
+    super::record_outcome(
         &d.daemon,
         &invocation(&d),
         &first_turn,
@@ -2589,7 +2687,6 @@ fn a_live_record_keeps_a_session_from_being_resumed_or_replaced() {
         ),
     )
     .unwrap();
-    d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
     assert_eq!(
         super::role_instance(&d.daemon, "reviewer", now).unwrap(),
         None
@@ -2647,58 +2744,29 @@ fn send_to_inbox(
     (row["delivery"].as_str().unwrap().to_owned(), written)
 }
 
-/// A handed-over record nothing observable changed for costs the settle
-/// pass no write and no look under the project directories: a transcript
-/// that appears under a project directory other than the one noted is
-/// found only at the slow rescan.
 #[test]
-fn an_unchanged_record_is_neither_rewritten_nor_looked_for() {
-    let d = test_daemon::start_with_clock("unchanged", at("2026-03-01T10:20:00Z"));
-    let now = d.daemon.clock.now_ms();
-    d.wait_for(|_| !d.daemon.status_snapshot.catching_up());
-    let (fixture, received) = inbox_fixture(&d);
-    let (delivery, written) = send_to_inbox(&d, &received);
-    let record = crate::mailbox::handed_over_path(d.daemon.acts.mail(), &s1());
-    let facts = || polylogue_store::FileFacts::of(&std::fs::metadata(&record).unwrap());
-    let before = facts();
-    super::finish_ended(&d.daemon, now, false);
-    assert_eq!(facts(), before, "nothing changed, nothing written");
-    let elsewhere = fixture
-        .path()
-        .join("projects/-home-op-fresh-1a2b3c/s1.jsonl");
-    std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
-    std::fs::write(&elsewhere, inbox_turn(&written)).unwrap();
-    super::finish_ended(&d.daemon, now + 1_000, false);
-    assert_eq!(facts(), before);
-    d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
-    assert_eq!(outcomes(&d, &delivery), ["unknown"], "not looked for");
-    super::finish_ended(&d.daemon, now + super::RESCAN_HANDED_OVER_MS, false);
-    d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
-    assert_eq!(outcomes(&d, &delivery), ["unknown", "in_conversation"]);
-    assert!(!record.exists());
-}
-
-/// A record whose session stopped and whose transcript never appeared ends
-/// [`super::CLOSE_HANDED_OVER_MS`] after the pass first saw it stopped: its
-/// delivery is recorded `unknown` again, with why, and the record goes.
-#[test]
-fn an_undecidable_record_is_closed_as_unknown() {
+fn an_unreadable_transcript_remains_unknown_until_the_stopped_wait_ends() {
     let d = test_daemon::start_with_clock("undecidable", at("2026-03-01T10:20:00Z"));
     let now = d.daemon.clock.now_ms();
     d.wait_for(|_| !d.daemon.status_snapshot.catching_up());
     let (fixture, received) = inbox_fixture(&d);
-    let (delivery, _) = send_to_inbox(&d, &received);
-    let record = crate::mailbox::handed_over_path(d.daemon.acts.mail(), &s1());
+    let (id, _) = send_to_inbox(&d, &received);
+    std::fs::create_dir_all(fixture.path().join("projects/-home-op-fresh/s1.jsonl")).unwrap();
     for entry in std::fs::read_dir(fixture.path().join("sessions")).unwrap() {
         std::fs::remove_file(entry.unwrap().path()).unwrap();
     }
-    super::finish_ended(&d.daemon, now, false);
-    super::finish_ended(&d.daemon, now + super::CLOSE_HANDED_OVER_MS - 1, false);
-    assert!(record.exists(), "still within the wait");
-    super::finish_ended(&d.daemon, now + super::CLOSE_HANDED_OVER_MS, false);
-    assert!(!record.exists());
-    d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
-    assert_eq!(outcomes(&d, &delivery), ["unknown", "unknown"]);
+    let before = outcomes(&d, &id);
+    finish_ended(&d.daemon, now, false);
+    finish_ended(&d.daemon, now + CLOSE_HANDED_OVER_MS - 1, false);
+    assert!(watching(&d, &id));
+    assert_eq!(
+        outcomes(&d, &id),
+        before,
+        "no repeated evidence while waiting"
+    );
+    finish_ended(&d.daemon, now + CLOSE_HANDED_OVER_MS, false);
+    assert!(!watching(&d, &id));
+    assert_eq!(outcome(&d, &id), "unknown");
 }
 
 /// The sweep that records pending messages of ended sessions `not_sent`
@@ -2969,4 +3037,94 @@ fn a_codex_queue_is_delivered_only_by_its_own_user_message() {
     let (refused, events) = send("refuse this");
     assert_eq!(refused.outcome, ActOutcome::NotSent);
     assert_eq!(events, ["not_sent"]);
+}
+
+#[test]
+fn report_cutoff_drains_accepted_outcomes_and_fences_old_callbacks() {
+    use crate::live_acts::Report;
+    let mut d = test_daemon::start_with_clock("report cutoff", at("2026-03-01T10:05:00Z"));
+    prepared(&d, "first", "first");
+    prepared(&d, "late", "late");
+    crate::mailbox::raise(d.daemon.acts.mail(), &s1()).unwrap();
+    let mut ids = claim_ids(&d);
+    ids.sort();
+    assert_eq!(ids, ["first", "late"]);
+    let reports = d.daemon.acts.reports.clone();
+    let sent = |delivery: &str| Report::Sent {
+        delivery: delivery.into(),
+        sent: Ok(()),
+    };
+    assert!(reports.send(sent("first")));
+    d.daemon.acts.stop_reports();
+    assert!(!reports.send(sent("late")));
+    let invocation = invocation(&d);
+    let late = outcome_request(
+        &invocation,
+        "late",
+        DeliveryFacts::new(DeliveryOutcome::Delivered, Some(Channel::Hook), "late"),
+    );
+    assert!(
+        d.daemon
+            .acts
+            .queue_delivery(d.daemon.writer().archive(), "late", late)
+            .is_err()
+    );
+    d.restart();
+    assert_eq!(outcomes(&d, "first"), ["unknown", "delivered"]);
+    assert!(!reports.send(sent("late")));
+    assert_eq!(outcomes(&d, "late"), ["unknown"]);
+    assert!(d.daemon.acts.reports.send(sent("late")));
+    d.restart();
+    assert_eq!(outcomes(&d, "late"), ["unknown", "delivered"]);
+}
+
+#[test]
+fn a_resume_child_survives_shutdown_without_keeping_its_run_or_starting_queued_work() {
+    let mut d = test_daemon::start("surviving native child");
+    let work = tempfile::tempdir().unwrap();
+    let old = std::sync::Arc::downgrade(&d.daemon);
+    queue_behind_a_run(&d, work.path());
+    d.restart();
+    std::fs::write(work.path().join("go"), "").unwrap();
+    until(&d, || work.path().join("ended-a").exists());
+    assert!(old.upgrade().is_none());
+    assert!(!work.path().join("resumed-b").exists());
+    assert_eq!(outcome(&d, "message-a"), "delivered");
+    assert_eq!(
+        outcomes(&d, "message-b")
+            .iter()
+            .filter(|v| *v == "routed")
+            .count(),
+        2
+    );
+    assert!(!outcomes(&d, "message-b").iter().any(|v| v == "delivered"));
+}
+
+#[test]
+fn a_sync_failure_in_a_report_accepted_at_stop_overrides_clean_exit() {
+    use crate::live_acts::Report;
+    use polylogue_store::fault::{self, Action};
+    let mut d = test_daemon::start("final sync");
+    prepared(&d, "at-stop", "final report");
+    let reports = d.daemon.acts.reports.clone();
+    let once = std::sync::Once::new();
+    let _notify = d.daemon.archive.stop().on_cancel(move || {
+        once.call_once(|| {
+            fault::arm("write.archive_sync", "", Action::Fail, 0, 1);
+            assert!(reports.send(Report::Sent {
+                delivery: "at-stop".into(),
+                sent: Ok(())
+            }));
+        })
+    });
+    let _ = d.stop();
+    fault::clear();
+    let failure = polylogue_store::storage_failure::recorded().expect("failed final sync");
+    assert!(failure.path.ends_with("archive/authored.db-wal"));
+    let (outcome, phase) = crate::daemon::server::classify(Ok(None), Some(failure));
+    assert_eq!(outcome.exit, 74);
+    assert!(matches!(
+        phase,
+        crate::daemon::phase::Phase::StoppedForStorage { .. }
+    ));
 }

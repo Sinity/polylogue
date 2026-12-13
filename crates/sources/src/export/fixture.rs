@@ -101,8 +101,7 @@ fn append_output(output: &mut polylogue_sources::Output, next: polylogue_sources
         mut events,
         mut links,
         mut aliases,
-        mut prefix_copies,
-        mut prefix_members,
+        mut copies,
         mut background,
         mut blobs,
         mut repo_lookups,
@@ -118,8 +117,7 @@ fn append_output(output: &mut polylogue_sources::Output, next: polylogue_sources
         events,
         links,
         aliases,
-        prefix_copies,
-        prefix_members,
+        copies,
         background,
         blobs,
         repo_lookups
@@ -144,16 +142,15 @@ impl polylogue_sources::export::ItemSink for Items {
     fn push(
         &mut self,
         range: std::ops::Range<u64>,
-        key: Vec<u8>,
-        source_key: Option<&str>,
+        order: polylogue_sources::export::ItemOrder<'_>,
         raw: &[u8],
     ) -> Result<(), String> {
-        if let Some(source_key) = source_key
+        if let Some(source_key) = order.replace
             && let Some(previous) = self.keys.insert(source_key.to_owned(), self.rows.len())
         {
             self.rows[previous] = None;
         }
-        self.rows.push(Some((range, key, raw.to_vec())));
+        self.rows.push(Some((range, order.sort, raw.to_vec())));
         Ok(())
     }
     fn stage_metadata(&mut self, key: &str, rank: &[u8], data: &[u8]) -> Result<(), String> {
@@ -183,6 +180,48 @@ impl polylogue_sources::export::ItemSink for Items {
         self.rows = rows;
         self.keys = keys;
         self.metadata = metadata;
+        Ok(())
+    }
+}
+
+/// A transactional sink that counts staged records without holding them.
+#[derive(Default)]
+pub(crate) struct Counter {
+    pub(crate) accepted: u64,
+    pub(crate) newest_at: Option<i64>,
+    pub(crate) metadata: u64,
+    pub(crate) checkpoint: Option<(u64, u64)>,
+    pub(crate) fail_at: Option<u64>,
+}
+impl polylogue_sources::export::ItemSink for Counter {
+    fn push(
+        &mut self,
+        _: std::ops::Range<u64>,
+        order: polylogue_sources::export::ItemOrder<'_>,
+        _: &[u8],
+    ) -> Result<(), String> {
+        self.accepted += 1;
+        self.newest_at = self.newest_at.max(order.newest_at);
+        if self.fail_at == Some(self.accepted) {
+            return Err("synthetic sink failure".into());
+        }
+        Ok(())
+    }
+    fn stage_metadata(&mut self, _: &str, _: &[u8], _: &[u8]) -> Result<(), String> {
+        self.metadata += 1;
+        Ok(())
+    }
+    fn begin(&mut self) -> Result<(), String> {
+        assert!(self.checkpoint.is_none());
+        self.checkpoint = Some((self.accepted, self.metadata));
+        Ok(())
+    }
+    fn commit(&mut self) -> Result<(), String> {
+        self.checkpoint.take().unwrap();
+        Ok(())
+    }
+    fn rollback(&mut self) -> Result<(), String> {
+        (self.accepted, self.metadata) = self.checkpoint.take().unwrap();
         Ok(())
     }
 }

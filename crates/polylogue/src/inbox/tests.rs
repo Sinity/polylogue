@@ -79,7 +79,25 @@ fn an_inbox_is_the_live_processs_own() {
     let socket = f.socket(&format!("{}.sock", f.me.pid));
     let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     std::fs::write(f.dir.path().join("projects/-home-op/s1.jsonl"), "").unwrap();
-    f.record(f.me.pid, f.live_record("s1", &socket, "idle"));
+    let mut registered = f.live_record("s1", &socket, "idle");
+    f.record(f.me.pid, registered.clone());
+    assert!(
+        find(&f.registry(), &session("s1"), &host)
+            .unwrap()
+            .transcript
+            .is_none(),
+        "a basename alone cannot identify the source"
+    );
+    let path = f.dir.path().join("projects/-home-op/s1.jsonl");
+    std::fs::write(&path, b"{\"sessionId\":\"s1\"}\n").unwrap();
+    assert_eq!(
+        find(&f.registry(), &session("s1"), &host)
+            .unwrap()
+            .transcript,
+        Some(path)
+    );
+    registered["cwd"] = serde_json::json!("/home/op");
+    f.record(f.me.pid, registered);
     let found = find(&f.registry(), &session("s1"), &host).unwrap();
     assert_eq!(found.socket, socket);
     assert_eq!(found.process, f.me);
@@ -229,6 +247,7 @@ fn a_message_goes_only_to_the_sessions_own_process() {
         &host,
         true,
         "rebase first",
+        || Ok(()),
     )
     .unwrap();
     let not_sent = |result: Result<(), SendError>, what: &str| {
@@ -237,17 +256,46 @@ fn a_message_goes_only_to_the_sessions_own_process() {
             "{result:?}"
         );
     };
+    // A lost or refused durable claim grants no write to a verified peer.
+    assert!(matches!(
+        send(
+            &inbox,
+            &f.registry(),
+            &session("s1"),
+            &host,
+            true,
+            "must not arrive",
+            || Err(crate::daemon::Failure::internal("claim failed"))
+        ),
+        Err(SendError::Unclaimed(_))
+    ));
     // The process switched session after the inbox was found.
     f.record(f.me.pid, f.live_record("s2", &socket, "idle"));
     not_sent(
-        send(&inbox, &f.registry(), &session("s1"), &host, false, "x"),
+        send(
+            &inbox,
+            &f.registry(),
+            &session("s1"),
+            &host,
+            false,
+            "x",
+            || Ok(()),
+        ),
         "changed while connecting",
     );
     // The session started a turn: a write that needs it idle is refused,
     // one that does not goes through.
     f.record(f.me.pid, f.live_record("s1", &socket, "busy"));
     not_sent(
-        send(&inbox, &f.registry(), &session("s1"), &host, true, "x"),
+        send(
+            &inbox,
+            &f.registry(),
+            &session("s1"),
+            &host,
+            true,
+            "x",
+            || Ok(()),
+        ),
         "no longer idle",
     );
     send(
@@ -257,6 +305,7 @@ fn a_message_goes_only_to_the_sessions_own_process() {
         &host,
         false,
         "between tools",
+        || Ok(()),
     )
     .unwrap();
     let written: Vec<Value> = reader
@@ -283,7 +332,15 @@ fn a_message_goes_only_to_the_sessions_own_process() {
         ..inbox
     };
     not_sent(
-        send(&impostor, &f.registry(), &session("s1"), &host, false, "x"),
+        send(
+            &impostor,
+            &f.registry(),
+            &session("s1"),
+            &host,
+            false,
+            "x",
+            || Ok(()),
+        ),
         "not the session's process",
     );
 }
@@ -314,7 +371,7 @@ fn a_connection_nobody_accepts_is_given_up() {
         assert!(held.len() < 64, "the queue never filled");
     }
     assert!(matches!(
-        send(&inbox, &f.registry(), &session("s1"), &host, false, "x"),
+        send(&inbox, &f.registry(), &session("s1"), &host, false, "x", ||Ok(())),
         Err(SendError::NotSent(message)) if message.contains("accepted no connection")
     ));
 }

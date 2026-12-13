@@ -59,8 +59,6 @@ pub struct JobSummary {
     pub unchanged: u64,
     /// Conversations that could not be captured.
     pub failed: u64,
-    /// Where the extension continues the provider's list.
-    pub position: Option<String>,
     /// The latest report's detail.
     pub detail: Option<String>,
     pub created_at: Option<String>,
@@ -73,7 +71,7 @@ pub struct JobSummary {
 /// One job as the CLI and the extension read it, at `now`.
 pub fn view(job: &ImportJob, now: i64) -> JobSummary {
     let (status, holder) = job.status(now);
-    let (counts, position) = job.progress();
+    let counts = job.progress();
     let last = job.events.last();
     JobSummary {
         id: job.id.clone(),
@@ -84,7 +82,6 @@ pub fn view(job: &ImportJob, now: i64) -> JobSummary {
         captured: counts.captured,
         unchanged: counts.unchanged,
         failed: counts.failed,
-        position: position.map(str::to_owned),
         detail: last.and_then(|e| e.detail.clone()),
         created_at: iso(job.created_at),
         updated_at: iso(last.map_or(job.created_at, |e| e.at)),

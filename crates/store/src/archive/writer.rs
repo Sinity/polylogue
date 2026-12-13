@@ -1,8 +1,7 @@
 //! The archive writers: one thread per archive file, each with the one
 //! connection that writes it (docs/architecture.md, Durability; WRITERS.md).
-//! The capture writer commits captured inputs whose bytes are put to
-//! `inputs.db` (the byte store records their blob rows itself,
-//! [`crate::bytes`]); the authored writer commits user requests, deliveries
+//! The inputs writer appends to the segment log and commits its catalog
+//! with the captured inputs in `inputs.db`. The authored writer commits requests, deliveries
 //! and the other acts, and restored records, to `authored.db`; the query
 //! writer commits query objects, runs and their outcomes to `queries.db`.
 //! Each commit raises its own file's commit number; together the three are
@@ -17,7 +16,7 @@
 //! ([`ArchiveSender::pending_deliveries`]).
 //!
 //! The authored writer prepares authored writes against the index (link
-//! hashes, quotes, the private copy a saved query's preflight resolves in)
+//! hashes, quotes and immutable saved queries)
 //! through a read connection it opens for each turn of user writes; it never
 //! writes the index. A saved query's objects are written by the query writer
 //! before the request that names them. What follows from a commit in the
@@ -25,21 +24,20 @@
 //! the archive files by their commit numbers ([`crate::writer`]).
 use crate::archive::Archive;
 use crate::source::ArchiveSchema;
+use crate::staging::PreparedBytes;
 use crate::staging::StoredInput;
+use crate::user_writes::{MailRequest, Taken};
 use crate::{Batch, Result, StoreError, WriteReport};
 use polylogue_model::LockExt as _;
-use polylogue_model::user::{UserOutcome, UserRequest, UserWrite};
-use rusqlite::{Connection, OptionalExtension as _};
-use std::collections::BTreeMap;
+use polylogue_model::user::{StepWrite, UserOutcome, UserRequest, UserWrite};
+use rusqlite::Connection;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-mod after;
-#[cfg(test)]
-pub(crate) use after::declared_rows as declared_after_rows;
 pub mod agreement;
 pub(crate) mod captured;
+pub use captured::Admission;
 mod hook_originals;
 pub(crate) use hook_originals::hook_version;
 pub use hook_originals::{
@@ -53,7 +51,6 @@ mod restore;
 mod saved;
 mod scoped;
 mod user_queue;
-pub use after::{ArchiveRow, FollowedRows};
 pub use dispatch::ParentLifetime;
 #[cfg(any(test, feature = "fixture"))]
 pub use dispatch::{DispatchPause, DispatchStage};
@@ -112,33 +109,8 @@ impl Position {
     }
 }
 
-/// Blob rows a capture commit writes for bytes the byte store staged.
-#[derive(Debug, Clone, Default)]
-pub struct Staged {
-    pub extents: Vec<hashed_blobs::Extent>,
-    pub end: Option<(String, u64)>,
-}
-
-/// A group of rows a writer commits in one transaction.
+/// A restoration the owning writer commits on its own.
 pub enum Group {
-    /// The rows of captured inputs: input, revision, extents and
-    /// observation, for the capture writer. Their blobs are put already;
-    /// `added` names the blobs those puts added, so each batch is told the
-    /// bytes it stored. An atomic group (a package, one consistent database
-    /// read) commits alone; other groups waiting together commit together.
-    Captured {
-        batches: Vec<Batch>,
-        added: BTreeMap<polylogue_model::BlobHash, u64>,
-        /// For each batch that starts a chain, the earlier chain of its input
-        /// its bytes begin like, found by the caller before the commit
-        /// ([`agreement`]); `None` records none.
-        agreements: Vec<Option<agreement::Agreement>>,
-        atomic: bool,
-        /// Blobs stored durably whose rows this commit writes, with the
-        /// segment's committed end ([`crate::bytes::Bytes::stage_all`]): one
-        /// `inputs.db` transaction holds the blob rows and the capture rows.
-        staged: Staged,
-    },
     /// Historical immutable hook inputs, whose whole blobs are already stored.
     RestoredHookOriginals(Vec<HookOriginal>),
     /// A complete original population and the exact carrier records it replaces.
@@ -171,20 +143,31 @@ pub enum Outcome {
 }
 
 /// A user request and what the writer checks before committing it.
-pub struct CheckedRequest {
-    pub request: UserRequest,
+pub struct CheckedRequest<W = UserWrite> {
+    pub request: UserRequest<W>,
     /// The pinned read that selected the request.
     pub scope: Option<crate::ReadScopeToken>,
-    /// Trusted catalog context.
+    /// Trusted catalog or evidence prepared before the transaction.
     pub preparation: Option<crate::user_writes::PreparationContext>,
     /// The caller's deadline and cancellation.
     pub parent: Option<Arc<ParentLifetime>>,
 }
 
-impl From<UserRequest> for CheckedRequest {
+impl<W> CheckedRequest<W> {
+    pub fn map_write<T>(self, f: impl FnOnce(W) -> T) -> CheckedRequest<T> {
+        CheckedRequest {
+            request: self.request.map_write(f),
+            scope: self.scope,
+            preparation: self.preparation,
+            parent: self.parent,
+        }
+    }
+}
+
+impl<W: From<UserWrite>> From<UserRequest> for CheckedRequest<W> {
     fn from(request: UserRequest) -> Self {
         Self {
-            request,
+            request: request.map_write(Into::into),
             scope: None,
             preparation: None,
             parent: None,
@@ -197,8 +180,13 @@ type WriteOutcome = Result<Committed<crate::user_writes::WriteResult>>;
 /// A message on the authored writer's queue (user requests) or the query
 /// writer's queue (the rest).
 enum UserMsg {
+    Consume(
+        Box<UserRequest<MailRequest>>,
+        Option<Arc<ParentLifetime>>,
+        SyncSender<Result<Taken>>,
+    ),
     Request(
-        Box<CheckedRequest>,
+        Box<CheckedRequest<StepWrite>>,
         Option<polylogue_model::authored::LineStep>,
         SyncSender<WriteOutcome>,
     ),
@@ -222,7 +210,7 @@ enum UserMsg {
     /// commits the request that names them.
     PreparedObjects(
         Box<query_objects::PreparedObjects>,
-        SyncSender<Result<crate::ReadScopeToken>>,
+        SyncSender<Result<Vec<polylogue_model::query_objects::QueryObject>>>,
     ),
 }
 
@@ -235,9 +223,9 @@ const CAPTURE_QUEUE: usize = 256;
 type Reply = SyncSender<Result<Committed<Outcome>>>;
 
 enum Capture {
-    /// A group, and where its outcome is answered; with nobody waiting, a
-    /// failure is reported at the next flush.
-    Commit(Box<Group>, Option<Reply>),
+    Admit(captured::Submission),
+    /// Restore previously acquired hook data.
+    Commit(Box<Group>, Reply),
     /// Answered once every group sent before it is committed.
     Flush(SyncSender<()>),
     Stop,
@@ -248,7 +236,7 @@ enum Signal {
     /// A message is waiting in its queue.
     Wake,
     /// A restored record (authored writer only).
-    Restored(Box<Group>, Option<Reply>),
+    Restored(Box<Group>, Reply),
     Stop,
 }
 
@@ -334,6 +322,7 @@ impl ArchiveWriter {
             Ok((conn, number))
         };
         let (capture, inputs) = open(ArchiveSchema::Inputs)?;
+        let segments = crate::bytes::SegmentHome::start(&capture, paths)?;
         let (authored, authored_number) = open(ArchiveSchema::Authored)?;
         let (queries, queries_number) = open(ArchiveSchema::Queries)?;
         // Result bindings name saved rows (`query_objects::validate_result_bindings`).
@@ -371,7 +360,7 @@ impl ArchiveWriter {
         let mut queries = inner(queries, ArchiveSchema::Queries);
         let handles = vec![
             polylogue_model::spawn_named(CAPTURE_WRITER_THREAD, move || {
-                capture.run_capture(&capture_rx)
+                capture.run_capture(&capture_rx, segments)
             })?,
             polylogue_model::spawn_named(AUTHORED_WRITER_THREAD, move || {
                 authored.run_queue(&authored_rx, Queue::Authored)
@@ -424,6 +413,24 @@ impl ArchiveSender {
             .map_err(|_| StoreError::WriterGone)
     }
 
+    /// Store unattached bodies through the same queue as observations.
+    pub fn store_blobs(&self, files: Vec<PreparedBytes>) -> Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        for file in &files {
+            if file.owner != self.0.location.root {
+                return Err(StoreError::invalid(
+                    "a prepared blob belongs to another archive",
+                ));
+            }
+            crate::to_i64(file.len(), "blob exceeds archive address space")?;
+        }
+        let (reply, wait) = sync_channel(1);
+        self.send_capture(Capture::Admit(captured::Submission::Blobs(files, reply)))?;
+        wait.recv().map_err(|_| StoreError::WriterGone)?
+    }
+
     fn signal(&self, queue: Queue) -> &Mutex<Option<SyncSender<Signal>>> {
         match queue {
             Queue::Authored => &self.0.authored,
@@ -468,32 +475,11 @@ impl ArchiveSender {
         Ok(())
     }
 
-    /// Commits `group` and waits for its commit and sync. Capture groups
-    /// waiting together commit together.
+    /// Restore one group and wait for its durable position.
     pub fn commit(&self, group: Group) -> Result<Committed<Outcome>> {
-        self.enqueue(group)?
-            .recv()
-            .map_err(|_| StoreError::WriterGone)?
-    }
-
-    /// Hands `group` over without waiting for its commit.
-    pub fn enqueue(&self, group: Group) -> Result<Receiver<Result<Committed<Outcome>>>> {
         let (reply, wait) = sync_channel(1);
-        self.route(group, Some(reply))?;
-        Ok(wait)
-    }
-
-    /// Hands `group` over with nobody waiting for it; a failure is reported
-    /// at the next flush.
-    pub fn hand_over(&self, group: Group) -> Result<()> {
-        self.route(group, None)
-    }
-
-    fn route(&self, group: Group, reply: Option<Reply>) -> Result<()> {
         match group {
-            Group::Captured { .. }
-            | Group::RestoredHookOriginals(_)
-            | Group::ReplacedHookCompaction(_) => {
+            Group::RestoredHookOriginals(_) | Group::ReplacedHookCompaction(_) => {
                 self.send_capture(Capture::Commit(Box::new(group), reply))
             }
             Group::RestoredRequest(_) | Group::RestoredAnnotation { .. } => self
@@ -504,7 +490,8 @@ impl ArchiveSender {
                 .ok_or(StoreError::WriterGone)?
                 .send(Signal::Restored(Box::new(group), reply))
                 .map_err(|_| StoreError::WriterGone),
-        }
+        }?;
+        wait.recv().map_err(|_| StoreError::WriterGone)?
     }
 
     /// Waits until every capture group handed over before is committed.
@@ -524,13 +511,13 @@ impl ArchiveSender {
         submission: impl Into<CheckedRequest>,
         limit: Option<&crate::read::limit::ReadLimit>,
     ) -> WriteOutcome {
-        self.submit_user(submission.into(), None, limit)
+        self.submit_user(submission.into().map_write(StepWrite::Ready), None, limit)
     }
 
     /// Commits a line step and its exact receipt association together.
     pub fn submit_step(
         &self,
-        submission: CheckedRequest,
+        submission: CheckedRequest<StepWrite>,
         step: polylogue_model::authored::LineStep,
     ) -> WriteOutcome {
         self.submit_user(submission, Some(step), None)
@@ -538,7 +525,7 @@ impl ArchiveSender {
 
     fn submit_user(
         &self,
-        submission: CheckedRequest,
+        submission: CheckedRequest<StepWrite>,
         step: Option<polylogue_model::authored::LineStep>,
         limit: Option<&crate::read::limit::ReadLimit>,
     ) -> WriteOutcome {
@@ -559,16 +546,23 @@ impl ArchiveSender {
     /// full queue hands the complete submission back as [`SubmitOutcome::Full`].
     pub fn try_submit(&self, submission: impl Into<CheckedRequest>) -> Result<SubmitOutcome> {
         let (reply, wait) = sync_channel(1);
-        match self
-            .0
-            .users
-            .try_push(UserMsg::Request(Box::new(submission.into()), None, reply))
-        {
+        match self.0.users.try_push(UserMsg::Request(
+            Box::new(submission.into().map_write(StepWrite::Ready)),
+            None,
+            reply,
+        )) {
             Ok(()) => {
                 self.wake(Queue::Authored);
                 Ok(SubmitOutcome::Committing(wait))
             }
-            Err(Some(UserMsg::Request(submission, _, _))) => Ok(SubmitOutcome::Full(submission)),
+            Err(Some(UserMsg::Request(submission, _, _))) => Ok(SubmitOutcome::Full(Box::new(
+                submission.map_write(|write| {
+                    let StepWrite::Ready(write) = write else {
+                        unreachable!("try_submit queued a concrete request")
+                    };
+                    write
+                }),
+            ))),
             Err(_) => Err(StoreError::WriterGone),
         }
     }
@@ -592,7 +586,11 @@ impl ArchiveSender {
         let mut pending = self.0.pending.locked();
         self.0
             .users
-            .push_unbounded(UserMsg::Request(Box::new(submission), None, reply))
+            .push_unbounded(UserMsg::Request(
+                Box::new(submission.map_write(StepWrite::Ready)),
+                None,
+                reply,
+            ))
             .map_err(|_| StoreError::WriterGone)?;
         pending.push(request);
         drop(pending);
@@ -637,20 +635,59 @@ impl ArchiveSender {
         *self.0.followed.locked()
     }
 
-    /// The request accepted under `id`, and the delivery it recorded under
-    /// that ID (none when the request recorded something else), with every
-    /// event of it committed or still queued for the writer, in the stored
-    /// event order: what an act's reply is derived from.
+    /// Claim or settle under one authored write lock. No provisional
+    /// payload may escape through the reply.
+    pub fn consume(
+        &self,
+        request: UserRequest<MailRequest>,
+        parent: Option<Arc<ParentLifetime>>,
+    ) -> Result<Taken> {
+        let (reply, wait) = sync_channel(1);
+        self.send_user(
+            Queue::Authored,
+            UserMsg::Consume(Box::new(request), parent, reply),
+        )?;
+        wait.recv().map_err(|_| StoreError::WriterGone)?
+    }
+
+    pub fn pending_mail(
+        &self,
+        resumes: bool,
+        sessions: Option<&[polylogue_model::SessionId]>,
+    ) -> Result<Vec<(String, String)>> {
+        crate::user_writes::pending(&self.authored_reads()?, resumes, sessions)
+    }
+
+    /// Rebuild the observer on startup from committed local anchors.
+    pub fn transcript_watches(&self) -> Result<Vec<crate::user_writes::TranscriptWatch>> {
+        let conn = self.authored_reads()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT d.recipient_id,d.id,e.channel,e.detail FROM authored.delivery_event e
+             JOIN authored.delivery d ON d.id=e.delivery
+             WHERE d.execution='live' AND d.recipient_kind='session' AND e.outcome='tracking'
+               AND e.channel IN ('hook','inbox')
+               AND EXISTS (SELECT 1 FROM authored.delivery_event claim WHERE claim.delivery=d.id
+                           AND claim.outcome='unknown' AND claim.channel=e.channel)
+               AND NOT EXISTS (SELECT 1 FROM authored.delivery_event newer WHERE newer.delivery=d.id
+                           AND newer.outcome='tracking' AND newer.commit_number>e.commit_number)
+               AND NOT EXISTS (SELECT 1 FROM authored.delivery_event done WHERE done.delivery=d.id
+                                AND done.outcome IN ('closed','in_conversation','not_sent'))
+             ORDER BY e.commit_number",
+        )?;
+        Ok(stmt
+            .query_map([], |r| {
+                Ok(crate::user_writes::TranscriptWatch {
+                    session: r.get(0)?,
+                    delivery: r.get(1)?,
+                    channel: r.get(2)?,
+                    anchor: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Acts and retries are described by the same committed evidence.
     pub fn accepted_delivery(&self, id: &str) -> Result<Option<AcceptedDelivery>> {
-        // Queued events first: one that commits meanwhile is then read
-        // committed, never missed.
-        let queued: Vec<UserRequest> = self
-            .pending_deliveries()
-            .into_iter()
-            .filter(
-                |r| matches!(&r.write, UserWrite::DeliveryEvent { delivery, .. } if delivery == id),
-            )
-            .collect();
         let conn = self.authored_reads()?;
         let Some(receipt) = crate::authored_records::stored_request(&conn, id)? else {
             return Ok(None);
@@ -665,43 +702,7 @@ impl ArchiveSender {
                 UserWrite::Deliver(_) | UserWrite::Delivered(_)
             ) {
             false => None,
-            true => {
-                let mut record = crate::authored_records::delivery_from(&conn, id)?;
-                for r in queued {
-                    let UserWrite::DeliveryEvent {
-                        outcome,
-                        channel,
-                        reason,
-                        detail,
-                        ..
-                    } = r.write
-                    else {
-                        continue;
-                    };
-                    if record.events.iter().any(|event| event.request == r.id) {
-                        continue;
-                    }
-                    let at = polylogue_model::Timestamp::from_unix_ms(r.at.unix_ms()).ok_or_else(
-                        || StoreError::Invalid(format!("event {} has no stored time", r.id)),
-                    )?;
-                    record
-                        .events
-                        .push(polylogue_model::authored::DeliveryEvent {
-                            request: r.id,
-                            at,
-                            facts: polylogue_model::authored::DeliveryFacts {
-                                outcome,
-                                channel,
-                                reason,
-                                detail,
-                            },
-                        });
-                }
-                record
-                    .events
-                    .sort_by(|a, b| (a.at, &a.request).cmp(&(b.at, &b.request)));
-                Some(record)
-            }
+            true => Some(crate::authored_records::delivery_from(&conn, id)?),
         };
         Ok(Some(AcceptedDelivery { request, delivery }))
     }
@@ -719,7 +720,7 @@ impl ArchiveSender {
     fn write_prepared_objects(
         &self,
         prepared: query_objects::PreparedObjects,
-    ) -> Result<crate::ReadScopeToken> {
+    ) -> Result<Vec<polylogue_model::query_objects::QueryObject>> {
         let (reply, wait) = sync_channel(1);
         self.0
             .query_queue
@@ -770,33 +771,49 @@ impl Drop for WriterThread {
     }
 }
 
-type WaitingGroup = (Box<Group>, Option<Reply>);
-
 impl WriterThread {
-    /// The capture writer's loop: every group waiting commits together.
-    fn run_capture(&mut self, rx: &Receiver<Capture>) {
+    fn run_capture(&mut self, rx: &Receiver<Capture>, mut segments: crate::bytes::SegmentHome) {
         let mut idle = crate::archive::Idle::default();
-        while let Some(first) = idle.receive(rx, || self.restart_full_log(0)) {
+        let mut next = None;
+        while let Some(first) = next
+            .take()
+            .or_else(|| idle.receive(rx, || self.restart_full_log(0)))
+        {
             let _busy = crate::timing::start_stage(crate::timing::TimedStage::Writer);
             let _doing = crate::activity::doing("writing captured inputs");
-            let mut stopping = false;
-            let mut groups = Vec::new();
-            let mut flushes = Vec::new();
-            for message in std::iter::once(first).chain(rx.try_iter()) {
-                match message {
-                    Capture::Commit(group, reply) => groups.push((group, reply)),
-                    Capture::Flush(reply) => flushes.push(reply),
-                    Capture::Stop => stopping = true,
+            match first {
+                Capture::Admit(first) => {
+                    let mut bytes = first.size();
+                    let mut jobs = vec![first];
+                    // Share one sync across queued originals and decoded bodies.
+                    // Never wait on a reader or another submission to form a turn.
+                    while jobs.len() < CAPTURE_QUEUE
+                        && bytes < 64 << 20
+                        && !jobs.last().is_some_and(captured::Submission::live)
+                    {
+                        match rx.try_recv() {
+                            Ok(Capture::Admit(job)) => {
+                                bytes = bytes.saturating_add(job.size());
+                                jobs.push(job);
+                            }
+                            Ok(other) => {
+                                next = Some(other);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if !self.admit(&mut segments, jobs) {
+                        return;
+                    }
                 }
-            }
-            self.commit_groups(groups);
-            for reply in flushes {
-                let _ = reply.send(());
+                Capture::Commit(group, reply) => self.restore(*group, reply),
+                Capture::Flush(reply) => {
+                    let _ = reply.send(());
+                }
+                Capture::Stop => return,
             }
             self.restart_full_log(crate::archive::WAL_AUTOCHECKPOINT);
-            if stopping {
-                break;
-            }
         }
     }
 
@@ -814,7 +831,7 @@ impl WriterThread {
             match signal {
                 Signal::Wake => {}
                 Signal::Restored(group, reply) => {
-                    self.commit_alone(vec![(group, reply)]);
+                    self.restore(*group, reply);
                     self.serve_users(queue);
                 }
                 Signal::Stop => break,
@@ -825,123 +842,35 @@ impl WriterThread {
         self.serve_users(queue);
     }
 
-    /// Commits the capture groups that were waiting together: independent
-    /// groups share one transaction, retried one group at a time if it fails.
-    fn commit_groups(&mut self, groups: Vec<WaitingGroup>) {
-        let (together, alone): (Vec<WaitingGroup>, Vec<WaitingGroup>) = groups
-            .into_iter()
-            .partition(|(group, _)| matches!(**group, Group::Captured { atomic: false, .. }));
-        if together.len() > 1 {
-            let mut batches = Vec::new();
-            let mut added = BTreeMap::new();
-            let mut agreements = Vec::new();
-            let mut counts = Vec::new();
-            let mut staged = Staged::default();
-            for (group, _) in &together {
-                let Group::Captured {
-                    batches: these,
-                    added: their,
-                    agreements: theirs,
-                    staged: their_staged,
-                    ..
-                } = &**group
-                else {
-                    unreachable!()
-                };
-                staged.extents.extend(their_staged.extents.iter().cloned());
-                if their_staged.end.is_some() {
-                    staged.end.clone_from(&their_staged.end);
-                }
-                counts.push(these.len());
-                batches.extend(these.iter().cloned());
-                agreements.extend(
-                    theirs
-                        .iter()
-                        .copied()
-                        .chain(std::iter::repeat(None))
-                        .take(these.len()),
-                );
-                added.extend(their.iter().map(|(hash, size)| (*hash, *size)));
+    fn restore(&mut self, group: Group, reply: Reply) {
+        let result = match group {
+            Group::RestoredRequest(prepared) => {
+                self.restore_request(*prepared).map(|committed| Committed {
+                    position: committed.position,
+                    outcome: Outcome::Restored(committed.outcome),
+                })
             }
-            if let Ok(committed) = self.captured(batches, added, agreements, &staged) {
-                let mut stored = committed.outcome.into_iter();
-                for ((_, reply), count) in together.into_iter().zip(counts) {
-                    let outcome = Outcome::Stored(stored.by_ref().take(count).collect());
-                    if let Some(reply) = reply {
-                        let _ = reply.send(Ok(Committed {
-                            position: committed.position,
-                            outcome,
-                        }));
-                    }
-                }
-                return self.commit_alone(alone);
-            }
-        }
-        self.commit_alone(together);
-        self.commit_alone(alone);
-    }
-
-    fn commit_alone(&mut self, groups: Vec<WaitingGroup>) {
-        for (group, reply) in groups {
-            let inputs = match &*group {
-                Group::Captured { batches, .. } => batches
-                    .iter()
-                    .map(|b| b.input.id.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                Group::RestoredRequest(prepared) => prepared.request.id.clone(),
-                Group::RestoredAnnotation { fact, .. } => fact.id.clone(),
-                Group::RestoredHookOriginals(originals) => {
-                    format!("{} historical hook originals", originals.len())
-                }
-                Group::ReplacedHookCompaction(_) => "historical hook compaction".into(),
-            };
-            let result = match *group {
-                Group::Captured {
-                    batches,
-                    added,
-                    agreements,
-                    staged,
-                    ..
-                } => self
-                    .captured(batches, added, agreements, &staged)
+            Group::RestoredHookOriginals(originals) => {
+                self.restore_hook_originals(originals)
                     .map(|committed| Committed {
                         position: committed.position,
                         outcome: Outcome::Stored(committed.outcome),
-                    }),
-                Group::RestoredRequest(prepared) => {
-                    self.restore_request(*prepared).map(|committed| Committed {
-                        position: committed.position,
-                        outcome: Outcome::Restored(committed.outcome),
                     })
-                }
-                Group::RestoredHookOriginals(originals) => self
-                    .restore_hook_originals(originals)
-                    .map(|committed| Committed {
-                        position: committed.position,
-                        outcome: Outcome::Stored(committed.outcome),
-                    }),
-                Group::ReplacedHookCompaction(replacement) => self
-                    .replace_hook_compaction(replacement)
-                    .map(|committed| Committed {
-                        position: committed.position,
-                        outcome: Outcome::ReplacedHookCompaction(committed.outcome),
-                    }),
-                Group::RestoredAnnotation { fact, import } => self
-                    .restore_annotation(*fact, import)
-                    .map(|committed| Committed {
-                        position: committed.position,
-                        outcome: Outcome::Restored(committed.outcome),
-                    }),
-            };
-            match (reply, result) {
-                (Some(reply), result) => {
-                    let _ = reply.send(result);
-                }
-                (None, Err(error)) => self.failed(format_args!("input {inputs}"), &error),
-                (None, Ok(_)) => {}
             }
-        }
+            Group::ReplacedHookCompaction(replacement) => self
+                .replace_hook_compaction(replacement)
+                .map(|committed| Committed {
+                    position: committed.position,
+                    outcome: Outcome::ReplacedHookCompaction(committed.outcome),
+                }),
+            Group::RestoredAnnotation { fact, import } => self
+                .restore_annotation(*fact, import)
+                .map(|committed| Committed {
+                    position: committed.position,
+                    outcome: Outcome::Restored(committed.outcome),
+                }),
+        };
+        let _ = reply.send(result);
     }
 
     /// The position as it stands, for a request that writes nothing.
@@ -949,9 +878,7 @@ impl WriterThread {
         Ok(*self.shared.followed.locked())
     }
 
-    /// An immediate transaction on the writer's connection: the byte store
-    /// writes blob rows on a connection of its own, so a transaction that
-    /// reads before it writes takes the write lock first.
+    /// Take the write lock before reading the head of this file.
     fn begin(&self) -> Result<rusqlite::Transaction<'_>> {
         Ok(rusqlite::Transaction::new_unchecked(
             &self.conn,
@@ -973,6 +900,25 @@ impl WriterThread {
         what: crate::completion::CommittedParts,
     ) -> Result<Position> {
         crate::write_lock::commit(tx, &self.shared.location.paths, self.schema)?;
+        Ok(self.publish(number, what))
+    }
+
+    fn commit_selected(
+        &self,
+        tx: rusqlite::Transaction<'_>,
+        number: i64,
+        what: crate::completion::CommittedParts,
+        selected: &saved::Selection,
+    ) -> Result<Position> {
+        let archive = &self.shared.location;
+        crate::fault::check("write.before_publication", self.schema.name())?;
+        crate::write_lock::commit_checked(tx, &archive.paths, self.schema, || {
+            selected.check(archive)
+        })?;
+        Ok(self.publish(number, what))
+    }
+
+    fn publish(&self, number: i64, what: crate::completion::CommittedParts) -> Position {
         let position = {
             let mut followed = self.shared.followed.locked();
             *followed = followed.with(self.schema, number as u64);
@@ -980,7 +926,7 @@ impl WriterThread {
         };
         self.shared.report.locked().transactions += 1;
         self.shared.commits.committed(what);
-        Ok(position)
+        position
     }
 
     /// Writes every message waiting in `queue`, each answered once committed.
@@ -1003,6 +949,12 @@ impl WriterThread {
                 break;
             };
             match message {
+                UserMsg::Consume(request, parent, reply) => {
+                    let result = self
+                        .check_user_parent(&request.id, parent.as_deref())
+                        .and_then(|()| self.consume(*request));
+                    let _ = reply.send(result);
+                }
                 UserMsg::Request(submission, step, reply) => {
                     let CheckedRequest {
                         request,
@@ -1010,24 +962,26 @@ impl WriterThread {
                         preparation,
                         parent,
                     } = *submission;
+                    let id = request.id.clone();
+                    let delivery =
+                        matches!(&request.write, StepWrite::Ready(write) if is_delivery(write));
                     let result = self
-                        .check_user_parent(&request.id, parent.as_deref())
+                        .check_user_parent(&id, parent.as_deref())
                         .and_then(|()| {
-                            if index.is_none() {
-                                index = Some(self.index_reads()?);
-                            }
-                            let (index, _) = index.as_ref().expect("opened index reads");
                             self.write_user(
-                                index,
-                                &request,
+                                &mut index,
+                                request,
                                 scope.as_ref(),
                                 preparation.as_ref(),
                                 step.as_ref(),
                             )
                         });
-                    if is_delivery(&request.write) {
+                    if matches!(result, Err(StoreError::ScopeChanged)) {
+                        index = None;
+                    }
+                    if delivery {
                         let mut pending = self.shared.pending.locked();
-                        if let Some(at) = pending.iter().position(|known| known.id == request.id) {
+                        if let Some(at) = pending.iter().position(|known| known.id == id) {
                             pending.remove(at);
                         }
                     }
@@ -1038,7 +992,7 @@ impl WriterThread {
                             .locked()
                             .errors
                             .push(polylogue_model::Failure::new(
-                                format_args!("user request {}", request.id),
+                                format_args!("user request {}", id),
                                 &error,
                             ));
                     }
@@ -1072,7 +1026,7 @@ impl WriterThread {
                         .check_user_parent(history.run.id.as_str(), None)
                         .and_then(|()| {
                             self.write_query_run(
-                                Some(&history.object),
+                                history.object.as_ref(),
                                 &history.run,
                                 Some(&history.outcome),
                             )
@@ -1097,29 +1051,68 @@ impl WriterThread {
             .push(polylogue_model::Failure::new(what, error));
     }
 
-    /// A read connection to the installed index, with the archive files
-    /// attached read-only under their schema names, as the preparation of
-    /// authored writes reads them.
-    fn index_reads(&self) -> Result<(Connection, Arc<super::index_build::IndexFiles>)> {
-        let location = &self.shared.location;
-        let files = location.index_files_at(&location.served_index()?)?;
-        let index = location.open_index_connection(&files.path)?;
-        crate::source::attach(
-            &index,
-            &location.paths,
-            &[
-                ArchiveSchema::Inputs,
-                ArchiveSchema::Authored,
-                ArchiveSchema::Queries,
-            ],
+    fn consume(&self, request: UserRequest<MailRequest>) -> Result<Taken> {
+        use crate::user_writes::Mailbox;
+        if matches!(
+            request.write.action,
+            Mailbox::Mail { .. } | Mailbox::Standing { .. }
+        ) && request.authorship.via != polylogue_model::authorship::Channel::Hook
+        {
+            return Err(StoreError::Invalid(
+                "only a hook may take mail or permission".into(),
+            ));
+        }
+        let tx = self.begin()?;
+        // The first event owns the hook invocation. A retry must not
+        // advance to a different permission or reveal an old body.
+        if crate::authored_records::stored_request(&tx, &request.id)?.is_some() {
+            return Err(StoreError::Conflict(request.id));
+        }
+        let taken = request.write.select(&tx)?;
+        let mut number = None;
+        let facts = request.write.facts();
+        for id in &taken.changed {
+            for fact in &facts {
+                let event = UserRequest {
+                    id: if number.is_some() {
+                        crate::user_writes::new_request_id()
+                    } else {
+                        request.id.clone()
+                    },
+                    machine: request.machine.clone(),
+                    authorship: request.authorship.clone(),
+                    at: request.at,
+                    write: UserWrite::delivery_event(id, fact.clone()),
+                };
+                number = Some(self.append_event(&tx, &event)?);
+            }
+        }
+        if let Some(number) = number {
+            crate::fault::check("write.before_publication", &request.id)?;
+            self.commit(tx, number, crate::completion::CommittedParts::AUTHORED)?;
+        }
+        Ok(taken)
+    }
+
+    // Each portable request captures the rows at its own logical position.
+    // Publish only the final position, after the entire transaction commits.
+    fn append_event(&self, tx: &rusqlite::Transaction<'_>, event: &UserRequest) -> Result<i64> {
+        crate::authored_records::lines::require_independent(tx, event)?;
+        let number = self.bump(tx)?;
+        crate::user_writes::apply_resolving(
+            tx,
+            tx,
+            event,
+            number,
+            crate::user_writes::Preparation::plain(None),
         )?;
-        Ok((index, files))
+        Ok(number)
     }
 
     fn write_user(
-        &mut self,
-        index: &Connection,
-        request: &UserRequest,
+        &self,
+        index: &mut Option<saved::Source>,
+        request: UserRequest<StepWrite>,
         scope: Option<&crate::ReadScopeToken>,
         preparation: Option<&crate::user_writes::PreparationContext>,
         step: Option<&polylogue_model::authored::LineStep>,
@@ -1130,7 +1123,10 @@ impl WriterThread {
         scoped::require_current(&location, scope)?;
         if let Some(step) = step {
             if step.request_id() != request.id
-                || matches!(request.write, UserWrite::ResolveLine { .. })
+                || matches!(
+                    request.write,
+                    StepWrite::Ready(UserWrite::ResolveLine { .. })
+                )
             {
                 return Err(StoreError::Conflict(request.id.clone()));
             }
@@ -1141,50 +1137,101 @@ impl WriterThread {
                 Step::Historical(_) => return Err(StoreError::Conflict(request.id.clone())),
                 Step::Missing => {}
             }
-        } else {
-            lines::require_independent(&self.conn, request)?;
         }
-        let prepared_scope = self.preflight_saved(index, request, preparation, scope)?;
-        let scope = scope.or(prepared_scope.as_ref());
-        let tx = self.begin()?;
-        scoped::require_current(&location, scope)?;
-        let previous: Option<i64> = tx
-            .query_row(
-                "SELECT commit_number FROM authored.request WHERE id=?1",
-                [&request.id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let number = match previous {
-            Some(number) => number,
-            None => {
-                if matches!(request.write, UserWrite::ResolveLine { .. }) {
-                    lines::require_clear(&tx, request)?;
+        let UserRequest {
+            id,
+            machine,
+            authorship,
+            at,
+            write,
+        } = request;
+        let concrete = |write| UserRequest {
+            id,
+            machine,
+            authorship,
+            at,
+            write,
+        };
+        let (request, tx, reused_page) = match write {
+            StepWrite::Ready(write) => {
+                let request = concrete(write);
+                if step.is_none() {
+                    lines::require_independent(&self.conn, &request)?;
                 }
-                self.bump(&tx)?
+                (request, self.begin()?, None)
+            }
+            StepWrite::Append(append) => {
+                let step = step.ok_or_else(|| {
+                    StoreError::internal("a Page append requires its accepted line")
+                })?;
+                let tx = self.begin()?;
+                let (annotations, reused) =
+                    crate::annotations::pages::append(&tx, &step.request_id(), append)?;
+                (concrete(UserWrite::Assert { annotations }), tx, reused)
             }
         };
-        let outcome = {
-            let source_snapshot = rusqlite::Transaction::new_unchecked(
-                index,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            crate::user_writes::apply_resolving(
-                &tx,
-                &source_snapshot,
-                request,
-                number,
-                crate::user_writes::Preparation::plain(preparation),
-            )?
-        };
         scoped::require_current(&location, scope)?;
-        if let Some(number) = previous {
-            // A retry requires the original write to be visible in the index.
-            // Later query-only commits do not advance the index's position.
+        if let Some(known) = crate::authored_records::known_request(&tx, &request)? {
+            let mut replay = crate::user_state::committed(&tx, &known)?;
             tx.rollback()?;
-            let position = self.position()?.with(self.schema, number as u64);
-            return Ok(Committed { position, outcome });
+            scoped::require_current(&location, scope)?;
+            replay.position = self.position()?.with(self.schema, replay.position.authored);
+            return Ok(replay);
         }
+        if matches!(request.write, UserWrite::ResolveLine { .. }) {
+            lines::require_clear(&tx, &request)?;
+        }
+        let previous = match &request.write {
+            UserWrite::Deliver(delivery) if delivery.channel.is_some() => {
+                match (&delivery.recipient_id, &delivery.control) {
+                    (
+                        Some(session),
+                        Some(polylogue_model::delivery::Control::Answer {
+                            request, standing, ..
+                        }),
+                    ) => crate::context::earlier_answer(&tx, session, request, *standing)?,
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let mut number = self.bump(&tx)?;
+        if index.is_none() {
+            *index = Some(saved::Source::open(&location)?);
+        }
+        let (selected, source) = index
+            .as_ref()
+            .expect("opened index reads")
+            .pin(&location, scope)?;
+        crate::fault::check("write.source_pinned", &request.id)?;
+        let mut pending = crate::selection::ProvisionalQueries::default();
+        let outcome = crate::user_writes::apply_resolving(
+            &tx,
+            &source,
+            &request,
+            number,
+            crate::user_writes::Preparation {
+                reused_page: reused_page.as_deref(),
+                submission: preparation.and_then(|context| context.submission.as_ref()),
+                saved: preparation.map(|context| {
+                    crate::annotations::SavedPreparation::new(&source, &tx, context, &mut pending)
+                }),
+            },
+        )?;
+        if let Some(winner) = previous {
+            // Never expose a losing standing answer, even briefly.
+            let mut refusal = request.clone();
+            refusal.id = crate::user_writes::new_request_id();
+            refusal.write = UserWrite::delivery_event(
+                &request.id,
+                polylogue_model::authored::DeliveryFacts::not_sent(
+                    polylogue_model::delivery::NotSentReason::AlreadyAnswered { delivery: winner },
+                    None,
+                ),
+            );
+            number = self.append_event(&tx, &refusal)?;
+        }
+        selected.check(&location)?;
         if matches!(request.write, UserWrite::MarkSeen { .. }) && outcome.outcome.repeat {
             tx.rollback()?;
             return Ok(Committed {
@@ -1197,7 +1244,21 @@ impl WriterThread {
         } else if matches!(request.write, UserWrite::ResolveLine { .. }) {
             lines::begin(&tx, &request.id)?;
         }
-        let position = self.commit(tx, number, crate::completion::CommittedParts::AUTHORED)?;
+        let batch = query_objects::PreparedObjects::validate(&source, &selected, pending)?;
+        source.rollback()?;
+        if let Some(batch) = batch {
+            crate::fault::check("write.before_definitions", &request.id)?;
+            let winners = ArchiveSender(Arc::clone(&self.shared)).write_prepared_objects(batch)?;
+            for winner in winners {
+                crate::query_objects::validate_result_bindings(&tx, &winner)?;
+            }
+        }
+        let position = self.commit_selected(
+            tx,
+            number,
+            crate::completion::CommittedParts::AUTHORED,
+            &selected,
+        )?;
         Ok(Committed { position, outcome })
     }
 

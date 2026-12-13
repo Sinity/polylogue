@@ -484,7 +484,7 @@ fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
         }
         if store.summaries_pending > 0 {
             lines.push(format!(
-                "titles, counts and transcript lines pending for {} sessions",
+                "titles and counts pending for {} sessions",
                 count_words(store.summaries_pending)
             ));
         }

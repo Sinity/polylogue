@@ -8,8 +8,8 @@ fn import_claim(d: &TestDaemon, value: &Value) {
     let about = json!({"role":"about","reference":"session:claude-code:claim-subject"});
     let records = [
         json!({"record":"manifest","data":{
-            "format":"polylogue-bundle","version":2,
-            "query":format!("query:{}", "0".repeat(64)),"query_text":"synthetic claim",
+            "format":"polylogue-bundle","version":3,
+            "selection":{"kind":"query","query":"0".repeat(64)},"selector":"synthetic claim",
             "ran_at":"2026-01-01T00:00:00Z",
             "read_position":{"index_instance":"synthetic","index":100,"inputs":100,"authored":100,"queries":0},
             "counts":{"sessions":1,"messages":0,"documents":0,"events":0,"links":0,"authored":1,"annotations":0,"text_fragments":0,"alternates":0,"alternate_parts":0,"blobs":0},
@@ -123,4 +123,50 @@ fn edit_refuses_a_structured_value_without_editable_text() {
     assert_eq!(report[0]["outcome"]["status"], "failed");
     assert_eq!(report[0]["outcome"]["error"]["code"], "bad_value");
     assert_eq!(fact(&d, &root), before);
+}
+
+#[test]
+fn annotation_targets_are_distinct_while_the_line_keeps_each_occurrence() {
+    use polylogue_model::user::UserWrite;
+    let d = two_sessions();
+    let a = "session:claude-code:s1";
+    let b = "session:claude-code:s2";
+    let tag = |id: &str| {
+        let reply = crate::test_answers::step(line(
+            &d,
+            id,
+            json!({"references":[b,a,b], "steps":[{"verb":"tag","name":"verified"}]}),
+        ));
+        let StepAnswer::WroteEach(outcome) = reply else {
+            panic!("expected a tag receipt, got {reply:?}");
+        };
+        outcome
+    };
+    let first = tag("tag-occurrences");
+    assert_eq!((first.targets, first.written), (2, 2));
+    assert!(first.already.is_empty());
+    let repeat = tag("tag-occurrences");
+    assert!(repeat.repeat);
+    assert_eq!(repeat.id, first.id);
+    assert_eq!((repeat.targets, repeat.written), (2, 2));
+    let existing = tag("same-tag");
+    assert_eq!((existing.targets, existing.written), (2, 0));
+    assert_eq!(existing.already, [b, a]);
+
+    let reader = d.daemon.reads.reader().unwrap();
+    let request = reader.user_request("tag-occurrences").unwrap().unwrap();
+    let UserWrite::ResolveLine {
+        resolved: Some(positions),
+        ..
+    } = request.write
+    else {
+        panic!("expected the fixed line");
+    };
+    assert_eq!(
+        positions
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        [b, a, b]
+    );
 }

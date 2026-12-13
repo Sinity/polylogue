@@ -61,8 +61,11 @@ fn archived_controls_are_data_in_pipes_and_terminals() {
     let manifest = bundle::Manifest {
         format: bundle::FORMAT.into(),
         version: bundle::VERSION,
-        query: format!("query:{}", "a".repeat(64)),
-        query_text: "sessions".into(),
+        selection: bundle::SelectionProof::Query {
+            query: polylogue_model::BlobHash([170; 32]),
+        },
+        execution: None,
+        selector: "sessions".into(),
         ran_at: polylogue_model::Timestamp::from_unix_ms(1).unwrap(),
         read_position: polylogue_model::ReadPosition {
             index_instance: "synthetic".into(),
@@ -111,7 +114,7 @@ fn archived_controls_are_data_in_pipes_and_terminals() {
             },
         })),
         Record::Session(bundle::SessionRecord {
-            copied_prefixes: Vec::new(),
+            copy_sources: Vec::new(),
             reference: "session:claude-code:hostile".into(),
             commit: 1,
             session,
@@ -119,6 +122,7 @@ fn archived_controls_are_data_in_pipes_and_terminals() {
         Record::Message(Box::new(bundle::MessageRecord {
             reference: format!("message:{}", message.id),
             commit: 1,
+            owner: message.session.clone(),
             order: 0,
             source_version: message.content_hash().unwrap(),
             block_count: 1,
@@ -192,13 +196,13 @@ fn archived_controls_are_data_in_pipes_and_terminals() {
     safe(&text);
     let answer: command_surface::Answer<serde_json::Value> = serde_json::from_str(&text).unwrap();
     let page = read_page(answer.value().expect("typed line answer").clone());
-    let mut items = super::read_current::Items::default();
-    items.push(&page);
+    let mut items = Items::default();
+    items.extend(&page.document.items);
     assert!(
         page.document.footer.next.is_none(),
         "short source must fit this root"
     );
-    assert_eq!(items.text(), HOSTILE);
+    assert_eq!(read_text(&items.finish()), HOSTILE);
     assert_eq!(std::fs::read(&source).unwrap(), original);
     let error = cli(&env, &[HOSTILE, "read"]);
     assert!(!error.status.success());

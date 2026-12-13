@@ -383,6 +383,10 @@ fn feed_refuses_query_page_and_field_flags_instead_of_ignoring_global_arguments(
         let matches = crate::cli::command().try_get_matches_from(&argv).unwrap();
         assert_eq!(
             crate::cli::run_command(
+                &argv[1..]
+                    .iter()
+                    .map(|word| (*word).to_owned())
+                    .collect::<Vec<_>>(),
                 &matches,
                 startup.client.output,
                 || Ok(startup.client.clone()),

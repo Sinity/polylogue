@@ -17,7 +17,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 3);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 4);
 pub const ORIGIN: &str = "claude-code";
 
 pub mod blocks;
@@ -31,9 +31,10 @@ use crate::parse::{BackgroundUpdate, MessageRow, Output, Parse, Parser};
 use crate::time;
 use crate::{RecordOutcome, Records};
 use polylogue_model::{
-    ApiError, Attribution, Block, ErrorReason, Event, IdKind, Json, Link, LinkKind, Message,
-    MessageId, NativeId, Origin, Production, PromptKind, QuotaLimit, QuotaSample, QuotaWindow,
-    Role, Session, SessionId, SessionKind, Timestamp, TitleSource, ToolOutcome, Usage,
+    ApiError, Attribution, Block, CopyMode, CopyObservation, CopyRun, ErrorReason, Event, IdKind,
+    Json, Link, LinkKind, Message, MessageId, NativeId, Origin, Production, PromptKind, QuotaLimit,
+    QuotaSample, QuotaWindow, Role, Session, SessionId, SessionKind, Timestamp, TitleSource,
+    ToolOutcome, Usage,
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -349,10 +350,8 @@ impl ClaudeCode {
                 "resumeSessionId",
             );
         }
-        let copied_into = if fork.is_some() {
-            Some(stated)
-        } else {
-            match (&self.file, record_session.kind) {
+        if fork.is_none() {
+            let copied_into = match (&self.file, record_session.kind) {
                 (File::Main { stem }, SessionKind::Main) => session_id(stem),
                 (File::Subagent { stem }, SessionKind::Subagent)
                     if !stem.starts_with("agent-acompact") =>
@@ -360,14 +359,18 @@ impl ClaudeCode {
                     session_id(stem)
                 }
                 _ => None,
+            };
+            if let Some(child) = copied_into.filter(|child| *child != id) {
+                out.copies.push(CopyObservation::Source {
+                    run: CopyRun {
+                        parent: id.clone(),
+                        child,
+                        mode: CopyMode::FromChain,
+                        source: None,
+                    },
+                    expected_members: None,
+                });
             }
-        };
-        if let Some(child) = copied_into.filter(|child| *child != id) {
-            out.prefix_copies.push(polylogue_model::PrefixCopy {
-                explicit_members: fork.is_some(),
-                parent: id.clone(),
-                child,
-            });
         }
         let mut s = Session::new(id.clone(), record_session.kind);
         if let Some(cwd) = v.str("cwd").filter(|s| !s.is_empty()) {
@@ -697,12 +700,16 @@ impl ClaudeCode {
         let copied = fork.is_some();
         let (id, id_kind) = if let Some((parent, message)) = fork {
             let child = child.expect("a copy has a named child");
-            out.prefix_members.push(polylogue_model::PrefixMember {
-                parent,
-                child,
+            out.copies.push(CopyObservation::Member {
+                run: CopyRun {
+                    parent,
+                    child,
+                    mode: CopyMode::Listed,
+                    source: None,
+                },
                 message: message.clone(),
-                source: None,
                 position: [record.offset, 0],
+                agreeing_blocks: None,
             });
             if let Some(name) = v.str("uuid").and_then(message_id)
                 && name != message

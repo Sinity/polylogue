@@ -47,7 +47,13 @@ fn exercise(sessions: u32) -> usize {
     archive.write("status-0", bash("status-0", 1, now, "true", true, ""));
     let new = pool.reader().unwrap();
     let conn = new.conn().unwrap();
-    let all = recount(conn).unwrap();
+    let recount = conn
+        .query_row(
+            "SELECT sum(message_count), sum(tool_call_count), sum(has_transcript) FROM session",
+            [],
+            |row| <(u64, u64, u64)>::try_from(row),
+        )
+        .unwrap();
     let ticks = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&ticks);
     conn.progress_handler(
@@ -58,8 +64,7 @@ fn exercise(sessions: u32) -> usize {
         }),
     )
     .unwrap();
-    // The live worker often observes a commit before the next status
-    // request. Its reads must advance through the same changed sessions.
+    // The live worker can observe a commit before the next status request.
     let observed = new.running_candidates(now).unwrap();
     assert!(observed.roots().is_empty());
     assert!(observed.edited_files(now).is_empty());
@@ -77,7 +82,7 @@ fn exercise(sessions: u32) -> usize {
     assert_eq!(old.running_candidates(now).unwrap().at(now), cold);
     assert_eq!(origins.len(), 1);
     assert_eq!(origins[0].sessions, u64::from(sessions));
-    assert_eq!(totals, (all.0, all.1, all.2));
+    assert_eq!(totals, recount);
     assert_eq!(totals, (u64::from(sessions) + 2, 1, sessions.into()));
     assert_eq!(running.len(), 1);
     assert_eq!(
@@ -101,40 +106,144 @@ fn hot_status_totals_and_recent_activity_follow_changed_sessions() {
 }
 
 #[test]
-fn origin_newest_time_recedes_after_removals_and_retains_untimed_transcripts() {
-    let mut totals = SessionTotalsAt {
-        index: 0,
-        rows: HashMap::new(),
-        all: Counts::default(),
-        roots: BTreeSet::new(),
-        by_origin: BTreeMap::new(),
+fn status_totals_track_replacement_stubs_rollbacks_and_pinned_reads() {
+    let mut archive = WriterArchive::new();
+    archive.writer.stop();
+    let mut db = crate::archive::open_write(&archive.archive.index_db(), 1).unwrap();
+    let pool = crate::ReadPool::open(&archive.archive).unwrap();
+    let commit = |db: &mut rusqlite::Connection, sql: &str| {
+        let tx = db.transaction().unwrap();
+        crate::archive::bump_counter(&tx).unwrap();
+        tx.execute_batch(sql).unwrap();
+        tx.commit().unwrap();
     };
-    for (pk, active) in [(1, None), (2, Some(25)), (3, Some(25)), (4, Some(8))] {
-        totals.replace(
-            pk.to_string(),
-            Counts(0, 0, 1),
-            false,
-            Some(Transcript {
-                origin: "codex".into(),
-                pk,
-                active,
-            }),
+    commit(&mut db, "INSERT INTO session
+        (id,origin,native_id,kind,commit_number,has_transcript,message_count,tool_call_count,last_active_at,last_active_precision)
+        VALUES ('codex:a','codex','a','main',1,1,2,1,10,'ms'),
+               ('codex:b','codex','b','main',1,1,3,2,20,'ms'),
+               ('codex:c','codex','c','main',1,1,NULL,NULL,20,'ms'),
+               ('test:d','test','d','main',1,0,4,1,30,'ms'),
+               ('codex:e','codex','e','main',1,1,NULL,NULL,NULL,NULL)");
+    let origins = |reader: &Reader<'_>| {
+        reader
+            .origin_sessions()
+            .unwrap()
+            .into_iter()
+            .map(|o| (o.origin, o.sessions, o.newest_active.map(|t| t.unix_ms())))
+            .collect::<Vec<_>>()
+    };
+    let current = || origins(&pool.reader().unwrap());
+    let old = pool.reader().unwrap();
+    assert_eq!(origins(&old), [("codex".to_owned(), 4, Some(20))]);
+    assert_eq!(old.visible_activity_counts().unwrap(), (9, 4, 4));
+    commit(&mut db, "DELETE FROM session WHERE id='codex:b'");
+    assert_eq!(current(), [("codex".to_owned(), 3, Some(20))]);
+    commit(&mut db, "DELETE FROM session WHERE id='codex:c'");
+    assert_eq!(current(), [("codex".to_owned(), 2, Some(10))]);
+    let rejected = db
+        .execute(
+            "UPDATE session SET id='test:a', origin='test' WHERE id='codex:a'",
+            [],
+        )
+        .unwrap_err();
+    assert!(rejected.to_string().contains("cannot change identity"));
+    assert_eq!(current(), [("codex".to_owned(), 2, Some(10))]);
+    commit(
+        &mut db,
+        "DELETE FROM session WHERE id='codex:a';
+         INSERT INTO session(id,origin,native_id,kind,commit_number,has_transcript,message_count,tool_call_count,last_active_at,last_active_precision)
+            VALUES ('test:a','test','a','main',4,1,2,1,40,'ms');
+         SAVEPOINT unit;
+         DELETE FROM session;
+         ROLLBACK TO unit;
+         RELEASE unit;",
+    );
+    assert_eq!(
+        current(),
+        [
+            ("codex".to_owned(), 1, None),
+            ("test".to_owned(), 1, Some(40))
+        ]
+    );
+    assert_eq!(
+        pool.reader().unwrap().visible_activity_counts().unwrap(),
+        (6, 2, 2)
+    );
+    commit(&mut db, "UPDATE session SET has_transcript=1, message_count=NULL, tool_call_count=0 WHERE id='test:d';
+         DELETE FROM session WHERE id IN ('codex:e','test:a');
+         INSERT INTO session(id,origin,native_id,kind,commit_number,has_transcript)
+            VALUES ('test:a','test','a','main',4,0)");
+    assert_eq!(current(), [("test".to_owned(), 1, Some(30))]);
+    let new = pool.reader().unwrap();
+    assert_eq!(new.visible_activity_counts().unwrap(), (0, 0, 1));
+    assert_eq!(origins(&old), [("codex".to_owned(), 4, Some(20))]);
+    assert_eq!(old.visible_activity_counts().unwrap(), (9, 4, 4));
+    let instance = new.read_position().unwrap().index_instance;
+    archive.archive.advance_index_instance_for_test().unwrap();
+    assert!(new.origin_sessions().is_err());
+    assert!(old.visible_activity_counts().is_err());
+    drop((new, old));
+    let rotated = pool.reader().unwrap();
+    assert_ne!(rotated.read_position().unwrap().index_instance, instance);
+    assert_eq!(origins(&rotated), [("test".to_owned(), 1, Some(30))]);
+    assert_eq!(rotated.visible_activity_counts().unwrap(), (0, 0, 1));
+}
+
+#[test]
+fn status_totals_live_roots_are_ordered_unique_and_survive_the_cutoff() {
+    let mut archive = WriterArchive::new();
+    archive.writer.stop();
+    let db = crate::archive::open_write(&archive.archive.index_db(), 1).unwrap();
+    let pool = crate::ReadPool::open(&archive.archive).unwrap();
+    let now = 86_400_000;
+    for (name, at) in [("z", 1), ("a", now), ("b", 1)] {
+        db.execute(
+            "INSERT INTO session(id,origin,native_id,kind,commit_number,live_last_at,live_facts)
+             VALUES ('test:'||?1,'test',?1,'main',1,?2,
+                     json_object('root',json_object('boot','test','pid',2,'start',1),'last_at',?2))",
+            (name, at),
+        ).unwrap();
+    }
+    let roots = |r: &Reader<'_>, now| {
+        r.running_candidates(now)
+            .unwrap()
+            .roots()
+            .into_iter()
+            .map(|r| r.session)
+            .collect::<Vec<_>>()
+    };
+    let pinned = pool.reader().unwrap();
+    assert_eq!(roots(&pinned, now), ["test:a", "test:b", "test:z"]);
+    assert_eq!(roots(&pinned, now * 2), ["test:a", "test:b", "test:z"]);
+    db.execute_batch(
+        "UPDATE session SET live_facts=json_set(live_facts,'$.ended_at',3) WHERE id='test:z';
+        UPDATE session SET live_facts=json_set(live_facts,'$.root_gone_at',3) WHERE id='test:b'",
+    )
+    .unwrap();
+    assert_eq!(roots(&pool.reader().unwrap(), now * 2), ["test:a"]);
+    assert_eq!(roots(&pinned, now * 2), ["test:a", "test:b", "test:z"]);
+}
+
+#[test]
+fn status_totals_live_queries_seek_by_time_and_scan_only_open_roots() {
+    let plan = crate::read::tests::statement_plans::plan(
+        &crate::session_sql::LIVE_CANDIDATES
+            .replace("?1", "1")
+            .replace("?2", "2"),
+    );
+    for index in ["session_live_root", "session_last_active", "session_live"] {
+        assert!(
+            plan.iter()
+                .any(|step| step.split_whitespace().any(|word| word == index)),
+            "{plan:?}"
         );
     }
-    for (pk, left, latest) in [(2, 3, Some(25)), (3, 2, Some(8)), (4, 1, None)] {
-        totals.replace(pk.to_string(), Counts::default(), false, None);
-        let origins = totals.origins();
-        assert_eq!(origins[0].sessions, left);
-        assert_eq!(origins[0].newest_active.map(|t| t.unix_ms()), latest);
-    }
-    totals.replace("1".into(), Counts::default(), false, None);
-    assert!(totals.origins().is_empty());
 }
 
 #[test]
 fn side_file_status_follows_classification_and_reuses_unchanged_totals() {
     let mut archive = WriterArchive::new();
-    let index = Connection::open(archive.archive.paths().index_db()).unwrap();
+    let index = rusqlite::Connection::open(archive.archive.paths().index_db()).unwrap();
     index
         .execute_batch(
             "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1000)

@@ -31,14 +31,9 @@ impl ParsePart {
     }
 
     fn export_body_hash(&self) -> Result<BlobHash> {
-        let output = if self.prepared.released {
-            self.complete_output()?
-        } else {
-            self.output.clone()
-        };
         let body = (
             &self.parse_version,
-            output,
+            &self.output,
             &self.counts,
             self.order_from,
             self.reset,

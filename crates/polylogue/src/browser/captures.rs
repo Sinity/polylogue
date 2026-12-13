@@ -1,13 +1,26 @@
 //! Each conversation's captures, appended to one log file and synced. A
 //! lock file beside the log serializes writers.
-use polylogue_model::capture_log::{HEADER_LEN, Header, MAGIC};
+use polylogue_model::capture_log::{FILE_MAGIC, FileResult, HEADER_LEN, Header, MAGIC, Receipt};
+use polylogue_sources::browser_capture::{check_spool_entry, observation_prefix, read_frame};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-/// Appends one capture; `false` when the log already ends with it.
-pub(super) fn append(path: &Path, bytes: &[u8]) -> io::Result<bool> {
+use crate::daemon::Failure;
+use command_surface::Answer;
+use polylogue_model::Reason;
+use serde_json::{Value, json};
+
+#[derive(Debug)]
+struct Frame {
+    digest: String,
+    start: u64,
+    end: u64,
+    new: bool,
+}
+
+fn append(path: &Path, bytes: &[u8], id: &str) -> io::Result<Frame> {
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::other("capture has no parent"))?;
@@ -17,10 +30,8 @@ pub(super) fn append(path: &Path, bytes: &[u8]) -> io::Result<bool> {
         File::open(spool)?.sync_all()?;
     }
     let lock_path = path.with_extension("lock");
-    for target in [path, &lock_path] {
-        if fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err(io::Error::other("symlink in the spool"));
-        }
+    for target in [dir, path, &lock_path] {
+        check_spool_entry(target)?;
     }
     let lock = OpenOptions::new()
         .create(true)
@@ -32,13 +43,26 @@ pub(super) fn append(path: &Path, bytes: &[u8]) -> io::Result<bool> {
     let mut file = open(path)?;
     let submitted = Header::of(bytes);
     let encoded = submitted.encode();
+    let identity = observation_prefix(id);
+    let mut key = vec![0; identity.len()];
+    let recorded = |file: &File, position: u64, new| -> io::Result<Frame> {
+        file.sync_all()?;
+        File::open(dir)?.sync_all()?;
+        let start = position + HEADER_LEN as u64;
+        Ok(Frame {
+            digest: submitted.digest.clone(),
+            start,
+            end: start + submitted.length,
+            new,
+        })
+    };
     let mut prefix = vec![0; MAGIC.len()];
     let read = file.read(&mut prefix)?;
     if read == 0 {
         file.write_all(MAGIC)?;
     } else if read < MAGIC.len() && MAGIC.starts_with(&prefix[..read]) {
         complete_tail(&mut file, 0, &[MAGIC, &encoded, bytes])?;
-        return synced(&file, dir);
+        return recorded(&file, MAGIC.len() as u64, true);
     } else if &prefix[..read] != MAGIC {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -54,7 +78,7 @@ pub(super) fn append(path: &Path, bytes: &[u8]) -> io::Result<bool> {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
                 complete_tail(&mut file, position, &[&encoded, bytes])?;
-                return synced(&file, dir);
+                return recorded(&file, position, true);
             }
             Err(error) => return Err(error),
         }
@@ -72,35 +96,45 @@ pub(super) fn append(path: &Path, bytes: &[u8]) -> io::Result<bool> {
         if end > length {
             // A frame whose digest matches the bytes after it is complete and
             // acknowledged, with a damaged length: it is never truncated.
-            let mut rest = Vec::new();
-            file.read_to_end(&mut rest)?;
-            if blake3::hash(&rest).to_hex().as_str() == header.digest {
+            let mut rest = blake3::Hasher::new();
+            io::copy(&mut file, &mut rest)?;
+            if rest.finalize().to_hex().as_str() == header.digest {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "a capture frame's length disagrees with its digest".to_string(),
                 ));
             }
             complete_tail(&mut file, position, &[&encoded, bytes])?;
-            return synced(&file, dir);
+            return recorded(&file, position, true);
         }
         if header == submitted {
-            let mut previous = vec![0; bytes.len()];
-            file.read_exact(&mut previous)?;
-            if previous != bytes {
+            let mut previous = [0; 8192];
+            for part in bytes.chunks(previous.len()) {
+                file.read_exact(&mut previous[..part.len()])?;
+                if &previous[..part.len()] != part {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "capture hash differs from the stored bytes",
+                    ));
+                }
+            }
+            return recorded(&file, position, false);
+        }
+        if header.length >= key.len() as u64 {
+            file.read_exact(&mut key)?;
+            if key == identity.as_bytes() {
                 return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "capture hash differs from the stored bytes".to_string(),
+                    io::ErrorKind::AlreadyExists,
+                    "observation ID already names different bytes",
                 ));
             }
-            synced(&file, dir)?;
-            return Ok(false);
         }
         position = end;
     }
     file.seek(SeekFrom::End(0))?;
     file.write_all(&encoded)?;
     file.write_all(bytes)?;
-    synced(&file, dir)
+    recorded(&file, position, true)
 }
 
 /// Writes `parts` as the frame that starts at `start`, where the file ends
@@ -151,12 +185,6 @@ fn complete_tail(file: &mut File, start: u64, parts: &[&[u8]]) -> io::Result<()>
     Ok(())
 }
 
-fn synced(file: &File, dir: &Path) -> io::Result<bool> {
-    file.sync_all()?;
-    File::open(dir)?.sync_all()?;
-    Ok(true)
-}
-
 fn open(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
@@ -172,9 +200,7 @@ pub(super) fn store(
     host: &super::BrowserHost,
     bytes: &[u8],
 ) -> Result<command_surface::Answer<serde_json::Value>, crate::daemon::Failure> {
-    use crate::daemon::Failure;
-    use polylogue_model::{JsonExt as _, Reason};
-    use serde_json::{Value, json};
+    use polylogue_model::JsonExt as _;
     let value: Value =
         serde_json::from_slice(bytes).map_err(|_| Failure::refusal(Reason::CaptureNotJson {}))?;
     if !value.is_object() {
@@ -203,11 +229,213 @@ pub(super) fn store(
     if !raw && !turns {
         return Err(Failure::refusal(Reason::CaptureHasNoConversation {}));
     }
-    let new = append(&host.capture_log(provider, conversation), bytes).map_err(Failure::io)?;
-    Ok(command_surface::Answer::ok(
-        json!({"provider": provider, "conversation": conversation,
-        "hash": blake3::hash(bytes).to_hex().as_str(), "new": new}),
+    let id = value["capture_id"]
+        .as_str()
+        .ok_or_else(|| invalid("missing observation ID"))?;
+    if !id
+        .strip_prefix("extension-")
+        .and_then(|s| s.split_once(':'))
+        .is_some_and(|(producer, item)| {
+            [producer, item]
+                .iter()
+                .all(|s| uuid::Uuid::parse_str(s).is_ok_and(|id| id.to_string() == *s))
+        })
+        || !bytes.starts_with(observation_prefix(id).as_bytes())
+        || value["schema_version"] != 2
+        || polylogue_sources::origin::by_extension_name(provider).is_none()
+        || value.pointer("/session/attachments").is_some()
+    {
+        return Err(invalid("invalid observation envelope"));
+    }
+    let frame = append(&host.capture_log(provider, conversation), bytes, id).map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            invalid(error)
+        } else {
+            Failure::io(error)
+        }
+    })?;
+    let receipt = Receipt {
+        provider: provider.into(),
+        conversation: conversation.into(),
+        input: super::capture_log_path(provider, conversation),
+        start: frame.start,
+        end: frame.end,
+        digest: frame.digest,
+        observation_id: id.into(),
+    };
+    Ok(Answer::ok(json!({"receipt": receipt, "new":frame.new})))
+}
+
+fn invalid(problem: impl ToString) -> Failure {
+    Failure::refusal(Reason::NativeMessageInvalid {
+        problem: problem.to_string(),
+    })
+}
+
+pub(super) fn inspect(
+    host: &super::BrowserHost,
+    receipt: &Receipt,
+) -> Result<Answer<Value>, Failure> {
+    let bytes = read_frame(&host.spool, receipt).map_err(|error| {
+        if error.kind() == io::ErrorKind::InvalidData {
+            invalid(error)
+        } else {
+            Failure::io(error)
+        }
+    })?;
+    let files = polylogue_sources::browser_capture::files(&bytes)
+        .map_err(|problem| Failure::refusal(Reason::CaptureUnreadable { problem }))?;
+    Ok(Answer::ok(files))
+}
+
+/// Staging is a sibling of the watched spool. Only a complete, synced file
+/// becomes visible, even if two native hosts finish the same request.
+pub(super) struct Receiving {
+    result: FileResult,
+    path: std::path::PathBuf,
+    temporary: tempfile::NamedTempFile,
+    body_header: u64,
+    hash: blake3::Hasher,
+    pub(super) offset: u64,
+}
+
+fn destination(
+    host: &super::BrowserHost,
+    result: &FileResult,
+    id: &str,
+) -> Result<std::path::PathBuf, Failure> {
+    let receipt = &result.receipt;
+    let id = uuid::Uuid::parse_str(id).map_err(invalid)?;
+    if receipt.input != super::capture_log_path(&receipt.provider, &receipt.conversation)
+        || blake3::Hash::from_hex(&receipt.digest).is_err()
+        || receipt.start >= receipt.end
+        || result.slot.field.is_empty()
+        || result
+            .refusal
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty())
+    {
+        return Err(invalid("invalid file receipt"));
+    }
+    let prefix = polylogue_sources::browser_file::prefix(receipt, &result.slot);
+    let path = host
+        .spool
+        .join(&receipt.input)
+        .with_file_name(format!("{prefix}{id}.pfile"));
+    check_spool_entry(path.parent().unwrap_or(&host.spool)).map_err(Failure::io)?;
+    check_spool_entry(&path).map_err(Failure::io)?;
+    Ok(path)
+}
+
+fn acknowledged(path: &Path, body: &Header, new: bool) -> Result<Answer<Value>, Failure> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| invalid("missing provider directory"))?;
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(Failure::io)?;
+    Ok(Answer::ok(
+        json!({"input":path.strip_prefix(dir.parent().unwrap_or(dir)).map_err(invalid)?,
+        "digest":body.digest,"length":body.length,"new":new}),
     ))
+}
+
+fn prior(path: &Path, result: &FileResult) -> Result<Option<Header>, Failure> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Failure::io(e)),
+    };
+    let checked = polylogue_sources::browser_file::verify(&file).map_err(Failure::io)?;
+    if checked.result != *result {
+        return Err(invalid(
+            "file result ID already used for different evidence",
+        ));
+    }
+    file.sync_all().map_err(Failure::io)?;
+    Ok(Some(checked.body))
+}
+
+/// A lost reply must not require a second fetch from an expiring provider URL.
+pub(super) fn file_receipt(
+    host: &super::BrowserHost,
+    result: &FileResult,
+    id: &str,
+) -> Result<Answer<Value>, Failure> {
+    let path = destination(host, result, id)?;
+    match prior(&path, result)? {
+        Some(body) => acknowledged(&path, &body, false),
+        None => Ok(Answer::ok(Value::Null)),
+    }
+}
+
+impl Receiving {
+    pub(super) fn begin(
+        host: &super::BrowserHost,
+        result: FileResult,
+        id: &str,
+    ) -> Result<Self, Failure> {
+        let path = destination(host, &result, id)?;
+        let stage = host
+            .spool
+            .parent()
+            .ok_or_else(|| invalid("no spool parent"))?;
+        let mut temporary = tempfile::NamedTempFile::new_in(stage).map_err(Failure::io)?;
+        let descriptor = serde_json::to_vec(&result).map_err(invalid)?;
+        temporary.write_all(FILE_MAGIC).map_err(Failure::io)?;
+        temporary
+            .write_all(&Header::of(&descriptor).encode())
+            .map_err(Failure::io)?;
+        temporary.write_all(&descriptor).map_err(Failure::io)?;
+        let body_header = temporary.stream_position().map_err(Failure::io)?;
+        temporary.write_all(&[0; HEADER_LEN]).map_err(Failure::io)?;
+        Ok(Self {
+            result,
+            path,
+            temporary,
+            body_header,
+            hash: blake3::Hasher::new(),
+            offset: 0,
+        })
+    }
+
+    pub(super) fn part(&mut self, bytes: &[u8]) -> Result<(), Failure> {
+        if self.result.refusal.is_some() || bytes.is_empty() {
+            return Err(invalid("unexpected file data"));
+        }
+        self.temporary.write_all(bytes).map_err(Failure::io)?;
+        self.offset = self
+            .offset
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| invalid("file offset overflow"))?;
+        self.hash.update(bytes);
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self) -> Result<Answer<Value>, Failure> {
+        let body = Header {
+            length: self.offset,
+            digest: self.hash.finalize().to_hex().to_string(),
+        };
+        self.temporary
+            .seek(SeekFrom::Start(self.body_header))
+            .map_err(Failure::io)?;
+        self.temporary
+            .write_all(&body.encode())
+            .map_err(Failure::io)?;
+        self.temporary.as_file().sync_all().map_err(Failure::io)?;
+        let new = match fs::hard_link(self.temporary.path(), &self.path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if prior(&self.path, &self.result)?.as_ref() != Some(&body) {
+                    return Err(invalid("file result ID already used for different bytes"));
+                }
+                false
+            }
+            Err(error) => return Err(Failure::io(error)),
+        };
+        acknowledged(&self.path, &body, new)
+    }
 }
 
 #[cfg(test)]

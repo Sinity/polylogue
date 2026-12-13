@@ -2,7 +2,7 @@
 
 Install with `pip install ./clients/python`, beside an installed `polylogue`
 CLI. The client needs only Python's standard library at runtime. It invokes
-CLI JSON with an argument list. Generated continuation requests go directly to the same daemon socket, retaining their structured fields.
+CLI JSON with an argument list. Generated continuation requests go to the CLI as JSON on standard input.
 
 ```python
 from polylogue.client import Client, Refused
@@ -32,18 +32,21 @@ refusals expose the complete error answer. Query cursors belong to query pages.
 A listing is the `rows` reply with `kind: "listing"`.
 
 A read page's next and previous calls are generated `rows` requests;
-`client.follow_read(request)` sends one unchanged to the daemon socket, keeping
-its arguments, request ID, cursor and omitted-versus-null deadline and budget
-fields, naming the socket protocol `ignores_unknown_fields` (`IGNORES_UNKNOWN_FIELDS`): the client reads replies by the fields it knows, so any build of the daemon serves it. Any other operation is refused with `ValueError`. The daemon checks the
-request's options against its declarations. A socket refusal has
-`returncode=None`; CLI refusals keep their process exit code.
+`client.follow_read(request)` passes one to `polylogue --json --request - --read-only`.
+The CLI keeps the arguments, request ID, cursors, format and omitted or null
+deadlines and budgets. It accepts finite reads and listings. Writes, actions,
+waits, follows and streams are refused before connection, including in previews.
+A different operation raises `ValueError`. A refused continuation raises
+`Refused` with `returncode=None`. Other commands keep the process exit code.
 Use `client.read(identity, page_tokens=600)` to choose the number of tokens transferred in one page.
 
 `client.call(*arguments)` takes the same words as a CLI command, without
 `polylogue --json`. It covers the other declared operations. A write is sent
 once. For retries, give the same `--request-id` and identical arguments; the
 client never invents a second write after a lost answer. An explicit archive is
-passed as the CLI's `--archive` argument for regular calls and change feeds, and continuations go to the daemon's socket, which the status reply names (`socket`) unless `Client(socket=...)` gives it.
+passed as the CLI's `--archive` argument. For continuations only,
+`Client(socket=...)` selects a socket directly. Both routes use the installed
+CLI's protocol and the daemon's usual peer identity checks.
 Relative paths are made absolute when `Client` is constructed; declared path
 aliases are preserved, including short aliases used for Unix sockets.
 
@@ -71,8 +74,9 @@ and CLI over a temporary archive are compared with the Python client.
 `client.stream(*arguments)` yields the CLI's finite line events as plain dicts with
 `event` and `data` keys. Each requested read has its own `begin`, `record` and
 `complete`; a file or directory delivery also emits a `written` receipt after its validated completion. `steps` carries typed step reports and undo lines once, and `answer`
-ends the whole line. A failed step raises `Refused` after the preceding events
-have been delivered. Its `answer` retains the complete failed-step report.
+ends the whole line. Only an outer error raises `Refused`, after delivery of
+the events. Its `answer` retains any partial reports and undo information.
+Preview advice does not turn a successful answer into a failure.
 Closing the iterator terminates and reaps the CLI process.
 
 `status` returns source coverage under `sources`. When `sources.walks.state` is `observed`, `sources.walks.machines` holds the per-machine walks and their root summaries. Call `client.call("status", "--details")` for pattern entries and unread field details. `client.call("status", "--log")` also includes grouped `slow_statements`; `--wait D --after-changes N` waits beyond an earlier reply's `changes` count.

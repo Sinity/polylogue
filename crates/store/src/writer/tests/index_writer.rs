@@ -12,15 +12,9 @@ fn another_index_follows_the_existing_archive_writer() {
     let archive_sender = fixture.writer.archive().clone();
     let before = archive_sender.committed_position();
 
-    let directory = tempfile::tempdir_in(&fixture.archive.root).unwrap();
-    let path = directory.path().join("index.db");
-    let conn = Connection::open(&path).unwrap();
-    crate::schema::ensure_index(&conn).unwrap();
-    crate::archive::index_instance::rotate(&conn).unwrap();
-    drop(conn);
     let candidate = IndexWriter::start(
         &fixture.archive,
-        fixture.archive.index_files_at(&path).unwrap(),
+        fixture.archive.prepare_replacement().unwrap(),
         archive_sender.commit_reader(),
         crate::completion::CommitEvents::default(),
     )
@@ -120,7 +114,32 @@ fn another_index_follows_the_existing_archive_writer() {
     let candidate_events = candidate.queue.commits.locked().subscribe();
     let mut writer = fixture.writer.sender();
     writer.index = candidate.queue.clone();
-    writer.send(parsed).unwrap();
+    // Both writers hold the same archive. Only the candidate can
+    // consume a checkpoint from its own empty generation.
+    let base = private
+        .reader()
+        .unwrap()
+        .parse_checkpoint(
+            &parsed.input,
+            source.chain,
+            parsed.length,
+            &parsed.parse[0].parse_version,
+        )
+        .unwrap();
+    let wrong = fixture
+        .writer
+        .enqueue_parse(parsed.clone(), Vec::new(), Waits::Reader, base.clone())
+        .unwrap();
+    assert!(matches!(
+        wrong.recv().unwrap(),
+        Err(StoreError::SourceChanged(_))
+    ));
+    writer
+        .enqueue_parse(parsed, Vec::new(), Waits::Reader, base)
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap();
     assert!(writer.flush_rows().unwrap().errors.is_empty());
     let reader = private.reader().unwrap();
     assert!(reader.item_state(&session).unwrap().unwrap().entries > 0);
@@ -168,4 +187,173 @@ fn another_index_follows_the_existing_archive_writer() {
         prose("after", 1, 3, "captured after stopping the candidate"),
     );
     assert!(archive_sender.committed_position().inputs > during.inputs);
+}
+
+fn checkpoint(w: &TestArchive, reading: &Batch) -> ParseCheckpoint {
+    let reads = w.writer.read_pool(1, 8 << 20).unwrap();
+    reads
+        .reader()
+        .unwrap()
+        .parse_checkpoint(
+            &reading.input,
+            1,
+            reading.length,
+            &reading.parse[0].parse_version,
+        )
+        .unwrap()
+}
+
+fn admit(w: &TestArchive, reading: Batch, base: ParseCheckpoint) -> Result<ParseCheckpoint> {
+    w.writer
+        .enqueue_parse(reading, vec![], Waits::Nobody, base)?
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap()
+}
+
+#[test]
+fn publication_rollback_rejects_suffix_when_counter_and_offset_repeat() {
+    use crate::fault::{self, Action};
+    let w = test_archive();
+    let mut prefix = w
+        .commit_source(batch("retry", Route::Live, 0, vec![], &[]), &SOURCE_RECORD)
+        .unwrap();
+    let mut suffix = prefix.clone();
+    prefix.parse[0].parsed_upto = 50;
+    prefix.parse[0].at_end = false;
+    suffix.parse[0].reset = false;
+    suffix.parse[0].start = 50;
+    let base = checkpoint(&w, &prefix);
+    assert_eq!(base.parsed_to(), 0);
+    let (signal, cue) = crossbeam_channel::bounded(1);
+    w.writer.wake_catch_up(signal);
+    fault::arm("write.batch_commit", "", Action::Fail, 0, 1);
+    let lost = admit(&w, prefix.clone(), base.clone()).unwrap();
+    assert_eq!(lost.parsed_to(), 50);
+    assert!(!w.writer.flush_rows().unwrap().errors.is_empty());
+    fault::clear();
+    cue.recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    assert!(matches!(
+        lost.receipt().unwrap().outcome(),
+        Some(PublicationOutcome::RolledBack(_))
+    ));
+    assert_eq!(checkpoint(&w, &prefix).parsed_to(), 0);
+    let actual = admit(&w, prefix, base).unwrap();
+    assert!(lost.state.is_some());
+    assert_eq!(lost.state, actual.state);
+    assert!(matches!(
+        admit(&w, suffix.clone(), lost),
+        Err(StoreError::SourceChanged(_))
+    ));
+    let last = admit(&w, suffix, actual).unwrap();
+    assert_eq!(last.parsed_to(), 100);
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    assert!(matches!(
+        last.receipt().unwrap().outcome(),
+        Some(PublicationOutcome::Visible)
+    ));
+    let pool = w.writer.read_pool(1, 8 << 20).unwrap();
+    assert_eq!(
+        pool.reader()
+            .unwrap()
+            .chain_state("retry", 1)
+            .unwrap()
+            .parsed_to(),
+        100
+    );
+}
+
+#[test]
+fn publication_duplicate_export_inherits_tentative_receipt() {
+    use crate::fault::{self, Action};
+    use polylogue_model::batch::{ExportDelivery, ExportDeliverySource};
+    let w = test_archive();
+    let input = blake3::hash(&SOURCE_RECORD).to_string();
+    let mut export = batch(&input, Route::Export, 0, vec![], &[]);
+    let header = &mut export.parse[0];
+    header.parsed_upto = 0;
+    header.at_end = false;
+    header
+        .seal_export(
+            0,
+            ExportDeliverySource::ContainerHeader,
+            ExportDelivery::seed(),
+        )
+        .unwrap();
+    let export = w.commit_source(export, &SOURCE_RECORD).unwrap();
+    let base = checkpoint(&w, &export);
+    fault::arm("write.batch_commit", "", Action::Fail, 0, 1);
+    let first = admit(&w, export.clone(), base.clone()).unwrap();
+    let duplicate = admit(&w, export.clone(), first.clone()).unwrap();
+    assert_eq!(first.state, duplicate.state);
+    assert!(!w.writer.flush_rows().unwrap().errors.is_empty());
+    fault::clear();
+    for checkpoint in [first, duplicate] {
+        assert!(matches!(
+            checkpoint.receipt().unwrap().outcome(),
+            Some(PublicationOutcome::RolledBack(_))
+        ));
+    }
+    admit(&w, export.clone(), base).unwrap();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let durable = admit(&w, export.clone(), checkpoint(&w, &export)).unwrap();
+    assert!(durable.receipt().is_none());
+    assert_eq!(w.writer.flush_rows().unwrap().batches, 0);
+}
+
+#[test]
+fn publication_lost_reply_and_equal_cursor_replacement_cannot_reapply_old_work() {
+    let w = test_archive();
+    let reading = |text| {
+        batch(
+            "reply",
+            Route::Live,
+            0,
+            vec![row(10, text_message("m", "reply", Role::User, text, None))],
+            &["reply"],
+        )
+    };
+    let mut replacement = Replacement::new().unwrap();
+    replacement
+        .push(reading("replacement").parse.remove(0))
+        .unwrap();
+    let reading = w
+        .commit_source(reading("original"), &SOURCE_RECORD)
+        .unwrap();
+    // Source admission has its own write in the report. Isolate the
+    // index unit whose acknowledgement the caller loses.
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let initial = checkpoint(&w, &reading);
+    drop(
+        w.writer
+            .enqueue_parse(reading.clone(), vec![], Waits::Reader, initial.clone())
+            .unwrap(),
+    );
+    let written = w.writer.flush_rows().unwrap();
+    assert!(written.errors.is_empty(), "{written:?}");
+    assert_eq!((written.batches, written.messages), (1, 1));
+    let pool = w.writer.read_pool(1, 8 << 20).unwrap();
+    let original = pool.reader().unwrap().chain_state("reply", 1).unwrap();
+    assert_eq!(original.parsed_to(), 100);
+    assert_eq!(texts(&w, "reply"), ["original"]);
+    let old = checkpoint(&w, &reading);
+    assert_eq!(old.parsed_to(), 100);
+    assert!(matches!(
+        admit(&w, reading.clone(), initial),
+        Err(StoreError::SourceChanged(_))
+    ));
+    assert!(old.current(&pool.reader().unwrap()).unwrap());
+    assert_eq!(w.writer.flush_rows().unwrap().batches, 0);
+    w.writer
+        .replace_chain(reading.input.clone(), 1, 100, replacement)
+        .unwrap();
+    let reader = pool.reader().unwrap();
+    assert_eq!(reader.chain_state("reply", 1).unwrap(), original);
+    assert!(!old.current(&reader).unwrap());
+    drop(reader);
+    assert!(matches!(
+        admit(&w, reading, old),
+        Err(StoreError::SourceChanged(_))
+    ));
+    assert_eq!(texts(&w, "reply"), ["replacement"]);
 }

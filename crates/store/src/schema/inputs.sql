@@ -1,5 +1,5 @@
 -- archive/inputs.db: the record of captured inputs. Written only by the
--- capture writer (and the segment put thread for `blob` and `segment_file`).
+-- archive writer, including the register of synced blobs and segment files.
 -- Attached on every other connection as schema `inputs`.
 -- Rules for this file: STRICT everywhere; no CHECK list of enum values (the
 -- row codecs check them on write and refuse unknown values on read); no

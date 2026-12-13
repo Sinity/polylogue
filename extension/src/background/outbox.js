@@ -8,7 +8,9 @@
 
 const DATABASE = "polylogue";
 const STORE = "outbox";
+const ACCEPTED = "accepted";
 const REFUSED = "refused";
+const SUBMISSIONS = "submissions";
 
 function done(request) {
   return new Promise((resolve, reject) => {
@@ -25,11 +27,30 @@ export class Outbox {
 
   database() {
     if (!this.opening) {
-      const request = this.indexedDB.open(DATABASE, 2);
-      request.onupgradeneeded = () => {
+      const request = this.indexedDB.open(DATABASE, 5);
+      request.onupgradeneeded = (event) => {
         const db = request.result;
         for (const name of [STORE, REFUSED]) {
           if (!db.objectStoreNames.contains(name)) db.createObjectStore(name, { keyPath: "key", autoIncrement: true });
+        }
+        if (event.oldVersion < 3) {
+          db.createObjectStore(ACCEPTED, { keyPath: "id" }).createIndex("conversation", ["provider", "conversation"]);
+        }
+        if (event.oldVersion < 4) request.transaction.objectStore(ACCEPTED).createIndex("confirmation", "confirmation.request");
+        db.createObjectStore(SUBMISSIONS, { keyPath: "observation" });
+        // A pre-receipt item may already have been acknowledged. Retain its
+        // exact bytes for export rather than inventing a new observation.
+        if (event.oldVersion && event.oldVersion < 3) {
+          const refused = request.transaction.objectStore(REFUSED);
+          const cursor = request.transaction.objectStore(STORE).openCursor();
+          cursor.onsuccess = () => {
+            const entry = cursor.result;
+            if (!entry) return;
+            const { key: _, ...row } = entry.value;
+            refused.add({ ...row, error: "Earlier extension capture. Delivery unknown. Export the original for import.", refused_at: new Date().toISOString() });
+            entry.delete();
+            entry.continue();
+          };
         }
       };
       this.opening = done(request);
@@ -41,7 +62,7 @@ export class Outbox {
   /** Runs `work` on the stores in one transaction and waits for it to commit. */
   async run(mode, work, names = [STORE]) {
     const db = await this.database();
-    const tx = db.transaction(names, mode);
+    const tx = db.transaction(names, mode, mode === "readwrite" && names.includes(SUBMISSIONS) ? { durability: "strict" } : undefined);
     work(...names.map((name) => tx.objectStore(name)));
     await new Promise((resolve, reject) => {
       tx.oncomplete = resolve;
@@ -50,26 +71,92 @@ export class Outbox {
     });
   }
 
-  /** Keeps `capture` ({provider, conversation, body: Blob}); its key. */
-  async add({ provider, conversation, body }, current = () => true) {
+  async add({ provider, conversation, body, id, fingerprint, scope, confirmation }) {
     const bytes = await body.arrayBuffer();
-    if (!current()) return null;
-    let key;
-    await this.run("readwrite", (store) => {
-      const request = store.add({ provider, conversation, bytes });
-      request.onsuccess = () => { key = request.result; };
-    });
-    return key;
+    await this.run("readwrite", (store, submissions) => {
+      store.add({ provider, conversation, bytes, id, fingerprint, scope, confirmation });
+      if (confirmation) submissions.delete(id);
+    }, confirmation ? [STORE, SUBMISSIONS] : [STORE]);
   }
 
-  /** Every waiting capture, oldest first, with its body as a Blob. */
-  async all() {
-    let rows = [];
+  trackSubmission(submission) {
+    return this.run("readwrite", (store) => store.put(submission), [SUBMISSIONS]);
+  }
+
+  finishSubmission(observation) {
+    return this.run("readwrite", (store) => store.delete(observation), [SUBMISSIONS]);
+  }
+
+  async submissions() {
+    let rows;
     await this.run("readonly", (store) => {
       const request = store.getAll();
       request.onsuccess = () => { rows = request.result; };
+    }, [SUBMISSIONS]);
+    return rows;
+  }
+
+  async oldest() {
+    let item = null;
+    await this.run("readonly", (store) => {
+      const request = store.openCursor();
+      request.onsuccess = () => { item = request.result?.value ?? null; };
     });
-    return rows.map(({ bytes, ...row }) => ({ ...row, body: new Blob([bytes], { type: "application/json" }) }));
+    return item;
+  }
+
+  // Replace the payload with its own durable receipt in one transaction.
+  // File delivery and an optional turn confirmation finish independently.
+  async accept({ key, id, provider, conversation, scope, fingerprint, confirmation }, receipt) {
+    await this.run("readwrite", (store, accepted) => {
+      accepted.add({ key, id, provider, conversation, scope, fingerprint, receipt, confirmation });
+      store.delete(key);
+    }, [STORE, ACCEPTED]);
+  }
+
+  async pending(provider, conversation) {
+    let rows;
+    await this.run("readonly", (store) => {
+      const request = store.index("conversation").getAll([provider, conversation]);
+      request.onsuccess = () => { rows = request.result; };
+    }, [ACCEPTED]);
+    return rows.filter((row) => !row.filesDone);
+  }
+
+  async confirmations() {
+    let rows;
+    await this.run("readonly", (store) => {
+      const request = store.index("confirmation").getAll();
+      request.onsuccess = () => { rows = request.result; };
+    }, [ACCEPTED]);
+    return rows;
+  }
+
+  // Update just this consumer's fields. A stale file callback must never
+  // resurrect a reported confirmation (or discard an unreported one).
+  async update(id, change) {
+    await this.run("readwrite", (store) => {
+      const request = store.get(id);
+      request.onsuccess = () => {
+        const item = request.result;
+        if (!item) return;
+        change(item);
+        if (item.filesDone && !item.confirmation) store.delete(id);
+        else store.put(item);
+      };
+    }, [ACCEPTED]);
+  }
+
+  attempts({ id, files, failed }) {
+    return this.update(id, (item) => Object.assign(item, { files, failed }));
+  }
+
+  complete(id) {
+    return this.update(id, (item) => { item.filesDone = true; delete item.files; });
+  }
+
+  reported(id) {
+    return this.update(id, (item) => { delete item.confirmation; });
   }
 
   async count() {
@@ -79,10 +166,6 @@ export class Outbox {
       request.onsuccess = () => { count = request.result; };
     });
     return count;
-  }
-
-  async remove(key) {
-    await this.run("readwrite", (store) => store.delete(key));
   }
 
   /** Moves the waiting capture `key` to the refused list with `error`. */
@@ -102,10 +185,16 @@ export class Outbox {
   async refused() {
     let rows = [];
     await this.run("readonly", (refused) => {
-      const request = refused.getAll();
-      request.onsuccess = () => { rows = request.result; };
+      const request = refused.openCursor();
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor) return;
+        const { bytes: _, ...row } = cursor.value;
+        rows.push(row);
+        cursor.continue();
+      };
     }, [REFUSED]);
-    return rows.map(({ bytes: _, ...row }) => row);
+    return rows;
   }
 
   /** One refused capture's JSON text, for export; null when it is gone. */

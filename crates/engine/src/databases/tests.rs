@@ -117,7 +117,12 @@ fn completed_records_wake_the_loop_and_unchanged_sources_need_no_archive_read() 
     let mut databases = Databases::default();
     let (wake, changes) = crossbeam_channel::unbounded();
     databases
-        .start(vec![source()], archive.clone(), writer.sender(), Some(wake))
+        .start(
+            vec![source()],
+            archive.clone(),
+            writer.archive().clone(),
+            Some(wake),
+        )
         .unwrap();
     assert!(matches!(changes.recv().unwrap(), LoopMsg::Changed));
     let done = databases.completed(true);
@@ -142,13 +147,11 @@ fn completed_records_wake_the_loop_and_unchanged_sources_need_no_archive_read() 
 
     // The archive path cannot be opened. Unchanged file facts should finish
     // the interval before trying to open any archive reader.
+    let absent = dir.path().join("absent");
+    let (unavailable, _lock) = Archive::open_or_create(&absent).unwrap();
+    std::fs::rename(&absent, dir.path().join("detached")).unwrap();
     databases
-        .start(
-            vec![source()],
-            Archive::at(&dir.path().join("absent")),
-            writer.sender(),
-            None,
-        )
+        .start(vec![source()], unavailable, writer.archive().clone(), None)
         .unwrap();
     let done = databases.completed(true);
     assert!(!done.changed);

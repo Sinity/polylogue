@@ -1,4 +1,5 @@
 use super::*;
+use polylogue_model::{CopyMode, CopyObservation, CopyRun};
 
 fn copy(parent: &str) -> Link {
     Link {
@@ -54,16 +55,20 @@ fn child(w: &TestArchive, input: &str, order: &[(&str, &str)], links: Vec<Link>)
         })
         .collect();
     let mut b = batch(input, Route::Live, 0, rows, &["p0", "c0", "c1"]);
-    b.parse[0].output.prefix_copies = order
+    b.parse[0].output.copies = order
         .iter()
         .map(|(session, _)| *session)
         .filter(|session| *session != "c1")
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
-        .map(|parent| polylogue_model::PrefixCopy {
-            parent: sid(parent),
-            child: sid("c1"),
-            explicit_members: false,
+        .map(|parent| CopyObservation::Source {
+            run: CopyRun {
+                parent: sid(parent),
+                child: sid("c1"),
+                mode: CopyMode::FromChain,
+                source: None,
+            },
+            expected_members: None,
         })
         .collect();
     b.parse[0].output.links = links;
@@ -164,8 +169,8 @@ fn tied_historical_child_coordinates_never_gain_order_from_link_or_message_keys(
         // Historical rows with the original default coordinates keep their
         // bytes and identity, but supply no relative display order.
         crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap()
-            .execute_batch("UPDATE message SET position=0,record_position=0,source_start=0,source_length=0 WHERE input_pk=(SELECT pk FROM input_key WHERE id='child-file');
-                 UPDATE message_other_parse SET position=0,record_position=0,source_start=0,source_length=0 WHERE input_pk=(SELECT pk FROM input_key WHERE id='child-file');").unwrap();
+            .execute_batch("UPDATE message_parse SET position=0,record_position=0,source_start=0,source_length=0
+                 WHERE input_pk=(SELECT pk FROM input_key WHERE id='child-file');").unwrap();
         let pool = ReadPool::open(&w.archive).unwrap();
         let reader = pool.reader().unwrap();
         let selected = reader.select_messages(&sid("c1"), true).unwrap();

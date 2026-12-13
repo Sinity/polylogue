@@ -1,12 +1,10 @@
-use super::*;
 use polylogue_testkit::{ClaudeHome, delete_index};
+use std::fs;
 
-/// After an index rebuild no message is visible before the asset lookup it
-/// names: the lookup comes from stored rows, so the loop writes it before
-/// it parses anything. A failure writing the lookup leaves no message.
+/// A killed parse has neither partial metadata nor a successful outcome.
+/// Ordinary reopen schedules the missing role from committed membership.
 #[test]
-fn a_rebuilt_index_has_the_asset_lookup_before_any_message() {
-    fault::clear();
+fn sidecar_crash_replays_only_complete_metadata() {
     let w = ClaudeHome::new();
     let export = w.dir.path().join("export");
     fs::create_dir(&export).unwrap();
@@ -37,18 +35,15 @@ fn a_rebuilt_index_has_the_asset_lookup_before_any_message() {
     };
     assert_eq!(count("SELECT count(*) FROM message"), 1);
     assert_eq!(count("SELECT count(*) FROM import_asset_metadata"), 1);
+    fs::remove_dir_all(&export).unwrap();
     delete_index(&w.root);
-    {
-        let (mut engine, _lock) = w.engine(64 << 20);
-        fault::arm("assets.install", "", Action::Fail, 0, 1);
-        assert!(engine.run_until_idle().is_err());
-        fault::clear();
-    }
+    super::write_failures::interrupt_write(&w, "assets.install", false);
     assert_eq!(
-        count("SELECT count(*) FROM message"),
-        0,
-        "a message was parsed before its asset lookup was written"
+        count("SELECT count(*) FROM import_member WHERE sidecar IS NOT NULL"),
+        1
     );
+    assert_eq!(count("SELECT count(*) FROM import_asset_metadata"), 0);
+    assert_eq!(count("SELECT count(*) FROM import_asset_sidecar"), 0);
     let (mut engine, _lock) = w.engine(64 << 20);
     assert!(engine.run_until_idle().unwrap().errors.is_empty());
     assert_eq!(count("SELECT count(*) FROM message"), 1);

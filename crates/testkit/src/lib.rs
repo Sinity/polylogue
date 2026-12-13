@@ -12,6 +12,7 @@ mod bundle;
 mod claude_home;
 pub mod codex;
 mod morrow;
+pub mod read;
 pub mod view;
 
 pub use activity::{Activity, File, Transcript};

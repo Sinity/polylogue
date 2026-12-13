@@ -12,7 +12,6 @@
     { archived: true, starred: false },
     { archived: true, starred: true },
   ];
-  let auth = null;
 
   function conversationId(url) {
     const parts = new URL(url).pathname.split("/").filter(Boolean);
@@ -52,14 +51,14 @@
     return { status: response.status, retry_after: response.headers.get("retry-after") };
   }
 
-  // The request headers carrying the page's sign-in: `{ headers }`, or
-  // `{ failed }` with the failure record.
+  // Each response carries the scope observed for that request. Even an
+  // empty list can establish or contradict an import's account binding.
   async function signIn() {
-    if (auth && auth.until > Date.now()) return { headers: auth.headers };
     const response = await request("/api/auth/session", { credentials: "include", cache: "no-store" });
     if (response.status === 429 || response.status >= 500) return { failed: retryLater(response) };
     let session = response.ok ? await response.json().catch(() => null) : null;
-    if (!session?.accessToken) {
+    const refreshed = Boolean(session?.accessToken);
+    if (!refreshed) {
       try {
         const page = JSON.parse(document.getElementById("client-bootstrap")?.textContent || "null");
         const fromPage = page?.session || page;
@@ -77,28 +76,52 @@
     }
     const found = { Authorization: `Bearer ${token}` };
     if (session.account?.id) found["ChatGPT-Account-Id"] = session.account.id;
-    auth = { headers: found, scope: [session.user?.id, session.account?.id].filter(Boolean).join("/") || null, until: Date.now() + 60_000 };
-    return { headers: found };
+    // Startup data can still recover a conversation. It cannot establish
+    // that the same workspace remains selected for a later file request.
+    const scope = refreshed ? [session.user?.id, session.account?.id].filter(Boolean).join("/") || null : null;
+    return { headers: found, scope };
+  }
+
+  async function actionScope({ action, generation, prepared }) {
+    const { failed, scope } = await signIn();
+    // Both scripts run in this extension's isolated world. Navigation
+    // replaces the document and loses the prepared run, even on the same URL.
+    const run = globalThis.__polylogueChatAttachments;
+    if (!run || run.actionId !== action || run.runId !== generation || (prepared && !run.verify)) {
+      return { status: 409, error: "chat_document_changed" };
+    }
+    if (prepared) run.verify();
+    return failed || (scope ? { status: 200, info: { scope } } : { status: 409, error: "provider_scope_unknown" });
+  }
+
+  async function checkScope(scope) {
+    const { failed, scope: observed } = await signIn();
+    if (failed || observed !== (scope ?? null)) {
+      const error = new Error(failed?.error || "provider_scope_changed");
+      error.status = failed?.status || 409;
+      error.retryAfter = failed?.retry_after;
+      throw error;
+    }
   }
 
   async function api(path, scope) {
-    const { headers, failed: unsigned } = await signIn();
+    const { headers, scope: observed, failed: unsigned } = await signIn();
     if (unsigned) return { failed: unsigned };
-    if (scope && auth?.scope !== scope) return { failed: { status: 409, error: "provider_scope_changed" } };
+    if (scope && observed !== scope) return { failed: { status: 409, error: "provider_scope_changed" } };
     const response = await request(path, { credentials: "include", cache: "no-store", headers });
     if (response.status === 429 || response.status >= 500) return { failed: retryLater(response) };
     if (!response.ok) return { failed: { status: response.status, error: `chatgpt_http_${response.status}` } };
-    return { response };
+    return { response, observed };
   }
 
   async function fetchConversation(id, scope) {
     const current = id ? { id, temporary: false } : await currentConversation();
     if (!current.id) return { status: 404, error: "no_conversation_on_page" };
-    const { response, failed } = await api(`/backend-api/conversation/${encodeURIComponent(current.id)}`, scope);
+    const { response, failed, observed } = await api(`/backend-api/conversation/${encodeURIComponent(current.id)}`, scope);
     if (failed) return failed;
     return {
       status: 200,
-      info: { id: current.id, temporary: current.temporary, url: current.temporary ? location.href : pageUrl(current.id) },
+      info: { id: current.id, scope: observed, temporary: current.temporary, url: current.temporary ? location.href : pageUrl(current.id) },
       body: response,
     };
   }
@@ -111,7 +134,7 @@
       offset: String(offset), limit: String(PAGE_SIZE), order: "updated",
       is_archived: String(flags.archived), is_starred: String(flags.starred),
     });
-    const { response, failed } = await api(`/backend-api/conversations?${query}`);
+    const { response, failed, observed } = await api(`/backend-api/conversations?${query}`);
     if (failed) return failed;
     const page = await response.json();
     if (!Array.isArray(page?.items) || page.items.some((item) => typeof item?.id !== "string" || !item.id)) return { status: 422, error: "chatgpt_bad_conversation_list" };
@@ -131,7 +154,7 @@
     return {
       status: 200,
       // Each partition is listed newest change first.
-      info: { conversations, next_partition: following, next: partitionDone ? following : `${partition}:${next}`, done, newest_first: true, offset_listing: true, scope: auth?.scope },
+      info: { conversations, next_partition: following, next: partitionDone ? following : `${partition}:${next}`, done, newest_first: true, offset_listing: true, scope: observed },
     };
   }
 
@@ -153,8 +176,9 @@
     } else {
       return { status: 404, error: "no_download_for_file" };
     }
-    const { response, failed } = await api(path, scope);
+    const { response, failed, observed } = await api(path, scope);
     if (failed) return failed;
+    if ((scope ?? null) !== observed) return { status: 409, error: "provider_scope_changed" };
     const link = await response.json().catch(() => null);
     const href = link?.download_url || link?.url;
     if (typeof href !== "string") return { status: 404, error: "no_download_for_file" };
@@ -168,7 +192,7 @@
     if (!bytes.ok) return { status: bytes.status, error: `download_http_${bytes.status}` };
     return {
       status: 200,
-      info: { name: link.file_name || file.name || null, media_type: bytes.headers.get("content-type") },
+      info: { scope: observed, name: link.file_name || file.name || null, media_type: bytes.headers.get("content-type") },
       body: bytes,
     };
   }
@@ -242,7 +266,7 @@
   }
 
   globalThis.polylogueProvider = {
-    name: "chatgpt", conversationId, temporary, currentConversation, fetchConversation, list, fetchFile, generating,
+    name: "chatgpt", conversationId, temporary, currentConversation, fetchConversation, list, fetchFile, checkScope, actionScope, generating,
     shownMessages, messageAt, messageChanged, messageAttributes: MESSAGE_ATTRIBUTES, chipPlace,
   };
 })();

@@ -56,6 +56,9 @@ fn column_expression(table: &str, column: &str) -> Option<String> {
     match (table, column) {
         // Commit counters follow how the writes were divided into transactions.
         (_, "commit_number" | "summary_commit_number" | "live_commit_number") => None,
+        // A checkpoint token identifies an admission in this index generation.
+        // Compare the checkpoint and every field it protects, not its local ticket.
+        ("parse_state", "incarnation") => None,
         // Row IDs are assigned in write order; rows naming one are compared
         // by what it names.
         (_, "pk") => None,
@@ -63,10 +66,7 @@ fn column_expression(table: &str, column: &str) -> Option<String> {
         // hash, length and bytes are compared.
         ("text", "id" | "group_id" | "start") => None,
         // Where a piece lies in its group; the bytes there are compared.
-        (
-            "block" | "event" | "event_other_parse" | "message" | "message_other_parse",
-            "content_group" | "content_start",
-        ) => None,
+        ("block" | "event_parse" | "message_parse", "content_group" | "content_start") => None,
         // The state holds the run's inputs.db commits and observation IDs, and
         // a shape's first and last positions count the parts its chain was
         // parsed in; each shape's kind, path, counts and types are compared.
@@ -83,18 +83,24 @@ fn column_expression(table: &str, column: &str) -> Option<String> {
         ("import_member", "observation") => None,
         // The transcript lines' state counts how often lines were added and
         // rewritten; its totals are compared as `transcript totals`.
-        ("summary_state", "state") => {
-            Some("(CASE WHEN t.name = 'transcript_lines' THEN NULL ELSE t.state END)".to_owned())
-        }
+        ("transcript_state", "state") => None,
         // How often and when a session was marked follows the transactions.
         ("summary_pending", "marked" | "waiting_since") => None,
+        ("message" | "message_route", "statement_pk") => named(
+            "(SELECT json_array(i.id,p.chain,p.message_id,p.session_id)
+               FROM message_parse p JOIN input_key i ON i.pk=p.input_pk WHERE p.pk=t.{c})",
+        ),
+        ("event", "statement_pk") => named(
+            "(SELECT json_array(i.id,p.chain,p.event_id)
+               FROM event_parse p JOIN input_key i ON i.pk=p.input_pk WHERE p.pk=t.{c})",
+        ),
         (_, "input_pk") => named("(SELECT id FROM input_key WHERE pk = t.{c})"),
         (_, "session_pk") => named("(SELECT id FROM session WHERE pk = t.{c})"),
         (_, "message_pk") => named("(SELECT id FROM message WHERE pk = t.{c})"),
         (_, "event_pk") => named("(SELECT id FROM event WHERE pk = t.{c})"),
         (_, "document_pk") => named("(SELECT id FROM document WHERE pk = t.{c})"),
         (_, "text_id") => named("(SELECT hex(hash) FROM text WHERE id = t.{c})"),
-        ("message" | "message_other_parse" | "document_parse", "text_keys") => named(
+        ("message_parse" | "document_parse", "text_keys") => named(
             "(SELECT json_group_object(k.key, hex(x.hash) ORDER BY CAST(k.key AS INTEGER))
               FROM json_each(t.{c}) k LEFT JOIN text x ON x.id=k.value)",
         ),
@@ -113,11 +119,11 @@ fn column_expression(table: &str, column: &str) -> Option<String> {
 /// over the table aliased `t`.
 fn content_expression(table: &str) -> Option<&'static str> {
     match table {
-        "block" | "event" | "event_other_parse" => Some(
+        "block" | "event_parse" => Some(
             "(SELECT pl_content(pl_group_body(body, at, length), t.content_start, t.content_length + coalesce(t.data_length, 0))
               FROM content_group WHERE id = t.content_group)",
         ),
-        "message" | "message_other_parse" => Some(
+        "message_parse" => Some(
             "(SELECT pl_content(pl_group_body(body, at, length), t.content_start, t.content_length)
               FROM content_group WHERE id = t.content_group)",
         ),
@@ -143,9 +149,6 @@ fn table_query(conn: &Connection, table: &str) -> Result<String> {
         })
         .collect();
     let rows = match table {
-        // A value a session no longer has keeps a row with count 0 so Tab
-        // completion sees the removal; whether it ever showed follows arrival.
-        "session_field_count" => " WHERE t.count > 0",
         // Shapes an earlier parse of the chain counted, which one build of the
         // final parses does not have.
         "field_shape_parse" => " WHERE t.active = 1",
@@ -220,7 +223,7 @@ impl Opened {
     fn transcript_totals(&self, mut each: impl FnMut(&str)) -> Result<()> {
         let mut statement = self.conn.prepare(
             "SELECT (SELECT id FROM session WHERE pk = t.session_pk), t.state
-             FROM summary_state t WHERE t.name = 'transcript_lines' AND t.state IS NOT NULL",
+             FROM transcript_state t",
         )?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {

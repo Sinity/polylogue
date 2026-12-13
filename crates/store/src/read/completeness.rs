@@ -355,7 +355,7 @@ impl CensusMeasurement {
             }
         };
         let scope_wake: Arc<scope::ResetWake> = Arc::new(wake(Arc::clone(self)));
-        reader.pool.archive.read_scope.on_reset(&scope_wake);
+        reader.pool.archive.state.scope.on_reset(&scope_wake);
         let _stop = reader.pool.archive.stop().on_cancel(wake(Arc::clone(self)));
         let thread_stop = crate::cancellation::thread_stop();
         let _thread_stop = thread_stop

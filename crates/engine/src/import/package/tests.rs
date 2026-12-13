@@ -21,7 +21,7 @@ struct Staged {
 }
 
 /// Walks `path` and collects every member.
-fn stage(path: &Path, archive: &Archive, origin: Option<&str>) -> std::io::Result<Staged> {
+fn stage(path: &Path, archive: &HomePaths, origin: Option<&str>) -> std::io::Result<Staged> {
     let mut members = Vec::new();
     let refused = walk(path, archive, origin, &mut |walked| {
         if let Walked::Member(member) = walked {
@@ -33,7 +33,7 @@ fn stage(path: &Path, archive: &Archive, origin: Option<&str>) -> std::io::Resul
 }
 
 /// The members `stage` finds, refusing the whole import on any refusal.
-fn staged(path: &Path, archive: &Archive, origin: Option<&str>) -> std::io::Result<Vec<Member>> {
+fn staged(path: &Path, archive: &HomePaths, origin: Option<&str>) -> std::io::Result<Vec<Member>> {
     let staged = stage(path, archive, origin)?;
     if let Some((file, reason)) = staged.refused.first() {
         return Err(std::io::Error::other(format!(
@@ -63,6 +63,83 @@ fn path_bytes(member: &Member) -> Option<Vec<u8>> {
 }
 
 #[test]
+fn declared_bodies_remain_opaque_even_when_they_are_containers() {
+    use polylogue_model::BlobHash;
+    use polylogue_model::bundle::{
+        BlobRecord, Counts, FileDescriptor, InventoryRecord, MemberKind, Record,
+    };
+    use serde_json::json;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let archive = HomePaths::of(&scratch.path().join("encoded"));
+    let root = scratch.path().join("bundle");
+    std::fs::create_dir_all(root.join("blobs")).unwrap();
+    let upload = scratch.path().join("upload.zip");
+    zip(&upload, &[("conversations.json", CHAT.as_bytes())]);
+    let body = std::fs::read(upload).unwrap();
+    let hash = BlobHash::of(&body);
+    let file = FileDescriptor {
+        path: format!("blobs/{hash}"),
+        hash,
+        size: body.len() as u64,
+    };
+    std::fs::write(root.join(&file.path), &body).unwrap();
+    let record = Record::Blob(BlobRecord {
+        reference: format!("blob:{hash}"),
+        file: file.clone(),
+    });
+    let deliver = |kind: Option<MemberKind>| {
+        let inventory = kind.map(|kind| {
+            let bytes = serde_json::to_vec(&InventoryRecord {
+                kind,
+                reference: None,
+                file: file.clone(),
+            })
+            .unwrap();
+            std::fs::write(root.join("inventory.jsonl"), &bytes).unwrap();
+            FileDescriptor {
+                path: "inventory.jsonl".into(),
+                hash: BlobHash::of(&bytes),
+                size: bytes.len() as u64,
+            }
+        });
+        let manifest = json!({"record":"manifest","data":{
+            "format":"polylogue-bundle","version":polylogue_model::bundle::VERSION,
+            "selection":{"kind":"query","query":"0".repeat(64)},"selector":"synthetic",
+            "ran_at":"2026-01-01T00:00:00Z",
+            "read_position":{"index_instance":"synthetic","index":1,"inputs":1,"authored":0,"queries":0},
+            "counts":Counts { blobs: 1, ..Counts::default() },
+            "flags":{"format":"jsonl","with_blobs":true,"read":{"view":"transcript"}},
+            "enabled_alternates":[],"author":"operator","inventory":inventory
+        }});
+        let primary = format!("{manifest}\n{}\n", serde_json::to_string(&record).unwrap());
+        std::fs::write(root.join("records.jsonl"), primary).unwrap();
+        staged(&root, &archive, None)
+    };
+    for kind in [None, Some(MemberKind::Blob)] {
+        let members = deliver(kind).unwrap();
+        assert_eq!(members.len(), if kind.is_some() { 3 } else { 2 });
+        let kept = members
+            .iter()
+            .find(|m| m.path == root.join(&file.path))
+            .unwrap();
+        assert_eq!(kept.origin.unwrap().name, KEPT);
+        let mut received = Vec::new();
+        kept.bytes
+            .reader()
+            .unwrap()
+            .read_to_end(&mut received)
+            .unwrap();
+        assert_eq!(received, body);
+    }
+    let error = deliver(Some(MemberKind::Rendered)).err().unwrap();
+    assert!(error.to_string().contains("non-blob member"), "{error}");
+    std::fs::write(root.join(&file.path), b"different bytes").unwrap();
+    let error = deliver(Some(MemberKind::Blob)).err().unwrap();
+    assert!(error.to_string().contains("hash or size"), "{error}");
+}
+
+#[test]
 fn import_every_structure_keeps_package_assets_and_refuses_unknown() {
     let scratch = tempfile::tempdir().unwrap();
     let source = scratch.path().join("export.zip");
@@ -74,7 +151,12 @@ fn import_every_structure_keeps_package_assets_and_refuses_unknown() {
             ("asset.dat", b"asset"),
         ],
     );
-    let members = staged(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
+    let members = staged(
+        &source,
+        &HomePaths::of(&scratch.path().join("encoded")),
+        None,
+    )
+    .unwrap();
     let names: Vec<_> = members.iter().map(|m| m.origin.map(|o| o.name)).collect();
     assert_eq!(
         names,
@@ -85,7 +167,7 @@ fn import_every_structure_keeps_package_assets_and_refuses_unknown() {
     assert!(
         staged(
             &unknown,
-            &Archive::at(&scratch.path().join("encoded")),
+            &HomePaths::of(&scratch.path().join("encoded")),
             None
         )
         .unwrap()[0]
@@ -95,7 +177,7 @@ fn import_every_structure_keeps_package_assets_and_refuses_unknown() {
     assert_eq!(
         staged(
             &unknown,
-            &Archive::at(&scratch.path().join("encoded")),
+            &HomePaths::of(&scratch.path().join("encoded")),
             Some("claude-code")
         )
         .unwrap()[0]
@@ -174,7 +256,12 @@ fn nested_tar_and_compressed_tar_keep_originals_and_decoded_members() {
             ("account/conversations.json", CHAT.as_bytes()),
         ],
     );
-    let members = staged(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
+    let members = staged(
+        &source,
+        &HomePaths::of(&scratch.path().join("encoded")),
+        None,
+    )
+    .unwrap();
     // Only files are members; the zip and the tar inside it are records.
     assert_eq!(members.len(), 2);
     let nested = members
@@ -219,7 +306,12 @@ fn zip_members_are_staged_newest_first_with_attachments_last() {
         zip.write_all(body).unwrap();
     }
     zip.finish().unwrap();
-    let members = staged(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
+    let members = staged(
+        &source,
+        &HomePaths::of(&scratch.path().join("encoded")),
+        None,
+    )
+    .unwrap();
     let order: Vec<_> = members
         .iter()
         .map(|member| {
@@ -263,7 +355,12 @@ fn a_corrupt_file_of_a_directory_is_refused_alone() {
     std::fs::create_dir(&source).unwrap();
     std::fs::write(source.join("conversations.json"), CHAT).unwrap();
     std::fs::write(source.join("broken.zip"), b"not a zip archive").unwrap();
-    let staged = stage(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
+    let staged = stage(
+        &source,
+        &HomePaths::of(&scratch.path().join("encoded")),
+        None,
+    )
+    .unwrap();
     assert_eq!(staged.members.len(), 1);
     assert!(staged.members[0].path.ends_with("conversations.json"));
     assert_eq!(staged.refused.len(), 1);
@@ -276,36 +373,71 @@ fn a_container_inside_its_own_bytes_is_refused() {
     let scratch = tempfile::tempdir().unwrap();
     let source = scratch.path().join("export.zip");
     zip(&source, &[("conversations.json", CHAT.as_bytes())]);
-    let archive = Archive::at(&scratch.path().join("encoded"));
+    let archive = HomePaths::of(&scratch.path().join("encoded"));
     let hash = polylogue_model::BlobHash::of(&std::fs::read(&source).unwrap());
     let pending = prepare_source(source, &archive).unwrap();
     // As if this container had been reached through a chain of containers
     // that starts with these same bytes.
     let mut seen = Expansion {
         ancestors: vec![hash],
-        ..Expansion::default()
     };
     let error = expand(pending, &archive, None, &mut seen, &mut |_| Ok(())).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
 }
 
 #[test]
-fn a_repeated_container_is_expanded_once() {
+fn identical_nested_containers_keep_each_receiving_path() {
     let scratch = tempfile::tempdir().unwrap();
     let inner = scratch.path().join("inner.zip");
     zip(&inner, &[("conversations.json", CHAT.as_bytes())]);
     let inner = std::fs::read(&inner).unwrap();
     let source = scratch.path().join("outer.zip");
     zip(&source, &[("a/inner.zip", &inner), ("b/inner.zip", &inner)]);
-    let members = staged(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
-    assert_eq!(members.len(), 1);
-    assert!(members.iter().all(|member| member.origin.is_some()));
+    let members = staged(
+        &source,
+        &HomePaths::of(&scratch.path().join("encoded")),
+        None,
+    )
+    .unwrap();
+    let paths: Vec<_> = members
+        .iter()
+        .map(|member| {
+            assert!(member.origin.is_some());
+            let inner = member.in_container.as_ref().unwrap();
+            assert_eq!(inner.position, 0);
+            let outer = inner.within.as_ref().unwrap();
+            (outer.position, outer.path_bytes.as_slice())
+        })
+        .collect();
+    assert_eq!(paths, [(0, b"a/inner.zip".as_slice()), (1, b"b/inner.zip")]);
+}
+
+#[test]
+fn replacing_a_container_after_its_receiving_hash_refuses_the_walk() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("export.zip");
+    let replacement = scratch.path().join("replacement.zip");
+    zip(&source, &[("conversations.json", CHAT.as_bytes())]);
+    zip(&replacement, &[("conversations.json", b"[]")]);
+    let archive = HomePaths::of(&scratch.path().join("encoded"));
+    let error = walk(&source, &archive, None, &mut |walked| {
+        match walked {
+            Walked::Top(_) => std::fs::rename(&replacement, &source)?,
+            Walked::Member(_) => panic!("a different container supplied a member"),
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(matches!(
+        error.get_ref().and_then(|error| error.downcast_ref()),
+        Some(polylogue_store::StoreError::SourceChanged(_))
+    ));
 }
 
 #[test]
 fn fits_in_staging_refuses_only_sizes_beyond_free_space() {
     let scratch = tempfile::tempdir().unwrap();
-    let archive = Archive::at(&scratch.path().join("encoded"));
+    let archive = HomePaths::of(&scratch.path().join("encoded"));
     assert!(fits_in_staging(&archive, 1).is_ok());
     assert_eq!(
         fits_in_staging(&archive, u64::MAX).unwrap_err().kind(),
@@ -324,7 +456,7 @@ fn fragmented_container_signatures_keep_the_exact_staged_bytes() {
     }
 
     let scratch = tempfile::tempdir().unwrap();
-    let archive = Archive::at(&scratch.path().join("encoded"));
+    let archive = HomePaths::of(&scratch.path().join("encoded"));
     for (name, bytes, kind) in [
         ("empty", b"".as_slice(), None),
         ("one", b"P", None),
@@ -336,7 +468,9 @@ fn fragmented_container_signatures_keep_the_exact_staged_bytes() {
         ("plain.tar", b"plain", Some("tar")),
     ] {
         let pending = PendingMember::prepare(name.into(), &archive, OneByte(bytes), None).unwrap();
-        let staged = pending.bytes.as_ref().unwrap();
+        let Received::Prepared(staged) = &pending.body else {
+            panic!("expected prepared bytes")
+        };
         assert_eq!(staged.hash(), polylogue_model::BlobHash::of(bytes));
         let mut decoded = Vec::new();
         staged.reader().unwrap().read_to_end(&mut decoded).unwrap();
@@ -353,7 +487,7 @@ fn fragmented_container_signatures_keep_the_exact_staged_bytes() {
     )
     .unwrap();
     assert_eq!(source.0, b"\x04");
-    assert_eq!(pending.bytes.as_ref().unwrap().len(), 3);
+    assert_eq!(pending.identity().1, 3);
     assert_eq!(
         pending.format.err().unwrap().kind(),
         std::io::ErrorKind::InvalidData
@@ -375,7 +509,7 @@ fn a_zip_member_larger_than_its_declared_size_is_refused() {
     bytes[central + 24..central + 28].copy_from_slice(&2u32.to_le_bytes());
     std::fs::write(&source, bytes).unwrap();
 
-    let archive = Archive::at(&scratch.path().join("encoded"));
+    let archive = HomePaths::of(&scratch.path().join("encoded"));
     let Err(error) = staged(&source, &archive, None) else {
         panic!("member larger than its declaration was accepted");
     };
@@ -400,7 +534,14 @@ fn a_corrupt_member_refuses_the_whole_container() {
             ("broken.tar.zst", b"not a compressed tar"),
         ],
     );
-    assert!(staged(&source, &Archive::at(&scratch.path().join("encoded")), None).is_err());
+    assert!(
+        staged(
+            &source,
+            &HomePaths::of(&scratch.path().join("encoded")),
+            None
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -415,7 +556,12 @@ fn takeout_routes_only_declared_products() {
             ("Takeout/Mail/export/conversations.json", CHAT.as_bytes()),
         ],
     );
-    let members = staged(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
+    let members = staged(
+        &source,
+        &HomePaths::of(&scratch.path().join("encoded")),
+        None,
+    )
+    .unwrap();
     assert_eq!(members.len(), 3);
     assert_eq!(
         origin_of(&members, "NotebookLM/data.bin"),
@@ -447,7 +593,12 @@ fn structure_checks_field_types_and_reads_past_long_values() {
     )
     .unwrap();
     assert!(
-        staged(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap()[0]
+        staged(
+            &source,
+            &HomePaths::of(&scratch.path().join("encoded")),
+            None
+        )
+        .unwrap()[0]
             .origin
             .is_none()
     );
@@ -460,7 +611,12 @@ fn structure_checks_field_types_and_reads_past_long_values() {
     )
     .unwrap();
     assert_eq!(
-        staged(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap()[0]
+        staged(
+            &source,
+            &HomePaths::of(&scratch.path().join("encoded")),
+            None
+        )
+        .unwrap()[0]
             .origin
             .unwrap()
             .name,
@@ -468,7 +624,12 @@ fn structure_checks_field_types_and_reads_past_long_values() {
     );
     std::fs::write(&source, br#"{"uuid":"one","chat_messages":[]}"#).unwrap();
     assert_eq!(
-        staged(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap()[0]
+        staged(
+            &source,
+            &HomePaths::of(&scratch.path().join("encoded")),
+            None
+        )
+        .unwrap()[0]
             .origin
             .unwrap()
             .name,
@@ -494,7 +655,12 @@ fn sibling_packages_route_only_their_declared_origin() {
             ),
         ],
     );
-    let members = staged(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
+    let members = staged(
+        &source,
+        &HomePaths::of(&scratch.path().join("encoded")),
+        None,
+    )
+    .unwrap();
     assert_eq!(
         origin_of(&members, "chatgpt/conversations.json"),
         Some("chatgpt")
@@ -523,23 +689,42 @@ fn aider_files_are_recognized_alone_or_paired_and_codex_cloud_keeps_its_namespac
             b"# aider chat started at 2026-01-01 10:00:00\n",
         )],
     );
-    let alone = staged(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
+    let alone = staged(
+        &source,
+        &HomePaths::of(&scratch.path().join("encoded")),
+        None,
+    )
+    .unwrap();
     assert_eq!(origin_of(&alone, ".aider.chat.history.md"), Some("aider"));
     zip(&source, &[(".aider.chat.history.md", b"# my own notes\n")]);
     assert!(
-        staged(&source, &Archive::at(&scratch.path().join("encoded")), None)
-            .unwrap()
-            .iter()
-            .all(|member| member.origin.is_none())
+        staged(
+            &source,
+            &HomePaths::of(&scratch.path().join("encoded")),
+            None
+        )
+        .unwrap()
+        .iter()
+        .all(|member| member.origin.is_none())
     );
     zip(&source,&[(".aider.llm.history",b"TO LLM 2026-01-01T10:00:00\n-------\nUSER hello\nLLM RESPONSE 2026-01-01T10:00:01\nASSISTANT hi\n"),(".aider.chat.history.md",b"# aider chat started at 2026-01-01 10:00:00\n")]);
-    let members = staged(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
+    let members = staged(
+        &source,
+        &HomePaths::of(&scratch.path().join("encoded")),
+        None,
+    )
+    .unwrap();
     assert_eq!(origin_of(&members, ".aider.llm.history"), Some("aider"));
     assert_eq!(origin_of(&members, ".aider.chat.history.md"), Some("aider"));
     let cloud = scratch.path().join("codex.json");
     std::fs::write(&cloud,br#"[{"id":"task_e_one","turns":[{"id":"task_e_one~usertrn_e_one","role":"user","input_items":[]}]}]"#).unwrap();
     assert_eq!(
-        staged(&cloud, &Archive::at(&scratch.path().join("encoded")), None).unwrap()[0]
+        staged(
+            &cloud,
+            &HomePaths::of(&scratch.path().join("encoded")),
+            None
+        )
+        .unwrap()[0]
             .origin
             .unwrap()
             .name,
@@ -572,7 +757,12 @@ fn non_utf8_container_names_keep_distinct_original_bytes() {
     }
     tar.finish().unwrap();
     drop(tar);
-    let members = staged(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
+    let members = staged(
+        &source,
+        &HomePaths::of(&scratch.path().join("encoded")),
+        None,
+    )
+    .unwrap();
     assert_eq!(path_bytes(&members[1]), Some(vec![b'a', 0xff]));
     assert_eq!(path_bytes(&members[2]), Some(vec![b'a', 0xfe]));
     assert_ne!(members[1].path, members[2].path);
@@ -594,7 +784,7 @@ fn member_names_are_never_filesystem_paths() {
             ("/absolute/conversations.json", CHAT.as_bytes()),
         ],
     );
-    let members = staged(&source, &Archive::at(&scratch), None).unwrap();
+    let members = staged(&source, &HomePaths::of(&scratch), None).unwrap();
     let mut names: Vec<_> = members.iter().filter_map(path_bytes).collect();
     names.sort();
     assert_eq!(
@@ -620,7 +810,7 @@ fn member_names_are_never_filesystem_paths() {
     }
     tar.finish().unwrap();
     drop(tar);
-    let members = staged(&source, &Archive::at(&scratch), None).unwrap();
+    let members = staged(&source, &HomePaths::of(&scratch), None).unwrap();
     assert_eq!(members.len(), 2);
     assert_eq!(
         path_bytes(&members[0]),
@@ -639,7 +829,7 @@ fn member_names_are_never_filesystem_paths() {
 fn package_preflight_releases_refused_members() {
     use std::io::Read;
     let root = tempfile::tempdir().unwrap();
-    let archive = Archive::at(&root.path().join("archive"));
+    let archive = HomePaths::of(&root.path().join("archive"));
     let source = root.path().join("export.zip");
     let asset = vec![b'q'; 4 * 1024 * 1024];
     zip(
@@ -675,16 +865,9 @@ fn package_preflight_releases_refused_members() {
     assert_eq!(staged_files(), 0);
 }
 
-/// A ZIP export's members are stored as they are read: its conversation is
-/// readable while its attachments are still being read, and scratch never
-/// holds the whole archive. The attachments are incompressible, so scratch
-/// holds about their own size; at most one group of them is held at once.
-#[test]
-fn a_zip_export_is_readable_member_by_member_with_bounded_scratch() {
-    use polylogue_store::fault::{self, Action};
-    const ATTACHMENTS: u64 = 160;
-    const SIZE: usize = 1 << 20;
-    let home = polylogue_testkit::ClaudeHome::new();
+const ATTACHMENT_SIZE: usize = 1 << 20;
+
+fn zip_export(home: &polylogue_testkit::ClaudeHome, attachments: u64) -> PathBuf {
     let source = home.dir.path().join("export.zip");
     let conversation = serde_json::json!([{
         "id": "streamed", "conversation_id": "streamed", "title": "Streamed",
@@ -704,11 +887,11 @@ fn a_zip_export_is_readable_member_by_member_with_bounded_scratch() {
         .unwrap();
     // A small generator of incompressible bytes, different for each member.
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
-    for index in 0..ATTACHMENTS {
+    for index in 0..attachments {
         writer
             .start_file(format!("file-Synthetic{index}.bin"), stored)
             .unwrap();
-        let mut body = vec![0u8; SIZE];
+        let mut body = vec![0u8; ATTACHMENT_SIZE];
         for chunk in body.chunks_mut(8) {
             state ^= state << 13;
             state ^= state >> 7;
@@ -718,27 +901,45 @@ fn a_zip_export_is_readable_member_by_member_with_bounded_scratch() {
         writer.write_all(&body).unwrap();
     }
     writer.finish().unwrap();
+    source
+}
+
+fn wait_for_conversation(home: &polylogue_testkit::ClaudeHome) {
+    assert!(
+        polylogue_store::fault::wait_held_within(Duration::from_secs(30)),
+        "the reader never reached the held attachment"
+    );
+    let until = Instant::now() + Duration::from_secs(15);
+    while home.count("SELECT count(*) AS n FROM session WHERE id = 'chatgpt:streamed'") != 1 {
+        assert!(
+            Instant::now() < until,
+            "first group not visible while reading later attachments"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A ZIP export's members are stored as they are read: its conversation is
+/// readable while its attachments are still being read, and scratch never
+/// holds the whole archive. The attachments are incompressible, so scratch
+/// holds about their own size; at most one group of them is held at once.
+#[test]
+fn a_zip_export_is_readable_member_by_member_with_bounded_scratch() {
+    use polylogue_store::fault::{self, Action};
+    const ATTACHMENTS: u64 = 160;
+    let home = polylogue_testkit::ClaudeHome::new();
+    let source = zip_export(&home, ATTACHMENTS);
     let (mut engine, _lock) = crate::import::tests::engine(&home, 1024);
     fault::clear();
     // Held at the hundredth attachment of the second pass.
     fault::arm("import.member", "", Action::Hold, 99, 1);
     let report = std::thread::scope(|scope| {
         let importing = scope.spawn(|| engine.import(std::slice::from_ref(&source)));
-        assert!(
-            fault::wait_held_within(std::time::Duration::from_secs(60)),
-            "the import never reached its hundredth attachment"
-        );
-        // The conversation is parsed and committed beside the capture, not
-        // in step with it: it becomes readable while the import is held at
-        // the hundredth attachment, and a parse that waited for the
-        // attachments to end would never let this wait finish (the test
-        // runner's timeout ends it).
-        while home.count("SELECT count(*) AS n FROM session WHERE id = 'chatgpt:streamed'") != 1 {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        let resume = polylogue_store::fault::ReleaseOnDrop;
+        wait_for_conversation(&home);
         let attachments =
             home.count("SELECT count(*) AS n FROM inputs.input WHERE origin = 'export-file'");
-        fault::release();
+        drop(resume);
         let report = importing.join().unwrap().unwrap();
         assert!(
             attachments > 0 && (attachments as u64) < ATTACHMENTS,
@@ -749,12 +950,91 @@ fn a_zip_export_is_readable_member_by_member_with_bounded_scratch() {
     fault::clear();
     assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
     assert_eq!(report.imported.len() as u64, ATTACHMENTS + 1);
-    let whole = ATTACHMENTS * SIZE as u64;
+    let whole = ATTACHMENTS * ATTACHMENT_SIZE as u64;
     assert!(
         report.scratch_peak < whole / 2,
         "scratch held {} of {whole} bytes at once",
         report.scratch_peak
     );
+}
+
+/// A request holds neither the scheduler nor the serving writer while it
+/// reads a file. Cancelling after a group preserves its exact admission, so
+/// retrying the package only needs to store the rest.
+#[test]
+fn a_held_import_allows_live_capture_and_retry_after_a_committed_group() {
+    use polylogue_store::fault::{self, Action};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct StopLoop(crossbeam_channel::Sender<LoopMsg>);
+    impl Drop for StopLoop {
+        fn drop(&mut self) {
+            let _ = self.0.send(LoopMsg::Stop);
+        }
+    }
+    let home = polylogue_testkit::ClaudeHome::new();
+    let source = zip_export(&home, 70);
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 1024);
+    let importer = engine.file_import();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let cancelled = AtomicBool::new(false);
+    let submit = || {
+        importer.submit(
+            std::slice::from_ref(&source),
+            &ImportOptions::default(),
+            &tx,
+            || {
+                if cancelled.load(Ordering::Acquire) {
+                    Err(polylogue_store::StoreError::Stopped)
+                } else {
+                    Ok(())
+                }
+            },
+        )
+    };
+    fault::clear();
+    fault::arm("import.member", "", Action::Hold, 67, 1);
+    std::thread::scope(|scope| {
+        let serving = scope.spawn(|| {
+            let status = Arc::new(SharedLoopStatus::default());
+            engine.run(tx.clone(), rx, &status, Lifetime::UntilStopped, || {})
+        });
+        let stop = StopLoop(tx.clone());
+        let importing = scope.spawn(submit);
+        let resume = polylogue_store::fault::ReleaseOnDrop;
+        wait_for_conversation(&home);
+        std::fs::write(
+            home.file("live.jsonl"),
+            polylogue_testkit::claude_user("f", "live", "reading in parallel"),
+        )
+        .unwrap();
+        let until = Instant::now() + Duration::from_secs(15);
+        while home.texts("live") != ["reading in parallel"] {
+            assert!(
+                Instant::now() < until,
+                "live input stalled behind package preparation"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let revisions =
+            || home.count("SELECT count(*) AS n FROM inputs.revision WHERE kind='imported'");
+        let accepted = revisions();
+        assert!(accepted > 1 && accepted < 71, "{accepted} admitted so far");
+        cancelled.store(true, Ordering::Release);
+        drop(resume);
+        assert!(matches!(
+            importing.join().unwrap(),
+            Err(EngineError::Stopped)
+        ));
+        assert_eq!(revisions(), accepted, "a cancelled group was handed on");
+        cancelled.store(false, Ordering::Release);
+        let report = submit().unwrap().into_report();
+        assert_eq!(report.already_stored.len() as i64, accepted);
+        assert_eq!(report.imported.len() as i64, 71 - accepted);
+        assert_eq!(revisions(), 71);
+        drop(stop);
+        serving.join().unwrap().unwrap();
+    });
+    fault::clear();
 }
 
 /// A Takeout part whose Drive folder holds a damaged ZIP download (local
@@ -779,7 +1059,12 @@ fn a_damaged_zip_inside_a_container_is_kept_as_its_bytes() {
             ("account/conversations.json", CHAT.as_bytes()),
         ],
     );
-    let members = staged(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
+    let members = staged(
+        &source,
+        &HomePaths::of(&scratch.path().join("encoded")),
+        None,
+    )
+    .unwrap();
     assert_eq!(
         members.len(),
         2,
@@ -822,6 +1107,25 @@ fn a_damaged_zip_inside_a_container_is_kept_as_its_bytes() {
             .any(|error| error.to_string().contains("kept as a file, not expanded")),
         "{report:?}"
     );
+    // A refusal belongs to the retained import, not to a synthetic parse.
+    // It remains visible without a parser, with its actual name and reason.
+    let accepted = said.accepted.as_ref().unwrap();
+    let read = engine.reads.reader().unwrap();
+    let stored = read.imported_input(&accepted.input).unwrap().unwrap();
+    assert_eq!(stored.origin, KEPT);
+    assert_eq!(stored.not_expanded, said.reason);
+    assert!(matches!(
+        stored.chain.state,
+        polylogue_model::chain::ChainState::Unparsed
+    ));
+    let failures = read.failed_chains(10).unwrap();
+    let [failure] = failures.as_slice() else {
+        panic!("{failures:?}")
+    };
+    assert_eq!(failure.input, accepted.input);
+    assert_eq!(Some(&failure.detail), said.reason.as_ref());
+    assert_eq!(failure.path.as_ref(), Some(&said.path));
+    drop(read);
     // Status counts it with the inputs refused, with the reader's reason.
     let status = engine
         .reads
@@ -982,7 +1286,7 @@ fn ai_studio_folder_keeps_extensionless_zip_upload_with_its_original_locator() {
         panic!("expected one original upload membership");
     };
     let input = row["input"].as_str().unwrap();
-    let blobs = Archive::at(&home.root).blobs().unwrap();
+    let blobs = HomePaths::of(&home.root).blobs();
     assert_eq!(
         home.read(|reader| reader.stored_range(input, 1, 0, upload.len() as u64, &blobs)),
         upload

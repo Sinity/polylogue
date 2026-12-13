@@ -111,7 +111,12 @@ impl Operation for ImportStatus {
         let contracts = polylogue_engine::parser_contracts();
         let mut inputs = Vec::with_capacity(input_names.len());
         for (input, name) in arguments.inputs.into_iter().zip(input_names) {
-            let stored = if let Some((origin, chain)) = reader.imported_input(&name)? {
+            let stored = if let Some(input) = reader.imported_input(&name)? {
+                let polylogue_store::ImportedInput {
+                    origin,
+                    not_expanded,
+                    chain,
+                } = input;
                 let parser_version = contracts.iter().find_map(|contract| match contract {
                     ParserContract::Expected {
                         origin: expected,
@@ -122,6 +127,7 @@ impl Operation for ImportStatus {
                 let state = status(
                     &chain.state,
                     &ChainFacts {
+                        not_expanded,
                         stored: chain.stored,
                         parser: parser_version.clone(),
                         finished: true,
@@ -540,38 +546,41 @@ fn import_files(
         .collect::<Result<Vec<_>, _>>()?;
     let d = call.daemon;
     let invocation = call.invocation;
-    let (reply, wait) = sync_channel(1);
-    let Ok(tx) = d.loop_tx.lock() else {
+    let Ok(inbox) = d.loop_tx.lock().map(|tx| tx.clone()) else {
         return Ok(loop_stopped());
     };
-    if let Err(error) = invocation.check_parent_lifetime() {
-        return Ok(store_error(&error));
-    }
-    let sent = tx
-        .send(polylogue_engine::LoopMsg::Import {
-            paths,
-            format: arguments.origin,
-            dry_run: arguments.dry_run,
-            authorship: invocation.authorship.clone(),
-            parent: invocation.parent_lifetime(),
-            reply,
+    let importer = polylogue_engine::FileImport {
+        archive: d.archive.clone(),
+        machine: d.config.identity.machine.clone(),
+        host: d.config.identity.host.clone(),
+        clock: d.clock.clone(),
+        writer: d.writer().archive().clone(),
+    };
+    let options = polylogue_engine::ImportOptions {
+        origin: arguments.origin,
+        dry_run: arguments.dry_run,
+        authorship: Some(invocation.authorship.clone()),
+    };
+    // Preparation holds no serving reader or engine lock. Give foreground
+    // requests priority at every group boundary, before submitting new work.
+    let admitted = call.waiting(|| -> Result<_, polylogue_engine::EngineError> {
+        invocation.check_parent_lifetime()?;
+        let _turn = d.requests.background()?;
+        importer.submit(&paths, &options, &inbox, || {
+            d.requests.idle()?;
+            invocation.check_parent_lifetime()
         })
-        .is_ok();
-    drop(tx);
-    if !sent {
-        return Ok(loop_stopped());
-    }
-    Ok(match wait.recv() {
-        Ok(Ok(report)) => super::import_answer(report, arguments.dry_run)
-            .map(|r| protocol::import::Answer::Files(Box::new(r))),
-        Ok(Err(polylogue_engine::ImportFailure::Parent(error))) => store_error(&error),
-        Ok(Err(polylogue_engine::ImportFailure::Import(polylogue_engine::EngineError::Store(
-            error,
-        )))) => store_error(&error),
-        Ok(Err(polylogue_engine::ImportFailure::Import(
-            polylogue_engine::EngineError::Stopped,
-        ))) => store_error(&polylogue_store::StoreError::Stopped),
-        Ok(Err(polylogue_engine::ImportFailure::Import(error))) => {
+    });
+    Ok(match admitted {
+        Ok(admission) => {
+            super::import_answer(observe_file_import(admission, call), arguments.dry_run)
+                .map(|r| protocol::import::Answer::Files(Box::new(r)))
+        }
+        Err(polylogue_engine::EngineError::Store(error)) => store_error(&error),
+        Err(polylogue_engine::EngineError::Stopped) => {
+            store_error(&polylogue_store::StoreError::Stopped)
+        }
+        Err(error) => {
             use polylogue_model::{Code, HasCause};
             let code = match &error {
                 polylogue_engine::EngineError::Io(io)
@@ -583,8 +592,35 @@ fn import_files(
             };
             super::error(code, error)
         }
-        Err(_) => loop_stopped(),
     })
+}
+
+/// Give the normal scheduler a short chance to make these exact inputs
+/// readable. Only the caller waits for the committed receipt.
+fn observe_file_import(
+    mut admission: polylogue_engine::AcceptedImport,
+    call: &Call<'_>,
+) -> polylogue_engine::ImportReport {
+    use polylogue_store::read::limit::ReadLimit;
+    use std::time::{Duration, Instant};
+
+    if admission.has_members() {
+        let until = super::wait::until(Duration::from_secs(2), Some(call.limit));
+        let limit = ReadLimit::at(until, call.limit.cancellation.child());
+        limit.scope(|| {
+            let commits = super::wait::Commits::every(call.daemon);
+            loop {
+                let ready = call
+                    .reader()
+                    .and_then(|reader| Ok(admission.observe_for_reply(&reader)?));
+                if !matches!(ready, Ok(false)) || Instant::now() >= until {
+                    break;
+                }
+                call.waiting(|| commits.next(Some(until), "waiting for imported inputs"));
+            }
+        });
+    }
+    admission.into_report()
 }
 
 /// Submit the complete Save as one authored write and one retry receipt.
@@ -763,22 +799,78 @@ pub(crate) fn prepare_context(
     call: &Call<'_>,
     ask: BriefRequest,
 ) -> Result<Answer<crate::brief::BriefReply>, Failure> {
+    use polylogue_store::read::limit::ReadLimit;
     let advisory = matches!(ask, BriefRequest::Advisory { .. });
-    match call.reader() {
-        Ok(reader) => drop(reader),
-        Err(failure) if failure.code() == "shutting_down" || !advisory => {
-            return Err(failure);
+    let reserve = matches!(
+        ask,
+        BriefRequest::SessionStart { .. } | BriefRequest::Compact { .. }
+    )
+    .then(ReadLimit::current)
+    .flatten()
+    .and_then(|limit| {
+        let deadline = limit.deadline()?;
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        Some(ReadLimit::at(
+            deadline
+                .checked_sub(super::answer_reserve(left))
+                .unwrap_or(deadline),
+            limit.cancellation.child(),
+        ))
+    });
+    // These forms have an explicit directory, and their internal queries
+    // never use `here`. In particular, advisory must make no Git probes.
+    let invocation = call.invocation.clone().with_working_directory(None);
+    let direct = Call {
+        invocation: &invocation,
+        ..*call
+    };
+    match selected_context(&direct, reserve.as_ref(), |_, _| Ok(ask)) {
+        Err(error)
+            if advisory
+                && matches!(
+                    error.code(),
+                    "cancelled" | "deadline_exceeded" | "scope_changed" | "busy" | "index_building"
+                ) =>
+        {
+            Ok(advisory_silence())
         }
-        Err(_) => return Ok(advisory_silence()),
+        result => result,
     }
-    let context_handle = call.context()?;
+}
+
+/// Capture accepted receipts before checkout, then keep this lane's pinned
+/// reader through selection, expansion and the delivery's supplying position.
+pub(crate) fn selected_context(
+    call: &Call<'_>,
+    reserve: Option<&polylogue_store::read::limit::ReadLimit>,
+    select: impl FnOnce(
+        &polylogue_store::Reader<'_>,
+        &std::sync::Arc<polylogue_reading::operation::Context>,
+    ) -> Result<BriefRequest, Failure>,
+) -> Result<Answer<crate::brief::BriefReply>, Failure> {
+    let pending = call.daemon.writer().archive().pending_deliveries();
+    let operation = call.context()?;
+    let read = || {
+        let reader = call.reader()?;
+        let ask = select(&reader, &operation)?;
+        Ok::<_, Failure>((reader, ask))
+    };
+    let (reader, ask) = match reserve {
+        Some(limit) => limit.scope(read),
+        None => read(),
+    }?;
     Ok(context(
         call.daemon,
         call.request_id.into(),
         &ask,
         call.invocation.authorship.via == Channel::Hook,
         call.budget,
-        &context_handle,
+        &operation,
+        super::ContextRead {
+            reader,
+            pending: &pending,
+            reserve,
+        },
     ))
 }
 
@@ -917,13 +1009,13 @@ impl Operation for SelectionNote {
 /// The table groups `dev recompute` refills: those with a recompute step
 /// (docs/architecture.md, the index's table groups). `base` and `parse` (which holds the session rows)
 /// are refilled by starting the index empty and by `dev reparse`.
-const RECOMPUTED: &[&str] = &["summary", "active_path", "live", "capture_facts", "search"];
+const RECOMPUTED: &[&str] = &["summary", "live", "capture_facts", "search"];
 
 /// `dev recompute GROUP`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RecomputeArguments {
-    /// The table group: summary, active_path, live, capture_facts or search
+    /// The table group: summary, live, capture_facts or search
     #[schemars(extend("argument_form" = "positional"))]
     pub group: String,
 }
@@ -1060,8 +1152,22 @@ impl Operation for Reparse {
         }
         let d = call.daemon;
         // Subscribed before the chains go pending, so no commit is missed.
-        let commits = super::wait::Commits::every(d);
-        let total = d.writer().again(Again::Origin(origin.clone()))?;
+        let writer = d.writer();
+        let commits = super::wait::Commits::of(writer.completion_commits());
+        // A replacement has its own force flags. A zero count there says
+        // nothing about work accepted here. Check after each writer reply,
+        // including retirement while a request was in the queue.
+        let again = |request| -> Result<u64, Failure> {
+            let result = writer.again(request);
+            if !writer.same_index(&d.writer()) {
+                return Err(Failure::new(
+                    polylogue_model::Code::Stale,
+                    format!("the index changed during reparse. Run `dev reparse {origin}` again"),
+                ));
+            }
+            Ok(result?)
+        };
+        let total = again(Again::Origin(origin.clone()))?;
         if let Ok(loop_tx) = d.loop_tx.lock() {
             // The loop's catch-up sweep parses the pending chains.
             let _ = loop_tx.send(polylogue_engine::LoopMsg::WalkAgain);
@@ -1073,7 +1179,7 @@ impl Operation for Reparse {
                 stage.total(total);
                 loop {
                     commits.check(d)?;
-                    let waiting = d.writer().again(Again::OriginWaiting(origin.clone()))?;
+                    let waiting = again(Again::OriginWaiting(origin.clone()))?;
                     stage.set_done(total - waiting.min(total));
                     if waiting == 0 {
                         return Ok(total);

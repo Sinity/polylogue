@@ -151,12 +151,8 @@ fn image(
         direction,
         ..Attachment::default()
     };
-    if source.str("type") == Some("base64") {
-        crate::inline_bytes::attach(
-            &mut attachment,
-            crate::inline_bytes::decode_bytes(source.str("data")),
-            blobs,
-        );
+    if let Some(decoded) = crate::inline_bytes::decode_anthropic(source) {
+        crate::inline_bytes::attach(&mut attachment, decoded, blobs);
     }
     attachment
 }

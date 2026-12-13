@@ -288,7 +288,7 @@ impl TestDaemon {
                 self.daemon.writer().summarize().unwrap();
             }
             let mut request = Call::new("status", serde_json::json!({}));
-            request.deadline = command_surface::Deadline::None;
+            request.request.deadline = command_surface::Deadline::None;
             let status = crate::protocol::into_value(request.answer(&self.daemon))
                 .unwrap_or_else(|failure| panic!("status failed: {failure:?}"));
             if status["caught_up"] == true && ok(&status) {
@@ -410,43 +410,43 @@ pub(crate) fn call(
 /// caller, a new request ID and the default deadline.
 #[derive(Clone)]
 pub(crate) struct Call {
-    pub operation: String,
-    pub arguments: serde_json::Value,
-    pub request_id: String,
-    pub cursor: Option<String>,
-    pub deadline: command_surface::Deadline,
+    pub request: command_surface::RunnableRequest,
     pub caller: crate::operation::Caller,
 }
 
 impl Call {
     pub(crate) fn new(operation: &str, arguments: serde_json::Value) -> Self {
         Self {
-            operation: operation.into(),
-            arguments,
-            request_id: polylogue_store::user_writes::new_request_id(),
-            cursor: None,
-            deadline: command_surface::Deadline::Default,
-            caller: crate::operation::Caller::local(
-                command_surface::Via::Daemon,
-                Default::default(),
+            request: command_surface::RunnableRequest::new(
+                operation,
+                arguments,
+                polylogue_store::user_writes::new_request_id(),
             ),
+            caller: Self::local_caller(),
         }
     }
-    /// The call a ready request names, with its identity, cursor and deadline.
+
+    fn local_caller() -> crate::operation::Caller {
+        crate::operation::Caller::local(command_surface::Via::Daemon, Default::default())
+    }
+
+    /// Serve the entire accepted envelope of a generated request.
     pub(crate) fn from_request(request: &command_surface::RunnableRequest) -> Self {
         Self {
-            deadline: request.deadline,
-            ..Self::new(&request.operation, request.arguments.clone())
-                .id(&request.request_id)
-                .cursor(request.cursor.as_deref())
+            request: request.clone(),
+            caller: Self::local_caller(),
         }
     }
     pub(crate) fn id(mut self, request_id: &str) -> Self {
-        self.request_id = request_id.into();
+        self.request.request_id = request_id.into();
         self
     }
     pub(crate) fn cursor(mut self, cursor: Option<&str>) -> Self {
-        self.cursor = cursor.map(str::to_owned);
+        self.request.cursor = cursor.map(str::to_owned);
+        self
+    }
+    pub(crate) fn caller(mut self, caller: crate::operation::Caller) -> Self {
+        self.caller = caller;
         self
     }
     /// The channel the request comes by, keeping its author.
@@ -495,17 +495,6 @@ impl Call {
         self.caller.read_limit = Some(limit.clone());
         self
     }
-    pub(crate) fn request(&self) -> command_surface::RunnableRequest {
-        command_surface::Request {
-            cursor: self.cursor.clone(),
-            deadline: self.deadline,
-            ..command_surface::RunnableRequest::new(
-                &self.operation,
-                self.arguments.clone(),
-                self.request_id.clone(),
-            )
-        }
-    }
     /// The answer, through the daemon's one `answer`.
     pub(crate) fn answer(
         self,
@@ -518,7 +507,7 @@ impl Call {
         self,
         daemon: &crate::daemon::service::Daemon,
     ) -> (Vec<u8>, command_surface::Answer<serde_json::Value>) {
-        crate::daemon::handler::answer_collected(daemon, &self.request(), &self.caller)
+        crate::daemon::handler::answer_collected(daemon, &self.request, &self.caller)
     }
 }
 
@@ -540,86 +529,6 @@ pub(crate) fn read_call(request: polylogue_reading::ReadRequest) -> Call {
         "rows",
         serde_json::to_value(rows).expect("read line serializes"),
     )
-}
-
-/// What an operation's call borrows, for a test that runs a verb or an
-/// operation directly: the daemon's own caller with `authorship`, no
-/// deadline, and events kept in memory.
-pub(crate) struct CallParts {
-    caller: crate::operation::Caller,
-    invocation: polylogue_reading::operation::Invocation,
-    limit: polylogue_store::read::limit::ReadLimit,
-    query: std::cell::RefCell<Option<String>>,
-    events: SavedEvents,
-    progress: std::cell::RefCell<crate::daemon::verbs::read::Progress>,
-    request_id: String,
-    budget: command_surface::TokenBudget,
-}
-
-/// Events written by a call run directly, kept in memory.
-#[derive(Default)]
-pub(crate) struct SavedEvents(pub std::cell::RefCell<Vec<u8>>);
-
-impl crate::daemon::handler::Events for SavedEvents {
-    fn write(&self, frames: &[u8]) -> std::io::Result<()> {
-        self.0.borrow_mut().extend_from_slice(frames);
-        Ok(())
-    }
-}
-
-impl CallParts {
-    pub(crate) fn new(
-        daemon: &crate::daemon::service::Daemon,
-        authorship: polylogue_model::authorship::Authorship,
-        request_id: &str,
-    ) -> Self {
-        let mut caller = crate::operation::Caller::local(
-            command_surface::Via::Daemon,
-            daemon.archive.stop().child(),
-        );
-        caller.authorship = authorship;
-        let request =
-            command_surface::RunnableRequest::new("rows", serde_json::json!({}), request_id);
-        Self {
-            invocation: caller.invocation(daemon, &request),
-            limit: polylogue_store::read::limit::ReadLimit::without_deadline(caller.stop.clone()),
-            caller,
-            query: Default::default(),
-            events: SavedEvents::default(),
-            progress: Default::default(),
-            request_id: request_id.into(),
-            budget: Default::default(),
-        }
-    }
-    pub(crate) fn cwd(mut self, cwd: PathBuf) -> Self {
-        self.caller.cwd = Some(cwd);
-        self
-    }
-    pub(crate) fn budget(mut self, budget: command_surface::TokenBudget) -> Self {
-        self.budget = budget;
-        self
-    }
-    pub(crate) fn call<'a>(
-        &'a self,
-        daemon: &'a crate::daemon::service::Daemon,
-    ) -> crate::daemon::handler::Call<'a> {
-        crate::daemon::handler::Call {
-            daemon,
-            caller: &self.caller,
-            invocation: &self.invocation,
-            request_id: &self.request_id,
-            cursor: None,
-            budget: self.budget,
-            limit: &self.limit,
-            lane: crate::daemon::handler::ConnectionClass::Ordinary,
-            after_write: None,
-            accepted_line: None,
-            output: &self.events,
-            step_index: 0,
-            progress: &self.progress,
-            query: &self.query,
-        }
-    }
 }
 
 /// The operator's authorship, as the daemon's own rule gives it: a command

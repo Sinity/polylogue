@@ -10,7 +10,7 @@
 //! `{from}` and the condition on it as `{cond}`.
 
 use super::fields::STRUCTURAL_KINDS;
-use crate::content::DATA_SQL;
+use crate::content::EVENT_DATA_SQL;
 use crate::query::compile::ColKind;
 use crate::query::fields::{self, Aliases, Expr};
 pub use polylogue_query::defaults::DefaultId;
@@ -85,9 +85,16 @@ pub enum Search {
 pub struct Hits<'a> {
     pub cte: &'a str,
     pub index: Index,
-    pub source: bool,
+    pub rank: HitRank,
     /// The scope's candidate blocks, when the scope drives the search.
     pub scope: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HitRank {
+    None,
+    Score,
+    Source,
 }
 
 impl Hits<'_> {
@@ -142,8 +149,11 @@ impl Hits<'_> {
 /// Membership, rank and chosen-source expressions from shared hit relations.
 pub struct HitRelation {
     pub ctes: Vec<String>,
+    /// The hit relation used when only membership is read, under the
+    /// same name as the ranked relation tested by `condition`.
+    pub matching: Option<String>,
     pub condition: String,
-    pub rank: String,
+    pub rank: Option<String>,
     pub source: Option<HitSource>,
 }
 
@@ -163,8 +173,9 @@ fn documents_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
     );
     Some(HitRelation {
         ctes: vec![],
+        matching: None,
         condition: format!("EXISTS(SELECT 1 {from})"),
-        rank: format!("(SELECT min(h.rank) {from})"),
+        rank: (h.rank != HitRank::None).then(|| format!("(SELECT min(h.rank) {from})")),
         source: None,
     })
 }
@@ -172,64 +183,62 @@ fn documents_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
 fn sessions_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
     let sessions = format!("{}_sessions", h.cte);
     let (mut ctes, blocks) = h.blocks();
+    let eligible = format!(
+        "{blocks} CROSS JOIN message xm ON xm.pk=xb.message_pk WHERE {}{} AND {}",
+        h.block_kind("xb"),
+        h.writer("xm"),
+        fields::own_messages("xm", None),
+    );
+    let parents = format!(
+        "CROSS JOIN session cs ON cs.pk=child.hit_session \
+         CROSS JOIN session_link l ON l.child_id=cs.id AND l.kind IN ({STRUCTURAL_KINDS}) \
+         CROSS JOIN session parent ON parent.id=l.parent_id"
+    );
+    let matching = || {
+        format!(
+            "{sessions} AS (WITH RECURSIVE ancestors(hit_session) AS (\
+             SELECT xm.session_pk {eligible} UNION \
+             SELECT parent.pk FROM ancestors child {parents}) \
+             SELECT hit_session AS session_pk FROM ancestors)"
+        )
+    };
     // Find the owning sessions from the hits, then their subagent ancestors.
     // A session's best own source suffices for every ancestor. UNION over
     // the session and kept score/source bounds cycles and shared descendants.
     // Recursive expansion stays driven by those hits even after ANALYZE.
-    let rows = if h.source {
+    let source = h.rank == HitRank::Source;
+    let rows = if source {
         let own = crate::search::best_source("candidates", "hit_session");
         let inherited = crate::search::best_source("ancestors", "hit_session");
         format!(
             "{sessions} AS MATERIALIZED (WITH RECURSIVE \
              candidates AS MATERIALIZED (SELECT xm.session_pk AS hit_session,xb.pk AS block,xm.at,xm.id AS message,h.rank \
-               {blocks} \
-               CROSS JOIN message xm ON xm.pk=xb.message_pk WHERE {}{} AND {}), \
+               {eligible}), \
              owned AS MATERIALIZED ({own}), \
              ancestors(hit_session,block,at,message,rank) AS (\
                SELECT hit_session,block,at,message,rank FROM owned UNION \
-               SELECT parent.pk,child.block,child.at,child.message,child.rank FROM ancestors child \
-               CROSS JOIN session cs ON cs.pk=child.hit_session \
-               CROSS JOIN session_link l ON l.child_id=cs.id AND l.kind IN ({STRUCTURAL_KINDS}) \
-               CROSS JOIN session parent ON parent.id=l.parent_id) \
-             SELECT hit_session AS session_pk,block,at,rank FROM ({inherited}))",
-            h.block_kind("xb"),
-            h.writer("xm"),
-            fields::own_messages("xm", None),
+               SELECT parent.pk,child.block,child.at,child.message,child.rank FROM ancestors child {parents}) \
+             SELECT hit_session AS session_pk,block,at,rank FROM ({inherited}))"
         )
     } else {
-        format!(
-            "{sessions} AS MATERIALIZED (WITH RECURSIVE \
-         matched(session_pk, rank) AS MATERIALIZED (\
-           SELECT xm.session_pk, min(h.rank) FROM {texts} h \
-           CROSS JOIN block xb ON xb.text_id=h.text_id \
-           CROSS JOIN message xm ON xm.pk=xb.message_pk \
-           WHERE {}{} AND {} GROUP BY xm.session_pk), \
-         ancestors(session_pk, rank) AS (\
-           SELECT session_pk, rank FROM matched UNION \
-           SELECT parent.pk, child.rank FROM ancestors child \
-           CROSS JOIN session cs ON cs.pk=child.session_pk \
-           CROSS JOIN session_link l ON l.child_id=cs.id AND l.kind IN ({STRUCTURAL_KINDS}) \
-           CROSS JOIN session parent ON parent.id=l.parent_id) \
-         SELECT session_pk, min(rank) AS rank FROM ancestors GROUP BY session_pk)",
-            h.block_kind("xb"),
-            h.writer("xm"),
-            fields::own_messages("xm", None),
-            texts = h.cte
-        )
+        matching()
     };
     ctes.push(rows);
     Some(HitRelation {
         ctes,
+        matching: source.then(matching),
         // A missing related session has no hits, including under NOT.
         condition: format!(
             "({s}.pk IS NOT NULL AND {s}.pk IN (SELECT session_pk FROM {sessions}))",
             s = a.s
         ),
-        rank: format!(
-            "(SELECT rank FROM {sessions} h WHERE h.session_pk={}.pk)",
-            a.s
-        ),
-        source: h.source.then(|| HitSource {
+        rank: source.then(|| {
+            format!(
+                "(SELECT rank FROM {sessions} h WHERE h.session_pk={}.pk)",
+                a.s
+            )
+        }),
+        source: source.then(|| HitSource {
             block: format!(
                 "(SELECT block FROM {sessions} h WHERE h.session_pk={}.pk)",
                 a.s
@@ -243,29 +252,34 @@ fn sessions_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
 }
 
 fn messages_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
-    if h.source {
+    if h.rank == HitRank::Source {
         let (mut ctes, blocks) = h.blocks();
         let found = format!("{}_messages", h.cte);
         let sources = format!("{found}_sources");
         let best = crate::search::best_source(&found, "hit_message");
+        let eligible = format!(
+            "{blocks} CROSS JOIN message xm ON xm.pk=xb.message_pk WHERE {}{}",
+            h.block_kind("xb"),
+            h.writer("xm"),
+        );
         let rows = format!(
             "{found} AS MATERIALIZED (\
               SELECT xm.pk AS hit_message,xb.pk AS block,xm.at,xm.id AS message,h.rank \
-              {blocks} \
-              CROSS JOIN message xm ON xm.pk=xb.message_pk WHERE {}{})",
-            h.block_kind("xb"),
-            h.writer("xm")
+              {eligible})"
         );
         ctes.extend([rows, format!("{sources} AS MATERIALIZED ({best})")]);
         return Some(HitRelation {
             // Membership reads candidates directly. Only ranked answers read
             // the winner window; SQLite can omit it from counts and set stages.
             ctes,
+            matching: Some(format!(
+                "{found} AS (SELECT xm.pk AS hit_message {eligible})"
+            )),
             condition: format!("{}.pk IN (SELECT hit_message FROM {found})", a.m),
-            rank: format!(
+            rank: Some(format!(
                 "(SELECT rank FROM {sources} h WHERE h.hit_message={}.pk)",
                 a.m
-            ),
+            )),
             source: Some(HitSource {
                 block: format!(
                     "(SELECT block FROM {sources} h WHERE h.hit_message={}.pk)",
@@ -278,24 +292,26 @@ fn messages_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
             }),
         });
     }
-    let from = format!(
-        "FROM {cte} h JOIN block xb ON xb.text_id = h.text_id \
-         WHERE xb.message_pk = {m}.pk AND {}",
-        h.block_kind("xb"),
-        cte = h.cte,
-        m = a.m
-    );
+    let kind = h.block_kind("xb");
+    let writer = h.writer(&a.m);
     let holding = format!(
         "{m}.pk IN (SELECT xb.message_pk FROM {cte} h JOIN block xb ON xb.text_id = h.text_id \
-         WHERE {})",
-        h.block_kind("xb"),
+         WHERE {kind})",
         cte = h.cte,
         m = a.m
     );
     Some(HitRelation {
         ctes: vec![],
-        condition: format!("({holding}{})", h.writer(&a.m)),
-        rank: format!("(SELECT min(h.rank) {from})"),
+        matching: None,
+        condition: format!("({holding}{writer})"),
+        rank: (h.rank == HitRank::Score).then(|| {
+            format!(
+                "(SELECT min(h.rank) FROM {cte} h JOIN block xb ON xb.text_id=h.text_id \
+                 WHERE xb.message_pk={m}.pk AND {kind}{writer})",
+                cte = h.cte,
+                m = a.m,
+            )
+        }),
         source: None,
     })
 }
@@ -303,17 +319,19 @@ fn messages_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
 fn blocks_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
     Some(HitRelation {
         ctes: vec![],
+        matching: None,
         condition: format!(
             "({b}.text_id IN (SELECT text_id FROM {cte}) AND {})",
             h.block_kind(&a.b),
             b = a.b,
             cte = h.cte
         ),
-        rank: format!(
-            "(SELECT h.rank FROM {cte} h WHERE h.text_id={b}.text_id)",
-            b = a.b,
-            cte = h.cte
-        ),
+        rank: (h.rank != HitRank::None).then(|| {
+            format!(
+                "(SELECT h.rank FROM {} h WHERE h.text_id={}.text_id)",
+                h.cte, a.b
+            )
+        }),
         source: None,
     })
 }
@@ -329,8 +347,9 @@ fn tool_call_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
     );
     Some(HitRelation {
         ctes: vec![],
+        matching: None,
         condition: format!("EXISTS (SELECT 1 {from})"),
-        rank: format!("(SELECT min(h.rank) {from})"),
+        rank: (h.rank != HitRank::None).then(|| format!("(SELECT min(h.rank) {from})")),
         source: None,
     })
 }
@@ -524,8 +543,9 @@ fn current_alternate(a: &Aliases) -> String {
 /// over its events in order. A job always has its `started` event.
 pub(crate) fn import_job_part(a: &Aliases, now: i64, part: &str) -> String {
     let fold = a.expand(&format!(
-        "(SELECT pl_import_job('{part}',{now},{{r}}_ev.kind,{{r}}_ev.by,{{r}}_ev.at ORDER BY {{r}}_ev.at, {{r}}_ev.request) \
-         FROM authored.import_job_event {{r}}_ev WHERE {{r}}_ev.job={{r}}.id)"
+        "(SELECT pl_import_job('{part}',{now},{{r}}_ev.kind,{{r}}_ev.by,{{r}}_ev.at ORDER BY {order}) \
+         FROM authored.import_job_event {{r}}_ev WHERE {{r}}_ev.job={{r}}.id)",
+        order = crate::chat_actions::event_order!("{r}.execution", "{r}_ev", ""),
     ));
     if part == "state" {
         format!("coalesce({fold},'waiting')")
@@ -564,8 +584,7 @@ pub(crate) fn chat_action_state(a: &Aliases, now: i64) -> String {
 pub(crate) fn chat_action_holder(a: &Aliases, now: i64) -> String {
     chat_action_part(a, now, "claimed_by")
 }
-pub(crate) const IMPORT_JOB_POSITION: &str = "(SELECT {r}_ev.provider_position FROM authored.import_job_event {r}_ev WHERE {r}_ev.job={r}.id AND {r}_ev.provider_position IS NOT NULL ORDER BY {r}_ev.at DESC, {r}_ev.request DESC LIMIT 1)";
-pub(crate) const IMPORT_JOB_UPDATED: &str = "coalesce((SELECT max({r}_ev.at) FROM authored.import_job_event {r}_ev WHERE {r}_ev.job={r}.id),{r}.created_at)";
+
 /// The files a chat action sends, in the order the extension sends them.
 pub(crate) const CHAT_ACTION_ATTACHMENTS: &str = "(SELECT json_group_array(json_object('name',{r}_at.name,'media_type',{r}_at.media_type,'size',{r}_at.size)) FROM (SELECT name,media_type,size FROM authored.chat_action_attachment WHERE action={r}.id ORDER BY id) {r}_at)";
 pub(crate) const CHAT_ACTION_UPDATED: &str = "coalesce((SELECT max({r}_ev.at) FROM authored.chat_action_event {r}_ev WHERE {r}_ev.action={r}.id),{r}.created_at)";
@@ -587,11 +606,15 @@ macro_rules! import_job_count {
         concat!(
             "(SELECT {r}_ev.",
             $column,
-            " FROM authored.import_job_event {r}_ev WHERE {r}_ev.job={r}.id ORDER BY {r}_ev.at DESC, {r}_ev.request DESC LIMIT 1)"
+            " FROM authored.import_job_event {r}_ev WHERE {r}_ev.job={r}.id ORDER BY ",
+            crate::chat_actions::event_order!("{r}.execution", "{r}_ev", " DESC"),
+            " LIMIT 1)"
         )
     };
 }
 pub(crate) use import_job_count;
+pub(crate) const IMPORT_JOB_UPDATED: &str =
+    concat!("coalesce(", import_job_count!("at"), ",{r}.created_at)");
 
 /// One row per turn: along the active path (or file
 /// order when it is unknown), a turn starts at a human prompt that does not
@@ -698,7 +721,7 @@ pub fn default_sql(id: DefaultId, a: &Aliases) -> String {
 
 /// The pages named by a `page:` reference's root, as a join every page
 /// expression shares.
-const CURRENT_PAGE: &str = "authored.annotation pg JOIN authored.annotation_current pgc ON pgc.id=pg.id AND pgc.state='current' WHERE pg.kind='page'";
+const CURRENT_PAGE: &str = "authored.annotation pg JOIN authored.revision_standing pgc ON pgc.kind='annotation' AND pgc.id=pg.id AND pgc.state='current' WHERE pg.kind='page'";
 
 /// The current name of the page a stored `page:<root>` reference names;
 /// what the reference holds when no current page has that root (a wanted
@@ -789,7 +812,7 @@ pub(crate) fn link_page(a: &Aliases) -> String {
     a.expand(&format!(
         "coalesce(CASE WHEN {{r}}a.kind='page' THEN {own} END,{slot},\
          (SELECT group_concat(name,' ') FROM (SELECT DISTINCT {placed} AS name \
-          FROM authored.annotation_link pa JOIN authored.annotation_current pac ON pac.id=pa.annotation AND pac.state='current' \
+          FROM authored.annotation_link pa JOIN authored.revision_standing pac ON pac.kind='annotation' AND pac.id=pa.annotation AND pac.state='current' \
           JOIN authored.annotation_link ps ON ps.annotation=pa.annotation AND ps.role='slot_of' \
           JOIN authored.annotation placed_slot ON placed_slot.id=pa.annotation AND placed_slot.kind='slot' \
           WHERE pa.role='about' AND pa.ref IN (pl_reference('annotation',{{r}}a.root),pl_reference('annotation',{{r}}a.root,{{r}}a.id)) \
@@ -800,6 +823,6 @@ pub(crate) fn link_page(a: &Aliases) -> String {
 
 /// Page records: one row per current page, so a withdrawn page leaves the
 /// listing.
-pub(crate) const PAGE_SLOT_COUNT: &str = "(SELECT count(*) FROM authored.annotation_link sl JOIN authored.annotation_current sc ON sc.id=sl.annotation AND sc.state='current' WHERE sl.role='slot_of' AND sl.ref=pl_reference('page',{r}.root))";
+pub(crate) const PAGE_SLOT_COUNT: &str = "(SELECT count(*) FROM authored.annotation_link sl JOIN authored.revision_standing sc ON sc.kind='annotation' AND sc.id=sl.annotation AND sc.state='current' WHERE sl.role='slot_of' AND sl.ref=pl_reference('page',{r}.root))";
 
 polylogue_query::polylogue_unit_declarations!(unit_specs);

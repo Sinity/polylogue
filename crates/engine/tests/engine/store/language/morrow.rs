@@ -28,7 +28,7 @@ fn options() -> Options {
         saved: Default::default(),
         fields: vec![],
         saved_results: Default::default(),
-        provider_catalog: None,
+        conversation_session: None,
     }
 }
 fn values(params: &[Param]) -> Vec<SqlValue> {

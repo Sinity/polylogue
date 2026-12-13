@@ -42,7 +42,7 @@ pub(crate) fn write_to(
             }
             ExitCode::SUCCESS
         }
-        Err(AttachmentWrite::Refused(error)) => super::fail_with(client.output, json, &error, &[]),
+        Err(AttachmentWrite::Refused(answer)) => super::fail_answer(client.output, json, &answer),
         Err(AttachmentWrite::Output(message)) => {
             super::fail(client.output, json, Code::AttachmentOutput, &message)
         }
@@ -51,7 +51,7 @@ pub(crate) fn write_to(
 
 enum AttachmentWrite {
     /// The daemon refused a range.
-    Refused(command_surface::Failure),
+    Refused(Box<Answer<Value>>),
     /// The ranges do not make the attachment, or the file could not be written.
     Output(String),
 }
@@ -68,12 +68,10 @@ fn range(
     request: &RunnableRequest,
 ) -> Result<BytePage, AttachmentWrite> {
     let answer = crate::client::call_ready(daemon, request).map_err(|e| e.to_string())?;
-    let value: &Value = match &answer.outcome {
-        command_surface::Outcome::Error(error) => {
-            return Err(AttachmentWrite::Refused(error.clone()));
-        }
-        _ => answer.value().expect("a non-error answer has a value"),
-    };
+    if answer.is_error() {
+        return Err(AttachmentWrite::Refused(Box::new(answer)));
+    }
+    let value = answer.value().expect("successful attachment answer");
     let line: LineAnswer = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
     let LineAnswer::Steps(steps) = line else {
         return Err("the line returned no attachment".to_owned().into());
@@ -83,7 +81,7 @@ fn range(
             reply: StepAnswer::Attachment(page),
             ..
         }) => Ok(*page),
-        Some(StepOutcome::Failed { error }) => Err(AttachmentWrite::Refused(error)),
+
         _ => Err("the line returned no attachment".to_owned().into()),
     }
 }

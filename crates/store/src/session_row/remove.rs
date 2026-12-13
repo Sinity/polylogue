@@ -12,11 +12,20 @@ pub(crate) fn remove(i: &Connection, pk: i64, id: &str, counter: i64) -> Result<
          ON CONFLICT(session_id) DO UPDATE SET commit_number=excluded.commit_number",
         params![id, counter],
     )?;
-    // Every table that names the session, its messages or its tool calls,
-    // whichever component added it.
+    // A statement belongs to its chain. Retiring a display association
+    // must not withdraw the statement or its text and content.
+    i.execute(
+        "UPDATE message_parse SET message_pk=NULL WHERE message_pk IN
+         (SELECT pk FROM message WHERE session_pk=?1)",
+        [pk],
+    )?;
+    // Remove the dependent projection rows.
     let tables = crate::schema::index_columns(i)?;
     for (table, cols) in &tables {
-        if table == "session" || table == "message" || table == "tool_call" {
+        if matches!(
+            table.as_str(),
+            "session" | "message" | "tool_call" | "message_parse"
+        ) {
             continue;
         }
         if cols.contains("tool_call_pk") {

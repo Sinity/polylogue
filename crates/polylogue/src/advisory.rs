@@ -1,8 +1,7 @@
 //! Optional file pointers. Selection uses the annotation query and
 //! delivery history; only uncommitted coordination lives in memory.
 use crate::brief::PreparedBrief;
-use crate::daemon::{query, scope::SharedSessionsByDirectory};
-use polylogue_model::user::LeftOut;
+use crate::daemon::query;
 use polylogue_model::{Reference, SessionId, Timestamp, annotation::LinkRole};
 use polylogue_store::{Reader, StoreError};
 use std::collections::{HashMap, HashSet};
@@ -122,10 +121,10 @@ fn matches_file(
     tokens: &[PathBuf],
     cwd: &Path,
     links: &[polylogue_model::annotation::AnnotationLink],
-    repos: &[String],
-) -> bool {
+    reader: &Reader<'_>,
+) -> Result<bool, StoreError> {
     let Some(target) = normalize(Path::new(path)) else {
-        return false;
+        return Ok(false);
     };
     for token in tokens {
         let Some(absolute) = normalize(&cwd.join(token)) else {
@@ -133,7 +132,7 @@ fn matches_file(
         };
         if target.is_absolute() {
             if absolute == target {
-                return true;
+                return Ok(true);
             }
             continue;
         }
@@ -150,21 +149,21 @@ fn matches_file(
                         && cwd.starts_with(&base)
                         && normalize(&base.join(&target)).as_ref() == Some(&absolute)
                     {
-                        return true;
+                        return Ok(true);
                     }
                 }
                 Reference::Repo(repo)
-                    if repos.contains(repo)
-                        && !token.is_absolute()
-                        && normalize(token).as_ref() == Some(&target) =>
+                    if !token.is_absolute()
+                        && normalize(token).as_ref() == Some(&target)
+                        && reader.repo_under(&cwd.to_string_lossy(), repo)? =>
                 {
-                    return true;
+                    return Ok(true);
                 }
                 _ => {}
             }
         }
     }
-    false
+    Ok(false)
 }
 
 fn already_given(
@@ -227,7 +226,6 @@ fn already_given(
 #[allow(clippy::too_many_arguments)]
 pub fn prepare(
     reader: &Reader<'_>,
-    scope: &SharedSessionsByDirectory,
     prompt: &str,
     cwd: &Path,
     session: &SessionId,
@@ -241,17 +239,6 @@ pub fn prepare(
     }
     let Some(cwd) = normalize(cwd).filter(|cwd| cwd.is_absolute()) else {
         return Ok(empty());
-    };
-    let Some(repos) =
-        scope.try_read(|index| index.repos_under(&[cwd.to_string_lossy().into_owned()]))
-    else {
-        return Ok(PreparedBrief {
-            left_out: vec![LeftOut {
-                item: "advisories".into(),
-                reason: "scope index could not be read".into(),
-            }],
-            ..empty()
-        });
     };
     let now: Timestamp = context.clock.now.into();
     // The query decides current revisions and the operator's latest judgment of a revision.
@@ -291,7 +278,7 @@ pub fn prepare(
             let Reference::File { path, .. } = &link.reference else {
                 continue;
             };
-            if matches_file(path, &tokens, &cwd, &note.fact.links, &repos)
+            if matches_file(path, &tokens, &cwd, &note.fact.links, reader)?
                 && !pending.iter().any(|refs| {
                     refs.contains(&stored_reference) && refs.contains(&link.reference.to_string())
                 })

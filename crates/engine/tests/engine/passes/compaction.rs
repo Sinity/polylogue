@@ -76,7 +76,7 @@ fn matched(home: &ClaudeHome, text: &str) -> u64 {
         saved: Default::default(),
         fields: vec!["id".into()],
         saved_results: Default::default(),
-        provider_catalog: None,
+        conversation_session: None,
     };
     let program =
         polylogue_store::query::compile(&format!("messages where {text}"), &options).unwrap();
@@ -123,6 +123,7 @@ fn compaction_kept_ids_and_ranges_reach_context() {
             start: 0,
             end: entries.len(),
             inherited: false,
+            inherited_branch: None,
             joined_by: None,
         }];
         let context = context_at(

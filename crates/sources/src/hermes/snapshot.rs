@@ -106,17 +106,15 @@ static MESSAGE: Fields = Fields::new(
     ],
 );
 
-impl ExportParser for Snapshot {
-    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
-        |raw| {
-            let message: Json = serde_json::from_slice(raw).ok()?;
-            message
-                .get("timestamp")
-                .and_then(crate::time::epoch_seconds)
-                .map(crate::time::SourceTime::unix_ms)
-        }
-    }
+fn activity_at(raw: &[u8]) -> Option<i64> {
+    let message: Json = serde_json::from_slice(raw).ok()?;
+    message
+        .get("timestamp")
+        .and_then(crate::time::epoch_seconds)
+        .map(crate::time::SourceTime::unix_ms)
+}
 
+impl ExportParser for Snapshot {
     fn scan(
         &mut self,
         _: &str,
@@ -124,7 +122,14 @@ impl ExportParser for Snapshot {
         items: &mut dyn ItemSink,
     ) -> Result<ScanStats, ScanError> {
         let (metadata, stats) = export::scan_nested_unique(reader, &["messages"], |range, raw| {
-            items.push(range, Vec::new(), None, raw.get().as_bytes())
+            items.push(
+                range,
+                crate::export::ItemOrder {
+                    newest_at: activity_at(raw.get().as_bytes()),
+                    ..Default::default()
+                },
+                raw.get().as_bytes(),
+            )
         })?;
         self.metadata = Some(metadata);
         self.session = None;

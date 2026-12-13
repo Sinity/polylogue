@@ -1,32 +1,25 @@
-//! What each session contributes to completion (`session_value`,
-//! `session_first_prompt`): the models its messages name and the tools its
-//! calls use, with counts, and its first typed prompt, folded over its rows.
-//! A row whose count changes takes the summary transaction's commit number,
-//! and the completion catalog copies the rows changed since it was
-//! published; a value the session no longer has keeps its row with count 0
-//! so the catalog sees the removal.
+//! The model and tool names each session contributes to completion, folded
+//! over its messages and calls.
 use super::Output;
 use super::ordered::{Context, OrderedSummary, ResumeCheck, SessionRow};
 use crate::Result;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub(crate) struct Values;
 
-/// The session's completion values with their counts, and its first typed
-/// prompt with text.
+/// The session's completion values with their counts.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Value {
     /// By field (`model` or `tool`), then value.
     counts: BTreeMap<String, BTreeMap<String, i64>>,
-    first_prompt: Option<i64>,
 }
 
 impl OrderedSummary for Values {
     type State = Value;
     const NAME: &'static str = "values";
-    const VERSION: i64 = 1;
+    const VERSION: i64 = 2;
 
     fn step(
         state: &mut Value,
@@ -54,13 +47,6 @@ impl OrderedSummary for Values {
                 .entry(tool.into())
                 .or_default() += 1;
         }
-        if state.first_prompt.is_none()
-            && m.written_by == "human"
-            && m.prompt_kind.as_deref() == Some("prose")
-            && m.blocks.iter().any(|b| b.kind == "text" && b.has_text)
-        {
-            state.first_prompt = Some(m.pk);
-        }
         Ok(ResumeCheck::Continue)
     }
 
@@ -70,50 +56,33 @@ impl OrderedSummary for Values {
     }
 }
 
-/// Writes the counts that differ from the stored ones, and the first prompt
-/// when it moved.
-pub(super) fn apply(conn: &Connection, session_pk: i64, value: &Value, counter: i64) -> Result<()> {
-    let stored: Vec<((String, String), i64)> = conn
+/// Writes changed counts and removes values the session no longer has.
+pub(super) fn apply(conn: &Connection, session_pk: i64, value: &Value) -> Result<()> {
+    let stored: Vec<(String, String, i64)> = conn
         .prepare_cached(
             "SELECT field, value, count FROM session_field_count WHERE session_pk = ?1",
         )?
-        .query_map([session_pk], |row| {
-            Ok(((row.get(0)?, row.get(1)?), row.get(2)?))
-        })?
+        .query_map([session_pk], |row| <(_, _, _)>::try_from(row))?
         .collect::<rusqlite::Result<_>>()?;
     let mut set = conn.prepare_cached(
-        "INSERT INTO session_field_count(session_pk, field, value, count, commit_number) VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(session_pk, field, value) DO UPDATE SET count = excluded.count, commit_number = excluded.commit_number",
+        "INSERT INTO session_field_count(session_pk, field, value, count) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(session_pk, field, value) DO UPDATE SET count = excluded.count",
     )?;
-    let mut wanted: BTreeMap<(String, String), i64> = value
-        .counts
-        .iter()
-        .flat_map(|(field, values)| {
-            values
-                .iter()
-                .map(move |(value, n)| ((field.clone(), value.clone()), *n))
-        })
-        .collect();
-    for (key, n) in stored {
-        let now = wanted.remove(&key).unwrap_or(0);
-        if now != n {
-            set.execute(params![session_pk, key.0, key.1, now, counter])?;
+    let mut remove = conn.prepare_cached(
+        "DELETE FROM session_field_count WHERE session_pk=?1 AND field=?2 AND value=?3",
+    )?;
+    let mut wanted = value.counts.clone();
+    for (field, name, n) in stored {
+        match wanted.get_mut(&field).and_then(|names| names.remove(&name)) {
+            Some(now) if now != n => set.execute(params![session_pk, field, name, now])?,
+            Some(_) => continue,
+            None => remove.execute(params![session_pk, field, name])?,
+        };
+    }
+    for (field, names) in wanted {
+        for (name, n) in names {
+            set.execute(params![session_pk, field, name, n])?;
         }
-    }
-    for ((field, value), n) in wanted {
-        set.execute(params![session_pk, field, value, n, counter])?;
-    }
-    let first: Option<Option<i64>> = conn
-        .prepare_cached("SELECT message_pk FROM session_first_prompt WHERE session_pk = ?1")?
-        .query_row([session_pk], |row| row.get(0))
-        .optional()?;
-    if first != Some(value.first_prompt) {
-        conn.prepare_cached(
-            "INSERT INTO session_first_prompt(session_pk, message_pk, commit_number) VALUES (?1, ?2, ?3)
-             ON CONFLICT(session_pk) DO UPDATE SET message_pk = excluded.message_pk,
-               commit_number = excluded.commit_number",
-        )?
-        .execute(params![session_pk, value.first_prompt, counter])?;
     }
     Ok(())
 }

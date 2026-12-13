@@ -79,7 +79,7 @@ impl ClaudeHome {
     }
 
     pub fn reads(&self) -> ReadPool {
-        ReadPool::open(&Archive::at(&self.root)).expect("open readers")
+        ReadPool::observe(&polylogue_store::paths::HomePaths::of(&self.root)).expect("open readers")
     }
 
     /// Runs `read` on a new reader.
@@ -96,7 +96,7 @@ impl ClaudeHome {
     /// The index file as the archive holds it now: the private build file
     /// while a build runs, otherwise `index.db`.
     pub fn index_db(&self) -> PathBuf {
-        Archive::at(&self.root).index_db()
+        polylogue_store::paths::HomePaths::of(&self.root).index_db()
     }
 
     /// The texts of `claude-code:<session>`'s own messages, in order.
@@ -137,7 +137,7 @@ pub fn install_empty_index(engine: &mut Engine) {
 
 /// Deletes the index file (and its WAL files) of a closed archive.
 pub fn delete_index(root: &Path) {
-    let index = Archive::at(root).index_db();
+    let index = polylogue_store::paths::HomePaths::of(root).index_db();
     for suffix in ["", "-wal", "-shm"] {
         let mut path = index.clone().into_os_string();
         path.push(suffix);

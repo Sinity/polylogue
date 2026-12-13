@@ -83,7 +83,7 @@ impl Reader<'_> {
             }
         } else {
             let mut statement = conn.prepare(
-                "SELECT value, sum(count) FROM session_field_count WHERE field = ?1 AND count > 0
+                "SELECT value, sum(count) FROM session_field_count WHERE field = ?1
                  AND value >= ?2 AND value < coalesce(?3, X'') GROUP BY value",
             )?;
             let mut rows = statement.query(params![field, prefix, upper])?;

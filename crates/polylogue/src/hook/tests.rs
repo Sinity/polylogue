@@ -1,4 +1,5 @@
 use super::*;
+use polylogue_store::Archive;
 
 /// The settings edit over a settings value.
 pub(super) fn merge_hooks(
@@ -656,27 +657,27 @@ mod settings;
 
 #[test]
 fn a_silent_daemon_cannot_hold_a_hook_past_its_deadline() {
-    use std::os::unix::net::UnixListener;
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("daemon.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
-    let peer = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        // Stay silent until the hook closes its end. Only its deadline
-        // can finish the exchange while this connection is open.
-        let mut request = Vec::new();
-        stream.read_to_end(&mut request).unwrap();
-        assert!(!request.is_empty());
-    });
-    let Err(error) = crate::client::call_with_budget(
-        &socket,
-        &command_surface::RunnableRequest::new("status", serde_json::json!({}), "status"),
-        Duration::from_millis(20),
-    ) else {
-        panic!("a silent daemon cannot answer");
-    };
-    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-    peer.join().unwrap();
+    let listener = crate::socket::bind(&socket).unwrap();
+    let budget = Duration::from_millis(20);
+    let mut request = command_surface::RunnableRequest::new("status", json!({}), "status");
+    request.deadline = command_surface::Deadline::Milliseconds(20);
+    // The listener stays open and queues the connection without a peer thread.
+    // Only the hook's deadline can finish the exchange before we accept it.
+    let error = exchange(&socket, &request, HookDeadline::after(budget)).unwrap_err();
+    assert!(matches!(error, HookNoAnswer::TimedOut(actual) if actual == budget));
+
+    listener.set_nonblocking(true).unwrap();
+    let (mut stream, _) = listener.accept().unwrap();
+    stream.set_nonblocking(false).unwrap();
+    let mut line = String::new();
+    stream.read_to_string(&mut line).unwrap();
+    assert!(line.ends_with('\n'), "incomplete request: {line:?}");
+    assert_eq!(
+        crate::protocol::wire::incoming(&line).unwrap().request,
+        request
+    );
 }
 
 #[test]
@@ -1030,16 +1031,8 @@ fn file_advisory_hook_uses_the_shared_request_and_silences_timeout() {
                 .unwrap();
             let mut line = String::new();
             BufReader::new(&stream).read_line(&mut line).unwrap();
+            assert!(line.ends_with('\n'), "incomplete request: {line:?}");
             let request: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(request["operation"], "internal advisory");
-            assert_eq!(
-                request["arguments"],
-                json!({"prompt":"Inspect src/parser.rs", "cwd":"/synthetic/project", "session":"codex:turn-1"})
-            );
-            assert_eq!(request["deadline"], 20);
-            assert!(request.get("budget_tokens").is_none());
-            let id = uuid::Uuid::parse_str(request["request_id"].as_str().unwrap()).unwrap();
-            assert_eq!(id.get_timestamp().unwrap().to_unix().0, 1767225600);
             let answer = if timed_out {
                 command_surface::Answer::error(crate::protocol::failure(
                     polylogue_model::Code::DeadlineExceeded,
@@ -1056,6 +1049,15 @@ fn file_advisory_hook_uses_the_shared_request_and_silences_timeout() {
                 serde_json::to_string(&answer).unwrap()
             )
             .unwrap();
+            assert_eq!(request["operation"], "internal advisory");
+            assert_eq!(
+                request["arguments"],
+                json!({"prompt":"Inspect src/parser.rs", "cwd":"/synthetic/project", "session":"codex:turn-1"})
+            );
+            assert_eq!(request["deadline"], 20);
+            assert!(request.get("budget_tokens").is_none());
+            let id = uuid::Uuid::parse_str(request["request_id"].as_str().unwrap()).unwrap();
+            assert_eq!(id.get_timestamp().unwrap().to_unix().0, 1767225600);
             listener.set_nonblocking(true).unwrap();
             listener
         });
@@ -1159,11 +1161,21 @@ fn an_elapsed_hook_deadline_sends_no_request_or_delivery() {
             session_start: false
         })
     );
-    assert!(claim(&startup, &SessionId::parse("codex:turn-1").unwrap(), until).is_none());
+    assert!(
+        claim(
+            &startup,
+            &SessionId::parse("codex:turn-1").unwrap(),
+            None,
+            "expired",
+            until
+        )
+        .is_none()
+    );
     permission(
         &startup,
         &SessionId::parse("claude-code:turn-1").unwrap(),
-        &json!({}),
+        &json!({"tool_name":"Read","tool_input":{}}),
+        "expired",
         until,
     );
     assert_eq!(
@@ -1260,13 +1272,12 @@ fn three_pasted_sessions_give_one_index() {
 
 #[test]
 fn a_hook_that_cannot_reach_the_daemon_names_the_cause() {
-    use std::os::unix::net::UnixListener;
     let dir = tempfile::tempdir().unwrap();
     let request = command_surface::RunnableRequest::new("status", json!({}), "status");
     let budget = Duration::from_millis(50);
     // Refused: no daemon listens on the socket.
     let missing = dir.path().join("missing.sock");
-    let cause = exchange(&missing, &request, budget).unwrap_err();
+    let cause = exchange(&missing, &request, HookDeadline::after(budget)).unwrap_err();
     assert!(matches!(cause, HookNoAnswer::NotRunning(_)), "{cause:?}");
     assert_eq!(
         cause.to_string(),
@@ -1277,25 +1288,25 @@ fn a_hook_that_cannot_reach_the_daemon_names_the_cause() {
     );
     // Timeout: a daemon that accepts and never answers.
     let silent = dir.path().join("silent.sock");
-    let listener = UnixListener::bind(&silent).unwrap();
+    let listener = crate::socket::bind(&silent).unwrap();
     let held = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let mut request = Vec::new();
         let _ = stream.read_to_end(&mut request);
     });
-    let cause = exchange(&silent, &request, budget).unwrap_err();
+    let cause = exchange(&silent, &request, HookDeadline::after(budget)).unwrap_err();
     assert_eq!(cause.to_string(), "the daemon did not answer within 50 ms");
     held.join().unwrap();
     // Decode: an answer line that is not an answer.
     let garbled = dir.path().join("garbled.sock");
-    let listener = UnixListener::bind(&garbled).unwrap();
+    let listener = crate::socket::bind(&garbled).unwrap();
     let answering = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let mut line = String::new();
         std::io::BufRead::read_line(&mut std::io::BufReader::new(&stream), &mut line).unwrap();
         writeln!(stream, "not an answer").unwrap();
     });
-    let cause = exchange(&garbled, &request, budget).unwrap_err();
+    let cause = exchange(&garbled, &request, HookDeadline::after(budget)).unwrap_err();
     assert!(matches!(cause, HookNoAnswer::Undecodable(_)), "{cause:?}");
     assert!(
         cause

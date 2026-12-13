@@ -63,16 +63,20 @@ pub fn live_root(s: &str) -> String {
     )
 }
 
-/// Candidates include live roots regardless of the age of their last event.
-pub fn live_candidates(s: &str, now: &str) -> String {
-    use polylogue_model::live;
+/// Keep the two time ranges and the open roots independently seekable.
+/// A recently active open root occurs in both sets.
+pub static LIVE_CANDIDATES: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
-        "({} OR {s}.live_last_at >= {now}-{} OR ({s}.live_last_at IS NULL AND {s}.last_active_at >= {now}-{}))",
-        live_root(s),
-        live::STALE_FOR_MS + live::LIVE_WINDOW_MS,
-        live::LIVE_WINDOW_MS + 1
+        "WITH candidate(id) AS (
+              SELECT id FROM session INDEXED BY session_live WHERE live_last_at >= ?1
+              UNION SELECT id FROM session INDEXED BY session_last_active
+                  WHERE last_active_at >= ?2 AND live_last_at IS NULL
+              UNION SELECT id FROM session r INDEXED BY session_live_root WHERE {}
+          ) SELECT s.id, s.live_facts, s.last_active_at, s.cwd
+            FROM candidate c CROSS JOIN session s ON s.id = c.id ORDER BY c.id",
+        live_root("r")
     )
-}
+});
 
 pub fn unanswered_prompt(session_pk: &str) -> String {
     format!(
@@ -151,7 +155,7 @@ pub fn display_title(s: &str) -> String {
     format!(
         "COALESCE((SELECT group_concat(tv.value, ' | ') FROM (SELECT DISTINCT json_extract(ta.value, '$') AS value FROM authored.annotation_link tl \
          JOIN authored.annotation ta ON ta.id = tl.annotation AND ta.kind = 'title' \
-         JOIN authored.annotation_current ts ON ts.id = ta.id AND ts.state='current' \
+         JOIN authored.revision_standing ts ON ts.kind='annotation' AND ts.id = ta.id AND ts.state='current' \
          WHERE tl.ref = 'session:' || {s}.id AND tl.role = 'about' ORDER BY 1) tv), \
          {s}.title, {s}.prompt_title)"
     )
@@ -175,10 +179,14 @@ pub fn span(s: &str, column: &str) -> String {
     )
 }
 
+pub fn current_count(s: &str, column: &str) -> String {
+    format!("CASE WHEN {} THEN {s}.{column} END", current(s, "counts"))
+}
+
 pub fn count(s: &str, column: &str) -> String {
     format!(
-        "CASE WHEN {} THEN {s}.{column} ELSE {} END",
-        current(s, "counts"),
+        "coalesce({}, {})",
+        current_count(s, column),
         compute_count(s, column)
     )
 }
@@ -259,7 +267,7 @@ fn about_session(a: &str, s: &str) -> String {
 /// A current reply names the question's root or one exact revision.
 pub fn answered(r: &str) -> String {
     format!(
-        "({r}.kind='question' AND EXISTS(SELECT 1 FROM authored.annotation_link al JOIN authored.annotation aa ON aa.id=al.annotation JOIN authored.annotation_current ar ON ar.id=aa.id AND ar.state='current' WHERE al.role='replies_to' AND {}))",
+        "({r}.kind='question' AND EXISTS(SELECT 1 FROM authored.annotation_link al JOIN authored.annotation aa ON aa.id=al.annotation JOIN authored.revision_standing ar ON ar.kind='annotation' AND ar.id=aa.id AND ar.state='current' WHERE al.role='replies_to' AND {}))",
         names_record("al.ref", &format!("pl_reference('annotation',{r}.root)"))
     )
 }
@@ -271,13 +279,13 @@ pub fn open_annotation(r: &str) -> String {
     let blocks = names_record("bl.ref", &root);
     let blocker_answered = names_record("repl.ref", "pl_reference('annotation',ba.root)");
     let closed = format!(
-        "EXISTS(SELECT 1 FROM authored.annotation_link rl JOIN authored.annotation ra ON ra.id=rl.annotation JOIN authored.annotation_current rr ON rr.id=ra.id AND rr.state='current' WHERE {reply} AND ((rl.role='about' AND ra.kind='decision') OR (rl.role ='replies_to' AND EXISTS(SELECT 1 FROM authored.annotation_link jl JOIN authored.annotation ja ON ja.id=jl.annotation AND ja.kind='judgment' AND ja.author='operator' AND ja.key='accepted' JOIN authored.annotation_current jr ON jr.id=ja.id AND jr.state='current' WHERE jl.role='about' AND (jl.ref=pl_reference('annotation',ra.root) OR jl.ref=pl_reference('annotation',ra.root,ra.id))))))"
+        "EXISTS(SELECT 1 FROM authored.annotation_link rl JOIN authored.annotation ra ON ra.id=rl.annotation JOIN authored.revision_standing rr ON rr.kind='annotation' AND rr.id=ra.id AND rr.state='current' WHERE {reply} AND ((rl.role='about' AND ra.kind='decision') OR (rl.role ='replies_to' AND EXISTS(SELECT 1 FROM authored.annotation_link jl JOIN authored.annotation ja ON ja.id=jl.annotation AND ja.kind='judgment' AND ja.author='operator' AND ja.key='accepted' JOIN authored.revision_standing jr ON jr.kind='annotation' AND jr.id=ja.id AND jr.state='current' WHERE jl.role='about' AND (jl.ref=pl_reference('annotation',ra.root) OR jl.ref=pl_reference('annotation',ra.root,ra.id))))))"
     );
     let blocked = format!(
-        "EXISTS(SELECT 1 FROM authored.annotation_link bl JOIN authored.annotation ba ON ba.id=bl.annotation JOIN authored.annotation_current br ON br.id=ba.id AND br.state='current' WHERE bl.role='blocks' AND {blocks} AND NOT EXISTS(SELECT 1 FROM authored.annotation_link repl JOIN authored.annotation_current repls ON repls.id=repl.annotation AND repls.state='current' WHERE repl.role ='replies_to' AND {blocker_answered}))"
+        "EXISTS(SELECT 1 FROM authored.annotation_link bl JOIN authored.annotation ba ON ba.id=bl.annotation JOIN authored.revision_standing br ON br.kind='annotation' AND br.id=ba.id AND br.state='current' WHERE bl.role='blocks' AND {blocks} AND NOT EXISTS(SELECT 1 FROM authored.annotation_link repl JOIN authored.revision_standing repls ON repls.kind='annotation' AND repls.id=repl.annotation AND repls.state='current' WHERE repl.role ='replies_to' AND {blocker_answered}))"
     );
     format!(
-        "(EXISTS(SELECT 1 FROM authored.annotation_current os WHERE os.id={r}.id AND os.state='current') AND (({r}.kind IN ('question','goal','problem') AND NOT {} AND NOT {closed}) OR {blocked}))",
+        "(EXISTS(SELECT 1 FROM authored.revision_standing os WHERE os.kind='annotation' AND os.id={r}.id AND os.state='current') AND (({r}.kind IN ('question','goal','problem') AND NOT {} AND NOT {closed}) OR {blocked}))",
         answered(r)
     )
 }
@@ -290,7 +298,7 @@ pub fn ends_open(s: &str) -> String {
     );
     let replied = names_record("reply.ref", "pl_reference('annotation',a.root)");
     format!(
-        "(coalesce({last},0) OR json_extract({s}.live_facts,'$.todo') IS NOT NULL OR EXISTS(SELECT 1 FROM authored.annotation a JOIN authored.annotation_link l ON l.annotation=a.id AND l.role='about' JOIN authored.annotation_current ar ON ar.id=a.id AND ar.state='current' WHERE l.ref='session:'||{s}.id AND ((a.kind='outcome' AND (json_extract(a.value,'$')='{partial}' OR json_extract(a.value,'$.text')='{partial}')) OR (a.kind='handoff' AND NOT EXISTS(SELECT 1 FROM authored.annotation_link reply JOIN authored.annotation_current rr ON rr.id=reply.annotation AND rr.state='current' WHERE reply.role ='replies_to' AND {replied})))))",
+        "(coalesce({last},0) OR json_extract({s}.live_facts,'$.todo') IS NOT NULL OR EXISTS(SELECT 1 FROM authored.annotation a JOIN authored.annotation_link l ON l.annotation=a.id AND l.role='about' JOIN authored.revision_standing ar ON ar.kind='annotation' AND ar.id=a.id AND ar.state='current' WHERE l.ref='session:'||{s}.id AND ((a.kind='outcome' AND (json_extract(a.value,'$')='{partial}' OR json_extract(a.value,'$.text')='{partial}')) OR (a.kind='handoff' AND NOT EXISTS(SELECT 1 FROM authored.annotation_link reply JOIN authored.revision_standing rr ON rr.kind='annotation' AND rr.id=reply.annotation AND rr.state='current' WHERE reply.role ='replies_to' AND {replied})))))",
         partial = polylogue_model::annotation::values::Outcome::Partial.as_str(),
     )
 }
@@ -307,7 +315,7 @@ pub fn failure_streak(s: &str) -> String {
 }
 pub fn corrections(s: &str) -> String {
     format!(
-        "(SELECT count(DISTINCT a.id) FROM authored.annotation a JOIN authored.annotation_current ar ON ar.id=a.id AND ar.state='current' WHERE a.kind='correction' AND a.author='operator' AND {})",
+        "(SELECT count(DISTINCT a.id) FROM authored.annotation a JOIN authored.revision_standing ar ON ar.kind='annotation' AND ar.id=a.id AND ar.state='current' WHERE a.kind='correction' AND a.author='operator' AND {})",
         about_session("a", s)
     )
 }
@@ -338,7 +346,7 @@ pub fn outlier(s: &str) -> String {
 }
 pub fn triage_score(s: &str) -> String {
     format!(
-        "CASE WHEN EXISTS(SELECT 1 FROM authored.annotation a JOIN authored.annotation_link l ON l.annotation=a.id AND l.role='about' JOIN authored.annotation_current ar ON ar.id=a.id AND ar.state='current' WHERE a.kind='tag' AND a.key='triaged' AND l.ref='session:'||{s}.id AND a.created_at>{s}.last_active_at) THEN 0 ELSE {}+({}>=3)+{}+({}>=3)+{} END",
+        "CASE WHEN EXISTS(SELECT 1 FROM authored.annotation a JOIN authored.annotation_link l ON l.annotation=a.id AND l.role='about' JOIN authored.revision_standing ar ON ar.kind='annotation' AND ar.id=a.id AND ar.state='current' WHERE a.kind='tag' AND a.key='triaged' AND l.ref='session:'||{s}.id AND a.created_at>{s}.last_active_at) THEN 0 ELSE {}+({}>=3)+{}+({}>=3)+{} END",
         unrecovered_failures(s),
         failure_streak(s),
         outlier(s),
@@ -347,20 +355,64 @@ pub fn triage_score(s: &str) -> String {
     )
 }
 
-/// The message population of the reader's recorded parent prefixes, including own rows.
-/// Limits compare the position of a branch point in the composed ancestry rather
-/// than treating an ancestor's entire history as inherited.
-pub fn parent_prefix_messages(s: &str) -> String {
+/// A foreign statement has to support the selected blocks, including
+/// original ordinals when either statement is a fragment.
+pub(crate) const RESTATED_BLOCKS: &str = "(o.pk=selected.pk OR (o.blocks_hash=selected.blocks_hash AND o.block_shape=selected.block_shape))";
+
+/// Origin-native call IDs can follow a ChatGPT message to another owner.
+/// Resolve them through the exact statement that supports the shown blocks.
+pub(crate) fn tool_call_membership(session: &str, call: &str, chatgpt: bool) -> String {
+    let own = format!(
+        "SELECT t.pk FROM tool_call t JOIN session s ON s.pk=t.session_pk
+         WHERE s.id={session} AND t.call_id={call}"
+    );
+    if !chatgpt {
+        return own;
+    }
     format!(
-        "WITH RECURSIVE ancestors(pk,id,depth,path,child_id,point,copied) AS (SELECT {s}.pk,{s}.id,0,'/'||{s}.pk||'/',NULL,NULL,0 UNION ALL SELECT p.pk,p.id,a.depth+1,a.path||p.pk||'/',a.id,l.branch_point,(EXISTS(SELECT 1 FROM shared_prefix pc WHERE pc.child_id=a.id AND pc.parent_id=p.id AND pc.explicit_members=1) OR l.copies_prefix=1 AND l.branch_point IS NULL) FROM ancestors a JOIN session_prefix l ON l.child_id=a.id JOIN session p ON p.id=l.parent_id AND p.has_transcript=1 WHERE a.copied=0 AND instr(a.path,'/'||p.pk||'/')=0 AND (l.branch_point IS NULL OR (SELECT count(*) FROM session_prefix conflicting WHERE conflicting.child_id=a.id AND conflicting.branch_point IS NOT NULL)=1)), candidates AS (SELECT a.*,m.pk AS message_pk,m.id AS message_id,m.session_order FROM ancestors a JOIN message m ON m.session_pk=a.pk WHERE {}) SELECT DISTINCT c.message_pk FROM candidates c WHERE c.depth=0 OR NOT EXISTS(SELECT 1 FROM ancestors edge WHERE edge.depth>0 AND instr(c.path,edge.path)=1 AND ((edge.copied=1 AND NOT(EXISTS(SELECT 1 FROM shared_prefix_message pm WHERE pm.child_id=edge.child_id AND pm.parent_id=edge.id AND pm.message_id=c.message_id) OR EXISTS(SELECT 1 FROM message_parse ms JOIN shared_prefix pc ON pc.input_pk=ms.input_pk AND pc.chain=ms.chain AND pc.explicit_members=0 WHERE ms.message_id=(SELECT id FROM message WHERE pk=c.message_pk) AND pc.child_id=edge.child_id AND pc.parent_id=edge.id AND NOT EXISTS(SELECT 1 FROM shared_prefix explicit WHERE explicit.child_id=pc.child_id AND explicit.parent_id=pc.parent_id AND explicit.input_pk=pc.input_pk AND explicit.chain=pc.chain AND explicit.explicit_members=1)))) OR (edge.copied=0 AND NOT EXISTS(SELECT 1 FROM candidates point WHERE point.message_id=edge.point AND instr(point.path,edge.path)=1 AND (c.depth>point.depth OR c.depth=point.depth AND (c.session_order,c.message_id)<=(point.session_order,point.message_id))))))",
-        own_messages("m", None)
+        "{own}
+         UNION ALL
+         SELECT t.pk FROM message m JOIN session s ON s.pk=m.session_pk
+         JOIN message_parse selected ON selected.pk=m.statement_pk
+         JOIN tool_call t ON t.session_pk=m.session_pk AND t.call_id={call}
+         JOIN block b ON b.pk=t.call_block_pk AND b.message_pk=m.pk
+         WHERE m.id='chatgpt:'||{call} AND m.duplicate_of IS NULL AND s.id<>{session}
+           AND (EXISTS(SELECT 1 FROM message_parse o
+                WHERE o.message_pk=m.pk AND o.message_id=m.id AND o.session_id={session}
+                  AND {RESTATED_BLOCKS})
+                OR EXISTS(SELECT 1 FROM shared_prefix_message w JOIN shared_prefix p ON p.pk=w.prefix_pk
+                    WHERE w.message_id=m.id AND p.child_id={session} AND p.mode='restated'
+                      AND w.agreeing_blocks=selected.blocks_hash))"
     )
 }
+
+/// Indexed test for whether a session can have inherited rows. Only a
+/// negative answer allows the plain own-session read. The parent walk
+/// decides which messages the evidence actually supports.
+pub(crate) fn may_inherit(s: &str) -> String {
+    format!(
+        "(EXISTS(SELECT 1 FROM shared_prefix p WHERE p.child_id={s}.id)
+          OR EXISTS(SELECT 1 FROM session_link l WHERE l.child_id={s}.id
+                    AND l.kind<>'reference' AND (l.copies_prefix OR l.kind<>'spawn'))
+          OR ({s}.origin='chatgpt' AND
+            EXISTS(SELECT 1 FROM message_parse o JOIN message m ON m.pk=o.message_pk
+                      WHERE o.session_id={s}.id AND o.message_id=m.id
+                        AND m.session_pk<>{s}.pk AND m.duplicate_of IS NULL)))"
+    )
+}
+
+/// SQL needs the same population before filtering, sorting and counting.
+/// An incomplete selection gives json_each no rows, hence a NULL sum.
+/// Keep the key list outside the message lookup so it runs once per evaluation.
 pub fn cost_with_parents(s: &str) -> String {
     format!(
-        "(SELECT sum(m.cost_nusd) FROM message m WHERE m.pk IN ({}) AND {})",
-        parent_prefix_messages(s),
-        crate::measure::response_rows()
+        "CASE WHEN {} THEN
+           (SELECT sum(m.cost_nusd) FROM json_each(pl_composed_keys({s}.pk,{s}.id)) k
+            CROSS JOIN message m ON m.pk=k.value WHERE {})
+         ELSE {} END",
+        may_inherit(s),
+        own_responses(),
+        own_cost(s),
     )
 }
 

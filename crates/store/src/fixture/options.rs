@@ -25,6 +25,6 @@ pub fn query_options(now: &str, zone: &str, day_start: i8, origins: &[&str]) -> 
         saved: Default::default(),
         fields: vec![],
         saved_results: Default::default(),
-        provider_catalog: None,
+        conversation_session: None,
     }
 }

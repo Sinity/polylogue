@@ -105,7 +105,6 @@ fn answer() -> Answer {
             sessions: Vec::new(),
         }),
         cache: CacheSummary {
-            sessions_by_directory_loaded: true,
             vectors: None,
             vector_loads: 0,
             query_vectors_reused: 0,
@@ -399,7 +398,7 @@ NOW        parsing stored files, newest first
            ######################........  76%  112,592 of 147,392 files · 61 files/s · about 10 min left
            latest batch reached files observed on 3 Oct
 
-           computing titles, counts and transcript lines
+           computing titles and counts
            ##############................  48%  8,804 of 18,204 sessions · 30 sessions/s · 5 to 7 min left
 
            filling search, newest first
@@ -408,7 +407,7 @@ NOW        parsing stored files, newest first
 
 ARCHIVE    11,980 sessions so far · 1.24M messages · 270,114 tool calls · 2,040 documents
            latest activity in readable sessions: 13:50:00
-           titles, counts and transcript lines pending for 9,400 sessions
+           titles and counts pending for 9,400 sessions
            search filling · 210,000 entries pending
 
 FILES      147,392 stored (41.2 GiB)
@@ -437,10 +436,10 @@ fn a_group_recomputed_after_an_upgrade() {
     assert_eq!(
         plain(&status, &[]),
         "\
-polylogue  ◐ computing titles, counts and transcript lines after the upgrade · about 12 min left
+polylogue  ◐ computing titles and counts after the upgrade · about 12 min left
            daemon 4479 · up 17h 35m · polylogue 0.41.0 · prices 4f1c2a9be07d · /home/op/archive
 
-NOW        computing titles, counts and transcript lines: their rules changed in this version
+NOW        computing titles and counts: their rules changed in this version
            #########.....................  30%  5,640 of 18,204 sessions · 18 sessions/s · about 12 min left
 "
     );

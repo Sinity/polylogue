@@ -70,10 +70,16 @@ pub enum PagePosition {
     /// too large for one page: the layout item within the entry (`item`)
     /// and the character within its encoding where the page starts.
     Entry {
+        /// The physical owner and occurrence of this key among its parts.
+        /// A composition may visit the same source more than once.
+        owner: SessionId,
+        occurrence: u64,
         key: EntryKey,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         inside: Option<ItemPlace>,
     },
+    /// An opening line before the indexed transcript.
+    Opening { place: ItemPlace },
     /// A place in the depth-first walk of a links tree.
     Links { place: LinksPlace },
     /// A place in a row reading (documents, events, authored records and
@@ -240,10 +246,7 @@ pub enum ReadRecordKind {
     Document,
     Authored,
     Run,
-    Alternate,
-    AlternatePart,
     Blob,
-    TextFragment,
     Presentation,
 }
 
@@ -307,14 +310,16 @@ pub struct ItemPlace {
 pub enum ReadFraming {
     Query { query_id: QueryId },
     Object { run: crate::RunId },
-    Page { reference: String },
+    Address { reference: String },
+    Fixed { identity: BlobHash },
 }
 impl ReadFraming {
     pub fn source(&self) -> super::Source {
         super::Source::record(match self {
             Self::Query { query_id } => format!("query:{query_id}"),
             Self::Object { run } => format!("run:{run}"),
-            Self::Page { reference } => reference.clone(),
+            Self::Address { reference } => reference.clone(),
+            Self::Fixed { identity } => format!("fixed:{identity}"),
         })
     }
 }
@@ -371,13 +376,16 @@ impl CursorSeal {
         domain: &'static [u8],
         text: &str,
     ) -> Result<C, CursorError> {
-        let sealed: SealedCursorBody<C> = query_language::cursor::CursorSeal::new(self.key)
-            .open_in(domain, &SealedCursor::from_wire(text))
-            .map_err(|_| CursorError::Invalid)?;
+        // Authenticate the stable envelope before interpreting a build-specific
+        // position. Malformed or unsigned input must never look like an upgrade.
+        let sealed: SealedCursorBody<serde_json::Value> =
+            query_language::cursor::CursorSeal::new(self.key)
+                .open_in(domain, &SealedCursor::from_wire(text))
+                .map_err(|_| CursorError::Invalid)?;
         if sealed.index_instance != self.index_instance {
             return Err(CursorError::Stale);
         }
-        Ok(sealed.cursor)
+        serde_json::from_value(sealed.cursor).map_err(|_| CursorError::EarlierBuild)
     }
 }
 

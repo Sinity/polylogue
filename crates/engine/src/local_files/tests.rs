@@ -570,13 +570,11 @@ fn appended_references(split: bool) {
     );
 }
 
-/// A capture that took the serving index's writer as a new index became
-/// ready to serve commits through the writer it took, and the files its
-/// records name are captured: the new index serves once that capture has
-/// ended, and capture starts nothing more meanwhile.
+/// A rollout prepared before selection commits afterwards through the
+/// same archive handle. Its message and referenced image must both survive.
 #[cfg(feature = "faults")]
 #[test]
-fn a_new_index_serves_after_a_capture_that_took_the_writer_before_it() {
+fn a_new_index_serves_before_an_already_prepared_rollout_commits() {
     use crate::{Lifetime, LoopMsg, SharedLoopStatus};
     use polylogue_store::fault::{self, Action};
     use std::sync::Arc;
@@ -598,7 +596,7 @@ fn a_new_index_serves_after_a_capture_that_took_the_writer_before_it() {
     let image = w.dir.path().join("named.png");
     std::fs::write(&image, b"image named during the selection").unwrap();
     fault::arm("capture.writer_taken", "rollout-race", Action::Hold, 0, 1);
-    fault::arm("index.new.finished", "", Action::Record, 0, u32::MAX);
+    let before = w.read(|reader| reader.read_position()).index_instance;
     let stop = e.archive.stop().clone();
     let serving = Arc::new(std::sync::RwLock::new(e.writer()));
     let (tx, rx) = crossbeam_channel::unbounded();
@@ -625,25 +623,24 @@ fn a_new_index_serves_after_a_capture_that_took_the_writer_before_it() {
         reply,
     })
     .unwrap();
-    // The new index is finished while the capture holds the writer it
-    // took: it is either selected now, or finished again after the capture.
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let mut served = None;
-    while served.is_none() && fault::recorded("index.new.finished").len() < 2 {
-        assert!(
-            Instant::now() < deadline,
-            "the new index was never finished"
-        );
-        served = answer.recv_timeout(Duration::from_millis(5)).ok();
-    }
+    let served = answer.recv_timeout(Duration::from_secs(60));
+    let selected = w.read(|reader| reader.read_position()).index_instance;
     fault::release();
-    let served = served.unwrap_or_else(|| answer.recv_timeout(Duration::from_secs(60)).unwrap());
-    served.unwrap();
+    served
+        .expect("selection waited for the prepared rollout")
+        .unwrap();
+    assert_ne!(selected, before);
+    let session = polylogue_model::SessionId::parse("codex:race-native").unwrap();
     let id = blake3::hash(b"image named during the selection")
         .to_hex()
         .to_string();
     let deadline = Instant::now() + Duration::from_secs(20);
-    while w.read(|reader| reader.latest_chain(&id)).is_none() {
+    while w.read(|reader| reader.latest_chain(&id)).is_none()
+        || !w
+            .read(|reader| reader.messages(&session, false))
+            .iter()
+            .any(|message| message.text().contains("attachment"))
+    {
         assert!(
             Instant::now() < deadline,
             "the file the appended record names was never captured"

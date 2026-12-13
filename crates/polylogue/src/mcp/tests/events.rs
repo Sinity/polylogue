@@ -1,5 +1,5 @@
 use super::*;
-use polylogue_model::read::{ItemKind, ReadPage};
+use polylogue_model::read::{ItemKind, ReadItem};
 
 #[test]
 fn mcp_reads_input_events_through_the_same_typed_reader_and_budget_cursor() {
@@ -12,7 +12,7 @@ fn mcp_reads_input_events_through_the_same_typed_reader_and_budget_cursor() {
         .id("mcp-event-fixture")
         .answer(&daemon.daemon);
     crate::test_answers::ok(imported);
-    let archive = Archive::at(&daemon.daemon.archive.root);
+    let archive = polylogue_store::paths::HomePaths::of(&daemon.daemon.archive.root);
     let answer = structured_call_as(
         &archive,
         "rows",
@@ -25,34 +25,35 @@ fn mcp_reads_input_events_through_the_same_typed_reader_and_budget_cursor() {
         "event:{}",
         listed["reply"]["rows"][0]["id"].as_str().unwrap()
     );
-    let ordinary: ReadPage = super::read_pages::structured_read_without_deadline(
-        &archive,
+    let mut peer = Peer::initialized(&archive);
+    let ordinary = super::read_pages::structured_read_without_deadline(
+        &mut peer,
         json!({"selection":reference,"steps":[{"verb":"read","format":"json"}]}),
     )
     .unwrap();
-    let (ordinary, _) = super::read_pages::collect(
-        &daemon,
-        ordinary,
-        None,
-        None,
-        command_surface::Deadline::None,
-    );
-    let item = ordinary
-        .values
-        .iter()
-        .find(|item| matches!(item.kind, ItemKind::Other { .. }))
-        .expect("event layout item");
+    let (ordinary, _) = super::read_pages::collect(&mut peer, ordinary, None, false);
+    let events = |items: Vec<ReadItem>| {
+        items
+            .into_iter()
+            .filter(|item| matches!(item.kind, ItemKind::Other { .. }))
+            .collect::<Vec<_>>()
+    };
+    let ordinary = events(ordinary);
+    let [item] = ordinary.as_slice() else {
+        panic!("expected exactly one structured event: {ordinary:?}");
+    };
     let ItemKind::Other { data, .. } = &item.kind else {
         unreachable!()
     };
     assert_eq!(data["event"]["data"]["data"]["text"], text);
     assert_eq!(data["event"]["data"]["data"]["credential"], credential);
-    let page: ReadPage = super::read_pages::structured_read_without_deadline(
-        &archive,
+    let first = super::read_pages::structured_read_without_deadline(
+        &mut peer,
         json!({"selection":reference,"steps":[{"verb":"read","budget":128}]}),
     )
     .unwrap();
-    let next = page
+    let next = first
+        .0
         .document
         .footer
         .next
@@ -72,14 +73,8 @@ fn mcp_reads_input_events_through_the_same_typed_reader_and_budget_cursor() {
     let error = super::read_pages::execute_ready(&archive, &wrong).unwrap_err();
     // docs/query.md: "a cursor from another question is `invalid_query`";
     // a read continuation with other arguments is refused the same way.
-    assert!(error.starts_with("error (invalid_query):"), "{error}");
-    let (reconstructed, pages) =
-        super::read_pages::collect(&daemon, page, None, None, command_surface::Deadline::None);
-    let actual = reconstructed
-        .values
-        .iter()
-        .find(|item| matches!(item.kind, ItemKind::Other { .. }))
-        .expect("complete structured event survived paging");
-    assert_eq!(actual, item);
+    assert_eq!(error.code.as_deref(), Some("invalid_query"), "{error:?}");
+    let (reconstructed, pages) = super::read_pages::collect(&mut peer, first, None, false);
+    assert_eq!(events(reconstructed), ordinary);
     assert!(pages > 1);
 }

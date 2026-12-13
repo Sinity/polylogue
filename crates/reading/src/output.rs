@@ -1,5 +1,5 @@
 //! One-record view filtering and transfer over a caller-owned pinned selection.
-use crate::Error;
+use crate::{Emission, Error};
 use polylogue_model::bundle::{Counts, Record};
 use polylogue_model::read::*;
 use std::io::Write;
@@ -27,7 +27,6 @@ pub(super) fn project(
     let reference = record.reference().unwrap_or_default().to_owned();
     let target_kind = match &record {
         Record::Document(_) => Some(TargetKind::Document),
-        Record::TextFragment(_) => Some(TargetKind::TextFragment),
         _ => None,
     };
     match project_record(record, options, facts) {
@@ -93,12 +92,7 @@ fn view_error(
                     source: Source::record(reference),
                     kind: ItemKind::Omission {
                         count: ValueState::known(1),
-                        unit: match target_kind {
-                            TargetKind::Document => "document",
-                            TargetKind::TextFragment => "text fragment",
-                            _ => unreachable!("mixed shown family"),
-                        }
-                        .into(),
+                        unit: "document".into(),
                         why: ReadError::UnsupportedTarget {
                             view,
                             target,
@@ -114,6 +108,29 @@ fn view_error(
     }
 }
 
+/// Bind the portable frame only after projection, so hidden blocks can
+/// neither disclose a claim nor authorize a file transfer.
+pub(super) fn attachments(
+    reader: &polylogue_store::Reader<'_>,
+    record: &mut ReadRecord,
+) -> Result<Option<polylogue_store::assets::AttachmentExport>, Error> {
+    let ReadRecord::Original { record, .. } = record else {
+        return Ok(None);
+    };
+    let Record::Message(row) = record.as_mut() else {
+        return Ok(None);
+    };
+    let mut export =
+        reader.export_attachments(&row.message, row.source_version, &row.block_ordinals)?;
+    for binding in &export.bindings {
+        binding
+            .validate()
+            .map_err(|error| polylogue_store::StoreError::stored_data(error.to_string()))?;
+    }
+    row.bindings = std::mem::take(&mut export.bindings);
+    Ok((!export.slots.is_empty()).then_some(export))
+}
+
 pub(super) fn emit_record(
     reader: &polylogue_store::Reader<'_>,
     record: &ReadRecord,
@@ -121,17 +138,11 @@ pub(super) fn emit_record(
     layout: &super::layout_facts::Layout<'_>,
     emit: &mut super::EmitRecord<'_>,
 ) -> Result<bool, Error> {
-    if record.record().is_some() && !emit(record, at, None)? {
+    if record.record().is_some() && !emit(Emission::Record(record, layout.attachments))? {
         return Ok(false);
     }
     super::layout_facts::visit_parts(reader, record, layout, |item, ordinal| {
-        emit(
-            &ReadRecord::Presentation {
-                parts: vec![ReadPart::Item(item)],
-            },
-            at,
-            Some(ordinal),
-        )
+        emit(Emission::Item(at, ordinal, item))
     })
 }
 
@@ -164,29 +175,17 @@ impl<'a> Stream<'a> {
         emit(self.output, name, payload)
     }
 
+    pub(super) fn item(&mut self, item: ReadItem) -> Result<(), Error> {
+        self.record(&ReadRecord::Presentation {
+            parts: vec![ReadPart::Item(item)],
+        })
+    }
+
     pub(super) fn record(&mut self, record: &ReadRecord) -> Result<(), Error> {
-        if matches!(record.record(), Some(Record::Manifest(_))) {
-            return Err(Error::internal("a read cannot emit an embedded manifest"));
+        if let Some(record) = record.record() {
+            self.counts.count_output(record).map_err(Error::internal)?;
         }
         self.emit("record", record)?;
-        if let Some(record) = record.record() {
-            match record {
-                Record::Session(_) => self.counts.sessions += 1,
-                Record::Message(_) => self.counts.messages += 1,
-                Record::Document(_) => self.counts.documents += 1,
-                Record::Event(_) => self.counts.events += 1,
-                Record::Link(_) => self.counts.links += 1,
-                Record::Authored(_) => self.counts.authored += 1,
-                Record::Annotation(_) => self.counts.annotations += 1,
-                Record::Alternate(_) => self.counts.alternates += 1,
-                Record::AlternatePart(_) => self.counts.alternate_parts += 1,
-                Record::TextFragment(_) => self.counts.text_fragments += 1,
-                Record::Blob(_) => self.counts.blobs += 1,
-                Record::Manifest(_) => {
-                    return Err(Error::internal("a read cannot emit an embedded manifest"));
-                }
-            }
-        }
         self.shown += record
             .parts()
             .iter()

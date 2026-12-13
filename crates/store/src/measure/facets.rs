@@ -1,5 +1,5 @@
 //! Read-time grouped session counts. No separate facet rows are stored.
-use super::Selection;
+
 use crate::session_sql;
 use crate::{Reader, Result};
 use serde::Serialize;
@@ -48,7 +48,7 @@ pub fn families(options: &str) -> Result<Vec<&'static str>> {
 /// counts for the logical session's root; a session the selection or the
 /// defaults hold (a root, or any session of a `physical:true` listing)
 /// counts for itself (docs/measures.md).
-pub fn query(selection_sql: &str, population_sql: &str, options: &str) -> Result<String> {
+pub(crate) fn query(options: &str) -> Result<String> {
     let own = session_sql::own_messages("m", None);
     let mut parts = vec![];
     for family in families(options)? {
@@ -73,15 +73,13 @@ pub fn query(selection_sql: &str, population_sql: &str, options: &str) -> Result
         ));
     }
     let root = crate::query::fields::logical_root("s");
-    Ok(format!("WITH selected AS MATERIALIZED (SELECT _pk FROM ({selection_sql})),
-        population AS MATERIALIZED ({population_sql}),
-        eligible AS MATERIALIZED (SELECT _pk FROM selected UNION SELECT _pk FROM population),
-        members AS MATERIALIZED (SELECT g.family,CASE WHEN g.pk IN (SELECT _pk FROM eligible) THEN g.pk ELSE {root} END AS pk,g.value
+    Ok(format!("WITH eligible AS MATERIALIZED (SELECT pk FROM temp.measure_member UNION SELECT pk FROM temp.measure_default),
+        members AS MATERIALIZED (SELECT g.family,CASE WHEN g.pk IN (SELECT pk FROM eligible) THEN g.pk ELSE {root} END AS pk,g.value
           FROM ({}) g JOIN session s ON s.pk=g.pk)
         SELECT f.family,f.value,
-          count(DISTINCT CASE WHEN f.pk IN (SELECT _pk FROM selected) THEN f.pk END) AS selected_count,
-          count(DISTINCT CASE WHEN f.pk IN (SELECT _pk FROM population) THEN f.pk END) AS global_count
-        FROM members f JOIN eligible e ON e._pk=f.pk
+          count(DISTINCT CASE WHEN f.pk IN (SELECT pk FROM temp.measure_member) THEN f.pk END) AS selected_count,
+          count(DISTINCT CASE WHEN f.pk IN (SELECT pk FROM temp.measure_default) THEN f.pk END) AS global_count
+        FROM members f JOIN eligible e ON e.pk=f.pk
         GROUP BY f.family,f.value",parts.join(" UNION ALL ")))
 }
 
@@ -93,26 +91,15 @@ pub struct Summary {
     pub pending: u64,
 }
 
-pub fn summary(reader: &Reader<'_>, selection: &Selection) -> Result<Summary> {
-    let (condition, params) = selection.session_condition("s.pk")?;
-    let conn = reader.conn()?;
-    let (selected_sessions, pending) = conn.query_row(
+pub fn summary(reader: &Reader<'_>) -> Result<Summary> {
+    let (selected_sessions, global_sessions, pending) = reader.conn()?.query_row(
         &format!(
-            "SELECT count(*),coalesce(sum(NOT ({})),0) FROM session s WHERE {condition}",
+            "SELECT count(*),(SELECT count(*) FROM temp.measure_default),coalesce(sum(NOT ({})),0)
+             FROM temp.measure_member m CROSS JOIN session s ON s.pk=m.pk",
             session_sql::current("s", "session_span")
         ),
-        rusqlite::params_from_iter(params.iter()),
-        |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
-    )?;
-    let population = Selection {
-        sessions: selection.population.clone(),
-        ..Default::default()
-    };
-    let (condition, params) = population.session_condition("s.pk")?;
-    let global_sessions = conn.query_row(
-        &format!("SELECT count(*) FROM session s WHERE {condition}"),
-        rusqlite::params_from_iter(params.iter()),
-        |r| Ok(r.get::<_, i64>(0)? as u64),
+        [],
+        |r| <(u64, u64, u64)>::try_from(r),
     )?;
     Ok(Summary {
         outcome: if selected_sessions == 0 {

@@ -138,7 +138,7 @@ fn equal_length_context_boundary_changes_refresh_typed_event_items() {
         input.parse[0].parse_version = "synthetic=2".into();
         let expected = input.parse[0].output.events[0].event.clone();
         let mut replacement = Replacement::new().unwrap();
-        replacement.push(&mut input.parse[0]).unwrap();
+        replacement.push(input.parse.remove(0)).unwrap();
         w.writer
             .replace_chain(input.input.clone(), 1, 100, replacement)
             .unwrap();
@@ -208,7 +208,7 @@ fn selected_event_changes_keep_their_payload_fields_and_placement() {
         input.parse[0].parse_version = "synthetic=2".into();
         let expected = input.parse[0].output.events[0].event.clone();
         let mut replacement = Replacement::new().unwrap();
-        replacement.push(&mut input.parse[0]).unwrap();
+        replacement.push(input.parse.remove(0)).unwrap();
         w.writer
             .replace_chain(input.input, 1, 100, replacement)
             .unwrap();
@@ -258,7 +258,7 @@ fn identical_lower_priority_messages_leave_items_unchanged() {
         "CREATE TABLE test_message_updates(n INTEGER NOT NULL);
          INSERT INTO test_message_updates VALUES(0);
          CREATE TRIGGER test_message_updates AFTER UPDATE OF
-         input_pk,source_chain,stated_id,session_order,in_progress ON message
+         statement_pk,session_order,in_progress ON message
          BEGIN UPDATE test_message_updates SET n=n+1; END;",
     )
     .unwrap();
@@ -314,7 +314,8 @@ fn a_new_citation_chain_does_not_reread_unchanged_message_items() {
     let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
     assert_eq!(
         conn.query_row(
-            "SELECT count(*) FROM message WHERE source_chain=2",
+            "SELECT count(*) FROM message m JOIN message_parse chosen ON chosen.pk=m.statement_pk
+             WHERE chosen.chain=2",
             [],
             |r| r.get::<_, i64>(0)
         )
@@ -369,7 +370,9 @@ fn unchanged_shown_message_still_moves_events_to_its_new_source_sequence() {
         pool.reader()
             .unwrap()
             .query(
-                "SELECT input_pk,source_chain,stated_id,session_order,in_progress FROM message",
+                "SELECT i.id AS input,chosen.chain,chosen.message_id,chosen.session_id,m.session_order,m.in_progress
+                 FROM message m JOIN message_parse chosen ON chosen.pk=m.statement_pk
+                 JOIN input_key i ON i.pk=chosen.input_pk ORDER BY m.id",
                 &[],
             )
             .unwrap()
@@ -384,7 +387,7 @@ fn unchanged_shown_message_still_moves_events_to_its_new_source_sequence() {
     );
     main.parse[0].order_from = Some(1);
     let mut replacement = Replacement::new().unwrap();
-    replacement.push(&mut main.parse[0]).unwrap();
+    replacement.push(main.parse[0].clone()).unwrap();
     w.writer
         .replace_chain(main.input, 1, 100, replacement)
         .unwrap();
@@ -432,7 +435,7 @@ fn removing_a_redundant_source_invalidates_derivations() {
         "CREATE TABLE test_message_updates(n INTEGER NOT NULL);
          INSERT INTO test_message_updates VALUES(0);
          CREATE TRIGGER test_message_updates AFTER UPDATE OF
-         input_pk,source_chain,stated_id,session_order,in_progress ON message
+         statement_pk,session_order,in_progress ON message
          BEGIN UPDATE test_message_updates SET n=n+1; END;",
     )
     .unwrap();
@@ -786,8 +789,12 @@ fn transcript_uses_event_time_until_its_anchor_is_shown() {
         &["s"],
     );
     reveal.input.format = "browser-capture".into();
-    w.store_reading(reveal, Some(&SOURCE_RECORD)).unwrap();
-    assert!(w.writer.flush().unwrap().errors.is_empty());
+    let (report, counted) = lines_counted(|| {
+        w.store_reading(reveal, Some(&SOURCE_RECORD)).unwrap();
+        w.writer.flush().unwrap()
+    });
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(counted[2], 0, "{counted:?}");
     assert_eq!(
         units(),
         [
@@ -811,8 +818,12 @@ fn transcript_uses_event_time_until_its_anchor_is_shown() {
         vec![row(110, exported)],
         &["s"],
     );
-    w.store_reading(export, Some(&SOURCE_RECORD)).unwrap();
-    assert!(w.writer.flush().unwrap().errors.is_empty());
+    let (report, counted) = lines_counted(|| {
+        w.store_reading(export, Some(&SOURCE_RECORD)).unwrap();
+        w.writer.flush().unwrap()
+    });
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(counted[2], 0, "{counted:?}");
     // The archive now shows the other parse of the same turn.
     assert_eq!(
         units(),
@@ -825,6 +836,135 @@ fn transcript_uses_event_time_until_its_anchor_is_shown() {
             "unknown-event"
         ]
     );
+}
+
+#[test]
+fn fresh_sparse_message_places_lines_without_reading_bodies() {
+    use polylogue_model::bundle::ShownBlocks;
+    use polylogue_model::read::{EntryKey, EntryKind};
+
+    let w = test_archive();
+    let mut anchor = message("sparse-anchor", Role::Assistant, "step α");
+    anchor.at = Timestamp::from_unix_ms(3_000);
+    anchor.usage = Usage {
+        input: Some(17),
+        cached_input: Some(5),
+        cache_write: Some(11),
+        ..Usage::default()
+    };
+    let omitted = Block::Text {
+        text: "omitted".into(),
+    };
+    anchor.blocks.extend([
+        omitted.clone(),
+        Block::ToolCall {
+            call_id: Some("sparse-call".into()),
+            tool: Some("Bash".into()),
+            action: polylogue_model::ToolAction::Shell,
+            input: serde_json::json!({"command": "printf x"}),
+            written_text: None,
+            command: Some("printf x".into()),
+            path: None,
+            run_by_script: false,
+        },
+        omitted,
+        Block::ToolResult {
+            reported_duration_ms: None,
+            call_id: Some("sparse-call".into()),
+            outcome: ToolOutcome::Ok,
+            output: Some("one\ntwo".into()),
+            data: None,
+            attachments: vec![],
+        },
+    ]);
+    let selection = ShownBlocks {
+        source_version: anchor.content_hash().unwrap(),
+        block_count: 5,
+        block_ordinals: vec![0, 2, 4],
+    };
+    anchor.blocks.remove(3);
+    anchor.blocks.remove(1);
+
+    let mut opening = batch(
+        "messages",
+        Route::Live,
+        0,
+        vec![row(10, message("turn", Role::User, "question"))],
+        &["s"],
+    );
+    let mut hook = hook_event(500, (20, 21));
+    hook.after = Some(anchor.id.clone());
+    opening.parse[0].output.push_event(hook);
+    opening.parse[0].output.events[0].id = Some("anchored-hook".into());
+    w.store_reading(opening, Some(&SOURCE_RECORD)).unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    let before = stored(&w, "s");
+    assert_eq!(before.entries.len(), 3);
+    assert_eq!(
+        before.entries[0].key,
+        EntryKey::Event {
+            event: "anchored-hook".into()
+        }
+    );
+
+    let mut part = row(110, anchor.clone());
+    part.attributes.block_selection = Some(selection.clone());
+    let append = batch("messages", Route::Live, 100, vec![part], &[]);
+    let (report, counted) = lines_counted(|| {
+        w.store_reading(append, Some(&SOURCE_RECORD)).unwrap();
+        w.writer.flush().unwrap()
+    });
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(counted[2], 0, "{counted:?}");
+
+    let after = stored(&w, "s");
+    assert!(after.rewrite_version > before.rewrite_version);
+    assert_eq!(after.entries.len(), 7);
+    assert_eq!(after.entries[..2], before.entries[1..]);
+    assert_eq!(after.entries[6], before.entries[0]);
+    let [header, text, call, result] = &after.entries[2..6] else {
+        unreachable!()
+    };
+    assert_eq!(header.context_tokens, Some(33));
+    assert_eq!(call.target.as_deref(), Some("printf x"));
+    assert_eq!(call.call_id.as_deref(), Some("sparse-call"));
+    assert_eq!(result.call_id, call.call_id);
+    assert_eq!(result.output_lines, 2);
+    for (entry, block, kind, bytes, line, full) in [
+        (header, None, EntryKind::Header, 0, 15, 15),
+        (text, Some(0), EntryKind::Text, 7, 3, 3),
+        (call, Some(2), EntryKind::Call, 22, 9, 15),
+        (result, Some(4), EntryKind::Result, 7, 0, 3),
+    ] {
+        assert_eq!(
+            entry.key,
+            EntryKey::Message {
+                message: anchor.id.clone(),
+                block
+            }
+        );
+        assert_eq!(entry.kind, kind);
+        assert_eq!(
+            (entry.body_bytes, entry.tokens_line, entry.tokens_full),
+            (bytes, line, full)
+        );
+    }
+
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let (shown, blocks) = reader
+        .message_with_block_selection(&anchor.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(shown.blocks, anchor.blocks);
+    assert_eq!(blocks, selection);
+    let state = reader.item_state(&sid("s")).unwrap().unwrap();
+    assert_eq!(state.counts.count(|_| true), 7);
+    assert_eq!(
+        state.counts.tokens_full,
+        before.entries.iter().map(|e| e.tokens_full).sum::<u64>() + 36
+    );
+    assert_matches_rows(&w, "s");
 }
 
 #[test]
@@ -862,9 +1002,9 @@ fn long_session_append_visits_only_suffix() {
         w.writer.flush().unwrap()
     });
     assert!(report.errors.is_empty(), "{report:?}");
-    // The last earlier message and its hook line, then the two new units;
-    // only the new message is read from its blocks.
-    assert_eq!(counted[1..], [4, 1, 3], "{counted:?}");
+    // The last earlier message and its hook line, then the two new units.
+    // Layout reuses the earlier lines and the fresh message's composition.
+    assert_eq!(counted[1..], [4, 0, 3], "{counted:?}");
     let after = stored(&w, "s");
     assert_eq!(after.rewrite_version, before.rewrite_version);
     assert_eq!(after.append_seq, before.append_seq + 1);
@@ -931,9 +1071,9 @@ fn settling_an_old_call_rewrites_none_of_its_session_lines() {
         });
         assert!(report.errors.is_empty(), "{report:?}");
         // The settled call's message is reached, so the session's rows from
-        // it are placed again; only the new message is read from its
-        // blocks, and only its two lines are written.
-        assert_eq!(counted[2..], [1, 2], "{history}: {counted:?}");
+        // it are placed again. The new message's composition supplies both
+        // new lines, and layout reads no message bodies.
+        assert_eq!(counted[2..], [0, 2], "{history}: {counted:?}");
         let after = stored(&w, "s");
         assert_eq!(after.entries[..before.entries.len()], before.entries[..]);
         assert_eq!(after.append_seq, before.append_seq + 1);
@@ -965,7 +1105,7 @@ fn settling_an_old_call_rewrites_none_of_its_session_lines() {
             w.writer.flush().unwrap()
         });
         assert!(report.errors.is_empty(), "{report:?}");
-        assert_eq!(counted[1..3], [history + 2, 1], "{counted:?}");
+        assert_eq!(counted[1..3], [history + 2, 0], "{counted:?}");
         assert!(stored(&w, "s").rewrite_version > after.rewrite_version);
         assert_matches_rows(&w, "s");
     }

@@ -1,4 +1,5 @@
 use super::*;
+use polylogue_store::Archive;
 
 /// A reply delivered one byte per read.
 struct Trickle<'a>(&'a [u8]);
@@ -46,6 +47,17 @@ fn a_finite_reply_is_one_answer_frame_kept_whole_across_split_reads() {
     let bytes = frames(&[], Some(&refusal()));
     let answer = receive(&mut Trickle(&bytes), None, |_| panic!("no events")).unwrap();
     assert_eq!(answer, Some(refusal()));
+}
+
+#[test]
+fn a_buffered_reply_cannot_outlive_the_call_deadline() {
+    let bytes = frames(&[], Some(&refusal()));
+    let expired = Instant::now();
+    let error = receive(&mut bytes.as_slice(), Some(expired), |_| {
+        panic!("no events")
+    })
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
 }
 
 #[test]
@@ -100,7 +112,7 @@ fn a_caller_that_stops_at_an_event_reads_no_further() {
 fn an_async_caller_that_cancels_hangs_up_its_connection() {
     let dir = tempfile::tempdir().unwrap();
     let address = Address {
-        archive: Archive::at(dir.path()),
+        archive: polylogue_store::paths::HomePaths::of(dir.path()),
         socket: dir.path().join("daemon.sock"),
     };
     let listener = crate::socket::bind(&address.socket).unwrap();
@@ -158,7 +170,7 @@ fn a_call_cancelled_before_the_daemon_listens_ends_and_never_reaches_it() {
     let dir = tempfile::tempdir().unwrap();
     let (_archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
     let address = Address {
-        archive: Archive::at(dir.path()),
+        archive: polylogue_store::paths::HomePaths::of(dir.path()),
         socket: dir.path().join("daemon.sock"),
     };
     let request =
@@ -207,6 +219,48 @@ fn a_call_cancelled_before_the_daemon_listens_ends_and_never_reaches_it() {
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(
         listener.accept().map(|_| ()).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn a_trickling_request_reader_cannot_renew_the_send_budget() {
+    let (client, mut peer) = UnixStream::pair().unwrap();
+    let until = Instant::now() + Duration::from_millis(120);
+    let reader = std::thread::spawn(move || {
+        let mut bytes = [0; 8192];
+        while let Ok(n) = peer.read(&mut bytes) {
+            if n == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    let error = crate::socket::send_until(&client, &vec![1; 8 << 20], until).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(Instant::now() < until + Duration::from_secs(2));
+    drop(client);
+    reader.join().unwrap();
+}
+
+#[test]
+fn an_expired_parent_prevents_sending_even_to_a_ready_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("daemon.sock");
+    let listener = crate::socket::bind(&path).unwrap();
+    let request = command_surface::RunnableRequest::new("status", serde_json::json!({}), "expired");
+    let exchange = Exchange {
+        parent_deadline_ms: Some(0),
+        budget: Some(Duration::from_secs(30)),
+        ..Exchange::new(&request)
+    };
+    assert_eq!(
+        exchange.call(&path).unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
         io::ErrorKind::WouldBlock
     );
 }

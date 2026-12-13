@@ -4,13 +4,11 @@
 -- version (meta `summary_versions`, summary.rs); the group identity covers
 -- the SQL below.
 
--- One session summary of one session: the rule version it was computed
--- under and the state it keeps beside its rows.
+-- The rule version used for each session summary.
 CREATE TABLE summary_state (
   name              TEXT NOT NULL,
   session_pk        INTEGER NOT NULL REFERENCES session(pk) ON DELETE CASCADE,
   version           TEXT NOT NULL,
-  state             BLOB,
   PRIMARY KEY (name, session_pk)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX summary_state_session ON summary_state(session_pk);
@@ -38,31 +36,20 @@ CREATE TABLE summary_pending (
   observed_at       INTEGER,                 -- max over the marking chains' catch_up_order.observed_at
   waiting_since     INTEGER,                 -- Unix ms; NULL when no chain of it is mid-parse
   from_order        BLOB NOT NULL,
-  repo_lookup       INTEGER NOT NULL DEFAULT 0,
   lineage           INTEGER NOT NULL DEFAULT 0,
   marked            INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE INDEX summary_pending_by_activity ON summary_pending(observed_at DESC, session_pk);
 
 -- How many of one session's rows have one value of one field (`model` of its
--- messages, `tool` of its calls); 0 keeps a removal visible to Tab completion.
+-- messages, `tool` of its calls).
 CREATE TABLE session_field_count (
   session_pk        INTEGER NOT NULL REFERENCES session(pk),
   field             TEXT NOT NULL,           -- model | tool
   value             TEXT NOT NULL,
-  count             INTEGER NOT NULL CHECK (count >= 0),
-  commit_number     INTEGER NOT NULL,        -- index commit that last changed count
+  count             INTEGER NOT NULL CHECK (count > 0),
   PRIMARY KEY (session_pk, field, value)
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX session_field_count_commit_number ON session_field_count(commit_number);
-
--- One session's first typed prompt with text.
-CREATE TABLE session_first_prompt (
-  session_pk        INTEGER PRIMARY KEY REFERENCES session(pk),
-  message_pk        INTEGER,
-  commit_number     INTEGER NOT NULL
-) STRICT;
-CREATE INDEX session_first_prompt_commit_number ON session_first_prompt(commit_number);
 
 -- One session's timing figures: clocks, tool time, gaps, how it ended.
 CREATE TABLE session_timing (
@@ -108,30 +95,6 @@ CREATE TABLE session_lineage (
   issue             TEXT
 ) STRICT;
 CREATE INDEX session_lineage_root ON session_lineage(root, session_pk);
-
--- One line a transcript of a session can show, in reading order.
-CREATE TABLE transcript_line (
-  session_pk        INTEGER NOT NULL REFERENCES session(pk),
-  position          INTEGER NOT NULL,
-  source_key        BLOB,
-  message_pk        INTEGER,
-  event_pk          INTEGER,
-  time_bound        INTEGER,
-  row_key           BLOB,
-  body              BLOB NOT NULL,
-  class             INTEGER NOT NULL,
-  call_id           TEXT,
-  counts            BLOB,
-  PRIMARY KEY (session_pk, position)
-) STRICT, WITHOUT ROWID;
-CREATE INDEX transcript_line_message ON transcript_line(message_pk) WHERE message_pk IS NOT NULL;
-CREATE INDEX transcript_line_event ON transcript_line(event_pk) WHERE event_pk IS NOT NULL;
-CREATE INDEX transcript_line_call ON transcript_line(session_pk, call_id, position, class)
-  WHERE call_id IS NOT NULL;
-CREATE INDEX transcript_line_row ON transcript_line(session_pk, row_key) WHERE row_key IS NOT NULL;
-CREATE INDEX transcript_line_prompt ON transcript_line(session_pk, position) WHERE class & 63 = 32;
-CREATE INDEX transcript_line_compaction ON transcript_line(session_pk, position) WHERE class & 15 = 9;
-CREATE INDEX transcript_line_microcompaction ON transcript_line(session_pk, position) WHERE class & 15 = 10;
 
 -- One git commit a session's records link it to.
 CREATE TABLE commit_link (

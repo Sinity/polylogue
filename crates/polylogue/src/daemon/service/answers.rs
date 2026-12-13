@@ -3,14 +3,12 @@ use super::Daemon;
 use crate::brief::{self, BriefRequest};
 use crate::daemon::Failure;
 use command_surface::{Answer, Outcome};
-use polylogue_model::user::{Delivery, UserWrite};
+use polylogue_model::user::{Delivery, StepWrite, UserWrite};
 use polylogue_model::{Cause, Code};
 use polylogue_reading::operation::{Context, Invocation};
 use polylogue_store::{StoreError, archive::writer::Committed, user_writes};
 use serde_json::Value;
-use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Instant;
 
 /// A query's answer over a snapshot missing `missing`: degraded, with the
 /// missing work's sentences, when the index has not caught up or a part is
@@ -166,6 +164,12 @@ pub(crate) fn advisory_silence() -> Answer<crate::brief::BriefReply> {
     })
 }
 
+pub(crate) struct ContextRead<'a> {
+    pub reader: polylogue_store::Reader<'a>,
+    pub pending: &'a [polylogue_model::user::UserRequest],
+    pub reserve: Option<&'a polylogue_store::read::limit::ReadLimit>,
+}
+
 /// Prepares context and writes nothing. For a hook (`for_hook`) the answer
 /// also carries the delivery the context becomes: its ID, chosen before
 /// the text is prepared and written into it, and the record the hook hands
@@ -180,10 +184,15 @@ pub(crate) fn context(
     for_hook: bool,
     budget_tokens: command_surface::TokenBudget,
     operation: &Arc<Context>,
+    read: ContextRead<'_>,
 ) -> Answer<crate::brief::BriefReply> {
     use polylogue_store::read::limit::ReadLimit;
     let is_advisory = matches!(ask, BriefRequest::Advisory { .. });
-    let is_compact = matches!(ask, BriefRequest::Compact { .. });
+    let ContextRead {
+        reader,
+        pending: pending_deliveries,
+        reserve: brief_limit,
+    } = read;
     // One advisory at a time per recipient session, and none within its
     // cooldown; other sessions' advisories go on beside it.
     let reservation = if let BriefRequest::Advisory { session, .. } = ask {
@@ -196,13 +205,6 @@ pub(crate) fn context(
         }
     } else {
         None
-    };
-    // Read pending records before opening the snapshot, so every accepted
-    // delivery is represented here or in the committed rows we read.
-    let pending_deliveries = if is_compact {
-        Vec::new()
-    } else {
-        d.writer().archive().pending_deliveries()
     };
     let pending_refs: Vec<_> = pending_deliveries
         .iter()
@@ -217,22 +219,10 @@ pub(crate) fn context(
         })
         .collect();
     let request_limit = ReadLimit::current();
-    let brief_limit = match (ask, &request_limit) {
-        (BriefRequest::SessionStart { .. }, Some(limit)) => limit.deadline().map(|deadline| {
-            let left = deadline.saturating_duration_since(Instant::now());
-            ReadLimit::at(
-                deadline
-                    .checked_sub(answer_reserve(left))
-                    .unwrap_or(deadline),
-                limit.cancellation.child(),
-            )
-        }),
-        _ => None,
-    };
     let prepare = || -> Result<_, Box<Answer<crate::brief::BriefReply>>> {
-        let reader = d.reads.reader().map_err(|e| Box::new(store_error(&e)))?;
         // A settings error stays the reason similarity cannot rank.
-        let provider = if is_advisory || is_compact {
+        let search = matches!(ask, BriefRequest::Words { .. });
+        let provider = if !search {
             Ok(None)
         } else {
             let settings = reader
@@ -248,10 +238,14 @@ pub(crate) fn context(
             |q: &str| super::super::query::ranking_similarity(&reader, &d.warm, &provider, q);
         let near: Option<&crate::daemon::query::NearFn<'_>> =
             (!matches!(provider, Ok(None))).then_some(&near);
-        let ranking_identity = crate::embeddings::ranking_key(
-            &reader,
-            provider.as_ref().ok().and_then(Option::as_ref),
-        );
+        let ranking_identity = search
+            .then(|| {
+                crate::embeddings::ranking_key(
+                    &reader,
+                    provider.as_ref().ok().and_then(Option::as_ref),
+                )
+            })
+            .flatten();
         let position = reader
             .read_position()
             .map_err(|e| Box::new(store_error(&e)))?;
@@ -269,14 +263,13 @@ pub(crate) fn context(
         let prepared = brief::prepare(
             crate::brief::BriefContext {
                 reader: &reader,
-                pending_deliveries: &pending_deliveries,
+                pending_deliveries,
                 coverage: coverage.as_ref(),
                 delivery_id: &request_id,
                 context: operation,
                 ranking_identity: ranking_identity.as_deref(),
                 near,
             },
-            &d.scope,
             &pending_refs,
             ask,
             budget_tokens,
@@ -293,18 +286,23 @@ pub(crate) fn context(
             }
             _ => Box::new(store_error(&e)),
         })?;
+        reader
+            .scope_token()
+            .check()
+            .map_err(|e| Box::new(store_error(&e)))?;
         Ok((prepared, prepared_position, coverage))
     };
     let prepared = match &brief_limit {
         Some(limit) => limit.scope(prepare),
         None => prepare(),
     };
+    drop(reader);
     // An advisory never blocks and fails open: preparation that runs out of
     // its 20 ms cap (intersected with the caller's bound), or whose
     // selection changed under it, answers with nothing on every surface. A
     // store failure is reported, never read as an empty advisory.
     let silent = advisory_silence;
-    let (prepared, prepared_position, coverage) = match prepared {
+    let (mut prepared, prepared_position, coverage) = match prepared {
         Ok(prepared) => prepared,
         Err(answer)
             if is_advisory
@@ -339,6 +337,10 @@ pub(crate) fn context(
         };
         return crate::daemon::execution::stopped_read(&error, "context", text, limit);
     }
+    if for_hook {
+        // Seal the same text the hook will give the harness in the receipt.
+        prepared.text = polylogue_render::terminal::escape(&prepared.text);
+    }
     let record = (for_hook && !prepared.empty).then(|| Delivery {
         recipient_kind: if ask.recipient().is_some() {
             "session".into()
@@ -370,10 +372,9 @@ pub(crate) fn context(
     })
 }
 
-/// Queues what a hook reports about a delivery and answers at once; a
-/// repeated request ID is applied once. The hook waits only for the
-/// hand-over and may have exited before the daemon reads its request; what
-/// it reports has happened, so it is recorded whether or not the caller is
+/// A claimed delivery waits for its committed receipt. Prepared context
+/// queues its full record for the existing advice and brief overlay. Both
+/// report output that already happened, whether or not the caller is
 /// still connected. A receipt that carries `record` (context the daemon
 /// prepared for the hook) writes the delivery and its `delivered` outcome
 /// together, under the delivery's own ID; a receipt without one adds an
@@ -387,6 +388,18 @@ pub(crate) fn delivery_event(
     detail: Option<String>,
     record: Option<Delivery>,
 ) -> Answer<Value> {
+    // Only the daemon observer can attribute native transcript evidence.
+    if matches!(
+        outcome,
+        polylogue_model::DeliveryOutcome::InConversation
+            | polylogue_model::DeliveryOutcome::Tracking
+            | polylogue_model::DeliveryOutcome::Closed
+            | polylogue_model::DeliveryOutcome::Routed
+    ) {
+        return Failure::bad_value("that event requires native delivery evidence").answer();
+    }
+    let receipt =
+        record.is_none() && invocation.authorship.via == polylogue_model::authorship::Channel::Hook;
     let request = match record {
         Some(record) if outcome == polylogue_model::DeliveryOutcome::Delivered => {
             invocation.request(delivery, UserWrite::Delivered(record))
@@ -399,7 +412,7 @@ pub(crate) fn delivery_event(
             .answer();
         }
         // A hand-over the session's hook reports went through the hook;
-        // what it saw in the transcript is evidence, through no channel.
+        // a separate observation establishes transcript inclusion.
         None => invocation.request(
             request_id,
             UserWrite::DeliveryEvent {
@@ -414,11 +427,27 @@ pub(crate) fn delivery_event(
         ),
     };
     let id = request.id.clone();
-    match d.writer().archive().accept_delivery(request) {
-        Ok(written) => {
-            d.acts.watch_delivery(&id, written);
-            Answer::ok(serde_json::json!({ "id": id, "queued": true }))
-        }
+    if receipt {
+        return match d
+            .acts
+            .reports
+            .while_open(|| {
+                d.writer()
+                    .archive()
+                    .accept_delivery(request)
+                    .and_then(|wait| {
+                        wait.recv()
+                            .map_err(|_| polylogue_store::StoreError::WriterGone)?
+                    })
+            })
+            .unwrap_or(Err(polylogue_store::StoreError::Stopped))
+        {
+            Ok(_) => Answer::ok(serde_json::json!({"id": id, "queued": false})),
+            Err(error) => store_error(&error),
+        };
+    }
+    match d.acts.queue_delivery(d.writer().archive(), &id, request) {
+        Ok(()) => Answer::ok(serde_json::json!({ "id": id, "queued": true })),
         Err(error) => store_error(&error),
     }
 }
@@ -454,12 +483,12 @@ pub(crate) fn submit_result(
     w: UserWrite,
     selected_scope: Option<polylogue_store::ReadScopeToken>,
 ) -> Answer<Committed<user_writes::WriteResult>> {
-    submit_authored(d, invocation, request_id, w, selected_scope, None)
+    submit_authored(d, invocation, request_id, w.into(), selected_scope, None)
 }
 
 pub(crate) fn submit_step_result(
     call: &crate::daemon::handler::Call<'_>,
-    write: UserWrite,
+    write: impl Into<StepWrite>,
     scope: Option<polylogue_store::ReadScopeToken>,
 ) -> Answer<Committed<user_writes::WriteResult>> {
     let Some(line) = call.accepted_line else {
@@ -470,7 +499,7 @@ pub(crate) fn submit_step_result(
             call.daemon,
             call.invocation,
             call.request_id.into(),
-            write,
+            write.into(),
             scope,
             Some(step),
         ),
@@ -482,7 +511,7 @@ fn submit_authored(
     d: &Daemon,
     invocation: &Invocation,
     request_id: String,
-    w: UserWrite,
+    w: StepWrite,
     selected_scope: Option<polylogue_store::ReadScopeToken>,
     step: Option<polylogue_model::authored::LineStep>,
 ) -> Answer<Committed<user_writes::WriteResult>> {
@@ -504,7 +533,15 @@ fn submit_authored(
     };
     let committed = match step {
         Some(step) => writes.archive().submit_step(submission, step),
-        None => writes.archive().submit(submission, None),
+        None => writes.archive().submit(
+            submission.map_write(|write| {
+                let StepWrite::Ready(write) = write else {
+                    unreachable!("independent writes are concrete")
+                };
+                write
+            }),
+            None,
+        ),
     };
     match committed {
         Ok(committed) => Answer::ok(committed),
@@ -595,20 +632,8 @@ pub(crate) fn shutting_down() -> Failure {
     Failure::shutting_down("the daemon has stopped accepting requests")
 }
 
-/// Resolve bulk targets through the same pinned selection and acknowledged
-/// execution lifecycle used by reads. The returned references keep the rows' own grain.
-pub(crate) fn query_targets(
-    d: &Daemon,
-    reader: &polylogue_store::Reader<'_>,
-    query: &str,
-    invocation: &polylogue_reading::operation::Invocation,
-) -> Result<Vec<polylogue_model::Reference>, Failure> {
-    query_targets_in(d, reader, query, invocation, None)
-}
-
-/// A browser selection additionally requires one stored row in its supplied
-/// conversation. The selection must resolve to exactly one message, and that
-/// message's recorded session membership must be exactly the supplied session.
+/// Resolve in the same operation as a line, with the browser's stricter
+/// requirement of one message in one recorded conversation.
 pub(crate) fn query_targets_in(
     d: &Daemon,
     reader: &polylogue_store::Reader<'_>,
@@ -616,139 +641,19 @@ pub(crate) fn query_targets_in(
     invocation: &polylogue_reading::operation::Invocation,
     container: Option<&polylogue_model::Reference>,
 ) -> Result<Vec<polylogue_model::Reference>, Failure> {
-    use polylogue_model::query_objects::{ExecutionPresentation, QueryRun, RunBinding};
-    crate::daemon::query::with_ranking(
+    use crate::daemon::query::{QueryRequest, SelectionUse, accept_selection, with_ranking};
+    with_ranking(
         reader,
         &d.warm,
         &d.config,
         invocation.allows_model_calls(),
-        |ranking_identity, near| {
-            let operation = d.resolve_operation_context(invocation.clone())?;
-            let ask = crate::daemon::query::QueryRequest::new(query, Arc::clone(&operation))
-                .ranked(ranking_identity.clone(), near);
-            let options = crate::daemon::query::execution_options(
-                reader,
-                &ask,
-                uuid::Uuid::new_v4().as_u128() as u64,
-            )?;
-            let selection = reader.prepare_query_selection(query, &options)?;
-            if selection.program().shape != polylogue_query::Shape::Rows {
-                return Err(Failure::bad_request(
-                    "annotations require identifiable rows, not a grouped or aggregate population",
-                ));
-            }
-            let object = selection.query_object()?;
-            let query_options = polylogue_store::query::execute::options_snapshot(
-                &options,
-                false,
-                ranking_identity,
-            )?;
-            let accepted = operation
-                .invocation()
-                .accepted_request()
-                .map(serde_json::to_value)
-                .transpose()
-                .map_err(Failure::internal)?;
-            let mut binding = selection.execution_binding(
-                query_options,
-                ExecutionPresentation::Query,
-                accepted,
-            )?;
-            binding
-                .replay
-                .context
-                .versions
-                .extend(operation.cursor_versions());
-            let run = QueryRun {
-                id: polylogue_reading::operation::new_run_id(),
-                query_id: Some(selection.query_id()),
-                at: operation.invocation().at,
-                read_position: reader.read_position()?,
-                machine: operation.invocation().machine.clone(),
-                authorship: operation.invocation().authorship.clone(),
-                binding: RunBinding::Original {
-                    execution: Box::new(binding),
-                },
-            };
-            let hash = run.binding_hash().map_err(Failure::internal)?;
-            let writes = &d.writer();
-            operation.invocation().check_parent_lifetime()?;
-            polylogue_reading::execution::record(
-                writes,
-                operation.invocation().parent_lifetime(),
-                Some(object),
-                run,
-                hash,
-                || d.config.requests.now(),
-                || (|| {
-                    if !selection.program().incomplete.is_empty() {
-                        return Err(Failure::not_yet_available(
-                            "the query population is incomplete; no annotation was written",
-                        ));
-                    }
-                    let mut row_count = 0_u64;
-                    let mut targets = Vec::new();
-                    let mut seen = HashSet::new();
-                    reader.visit_selection::<Failure>(&selection, polylogue_store::read::VisitFrom::First, Some(near), |row| {
-                        row_count = row_count
-                            .checked_add(1)
-                            .ok_or_else(|| Failure::internal("selected row count exceeds u64"))?;
-                        let reference = row
-                            .target
-                            .as_ref()
-                            .map(polylogue_model::read::ReadTarget::reference)
-                            .ok_or_else(|| {
-                                Failure::not_yet_available(
-                                    "the selected row has no source reference",
-                                )
-                            })?;
-                        if seen.insert(reference.clone()) {
-                            targets.push(reference);
-                        }
-                        Ok(std::ops::ControlFlow::Continue(()))
-                    })?;
-                    if let Some(polylogue_model::Reference::Session(expected)) = container {
-                        let Some(polylogue_model::Reference::Message(message)) = targets.first()
-                        else {
-                            return Err(Failure::conflict(match targets.first() {
-                                None => "the supplied message is missing, ambiguous or belongs to another conversation; capture the conversation and retry".to_string(),
-                                Some(first) => format!(
-                                    "the supplied source is not a recorded message; the query selected {row_count} rows, first {first}"
-                                ),
-                            }));
-                        };
-                        let mut memberships = 0_u8;
-                        let mut matches = false;
-                        reader.visit_message_sessions(message, |session| {
-                            memberships += 1;
-                            matches = &session == expected;
-                            Ok(if memberships == 2 {
-                                std::ops::ControlFlow::Break(())
-                            } else {
-                                std::ops::ControlFlow::Continue(())
-                            })
-                        })?;
-                        if memberships != 1 || !matches {
-                            return Err(Failure::conflict(
-                                "the message has missing, ambiguous or mismatching recorded conversation membership",
-                            ));
-                        }
-                    }
-                    if container.is_some() && row_count != 1 {
-                        return Err(Failure::conflict(
-                            "the supplied message is missing or ambiguous; capture the conversation and retry",
-                        ));
-                    }
-                    let count = u64::try_from(targets.len())
-                        .map_err(|_| Failure::internal("selected row count exceeds u64"))?;
-                    Ok(polylogue_reading::execution::InvocationResult {
-                        value: targets,
-                        count: Some(count),
-                        exact: selection.program().incomplete.is_empty(),
-                        next: None,
-                    })
-                })().map_err(|failure: Failure| polylogue_reading::Error::Operation(failure.error)),
-            ).map_err(Failure::from)
+        |identity, near| {
+            let ask = QueryRequest::new(query, d.resolve_operation_context(invocation.clone())?)
+                .ranked(identity, near);
+            let usage = container.map_or(SelectionUse::Targets, SelectionUse::Browser);
+            accept_selection(reader, &ask, Some(d), usage)?
+                .references
+                .ok_or_else(|| Failure::bad_request("annotations require identifiable rows"))
         },
     )
 }

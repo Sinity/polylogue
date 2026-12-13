@@ -1,4 +1,5 @@
 use super::*;
+use polylogue_model::{CopyMode, CopyObservation, CopyRun};
 
 fn relationship_version(w: &TestArchive) -> polylogue_model::BlobHash {
     let pool = ReadPool::open(&w.archive).unwrap();
@@ -37,7 +38,7 @@ fn chain_replacement_keeps_the_relationship_revision_but_retraction_changes_it()
     assert_ne!(before, empty);
     let mut replacement = original.clone();
     let mut parse = Replacement::new().unwrap();
-    parse.push(&mut replacement.parse[0]).unwrap();
+    parse.push(replacement.parse.remove(0)).unwrap();
     w.writer
         .replace_chain(replacement.input, stored.chain, replacement.length, parse)
         .unwrap();
@@ -50,7 +51,7 @@ fn chain_replacement_keeps_the_relationship_revision_but_retraction_changes_it()
     let mut removed = original;
     removed.parse[0].output.links.clear();
     let mut parse = Replacement::new().unwrap();
-    parse.push(&mut removed.parse[0]).unwrap();
+    parse.push(removed.parse.remove(0)).unwrap();
     w.writer
         .replace_chain(removed.input, stored.chain, removed.length, parse)
         .unwrap();
@@ -74,6 +75,112 @@ fn relation(parent: &str, child: &str) -> polylogue_model::Link {
 fn child_relations(w: &TestArchive, parent: &str) -> Vec<crate::lineage::SessionLink> {
     let pool = ReadPool::open(&w.archive).unwrap();
     pool.reader().unwrap().child_links(&sid(parent)).unwrap()
+}
+
+#[test]
+fn replacing_a_non_copy_link_updates_both_ends_and_preserves_the_other_origin() {
+    use crate::lineage::SessionLink;
+
+    let w = test_archive();
+    let anchor = text_message("anchor", "parent", Role::User, "continue here", None);
+    let unrelated = text_message("unrelated", "other", Role::User, "still here", None);
+    let mut origin = batch(
+        "origin",
+        Route::Live,
+        0,
+        vec![row(0, anchor.clone())],
+        &["parent", "child", "new-parent", "new-child"],
+    );
+    origin.parse[0]
+        .output
+        .links
+        .push(relation("parent", "child"));
+    let stored_origin = w
+        .store_reading(origin.clone(), Some(&SOURCE_RECORD))
+        .unwrap();
+    let source = batch(
+        "second-origin",
+        Route::Live,
+        0,
+        vec![row(0, unrelated.clone())],
+        &["other"],
+    );
+    let stored_source = w.store_reading(source.clone(), Some(&[b's'; 100])).unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let check = |old: &[SessionLink], new: &[SessionLink]| {
+        let reader = pool.reader().unwrap();
+        for (parent, child, expected) in
+            [("parent", "child", old), ("new-parent", "new-child", new)]
+        {
+            assert_eq!(reader.child_links(&sid(parent)).unwrap(), expected);
+            assert_eq!(reader.parent_links(&sid(child)).unwrap(), expected);
+        }
+        assert_eq!(
+            reader.messages(&sid("other"), false).unwrap(),
+            std::slice::from_ref(&unrelated)
+        );
+    };
+    let replace = |batch: &Batch, chain, links| {
+        let mut part = batch.parse[0].clone();
+        part.output.links = links;
+        let mut replacement = Replacement::new().unwrap();
+        replacement.push(part).unwrap();
+        w.writer
+            .replace_chain(batch.input.clone(), chain, batch.length, replacement)
+            .unwrap();
+        assert!(w.writer.flush().unwrap().errors.is_empty());
+    };
+
+    let original = SessionLink {
+        parent: "claude-code:parent".into(),
+        child: "claude-code:child".into(),
+        kind: "continuation".into(),
+        reason: None,
+        copies_prefix: false,
+        branch_point: None,
+        spawning_call: None,
+    };
+    let original_only = std::slice::from_ref(&original);
+    check(original_only, &[]);
+
+    let mut refined = relation("parent", "child");
+    refined.branch_point = Some(anchor.id);
+    replace(&source, stored_source.chain, vec![refined]);
+    check(
+        &[SessionLink {
+            branch_point: Some("claude-code:anchor".into()),
+            ..original.clone()
+        }],
+        &[],
+    );
+
+    let before = record();
+    replace(
+        &source,
+        stored_source.chain,
+        vec![relation("new-parent", "new-child")],
+    );
+    let after = record();
+    assert_eq!(after.composed_messages, before.composed_messages);
+    assert_eq!(
+        after.sessions_composed_whole,
+        before.sessions_composed_whole
+    );
+    check(
+        original_only,
+        &[SessionLink {
+            parent: "claude-code:new-parent".into(),
+            child: "claude-code:new-child".into(),
+            ..original.clone()
+        }],
+    );
+
+    replace(&source, stored_source.chain, vec![]);
+    check(original_only, &[]);
+    replace(&origin, stored_origin.chain, vec![]);
+    check(&[], &[]);
 }
 
 #[test]
@@ -150,7 +257,7 @@ fn status_session_totals_follow_transcripts_links_and_hidden_notes() {
 
     source.parse[0].output.links.clear();
     let mut replacement = Replacement::new().unwrap();
-    replacement.push(&mut source.parse[0]).unwrap();
+    replacement.push(source.parse[0].clone()).unwrap();
     w.writer
         .replace_chain(source.input, stored.chain, source.length, replacement)
         .unwrap();
@@ -193,6 +300,83 @@ fn status_session_totals_follow_transcripts_links_and_hidden_notes() {
 }
 
 #[test]
+fn status_totals_subtract_overlapping_hides_once_until_the_last_withdrawal() {
+    use crate::fixture::writer::{bash, prose};
+    use polylogue_model::{Reference, RevisionReference, user::UserWrite};
+
+    let mut w = test_archive();
+    w.write("shown", prose("shown", 0, 1, "visible"));
+    w.write("other", bash("other", 0, 10, "true", true, ""));
+    w.writer.summarize().unwrap();
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let counts = |r: &crate::Reader<'_>| {
+        let s = r.status(&[]).unwrap();
+        (s.sessions, s.sessions_physical, s.messages, s.tool_calls)
+    };
+    let target = "session:claude-code:other";
+    let before = pool.reader().unwrap();
+    let index = before.read_position().unwrap().index;
+    assert_eq!(counts(&before), (2, 2, 3, 1));
+    let a = w.note("hidden", None, None, target);
+    // Two independent heads. A second local assertion would revise the first.
+    let b = w.restore_note("hidden", None, None, target);
+    let hidden = pool.reader().unwrap();
+    assert_eq!(counts(&hidden), (1, 1, 1, 0));
+    assert_eq!(hidden.origin_sessions().unwrap()[0].sessions, 2);
+    assert_eq!(counts(&before), (2, 2, 3, 1));
+    drop(before);
+    let withdraw = |id: String| {
+        w.user(UserWrite::WithdrawAnnotations {
+            targets: vec![Reference::Annotation(RevisionReference::exact(
+                id.clone(),
+                id,
+            ))],
+            reason: None,
+        })
+        .unwrap();
+        let r = pool.reader().unwrap();
+        assert_eq!(r.read_position().unwrap().index, index);
+        counts(&r)
+    };
+    assert_eq!(withdraw(a), (1, 1, 1, 0));
+    assert_eq!(withdraw(b), (2, 2, 3, 1));
+    assert_eq!(counts(&hidden), (1, 1, 1, 0));
+}
+
+#[test]
+fn status_totals_retraction_still_publishes_removed_sessions_in_the_feed() {
+    let w = test_archive();
+    let mut source = batch("source", Route::Live, 0, vec![], &["gone"]);
+    let stored = w
+        .store_reading(source.clone(), Some(&SOURCE_RECORD))
+        .unwrap();
+    w.writer.flush().unwrap();
+    w.writer.summarize().unwrap();
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let before = pool.reader().unwrap();
+    let position = before.read_position().unwrap();
+    assert_eq!(before.status(&[]).unwrap().sessions_physical, 1);
+    source.parse[0].output.sessions.clear();
+    let mut replacement = Replacement::new().unwrap();
+    replacement.push(source.parse.remove(0)).unwrap();
+    w.writer
+        .replace_chain(source.input, stored.chain, source.length, replacement)
+        .unwrap();
+    let after = pool.reader().unwrap();
+    assert_eq!(after.status(&[]).unwrap().sessions_physical, 0);
+    assert!(after.origin_sessions().unwrap().is_empty());
+    let mut options =
+        crate::fixture::options::query_options("2026-01-01T00:00:00Z", "UTC", 0, &["claude-code"]);
+    options.fields = vec!["kind".into(), "ref".into()];
+    let feed = crate::query::compile(&format!("feed where after:{position}"), &options).unwrap();
+    let rows = after.query_rows(&feed).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["kind"], "removed");
+    assert_eq!(rows[0]["ref"], "claude-code:gone");
+    assert_eq!(before.status(&[]).unwrap().sessions_physical, 1);
+}
+
+#[test]
 fn copied_prefix_enrichment_changes_visible_relations_and_the_cursor_version() {
     let w = test_archive();
     let mut original = batch("edge", Route::Live, 0, vec![], &["parent", "child"]);
@@ -205,14 +389,15 @@ fn copied_prefix_enrichment_changes_visible_relations_and_the_cursor_version() {
     let before = relationship_version(&w);
     assert!(!child_relations(&w, "parent")[0].copies_prefix);
     let mut copied = batch("physical-copy", Route::Live, 0, vec![], &[]);
-    copied.parse[0]
-        .output
-        .prefix_copies
-        .push(polylogue_model::PrefixCopy {
+    copied.parse[0].output.copies.push(CopyObservation::Source {
+        run: CopyRun {
             parent: sid("parent"),
             child: sid("child"),
-            explicit_members: false,
-        });
+            mode: CopyMode::FromChain,
+            source: None,
+        },
+        expected_members: None,
+    });
     w.store_reading(copied, Some(&SOURCE_RECORD)).unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
     assert!(child_relations(&w, "parent")[0].copies_prefix);
@@ -273,7 +458,7 @@ fn relations_read_in_coordinate_order_whatever_was_stored_first() {
     );
     partial.parse[0].output.links.clear();
     let mut parse = Replacement::new().unwrap();
-    parse.push(&mut partial.parse[0]).unwrap();
+    parse.push(partial.parse[0].clone()).unwrap();
     w.writer
         .replace_chain(partial.input, stored.chain, partial.length, parse)
         .unwrap();

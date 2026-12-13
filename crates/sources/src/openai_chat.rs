@@ -101,11 +101,6 @@ static MESSAGE_FIELDS: Fields = Fields::new(
 );
 
 impl ExportParser for OpenAiChat {
-    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
-        // Chat messages in this export state no time; the parser sets none.
-        |_| None
-    }
-
     fn scan(
         &mut self,
         input: &str,
@@ -115,7 +110,7 @@ impl ExportParser for OpenAiChat {
         self.state = ChatState::default();
         let (metadata, stats) =
             crate::export::scan_array_or_nested(reader, &["messages"], |range, raw| {
-                item.push(range, Vec::new(), None, raw.get().as_bytes())
+                item.push(range, Default::default(), raw.get().as_bytes())
             })?;
         self.state.metadata = Some((format!("~{input}"), metadata));
         Ok(stats)

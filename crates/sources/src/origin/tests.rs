@@ -40,6 +40,7 @@ fn every_spool_lies_in_polylogue_s_state_directory() {
                 "browser-capture",
                 PathBuf::from("polylogue/browser-capture")
             ),
+            ("browser-file", PathBuf::from("polylogue/browser-capture")),
             ("ai-studio", PathBuf::from("polylogue/drive/ai-studio")),
             (
                 "ai-studio-drive-attachment",
@@ -60,6 +61,19 @@ fn the_shell_assistant_receiver_owns_admission() {
     assert!(origin.locations.is_empty());
     assert!(origin.spool_dir().is_none());
     assert!(!origin.importable());
+}
+
+#[test]
+fn browser_file_outcomes_are_versioned_without_a_row_parser() {
+    let origin = by_name("browser-file").unwrap();
+    assert!(!origin.importable());
+    assert!(matches!(origin.import.alone, StandaloneRule::No));
+    assert_eq!(origin.support, Support::Kept);
+    assert_eq!(
+        origin.parse_version(),
+        format!("browser-file={}", crate::browser_file::PART.version)
+    );
+    assert!((origin.open)(Path::new("chatgpt/outcome.pfile")).is_none());
 }
 
 #[test]
