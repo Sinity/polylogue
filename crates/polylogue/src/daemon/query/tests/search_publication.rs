@@ -85,7 +85,7 @@ fn removing_postings_cannot_cross_a_read_opening_between_files() {
         let release = fault::ReleaseOnDrop;
         fault::wait_held();
         // This only reparses stored bytes and therefore need not take the
-        // archive publication lock. The later shard publish needs it.
+        // snapshot lock. The later shard publish needs it.
         let (send, reparsed) = std::sync::mpsc::sync_channel(1);
         let writer = &mut archive;
         scope.spawn(move || {

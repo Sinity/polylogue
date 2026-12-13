@@ -5,7 +5,7 @@ use polylogue_model::bundle::{ImportedEventIdentity, InputEventRecord, StatedSou
 use polylogue_model::{Event, SessionId};
 
 /// The columns [`session_event`] reads from the shown event (`e`), its
-/// selected statement (`p`) and its displayed session (`s`).
+/// chosen statement (`p`) and its displayed session (`s`).
 pub(crate) const SESSION_EVENT_COLUMNS: &str =
     "p.content_group,p.content_start,p.content_length,p.data_length,s.id,e.after_message_id";
 

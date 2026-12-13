@@ -107,7 +107,7 @@ Page work uses the same verbs as everything else. `edit` opens a page in your ed
 
 ### Discussion
 
-Discussion is annotations about a page or its parts that are not placed on it: challenges, qualifications, questions and replies. `note` on `page:X` without `--section` (and not `--as heading` or `--as page`) writes about the page and places nothing; on `page:X#ANCHOR` it writes about that section or slot. Discussion shows in the margin beside what it is about and in the page's discussion panel ([web-views.md](web-views.md#the-page-view)), and in the terminal as a count under the slot with the line that reads it.
+Discussion is annotations about a page or its parts that are not placed on it: challenges, caveats, questions and replies. `note` on `page:X` without `--section` (and not `--as heading` or `--as page`) writes about the page and places nothing; on `page:X#ANCHOR` it writes about that section or slot. Discussion shows in the margin beside what it is about and in the page's discussion panel ([web-views.md](web-views.md#the-page-view)), and in the terminal as a count under the slot with the line that reads it.
 
 - `polylogue page:flaky-ci note 'should this cover Codex too?' --as question`
 - `polylogue page:flaky-ci#7q2m note 'which test?' --as question`

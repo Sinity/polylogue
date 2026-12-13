@@ -392,7 +392,7 @@ it("a conversation with a terminally unavailable file leaves a visible incomplet
 });
 
 
-it("verifies the accepted scope before fetching on a replacement profile and counts a fresh census", async () => {
+it("verifies the accepted scope before fetching on a replacement profile and counts again", async () => {
   const binding = { kind: "provider", scope: "workspace-a" };
   const calls = [];
   const run = setup({

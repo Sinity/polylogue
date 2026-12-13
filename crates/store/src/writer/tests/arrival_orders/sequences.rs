@@ -2211,7 +2211,7 @@ fn correcting_an_exports_activity_reselects_its_unchanged_competing_claims() {
         check(&w, selected);
     }
     // Both prefixes match their stored seals. Rereading just the first
-    // one must already change the selected statement, before its rival is replayed.
+    // one must already change the chosen statement before its rival is replayed.
     assert_eq!(
         w.writer.again(Again::Origin("claude-code".into())).unwrap(),
         2

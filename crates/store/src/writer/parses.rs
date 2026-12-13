@@ -30,7 +30,7 @@ pub(crate) struct ChangedNames {
     pub(in crate::writer) prepared: super::session_rows::PreparedValues,
     /// Sessions whose stated message membership or ancestry has changed.
     pub message_facts: BTreeMap<String, super::session_rows::MessageScope>,
-    /// Displayed IDs to elect, including destinations that lost a source.
+    /// Displayed IDs to choose a statement for, including destinations that lost a source.
     pub events: BTreeSet<String>,
     /// Written statements grouped by the session whose aliases could
     /// rename them. Previously renamed statements always need resolution.
@@ -652,14 +652,14 @@ fn write_documents(
                 .ok_or_else(|| StoreError::stored(0, "unknown stored route"))?;
             let order = document_source_order(body)?;
             let parses = [
-                compose::DocumentClaim {
+                compose::StatedDocument {
                     input: chain.input,
                     source_order: order.revision(),
                     time: order.source_time,
                     route: stored_route,
                     hash: stored_hash,
                 },
-                compose::DocumentClaim {
+                compose::StatedDocument {
                     input: chain.input,
                     source_order: row.source_sequence.or(row.source_revision),
                     time,
@@ -903,9 +903,9 @@ pub(crate) fn read_version_parse(
 ) -> Result<Option<StoredParse>> {
     let mut found = Vec::new();
     for id in ids {
-        for held in super::session_rows::message_statements(conn, id)? {
-            if held.hash == hash {
-                found.push(held);
+        for existing in super::session_rows::message_statements(conn, id)? {
+            if existing.hash == hash {
+                found.push(existing);
             }
         }
     }
@@ -927,14 +927,14 @@ pub(super) fn merge_version(
     use polylogue_model::bundle::BlockUnion;
     let mut merged: Option<BlockUnion> = None;
     let mut locations = HashMap::new();
-    for held in sources {
+    for existing in sources {
         let stored = read_known_parse(
             conn,
             reader,
-            &held.text_keys,
-            &held.layout,
-            &held.hash,
-            held.stored,
+            &existing.text_keys,
+            &existing.layout,
+            &existing.hash,
+            existing.stored,
         )?;
         for ((&ordinal, piece), text_id) in stored
             .selection

@@ -1630,7 +1630,7 @@ fn original_kept_bodies_retain_their_recorded_units_and_reference_columns() {
             .unwrap();
         assert_eq!(
             stored, original_rows,
-            "original row bytes survive admission"
+            "original row bytes survive the commit"
         );
         let prepared = reader
             .prepare_query_selection(&format!("result:{id}"), &all_columns_options())

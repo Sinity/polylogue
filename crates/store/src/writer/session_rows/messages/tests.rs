@@ -60,7 +60,7 @@ fn parent_selection_uses_structural_and_credit_order_after_withdrawal() {
             .iter()
             .map(|&i| {
                 let held = &standing[i];
-                compose::MessageClaim {
+                compose::StatedMessage {
                     input: &held.input,
                     route: held.route,
                     kind: None,

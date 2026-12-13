@@ -207,7 +207,7 @@ fn fields_expose_their_construct() {
         .iter()
         .find(|e| e["name"] == "clustered_time")
         .unwrap();
-    assert_eq!(field["construct"]["catalog"], "K15");
+    assert_eq!(field["construct"]["name"], "session_span");
 }
 
 /// `help capabilities` (docs/interfaces.md, Operation table) publishes what

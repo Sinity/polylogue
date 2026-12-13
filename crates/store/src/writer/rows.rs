@@ -164,7 +164,7 @@ pub(crate) fn write_append(
              WHERE input_pk = ?1 AND chain = ?2 AND stated_activity_at IS NOT ?3",
             )?
             .execute(params![input_pk, chain, stated])?;
-        // A correction anywhere in the export can change the selected statement of
+        // A correction anywhere in the export can change the chosen statement of
         // an unchanged message. Sole statements have no rival to outrank.
         if changed != 0 && known.is_some() {
             reselect_shared_messages(tx, input_pk, chain, touched)?;

@@ -249,7 +249,7 @@ fn delivery_facts(
                 control: None,
             },
             // A message resumed headlessly was accepted for the resume. A
-            // hook's statement or the sweep proves only that it waited in the
+            // hook's claim or the sweep proves only that it waited in the
             // mailbox, where a resume no longer queued waits too.
             ("send", "message") => DeliveryFacts {
                 channel: any(Channel::Resume).then_some(Channel::Resume),

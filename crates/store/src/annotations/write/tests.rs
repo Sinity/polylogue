@@ -933,8 +933,8 @@ fn slot_links(conn: &Connection) -> Vec<(String, String, bool)> {
     .unwrap()
 }
 
-/// Both callers saw an absent name. The selected statement supplies the actual
-/// title and layout, and the loser reserves its skipped header ordinal.
+/// Both callers saw an absent name. The creator whose write commits first supplies the actual
+/// title and layout, and the other creator reserves its skipped header ordinal.
 #[test]
 fn a_concurrent_creator_places_on_the_page_that_exists() {
     let conn = db();

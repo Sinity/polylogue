@@ -103,7 +103,7 @@ impl ArchiveSender {
             .any(|item| !item.batch().parse.is_empty())
         {
             return Err(StoreError::internal(
-                "archive admission cannot carry parsed rows",
+                "an archive commit cannot carry parsed rows",
             ));
         }
         let (reply, wait) = sync_channel(1);
@@ -380,7 +380,7 @@ impl WriterThread {
             });
         }
         // Even a catalog-only change belongs to the history an index may
-        // have consulted. The capture counts advances only for source facts.
+        // have consulted. The capture count advances only for source facts.
         let number = self.bump(&tx)?;
         debug_assert_eq!(seq, number);
         let position = if captured {
@@ -402,7 +402,7 @@ impl WriterThread {
 
     pub(super) fn commit_capture(&self, tx: Transaction<'_>, seq: i64) -> Result<Position> {
         crate::fault::check("write.archive_commit", "")?;
-        // The parsing counts reads these input facts, independently of later
+        // Counting chains by state reads these input facts, independently of later
         // commits that only add history or authored records.
         tx.execute(
             "INSERT INTO inputs.meta(key,value) VALUES ('capture_commit',?1)
@@ -500,7 +500,7 @@ fn store_item(
         })
     {
         return Err(StoreError::SourceChanged(
-            "the stored head changed before admission",
+            "the stored head changed before the commit",
         ));
     }
     let mut repeated = false;

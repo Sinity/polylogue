@@ -177,7 +177,7 @@ fn shows_catch_up(missing: &[Missing]) -> bool {
 /// Whether stored files are still being read, as `reader`'s own snapshot
 /// shows it rather than the cached status snapshot: what a decision that
 /// acts on it reads (closing deliveries, resuming, starting another
-/// instance). The counts it reads advances from the last one by the inputs
+/// instance). The count it reads advances from the last one by the inputs
 /// captured or parsed since, so it costs about what those changes cost. A
 /// counts that cannot be read counts as catching up, which defers the act.
 pub(crate) fn catching_up_in(reader: &polylogue_store::Reader<'_>) -> bool {
@@ -221,7 +221,7 @@ impl StatusSnapshot {
         if let Ok(files) = &snapshot.files
             && previous.as_ref() != Some(files)
         {
-            d.writer().record_file_census(files.clone());
+            d.writer().record_file_counts(files.clone());
         }
         let runs = polylogue_store::activity::take_finished_runs();
         if !runs.is_empty() {

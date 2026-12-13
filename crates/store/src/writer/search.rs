@@ -159,7 +159,7 @@ struct FileThread {
 pub(super) struct Search {
     files: Vec<FileThread>,
     stop: crate::cancellation::Cancellation,
-    /// Fences handed to the file threads and not yet answered.
+    /// Search waits handed to the file threads and not yet answered.
     waits: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -220,8 +220,8 @@ impl Search {
             reply,
             Some(Arc::clone(&self.waits)),
         );
-        for (file, fence) in self.files.iter().zip(waits) {
-            if let Err(refused) = file.waits.send(fence) {
+        for (file, wait) in self.files.iter().zip(waits) {
+            if let Err(refused) = file.waits.send(wait) {
                 refused.0.answer(Err(StoreError::WriterGone));
             }
         }
@@ -313,21 +313,21 @@ impl Worker {
         }
     }
 
-    /// One turn of the thread: answers `fences`, or with none writes the
+    /// One turn of the thread: answers `waits`, or with none writes the
     /// next batch of the walk at `after`. Returns whether there is more to
     /// do at once.
     pub(super) fn step(&mut self, waits: Vec<SearchWait>, after: &mut Option<SearchKey>) -> bool {
         if !waits.is_empty() {
             let opened = self.open();
-            for fence in waits {
+            for wait in waits {
                 let result = match &opened {
-                    Ok(()) => self.finish(&fence),
+                    Ok(()) => self.finish(&wait),
                     Err(error) => Err(StoreError::Failed(polylogue_model::Failure::new(
                         "open the search index",
                         error,
                     ))),
                 };
-                fence.answer(result);
+                wait.answer(result);
             }
             self.restart(after);
             return true;
@@ -397,7 +397,7 @@ impl Worker {
         Ok(())
     }
 
-    fn finish(&mut self, fence: &SearchWait) -> Result<()> {
+    fn finish(&mut self, wait: &SearchWait) -> Result<()> {
         // What earlier walks wrote is settled first: a batch here reads the
         // queue rows those settles answer, as their commits left them.
         self.settled()?;
@@ -405,7 +405,7 @@ impl Worker {
         // `through`, or requeued behind this cursor, belongs to later catch-up.
         let mut after = FIRST_SEARCH_KEY;
         let walked = loop {
-            match self.batch(after, fence.through) {
+            match self.batch(after, wait.through) {
                 Ok(Some(next)) => after = next,
                 Ok(None) => break Ok(()),
                 Err(error) => break Err(error),

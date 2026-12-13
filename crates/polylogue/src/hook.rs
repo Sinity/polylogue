@@ -602,7 +602,7 @@ enum BriefAsk {
 /// daemon prepared for this hook, the record its receipt carries, since
 /// that context becomes a delivery only once it is written.
 #[derive(Debug, Clone, PartialEq)]
-struct Receipt {
+struct HookDelivery {
     id: String,
     record: Option<polylogue_model::user::Delivery>,
 }
@@ -610,7 +610,7 @@ struct Receipt {
 /// Context the hook hands the harness, with the deliveries it carries.
 #[derive(Debug, PartialEq)]
 struct Context {
-    deliveries: Vec<Receipt>,
+    deliveries: Vec<HookDelivery>,
     text: String,
     /// The text is the timeout notice alone, not prepared context.
     timed_out: bool,
@@ -630,7 +630,7 @@ impl Context {
             // An unreferenced missing-session notice still belongs in hook output.
             deliveries: reply
                 .delivery
-                .map(|id| Receipt {
+                .map(|id| HookDelivery {
                     id,
                     record: reply.record,
                 })
@@ -840,7 +840,7 @@ fn brief_of(data: Value) -> Result<crate::brief::BriefReply, HookNoAnswer> {
 /// Hands the daemon the receipt of a delivery the hook has written: with
 /// its record for context prepared for this hook, which is recorded only
 /// now.
-fn delivered(startup: &Startup, receipt: &Receipt, budget: Duration) {
+fn delivered(startup: &Startup, receipt: &HookDelivery, budget: Duration) {
     let deadline = HookDeadline::after(budget);
     let accepted = request_id(startup.client.clock.now())
         .map_err(HookNoAnswer::Exchange)
@@ -957,7 +957,7 @@ fn prompt_context(
 
 #[derive(Debug, PartialEq)]
 struct HookContext {
-    deliveries: Vec<Receipt>,
+    deliveries: Vec<HookDelivery>,
     text: String,
     session_start: bool,
 }
@@ -1146,14 +1146,14 @@ fn run_event(
             )
         });
     let responded = respond(harness, event, &payload, startup, until);
-    let mut receipts: Vec<Receipt> = Vec::new();
+    let mut receipts: Vec<HookDelivery> = Vec::new();
     let mut texts: Vec<String> = Vec::new();
     if let Some(context) = &responded {
         receipts.extend(context.deliveries.iter().cloned());
         texts.push(context.text.clone());
     }
     if let Some((claimed, text)) = &mail {
-        receipts.extend(claimed.iter().map(|id| Receipt {
+        receipts.extend(claimed.iter().map(|id| HookDelivery {
             id: id.clone(),
             record: None,
         }));
@@ -1305,7 +1305,7 @@ fn permission(
         if written.is_ok()
             && let Some(delivery) = data["delivery"].as_str()
         {
-            let receipt = Receipt {
+            let receipt = HookDelivery {
                 id: delivery.to_owned(),
                 record: None,
             };

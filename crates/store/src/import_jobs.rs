@@ -4,7 +4,7 @@
 //! every change ([`crate::user_writes`]), so two extension instances never
 //! run the same job.
 //!
-//! Each statement starts a generation. The first verified list response binds
+//! Each claim starts a generation. The first verified list response binds
 //! the job to the provider scope recorded in that authored request. Only
 //! the browser keeps traversal state.
 
@@ -80,7 +80,7 @@ impl Reader<'_> {
         read(self.conn()?, id)
     }
 
-    /// Return only the statement just granted, never a successor's authority.
+    /// Return only the claim just granted, never a successor's authority.
     pub fn import_claim(&self, id: &str, generation: &str) -> Result<ImportClaim> {
         let conn = self.conn()?;
         let job = read(conn, id)?.ok_or_else(|| refused("unknown_import_job"))?;
@@ -251,7 +251,7 @@ pub(crate) fn claim(
     Ok(job.id)
 }
 
-/// A new statement (even from the same profile) invalidates earlier reports.
+/// A new claim (even from the same profile) invalidates earlier reports.
 /// Return whether this generation has already verified a provider page.
 fn check_generation(job: &ImportJob, generation: &str) -> Result<bool> {
     let mut verified = false;
@@ -296,7 +296,7 @@ fn binding(conn: &Connection, job: &ImportJob) -> Result<ImportBinding> {
     })
 }
 
-/// A report from the extension instance holding the statement.
+/// A report from the extension instance holding the claim.
 pub(crate) fn report(
     tx: &Connection,
     id: &str,

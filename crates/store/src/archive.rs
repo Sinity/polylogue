@@ -808,7 +808,7 @@ pub(crate) fn open_runtime_writer(path: &Path, cache_mib: i64) -> Result<Connect
 /// The connection of one archive file's writer: `main` in memory with the
 /// file attached writable under its schema name, so every statement names
 /// its tables as `<schema>.<table>`. Its temporary tables spill to disk. Its
-/// commits do not sync: every one goes through [`crate::write_lock::commit`],
+/// commits do not sync: every one goes through [`crate::snapshot_lock::commit`],
 /// which syncs the file's log after the commit is visible, outside the
 /// readers' lock.
 pub(crate) fn open_archive_writer(

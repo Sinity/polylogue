@@ -62,7 +62,7 @@ pub const DECLARED_POINTS: &[&str] = &[
     "write.before_publication",
     "write.definition",
     "write.source_pinned",
-    "write.wait_publication",
+    "write.wait_snapshot_lock",
     "write.coverage",
     "write.index_commit",
     "write.input",

@@ -410,7 +410,7 @@ fn a_parse_that_fails_while_its_file_is_being_stored_keeps_what_it_parsed() {
     config.workers = 2;
     fault::arm("read.source_range", "failing.jsonl", Action::Hold, 2, 1);
     // A new extent can invalidate an attempt at byte zero before its
-    // admission. Fail the suffix even if the prefix had to be read twice.
+    // commit. Fail the suffix even if the prefix had to be read twice.
     fault::arm(
         "parse",
         &format!("byte {part} of {}", w.file("failing.jsonl").display()),

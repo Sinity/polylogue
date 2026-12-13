@@ -317,7 +317,7 @@ impl ArchiveWriter {
         let paths = &archive.paths;
         let open = |schema| -> Result<(Connection, u64)> {
             let conn = crate::archive::open_archive_writer(archive, schema)?;
-            crate::write_lock::sync_at_start(paths, schema)?;
+            crate::snapshot_lock::sync_at_start(paths, schema)?;
             let number = crate::source::commit_number(&conn, schema)?;
             Ok((conn, number))
         };
@@ -878,7 +878,7 @@ impl WriterThread {
         Ok(*self.shared.followed.locked())
     }
 
-    /// Take the write lock before reading the head of this file.
+    /// Take the SQLite write lock before reading the head of this file.
     fn begin(&self) -> Result<rusqlite::Transaction<'_>> {
         Ok(rusqlite::Transaction::new_unchecked(
             &self.conn,
@@ -899,7 +899,7 @@ impl WriterThread {
         number: i64,
         what: crate::completion::CommittedParts,
     ) -> Result<Position> {
-        crate::write_lock::commit(tx, &self.shared.location.paths, self.schema)?;
+        crate::snapshot_lock::commit(tx, &self.shared.location.paths, self.schema)?;
         Ok(self.publish(number, what))
     }
 
@@ -912,7 +912,7 @@ impl WriterThread {
     ) -> Result<Position> {
         let archive = &self.shared.location;
         crate::fault::check("write.before_publication", self.schema.name())?;
-        crate::write_lock::commit_checked(tx, &archive.paths, self.schema, || {
+        crate::snapshot_lock::commit_checked(tx, &archive.paths, self.schema, || {
             selected.check(archive)
         })?;
         Ok(self.publish(number, what))

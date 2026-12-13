@@ -303,7 +303,7 @@ fn a_standalone_file_has_no_member_and_only_one_receipt() {
 }
 
 #[test]
-fn parallel_admissions_write_one_receipt_per_equal_occurrence() {
+fn parallel_imports_write_one_receipt_per_equal_occurrence() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
     let writer = Writer::start(&archive).unwrap();

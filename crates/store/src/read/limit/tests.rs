@@ -127,10 +127,10 @@ fn deadline_and_cancellation_also_stop_waiting_for_a_reader_slot() {
 }
 
 #[test]
-fn a_read_waiting_for_the_write_lock_stops_at_its_deadline() {
+fn a_read_waiting_for_the_snapshot_lock_stops_at_its_deadline() {
     let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = fixture.reads().unwrap();
-    let _held = crate::write_lock::hold(&fixture.archive.paths).unwrap();
+    let _held = crate::snapshot_lock::hold(&fixture.archive.paths).unwrap();
     std::thread::scope(|scope| {
         scope
             .spawn(|| {

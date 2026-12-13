@@ -959,7 +959,7 @@ fn a_zip_export_is_readable_member_by_member_with_bounded_scratch() {
 }
 
 /// A request holds neither the scheduler nor the serving writer while it
-/// reads a file. Cancelling after a group preserves its exact admission, so
+/// reads a file. Cancelling after a group keeps exactly what it committed, so
 /// retrying the package only needs to store the rest.
 #[test]
 fn a_held_import_allows_live_capture_and_retry_after_a_committed_group() {

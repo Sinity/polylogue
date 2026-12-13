@@ -6,7 +6,7 @@ fn markdown(products: &[Construct]) -> String {
         "# Derived data\n\nGenerated from the product declarations. Session products read parsed rows; read-time products may read settings, notes and the query clock.\n",
     );
     for p in products {
-        out.push_str(&format!("\n## {} ({})\n\n{}\n\nKind: {:?}. Unit: {}. Denominator: {}.\n\nUnknown: {}.\n\nReads: {}.\n",p.name,p.catalog,p.represents,p.validity,p.unit,p.denominator.unwrap_or("none"),p.unknown,p.reads.join(", ")));
+        out.push_str(&format!("\n## {}\n\n{}\n\nKind: {:?}. Unit: {}. Denominator: {}.\n\nUnknown: {}.\n\nReads: {}.\n",p.name,p.represents,p.validity,p.unit,p.denominator.unwrap_or("none"),p.unknown,p.reads.join(", ")));
         for param in p.parameters {
             out.push_str(&format!(
                 "\nParameter: {} = {} {}.\n",

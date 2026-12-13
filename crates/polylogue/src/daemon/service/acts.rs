@@ -1646,7 +1646,7 @@ fn transfer(
 /// daemon stopped is among them).
 /// `starting` reads every session with pending items and only raises their
 /// flags: the index has not caught up at start, so nothing is closed and no
-/// live state or catch-up counts is read, which would cost the archive's
+/// live state or catch-up counts are read, which would cost the archive's
 /// size before the daemon serves. Otherwise only sessions whose flag is up
 /// are looked at. Items already handed out are left to their hook or run.
 pub(crate) fn finish_ended(d: &Daemon, now: i64, starting: bool) {

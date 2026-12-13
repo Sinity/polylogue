@@ -24,7 +24,8 @@ pub struct Output {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub documents: Vec<DocumentRow>,
     /// Partial text observations. Their source coordinates name this input's
-    /// record bytes; the payload retains foreign span and admission claims.
+    /// record bytes; the record keeps the span it states in its own source and
+    /// the claims the commit checks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fragments: Vec<FragmentRow>,
     pub events: Vec<EventRow>,
@@ -170,7 +171,7 @@ pub struct MessageAttributes {
     /// each is and reads it from those bytes when it is shown.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stored_fields: Vec<StoredField>,
-    /// Native parser claims. Receiving admission validates their source
+    /// Native parser claims. The receiving commit validates their source
     /// before promoting them to observed injection evidence.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hook_fields: Vec<crate::ParsedHookField>,

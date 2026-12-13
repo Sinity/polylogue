@@ -71,7 +71,7 @@ enum Lease {
     #[default]
     Idle,
     Parsing,
-    /// Terminal admission may arrive before or after the worker's reply.
+    /// The final commit may arrive before or after the worker's reply.
     /// Both it and the outer publication are part of this input's lease.
     Publishing(Box<Parsed>),
 }

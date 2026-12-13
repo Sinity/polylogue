@@ -49,7 +49,7 @@ fn completed_walks_replace_all_roots_regardless_of_source_time() {
 /// the bytes measured then, and marked so; none stored reads as empty and
 /// not from a previous run.
 #[test]
-fn a_stored_census_reads_back_as_the_previous_runs() {
+fn stored_file_counts_read_back_as_the_previous_runs() {
     use crate::read::{FileCount, FileState};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("run-state.json");

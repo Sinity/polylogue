@@ -253,7 +253,7 @@ pub struct CopyDeclaration {
 pub struct MessageRecord {
     #[serde(rename = "ref")]
     pub reference: String,
-    /// Immutable admission of the selected source body; metadata sidecars
+    /// Archive commit that stored the selected source body; metadata sidecars
     /// are covered by the enclosing read snapshot's `missing` list.
     pub commit: u64,
     /// Physical session of the projected message and its order. The

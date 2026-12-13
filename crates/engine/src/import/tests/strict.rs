@@ -230,7 +230,7 @@ fn import_refuses_unwritten_pipes_and_keeps_regular_links() {
         assert_eq!(directory.refused.len(), 2);
         assert_eq!(directory.refused[0].path, linked_fifo);
         assert_eq!(directory.refused[1].path, fifo);
-        // Losing the source path after successful admission does not
+        // Losing the source path after a successful commit does not
         // withdraw the archive's existing input.
         std::fs::remove_file(&linked_file).unwrap();
         symlink(&fifo, &linked_file).unwrap();

@@ -1,5 +1,5 @@
 //! Directory context at the caller's pinned archive and index positions.
-//! Recent work, repositories and statements use the last cwd. A live peer may
+//! Recent work, repositories and claims use the last cwd. A live peer may
 //! have worked here at any point, even if its latest cwd is elsewhere.
 
 use crate::row::Columns;
@@ -63,7 +63,7 @@ impl ScopeSession {
         self.live.todo.as_deref()
     }
 
-    /// The Bead or job its latest open statement holds.
+    /// The Bead or job its latest open claim holds.
     pub fn task(&self) -> Option<&str> {
         self.live.task.as_deref()
     }
@@ -77,12 +77,12 @@ pub struct ScopedLiveSession {
     pub state: polylogue_model::live::LiveState,
 }
 
-/// A Bead whose latest statement under a directory is still open.
+/// A Bead whose latest claim under a directory is still open.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OpenBead {
     pub id: String,
     pub session: String,
-    /// When the claiming session was last active; the statement's own time is not stored.
+    /// When the claiming session was last active; the claim's own time is not stored.
     pub last_active: Option<Timestamp>,
 }
 

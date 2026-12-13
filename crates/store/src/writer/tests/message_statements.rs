@@ -2027,7 +2027,7 @@ fn fresh_index(w: &TestArchive, sources: &[Batch]) -> TestArchive {
 }
 
 #[test]
-fn a_large_shared_header_is_read_once_per_election_without_merging_sources() {
+fn a_large_shared_header_is_read_once_per_selection_without_merging_sources() {
     let w = test_archive();
     let mut message = said("shared", "a reply", 1_000);
     message

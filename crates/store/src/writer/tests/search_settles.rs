@@ -142,7 +142,7 @@ impl Settles {
         self.steps.as_ref().unwrap().send(waits).unwrap();
     }
 
-    fn fence(&self, through: i64, reply: SearchReply) {
+    fn wait_for_search(&self, through: i64, reply: SearchReply) {
         self.step(SearchWait::for_threads((through, PROSE), 1, reply, None).collect());
     }
 
@@ -264,7 +264,7 @@ fn answer(index: &rusqlite::Connection, request: IndexWriterMessage) {
 /// from the first row, so the walk reads only what is still queued: each
 /// text is written once.
 #[test]
-fn a_fence_waits_for_the_settles_in_flight_before_its_walk() {
+fn a_search_wait_waits_for_the_settles_in_flight_before_its_walk() {
     let mut s = Settles::start(4);
     let _release = s.hold_next_wait();
     let (reply, waited_on) = sync_channel(1);
@@ -279,7 +279,7 @@ fn a_fence_waits_for_the_settles_in_flight_before_its_walk() {
                     background += 1;
                     s.step(Vec::new());
                 } else if let Some(reply) = reply.take() {
-                    s.fence(*s.texts.last().unwrap(), reply);
+                    s.wait_for_search(*s.texts.last().unwrap(), reply);
                 } else if more {
                     s.step(Vec::new());
                 } else {
@@ -313,7 +313,7 @@ fn a_failed_walk_starts_again_only_with_every_settle_answered(kind: &str) {
     fault::arm("search.read_queue", kind, Action::Fail, 1, 1);
     let (reply, waited_on) = sync_channel(1);
     if kind == "finish" {
-        s.fence(text, reply);
+        s.wait_for_search(text, reply);
     } else {
         drop(reply);
         s.step(Vec::new());
@@ -360,7 +360,7 @@ fn a_failed_walk_starts_again_only_with_every_settle_answered(kind: &str) {
 }
 
 #[test]
-fn a_failed_fence_walk_starts_again_only_with_every_settle_answered() {
+fn a_failed_search_wait_walk_starts_again_only_with_every_settle_answered() {
     a_failed_walk_starts_again_only_with_every_settle_answered("finish");
 }
 
@@ -453,8 +453,8 @@ fn a_settle_in_an_open_batch_is_answered_at_its_commit(member_at_end: bool) {
         Some(&mut owed),
     );
     let _release = s.hold_next_wait();
-    let (fence, waited_on) = sync_channel(1);
-    s.fence(text, fence);
+    let (wait, waited_on) = sync_channel(1);
+    s.wait_for_search(text, wait);
     assert!(matches!(s.next(), Event::Waiting));
     assert!(matches!(answer.try_recv(), Err(TryRecvError::Empty)));
     s.index.execute_batch("COMMIT").unwrap();
@@ -770,8 +770,8 @@ fn a_rolled_back_batch_fails_owed_settles_including_no_op_and_leaves_pending() {
 /// catch-up ready when it processes the settle. The wait must finish before
 /// the next replay can publish, without an idle wait or a flush.
 #[test]
-fn a_fence_commits_an_open_batch_holding_its_settle_while_catch_up_runs() {
-    let w = seeded_archive("fenced", "orca");
+fn a_search_wait_commits_an_open_batch_holding_its_settle_while_catch_up_runs() {
+    let w = seeded_archive("waiting", "orca");
     let first = catch_up(&w, "cu-1");
     let next = catch_up(&w, "cu-2");
     let before = record();

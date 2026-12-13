@@ -68,16 +68,16 @@ impl MessageStatement {
     /// Whether both say the same of the message. Statements of one version
     /// in the same stored piece name the same texts.
     fn says_the_same(&self, other: &Self) -> bool {
-        let placed = |held: &Self| {
+        let placed = |existing: &Self| {
             (
-                held.place(),
-                held.order_time,
-                held.at,
-                held.start,
-                held.length,
-                held.route,
-                held.completion,
-                held.content_named,
+                existing.place(),
+                existing.order_time,
+                existing.at,
+                existing.start,
+                existing.length,
+                existing.route,
+                existing.completion,
+                existing.content_named,
             )
         };
         placed(self) == placed(other)
@@ -172,13 +172,13 @@ fn statements(
 
 static BY_ID: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| format!("{STATEMENTS} WHERE p.message_id=?1"));
-static OWN_CLAIMS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+static THIS_CHAIN_STATEMENTS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
         "{STATEMENTS} WHERE p.input_pk=?2 AND p.chain=?3
                             AND p.message_id IN (SELECT value FROM json_each(?1))"
     )
 });
-const WITNESSES: &str =
+const INDEPENDENT_STATEMENTS: &str =
     "SELECT message_id,session_id,hash,block_shape,content_group,content_start,content_length
        FROM message_parse WHERE pk IN (
             SELECT (SELECT w.pk FROM message_parse w WHERE w.message_id=json_each.value
@@ -217,8 +217,8 @@ const SHOWN_KEYS: &str = "SELECT m.id,p.message_id,p.session_id FROM message m
 pub(crate) fn statement_reads() -> Vec<String> {
     [
         BY_ID.as_str(),
-        OWN_CLAIMS.as_str(),
-        WITNESSES,
+        THIS_CHAIN_STATEMENTS.as_str(),
+        INDEPENDENT_STATEMENTS,
         PREDECESSOR,
         ORDER_PAGE,
         SPARSE_NAMES,
@@ -239,10 +239,11 @@ pub(crate) fn statements_of(conn: &Connection, id: &str) -> Result<Vec<MessageSt
     statements(conn, &BY_ID, [id])
 }
 
-/// A other_copy establishes an independent parent edge or reusable bytes.
+/// A statement of the same message from another input or chain. It can supply
+/// an independent parent edge or reusable bytes.
 /// Its statement and placement are read only at publication.
 #[derive(Clone)]
-struct OtherCopy {
+struct IndependentStatement {
     session: String,
     hash: Vec<u8>,
     layout: ParseLayout,
@@ -250,28 +251,32 @@ struct OtherCopy {
 }
 
 #[derive(Default)]
-struct HeldStatements {
-    other_copy: Option<OtherCopy>,
-    own: Vec<MessageStatement>,
+struct KnownStatements {
+    independent: Option<IndependentStatement>,
+    this_chain: Vec<MessageStatement>,
 }
 
-fn held_statements(
+fn known_statements(
     conn: &Connection,
     ids: &[&str],
     (input, chain): (i64, i64),
-) -> Result<HashMap<String, HeldStatements>> {
-    let mut found = HashMap::<String, HeldStatements>::new();
+) -> Result<HashMap<String, KnownStatements>> {
+    let mut found = HashMap::<String, KnownStatements>::new();
     if ids.is_empty() {
         return Ok(found);
     }
     let list = serde_json::to_string(ids)?;
-    for held in statements(conn, &OWN_CLAIMS, params![list, input, chain])? {
-        found.entry(held.id.clone()).or_default().own.push(held);
+    for existing in statements(conn, &THIS_CHAIN_STATEMENTS, params![list, input, chain])? {
+        found
+            .entry(existing.id.clone())
+            .or_default()
+            .this_chain
+            .push(existing);
     }
-    let mut query = conn.prepare_cached(WITNESSES)?;
+    let mut query = conn.prepare_cached(INDEPENDENT_STATEMENTS)?;
     let mut rows = query.query(params![list, input, chain])?;
     while let Some(row) = rows.next()? {
-        found.entry(row.get(0)?).or_default().other_copy = Some(OtherCopy {
+        found.entry(row.get(0)?).or_default().independent = Some(IndependentStatement {
             session: row.get(1)?,
             hash: row.get(2)?,
             layout: row.get(3)?,
@@ -332,8 +337,8 @@ pub(super) fn visit_shown_keys(
 
 /// The texts a statement's text blocks hold, in block order, whatever its
 /// other blocks: two statements with the same sequence state the same text.
-fn text_sequence(held: &MessageStatement) -> Result<Vec<i64>> {
-    let map: BTreeMap<usize, i64> = serde_json::from_str(&held.text_keys)?;
+fn text_sequence(existing: &MessageStatement) -> Result<Vec<i64>> {
+    let map: BTreeMap<usize, i64> = serde_json::from_str(&existing.text_keys)?;
     Ok(map.into_values().collect())
 }
 
@@ -372,9 +377,11 @@ fn statements_in(
     let shown = ids.named_in(session, id)?;
     let mut standing = Vec::new();
     for name in ids.stated_messages(&shown)? {
-        for held in statements_of(tx, &name)? {
-            if ids.session(&held.session)? == session && ids.named_in(session, &held.id)? == shown {
-                standing.push(held);
+        for existing in statements_of(tx, &name)? {
+            if ids.session(&existing.session)? == session
+                && ids.named_in(session, &existing.id)? == shown
+            {
+                standing.push(existing);
             }
         }
     }
@@ -393,12 +400,13 @@ fn stated_parents(
 ) -> Result<Vec<String>> {
     let mut parents = BTreeSet::new();
     let mut read = BTreeSet::new();
-    for held in statements_in(tx, ids, session, id)? {
-        if !read.insert(held.hash) {
+    for existing in statements_in(tx, ids, session, id)? {
+        if !read.insert(existing.hash) {
             continue;
         }
         reads.header_decodes += 1;
-        let (message, _) = crate::encoding::read_message_fields(reader.bytes(tx, held.stored)?)?;
+        let (message, _) =
+            crate::encoding::read_message_fields(reader.bytes(tx, existing.stored)?)?;
         if let Some(parent) = &message.parent {
             parents.insert(ids.named_in(session, &parent.to_string())?);
         }
@@ -410,15 +418,15 @@ impl ParseFacts {
     fn chatgpt_start(
         &mut self,
         tx: &Connection,
-        held: &MessageStatement,
+        existing: &MessageStatement,
     ) -> Result<Option<Timestamp>> {
-        let key = (held.input_pk, held.chain, held.session.clone());
+        let key = (existing.input_pk, existing.chain, existing.session.clone());
         if let Some(&start) = self.chatgpt_starts.get(&key) {
             return Ok(start);
         }
         let record: Option<String> = tx.scalar_optional(
             "SELECT session_json FROM session_parse WHERE input_pk=?1 AND chain=?2 AND session_id=?3",
-            params![held.input_pk, held.chain, held.session],
+            params![existing.input_pk, existing.chain, existing.session],
         )?;
         let start = record
             .map(|record| serde_json::from_str::<Session>(&record))
@@ -442,12 +450,12 @@ impl ParseFacts {
     fn export_activity_at(
         &mut self,
         tx: &Connection,
-        held: &MessageStatement,
+        existing: &MessageStatement,
     ) -> Result<Option<i64>> {
-        if held.route != Route::Export {
+        if existing.route != Route::Export {
             return Ok(None);
         }
-        let key = (held.input_pk, held.chain);
+        let key = (existing.input_pk, existing.chain);
         if let Some(&known) = self.export_observed.get(&key) {
             return Ok(known);
         }
@@ -455,7 +463,7 @@ impl ParseFacts {
             .prepare_cached(
                 "SELECT stated_activity_at FROM parse_state WHERE input_pk = ?1 AND chain = ?2",
             )?
-            .query_row(params![held.input_pk, held.chain], |r| {
+            .query_row(params![existing.input_pk, existing.chain], |r| {
                 r.get::<_, Option<i64>>(0)
             })
             .optional()?
@@ -482,32 +490,32 @@ const UPSERT: &str =
              text_keys=excluded.text_keys,block_shape=excluded.block_shape,
              blocks_hash=excluded.blocks_hash";
 
-fn store_claim(tx: &Connection, held: &MessageStatement, old: Option<i64>) -> Result<()> {
-    let layout = held.layout.value()?;
+fn store_claim(tx: &Connection, existing: &MessageStatement, old: Option<i64>) -> Result<()> {
+    let layout = existing.layout.value()?;
     tx.prepare_cached(UPSERT)?.execute(params![
         old,
-        held.input_pk,
-        held.chain,
-        held.id,
-        held.session,
-        held.start,
-        held.length,
-        held.position,
-        held.record_position,
-        held.order_time,
-        held.at,
-        held.route.as_str(),
-        held.completion.as_str(),
-        held.id_kind(),
-        held.hash,
-        held.response_key,
-        held.content_name,
-        held.stored.group,
-        held.stored.start,
-        held.stored.length,
-        held.text_keys,
+        existing.input_pk,
+        existing.chain,
+        existing.id,
+        existing.session,
+        existing.start,
+        existing.length,
+        existing.position,
+        existing.record_position,
+        existing.order_time,
+        existing.at,
+        existing.route.as_str(),
+        existing.completion.as_str(),
+        existing.id_kind(),
+        existing.hash,
+        existing.response_key,
+        existing.content_name,
+        existing.stored.group,
+        existing.stored.start,
+        existing.stored.length,
+        existing.text_keys,
         layout,
-        held.blocks_hash,
+        existing.blocks_hash,
     ])?;
     Ok(())
 }
@@ -539,25 +547,25 @@ fn order_rank(key: &[u8]) -> (bool, &[u8]) {
     (crate::encoding::order_time_of(key).is_none(), key)
 }
 
-fn touch(held: &MessageStatement, touched: &mut ChangedNames) {
-    let place = (held.stored.group, held.stored.start);
+fn touch(existing: &MessageStatement, touched: &mut ChangedNames) {
+    let place = (existing.stored.group, existing.stored.start);
     touched
         .messages
-        .entry(held.id.clone())
+        .entry(existing.id.clone())
         .or_default()
         .merge(ChangedMessage { place: Some(place) });
-    touched.sessions.insert(held.session.clone());
+    touched.sessions.insert(existing.session.clone());
 }
 
 fn touch_member(
     tx: &Connection,
-    held: &MessageStatement,
+    existing: &MessageStatement,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    if let Some(pk) = held.message_pk
+    if let Some(pk) = existing.message_pk
         && let Some(id) =
             tx.scalar_optional::<String>("SELECT id FROM message WHERE pk=?1", [pk])?
-        && id != held.id
+        && id != existing.id
     {
         touched.messages.entry(id).or_default();
     }
@@ -602,10 +610,10 @@ pub(in crate::writer) fn validate_sparse(tx: &Connection, touched: &ChangedNames
     for shown in sparse {
         let mut standing = Vec::new();
         for stated_id in ids.stated_messages(&shown)? {
-            for held in statements_of(tx, &stated_id)? {
-                let session = ids.session(&held.session)?;
-                if ids.named_in(&session, &held.id)? == shown {
-                    standing.push(held);
+            for existing in statements_of(tx, &stated_id)? {
+                let session = ids.session(&existing.session)?;
+                if ids.named_in(&session, &existing.id)? == shown {
+                    standing.push(existing);
                 }
             }
         }
@@ -624,7 +632,7 @@ fn parent_facts(
     tx: &Connection,
     reader: &mut crate::content::Reader,
     touched: &mut ChangedNames,
-    other_copy: Option<&OtherCopy>,
+    independent: Option<&IndependentStatement>,
     before: Option<&MessageStatement>,
     after: Option<(&MessageStatement, &Option<MessageId>)>,
 ) -> Result<()> {
@@ -653,50 +661,56 @@ fn parent_facts(
     // A move loses one statement and gains another. An overlapping source
     // that still states the same edge establishes locality in either
     // direction, even if the two versions have different text.
-    let lost = before.map(|held| (held, None));
-    let gained = after.map(|(held, row)| (held, Some(row)));
-    for (held, incoming) in lost.into_iter().chain(gained) {
-        if touched.message_facts.get(&held.session) == Some(&MessageScope::Ancestry) {
+    let lost = before.map(|existing| (existing, None));
+    let gained = after.map(|(existing, row)| (existing, Some(row)));
+    for (existing, incoming) in lost.into_iter().chain(gained) {
+        if touched.message_facts.get(&existing.session) == Some(&MessageScope::Ancestry) {
             continue;
         }
-        if let Some(other) = other_copy.filter(|other| other.session == held.session) {
-            if other.hash == held.hash {
+        if let Some(other) = independent.filter(|other| other.session == existing.session) {
+            if other.hash == existing.hash {
                 continue;
             }
             let edge = match incoming {
                 Some(row) => row.clone(),
-                None => parent(held.stored)?,
+                None => parent(existing.stored)?,
             };
             if edge.is_none() || edge == parent(other.stored)? {
                 continue;
             }
         }
-        // With no remaining other_copy, withdrawing a statement can also
+        // With no independent statement left, withdrawing a statement can also
         // remove an edge. Avoid decoding every withdrawn singleton.
         let scope = if incoming.is_some_and(Option::is_none) {
             MessageScope::Membership
         } else {
             MessageScope::Ancestry
         };
-        touched.message_facts.insert(held.session.clone(), scope);
+        touched
+            .message_facts
+            .insert(existing.session.clone(), scope);
     }
     Ok(())
 }
 
-fn withdraw(tx: &Connection, held: &MessageStatement, touched: &mut ChangedNames) -> Result<()> {
-    dirty_order(held, touched);
-    touch(held, touched);
-    touch_member(tx, held, touched)?;
-    touched.released_groups.insert(held.stored.group);
-    parses::release_text_keys(touched, &held.text_keys)?;
+fn withdraw(
+    tx: &Connection,
+    existing: &MessageStatement,
+    touched: &mut ChangedNames,
+) -> Result<()> {
+    dirty_order(existing, touched);
+    touch(existing, touched);
+    touch_member(tx, existing, touched)?;
+    touched.released_groups.insert(existing.stored.group);
+    parses::release_text_keys(touched, &existing.text_keys)?;
     tx.prepare_cached("DELETE FROM message_parse WHERE pk=?1")?
-        .execute([held.pk])?;
+        .execute([existing.pk])?;
     // Hook fields are stated by chain and message ID.
     tx.prepare_cached(
         "DELETE FROM message_hook_field WHERE input_pk=?1 AND chain=?2 AND message_id=?3
            AND NOT EXISTS(SELECT 1 FROM message_parse WHERE input_pk=?1 AND chain=?2 AND message_id=?3)",
     )?
-    .execute(params![held.input_pk, held.chain, held.id])?;
+    .execute(params![existing.input_pk, existing.chain, existing.id])?;
     Ok(())
 }
 
@@ -721,18 +735,18 @@ pub(in crate::writer) fn withdraw_unrestated(
         if page.is_empty() {
             return Ok(());
         }
-        for found in held_statements(tx, &page, (input_pk, chain))?.into_values() {
-            for held in &found.own {
-                if restated.messages.get(&held.session_key()) == Some(&false) {
+        for found in known_statements(tx, &page, (input_pk, chain))?.into_values() {
+            for existing in &found.this_chain {
+                if restated.messages.get(&existing.session_key()) == Some(&false) {
                     parent_facts(
                         tx,
                         &mut reader,
                         touched,
-                        found.other_copy.as_ref(),
-                        Some(held),
+                        found.independent.as_ref(),
+                        Some(existing),
                         None,
                     )?;
-                    withdraw(tx, held, touched)?;
+                    withdraw(tx, existing, touched)?;
                 }
             }
         }
@@ -742,11 +756,15 @@ pub(in crate::writer) fn withdraw_unrestated(
 type Coordinate = (i64, i64, String);
 pub(in crate::writer) type OrderChanges = BTreeMap<(i64, i64, String), (Coordinate, Coordinate)>;
 
-fn dirty_order(held: &MessageStatement, touched: &mut ChangedNames) {
-    let key = (held.position, held.record_position, held.id.clone());
+fn dirty_order(existing: &MessageStatement, touched: &mut ChangedNames) {
+    let key = (
+        existing.position,
+        existing.record_position,
+        existing.id.clone(),
+    );
     let (first, last) = touched
         .order
-        .entry((held.input_pk, held.chain, held.session.clone()))
+        .entry((existing.input_pk, existing.chain, existing.session.clone()))
         .or_insert_with(|| (key.clone(), key.clone()));
     if key < *first {
         *first = key;
@@ -952,7 +970,7 @@ struct Edit {
     index: usize,
     place: (i64, i64),
     prior: Option<MessageStatement>,
-    other_copy: Option<OtherCopy>,
+    independent: Option<IndependentStatement>,
     keep_place: bool,
     body: Body,
 }
@@ -1020,7 +1038,7 @@ impl SourceReader<'_> {
         tx: &Connection,
         i: usize,
         own: Option<&MessageStatement>,
-        other_copy: Option<&OtherCopy>,
+        independent: Option<&IndependentStatement>,
     ) -> Result<Body> {
         let step = self.step;
         let (row, incoming) = &step.rows.messages[i];
@@ -1040,14 +1058,14 @@ impl SourceReader<'_> {
         }
         // A stored-field marker refers to bytes in its own chain. The
         // same marker in a different chain need not name the same value.
-        if let Some(other_copy) = other_copy
+        if let Some(independent) = independent
             && row.attributes.stored_fields.is_empty()
         {
-            if other_copy.hash == incoming.hash
-                && other_copy.layout == incoming.layout()
-                && self.same_piece(tx, incoming.content, other_copy.stored)?
+            if independent.hash == incoming.hash
+                && independent.layout == incoming.layout()
+                && self.same_piece(tx, incoming.content, independent.stored)?
             {
-                return Ok(Body::Shared(other_copy.stored));
+                return Ok(Body::Shared(independent.stored));
             }
             if incoming.has_all_blocks() {
                 let mut pieces = tx.prepare_cached(SHARED_PIECES)?;
@@ -1062,7 +1080,7 @@ impl SourceReader<'_> {
                         start: piece.get(1)?,
                         length: piece.get(2)?,
                     };
-                    if stored != other_copy.stored
+                    if stored != independent.stored
                         && self.same_piece(tx, incoming.content, stored)?
                     {
                         return Ok(Body::Shared(stored));
@@ -1074,13 +1092,14 @@ impl SourceReader<'_> {
     }
 
     /// An equal offset in a later callback can finish a growing message.
-    /// A pre-reset statement can supply bytes, never a statement or a sparse fragment.
+    /// A pre-reset statement can supply bytes, never the chosen statement or a sparse
+    /// fragment.
     fn select(
         &mut self,
         tx: &Connection,
         slot: Slot,
         prior: Option<MessageStatement>,
-        other_copy: Option<OtherCopy>,
+        independent: Option<IndependentStatement>,
         live: bool,
     ) -> Result<Option<Edit>> {
         let step = self.step;
@@ -1118,13 +1137,13 @@ impl SourceReader<'_> {
         } else if keep_place {
             return Ok(None);
         } else {
-            self.reuse(tx, index, prior.as_ref(), other_copy.as_ref())?
+            self.reuse(tx, index, prior.as_ref(), independent.as_ref())?
         };
         Ok(Some(Edit {
             index,
             place,
             prior,
-            other_copy,
+            independent,
             keep_place,
             body,
         }))
@@ -1155,15 +1174,15 @@ fn select_edits(
             break;
         }
         let ids: Vec<_> = page.iter().map(|(id, _)| id.as_str()).collect();
-        let mut previous = held_statements(tx, &ids, source)?;
+        let mut previous = known_statements(tx, &ids, source)?;
         for (id, slots) in page {
             let mut found = previous.remove(&id).unwrap_or_default();
             for (key, slot) in slots {
                 let position = found
-                    .own
+                    .this_chain
                     .iter()
                     .position(|old| key.is_empty() || old.session == key);
-                let prior = position.map(|pos| found.own.swap_remove(pos));
+                let prior = position.map(|pos| found.this_chain.swap_remove(pos));
                 let live = touched.replaced.get_mut(&source).is_none_or(|replacement| {
                     replacement.rows.messages.insert((id.clone(), key), true) == Some(true)
                 });
@@ -1173,7 +1192,7 @@ fn select_edits(
                     }
                 }
                 let selected = slot.index;
-                let edit = reader.select(tx, slot, prior, found.other_copy.clone(), live)?;
+                let edit = reader.select(tx, slot, prior, found.independent.clone(), live)?;
                 if !matches!(edit.as_ref().map(|edit| &edit.body), Some(Body::Prepared)) {
                     groups.omit(step.rows.messages[selected].1.content);
                 }
@@ -1218,7 +1237,7 @@ pub(in crate::writer) fn write(
             index: i,
             place,
             prior,
-            other_copy,
+            independent,
             keep_place,
             body,
         } = edit;
@@ -1324,7 +1343,7 @@ pub(in crate::writer) fn write(
         let offset = parses::position(row.offset)?;
         let hash = hash.to_vec();
         let blocks_hash = blocks_hash.map(|hash| hash.to_vec());
-        let held = if keep_place {
+        let existing = if keep_place {
             MessageStatement {
                 hash,
                 blocks_hash,
@@ -1362,39 +1381,43 @@ pub(in crate::writer) fn write(
                 text_keys: keys,
             }
         };
-        if own.is_some_and(|old| old.says_the_same(&held)) {
+        if own.is_some_and(|old| old.says_the_same(&existing)) {
             continue;
         }
         parent_facts(
             tx,
             &mut reader,
             touched,
-            other_copy.as_ref(),
+            independent.as_ref(),
             own,
-            Some((&held, &row.parent)),
+            Some((&existing, &row.parent)),
         )?;
         if own.is_none_or(|old| {
-            old.place() != held.place() || old.session != held.session || old.at != held.at
+            old.place() != existing.place()
+                || old.session != existing.session
+                || old.at != existing.at
         }) {
             if let Some(old) = own {
                 dirty_order(old, touched);
             }
-            dirty_order(&held, touched);
+            dirty_order(&existing, touched);
         }
         if let Some(old) = own {
-            if old.stored.group != held.stored.group {
+            if old.stored.group != existing.stored.group {
                 touched.released_groups.insert(old.stored.group);
             }
-            if old.text_keys != held.text_keys {
+            if old.text_keys != existing.text_keys {
                 parses::release_text_keys(touched, &old.text_keys)?;
             }
             touch(old, touched);
             touch_member(tx, old, touched)?;
         }
-        store_claim(tx, &held, own.map(|old| old.pk))?;
-        touch(&held, touched);
+        store_claim(tx, &existing, own.map(|old| old.pk))?;
+        touch(&existing, touched);
         if let (Some(measured), Some(text_ids)) = (&row.projection, resolved) {
-            touched.prepared.admit(held, prepared, measured, text_ids);
+            touched
+                .prepared
+                .admit(existing, prepared, measured, text_ids);
         }
     }
     Ok(())
@@ -1418,9 +1441,9 @@ struct MessageHeader {
 }
 
 /// A packed piece omits dictionary text. Equal ranges alone are therefore
-/// insufficient, even in one transaction. A selected statement must name the exact
+/// insufficient, even in one transaction. A chosen statement must name the exact
 /// version, complete layout and text mapping. Placement and provenance
-/// always come from the elected statement.
+/// always come from the chosen statement.
 type PreparedKey = (Piece, [u8; 32]);
 
 #[derive(Default, Debug)]
@@ -1434,27 +1457,27 @@ impl PreparedValues {
 
     fn admit(
         &mut self,
-        held: MessageStatement,
+        existing: MessageStatement,
         packed: &PreparedMessage,
         measured: &MeasuredBlocks,
         text_ids: Vec<Option<i64>>,
     ) {
-        let range = held.stored;
+        let range = existing.stored;
         let key = ((range.group, range.start, range.length), packed.hash);
-        // The callback owns its facts until held_statements succeeds or retries.
+        // The callback owns its facts until the commit succeeds or retries.
         // Also charge the table, placed offsets, ordinals and resolved keys.
         let charge = measured.charge
             + 3 * size_of::<(PreparedKey, String, Box<ProjectedBlocks>)>()
             + size_of::<ProjectedBlocks>()
             - size_of::<MeasuredBlocks>()
-            + held.text_keys.capacity()
+            + existing.text_keys.capacity()
             + text_ids.capacity() * size_of::<Option<i64>>()
             + text_ids.len() * (size_of::<u64>() + size_of::<crate::content::ContentPiece>());
         self.insert(key, charge, || {
             let mut measured = measured.clone();
             measured.charge = charge;
             (
-                held.text_keys,
+                existing.text_keys,
                 Box::new(ProjectedBlocks {
                     measured,
                     selection: packed.selection(),
@@ -1485,36 +1508,38 @@ impl PreparedValues {
         }
     }
 
-    fn take(&mut self, held: &MessageStatement) -> Option<ProjectedBlocks> {
-        let range = held.stored;
+    fn take(&mut self, existing: &MessageStatement) -> Option<ProjectedBlocks> {
+        let range = existing.stored;
         let key: PreparedKey = (
             (range.group, range.start, range.length),
-            held.hash.as_slice().try_into().ok()?,
+            existing.hash.as_slice().try_into().ok()?,
         );
         let (keys, value) = self.values.get(&key)?;
-        if held.layout != ParseLayout::Complete(value.pieces.len()) || held.text_keys != *keys {
+        if existing.layout != ParseLayout::Complete(value.pieces.len())
+            || existing.text_keys != *keys
+        {
             return None;
         }
         self.values.remove(&key).map(|(_, value)| *value)
     }
 }
 
-/// Group all standing suppliers, including those without a statement. Only
+/// Group all standing suppliers, including those not chosen. Only
 /// versions with sparse observations need a union. A complete candidate
 /// still reads its own piece and keeps its own statement credit.
 type SparseVersions<'a> = BTreeMap<&'a [u8], Vec<&'a MessageStatement>>;
 
 fn sparse_versions(standing: &[MessageStatement]) -> SparseVersions<'_> {
     let mut versions = SparseVersions::new();
-    for held in standing {
-        if !held.layout.is_complete() {
-            versions.entry(&held.hash).or_default();
+    for existing in standing {
+        if !existing.layout.is_complete() {
+            versions.entry(&existing.hash).or_default();
         }
     }
     if !versions.is_empty() {
-        for held in standing {
-            if let Some(sources) = versions.get_mut(held.hash.as_slice()) {
-                sources.push(held);
+        for existing in standing {
+            if let Some(sources) = versions.get_mut(existing.hash.as_slice()) {
+                sources.push(existing);
             }
         }
         for sources in versions.values_mut() {
@@ -1601,14 +1626,14 @@ impl Candidate<'_> {
             return Ok(false);
         }
         let mut blocks = |claim: &Self| {
-            let held = claim.statement;
+            let existing = claim.statement;
             parses::read_known_parse(
                 tx,
                 reader,
-                &held.text_keys,
-                &held.layout,
-                &held.hash,
-                held.stored,
+                &existing.text_keys,
+                &existing.layout,
+                &existing.hash,
+                existing.stored,
             )
             .map(|parse| parse.message.blocks)
         };
@@ -1636,8 +1661,8 @@ impl Candidate<'_> {
         }
     }
 
-    fn parse(&self) -> compose::MessageClaim<'_> {
-        compose::MessageClaim {
+    fn parse(&self) -> compose::StatedMessage<'_> {
+        compose::StatedMessage {
             input: &self.statement.input,
             route: self.statement.route,
             kind: self.kind,
@@ -1676,24 +1701,24 @@ struct ReducedMessage<'a> {
 impl<'c> CompositionWork<'_, 'c> {
     fn body(
         &mut self,
-        held: &MessageStatement,
+        existing: &MessageStatement,
         versions: &SparseVersions<'_>,
     ) -> Result<parses::StoredParse> {
         self.reads.full_values += 1;
-        if !held.layout.is_complete() {
+        if !existing.layout.is_complete() {
             return parses::merge_version(
                 self.context.tx,
                 &mut self.reader,
-                &versions[held.hash.as_slice()],
+                &versions[existing.hash.as_slice()],
             );
         }
         parses::read_known_parse(
             self.context.tx,
             &mut self.reader,
-            &held.text_keys,
-            &held.layout,
-            &held.hash,
-            held.stored,
+            &existing.text_keys,
+            &existing.layout,
+            &existing.hash,
+            existing.stored,
         )
     }
 
@@ -1711,11 +1736,11 @@ impl<'c> CompositionWork<'_, 'c> {
             .optional()?;
         let mut standing = Vec::new();
         for stated_id in self.ids.stated_messages(shown)? {
-            for held in statements_of(tx, &stated_id)? {
-                if self.shown_message(&held)? != shown {
+            for existing in statements_of(tx, &stated_id)? {
+                if self.shown_message(&existing)? != shown {
                     continue;
                 }
-                if let Some(old) = held.message_pk
+                if let Some(old) = existing.message_pk
                     && row.is_none_or(|(pk, _)| pk != old)
                     && let Some((old_id, session_pk)) = tx
                         .prepare_cached("SELECT id,session_pk FROM message WHERE pk=?1")?
@@ -1725,22 +1750,24 @@ impl<'c> CompositionWork<'_, 'c> {
                     self.displaced.push(old_id);
                     self.context.changes.whole_session(session_pk);
                 }
-                standing.push(held);
+                standing.push(existing);
             }
         }
         if standing.is_empty() && row.is_none() {
             return Ok(None);
         }
-        // Each input statements from its newest chain stating this message.
+        // Each input counts once, with its newest chain stating this message.
         // Superseded content names remain available as source facts.
         let mut candidates: Vec<usize> = (0..standing.len()).collect();
         self.facts.keep_newest_chains(tx, &mut candidates, |&i| {
             (standing[i].input_pk, standing[i].chain)
         })?;
         let mut retracted = vec![false; standing.len()];
-        for (i, held) in standing.iter().enumerate() {
-            retracted[i] =
-                held.content_named && self.facts.newer_complete(tx, held.input_pk, held.chain)?;
+        for (i, existing) in standing.iter().enumerate() {
+            retracted[i] = existing.content_named
+                && self
+                    .facts
+                    .newer_complete(tx, existing.input_pk, existing.chain)?;
         }
         candidates.retain(|&i| !retracted[i]);
         candidates.sort_unstable_by_key(|&i| standing[i].source_order());
@@ -1759,7 +1786,7 @@ impl<'c> CompositionWork<'_, 'c> {
             let mut reduced = self.reduce_message(shown, &standing, &candidates)?;
             let bound = self.bind_message(shown, &mut reduced)?;
             if row.is_none() && standing.len() == 1 && standing[0].message_pk.is_none() {
-                // A single voter has no exceptional supplying statements. The paged
+                // A single statement has no exceptional supplying statements. The paged
                 // insert links it by statement_pk and pairs its calls.
                 debug_assert!(reduced.groups.is_empty());
                 fresh.push(bound);
@@ -1768,10 +1795,10 @@ impl<'c> CompositionWork<'_, 'c> {
             let pk = self.show_message(bound, &reduced.groups, row)?;
             (Some(pk), Some(reduced.session))
         };
-        for (i, held) in standing.iter().enumerate() {
+        for (i, existing) in standing.iter().enumerate() {
             let membership = shown_pk.filter(|_| !retracted[i]);
-            if held.message_pk != membership {
-                set_membership(tx, held.pk, membership)?;
+            if existing.message_pk != membership {
+                set_membership(tx, existing.pk, membership)?;
             }
         }
         Ok(session)
@@ -1794,21 +1821,21 @@ impl<'c> CompositionWork<'_, 'c> {
             let mut headers = HashMap::new();
             let mut candidates = Vec::with_capacity(members.len());
             for &i in members {
-                let held = &standing[i];
-                let range = held.stored;
-                let source = if held.layout.is_complete() {
+                let existing = &standing[i];
+                let range = existing.stored;
+                let source = if existing.layout.is_complete() {
                     HeaderSource::Piece((range.group, range.start, range.length))
                 } else {
-                    HeaderSource::Union(&held.hash)
+                    HeaderSource::Union(&existing.hash)
                 };
                 use std::collections::hash_map::Entry;
-                let header = match headers.entry((held.session.as_str(), source)) {
+                let header = match headers.entry((existing.session.as_str(), source)) {
                     Entry::Occupied(slot) => {
                         self.reads.header_hits += 1;
                         Rc::clone(slot.get())
                     }
                     Entry::Vacant(slot) => {
-                        let (mut message, blocks, sparse) = if held.layout.is_complete() {
+                        let (mut message, blocks, sparse) = if existing.layout.is_complete() {
                             self.reads.header_decodes += 1;
                             let (message, blocks) = crate::encoding::read_message_fields(
                                 self.reader.bytes(tx, range)?,
@@ -1816,10 +1843,10 @@ impl<'c> CompositionWork<'_, 'c> {
                             (message, blocks, None)
                         } else {
                             let (message, blocks, summary) =
-                                SparseSummary::of(self.body(held, &versions)?)?;
+                                SparseSummary::of(self.body(existing, &versions)?)?;
                             (message, blocks, Some(summary))
                         };
-                        let session = self.ids.session(&held.session)?;
+                        let session = self.ids.session(&existing.session)?;
                         if let Some(parent) = &message.parent {
                             let stated = parent.to_string();
                             let named = self.ids.named_in(&session, &stated)?;
@@ -1836,14 +1863,14 @@ impl<'c> CompositionWork<'_, 'c> {
                         })))
                     }
                 };
-                if held.layout.is_complete() {
-                    held.layout.check_count(header.blocks)?;
+                if existing.layout.is_complete() {
+                    existing.layout.check_count(header.blocks)?;
                 }
                 candidates.push(Candidate {
-                    statement: held,
+                    statement: existing,
                     header,
-                    kind: self.facts.kind(tx, held)?,
-                    observed: self.facts.export_activity_at(tx, held)?,
+                    kind: self.facts.kind(tx, existing)?,
+                    observed: self.facts.export_activity_at(tx, existing)?,
                 });
             }
             let owner = if id.starts_with("chatgpt:")
@@ -1887,7 +1914,7 @@ impl<'c> CompositionWork<'_, 'c> {
                         Ok(answer)
                     },
                     |n, main| {
-                        // The content selected statement is fixed for this comparison.
+                        // The statement chosen for content is fixed for this comparison.
                         // Each sparse version has one ordered text sequence.
                         let candidate = &candidates[n];
                         let hash = candidate.statement.hash.as_slice();
@@ -1939,7 +1966,7 @@ impl<'c> CompositionWork<'_, 'c> {
             (main, Some(session), groups, Some(composed.message))
         };
         let content = &standing[main];
-        // Selection already composed a header for multiple voters. A
+        // Selection already composed a header for multiple statements. A
         // singleton only needs its packed fields if its blocks are ready.
         let (mut message, value) = if let Some(value) = self.prepared.take(content) {
             self.reads.prepared_values += 1;

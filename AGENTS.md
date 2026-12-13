@@ -23,8 +23,8 @@ every unimplemented design as a prerequisite or every discovery as a task.
   transaction boundaries may be reconsidered on evidence, not by fiat.
 - Keep the rules for what a result means separate from how it is computed.
   Incremental updates and building from empty read the same stored facts,
-  apply the same deterministic composition rules and make results visible
-  through the same publication lock. Reuse a derived result only after
+  apply the same deterministic composition rules and commit results
+  through the same index writer. Reuse a derived result only after
   showing that nothing it depends on changed.
 - Sessions and lineage use recorded relationships; compactions are context
   boundaries. Authorship follows actual source/channel evidence, not an

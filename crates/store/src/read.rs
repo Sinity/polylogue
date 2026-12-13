@@ -368,7 +368,7 @@ struct PoolState {
     /// Checked-out and still-opening connections.
     in_use: usize,
     holders: HashMap<ThreadId, usize>,
-    /// Readers held in the background lane, by thread.
+    /// Readers held in the background class, by thread.
     background: HashMap<ThreadId, usize>,
     #[cfg(test)]
     waiters: usize,
@@ -798,14 +798,14 @@ impl ReadPool {
         scope
     }
 
-    /// A request's reader: waits for a connection of its lane until the
+    /// A request's reader: waits for a connection of its class until the
     /// request's deadline or cancellation, and reads under `limit`. Reuse the
     /// existing Reader within a request. Nested checkouts are allowed while
     /// capacity remains; waiting while this thread already holds a slot
     /// refuses to avoid deadlock.
-    pub fn checkout(&self, lane: ConnectionClass, limit: &limit::ReadLimit) -> Result<Reader<'_>> {
+    pub fn checkout(&self, class: ConnectionClass, limit: &limit::ReadLimit) -> Result<Reader<'_>> {
         limit::ReadLimit::during_stage("read connection checkout", || {
-            self.acquire(lane, Some(limit.clone()))
+            self.acquire(class, Some(limit.clone()))
         })
     }
 
@@ -815,7 +815,7 @@ impl ReadPool {
         &self,
         writer: &WriterSender,
         position: Position,
-        lane: ConnectionClass,
+        class: ConnectionClass,
         limit: &limit::ReadLimit,
     ) -> Result<Reader<'_>> {
         loop {
@@ -823,7 +823,7 @@ impl ReadPool {
                 limit::ReadLimit::set_stage("waiting for the index");
                 writer.followed(position, Some(limit))?;
             }
-            let mut reader = self.checkout(lane, limit)?;
+            let mut reader = self.checkout(class, limit)?;
             if reader.projected_archive_position()?.index_covers(&position) {
                 reader.after = Some((writer.clone(), position));
                 return Ok(reader);
@@ -832,7 +832,7 @@ impl ReadPool {
     }
 
     /// A reader for work outside a request (the loop, workers): the ordinary
-    /// lane, under the limit of the scope this thread runs in, if any.
+    /// class, under the limit of the scope this thread runs in, if any.
     pub fn reader(&self) -> Result<Reader<'_>> {
         self.acquire(ConnectionClass::Ordinary, limit::ReadLimit::current())
     }
@@ -850,16 +850,16 @@ impl ReadPool {
 
     fn acquire(
         &self,
-        lane: ConnectionClass,
+        class: ConnectionClass,
         limit: Option<limit::ReadLimit>,
     ) -> Result<Reader<'_>> {
-        self.acquire_with(lane, limit, true, |path| self.connect(path))
+        self.acquire_with(class, limit, true, |path| self.connect(path))
     }
 
     /// [`Self::acquire`] with the first connection opened by `connect`.
     fn acquire_with(
         &self,
-        lane: ConnectionClass,
+        class: ConnectionClass,
         limit: Option<limit::ReadLimit>,
         reuse_idle: bool,
         connect: impl FnOnce(&Path) -> Result<Connection>,
@@ -869,8 +869,8 @@ impl ReadPool {
             limit.bind_scope(scope.clone())?;
         }
         let holder = std::thread::current().id();
-        let capacity = self.max_readers + usize::from(lane == ConnectionClass::Interactive);
-        let background = lane == ConnectionClass::Background;
+        let capacity = self.max_readers + usize::from(class == ConnectionClass::Interactive);
+        let background = class == ConnectionClass::Background;
         // The process's stop and a cancelled request wake a waiting checkout;
         // the deadline bounds the wait. Nothing polls.
         let stop = self.archive.stop();
@@ -893,10 +893,10 @@ impl ReadPool {
                 if state.closed {
                     return Err(StoreError::ReadPoolClosed);
                 }
-                let lane_free = !background
+                let class_free = !background
                     || state.background.is_empty()
                     || state.background.contains_key(&holder);
-                if state.in_use < capacity && lane_free {
+                if state.in_use < capacity && class_free {
                     state.in_use += 1;
                     #[cfg(any(test, feature = "fixture"))]
                     self.changed.notify_all();
@@ -1297,7 +1297,7 @@ impl Reader<'_> {
             return Err(StoreError::ReadPoolClosed);
         }
         let waiting = std::time::Instant::now();
-        let _shared = crate::write_lock::wait_shared(&self.pool.archive, || {
+        let _shared = crate::snapshot_lock::wait_shared(&self.pool.archive, || {
             self.pool.archive.stop().check()?;
             self.scope.check()?;
             if conn.is_interrupted() {

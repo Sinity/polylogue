@@ -1,16 +1,16 @@
-//! The write lock: an OS lock on the `archive/` directory. A reader holds it shared
-//! while one statement starts its read, first on `index/index.db`, then on
-//! the archive and full-text files. Archive and full-text commits take
-//! the lock exclusively while becoming visible, and index installation
-//! holds it while replacing the index file. The main index can commit while
-//! the read opens because the other files stay as they were at the instant
-//! main was pinned. Each archive writer's file
-//! commits without syncing, and [`commit`] syncs that file's log after
-//! releasing the lock, so a reader never waits for a disk sync. Index
-//! transactions take no lock. Search workers prepare their entries outside
-//! the lock and release it before checkpoints. The directory inode survives
-//! replacement of any database and keeps this lock separate from SQLite's
-//! locks. Readers open it read-only, including on restored copies.
+//! The snapshot lock: an OS lock on the `archive/` directory that lets a read
+//! start on one consistent set of files. A reader holds it shared while one
+//! statement starts its read, first on `index/index.db`, then on the archive
+//! and full-text files. Archive and full-text commits take it exclusively
+//! while becoming visible, and index installation holds it while replacing
+//! the index file. Index transactions take no lock: the main index can commit
+//! while a read opens because the other files stay as they were at the
+//! instant main was pinned. Each archive writer's file commits without
+//! syncing, and [`commit`] syncs that file's log after releasing the lock, so
+//! a reader never waits for a disk sync. Search workers prepare their entries
+//! outside the lock and release it before checkpoints. The directory inode
+//! survives replacement of any database and keeps this lock separate from
+//! SQLite's locks. Readers open it read-only, including on restored copies.
 use crate::paths::HomePaths;
 use crate::source::ArchiveSchema;
 use crate::{Archive, Result, StoreError};
@@ -37,16 +37,16 @@ fn open_lock_directory(paths: &HomePaths) -> std::io::Result<File> {
 }
 
 /// Held exclusively, as the module describes. While holding it, do not
-/// acquire a write lock on a database whose publisher may be waiting here.
+/// acquire a SQLite write lock on a database whose writer may be waiting here.
 /// A second lock on the same thread refuses. The guard stays on the thread
 /// whose lock state it clears on drop.
 #[must_use]
-pub(crate) struct WriteLock {
+pub(crate) struct SnapshotLock {
     key: FileIdentity,
     _file: File,
     _thread: PhantomData<*mut ()>,
 }
-impl Drop for WriteLock {
+impl Drop for SnapshotLock {
     fn drop(&mut self) {
         HELD.with(|held| {
             debug_assert_eq!(held.get(), Some(self.key));
@@ -56,19 +56,19 @@ impl Drop for WriteLock {
     }
 }
 
-pub(crate) fn hold(paths: &HomePaths) -> Result<WriteLock> {
+pub(crate) fn hold(paths: &HomePaths) -> Result<SnapshotLock> {
     hold_with_wait(paths, || Ok(()))
 }
 
 pub(crate) fn hold_with_wait(
     paths: &HomePaths,
     on_wait: impl FnOnce() -> Result<()>,
-) -> Result<WriteLock> {
+) -> Result<SnapshotLock> {
     let file = open_lock_directory(paths)?;
     let key = identity(&file)?;
     if HELD.with(|held| held.get().is_some()) {
         return Err(StoreError::internal(
-            "this thread already holds the write lock",
+            "this thread already holds the snapshot lock",
         ));
     }
     match file.try_lock() {
@@ -83,7 +83,7 @@ pub(crate) fn hold_with_wait(
         Err(TryLockError::Error(error)) => return Err(error.into()),
     }
     HELD.with(|held| held.set(Some(key)));
-    Ok(WriteLock {
+    Ok(SnapshotLock {
         key,
         _file: file,
         _thread: PhantomData,
@@ -110,7 +110,7 @@ pub(crate) fn commit(
     commit_checked(tx, paths, schema, || Ok(()))
 }
 
-/// Check the supplying selection after waiting for the publication lock.
+/// Check the supplying selection after waiting for the snapshot lock.
 /// Installation takes the same lock. No work that waits on a writer belongs here.
 pub(crate) fn commit_checked(
     tx: rusqlite::Transaction<'_>,
@@ -119,7 +119,7 @@ pub(crate) fn commit_checked(
     check: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let lock = hold_with_wait(paths, || {
-        crate::fault::check("write.wait_publication", schema.name())
+        crate::fault::check("write.wait_snapshot_lock", schema.name())
     })?;
     check()?;
     let committed = tx.commit();
@@ -182,7 +182,7 @@ pub(crate) fn wait_shared(
     let key = identity(&file)?;
     if HELD.with(|held| held.get() == Some(key)) {
         return Err(StoreError::internal(
-            "cannot start a read while this thread holds the write lock",
+            "cannot start a read while this thread holds the snapshot lock",
         ));
     }
     loop {

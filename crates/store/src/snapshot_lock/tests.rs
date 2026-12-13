@@ -13,14 +13,14 @@ fn the_lock_is_one_directory_for_every_archive_writer() {
     // A second lock on the same thread refuses instead of waiting for itself.
     assert!(matches!(
         hold(&archive.paths),
-        Err(crate::StoreError::Internal(reason)) if reason == "this thread already holds the write lock"
+        Err(crate::StoreError::Internal(reason)) if reason == "this thread already holds the snapshot lock"
     ));
     drop(guard);
     file.try_lock_shared().unwrap();
 }
 
 #[test]
-fn the_fence_does_not_lock_sqlite_or_follow_the_inputs_database_inode() {
+fn the_snapshot_lock_does_not_lock_sqlite_or_follow_the_inputs_database_inode() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, _writer) = Archive::open_or_create(dir.path()).unwrap();
     let inputs = archive.paths.inputs_db();
@@ -43,10 +43,10 @@ fn the_fence_does_not_lock_sqlite_or_follow_the_inputs_database_inode() {
         wait_shared(&Archive::with_paths(crate::paths::HomePaths::of(dir.path())), || panic!(
             "a reader of the same archive must refuse before waiting"
         )),
-        Err(StoreError::Internal(reason)) if reason == "cannot start a read while this thread holds the write lock"
+        Err(StoreError::Internal(reason)) if reason == "cannot start a read while this thread holds the snapshot lock"
     ));
     drop(guard);
-    wait_shared(&archive, || panic!("the archive fence is free")).unwrap();
+    wait_shared(&archive, || panic!("the snapshot lock is free")).unwrap();
 }
 
 #[test]
@@ -100,7 +100,7 @@ fn readers_start_and_see_a_commit_while_its_log_syncs() {
 }
 
 #[test]
-fn a_nested_write_lock_and_a_new_read_refuse_without_releasing_the_outer_lock() {
+fn a_nested_snapshot_lock_and_a_new_read_refuse_without_releasing_the_outer_lock() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, _writer) = Archive::open_or_create(dir.path()).unwrap();
     let outer = hold(&archive.paths).unwrap();
@@ -116,7 +116,7 @@ fn a_nested_write_lock_and_a_new_read_refuse_without_releasing_the_outer_lock() 
 }
 
 #[test]
-fn write_lock_process_child() {
+fn snapshot_lock_process_child() {
     let Some(home) = std::env::var_os("POLYLOGUE_WRITE_LOCK_TEST_HOME") else {
         return;
     };
@@ -129,7 +129,7 @@ fn write_lock_process_child() {
 }
 
 #[test]
-fn the_write_lock_excludes_other_processes_and_releases_on_exit() {
+fn the_snapshot_lock_excludes_other_processes_and_releases_on_exit() {
     use std::io::{BufRead, Read, Write};
     use std::process::{Command, Stdio};
     struct Child(std::process::Child);
@@ -145,7 +145,7 @@ fn the_write_lock_excludes_other_processes_and_releases_on_exit() {
         polylogue_sandbox::die_with_parent(&mut Command::new(std::env::current_exe().unwrap()))
             .args([
                 "--exact",
-                "write_lock::tests::write_lock_process_child",
+                "snapshot_lock::tests::snapshot_lock_process_child",
                 "--nocapture",
             ])
             .env("POLYLOGUE_WRITE_LOCK_TEST_HOME", archive.paths.home())
@@ -161,7 +161,7 @@ fn the_write_lock_excludes_other_processes_and_releases_on_exit() {
         .by_ref()
         .lines()
         .any(|line| line.unwrap().contains("write-lock-held"));
-    assert!(found, "the child did not take the write lock");
+    assert!(found, "the child did not take the snapshot lock");
     let probe = File::open(archive.paths.archive_dir()).unwrap();
     assert!(matches!(
         probe.try_lock_shared(),
@@ -204,7 +204,7 @@ fn panic_releases_the_lock_before_another_commit() {
 }
 
 #[test]
-fn archive_aliases_share_the_fence_and_a_copied_archive_can_read() {
+fn archive_aliases_share_the_snapshot_lock_and_a_copied_archive_can_read() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, _writer) = Archive::open_or_create(&dir.path().join("archive")).unwrap();
     let restored = Archive::with_paths(crate::paths::HomePaths::of(&dir.path().join("restored")));
@@ -222,6 +222,9 @@ fn archive_aliases_share_the_fence_and_a_copied_archive_can_read() {
         ))
         .is_err()
     );
-    wait_shared(&restored, || panic!("the copied archive's fence is free")).unwrap();
+    wait_shared(&restored, || {
+        panic!("the copied archive's snapshot lock is free")
+    })
+    .unwrap();
     assert_eq!(std::fs::read_dir(restored_dir).unwrap().count(), 1);
 }

@@ -208,7 +208,7 @@ fn reset_while_waiting(schema: ArchiveSchema, expected: u64) {
         1,
     );
     fault::arm(
-        "write.wait_publication",
+        "write.wait_snapshot_lock",
         schema.name(),
         Action::Record,
         0,
@@ -216,9 +216,9 @@ fn reset_while_waiting(schema: ArchiveSchema, expected: u64) {
     );
     let reply = store.queue(store.save());
     fault::wait_held();
-    let lock = crate::write_lock::hold(&store.archive.paths).unwrap();
+    let lock = crate::snapshot_lock::hold(&store.archive.paths).unwrap();
     fault::release();
-    fault::wait_recorded("write.wait_publication");
+    fault::wait_recorded("write.wait_snapshot_lock");
     store.archive.state.scope.begin_reset().unwrap();
     store.archive.state.scope.finish_reset();
     drop(lock);
@@ -271,7 +271,7 @@ fn replacement_without_an_epoch_reset_invalidates_the_supplying_index() {
 }
 
 #[test]
-fn stop_before_query_admission_refuses_the_pending_authored_write() {
+fn stop_before_query_commit_refuses_the_pending_authored_write() {
     let store = Store::new(41, 71);
     fault::arm("write.before_definitions", "kept", Action::Hold, 0, 1);
     let reply = store.queue(store.save());

@@ -4,13 +4,19 @@
 //! the files' format numbers and the groups' rule versions, under
 //! `src/schema/snapshots/<n>/`. SQL is carried forward for files and groups
 //! that are present in both snapshots and have no new declaration.
-//! The suite opens every distinct archive file layout and every recorded
-//! combination of index groups with the current code:
+//! Snapshots older than the newest one whose index starts empty keep only
+//! their archive files: an index that starts empty compares nothing, so one
+//! such index layout is enough. The suite opens every distinct archive file
+//! layout and every recorded combination of index groups with the current
+//! code:
 //!
 //! - every archive file opens, gains this build's additions in place, keeps
 //!   its rows, and then equals a file this build creates;
-//! - only the index groups whose rule version moved (and the groups that
-//!   depend on them) are recomputed, and the index then equals a fresh one;
+//! - when the `base` or `parse` group's rule version moved, the index starts
+//!   empty;
+//! - otherwise only the index groups whose rule version moved (and the
+//!   groups that depend on them) are recomputed, and the index then equals a
+//!   fresh one;
 //! - any other change fails, naming the table, index or column.
 //!
 //! The newest snapshot must also equal the current declarations, so a schema
@@ -74,6 +80,8 @@ impl Snapshot {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Numbers {
     formats: BTreeMap<String, u32>,
+    /// Absent in a snapshot kept only for its archive files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     rules: Vec<(String, u32)>,
 }
 
@@ -368,9 +376,14 @@ fn moved_groups(snapshot: &Snapshot) -> BTreeSet<&'static str> {
 
 /// An index created by the snapshot's group SQL opens with this build:
 /// exactly the groups whose rule version moved are recomputed, rows of the
-/// others stay, and the index then equals a fresh one. `Err` names what
-/// differs.
+/// others stay, and the index then equals a fresh one. When `base` or
+/// `parse` moved, the index starts empty instead and nothing is compared.
+/// A snapshot kept only for its archive files records no groups. `Err`
+/// names what differs.
 fn index_opens(snapshot: &Snapshot) -> std::result::Result<(), String> {
+    if snapshot.groups.is_empty() {
+        return Ok(());
+    }
     let conn = Connection::open_in_memory().unwrap();
     crate::sql_functions::register(&conn).unwrap();
     let mut versions = BTreeMap::new();

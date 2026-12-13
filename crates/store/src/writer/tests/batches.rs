@@ -68,7 +68,7 @@ fn positions(w: &TestArchive) -> (BTreeMap<String, i64>, BTreeMap<String, i64>) 
 }
 
 #[test]
-fn archive_admission_returns_while_the_index_commit_is_held() {
+fn archive_commit_returns_while_the_index_commit_is_held() {
     let w = test_archive();
     let sender = w.writer.sender();
     let (mut original, bytes) = reading(&w, "accepted-input");
@@ -314,7 +314,7 @@ fn a_single_refusal_leaves_only_the_later_independent_unit_visible() {
 }
 
 #[test]
-fn atomic_members_share_one_admission_and_rollback() {
+fn atomic_members_share_one_commit_and_rollback() {
     let w = test_archive();
     let sender = w.writer.sender();
     let inputs = w
@@ -403,7 +403,7 @@ fn sqlite_rollback_loses_earlier_members_but_later_work_can_publish() {
 }
 
 #[test]
-fn an_independent_unit_releases_its_payload_before_the_next_admission() {
+fn an_independent_unit_releases_its_payload_before_the_next_commit() {
     let w = test_archive();
     let mut pending = group(&w, &["first", "second"]);
     let (released, observed) = sync_channel(1);

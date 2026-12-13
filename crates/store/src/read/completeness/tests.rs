@@ -107,7 +107,7 @@ fn derived_writes_count_checkpoints_across_counter_domains() {
         before.index > before.inputs,
         "derivation advances only the index domain"
     );
-    // Before any counts and with none stored, nothing is known missing.
+    // Before any count and with none stored, nothing is known missing.
     assert!(file_items(&pinned.missing_during_catch_up(&contracts).unwrap()).is_empty());
     let measured = pinned.missing(&contracts).unwrap();
     assert!(measured.is_empty(), "{measured:?}");
@@ -630,7 +630,7 @@ fn parse_changes_cover_the_visible_commit_and_exclude_a_failed_one() {
 }
 
 #[test]
-fn a_parse_during_the_first_census_refreshes_only_the_changed_input() {
+fn a_parse_during_the_first_count_refreshes_only_the_changed_input() {
     let measure = |inputs: usize| {
         let stored = WriterArchive::new();
         let mut first_chain = None;
@@ -665,7 +665,7 @@ fn a_parse_during_the_first_census_refreshes_only_the_changed_input() {
         conn.progress_handler(
             1,
             Some(move || {
-                // Synchronize at a real SQLite read after the cold counts
+                // Synchronize at a real SQLite read after the cold count
                 // registers, before its pinned answer can be published.
                 let measuring = !index.counts.state.locked().measuring.is_empty();
                 if !paused && measuring {
@@ -713,9 +713,7 @@ fn a_parse_during_the_first_census_refreshes_only_the_changed_input() {
     };
     let smaller = measure(12);
     let larger = measure(180);
-    eprintln!(
-        "cold counts refresh: 12 inputs = {smaller} VM steps; 180 inputs = {larger} VM steps"
-    );
+    eprintln!("cold count refresh: 12 inputs = {smaller} VM steps; 180 inputs = {larger} VM steps");
     assert!(larger <= 2 * smaller, "{smaller} steps and {larger} steps");
 }
 

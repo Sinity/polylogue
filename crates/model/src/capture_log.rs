@@ -6,7 +6,7 @@
 /// a JSON descriptor, then the raw body (empty for a refusal).
 pub const FILE_MAGIC: &[u8] = b"POLYLOGUE-FILE/1\n";
 
-/// The half-open payload interval under the browser spool, before archive admission.
+/// The half-open payload interval under the browser spool, before the archive commits it.
 #[derive(
     Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
 )]

@@ -270,7 +270,7 @@ fn messages_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
         ctes.extend([rows, format!("{sources} AS MATERIALIZED ({best})")]);
         return Some(HitRelation {
             // Membership reads candidates directly. Only ranked answers read
-            // the selected statement window; SQLite can omit it from counts and set stages.
+            // the chosen statement window; SQLite can omit it from counts and set stages.
             ctes,
             matching: Some(format!(
                 "{found} AS (SELECT xm.pk AS hit_message {eligible})"

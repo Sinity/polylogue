@@ -419,7 +419,7 @@ fn a_renamed_winner_moves_across_pages_and_withdrawal_restores_the_other_source(
         [json!({"kind":"shared","input":"copy","session":"claude-code:s"})]
     );
     // Another session explicitly uses the original name of the copy.
-    // Composing just that session must not take the copy's selected statement.
+    // Composing just that session must not take the statement chosen from the copy.
     let mut other = batch("other", Route::Capture, 0, vec![], &["other"]);
     let mut event = stated("separate", 2_000, (0, 10));
     event.session = Some(sid("other"));

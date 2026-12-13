@@ -18,7 +18,6 @@ pub struct Parameter {
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Construct {
     pub name: &'static str,
-    pub catalog: &'static str,
     pub represents: &'static str,
     pub reads: &'static [&'static str],
     pub unit: &'static str,
@@ -39,7 +38,6 @@ pub const TIME_PARAMETERS: &[Parameter] = &[Parameter {
 
 pub const SESSION_SPAN: Construct = Construct {
     name: "session_span",
-    catalog: "K15",
     represents: "Recorded session clocks, clustered intervals, tool intervals and the last recorded item",
     reads: &[
         "message.at",
@@ -75,7 +73,6 @@ pub const SESSION_SPAN: Construct = Construct {
 
 pub const SESSION_TIME: Construct = Construct {
     name: "session_time",
-    catalog: "K16",
     represents: "Wall span divided between tool commands, waiting for the model, waiting for the human and unattributed time",
     reads: SESSION_SPAN.reads,
     unit: "milliseconds",
@@ -94,7 +91,6 @@ pub const SESSION_TIME: Construct = Construct {
 
 pub const SESSION_COUNTS: Construct = Construct {
     name: "session counts",
-    catalog: "K23",
     represents: "Counts and prose words over a session's shown active-path rows",
     reads: &[
         "message.written_by",
@@ -115,14 +111,13 @@ pub const SESSION_COUNTS: Construct = Construct {
     validity: Validity::Exact,
     tests: &[
         "stored_counts_match_the_shown_path_and_action_population",
-        "stored_counts_and_time_match_morrow_after_the_real_loop",
+        "stored_counts_match_morrow_after_the_real_loop",
     ],
     figures: &[],
 };
 
 pub const OUTLOOK: Construct = Construct {
     name: "billing-cycle outlook",
-    catalog: "K12",
     represents: "Projected cycle usage under dated, explicitly configured plan terms",
     reads: &[
         "setting.set_at",
@@ -156,7 +151,6 @@ pub const OUTLOOK: Construct = Construct {
 
 pub const FACETS: Construct = Construct {
     name: "facet counts",
-    catalog: "K29",
     represents: "Selected and default-population session counts by value, with IDF and lift",
     reads: &[
         "session recorded columns",
@@ -182,7 +176,6 @@ pub const FACETS: Construct = Construct {
 
 pub const COMPARE: Construct = Construct {
     name: "session compare",
-    catalog: "K30",
     represents: "Recorded fields side by side, with varying fields and unknown counts over the whole selection",
     reads: &[
         "session count columns",
@@ -220,7 +213,6 @@ pub const COUNT_FIELDS: &[(&str, &str)] = &[
 /// Exact structural ancestry excludes references and physical copy observations.
 pub const SESSION_LINEAGE: Construct = Construct {
     name: "logical session",
-    catalog: "K6",
     represents: "The root and depth of explicit provider ancestry",
     reads: &[
         "session.id",

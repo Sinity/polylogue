@@ -71,7 +71,7 @@ pub struct TextFragment {
 pub struct TextFragmentRecord {
     #[serde(rename = "ref")]
     pub reference: String,
-    /// Sender selection/order evidence. Import computes receiving admission
+    /// Sender selection/order evidence. Import computes the receiving commit
     /// from its actual source reading; it never trusts this as a local receipt.
     pub commit: u64,
     pub fragment: TextFragment,

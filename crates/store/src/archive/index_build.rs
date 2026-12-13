@@ -335,7 +335,7 @@ impl Archive {
         // A separate process's install cannot be excluded with the local
         // state: wait while the holder replaces the file.
         let start = std::time::Instant::now();
-        let _publication = crate::write_lock::wait_shared(self, || {
+        let _publication = crate::snapshot_lock::wait_shared(self, || {
             self.stop().check()?;
             if let Some(limit) = crate::read::limit::ReadLimit::current() {
                 limit.check()?;
@@ -469,7 +469,7 @@ pub(crate) fn prepare(archive: &Archive, mut step: impl FnMut(&'static str)) -> 
             drop(inspected);
             step("checking the installed index groups");
             let schema = {
-                let _write = crate::write_lock::hold(paths)?;
+                let _write = crate::snapshot_lock::hold(paths)?;
                 crate::schema::ensure_index(&index)
             };
             match schema {
@@ -598,7 +598,7 @@ fn select(
         &paths.home().to_string_lossy(),
     )?;
     let sources = replayed.map(|_| file::archive_sources(paths)).transpose()?;
-    let _publication = crate::write_lock::hold(paths)?;
+    let _publication = crate::snapshot_lock::hold(paths)?;
     if let (Some(position), Some(sources)) = (replayed, sources)
         && !same_cut(file::position(&sources)?, position)
     {

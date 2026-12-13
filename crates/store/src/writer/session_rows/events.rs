@@ -5,7 +5,7 @@ use super::*;
 use crate::content::ContentPiece;
 use crate::row_keys::Keyed;
 
-/// Number of displayed event IDs to elect together.
+/// Number of displayed event IDs to choose statements for together.
 static EVENTS_PER_PAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1024);
 
 /// Pages of `events` IDs, so that tests cross page boundaries.
@@ -204,7 +204,7 @@ struct ShownEvent {
     precision: Option<String>,
 }
 
-/// A statement and the coordinates needed to project it if it wins.
+/// A statement and the coordinates needed to project it if it is chosen.
 struct Candidate {
     pk: i64,
     id: String,
@@ -500,8 +500,8 @@ pub(in crate::writer) fn write(
             .replaced
             .get_mut(&(chain.input_pk, chain.chain))
             .is_some_and(|restated| restated.rows.events.insert(id.clone(), true) != Some(true));
-        let held = stored.remove(id);
-        let own = held.as_ref().map(|held| &held.source);
+        let existing = stored.remove(id);
+        let own = existing.as_ref().map(|existing| &existing.source);
         let mut earlier_sources = Vec::new();
         let fields_length = prepared.fields_length as i64;
         let data_length = prepared.data_length() as i64;
@@ -532,14 +532,14 @@ pub(in crate::writer) fn write(
                     bytes.get(place.start as usize..(place.start + place.length) as usize)
                 })
                 .ok_or_else(|| StoreError::internal("a prepared piece lies outside its group"))?;
-            let held = reader.bytes(tx, whole(own.piece))?;
+            let existing = reader.bytes(tx, whole(own.piece))?;
             let fields = fields_length as usize;
-            if !replaces && held.get(..fields) == incoming.get(..fields) {
+            if !replaces && existing.get(..fields) == incoming.get(..fields) {
                 earlier_sources = serde_json::from_str::<Vec<polylogue_model::bundle::StatedSource>>(
                     &own.imported,
                 )?;
             }
-            if held == incoming {
+            if existing == incoming {
                 piece = Some(own.piece);
             }
         }
@@ -556,12 +556,12 @@ pub(in crate::writer) fn write(
             }
         };
         let statement = event_statement(chain, step, i, id, piece, earlier_sources)?;
-        if held
+        if existing
             .as_ref()
             .is_some_and(|previous| previous.source.says_the_same(&statement))
         {
             if repeated.contains(id.as_str())
-                && let Some(previous) = held
+                && let Some(previous) = existing
             {
                 stored.insert(id.clone(), previous);
             }
@@ -571,7 +571,7 @@ pub(in crate::writer) fn write(
         // withdraw and restate the same alias in different parts.
         let mut selected = None;
         let mut shown_as = None;
-        if let Some(old) = held {
+        if let Some(old) = existing {
             if old.source.piece.group != piece.group {
                 touched.released_groups.insert(old.source.piece.group);
             }
@@ -723,7 +723,7 @@ impl CompositionWork<'_, '_> {
                 self.resolve_event_names(WRITTEN_NAMES, [serde_json::to_string(page)?], touched)?;
             }
         }
-        // A selected statement can move to a different supplier's session.
+        // A chosen statement can move to a different supplier's session.
         let mut ids = touched.events.iter().peekable();
         while ids.peek().is_some() {
             let page: Vec<_> = ids.by_ref().take(page_size()).collect();

@@ -63,7 +63,7 @@ fn explicit_content_preference_keeps_other_groups() {
     );
     let empty = source_message("shared", "session", Role::Assistant, 20, vec![]);
     let mut parses = [
-        MessageClaim {
+        StatedMessage {
             input: "capture",
             route: Route::Capture,
             kind: None,
@@ -75,7 +75,7 @@ fn explicit_content_preference_keeps_other_groups() {
             has_content: true,
             message: &capture,
         },
-        MessageClaim {
+        StatedMessage {
             input: "live",
             route: Route::Live,
             kind: None,
@@ -87,7 +87,7 @@ fn explicit_content_preference_keeps_other_groups() {
             has_content: true,
             message: &live,
         },
-        MessageClaim {
+        StatedMessage {
             input: "sparse",
             route: Route::Live,
             kind: Some(SessionKind::Compaction),
@@ -120,7 +120,7 @@ fn explicit_content_preference_keeps_other_groups() {
                 (_, false) => None,
             };
         }
-        let headers: [_; 3] = std::array::from_fn(|n| MessageClaim {
+        let headers: [_; 3] = std::array::from_fn(|n| StatedMessage {
             message: &fields[n],
             ..parses[n]
         });
@@ -171,7 +171,7 @@ fn empty_single_and_tied_claims_keep_source_order() {
         }],
     );
     let parses = [
-        MessageClaim {
+        StatedMessage {
             input: "first",
             route: Route::Live,
             kind: None,
@@ -183,7 +183,7 @@ fn empty_single_and_tied_claims_keep_source_order() {
             has_content: true,
             message: &body,
         },
-        MessageClaim {
+        StatedMessage {
             input: "second",
             route: Route::Live,
             kind: None,
@@ -243,8 +243,8 @@ fn parse<'a>(
     completion: FinishState,
     blocks: Option<&'a [u8]>,
     message: &'a crate::Message,
-) -> MessageClaim<'a> {
-    MessageClaim {
+) -> StatedMessage<'a> {
+    StatedMessage {
         input,
         route,
         kind: None,

@@ -572,7 +572,7 @@ fn a_new_record_pointer_replaces_an_equal_length_piece_of_the_same_version() {
         ..
     } = &stored.message.blocks[0]
     else {
-        panic!("the selected statement lost the signature")
+        panic!("the chosen statement lost the signature")
     };
     assert_eq!(crate::content::stored_at(marker), Some((0, 100, "/b")));
 }

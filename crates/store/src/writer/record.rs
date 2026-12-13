@@ -136,7 +136,7 @@ pub struct MessageReadWork {
     pub header_hits: u64,
     /// Preparations of a full message value, including sparse alternatives.
     pub full_values: u64,
-    /// Winners bound directly from the matching prepared projection.
+    /// Chosen statements bound directly from the matching prepared projection.
     pub prepared_values: u64,
     /// Highest estimated prepared projection memory in one publication.
     pub peak_prepared_charge: u64,

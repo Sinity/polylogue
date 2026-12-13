@@ -732,7 +732,7 @@ fn neighbouring_passages_pass_over_what_is_not_prose() {
 }
 
 /// The whole batch rolls back on failure. A later close covers only
-/// its snapshot, and a lost statement reply cannot spend newer work.
+/// its snapshot, and a lost claim reply cannot spend newer work.
 #[test]
 fn mailbox_rollback_close_and_replayed_claim() {
     use crate::user_writes::{MailRequest, Mailbox};
