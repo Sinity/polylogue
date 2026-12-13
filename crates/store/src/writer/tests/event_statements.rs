@@ -552,13 +552,8 @@ fn withdrawing_an_unrelated_event_winner_keeps_the_aliased_event() {
     }
 }
 
-/// One step states an event twice: once following a copy's message and
-/// once following the session's own. The session records the copy, so the
-/// two statements select one displayed event, whether the message they
-/// follow arrived before or after them.
-#[test]
-fn one_step_stating_an_event_under_a_copy_and_the_session_writes_one_row() {
-    let follows = |session: &str| Event {
+fn follows(session: &str) -> Event {
+    Event {
         session: Some(sid("s")),
         kind: "followed".into(),
         at: None,
@@ -568,7 +563,93 @@ fn one_step_stating_an_event_under_a_copy_and_the_session_writes_one_row() {
         after: Some(MessageId::parse(&format!("claude-code:{session}~m")).unwrap()),
         range: None,
         data: json!({}),
+    }
+}
+
+#[test]
+fn a_multipart_replacement_names_an_event_using_the_restored_alias() {
+    use polylogue_model::bundle::StatedSource;
+
+    let mut original = batch(
+        "chain",
+        Route::Live,
+        0,
+        vec![row(10, text_message("s~m", "s", Role::User, "text", None))],
+        &["s"],
+    );
+    original.parse[0].output.sessions[0].aliases.push(sid("c"));
+
+    // The same session and anchor survive. Only the second callback says
+    // that c names s, after the first has placed an event after c~m.
+    let mut revised = original.clone();
+    let first = &mut revised.parse[0];
+    first.output.sessions[0].aliases.clear();
+    first.output.push_event(follows("c"));
+    first.parsed_upto = 50;
+    first.at_end = false;
+    let mut last = ParsePart::new(Output::default(), counts(0), 50..original.length, true);
+    last.output.sessions = original.parse[0].output.sessions.clone();
+    revised.parse.push(last);
+    for part in &mut revised.parse {
+        part.parse_version = "synthetic=2".into();
+    }
+
+    let fresh = test_archive();
+    fresh
+        .store_reading(revised.clone(), Some(&SOURCE_RECORD))
+        .unwrap();
+
+    let replaced = test_archive();
+    let stored = replaced
+        .store_reading(original, Some(&SOURCE_RECORD))
+        .unwrap();
+    let mut replacement = Replacement::new().unwrap();
+    for part in revised.parse {
+        replacement.push(part).unwrap();
+    }
+    replaced
+        .writer
+        .replace_chain(revised.input, stored.chain, stored.length, replacement)
+        .unwrap();
+
+    let shown = follows("s");
+    let id = crate::encoding::event_content_id(&shown).unwrap();
+    assert_ne!(
+        id,
+        crate::encoding::event_content_id(&follows("c")).unwrap()
+    );
+    let read = |w: &TestArchive| {
+        let pool = ReadPool::open(&w.archive).unwrap();
+        let reader = pool.reader().unwrap();
+        assert_eq!(
+            reader.query("SELECT id, position FROM event", &[]).unwrap(),
+            [json!({"id": id, "position": 10})]
+        );
+        reader.event_record(&id).unwrap().unwrap()
     };
+    let record = read(&fresh);
+    assert_eq!(record.event, shown);
+    assert_eq!(record.reference, format!("event:{id}"));
+    assert_eq!(record.identity.id, id);
+    assert_eq!(
+        record.identity.sources,
+        [StatedSource {
+            input: "chain".into(),
+            source: "claude-code".into(),
+            source_chain: 1,
+            source_start: Some(0),
+            source_end: Some(50),
+        }]
+    );
+    assert_eq!(read(&replaced), record);
+}
+
+/// One step states an event twice: once following a copy's message and
+/// once following the session's own. The session records the copy, so the
+/// two statements select one displayed event, whether the message they
+/// follow arrived before or after them.
+#[test]
+fn one_step_stating_an_event_under_a_copy_and_the_session_writes_one_row() {
     let found = |message_first: bool| {
         let w = test_archive();
         let mut names = batch("names", Route::Live, 0, Vec::new(), &["s"]);
