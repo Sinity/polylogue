@@ -198,7 +198,7 @@ pub(super) fn compose(
     let mut work = CompositionWork::new(context, Identities::new(context.tx));
     work.counts.sessions_composed_whole = touched.whole.len() as u64;
     let result = work.run(touched);
-    super::record::message_reads(work.headers.work);
+    super::record::message_reads(work.reads);
     result?;
     Ok(work.counts)
 }
@@ -340,7 +340,7 @@ struct CompositionWork<'a, 'c> {
     /// The parents each message's statements state, by shown session and
     /// stated ID: statements do not change while a run composes.
     stated_parents: HashMap<(String, String), Vec<String>>,
-    headers: messages::MessageHeaders,
+    reads: super::record::MessageReadWork,
     prepared: messages::PreparedValues,
     counts: super::record::MessageWork,
     reader: crate::content::Reader,
@@ -450,7 +450,7 @@ impl<'a, 'c> CompositionWork<'a, 'c> {
             released_texts: BTreeSet::new(),
             displaced: Vec::new(),
             stated_parents: HashMap::new(),
-            headers: messages::MessageHeaders::default(),
+            reads: Default::default(),
             prepared: Default::default(),
             counts: Default::default(),
             reader: crate::content::Reader::with_group_cache(),
@@ -483,7 +483,7 @@ impl<'c> CompositionWork<'_, 'c> {
             replaced: _,
             counter: _,
         } = touched;
-        self.headers.work.peak_prepared_charge = prepared.charge as u64;
+        self.reads.peak_prepared_charge = prepared.charge as u64;
         self.prepared = prepared;
         self.released_texts = released_texts;
         // Sessions composed whole, by the names given when each was named

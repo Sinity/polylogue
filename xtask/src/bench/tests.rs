@@ -1888,7 +1888,7 @@ fn the_writer_s_record_becomes_named_figures() {
     assert_eq!(newer["content_groups_decoded_on_the_writer"], 897_256.0);
     assert_eq!(newer["on_the_summary_thread"], 898_200.0);
     let borrowed = daemon::writer_record(
-        "<6>polylogue: writer: 3953 transactions; content groups decoded on the writer 897256 (2.34 per message), for summaries 898200; message headers 256 decoded, 31 reused, 0 evicted, peak charge 4321 bytes; 37 full message values read, 260 prepared projections reused, peak charge 9861 bytes; 6134 folds read 3463746 session rows; 4897 borrowed folds read 2349820 rows; 449 checkpoints copied 1804410 pages in 371.702 s\n",
+        "<6>polylogue: writer: 3953 transactions; content groups decoded on the writer 897256 (2.34 per message), for summaries 898200; message headers 256 decoded, 31 reused; 37 full message values read, 260 prepared projections reused, peak charge 9861 bytes; 6134 folds read 3463746 session rows; 4897 borrowed folds read 2349820 rows; 449 checkpoints copied 1804410 pages in 371.702 s\n",
     );
     assert_eq!(borrowed["on_the_summary_thread"], 898_200.0);
     assert_eq!(borrowed["message_values_read"], 37.0);

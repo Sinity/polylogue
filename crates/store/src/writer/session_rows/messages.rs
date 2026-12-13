@@ -9,7 +9,6 @@ use polylogue_model::IdKind;
 use polylogue_model::bundle::BlockUnion;
 use polylogue_model::read::{MessagePlace, measured_message_entries};
 use std::borrow::Cow;
-use std::collections::VecDeque;
 use std::rc::Rc;
 
 #[cfg(test)]
@@ -391,7 +390,7 @@ fn statements_in(
 fn stated_parents(
     tx: &Connection,
     reader: &mut crate::content::Reader,
-    headers: &mut MessageHeaders,
+    reads: &mut super::super::record::MessageReadWork,
     ids: &mut Identities<'_>,
     session: &str,
     id: &str,
@@ -402,10 +401,9 @@ fn stated_parents(
         if !read.insert(held.hash) {
             continue;
         }
-        let header = headers.read(held.stored, || {
-            crate::encoding::read_message_fields(reader.bytes(tx, held.stored)?)
-        })?;
-        if let Some(parent) = &header.message.parent {
+        reads.header_decodes += 1;
+        let (message, _) = crate::encoding::read_message_fields(reader.bytes(tx, held.stored)?)?;
+        if let Some(parent) = &message.parent {
             parents.insert(ids.named_in(session, &parent.to_string())?);
         }
     }
@@ -1404,19 +1402,28 @@ pub(in crate::writer) fn write(
     Ok(())
 }
 
-#[derive(Clone)]
+type Piece = (i64, i64, i64);
+
+#[derive(PartialEq, Eq, Hash)]
+enum HeaderSource<'a> {
+    Piece(Piece),
+    Union(&'a [u8]),
+}
+
+/// One interpretation of a piece or sparse union in its stated session.
+/// Source-specific evidence stays on the candidate that supplied it.
 struct MessageHeader {
     message: Message,
     blocks: usize,
+    session: String,
+    sparse: Option<SparseSummary>,
 }
-
-type HeaderKey = (i64, i64, i64);
 
 /// A packed piece omits dictionary text. Equal ranges alone are therefore
 /// insufficient, even in one transaction. A winner must name the exact
 /// version, complete layout and text mapping. Placement and provenance
 /// always come from the elected statement.
-type PreparedKey = (HeaderKey, [u8; 32]);
+type PreparedKey = (Piece, [u8; 32]);
 
 #[derive(Default, Debug)]
 pub(in crate::writer) struct PreparedValues {
@@ -1494,80 +1501,6 @@ impl PreparedValues {
     }
 }
 
-/// Content ranges are immutable during one composition pass on one index
-/// transaction. Carrying rows may move, and another transaction or index
-/// may use the same numbers for different ranges.
-pub(super) struct MessageHeaders {
-    entries: HashMap<HeaderKey, (usize, Rc<MessageHeader>)>,
-    order: VecDeque<HeaderKey>,
-    charge: usize,
-    bytes: usize,
-    count: usize,
-    pub(super) work: super::super::record::MessageReadWork,
-}
-
-impl Default for MessageHeaders {
-    fn default() -> Self {
-        Self::new(8 * 1024 * 1024, 1024)
-    }
-}
-
-impl MessageHeaders {
-    fn new(bytes: usize, count: usize) -> Self {
-        Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            charge: 0,
-            bytes,
-            count,
-            work: Default::default(),
-        }
-    }
-
-    fn read(
-        &mut self,
-        range: ContentRange,
-        load: impl FnOnce() -> Result<(Message, usize)>,
-    ) -> Result<Rc<MessageHeader>> {
-        let key = (range.group, range.start, range.length);
-        if let Some((_, header)) = self.entries.get(&key) {
-            self.work.header_hits += 1;
-            return Ok(Rc::clone(header));
-        }
-        self.work.header_decodes += 1;
-        let (message, blocks) = load()?;
-        let header = Rc::new(MessageHeader { message, blocks });
-        // Charge the full encoded range and an allowance for its decoded
-        // allocations. A large claim stays with just its consuming reduction.
-        let Ok(width) = usize::try_from(range.length) else {
-            return Ok(header);
-        };
-        if width > 64 * 1024 {
-            return Ok(header);
-        }
-        let charge = size_of::<MessageHeader>()
-            + size_of::<(HeaderKey, usize, Rc<MessageHeader>)>()
-            + 4 * width;
-        if charge > self.bytes || self.count == 0 {
-            return Ok(header);
-        }
-        while self.order.len() == self.count || self.charge + charge > self.bytes {
-            let oldest = self
-                .order
-                .pop_front()
-                .expect("over budget with a cached header");
-            let (old_charge, _) = self.entries.remove(&oldest).expect("cached header");
-            self.charge -= old_charge;
-            self.work.header_evictions += 1;
-        }
-        self.charge += charge;
-        self.work.peak_header_charge = self.work.peak_header_charge.max(self.charge as u64);
-        self.entries.insert(key, (charge, Rc::clone(&header)));
-        self.order.push_back(key);
-        Ok(header)
-    }
-}
-
 /// Group all standing suppliers, including those without a vote. Only
 /// versions with sparse observations need a union. A complete candidate
 /// still reads its own piece and keeps its own statement credit.
@@ -1596,13 +1529,12 @@ fn sparse_versions(standing: &[MessageStatement]) -> SparseVersions<'_> {
 /// Evidence for ranking a version at one destination in this publication.
 /// No block payload survives the comparison with the next version.
 struct SparseSummary {
-    header: Rc<MessageHeader>,
     blocks: Option<[u8; 32]>,
     texts: Vec<i64>,
 }
 
 impl SparseSummary {
-    fn of(value: parses::StoredParse) -> Result<Self> {
+    fn of(value: parses::StoredParse) -> Result<(Message, usize, Self)> {
         let parses::StoredParse {
             mut message,
             selection,
@@ -1622,14 +1554,14 @@ impl SparseSummary {
             ))?)
         };
         message.blocks = Vec::new();
-        Ok(Self {
-            header: Rc::new(MessageHeader {
-                message,
-                blocks: count,
-            }),
-            blocks,
-            texts: text_ids.into_iter().flatten().collect(),
-        })
+        Ok((
+            message,
+            count,
+            Self {
+                blocks,
+                texts: text_ids.into_iter().flatten().collect(),
+            },
+        ))
     }
 }
 
@@ -1638,9 +1570,7 @@ impl SparseSummary {
 struct Candidate<'a> {
     statement: &'a MessageStatement,
     header: Rc<MessageHeader>,
-    sparse: Option<&'a SparseSummary>,
     kind: Option<SessionKind>,
-    session: String,
     observed: Option<i64>,
 }
 
@@ -1702,7 +1632,7 @@ impl Candidate<'_> {
     }
 
     fn texts(&self) -> Result<Cow<'_, [i64]>> {
-        match self.sparse {
+        match &self.header.sparse {
             Some(summary) => Ok(Cow::Borrowed(&summary.texts)),
             None => text_sequence(self.statement).map(Cow::Owned),
         }
@@ -1713,11 +1643,11 @@ impl Candidate<'_> {
             input: &self.statement.input,
             route: self.statement.route,
             kind: self.kind,
-            session: &self.session,
+            session: &self.header.session,
             observed: self.observed,
             completion: self.statement.completion,
             hash: &self.statement.hash,
-            blocks: match self.sparse {
+            blocks: match &self.header.sparse {
                 Some(summary) => summary.blocks.as_ref().map(|hash| hash.as_slice()),
                 None => self.statement.blocks_hash.as_deref(),
             },
@@ -1751,7 +1681,7 @@ impl<'c> CompositionWork<'_, 'c> {
         held: &MessageStatement,
         versions: &SparseVersions<'_>,
     ) -> Result<parses::StoredParse> {
-        self.headers.work.full_values += 1;
+        self.reads.full_values += 1;
         if !held.layout.is_complete() {
             return parses::merge_version(
                 self.context.tx,
@@ -1861,53 +1791,67 @@ impl<'c> CompositionWork<'_, 'c> {
         let (main, owner, groups, header) = if let [only] = members {
             (*only, None, Vec::new(), None)
         } else {
-            let mut summaries = HashMap::new();
-            for &i in members {
-                let held = &standing[i];
-                if !held.layout.is_complete()
-                    && let std::collections::hash_map::Entry::Vacant(slot) =
-                        summaries.entry(held.hash.as_slice())
-                {
-                    slot.insert(SparseSummary::of(self.body(held, &versions)?)?);
-                }
-            }
+            // Nothing can borrow these fields after this election. Even a
+            // large repeated piece needs just one header while its votes live.
+            let mut headers = HashMap::new();
             let mut candidates = Vec::with_capacity(members.len());
             for &i in members {
                 let held = &standing[i];
-                let kind = self.facts.kind(tx, held)?;
-                let observed = self.facts.export_activity_at(tx, held)?;
-                let (mut header, sparse) = if held.layout.is_complete() {
-                    let header = self.headers.read(held.stored, || {
-                        crate::encoding::read_message_fields(self.reader.bytes(tx, held.stored)?)
-                    })?;
-                    held.layout.check_count(header.blocks)?;
-                    (header, None)
+                let range = held.stored;
+                let source = if held.layout.is_complete() {
+                    HeaderSource::Piece((range.group, range.start, range.length))
                 } else {
-                    let summary = &summaries[held.hash.as_slice()];
-                    (Rc::clone(&summary.header), Some(summary))
+                    HeaderSource::Union(&held.hash)
                 };
-                let session = self.ids.session(&held.session)?;
-                if let Some(parent) = &header.message.parent {
-                    let stated = parent.to_string();
-                    let named = self.ids.named_in(&session, &stated)?;
-                    if named != stated {
-                        Rc::make_mut(&mut header).message.parent =
-                            Some(MessageId::parse(&named).map_err(StoreError::invalid)?);
+                use std::collections::hash_map::Entry;
+                let header = match headers.entry((held.session.as_str(), source)) {
+                    Entry::Occupied(slot) => {
+                        self.reads.header_hits += 1;
+                        Rc::clone(slot.get())
                     }
+                    Entry::Vacant(slot) => {
+                        let (mut message, blocks, sparse) = if held.layout.is_complete() {
+                            self.reads.header_decodes += 1;
+                            let (message, blocks) = crate::encoding::read_message_fields(
+                                self.reader.bytes(tx, range)?,
+                            )?;
+                            (message, blocks, None)
+                        } else {
+                            let (message, blocks, summary) =
+                                SparseSummary::of(self.body(held, &versions)?)?;
+                            (message, blocks, Some(summary))
+                        };
+                        let session = self.ids.session(&held.session)?;
+                        if let Some(parent) = &message.parent {
+                            let stated = parent.to_string();
+                            let named = self.ids.named_in(&session, &stated)?;
+                            if named != stated {
+                                message.parent =
+                                    Some(MessageId::parse(&named).map_err(StoreError::invalid)?);
+                            }
+                        }
+                        Rc::clone(slot.insert(Rc::new(MessageHeader {
+                            message,
+                            blocks,
+                            session,
+                            sparse,
+                        })))
+                    }
+                };
+                if held.layout.is_complete() {
+                    held.layout.check_count(header.blocks)?;
                 }
                 candidates.push(Candidate {
                     statement: held,
                     header,
-                    sparse,
-                    kind,
-                    session,
-                    observed,
+                    kind: self.facts.kind(tx, held)?,
+                    observed: self.facts.export_activity_at(tx, held)?,
                 });
             }
             let owner = if id.starts_with("chatgpt:")
                 && candidates
                     .iter()
-                    .any(|claim| claim.session != candidates[0].session)
+                    .any(|claim| claim.header.session != candidates[0].header.session)
             {
                 self.chatgpt_owner(id, &candidates)?
             } else {
@@ -1917,7 +1861,7 @@ impl<'c> CompositionWork<'_, 'c> {
                 let inputs: Vec<_> = candidates.iter().map(Candidate::parse).collect();
                 let ids = std::cell::RefCell::new(&mut self.ids);
                 let reader = std::cell::RefCell::new(&mut self.reader);
-                let headers = &mut self.headers;
+                let reads = &mut self.reads;
                 let known = &mut self.stated_parents;
                 let mut resolved = BTreeMap::new();
                 let mut main_texts = None;
@@ -1936,7 +1880,7 @@ impl<'c> CompositionWork<'_, 'c> {
                         let Some(parent) = &inputs[n].message.parent else {
                             return Ok(false);
                         };
-                        let key = (parent.to_string(), &candidates[n].session);
+                        let key = (parent.to_string(), &candidates[n].header.session);
                         if let Some(&answer) = resolved.get(&key) {
                             return Ok(answer);
                         }
@@ -1949,7 +1893,7 @@ impl<'c> CompositionWork<'_, 'c> {
                         // Each sparse version has one ordered text sequence.
                         let candidate = &candidates[n];
                         let hash = candidate.statement.hash.as_slice();
-                        if candidate.sparse.is_some()
+                        if candidate.header.sparse.is_some()
                             && let Some(&same) = twins.get(hash)
                         {
                             return Ok(same);
@@ -1962,7 +1906,7 @@ impl<'c> CompositionWork<'_, 'c> {
                             main_texts = Some(candidates[main].texts()?);
                         }
                         let same = main_texts.as_ref() == Some(&texts);
-                        if candidate.sparse.is_some() {
+                        if candidate.header.sparse.is_some() {
                             twins.insert(hash, same);
                         }
                         Ok(same)
@@ -1975,7 +1919,7 @@ impl<'c> CompositionWork<'_, 'c> {
                         let parents = stated_parents(
                             tx,
                             &mut reader.borrow_mut(),
-                            headers,
+                            reads,
                             &mut ids.borrow_mut(),
                             session,
                             id,
@@ -1993,18 +1937,18 @@ impl<'c> CompositionWork<'_, 'c> {
                 .collect();
             let main = members[composed.main];
             let session =
-                owner.unwrap_or_else(|| candidates.swap_remove(composed.placement).session);
+                owner.unwrap_or_else(|| candidates[composed.placement].header.session.clone());
             (main, Some(session), groups, Some(composed.message))
         };
         let content = &standing[main];
         // Election already composed a header for multiple voters. A
         // singleton only needs its packed fields if its blocks are ready.
         let (mut message, value) = if let Some(value) = self.prepared.take(content) {
-            self.headers.work.prepared_values += 1;
+            self.reads.prepared_values += 1;
             let message = match header {
                 Some(message) => message,
                 None => {
-                    self.headers.work.header_decodes += 1;
+                    self.reads.header_decodes += 1;
                     let (message, count) = crate::encoding::read_message_fields(
                         self.reader.bytes(tx, content.stored)?,
                     )?;
@@ -2246,7 +2190,7 @@ impl<'c> CompositionWork<'_, 'c> {
             .map(|candidate| {
                 let message = &candidate.header.message;
                 Ok(compose::ChatGptPlacement {
-                    session: &candidate.session,
+                    session: &candidate.header.session,
                     message,
                     start: self.facts.chatgpt_start(tx, candidate.statement)?,
                 })
