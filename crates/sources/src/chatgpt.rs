@@ -19,7 +19,7 @@ use crate::document::first_byte;
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("chatgpt", 6);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("chatgpt", 7);
 pub const EXPORT_PART: crate::origin::ParserPart =
     crate::origin::ParserPart::new("chatgpt-export", 2);
 
@@ -217,12 +217,17 @@ static MESSAGE_FIELDS: Fields = Fields::new(
         ("content.parts[].size_bytes", Rule::Read(T::Number)),
         ("content.parts[].text", Rule::Read(T::String)),
         ("content.text", Rule::Read(T::String)),
+        ("content.content", Rule::Read(T::String)),
+        ("content.screenshot", Rule::Read(T::Object)),
+        ("content.screenshot.asset_pointer", Rule::Read(T::String)),
+        ("content.screenshot.mime_type", Rule::Read(T::String)),
+        ("content.screenshot.size_bytes", Rule::Read(T::Number)),
         ("content.url", Rule::Read(T::String)),
         ("content.title", Rule::Read(T::String)),
         ("content.domain", Rule::Read(T::String)),
         ("content.snippet", Rule::Read(T::String)),
         ("content.result", Rule::Read(T::String)),
-        ("content.tether_id", Rule::Read(T::String)),
+        ("content.tether_id", Rule::Read(T::StringOrNumber)),
         ("content.ref_id", Rule::Read(T::String)),
         ("content.language", Rule::Read(T::String)),
         ("content.thoughts", Rule::Read(T::Array)),
@@ -527,8 +532,16 @@ impl<'a> Tree<'a> {
         }
     }
 
+    /// The name of the message a node holds. A message with an author role
+    /// this reader does not map is refused, so like an empty node it holds
+    /// none: links through it reach the nearest message above it. A message
+    /// without a body still names one that another statement may hold.
     fn source_message_name(key: &'a str, node: &'a Json) -> Option<&'a str> {
         let message = node.get("message").filter(|message| !message.is_null())?;
+        message
+            .get("author")
+            .and_then(|author| author.str("role"))
+            .filter(|role| MAPPED_ROLES.contains(role))?;
         Some(
             message
                 .str("id")
@@ -698,6 +711,9 @@ impl<'a> Tree<'a> {
     }
 }
 
+/// The author roles a message is read under; any other is refused.
+const MAPPED_ROLES: [&str; 4] = ["user", "assistant", "system", "tool"];
+
 fn message_kind(msg: &Json) -> &str {
     msg.get("content")
         .and_then(|content| content.str("content_type"))
@@ -719,10 +735,6 @@ fn message(
         .get("author")
         .and_then(|author| author.str("role"))
         .ok_or_else(|| RecordOutcome::unreadable("no author role"))?;
-    let native = tree
-        .message_native(node_id)
-        .ok_or_else(|| RecordOutcome::unreadable("no message ID"))?;
-    let id = message_id(ORIGIN, native).ok_or_else(|| RecordOutcome::unreadable("unusable ID"))?;
     let meta = msg.get("metadata").unwrap_or(&Json::Null);
     let recipient = msg
         .str("recipient")
@@ -749,6 +761,10 @@ fn message(
         "tool" => (Role::User, Some(PromptKind::Harness)),
         other => return Err(RecordOutcome::unreadable(format!("unknown role {other}"))),
     };
+    let native = tree
+        .message_native(node_id)
+        .ok_or_else(|| RecordOutcome::unreadable("no message ID"))?;
+    let id = message_id(ORIGIN, native).ok_or_else(|| RecordOutcome::unreadable("unusable ID"))?;
     let direction = if role == Role::Assistant || role_name == "tool" {
         AttachmentDirection::Output
     } else {
@@ -903,6 +919,10 @@ fn research_task(meta: &Json) -> Option<Block> {
 }
 
 /// Browsing content uses the same fields in a message and in a tool result.
+/// `title`, `text` and `source_id` name the first nonempty of their source
+/// fields; every other nonempty source field is kept under its own name, so
+/// a domain beside a title or a snippet beside the text is not lost. The
+/// tether ID is usually a number and is kept as its decimal text.
 fn web_result(kind: &str, content: &Json) -> Option<Json> {
     if !matches!(
         kind,
@@ -910,6 +930,11 @@ fn web_result(kind: &str, content: &Json) -> Option<Json> {
     ) {
         return None;
     }
+    let field = |key: &str| match content.get(key) {
+        Some(Json::String(value)) if !value.is_empty() => Some(value.clone()),
+        Some(Json::Number(value)) => Some(value.to_string()),
+        _ => None,
+    };
     let mut data = serde_json::Map::new();
     data.insert("content_type".into(), Json::String(kind.into()));
     for (name, keys) in [
@@ -918,11 +943,12 @@ fn web_result(kind: &str, content: &Json) -> Option<Json> {
         ("text", &["text", "snippet", "result"][..]),
         ("source_id", &["tether_id", "ref_id"][..]),
     ] {
-        if let Some(value) = keys
-            .iter()
-            .find_map(|key| content.str(key).filter(|value| !value.is_empty()))
-        {
-            data.insert(name.into(), Json::String(value.into()));
+        let mut named = false;
+        for key in keys {
+            let Some(value) = field(key) else { continue };
+            let name = if named { *key } else { name };
+            named = true;
+            data.insert(name.into(), Json::String(value));
         }
     }
     Some(Json::Object(data))
@@ -1004,20 +1030,23 @@ fn content_blocks(content: &Json, direction: AttachmentDirection) -> Vec<Block> 
             {
                 // Some exports write the reasoning as plain parts.
                 blocks.push(Block::Thinking {
+                    summary: None,
                     text: Some(text),
                     signature: None,
                     redacted: false,
                 });
             }
+            // Each thought is its content under a short summary heading.
             for thought in thoughts.into_iter().flatten() {
-                let summary = thought.str("summary").filter(|s| !s.is_empty());
-                let body = thought.str("content").filter(|s| !s.is_empty());
-                let text = match (summary, body) {
-                    (Some(s), Some(b)) => Some(format!("{s}\n\n{b}")),
-                    (s, b) => s.or(b).map(str::to_owned),
+                let field = |key| {
+                    thought
+                        .str(key)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
                 };
                 blocks.push(Block::Thinking {
-                    text,
+                    summary: field("summary"),
+                    text: field("content"),
                     signature: None,
                     redacted: false,
                 });
@@ -1026,6 +1055,7 @@ fn content_blocks(content: &Json, direction: AttachmentDirection) -> Vec<Block> 
         "reasoning_recap" => {
             if let Some(text) = content_text(content) {
                 blocks.push(Block::Thinking {
+                    summary: None,
                     text: Some(text),
                     signature: None,
                     redacted: false,

@@ -6,7 +6,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("grok", 2);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("grok", 3);
 
 mod identity;
 
@@ -253,6 +253,19 @@ impl Export {
             .expect("decoded source time is valid");
         sink.out.sessions.push(session);
         sink.records.record("conversation", &RecordOutcome::Used);
+        let mut refused = crate::document::RefusedMessages::default();
+        for entry in responses {
+            let fields = entry.get("response").unwrap_or(entry);
+            let sender = fields.str("sender").map(str::trim);
+            if !sender.is_some_and(|sender| {
+                ["human", "user", "assistant", "grok"]
+                    .iter()
+                    .any(|known| sender.eq_ignore_ascii_case(known))
+            }) && let Ok(Some(native)) = identity::native_id(fields, "id", "responseId")
+            {
+                refused.insert(native, stated_parent(fields));
+            }
+        }
         for entry in responses {
             let fields = if let Some(response) = entry.get("response") {
                 sink.records.fields(
@@ -356,9 +369,8 @@ impl Export {
                     Message {
                         id,
                         session: sid.clone(),
-                        parent: fields
-                            .str("parentResponseId")
-                            .filter(|id| !id.is_empty())
+                        parent: refused
+                            .parent(stated_parent(fields))
                             .and_then(|id| message_id(ORIGIN, id)),
                         role,
                         at,
@@ -481,6 +493,11 @@ fn time(fields: &Json, warnings: &mut Vec<String>) -> Option<crate::time::Source
             None
         }
     }
+}
+
+/// The response a response answers, when it names one.
+fn stated_parent(fields: &Json) -> Option<&str> {
+    fields.str("parentResponseId").filter(|id| !id.is_empty())
 }
 
 #[cfg(test)]

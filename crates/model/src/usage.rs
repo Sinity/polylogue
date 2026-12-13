@@ -34,6 +34,14 @@ pub struct Usage {
 }
 
 impl Usage {
+    /// The input not served from a cache, from a total that includes the
+    /// cached part. A cache count the source did not report leaves the split,
+    /// and so the uncached input, unknown: it is never taken as zero. A
+    /// cached count above the total is inconsistent and also unknown.
+    pub fn uncached_input(including_cache: Option<u64>, cached: Option<u64>) -> Option<u64> {
+        including_cache?.checked_sub(cached?)
+    }
+
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }

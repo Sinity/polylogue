@@ -193,6 +193,7 @@ fn dialogue_has_no_thinking_harness_or_tools_and_keeps_original_ordinals() {
     let items = layout(
         message(vec![
             Block::Thinking {
+                summary: None,
                 text: Some("hidden".into()),
                 signature: None,
                 redacted: false,
@@ -1363,11 +1364,13 @@ fn each_kept_long_tool_line_has_its_own_omission() {
 fn empty_thinking_runs_compact_without_reindexing_later_text() {
     let record = message(vec![
         Block::Thinking {
+            summary: None,
             text: None,
             signature: None,
             redacted: false,
         },
         Block::Thinking {
+            summary: None,
             text: Some(String::new()),
             signature: None,
             redacted: false,
@@ -1386,6 +1389,30 @@ fn empty_thinking_runs_compact_without_reindexing_later_text() {
         }
     ));
     assert_eq!(items[2].source.block, Some(2));
+}
+#[test]
+fn a_summary_of_withheld_thinking_is_shown_as_a_summary() {
+    let record = message(vec![Block::Thinking {
+        text: None,
+        summary: Some("Planning the search".into()),
+        signature: Some("sig".into()),
+        redacted: true,
+    }]);
+    let options = ReadOptions {
+        show: vec!["thinking:full".into()],
+        ..Default::default()
+    };
+    let items = layout(record, &options, &LayoutFacts::default());
+    assert!(
+        items.iter().any(|item| matches!(
+            &item.kind,
+            ItemKind::Thinking {
+                content: ThinkingContent::Summary { text },
+                ..
+            } if text == "Planning the search"
+        )),
+        "{items:?}"
+    );
 }
 #[test]
 fn orphan_result_names_its_recorded_call_id_in_every_prose_format() {
@@ -1825,6 +1852,7 @@ fn alternates_replace_thinking_and_remote_tool_output_at_their_sources() {
     };
     let original = message(vec![
         Block::Thinking {
+            summary: None,
             text: Some("original thinking".into()),
             redacted: false,
             signature: Some("opaque".into()),
@@ -3959,6 +3987,7 @@ fn alternate_indicator_names_partial_omission_and_stale_state() {
             ..Default::default()
         };
         let record = message(vec![Block::Thinking {
+            summary: None,
             text: Some("original thinking".into()),
             redacted: false,
             signature: None,

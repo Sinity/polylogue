@@ -269,6 +269,7 @@ pub(crate) fn blocks(m: &Json, role: Role) -> Vec<Block> {
     for key in ["reasoning_content", "reasoning"] {
         if let Some(text) = m.str(key).filter(|s| !s.is_empty()) {
             blocks.push(Block::Thinking {
+                summary: None,
                 text: Some(text.to_owned()),
                 signature: None,
                 redacted: false,

@@ -254,3 +254,22 @@ fn an_unknown_session_kind_reads_as_main_and_is_reported() {
     }
     assert_eq!(parse("subagent").sessions[0].kind, SessionKind::Subagent);
 }
+
+#[test]
+fn a_missing_cache_count_leaves_uncached_input_unknown() {
+    let bytes = session(vec![
+        json!({"id": "u1", "timestamp": "2026-03-14T18:01:43.756Z", "type": "user",
+               "content": [{"text": "hello"}]}),
+        json!({"id": "g1", "timestamp": "2026-03-14T18:01:50Z", "type": "gemini",
+               "content": "Hi.", "model": "gemini-3-pro",
+               "tokens": {"input": 100, "output": 7, "thoughts": 20, "total": 127}}),
+    ]);
+    let step =
+        crate::export::fixture::parse(&mut Parse::Export(Box::new(GeminiCli::default())), &bytes)
+            .unwrap();
+    let usage = &step.output.messages[1].message.usage;
+    assert_eq!(usage.input, None);
+    assert_eq!(usage.cached_input, None);
+    assert_eq!(usage.output, Some(7));
+    assert_eq!(usage.reasoning, Some(20));
+}

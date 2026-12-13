@@ -77,6 +77,7 @@ pub fn project_record(
                         &block,
                         Block::Thinking {
                             text: None,
+                            summary: None,
                             signature: Some(_),
                             redacted: false
                         }

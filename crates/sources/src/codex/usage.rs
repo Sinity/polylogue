@@ -121,9 +121,7 @@ impl Observer {
         let reasoning =
             reported_reasoning.filter(|reasoning| output.is_none_or(|output| *reasoning <= output));
         let usage = Usage {
-            input: input
-                .zip(cached)
-                .and_then(|(input, cached)| input.checked_sub(cached)),
+            input: Usage::uncached_input(input, cached),
             cached_input: cached,
             // OpenAI does not bill cache writes. Codex's token event
             // keeps any supplied field without inventing a charged token kind.

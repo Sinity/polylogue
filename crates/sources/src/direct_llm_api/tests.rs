@@ -301,9 +301,10 @@ fn an_openai_responses_call_reads_its_items_and_usage() {
     assert_eq!(text(system), ["Answer in one word."]);
     assert_eq!(text(prompt), ["Sky colour?"]);
     assert_eq!(text(answer), ["Blue."]);
+    // The summary is kept as a summary, not as the reasoning itself.
     assert!(matches!(
         &answer.blocks[0],
-        Block::Thinking { text: Some(t), .. } if t == "Rayleigh scattering."
+        Block::Thinking { text: None, summary: Some(s), .. } if s == "Rayleigh scattering."
     ));
     assert_eq!(answer.stop_reason.as_deref(), Some("completed"));
     assert_eq!(
@@ -321,6 +322,31 @@ fn an_openai_responses_call_reads_its_items_and_usage() {
     );
     // 1000 × $0.1 + 4000 × $0.01 + (500 + 300) × $0.5 per million.
     assert_eq!(cost(answer), Some(540_000));
+}
+
+/// An input total without its cached part does not say how much was
+/// uncached: the split stays unknown rather than counting none as cached.
+#[test]
+fn an_openai_response_without_a_cached_count_leaves_uncached_input_unknown() {
+    let request_body = json!({"model": "gpt-6-luna", "input": "Sky colour?"});
+    let answer_body = json!({
+        "id": "resp_uncached",
+        "object": "response",
+        "model": "gpt-6-luna",
+        "status": "completed",
+        "output": [
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Blue."}]}
+        ],
+        "usage": {"input_tokens": 5000, "output_tokens": 800, "total_tokens": 5800}
+    });
+    let (messages, _) = parse(&[
+        request("r1", RESPONSES, request_body, json!({})),
+        at(result("r1", 1, RESPONSES, 200, answer_body, json!({})), 1.0),
+    ]);
+    let answer = messages.last().unwrap();
+    assert_eq!(answer.usage.input, None);
+    assert_eq!(answer.usage.cached_input, None);
+    assert_eq!(answer.usage.output, Some(800));
 }
 
 /// An OpenAI Decisions call: the questions are the prompt, each answer a

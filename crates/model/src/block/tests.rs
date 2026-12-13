@@ -40,12 +40,14 @@ fn a_tool_call_stored_without_an_action_reads_as_other() {
 fn text_covers_prose_and_thinking_only() {
     assert_eq!(Block::Text { text: "a".into() }.text(), Some("a"));
     let reasoning = Block::Thinking {
+        summary: None,
         text: Some("t".into()),
         signature: None,
         redacted: false,
     };
     assert_eq!(reasoning.text(), Some("t"));
     let redacted = Block::Thinking {
+        summary: None,
         text: None,
         signature: Some("sig".into()),
         redacted: true,
@@ -124,6 +126,7 @@ fn attachments_keep_direct_and_tool_result_source_order() {
             text: "text".into(),
         },
         Block::Thinking {
+            summary: None,
             text: Some("thought".into()),
             signature: None,
             redacted: false,
@@ -168,6 +171,7 @@ fn every_block_kind_reports_its_attachments() {
             BlockKind::Text => (Block::Text { text: "t".into() }, 0),
             BlockKind::Thinking => (
                 Block::Thinking {
+                    summary: None,
                     text: Some("t".into()),
                     signature: None,
                     redacted: false,

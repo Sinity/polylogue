@@ -418,6 +418,7 @@ fn item_blocks(m: &Json, items: &Json) -> Vec<Block> {
             };
             blocks.push(if data.str("type") == Some("reasoning") {
                 Block::Thinking {
+                    summary: None,
                     text: Some(text.to_owned()),
                     signature: None,
                     redacted: false,
@@ -472,6 +473,7 @@ fn message(
         blocks.insert(
             0,
             Block::Thinking {
+                summary: None,
                 text: Some(reasoning.to_owned()),
                 signature: None,
                 redacted: false,

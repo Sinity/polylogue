@@ -485,21 +485,26 @@ fn research_task_fields_are_message_facts_and_keep_the_original_metadata() {
 
 #[test]
 fn browsing_content_uses_the_same_fields_in_messages_and_tool_results() {
+    // Exports write `tether_id` as a number. Every nonempty field is kept:
+    // the first of each group under the shared name, the rest under their own.
     let cases = [
         (
             json!({"content_type":"tether_quote", "url":"https://example.test/one",
-                "title":"Named result", "domain":"ignored.example", "text":"Main text",
-                "snippet":"Ignored snippet", "result":"Ignored result", "tether_id":"tether-1",
-                "ref_id":"ignored-ref"}),
+                "title":"Named result", "domain":"one.example", "text":"Main text",
+                "snippet":"Short snippet", "result":"Rendered result", "tether_id":2840173,
+                "ref_id":"turn0search1"}),
             json!({"content_type":"tether_quote", "url":"https://example.test/one",
-                "title":"Named result", "text":"Main text", "source_id":"tether-1"}),
+                "title":"Named result", "domain":"one.example", "text":"Main text",
+                "snippet":"Short snippet", "result":"Rendered result", "source_id":"2840173",
+                "ref_id":"turn0search1"}),
         ),
         (
             json!({"content_type":"tether_browsing_display", "url":"https://example.test/two",
                 "title":"", "domain":"fallback.example", "text":"", "snippet":"Snippet text",
-                "result":"Ignored result", "tether_id":"", "ref_id":"ref-2"}),
+                "result":"Rendered result", "tether_id":null, "ref_id":"ref-2"}),
             json!({"content_type":"tether_browsing_display", "url":"https://example.test/two",
-                "title":"fallback.example", "text":"Snippet text", "source_id":"ref-2"}),
+                "title":"fallback.example", "text":"Snippet text", "result":"Rendered result",
+                "source_id":"ref-2"}),
         ),
         (
             json!({"content_type":"sonic_webpage", "domain":"sonic.example", "result":"Result text"}),
@@ -855,4 +860,103 @@ fn capture_recomputes_order_names_and_aliases_after_a_broken_frame() {
         .unwrap();
     assert_eq!(reopened[0].output, *output);
     assert_eq!(reopened[0].counts, steps[2].counts);
+}
+
+#[test]
+fn read_browsing_and_screenshot_fields_are_accounted_with_their_types() {
+    let mut call = msg("call", "assistant", 1.0, text(&["{}"]));
+    call["recipient"] = json!("browser.open");
+    let page = json!({"content_type":"tether_browsing_display", "result":"Page text",
+        "tether_id":2840173, "screenshot":{"asset_pointer":"file-service://file-shot",
+        "mime_type":"image/png", "size_bytes":2048}});
+    let error = json!({"content_type":"system_error", "name":"tool_error",
+        "content":"The page could not be opened"});
+    let step = export(&[conv(
+        "accounting",
+        "n3",
+        vec![
+            node("n1", None, call),
+            node("n2", Some("n1"), msg("page", "tool", 2.0, page)),
+            node("n3", Some("n2"), msg("error", "tool", 3.0, error)),
+        ],
+    )]);
+    let unread: Vec<&String> = step.counts.unread_fields.keys().collect();
+    assert!(
+        !unread
+            .iter()
+            .any(|path| path.contains("screenshot") || path.ends_with("content.content")),
+        "{unread:?}"
+    );
+    let tether = step
+        .counts
+        .wire_shapes
+        .values()
+        .find(|shape| shape.path == "/content/tether_id")
+        .unwrap();
+    assert!(tether.expected.iter().any(|kind| kind == "number"));
+    let Block::ToolResult { attachments, .. } = &step.output.messages[1].message.blocks[0] else {
+        panic!("a browsing tool message is a result")
+    };
+    assert_eq!(
+        attachments[0].url.as_deref(),
+        Some("file-service://file-shot")
+    );
+}
+
+#[test]
+fn a_refused_message_is_not_a_parent() {
+    // The critic message is refused, so its child's parent is the nearest
+    // message that is stored, never a message that does not exist.
+    let c = conv(
+        "c-refused",
+        "n-a",
+        vec![
+            node("n-q", None, msg("q", "user", 1.0, text(&["question"]))),
+            node(
+                "n-critic",
+                Some("n-q"),
+                msg("critic", "critic", 2.0, text(&["review"])),
+            ),
+            node(
+                "n-a",
+                Some("n-critic"),
+                msg("a", "assistant", 3.0, text(&["answer"])),
+            ),
+        ],
+    );
+    let step = export(&[c]);
+    assert_eq!(step.counts.unreadable["text: unknown role critic"], 1);
+    assert_eq!(ids(&step), ["q", "a"]);
+    let answer = &step.output.messages[1].message;
+    assert_eq!(answer.parent.as_ref().unwrap().native().as_str(), "q");
+}
+
+#[test]
+fn a_thought_keeps_its_summary_apart_from_its_content() {
+    let thoughts = json!({"content_type":"thoughts", "thoughts":[
+        {"summary":"Checking the dates", "content":"The second date is later."},
+        {"summary":"Answering", "content":""}
+    ]});
+    let step = export(&[conv(
+        "thinking",
+        "n1",
+        vec![node("n1", None, msg("t", "assistant", 1.0, thoughts))],
+    )]);
+    assert_eq!(
+        step.output.messages[0].message.blocks,
+        [
+            Block::Thinking {
+                text: Some("The second date is later.".into()),
+                summary: Some("Checking the dates".into()),
+                signature: None,
+                redacted: false,
+            },
+            Block::Thinking {
+                text: None,
+                summary: Some("Answering".into()),
+                signature: None,
+                redacted: false,
+            },
+        ]
+    );
 }

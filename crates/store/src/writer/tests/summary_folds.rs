@@ -118,6 +118,7 @@ fn parsed(records: &[Record]) -> Vec<Parsed> {
                         blocks.insert(
                             0,
                             Block::Thinking {
+                                summary: None,
                                 text: Some("thought".into()),
                                 signature: None,
                                 redacted: false,

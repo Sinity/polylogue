@@ -162,6 +162,7 @@ pub(super) fn parse(
     if let Some(reasoning) = native(row, "reasoning_content").or_else(|| native(row, "reasoning")) {
         thinking_covered.insert(reasoning.trim().to_owned());
         blocks.push(Block::Thinking {
+            summary: None,
             text: Some(reasoning),
             signature: None,
             redacted: false,
@@ -244,6 +245,7 @@ pub(super) fn parse(
                 let signature = text(item, "encrypted_content");
                 if !parts.is_empty() || signature.is_some() {
                     blocks.push(Block::Thinking {
+                        summary: None,
                         text: (!parts.is_empty()).then(|| parts.join("\n\n")),
                         redacted: signature.is_some(),
                         signature,

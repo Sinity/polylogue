@@ -247,6 +247,7 @@ impl Parser for GrokCli {
                     .collect();
                 let text = (!summaries.is_empty()).then(|| summaries.join("\n"));
                 let thinking = Block::Thinking {
+                    summary: None,
                     redacted: text.is_none() && value.get("encrypted_content").is_some(),
                     text,
                     signature: None,

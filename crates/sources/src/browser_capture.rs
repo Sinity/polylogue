@@ -757,6 +757,7 @@ fn turn_block(b: &Json, direction: AttachmentDirection) -> Option<Block> {
             text: b.str("text").filter(|s| !s.is_empty()).map(str::to_owned)?,
         },
         "thinking" | "reasoning" => Block::Thinking {
+            summary: None,
             text: b.str("text").filter(|s| !s.is_empty()).map(str::to_owned),
             signature: None,
             redacted: false,

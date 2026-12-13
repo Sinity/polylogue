@@ -118,6 +118,7 @@ fn native_span_trace_opens_known_prefix_with_unavailable_suffix() {
                 text: "a💡e\u{301}".into(),
             },
             Block::Thinking {
+                summary: None,
                 text: None,
                 signature: Some("unavailable".into()),
                 redacted: true,
@@ -169,6 +170,7 @@ fn source_cancellation_stops_before_unavailable_next_body() {
                     text: "first".into(),
                 },
                 Block::Thinking {
+                    summary: None,
                     text: None,
                     signature: None,
                     redacted: true,
@@ -203,6 +205,7 @@ fn accessible_empty_absent_and_unavailable_text_remain_distinct() {
                 Role::User,
                 2,
                 vec![Block::Thinking {
+                    summary: None,
                     text: None,
                     signature: None,
                     redacted: true,

@@ -73,6 +73,7 @@ fn stored_counts_match_the_shown_path_and_action_population() {
         3,
         vec![
             Block::Thinking {
+                summary: None,
                 text: Some("thinking".into()),
                 signature: None,
                 redacted: false,
@@ -264,6 +265,7 @@ fn append_update_equals_full_recompute() {
             at,
             vec![
                 Block::Thinking {
+                    summary: None,
                     text: Some("considering".into()),
                     signature: None,
                     redacted: false,

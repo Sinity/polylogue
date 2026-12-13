@@ -10,7 +10,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("gemini-cli", 2);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("gemini-cli", 3);
 
 mod jsonl;
 mod tool_output;
@@ -439,6 +439,7 @@ fn blocks(m: &Json) -> Vec<Block> {
             (s, d) => s.or(d).map(str::to_owned),
         };
         out.push(Block::Thinking {
+            summary: None,
             text,
             signature: None,
             redacted: false,
@@ -478,8 +479,7 @@ fn usage(tokens: Option<&Json>) -> Usage {
     let n = |k: &str| t.u64(k);
     let cached = n("cached");
     Usage {
-        // Cached above input is inconsistent: the uncached part is unknown.
-        input: n("input").and_then(|i| i.checked_sub(cached.unwrap_or(0))),
+        input: Usage::uncached_input(n("input"), cached),
         cached_input: cached,
         cache_write: None,
         output: n("output"),

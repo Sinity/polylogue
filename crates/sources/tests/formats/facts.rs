@@ -275,6 +275,20 @@ fn session_messages(
             if !thinking.is_empty() {
                 value.insert("thinking".into(), json!(thinking.join("\n\n")));
             }
+            let summaries: Vec<&str> = message
+                .blocks
+                .iter()
+                .filter_map(|block| match block {
+                    Block::Thinking {
+                        summary: Some(summary),
+                        ..
+                    } if !summary.is_empty() => Some(summary.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if !summaries.is_empty() {
+                value.insert("thinking_summary".into(), json!(summaries.join("\n\n")));
+            }
             let calls: Vec<Value> = message
                 .blocks
                 .iter()

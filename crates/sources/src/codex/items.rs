@@ -143,6 +143,7 @@ pub(crate) fn reasoning_block(item: &Json) -> Block {
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     Block::Thinking {
+        summary: None,
         text: (!parts.is_empty()).then(|| parts.join("\n\n")),
         redacted: parts.is_empty() && signature.is_some(),
         signature,

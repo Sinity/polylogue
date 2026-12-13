@@ -230,6 +230,7 @@ fn trace_span_does_not_require_unknown_text_after_its_end() {
                 text: "hello".into(),
             },
             Block::Thinking {
+                summary: None,
                 text: None,
                 signature: Some("unavailable".into()),
                 redacted: true,
