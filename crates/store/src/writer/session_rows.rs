@@ -75,56 +75,34 @@ pub(crate) struct Context<'a> {
     pub catalog: &'a polylogue_model::Catalog,
 }
 
-/// Inputs to projection, independent of the eventual owner and position.
-/// The header and block variants still decide price, authorship and call
-/// columns. Payloads can be dropped once their measurements are known.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(in crate::writer) struct MeasuredMessage {
-    message: Message,
+/// Only block facts survive preparation. The elected header supplies
+/// authorship and pricing and may contain arbitrary nested provider data.
+#[derive(Debug, Clone)]
+pub(in crate::writer) struct MeasuredBlocks {
+    blocks: Vec<Block>,
     words: i64,
     metrics: Vec<BlockMetrics>,
     charge: usize,
 }
 
-impl MeasuredMessage {
-    /// The callback and the publication each have a separate bound. The
-    /// header can include nested JSON, so allow for decoded allocations as
-    /// in MessageHeaders. Body lengths exclude dictionary texts and separate
-    /// result data. A large value stays only in the ordinary packed groups.
+impl MeasuredBlocks {
     pub(in crate::writer) fn prepare(
-        mut message: Message,
+        blocks: Vec<Block>,
         packed: &mut PreparedMessage,
         marked: bool,
         remaining: &mut usize,
     ) -> Option<Box<Self>> {
-        let header = packed
-            .pieces
-            .first()
-            .map_or(packed.content.length as usize, |p| p.start);
-        let charge = size_of::<Self>()
-            + 4 * header
-            + packed.pieces.len()
-                * (size_of::<Block>()
-                    + size_of::<BlockMetrics>()
-                    + size_of::<crate::encoding::BlockPiece>())
-            + packed
-                .pieces
-                .iter()
-                .map(|piece| piece.length)
-                .sum::<usize>();
-        // Stored fields may change what the block states (e.g. other
-        // data now contains a marker), and sparse views may gain blocks.
-        if !marked && packed.has_all_blocks() && charge <= (*remaining).min(64 * 1024) {
-            message.blocks.shrink_to_fit();
-            let mut measured = Self::of(message);
-            measured.charge = charge
-                + measured
-                    .metrics
-                    .iter()
-                    .map(BlockMetrics::heap_bytes)
-                    .sum::<usize>();
-            if let Some(left) = remaining.checked_sub(measured.charge) {
-                *remaining = left;
+        // A stored-field marker can change the measured value, and a
+        // sparse view may gain blocks. Neither can be bound as prepared.
+        let limit = (*remaining).min(64 * 1024);
+        let base = size_of::<Self>()
+            + blocks.capacity() * size_of::<Block>()
+            + packed.pieces.capacity() * size_of::<crate::encoding::BlockPiece>();
+        if !marked && packed.has_all_blocks() && base <= limit {
+            let mut measured = Self::of(blocks);
+            measured.charge += base;
+            if measured.charge <= limit {
+                *remaining -= measured.charge;
                 return Some(Box::new(measured));
             }
         }
@@ -132,50 +110,82 @@ impl MeasuredMessage {
         None
     }
 
-    fn of(mut message: Message) -> Self {
-        let words = message
-            .blocks
-            .iter()
-            .filter_map(Block::text)
-            .map(|text| text.split_whitespace().count() as i64)
-            .sum();
-        let metrics = message.blocks.iter().map(BlockMetrics::of).collect();
-        for block in &mut message.blocks {
-            match block {
-                Block::Text { text } => *text = String::new(),
-                Block::Thinking {
-                    text, signature, ..
-                } => {
-                    *text = None;
-                    *signature = None;
-                }
-                Block::ToolCall {
-                    input,
-                    written_text,
-                    ..
-                } => {
-                    *input = Json::Null;
-                    *written_text = None;
-                }
-                Block::ToolResult {
-                    output,
-                    data,
-                    attachments,
-                    ..
-                } => {
-                    *output = None;
-                    *data = None;
-                    *attachments = Vec::new();
-                }
-                Block::Other { data, .. } => *data = Json::Null,
-                Block::Image(_) | Block::File(_) => {}
+    fn of(mut blocks: Vec<Block>) -> Self {
+        let mut words = 0;
+        let mut metrics = Vec::with_capacity(blocks.len());
+        let mut charge = metrics.capacity() * size_of::<BlockMetrics>();
+        for block in &mut blocks {
+            if let Some(text) = block.text() {
+                words += text.split_whitespace().count() as i64;
             }
+            let metric = BlockMetrics::of(block);
+            charge += metric.heap_bytes() + Self::strip(block);
+            metrics.push(metric);
         }
         Self {
-            message,
+            blocks,
             words,
             metrics,
-            charge: 0,
+            charge,
+        }
+    }
+
+    /// Drop payloads after measurement and charge the allocations kept
+    /// for row binding, including spare capacity in provider strings.
+    fn strip(block: &mut Block) -> usize {
+        let bytes = |s: &Option<String>| s.as_ref().map_or(0, String::capacity);
+        match block {
+            Block::Text { text } => {
+                *text = String::new();
+                0
+            }
+            Block::Thinking {
+                text, signature, ..
+            } => {
+                *text = None;
+                *signature = None;
+                0
+            }
+            Block::ToolCall {
+                call_id,
+                tool,
+                input,
+                written_text,
+                command,
+                path,
+                ..
+            } => {
+                *input = Json::Null;
+                *written_text = None;
+                bytes(call_id) + bytes(tool) + bytes(command) + bytes(path)
+            }
+            Block::ToolResult {
+                call_id,
+                outcome,
+                output,
+                data,
+                attachments,
+                ..
+            } => {
+                *output = None;
+                *data = None;
+                *attachments = Vec::new();
+                bytes(call_id)
+                    + match outcome {
+                        ToolOutcome::Error {
+                            reason: Some(ErrorReason::Denied(reason)),
+                        } => reason.capacity(),
+                        _ => 0,
+                    }
+            }
+            Block::Other { type_name, data } => {
+                *data = Json::Null;
+                type_name.capacity()
+            }
+            Block::Image(a) | Block::File(a) => {
+                a.source_id = None;
+                bytes(&a.name) + bytes(&a.media_type) + bytes(&a.url)
+            }
         }
     }
 }
@@ -321,8 +331,7 @@ struct CompositionWork<'a, 'c> {
     /// Calls whose pairing with a result is computed again: (session row,
     /// call ID).
     calls: BTreeSet<(i64, String)>,
-    /// Shown events to compose again because the message they follow
-    /// moved, by the ID each is stated under.
+    /// Displayed IDs of events to recompose when the message they follow moves.
     events: BTreeSet<String>,
     /// Texts a cleared block named; those nothing names any more leave.
     released_texts: BTreeSet<i64>,
@@ -550,7 +559,7 @@ impl<'c> CompositionWork<'_, 'c> {
         }
         self.prepared = Default::default();
         self.pair_calls(calls)?;
-        self.compose_events(events, &whole_sessions)?;
+        self.compose_events(events)?;
         self.compose_links(links, &whole_sessions)?;
         for document in documents {
             self.compose_document(&document)?;
@@ -728,10 +737,7 @@ impl<'c> CompositionWork<'_, 'c> {
     fn events_after(&mut self, message: &str, placement: bool) -> Result<()> {
         let rows = self
             .tx()
-            .prepare_cached(
-                "SELECT e.pk,p.event_id FROM event e JOIN event_parse p ON p.pk=e.statement_pk
-                 WHERE e.after_message_id=?1",
-            )?
+            .prepare_cached("SELECT e.pk,e.id FROM event e WHERE e.after_message_id=?1")?
             .query_map([message], |row| <(i64, String)>::try_from(row))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (pk, id) in rows {

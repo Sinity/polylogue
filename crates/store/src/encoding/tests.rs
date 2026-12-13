@@ -106,6 +106,13 @@ fn prepared_full_and_sparse_messages_preserve_original_positions() {
     assert_eq!(whole.block_index(2), Some(2));
     assert_eq!(whole.block_index(3), None);
 
+    // A replacement carries text identities and packed content locations.
+    // Relative block offsets are recovered from the stored content.
+    let staged: PreparedMessage = read_json(&serde_json::to_vec(&whole).unwrap()).unwrap();
+    assert!(staged.pieces.is_empty());
+    assert_eq!(staged.texts, whole.texts);
+    assert_eq!(staged.content, whole.content);
+
     let selection = ShownBlocks {
         source_version: message.content_hash().unwrap(),
         block_count: 3,
@@ -117,6 +124,9 @@ fn prepared_full_and_sparse_messages_preserve_original_positions() {
     assert_eq!(sparse.selection(), selection);
     assert_eq!(sparse.block_index(2), Some(1));
     assert_eq!(sparse.block_index(0), None);
+    let content = packer.finish().unwrap().read(staged.content).unwrap();
+    let (_, pieces) = read_message_content(&content, true).unwrap();
+    assert_eq!(pieces, whole.pieces);
 }
 
 #[test]

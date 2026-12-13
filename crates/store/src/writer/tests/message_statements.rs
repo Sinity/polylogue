@@ -796,9 +796,16 @@ fn joint_export_lends_fields_without_changing_the_source_record() {
         joint_export(claims)
     };
     let w = test_archive();
+    let before = record().message_reads;
     w.store_reading(reading(Some(1_000), "first"), Some(&SOURCE_RECORD))
         .unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
+    let after = record().message_reads;
+    // Election read each candidate's header. Binding the winning blocks
+    // must use the composed fields without reading either header again.
+    assert_eq!(after.header_decodes - before.header_decodes, 2);
+    assert_eq!(after.prepared_values - before.prepared_values, 1);
+    assert_eq!(after.full_values, before.full_values);
     let pool = ReadPool::open(&w.archive).unwrap();
     let check = |reader: &crate::Reader<'_>, time: Option<i64>, model: Option<&str>| {
         let mut expected = body.message.clone();
@@ -2531,6 +2538,13 @@ fn prepared_projection_follows_omissions_and_spooled_replacement() {
             signature: Some("synthetic".into()),
             redacted: false,
         });
+        // A large decoded header must neither fill the block budget nor
+        // lose nested fields when its measurements come from the queue.
+        messages[2]
+            .attrs
+            .insert("detail".into(), json!(vec![0; 6_000]));
+        messages[2].production.permission =
+            Some(json!({"decision": [version, vec![false; 2_000]]}));
         if let Block::ToolCall { command, input, .. } = &mut messages[1].blocks[0] {
             *command = None;
             *input = json!({"target":version});
@@ -2560,11 +2574,23 @@ fn prepared_projection_follows_omissions_and_spooled_replacement() {
         }
         assert!(w.writer.flush_rows().unwrap().errors.is_empty());
         let after = record().message_reads;
-        assert_eq!(after.prepared_values - before.prepared_values, 3);
-        assert_eq!(after.full_values, before.full_values);
+        let queued = if replacement { 0 } else { 3 };
+        assert_eq!(after.prepared_values - before.prepared_values, queued);
+        assert_eq!(after.header_decodes - before.header_decodes, queued);
+        assert_eq!(after.full_values - before.full_values, 3 - queued);
         let pool = ReadPool::open(&w.archive).unwrap();
         let reader = pool.reader().unwrap();
         assert_eq!(reader.messages(&sid("s"), false).unwrap(), messages);
+        assert_eq!(
+            reader.query(
+                "SELECT count(b.text_id) AS texts, count(DISTINCT b.text_id) AS distinct_texts,
+                        sum(b.text_id IS NOT json_extract(p.text_keys,'$.' || b.position)) AS mismatches
+                 FROM block b JOIN message m ON m.pk=b.message_pk
+                 JOIN message_parse p ON p.pk=m.statement_pk",
+                &[]
+            ).unwrap(),
+            [json!({"texts":3,"distinct_texts":3,"mismatches":0})]
+        );
         assert_eq!(
             reader
                 .query("SELECT words FROM message WHERE id='claude-code:a'", &[])
@@ -2601,6 +2627,12 @@ fn oversized_projection_uses_the_stored_value_without_excluding_neighbours() {
     let mut wide = said("wide", "one two", 1_000);
     wide.attrs
         .insert("detail".into(), json!("x".repeat(80_000)));
+    // The block's type name is needed for binding even after its payload
+    // is dropped. Its size alone exceeds the per-message allowance.
+    wide.blocks.push(Block::Other {
+        type_name: "x".repeat(80_000),
+        data: json!({"nested": [null, true]}),
+    });
     let messages = vec![wide, said("small", "three", 2_000)];
     let before = record().message_reads;
     w.store_reading(

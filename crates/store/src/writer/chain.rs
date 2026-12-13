@@ -149,7 +149,9 @@ impl Replacement {
             ));
         }
         let writer = self.target.as_ref().map(|target| &target.writer);
-        let step = step.prepare(|hash| self.snapshot.available(writer, hash))?;
+        // Replacement callbacks publish from disk. Only the packed value
+        // survives, so skip the queue's in-memory block measurements.
+        let step = step.prepare_with_budget(|hash| self.snapshot.available(writer, hash), 0)?;
         let file = self
             .file
             .as_mut()

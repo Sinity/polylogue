@@ -1,6 +1,6 @@
 use super::*;
 use crate::encoding::PreparedEvent;
-use crate::writer::session_rows::MeasuredMessage;
+use crate::writer::session_rows::MeasuredBlocks;
 use polylogue_model::{
     Alias, BackgroundUpdate, CopyObservation, DocumentId, FinishState, IdKind, MessageAttributes,
     MessageId, RepoLookup, Route,
@@ -54,7 +54,8 @@ pub(crate) struct MessageFacts {
     pub id_kind: IdKind,
     pub content_name: Option<String>,
     pub attributes: MessageAttributes,
-    pub(in crate::writer) projection: Option<Box<MeasuredMessage>>,
+    #[serde(skip)]
+    pub(in crate::writer) projection: Option<Box<MeasuredBlocks>>,
     page_text: bool,
     native_finish: FinishState,
     export_finish: FinishState,
@@ -130,7 +131,15 @@ impl PreparedRows {
 impl ParsePart {
     pub(crate) fn prepare(
         self,
+        available: impl FnMut(BlobHash) -> Result<Option<u64>>,
+    ) -> Result<PreparedPart> {
+        self.prepare_with_budget(available, 4 * 1024 * 1024)
+    }
+
+    pub(in crate::writer) fn prepare_with_budget(
+        self,
         mut available: impl FnMut(BlobHash) -> Result<Option<u64>>,
+        mut remaining: usize,
     ) -> Result<PreparedPart> {
         self.validate_export()?;
         self.counts.check()?;
@@ -213,7 +222,6 @@ impl ParsePart {
         let mut content = crate::content::Packer::default();
         let mut attachment_faults = BTreeMap::new();
         let mut messages = Vec::with_capacity(output.messages.len());
-        let mut remaining = 4 * 1024 * 1024;
         for mut row in output.messages {
             let content_name = crate::chain_names::unnumbered_message_id(&row).map(str::to_owned);
             let stored = &row.attributes.stored_fields;
@@ -240,17 +248,17 @@ impl ParsePart {
                 MessageFacts {
                     native_finish: FinishState::of(&message, Route::Live),
                     export_finish: FinishState::of(&message, Route::Export),
-                    id: message.id.clone(),
-                    session: message.session.clone(),
-                    parent: message.parent.clone(),
+                    id: message.id,
+                    session: message.session,
+                    parent: message.parent,
                     at: message.at,
                     offset: row.offset,
                     end: row.end,
                     response: row.response,
                     id_kind: row.id_kind,
                     content_name,
-                    projection: MeasuredMessage::prepare(
-                        message,
+                    projection: MeasuredBlocks::prepare(
+                        message.blocks,
                         &mut packed,
                         !stored.is_empty(),
                         &mut remaining,

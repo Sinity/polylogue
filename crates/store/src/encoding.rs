@@ -180,6 +180,7 @@ pub(crate) struct PreparedMessage {
     pub(crate) texts: Vec<Option<[u8; 32]>>,
     pub(crate) content: crate::content::PieceLocation,
     /// Relative to the message, independent of frame omissions at admission.
+    #[serde(skip)]
     pub(crate) pieces: Vec<BlockPiece>,
 }
 
@@ -428,7 +429,7 @@ pub(crate) fn message_content(
 
 /// Where one block's piece lies in its message's content: its body, then
 /// its structured value when it has one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BlockPiece {
     pub(crate) start: usize,
     pub(crate) length: usize,

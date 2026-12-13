@@ -170,7 +170,7 @@ fn message_header(message: &Message, place: MessagePlace, written_by: WrittenBy)
 /// Transcript measurements independent of which session shows the block.
 /// A prepared message can release the text and structured payload after
 /// measuring them. Provider call IDs stay with the block for pairing.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct BlockMetrics {
     kind: EntryKind,
     body_bytes: u64,
