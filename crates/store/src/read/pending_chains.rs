@@ -73,7 +73,7 @@ pub struct Page {
 /// Every chain of the archive by origin and by how it is shown, and the
 /// chains pending with their stored bytes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ChainCensus {
+pub struct ChainCounts {
     pub chains: BTreeMap<(String, ChainStatusName), u64>,
     /// Why the chains shown as `parsing` are pending, counted by origin: never
     /// parsed, parsed under another parser version, or stored further.
@@ -85,7 +85,7 @@ pub struct ChainCensus {
     pub pending_bytes: BTreeMap<String, BTreeMap<MissingKind, u64>>,
 }
 
-impl ChainCensus {
+impl ChainCounts {
     /// Chains by how they are shown, over every origin.
     pub fn by_status(&self) -> BTreeMap<String, u64> {
         let mut counts = BTreeMap::new();
@@ -106,27 +106,27 @@ pub(super) struct ChainCount {
 }
 
 impl ChainCount {
-    pub(super) fn add(self, census: &mut ChainCensus, origin: &str) {
-        *census
+    pub(super) fn add(self, counts: &mut ChainCounts, origin: &str) {
+        *counts
             .chains
             .entry((origin.to_owned(), self.name))
             .or_default() += 1;
         // Only bytes above zero have entries, so a walk and an update agree.
         if self.bytes > 0 {
-            *census
+            *counts
                 .bytes
                 .entry((origin.to_owned(), self.name))
                 .or_default() += self.bytes;
         }
         if let Some(why) = self.pending {
-            *census
+            *counts
                 .pending
                 .entry(origin.to_owned())
                 .or_default()
                 .entry(why)
                 .or_default() += 1;
             if self.bytes > 0 {
-                *census
+                *counts
                     .pending_bytes
                     .entry(origin.to_owned())
                     .or_default()
@@ -136,7 +136,7 @@ impl ChainCount {
         }
     }
 
-    pub(super) fn remove(self, census: &mut ChainCensus, origin: &str) {
+    pub(super) fn remove(self, counts: &mut ChainCounts, origin: &str) {
         fn remove<K: Ord>(counts: &mut BTreeMap<K, u64>, key: &K) {
             let count = counts
                 .get_mut(key)
@@ -146,7 +146,7 @@ impl ChainCount {
                 counts.remove(key);
             }
         }
-        remove(&mut census.chains, &(origin.to_owned(), self.name));
+        remove(&mut counts.chains, &(origin.to_owned(), self.name));
         // Bytes are a sum, so a removal subtracts and drops zero entries.
         fn subtract<K: Ord>(sums: &mut BTreeMap<K, u64>, key: &K, bytes: u64) {
             if let Some(sum) = sums.get_mut(key) {
@@ -157,24 +157,24 @@ impl ChainCount {
             }
         }
         subtract(
-            &mut census.bytes,
+            &mut counts.bytes,
             &(origin.to_owned(), self.name),
             self.bytes,
         );
         if let Some(why) = self.pending {
-            if let Some(sums) = census.pending_bytes.get_mut(origin) {
+            if let Some(sums) = counts.pending_bytes.get_mut(origin) {
                 subtract(sums, &why, self.bytes);
                 if sums.is_empty() {
-                    census.pending_bytes.remove(origin);
+                    counts.pending_bytes.remove(origin);
                 }
             }
-            let reasons = census
+            let reasons = counts
                 .pending
                 .get_mut(origin)
                 .expect("pending chains have a reason");
             remove(reasons, &why);
             if reasons.is_empty() {
-                census.pending.remove(origin);
+                counts.pending.remove(origin);
             }
         }
     }
@@ -278,7 +278,7 @@ impl Reader<'_> {
     /// The next `inputs` inputs in catch-up order after `after` (newest
     /// activity first, then input, both descending), with every chain of
     /// theirs that is pending under the parser `versions`: an input's
-    /// current chain first, then its older chains. `through` admits chains
+    /// current chain first, then its older chains. `through` accepts chains
     /// in existence at that inputs commit. The work for those chains uses
     /// their latest facts and parse state in this read. An input with nothing
     /// pending still moves the page on.
@@ -302,7 +302,7 @@ impl Reader<'_> {
     }
 
     /// Inputs whose revisions, extents or observations committed in `(after, through]`,
-    /// ordered newest first by `catch_up_order`. Catch-up and the parsing census
+    /// ordered newest first by `catch_up_order`. Catch-up and the parsing counts
     /// use this range to refresh only inputs whose stored facts changed.
     pub fn captured_inputs_between(&self, after: u64, through: u64) -> Result<Vec<String>> {
         if after >= through {
@@ -372,7 +372,7 @@ impl Reader<'_> {
     }
 
     /// The committed bytes of imported bundles, in their original
-    /// acquisition order. Their authored records can be restored without
+    /// capture order. Their authored records can be restored without
     /// consulting any particular index's parse state.
     pub fn authored_bundles(&self) -> Result<Vec<(String, i64, u64)>> {
         let token = self.scope_token();
@@ -410,7 +410,7 @@ impl Reader<'_> {
             .map(|row| row.into_pending(versions))
             .filter_map(Result::transpose)
             .collect::<Result<Vec<_>>>()?;
-        // A later receipt can add a role to an input whose ordinary
+        // A later result can add a role to an input whose ordinary
         // interpretation is already complete. Seek only this page of inputs.
         let mut roles = self.conn()?.prepare_cached(
             "SELECT m.input,m.revision,m.sidecar,m.chain,m.length,w.observed_at,w.format
@@ -452,7 +452,7 @@ impl Reader<'_> {
         Ok(chains)
     }
 
-    /// Current facts and parse state of each admitted chain, in catch-up order.
+    /// Current facts and parse state of each accepted chain, in catch-up order.
     fn chain_rows(&self, selected: &[&str], through: i64) -> Result<Vec<ChainRow>> {
         if selected.is_empty() {
             return Ok(Vec::new());
@@ -542,15 +542,15 @@ impl Reader<'_> {
 
     /// Every chain of the archive counted by origin and status, judged
     /// against the origins' parser versions in `contracts`.
-    pub fn chain_census(&self, contracts: &[ParserContract]) -> Result<ChainCensus> {
-        let mut census = ChainCensus::default();
-        self.visit_census(contracts, None, |_, origin, count| {
-            count.add(&mut census, &origin)
+    pub fn chain_counts(&self, contracts: &[ParserContract]) -> Result<ChainCounts> {
+        let mut counts = ChainCounts::default();
+        self.visit_counts(contracts, None, |_, origin, count| {
+            count.add(&mut counts, &origin)
         })?;
-        Ok(census)
+        Ok(counts)
     }
 
-    pub(super) fn visit_census(
+    pub(super) fn visit_counts(
         &self,
         contracts: &[ParserContract],
         inputs: Option<&[String]>,
@@ -594,7 +594,7 @@ impl Reader<'_> {
             Some(ids) => revisions.query([ids])?,
             None => revisions.query([])?,
         };
-        let mut current: Option<CensusInput> = None;
+        let mut current: Option<CountedInput> = None;
         while let Some(row) = rows.next()? {
             token.check()?;
             let input: String = row.get(0)?;
@@ -602,7 +602,7 @@ impl Reader<'_> {
                 if let Some(previous) = current.take() {
                     previous.count(&parsers, &mut found);
                 }
-                current = Some(CensusInput {
+                current = Some(CountedInput {
                     id: input,
                     origin: row.get(3)?,
                     not_expanded: row.get(7)?,
@@ -621,7 +621,7 @@ impl Reader<'_> {
                     chain.get_mut().stored = stored;
                 }
                 std::collections::btree_map::Entry::Vacant(chain) => {
-                    chain.insert(CensusChain {
+                    chain.insert(CountedChain {
                         stored,
                         original: row.get(4)?,
                         carrier_commit: row.get(5)?,
@@ -638,29 +638,29 @@ impl Reader<'_> {
 }
 
 /// One input's latest chain lengths and their states in the reader's snapshot.
-struct CensusInput {
+struct CountedInput {
     id: String,
     not_expanded: Option<String>,
     origin: String,
     imported: bool,
-    chains: BTreeMap<i64, CensusChain>,
+    chains: BTreeMap<i64, CountedChain>,
 }
 
-struct CensusChain {
+struct CountedChain {
     stored: u64,
     original: bool,
     carrier_commit: Option<i64>,
     state: ChainState<()>,
 }
 
-impl CensusInput {
+impl CountedInput {
     fn count(
         self,
         parsers: &HashMap<&str, Option<&str>>,
         found: &mut impl FnMut(String, String, ChainCount),
     ) {
         let base = parsers.get(self.origin.as_str()).copied().flatten();
-        for CensusChain {
+        for CountedChain {
             stored,
             original,
             carrier_commit,

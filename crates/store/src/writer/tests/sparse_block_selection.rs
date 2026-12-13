@@ -52,7 +52,7 @@ fn write(w: &TestArchive, mut batch: Batch) {
     // Statements that each hold some of a message's blocks are kept apart
     // from its block rows; each text is held by exactly those that list it.
     assert_eq!(
-        super::reparse::text_custody(w),
+        super::reparse::text_storage(w),
         serde_json::json!([{"texts": 0, "wrong_owner_counts": 0}])
     );
 }
@@ -595,15 +595,15 @@ fn a_conflicting_partial_view_is_refused_inside_its_own_unit() {
     let conflict = part("b", &[0], true);
     let last = part("c", &[1, 2, 3], false);
     w.writer.flush_rows().unwrap();
-    admit_unit(&w.writer, first).unwrap();
-    let refusal = admit_unit(&w.writer, conflict).unwrap_err();
+    commit_unit(&w.writer, first).unwrap();
+    let refusal = commit_unit(&w.writer, conflict).unwrap_err();
     assert!(
         refusal
             .to_string()
             .contains("partial message observations conflict"),
         "{refusal}"
     );
-    admit_unit(&w.writer, last).unwrap();
+    commit_unit(&w.writer, last).unwrap();
     w.writer.flush_rows().unwrap();
     assert_eq!(current(&w, &message.id), selected(&message, &[0, 1, 2, 3]));
     let pool = ReadPool::open(&w.archive).unwrap();
@@ -647,8 +647,8 @@ fn a_completed_sparse_union_does_not_admit_a_later_conflicting_view() {
         )
         .unwrap();
     w.writer.flush_rows().unwrap();
-    admit_unit(&w.writer, rest).unwrap();
-    let refusal = admit_unit(&w.writer, conflicting).unwrap_err();
+    commit_unit(&w.writer, rest).unwrap();
+    let refusal = commit_unit(&w.writer, conflicting).unwrap_err();
     assert!(
         refusal
             .to_string()
@@ -702,7 +702,7 @@ fn a_complete_witness_conflicts_with_a_sparse_view_in_either_arrival_order() {
         let conflicting = w.commit_source(conflicting, &SOURCE_RECORD).unwrap();
         w.writer.flush_rows().unwrap();
 
-        let refusal = admit_unit(&w.writer, conflicting).unwrap_err();
+        let refusal = commit_unit(&w.writer, conflicting).unwrap_err();
         assert!(
             refusal
                 .to_string()
@@ -724,9 +724,9 @@ fn a_retired_complete_witness_does_not_certify_reused_bytes() {
     };
     write(&w, complete("a", Route::Capture, other));
     let commit = |part| w.commit_source(part, &SOURCE_RECORD).unwrap();
-    let witness = commit(complete("b", Route::Live, message.clone()));
+    let other_copy = commit(complete("b", Route::Live, message.clone()));
     let mut withdrawn = batch("b", Route::Live, 0, Vec::new(), &[]);
-    withdrawn.change = witness.change.clone();
+    withdrawn.change = other_copy.change.clone();
     withdrawn.observation = None;
     withdrawn.parse[0].parse_version = "synthetic=2".into();
     let (mut partial, selection) = selected(&message, &[0]);
@@ -737,10 +737,10 @@ fn a_retired_complete_witness_does_not_certify_reused_bytes() {
     let complete_again = commit(complete("d", Route::Live, message.clone()));
     w.writer.flush_rows().unwrap();
 
-    for part in [witness, withdrawn, sparse] {
-        admit_unit(&w.writer, part).unwrap();
+    for part in [other_copy, withdrawn, sparse] {
+        commit_unit(&w.writer, part).unwrap();
     }
-    let refusal = admit_unit(&w.writer, complete_again).unwrap_err();
+    let refusal = commit_unit(&w.writer, complete_again).unwrap_err();
     assert!(
         refusal
             .to_string()
@@ -755,13 +755,19 @@ fn a_losing_sparse_version_still_refuses_late_overlap_and_rolls_back_its_unit() 
     for restates in [false, true] {
         let w = test_archive();
         let losing = original();
-        let mut winner = losing.clone();
-        winner.blocks = vec![Block::Text {
+        let mut preferred = losing.clone();
+        preferred.blocks = vec![Block::Text {
             text: "preferred".into(),
         }];
         write(
             &w,
-            batch("main", Route::Live, 0, vec![row(0, winner.clone())], &["s"]),
+            batch(
+                "main",
+                Route::Live,
+                0,
+                vec![row(0, preferred.clone())],
+                &["s"],
+            ),
         );
         for (source, ordinals) in [("a", &[0, 2][..]), ("b", &[1, 3][..])] {
             let (part, selection) = selected(&losing, ordinals);
@@ -770,7 +776,7 @@ fn a_losing_sparse_version_still_refuses_late_overlap_and_rolls_back_its_unit() 
             read.parse[0].repeats_whole_conversations = restates;
             write(&w, read);
         }
-        assert_eq!(current(&w, &winner.id), selected(&winner, &[0]));
+        assert_eq!(current(&w, &preferred.id), selected(&preferred, &[0]));
 
         // The first overlap agrees. Only the last, structured block
         // contradicts the already covered version.
@@ -786,7 +792,7 @@ fn a_losing_sparse_version_still_refuses_late_overlap_and_rolls_back_its_unit() 
         bad.parse[0].repeats_whole_conversations = restates;
         let bad = w.commit_source(bad, &SOURCE_RECORD).unwrap();
         w.writer.flush_rows().unwrap();
-        let refusal = admit_unit(&w.writer, bad).unwrap_err();
+        let refusal = commit_unit(&w.writer, bad).unwrap_err();
         assert!(
             refusal
                 .to_string()
@@ -794,7 +800,7 @@ fn a_losing_sparse_version_still_refuses_late_overlap_and_rolls_back_its_unit() 
             "{refusal}"
         );
         assert!(w.writer.flush_rows().unwrap().errors.is_empty());
-        assert_eq!(current(&w, &winner.id), selected(&winner, &[0]));
+        assert_eq!(current(&w, &preferred.id), selected(&preferred, &[0]));
         let pool = ReadPool::open(&w.archive).unwrap();
         let reader = pool.reader().unwrap();
         assert_eq!(
@@ -802,14 +808,14 @@ fn a_losing_sparse_version_still_refuses_late_overlap_and_rolls_back_its_unit() 
             [serde_json::json!({"id":"a"}), serde_json::json!({"id":"b"}), serde_json::json!({"id":"main"})]
         );
         assert_eq!(
-            super::reparse::text_custody(&w),
+            super::reparse::text_storage(&w),
             serde_json::json!([{"texts":0,"wrong_owner_counts":0}])
         );
     }
 }
 
-/// Measure just the last supplier's admission and publication. Each
-/// earlier supplier already has a standing claim at the start of the window.
+/// Measure just the last supplier's commit and publication. Each
+/// earlier supplier already has a standing statement at the start of the window.
 fn sparse_publication(suppliers: usize, width: usize, distinct: bool) {
     let w = test_archive();
     let mut header = text_message("wide", "s", Role::Assistant, "", Some("end_turn"));
@@ -872,7 +878,7 @@ fn sparse_publication(suppliers: usize, width: usize, distinct: bool) {
             after.compose - before.compose
         );
         assert_eq!(after.messages - before.messages, 1);
-        // At most one transient body per version plus the winner.
+        // At most one transient body per version plus the preferred.
         assert!(
             values <= versions as u64 + 1,
             "{values} full reads for {versions} versions"
@@ -891,7 +897,7 @@ fn sparse_publication(suppliers: usize, width: usize, distinct: bool) {
     });
     assert_eq!(current(&w, &id), expected);
     assert_eq!(
-        super::reparse::text_custody(&w),
+        super::reparse::text_storage(&w),
         serde_json::json!([{"texts":0,"wrong_owner_counts":0}])
     );
 }
@@ -916,15 +922,15 @@ fn only_the_same_ordered_sparse_texts_can_lend_a_model() {
     let w = test_archive();
     let mut full = text_message("answer", "s", Role::Assistant, "start", Some("end_turn"));
     full.blocks.push(Block::Text { text: "end".into() });
-    let mut donor = full.clone();
-    donor.model = Some("reported".into());
-    donor.usage.output = Some(42);
-    donor.blocks.push(original().blocks.remove(3));
-    let mut reversed = donor.clone();
+    let mut supplier = full.clone();
+    supplier.model = Some("reported".into());
+    supplier.usage.output = Some(42);
+    supplier.blocks.push(original().blocks.remove(3));
+    let mut reversed = supplier.clone();
     reversed.blocks.swap(0, 1);
     reversed.model = Some("wrong-order".into());
 
-    // Each donor disagrees on non-text content. The text exception
+    // Each supplying statement disagrees on non-text content. The text exception
     // permits model credit only, even when usage would otherwise be useful.
     for (source, version, ordinal, route) in [
         ("z", &full, 1, Route::Live),
@@ -932,8 +938,8 @@ fn only_the_same_ordered_sparse_texts_can_lend_a_model() {
         ("c", &reversed, 0, Route::Capture),
         ("d", &reversed, 1, Route::Capture),
         ("e", &reversed, 2, Route::Capture),
-        ("f", &donor, 1, Route::Recorded),
-        ("g", &donor, 2, Route::Recorded),
+        ("f", &supplier, 1, Route::Recorded),
+        ("g", &supplier, 2, Route::Recorded),
     ] {
         let (part, selection) = selected(version, &[ordinal]);
         let mut read = projected_batch(source, part, selection);
@@ -943,13 +949,13 @@ fn only_the_same_ordered_sparse_texts_can_lend_a_model() {
     let pool = ReadPool::open(&w.archive).unwrap();
     let shown = || pool.reader().unwrap().messages(&sid("s"), false).unwrap();
     assert_eq!(shown().as_slice(), std::slice::from_ref(&full));
-    let (part, selection) = selected(&donor, &[0]);
+    let (part, selection) = selected(&supplier, &[0]);
     let mut read = projected_batch("h", part, selection);
     read.input.route = Route::Recorded;
     write(&w, read);
     // The source still has its own header, including the absent model.
     assert_eq!(current(&w, &full.id), selected(&full, &[0, 1]));
-    full.model = donor.model;
+    full.model = supplier.model;
     assert_eq!(shown(), [full]);
     assert_eq!(
         pool.reader()

@@ -1,4 +1,4 @@
-//! Every event claim retains its source independently of which claim the
+//! Every event statement retains its source independently of which statement the
 //! displayed event selects.
 use super::*;
 use serde_json::json;
@@ -419,7 +419,7 @@ fn a_renamed_winner_moves_across_pages_and_withdrawal_restores_the_other_source(
         [json!({"kind":"shared","input":"copy","session":"claude-code:s"})]
     );
     // Another session explicitly uses the original name of the copy.
-    // Composing just that session must not take the copy's selected claim.
+    // Composing just that session must not take the copy's selected statement.
     let mut other = batch("other", Route::Capture, 0, vec![], &["other"]);
     let mut event = stated("separate", 2_000, (0, 10));
     event.session = Some(sid("other"));
@@ -453,7 +453,7 @@ const SHOWN_EVENT: &str = "SELECT e.id, e.kind, i.id AS input, s.id AS session F
     JOIN event_parse p ON p.pk=e.statement_pk JOIN input_key i ON i.pk=p.input_pk
     JOIN session s ON s.pk=e.session_pk";
 
-fn aliased_event_with_unrelated_winner(alias_first: bool) -> (TestArchive, String, String) {
+fn aliased_event_with_unrelated_selection(alias_first: bool) -> (TestArchive, String, String) {
     crate::writer::session_rows::set_events_per_page(1);
     let w = test_archive();
     let mut copied = stated("copied", 1_000, (10, 20));
@@ -509,7 +509,7 @@ fn aliased_event_with_unrelated_winner(alias_first: bool) -> (TestArchive, Strin
 #[test]
 fn an_unrelated_event_winner_keeps_the_aliased_sources_traceable() {
     let found = [false, true].map(|alias_first| {
-        let (w, _, _) = aliased_event_with_unrelated_winner(alias_first);
+        let (w, _, _) = aliased_event_with_unrelated_selection(alias_first);
         let pool = ReadPool::open(&w.archive).unwrap();
         let reader = pool.reader().unwrap();
         let conn = reader.conn().unwrap();
@@ -534,7 +534,7 @@ fn an_unrelated_event_winner_keeps_the_aliased_sources_traceable() {
 #[test]
 fn withdrawing_an_unrelated_event_winner_keeps_the_aliased_event() {
     let found = [false, true].map(|alias_first| {
-        let (w, copy_id, shown_id) = aliased_event_with_unrelated_winner(alias_first);
+        let (w, copy_id, shown_id) = aliased_event_with_unrelated_selection(alias_first);
         replace(&w, batch("other", Route::Live, 0, vec![], &["other"]));
         assert_eq!(
             rows(&w, STATEMENTS),

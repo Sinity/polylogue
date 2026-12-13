@@ -1,7 +1,7 @@
 //! Authored records: the stored requests with their outcomes and effects.
 //! Literal deliveries come directly from their committed body, and
 //! restored records apply recorded effects without selecting targets,
-//! families or claims again.
+//! families or statements again.
 pub(crate) mod lines;
 mod records;
 #[cfg(test)]
@@ -161,7 +161,7 @@ pub fn validate(prepared: &PreparedRequest) -> Result<()> {
         }
     }
     // Restored records can include later events written by other requests.
-    // The request still owns its delivery body and its own delivery receipt.
+    // The request still owns its delivery body and its own delivery result.
     if let Some(expected) = crate::user_writes::prepare_delivery(&prepared.request) {
         let mut effect = prepared.effect.clone();
         for change in &mut effect.deliveries {

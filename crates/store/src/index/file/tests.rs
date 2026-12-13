@@ -137,7 +137,7 @@ fn selecting_a_fresh_index_keeps_file_counts_and_walks_from_run_state() {
             unavailable_paths: Vec::new(),
         }],
     };
-    crate::run_state::record_census(&archive.paths.run_state(), &stored).unwrap();
+    crate::run_state::record_counts(&archive.paths.run_state(), &stored).unwrap();
     crate::run_state::record_walk(&archive.paths.run_state(), &walk).unwrap();
     let expected = FileCounts {
         counts: vec![FileCount {

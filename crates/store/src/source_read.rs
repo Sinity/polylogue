@@ -141,7 +141,7 @@ pub struct FileTime {
 }
 
 /// Read from the opened provider FD before I/O, then checked against that FD
-/// and its current path after acquisition. Encoded scratch-file metadata is not
+/// and its current path after capture. Encoded scratch-file metadata is not
 /// provider identity. Missing or changed evidence yields no generation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FileSnapshot {

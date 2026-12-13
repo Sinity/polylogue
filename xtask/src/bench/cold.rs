@@ -338,22 +338,11 @@ impl Judged<'_> {
         if self.walked { &UNREAD[1..] } else { UNREAD }
     }
 
-    /// A status from before `missing` existed (the reference build
-    /// `4f598f425` reports `freshness` instead), judged by that.
-    fn legacy(&self) -> bool {
-        self.status.get("missing").is_none() && self.status.get("freshness").is_some()
-    }
-
-    fn fresh(&self, dimension: &str) -> bool {
-        self.status["freshness"]["local"][dimension]["state"] == "complete"
-    }
-
-    /// Session summaries still to compute, under either name the status
-    /// has used (`summaries_due`, then `summaries_pending`).
+    /// Session summaries still to compute.
     fn summaries_left(&self) -> bool {
-        ["summaries_pending", "summaries_due"]
-            .iter()
-            .any(|name| self.status["store"][name].as_u64().is_some_and(|n| n > 0))
+        self.status["store"]["summaries_pending"]
+            .as_u64()
+            .is_some_and(|n| n > 0)
     }
 
     /// Parsing settles independently of search and session details.
@@ -363,9 +352,6 @@ impl Judged<'_> {
         let initial_scan_ended = self.walked
             || self.status["caught_up"] == true
             || self.status["sources"]["watching"] == false;
-        if self.legacy() {
-            return initial_scan_ended && self.fresh("parsing");
-        }
         initial_scan_ended
             && self.status["store"].is_object()
             && !missing_any(self.status, self.unread())
@@ -373,22 +359,12 @@ impl Judged<'_> {
 
     pub fn searched(&self) -> bool {
         self.parsed()
-            && (if self.legacy() {
-                self.fresh("search")
-            } else {
-                !missing_any(self.status, &["search_text"])
-            })
+            && !missing_any(self.status, &["search_text"])
             && self.status["store"]["search_pending"] == 0
     }
 
     pub fn summarized(&self) -> bool {
-        self.parsed()
-            && (if self.legacy() {
-                self.fresh("derivation")
-            } else {
-                !missing_any(self.status, &["session_details"])
-            })
-            && !self.summaries_left()
+        self.parsed() && !missing_any(self.status, &["session_details"]) && !self.summaries_left()
     }
 
     /// Everything read, searchable and summarized, with nothing else

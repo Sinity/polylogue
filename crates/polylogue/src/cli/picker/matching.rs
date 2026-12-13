@@ -52,7 +52,7 @@ pub fn fuzzy_page(
 }
 
 /// Builds one ranked page while source pages arrive in their stable order.
-/// Only the requested page and its next candidate are retained.
+/// Only the requested page and its next candidate are kept.
 pub struct FuzzyRows {
     text: String,
     after: Option<Rank>,

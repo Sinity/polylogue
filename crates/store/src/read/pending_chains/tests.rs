@@ -204,7 +204,7 @@ fn a_recognized_import_replaces_the_opaque_reading_in_every_status_view() {
     ];
     assert_eq!(
         pinned
-            .chain_census(&contracts)
+            .chain_counts(&contracts)
             .unwrap()
             .chains
             .get(&("export-file".into(), ChainStatusName::Refused)),
@@ -233,7 +233,7 @@ fn a_recognized_import_replaces_the_opaque_reading_in_every_status_view() {
     );
     assert_eq!(
         reader
-            .chain_census(&contracts)
+            .chain_counts(&contracts)
             .unwrap()
             .chains
             .get(&("codex-rollout".into(), ChainStatusName::Parsing)),
@@ -345,8 +345,8 @@ fn pending_chains_preserve_revision_import_and_parser_choices() {
     );
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let census = reader
-        .chain_census(&[
+    let counts = reader
+        .chain_counts(&[
             ParserContract::Expected {
                 origin: "codex-rollout".into(),
                 version: "v".into(),
@@ -357,7 +357,7 @@ fn pending_chains_preserve_revision_import_and_parser_choices() {
         ])
         .unwrap();
     let total = |origin: &str| {
-        census
+        counts
             .chains
             .iter()
             .filter(|((format, _), _)| format == origin)
@@ -368,7 +368,7 @@ fn pending_chains_preserve_revision_import_and_parser_choices() {
     assert_eq!(total("export-file"), 1);
     assert_eq!(total("fallback"), 1);
     assert_eq!(total("native"), 2);
-    assert_eq!(census.chains.values().sum::<u64>(), 9);
+    assert_eq!(counts.chains.values().sum::<u64>(), 9);
     let versions = versions(&["codex-rollout", "native", "fallback", "export-file"]);
     let format = ("codex-rollout", Some("/home/op/format"));
     let native = ("native", Some("/home/op/b"));

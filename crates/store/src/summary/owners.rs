@@ -6,12 +6,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 
 #[derive(Default)]
-pub(crate) struct Admission {
+pub(crate) struct SessionOwners {
     active: Mutex<HashMap<i64, Vec<SummaryRequest>>>,
     released: Condvar,
 }
 
-impl Admission {
+impl SessionOwners {
     /// A request for a busy session joins its existing work. This never
     /// waits on the foreground worker's thread.
     pub(super) fn claim(
@@ -28,15 +28,15 @@ impl Admission {
             std::collections::hash_map::Entry::Vacant(entry) => {
                 entry.insert(Vec::new());
                 Some(Claim {
-                    admission: Arc::clone(self),
+                    owners: Arc::clone(self),
                     pk,
                 })
             }
         }
     }
 
-    /// Only an explicit drain waits for another worker's claim. It holds
-    /// neither a snapshot nor any earlier claims while it waits.
+    /// Only an explicit drain waits for another worker's statement. It holds
+    /// neither a snapshot nor any earlier statements while it waits.
     pub(super) fn wait(&self, pk: i64) {
         drop(
             self.released
@@ -49,13 +49,13 @@ impl Admission {
 /// Held from preflight through the last write's commit. An abandoned or
 /// rejected computation also wakes the readers, which recheck the mark.
 pub(crate) struct Claim {
-    admission: Arc<Admission>,
+    owners: Arc<SessionOwners>,
     pk: i64,
 }
 
 impl Claim {
     pub(crate) fn is_waited_for(&self) -> bool {
-        self.admission.active.locked()[&self.pk]
+        self.owners.active.locked()[&self.pk]
             .iter()
             .any(SummaryRequest::is_waited_for)
     }
@@ -63,8 +63,8 @@ impl Claim {
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        let readers = self.admission.active.locked().remove(&self.pk).unwrap();
-        self.admission.released.notify_all();
+        let readers = self.owners.active.locked().remove(&self.pk).unwrap();
+        self.owners.released.notify_all();
         for request in readers {
             request.answer(Ok(true));
         }

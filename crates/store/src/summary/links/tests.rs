@@ -4,7 +4,7 @@ use serde_json::json;
 #[test]
 fn no_task_from_prose_or_claim_commands() {
     // docs/agents.md: "A command's name or arguments, including a tracker's
-    // exact claim command, establish no task state." A Bead ID in a prompt,
+    // exact statement command, establish no task state." A Bead ID in a prompt,
     // read with `bd show`, or claimed with `bd update --claim` gives no task.
     let mut w = WriterArchive::new();
     let mut a = prose("a", 1, 1_000, "please work on demo-ony.7 next");

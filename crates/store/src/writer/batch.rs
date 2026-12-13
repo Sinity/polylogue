@@ -52,7 +52,7 @@ pub struct ImportMember {
     pub version: u8,
     pub import_id: String,
     pub member: String,
-    /// Receiver-computed import context, independent of claims in the bytes.
+    /// Receiver-computed import context, independent of statements in the bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorship: Option<polylogue_model::authorship::Authorship>,
     /// This occurrence was preserved intact after its container reader
@@ -238,7 +238,7 @@ pub struct Batch {
     /// The chain's stored length after this batch.
     pub length: u64,
     pub parse: Vec<ParsePart>,
-    /// Releases payload memory after admission or refusal, or when dropped unsent.
+    /// Releases payload memory after commit or refusal, or when dropped unsent.
     pub release: InFlight,
     /// The receiver's record of the capture read that produced the body; not
     /// parsed payload data.
@@ -309,7 +309,7 @@ pub struct ArchiveWriteWork {
     pub blob_catalog_lookups: u64,
     pub blob_dedup_seconds: f64,
     pub blob_append_seconds: f64,
-    /// Elapsed time waiting for the appended bytes to be durable.
+    /// Elapsed time waiting for the appended bytes to be synced.
     pub blob_sync_wait_seconds: f64,
     pub blob_catalog_commits: u64,
     /// Blob catalog transaction, including the archive WAL sync.
@@ -365,7 +365,7 @@ impl WriteReport {
     }
 }
 
-/// Outcome of the outer transaction shared by all its admitted parse units.
+/// Outcome of the outer transaction shared by all its accepted parse units.
 #[derive(Debug)]
 pub enum PublicationOutcome {
     Visible,
@@ -375,9 +375,9 @@ pub enum PublicationOutcome {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct Receipt(Arc<std::sync::OnceLock<PublicationOutcome>>);
+pub struct CommitResult(Arc<std::sync::OnceLock<PublicationOutcome>>);
 
-impl Receipt {
+impl CommitResult {
     /// None while the writer still owns the open transaction.
     pub fn outcome(&self) -> Option<&PublicationOutcome> {
         self.0.get()
@@ -394,7 +394,7 @@ impl Receipt {
 
 /// The unique resolving end. Unwinding cannot strand a catch-up lease.
 pub(super) struct Publisher {
-    pub receipt: Receipt,
+    pub receipt: CommitResult,
     pub progress: Arc<WriterPublication>,
 }
 
@@ -424,7 +424,7 @@ pub struct ParseCheckpoint {
     version: String,
     through: u64,
     pub(super) state: Option<CheckpointState>,
-    receipt: Option<Receipt>,
+    receipt: Option<CommitResult>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -434,12 +434,12 @@ pub(super) struct CheckpointState {
 }
 
 impl ParseCheckpoint {
-    pub fn receipt(&self) -> Option<&Receipt> {
+    pub fn receipt(&self) -> Option<&CommitResult> {
         self.receipt.as_ref()
     }
 
     /// End of the accepted prefix. Until publication this cursor is valid
-    /// only for a continuation carrying this checkpoint's receipt.
+    /// only for a continuation carrying this checkpoint's result.
     pub fn parsed_to(&self) -> u64 {
         self.state.map_or(0, |state| state.parsed_to)
     }
@@ -459,10 +459,10 @@ impl ParseCheckpoint {
             .optional()?)
     }
 
-    pub(super) fn admitted(
+    pub(super) fn accepted(
         mut self,
         parse: Option<ParseCommitted>,
-        receipt: Option<Receipt>,
+        receipt: Option<CommitResult>,
     ) -> Self {
         if let Some(parse) = parse
             && self.state.map(|state| state.stamp) != parse.incarnation
@@ -474,7 +474,7 @@ impl ParseCheckpoint {
             self.receipt = receipt;
         }
         // A duplicate export delivery proves only the predecessor. It
-        // inherits that receipt, independent of an unrelated open batch.
+        // inherits that result, independent of an unrelated open batch.
         self
     }
 

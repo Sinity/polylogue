@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(any(test, feature = "fixture"))]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AlternateMatch {
     pub alternate: Alternate,
@@ -49,6 +50,7 @@ pub(crate) fn project(conn: &Connection) -> Result<()> {
 impl Reader<'_> {
     /// Explicit alternate search. Captured-content searches do not
     /// read this index. Language restricts the alternate's destination.
+    #[cfg(any(test, feature = "fixture"))]
     pub fn visit_alternate_search(
         &self,
         text: &str,

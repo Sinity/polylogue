@@ -143,7 +143,7 @@ fn a_joined_reset_releases_text_from_the_parse_it_replaces() {
     let pool = ReadPool::open(&w.archive).unwrap();
     assert_eq!(pool.reader().unwrap().document(&original.id).unwrap(), None);
     assert_eq!(
-        super::reparse::text_custody(&w),
+        super::reparse::text_storage(&w),
         json!([{"texts":0,"wrong_owner_counts":0}])
     );
 }
@@ -469,7 +469,7 @@ fn shared_message_document_text_keeps_vectors_after_both_sources_disappear() {
         gone.parse.clear();
         w.writer
             .archive()
-            .admit_group(vec![PreparedBatch::new(gone, vec![])])
+            .commit_group(vec![PreparedBatch::new(gone, vec![])])
             .unwrap()
             .outcome
             .pop()

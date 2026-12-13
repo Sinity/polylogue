@@ -67,7 +67,7 @@ impl Snapshot {
         let contracts = polylogue_engine::parser_contracts();
         let text = |error: polylogue_store::StoreError| error.to_string();
         let scope = reader.scope_token();
-        // Measures the census once; the file counts reuse it.
+        // Measures the counts once; the file counts reuse it.
         let missing = reader.missing(&contracts);
         let files = reader.file_counts(&contracts).map_err(text);
         let _ = reader.restart();
@@ -177,9 +177,9 @@ fn shows_catch_up(missing: &[Missing]) -> bool {
 /// Whether stored files are still being read, as `reader`'s own snapshot
 /// shows it rather than the cached status snapshot: what a decision that
 /// acts on it reads (closing deliveries, resuming, starting another
-/// instance). The census it reads advances from the last one by the inputs
+/// instance). The counts it reads advances from the last one by the inputs
 /// captured or parsed since, so it costs about what those changes cost. A
-/// census that cannot be read counts as catching up, which defers the act.
+/// counts that cannot be read counts as catching up, which defers the act.
 pub(crate) fn catching_up_in(reader: &polylogue_store::Reader<'_>) -> bool {
     reader
         .missing(&polylogue_engine::parser_contracts())

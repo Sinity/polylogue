@@ -849,7 +849,7 @@ fn alternate_true_admits_alternate_text() {
     let translated = read("messages where lang:pl unikalny");
     assert_eq!(translated.len(), 2);
     // Identical translations score alike. The original harness prompt
-    // supplies no prose match or score, even when a translation admits it.
+    // supplies no prose match or score, even when a translation accepts it.
     assert!(translated[0]["rank"].is_number());
     assert_eq!(translated[0]["rank"], translated[1]["rank"]);
 

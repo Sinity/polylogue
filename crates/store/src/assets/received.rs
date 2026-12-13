@@ -1,5 +1,5 @@
 //! The receiving observation supplies the identity. A whole frame can
-//! substantiate that receipt only at the exact admitted revision.
+//! substantiate that result only at the exact accepted revision.
 use super::*;
 use crate::OptionExt as _;
 use crate::source_read::{RawRange, ReadRoute, SourceRead};
@@ -34,7 +34,7 @@ impl Receipt<'_> {
         if chain <= 0 || format.is_empty() || machine.is_empty() || path.is_empty() {
             return Ok(None);
         }
-        // A first nonempty acquisition records its read in the extents.
+        // A first nonempty capture records its read in the extents.
         // A sighting without extents keeps SourceRead in the observation.
         if let Some(record) = record {
             let read: SourceRead = serde_json::from_value(record.clone())?;

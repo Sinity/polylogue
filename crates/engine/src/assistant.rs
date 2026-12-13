@@ -5,7 +5,7 @@ use polylogue_store::archive::writer::Position;
 use polylogue_store::staging::PreparedBatch;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
-pub struct AssistantReceipt {
+pub struct StoredAssistantEvent {
     pub request: AssistantCoordinate,
     pub session: polylogue_model::Reference,
     pub input: String,
@@ -28,13 +28,13 @@ pub struct AssistantCoordinate {
 }
 
 impl Engine {
-    /// Runs on the existing owning loop. Only this entry point admits the
-    /// native origin, so predecessor validation and admission are serialized.
-    pub(crate) fn admit_assistant(
+    /// Runs on the existing owning loop. Only this entry point stores the
+    /// native origin, so predecessor validation and commit are serialized.
+    pub(crate) fn store_assistant(
         &self,
         frame: Frame,
         author: Authorship,
-    ) -> polylogue_store::Result<AssistantReceipt> {
+    ) -> polylogue_store::Result<StoredAssistantEvent> {
         use polylogue_store::StoreError;
         frame
             .validate()
@@ -57,7 +57,7 @@ impl Engine {
             ));
         }
         let hash = polylogue_model::BlobHash::of(&bytes);
-        let receipt = |chain, start, end, position, duplicate| AssistantReceipt {
+        let receipt = |chain, start, end, position, duplicate| StoredAssistantEvent {
             request: AssistantCoordinate {
                 session: frame.session.clone(),
                 turn: frame.turn.clone(),
@@ -147,17 +147,17 @@ impl Engine {
             Some(point) => item.with_expected_head(point.number, point.chain, point.length),
             None => item.expect_missing(),
         };
-        let admitted = self.writer.archive().admit_group(vec![item])?;
-        let stored = admitted
+        let committed = self.writer.archive().commit_group(vec![item])?;
+        let stored = committed
             .outcome
             .into_iter()
             .next()
-            .ok_or_else(|| StoreError::internal("assistant admission returned no receipt"))??;
+            .ok_or_else(|| StoreError::internal("assistant commit returned no result"))??;
         Ok(receipt(
             stored.chain,
             start,
             end,
-            admitted.position.inputs,
+            committed.position.inputs,
             false,
         ))
     }
@@ -171,9 +171,7 @@ impl Engine {
             .archive
             .assistant_event(&self.config.machine, input, event)?
             .ok_or_else(|| {
-                polylogue_store::StoreError::Conflict(
-                    "assistant predecessor was not admitted".into(),
-                )
+                polylogue_store::StoreError::Conflict("assistant predecessor was not stored".into())
             })?;
         let bytes = self.archive.assistant_frame_bytes(&previous, &self.blobs)?;
         Ok(serde_json::from_slice::<Original>(&bytes)?.frame.event)

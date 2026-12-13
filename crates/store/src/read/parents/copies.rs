@@ -174,7 +174,7 @@ impl Copies {
             .collect()
     }
 
-    /// Branch cuts suppress conditional witnesses only for this history.
+    /// Branch cuts suppress conditional other copies only for this history.
     /// Independent restatements never create an edge to the observed owner.
     pub(super) fn select(self, frame: &mut Frame, members: &HashSet<SessionId>) {
         let lists: HashSet<_> = self
@@ -238,7 +238,7 @@ impl Reader<'_> {
             .collect())
     }
 
-    /// Original witnesses travel beside the message even when the current
+    /// Original other copies travel beside the message even when the current
     /// parent link selects a different prefix or the name is unresolved.
     pub fn copied_for(&self, id: &MessageId) -> Result<Vec<CopiedFor>> {
         let query = Lookup::Message.statement(id.origin().as_str() == "chatgpt");

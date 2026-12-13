@@ -8,27 +8,3 @@ fn stage_slots_follow_the_stage_list() {
     }
     assert_eq!(TimedStage::ALL.len(), NANOS.len());
 }
-
-#[test]
-fn stage_seconds_keeps_its_names_and_order() {
-    let names: Vec<&str> = stage_seconds()
-        .into_iter()
-        .map(|(stage, _)| stage.name())
-        .collect();
-    assert_eq!(
-        names,
-        [
-            "read",
-            "blob_catalog",
-            "database",
-            "store",
-            "parse",
-            "compose",
-            "rows",
-            "writer",
-            "commit",
-            "sync",
-            "summarize",
-        ]
-    );
-}

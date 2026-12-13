@@ -9,6 +9,7 @@ type SeenColumns = (String, Option<i64>, Option<i64>, Option<i64>);
 
 impl Reader<'_> {
     /// Last recorded observation for a fixture's exact source and origin.
+    #[cfg(any(test, feature = "fixture"))]
     pub fn last_source_observation(
         &self,
         selector: SourceSelector,

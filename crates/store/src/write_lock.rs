@@ -110,7 +110,7 @@ pub(crate) fn commit(
     commit_checked(tx, paths, schema, || Ok(()))
 }
 
-/// Check the supplying selection after waiting for the publication fence.
+/// Check the supplying selection after waiting for the publication lock.
 /// Installation takes the same lock. No work that waits on a writer belongs here.
 pub(crate) fn commit_checked(
     tx: rusqlite::Transaction<'_>,

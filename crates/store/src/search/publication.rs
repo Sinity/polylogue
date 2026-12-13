@@ -68,7 +68,7 @@ pub(crate) fn ranks_postings(sql: &str) -> bool {
 }
 
 /// The archive publication lock keeps the shard commits out of snapshot
-/// acquisition. Tokenization and checkpoints stay outside it.
+/// capture. Tokenization and checkpoints stay outside it.
 pub(crate) fn commit(tx: Transaction<'_>, paths: &HomePaths) -> Result<()> {
     if tx.execute("UPDATE search_file SET revision = revision + 1", [])? != 1 {
         return Err(StoreError::stored_data(

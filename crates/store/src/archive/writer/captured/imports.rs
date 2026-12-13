@@ -40,7 +40,7 @@ pub(super) fn details(batch: &Batch) -> Result<Option<String>> {
     Ok(Some(serde_json::to_string(&details)?))
 }
 
-/// Called under the admission transaction once the stored body is proved.
+/// Called under the commit transaction once the stored body is proved.
 /// A retry can reuse the receiving observation only for this exact member.
 pub(super) fn repeated(tx: &Connection, batch: &Batch) -> Result<bool> {
     let Some(observation) = &batch.observation else {
@@ -62,7 +62,7 @@ pub(super) fn repeated(tx: &Connection, batch: &Batch) -> Result<bool> {
             }))
         })
         .transpose()?;
-    // A receipt without an exact container path retains its own identity.
+    // A result without an exact container path retains its own identity.
     // Shared bytes or a unique display name cannot prove a missing position.
     tx.scalar(
         "SELECT EXISTS(SELECT 1 FROM inputs.observation o

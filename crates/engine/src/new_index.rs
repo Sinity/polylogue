@@ -1,5 +1,5 @@
 //! Prepared startup and online replacement settle the same private index.
-//! Only the latter has a serving generation to retire. Original acquisition
+//! Only the latter has a serving generation to retire. Capturing originals
 //! belongs to the archive throughout.
 
 use crate::catch_up::CatchUp;

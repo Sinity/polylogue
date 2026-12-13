@@ -6,7 +6,7 @@
 //! - `pl_import_job(part, now, kind, by, at ORDER BY n)`
 //!
 //! `part` is `state` (the status name) or `claimed_by` (the extension
-//! instance holding an unexpired claim, NULL when none).
+//! instance holding an unexpired statement, NULL when none).
 use super::{Connection, Context, FLAGS};
 use polylogue_model::user::{ChatState, ImportJobCounts, ImportJobEvent, import_job_status};
 use rusqlite::functions::Aggregate;

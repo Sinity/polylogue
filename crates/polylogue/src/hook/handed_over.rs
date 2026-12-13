@@ -53,7 +53,7 @@ fn strings(value: &Value) -> Vec<&str> {
 }
 
 /// Extract each header once, keeping its native item kind. A queued
-/// prompt, hook stdout or a reference quoted in prose is not a witness.
+/// prompt, hook stdout or a reference quoted in prose is not evidence of it.
 fn headers(line: &Value) -> Option<(Channel, Vec<&str>)> {
     if [
         "isSidechain",
@@ -120,7 +120,7 @@ impl Generation {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Anchor {
+pub(crate) struct TranscriptOffset {
     path: PathBuf,
     generation: Option<Generation>,
     floor: u64,
@@ -224,7 +224,7 @@ pub(crate) fn relocated(
     matches.next().is_none().then_some(one)
 }
 
-impl Anchor {
+impl TranscriptOffset {
     fn addressed_path(session: &SessionId, path: &Path) -> bool {
         session.origin().as_str() == "claude-code"
             && path.is_absolute()
@@ -268,13 +268,13 @@ impl Anchor {
 }
 
 pub(crate) struct Watch {
-    pub anchor: Anchor,
+    pub anchor: TranscriptOffset,
     pub channel: Channel,
     pub stopped_since: Option<i64>,
 }
 
 /// One continuation per active generation. A partial record stays here
-/// across bounded reads. Its start is the durable replay point on failure.
+/// across bounded reads. Its start is the committed replay point on failure.
 #[derive(Default)]
 pub(crate) struct Transcripts {
     cursors: std::collections::BTreeMap<Generation, Cursor>,
@@ -299,7 +299,7 @@ impl Transcripts {
         &mut self,
         session: &SessionId,
         watches: &mut std::collections::BTreeMap<String, Watch>,
-        mut bind: impl FnMut(&str, Channel, &Anchor) -> bool,
+        mut bind: impl FnMut(&str, Channel, &TranscriptOffset) -> bool,
         mut seen: impl FnMut(&str, u64) -> bool,
     ) -> std::collections::BTreeMap<String, Progress> {
         use std::collections::BTreeMap;
@@ -309,7 +309,7 @@ impl Transcripts {
         for (id, watch) in watches.iter_mut() {
             progress.insert(id.clone(), Progress::Unavailable);
             let anchor = &mut watch.anchor;
-            if !Anchor::addressed_path(session, &anchor.path)
+            if !TranscriptOffset::addressed_path(session, &anchor.path)
                 || (anchor.generation.is_none() && anchor.floor != 0)
             {
                 continue;
@@ -384,7 +384,7 @@ impl Transcripts {
             let Ok(n) = file.read_at(&mut bytes, read_at) else {
                 continue;
             };
-            // Match only this pass's validated anchors. Another claim can
+            // Match only this pass's validated offsets. Another claim can
             // share the inode but have a different, invalidated boundary.
             let eligible: std::collections::BTreeSet<_> = ids.iter().map(String::as_str).collect();
             let mut failed = false;

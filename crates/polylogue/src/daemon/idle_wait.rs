@@ -20,14 +20,14 @@ pub(crate) enum Woken {
     TimedOut,
 }
 
-pub(crate) struct Rest {
+pub(crate) struct IdleWait {
     stopped: crossbeam_channel::Receiver<()>,
     committed: crossbeam_channel::Receiver<()>,
     commits: CommitSubscription,
     _stop_wake: polylogue_store::cancellation::CancellationWake,
 }
 
-impl Rest {
+impl IdleWait {
     /// Follows the daemon's stop request and its writer's commits of `parts`.
     pub(crate) fn new(daemon: &Daemon, parts: CommittedParts) -> Self {
         let (stopping, stopped) = crossbeam_channel::bounded(1);

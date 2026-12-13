@@ -313,7 +313,7 @@ pub enum BenchCommand {
         #[arg(long)]
         binary: PathBuf,
     },
-    /// Cold and warm client reads through the daemon on synthetic or retained real inputs.
+    /// Cold and warm client reads through the daemon on synthetic or kept real inputs.
     Reads {
         /// Warm repetitions after each operation's first request.
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]

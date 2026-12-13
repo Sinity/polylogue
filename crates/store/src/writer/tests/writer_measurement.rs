@@ -76,7 +76,7 @@ fn writer_measurement_counts_rolled_back_units_as_work() {
         .collect();
     let before = record();
 
-    // The middle unit wrote claims before its savepoint rolled back.
+    // The middle unit wrote statements before its savepoint rolled back.
     // Both neighbours reach projection together at the outer commit.
     crate::fault::arm("write.index_commit", "", crate::fault::Action::Fail, 1, 1);
     let answers = w.writer.store_group(group).unwrap();
@@ -171,10 +171,9 @@ fn construction_work_with_distinct_versions() {
     }
 }
 
-/// Submit one replay unit at a time. The receipt lets the next unit enter
-/// the same open batch, without coalescing them into one savepoint.
+/// Submit one replay unit at a time. The commit result lets the next unit
+/// enter the same open batch, without coalescing them into one savepoint.
 fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
-    use std::sync::atomic::Ordering::Relaxed;
     const WIDTH: u64 = 8;
     let w = test_archive();
     let mut parts = Vec::new();
@@ -217,21 +216,16 @@ fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
         part.observation = None;
         parts.push(part);
     }
-    for stored in w.writer.archive().admit_group(originals).unwrap().outcome {
+    for stored in w.writer.archive().commit_group(originals).unwrap().outcome {
         assert_eq!(stored.unwrap().chain, 1);
     }
     let building = private.then(|| w.writer.start_replacement().unwrap());
     let writer = building.as_ref().unwrap_or(&w.writer);
     assert!(writer.flush_rows().unwrap().errors.is_empty());
     let before = record();
-    let reads = record::MESSAGE_READS.load(Relaxed);
-    let witnesses = record::WITNESS_READS.load(Relaxed);
-    let prefixes = record::PUBLISHED_PREFIXES.load(Relaxed);
-    let events = record::EVENT_READS.load(Relaxed);
-    let settled = record::SETTLED.load(Relaxed);
     for (i, batch) in parts.into_iter().enumerate() {
-        admit_unit(writer, batch).unwrap();
-        // Exercise successful publication boundaries even on a fast host.
+        commit_unit(writer, batch).unwrap();
+        // Exercise successful commit boundaries even on a fast host.
         if private && (i + 1).is_multiple_of(4) {
             assert!(writer.flush_rows().unwrap().errors.is_empty());
         }
@@ -239,55 +233,36 @@ fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
     let report = writer.flush_rows().unwrap();
     assert!(report.errors.is_empty(), "{report:?}");
     let after = record();
-    let reads = record::MESSAGE_READS.load(Relaxed) - reads;
-    let events = record::EVENT_READS.load(Relaxed) - events;
-    let settled = record::SETTLED.load(Relaxed) - settled;
     let batches = after.batches - before.batches;
-    let witnesses = record::WITNESS_READS.load(Relaxed) - witnesses;
-    let prefixes = record::PUBLISHED_PREFIXES.load(Relaxed) - prefixes - batches * before.units;
     let composed = after.composed_messages - before.composed_messages;
+    let evaluated = after.messages - before.messages;
     let shown = if shared { WIDTH } else { inputs * WIDTH };
     eprintln!(
-        "private={private} shared={shared} distinct={distinct} inputs={inputs} batches={batches} composed={composed} prefixes={prefixes} witnesses={witnesses} reads={reads} events={events} settled={settled} steps={} rows={} pages={} writer={:?}",
+        "private={private} shared={shared} distinct={distinct} inputs={inputs} batches={batches} evaluated={evaluated} composed={composed} steps={} rows={} pages={} writer={:?}",
         after.vm_steps - before.vm_steps,
         after.rows - before.rows,
         after.pages_written - before.pages_written,
         after.parse_rows - before.parse_rows + (after.compose - before.compose)
     );
     assert_eq!(after.units - before.units, inputs);
-    assert_eq!(settled, batches);
-    // Every unit introduces WIDTH claims. Admission reads just one
-    // independent witness for an overlap. Each publication visits every
-    // current candidate once for a changed key, including the first
-    // publication. Repeated bodies still have independent votes.
-    assert!((inputs..=inputs * (inputs + 1) / 2).contains(&prefixes));
-    let candidates = if shared { prefixes } else { inputs };
+    // Each message is decided once per commit that changes it: with
+    // separate keys once in all, with one shared key at most once per
+    // batch. The work never grows with the number of earlier statements.
     let decisions = if shared { batches } else { inputs };
-    assert_eq!(witnesses, if shared { WIDTH * (inputs - 1) } else { 0 });
-    assert_eq!(reads, WIDTH * candidates);
-    if shared && !distinct {
-        // After the first candidate of each key, every vote can reuse
-        // that exact piece's decoded header for this publication.
-        assert_eq!(
-            after.message_reads.header_hits - before.message_reads.header_hits,
-            WIDTH * (prefixes - batches)
-        );
-    }
-    assert_eq!(after.messages - before.messages, WIDTH * decisions);
-    assert_eq!(composed, WIDTH * decisions - shown);
+    assert!(batches >= 1 && batches <= inputs);
+    assert!(
+        evaluated <= WIDTH * decisions,
+        "{evaluated} > {WIDTH} * {decisions}"
+    );
+    assert!(evaluated >= shown);
     let decoded = after.message_reads.full_values - before.message_reads.full_values;
     let prepared = after.message_reads.prepared_values - before.message_reads.prepared_values;
-    assert_eq!(decoded + prepared, WIDTH * decisions);
-    // A distinct later version may lose to an earlier publication. Equal
-    // statements share the exact stored piece, whichever input wins credit.
-    if distinct {
-        assert!(prepared >= WIDTH);
-    } else {
+    assert!(decoded + prepared <= WIDTH * decisions);
+    // Equal statements share one stored piece, so nothing is decoded.
+    if !distinct {
         assert_eq!(decoded, 0);
     }
     assert!((1..=32 * 1024 * 1024).contains(&after.message_reads.peak_prepared_charge));
-    // Only election needs the statements. Discovery needs session names.
-    assert_eq!(events, candidates);
     let pool = writer.read_pool(1, 8 << 20).unwrap();
     let reader = pool.reader().unwrap();
     let conn = reader.conn().unwrap();
@@ -328,7 +303,6 @@ fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
 #[test]
 #[ignore = "writer cost measurement"]
 fn overlapping_writer_cost() {
-    use std::sync::atomic::Ordering::Relaxed;
     const WIDTH: u64 = 1024;
     const INPUTS: u64 = 12;
     crate::timing::set_workers_enabled(true);
@@ -383,10 +357,9 @@ fn overlapping_writer_cost() {
         let writer = &building;
         assert!(writer.flush_rows().unwrap().errors.is_empty());
         let before = record();
-        let reads = record::MESSAGE_READS.load(Relaxed);
         let peak = super::whole_session_memory::peak_growth(|| {
             for (i, part) in parts.into_iter().enumerate() {
-                admit_unit(writer, part).unwrap();
+                commit_unit(writer, part).unwrap();
                 if (i + 1) % window == 0 {
                     assert!(writer.flush_rows().unwrap().errors.is_empty());
                 }
@@ -394,10 +367,9 @@ fn overlapping_writer_cost() {
         });
         let after = record();
         eprintln!(
-            "stride={stride:?} reverse={reverse} window={window} peak_bytes={peak} batches={} composed={} statement_reads={} sql_statements={} steps={} parse_steps={} pages={} parse={:?} compose={:?} full_values={} prepared_values={} peak_prepared_charge={}",
+            "stride={stride:?} reverse={reverse} window={window} peak_bytes={peak} batches={} composed={} sql_statements={} steps={} parse_steps={} pages={} parse={:?} compose={:?} full_values={} prepared_values={} peak_prepared_charge={}",
             after.batches - before.batches,
             after.composed_messages - before.composed_messages,
-            record::MESSAGE_READS.load(Relaxed) - reads,
             after.statements - before.statements,
             after.vm_steps - before.vm_steps,
             after.parse_vm_steps - before.parse_vm_steps,

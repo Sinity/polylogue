@@ -20,7 +20,6 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 
 mod active_path;
-pub(crate) mod admission;
 pub(crate) mod ask;
 pub(crate) mod cost;
 pub(crate) mod counts;
@@ -30,6 +29,7 @@ pub(crate) mod lines;
 pub(crate) mod links;
 mod live;
 pub(crate) mod ordered;
+pub(crate) mod owners;
 pub(crate) mod parallel;
 mod repository;
 pub(crate) mod session;
@@ -399,7 +399,7 @@ pub(crate) struct Pass<'a> {
     /// The summary thread's in-memory end states, which folds resume from.
     end_states: Option<std::sync::Arc<std::sync::Mutex<ordered::EndStates>>>,
     fold_workers: Option<parallel::FoldWorkers>,
-    admission: Option<Arc<admission::Admission>>,
+    owners: Option<Arc<owners::SessionOwners>>,
     work_kib: u64,
 }
 
@@ -462,7 +462,7 @@ impl<'a> Pass<'a> {
             versions,
             end_states: None,
             fold_workers: None,
-            admission: None,
+            owners: None,
             work_kib: crate::archive::MemoryBudget::default().summary_work_kib(),
         }
     }
@@ -472,8 +472,8 @@ impl<'a> Pass<'a> {
         self
     }
 
-    pub(crate) fn with_admission(mut self, admission: Arc<admission::Admission>) -> Self {
-        self.admission = Some(admission);
+    pub(crate) fn with_owners(mut self, owners: Arc<owners::SessionOwners>) -> Self {
+        self.owners = Some(owners);
         self
     }
 
@@ -521,7 +521,7 @@ impl<'a> Pass<'a> {
         between_batches()?;
         while let Some(mut pending) = self.next_page(read, &mut progress)? {
             while !pending.is_empty() {
-                let batch = self.admit_batch(read, &mut pending, waiting, stopping)?;
+                let batch = self.commit_batch(read, &mut pending, waiting, stopping)?;
                 done += self.compute(read, write, batch, stopping, &mut progress.whole)?;
                 between_batches()?;
             }
@@ -570,8 +570,8 @@ impl<'a> Pass<'a> {
                     [session.to_string()],
                 )?;
                 let Some(pk) = pk else { return Ok(false) };
-                let claim = if let Some(admission) = &self.admission {
-                    let Some(claim) = admission.claim(pk, &mut requests) else {
+                let claim = if let Some(owners) = &self.owners {
+                    let Some(claim) = owners.claim(pk, &mut requests) else {
                         return Ok(true);
                     };
                     Some(claim)
@@ -642,7 +642,7 @@ impl<'a> Pass<'a> {
 
     /// Reserve each session before either step can materialize its results.
     /// Work over the allowance takes a batch by itself.
-    fn admit_batch(
+    fn commit_batch(
         &self,
         read: &Connection,
         pending: &mut VecDeque<i64>,
@@ -664,12 +664,12 @@ impl<'a> Pass<'a> {
             if batch.kib > 0 && batch.kib + prepared.kib > self.work_kib {
                 break;
             }
-            let claim = if let Some(admission) = &self.admission {
-                match admission.claim(pk, &mut Vec::new()) {
+            let claim = if let Some(owners) = &self.owners {
+                match owners.claim(pk, &mut Vec::new()) {
                     Some(claim) => Some(claim),
                     None if waiting && batch.kib > 0 => break,
                     None if waiting => {
-                        admission.wait(pk);
+                        owners.wait(pk);
                         continue;
                     }
                     None => {
@@ -871,7 +871,7 @@ impl Prepared {
         let Some((token, _)) = Token::read(snapshot, pk)? else {
             return Ok(None);
         };
-        let kib = admission::estimate_kib(snapshot, pk, work_kib)?;
+        let kib = owners::estimate_kib(snapshot, pk, work_kib)?;
         Ok(Some(Self { pk, token, kib }))
     }
 }
@@ -880,11 +880,11 @@ impl Prepared {
 struct Batch {
     kib: u64,
     sessions: Vec<Prepared>,
-    claims: Vec<admission::Claim>,
+    claims: Vec<owners::Claim>,
 }
 
 impl Batch {
-    fn push(&mut self, prepared: Prepared, claim: Option<admission::Claim>) {
+    fn push(&mut self, prepared: Prepared, claim: Option<owners::Claim>) {
         self.kib += prepared.kib;
         self.sessions.push(prepared);
         self.claims.extend(claim);
@@ -991,7 +991,7 @@ fn finish_fold(
 fn write_folds(
     write: &mut dyn FnMut(Write) -> Result<Applied>,
     output: Vec<SessionWrite>,
-    claims: Vec<admission::Claim>,
+    claims: Vec<owners::Claim>,
 ) -> Result<u64> {
     if output.is_empty() {
         return Ok(0);
@@ -1040,7 +1040,7 @@ struct SummaryPending {
 /// its own rows (`session.changed`; `None` once the session is gone) and the
 /// count of markings of it (`summary_pending.marked`), which moves with
 /// every cause. The last summary commit distinguishes a new pending mark
-/// from an earlier one and fences overlapping row value writes.
+/// from an earlier one and waits overlapping row value writes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Token {
     changed: Option<i64>,
@@ -1091,14 +1091,14 @@ impl Token {
 /// to apply ([`apply`]).
 pub(crate) struct Write {
     sessions: Vec<SessionWrite>,
-    pub(crate) claims: Vec<admission::Claim>,
+    pub(crate) claims: Vec<owners::Claim>,
     /// The round's last step: an applied session's mark is cleared.
     finish: bool,
 }
 
 impl Write {
     pub(crate) fn is_waited_for(&self) -> bool {
-        self.claims.iter().any(admission::Claim::is_waited_for)
+        self.claims.iter().any(owners::Claim::is_waited_for)
     }
 
     /// The fold reads this step's row values from a separate connection.

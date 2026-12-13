@@ -117,14 +117,14 @@ fn a_late_alias_resolves_a_foreign_parent_without_rewriting_the_source() {
             text: "A reply".into(),
         }],
     );
-    let mut donor = message_in(
+    let mut supplier = message_in(
         "claude-code:r",
         "claude-code:reply",
         Role::Assistant,
         2000,
         vec![],
     );
-    donor.parent = Some(MessageId::parse("claude-code:c~parent").unwrap());
+    supplier.parent = Some(MessageId::parse("claude-code:c~parent").unwrap());
     let parent = message_in(
         "claude-code:r",
         "claude-code:r~parent",
@@ -147,7 +147,11 @@ fn a_late_alias_resolves_a_foreign_parent_without_rewriting_the_source() {
             archive.write_from_underived("alias", naming.clone(), vec![]);
         }
         archive.write_from_underived("main", session("s"), vec![reply.clone()]);
-        archive.write_from_underived("other", session("r"), vec![parent.clone(), donor.clone()]);
+        archive.write_from_underived(
+            "other",
+            session("r"),
+            vec![parent.clone(), supplier.clone()],
+        );
         let source = "SELECT p.pk,p.hash,p.source_start,p.source_length
              FROM message_parse p JOIN input_key i ON i.pk=p.input_pk
              WHERE i.id='other' AND p.message_id='claude-code:reply'";
@@ -280,7 +284,7 @@ fn equal_message_bytes_with_a_different_response_key_can_unlock_compaction() {
     );
     check(&archive, "Hi", "z");
 
-    // Only the second of two byte-identical replay claims has the
+    // Only the second of two byte-identical replay statements has the
     // response key of the streaming original. Either can be withdrawn.
     archive.write_output(
         "replay-2",

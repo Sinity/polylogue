@@ -859,7 +859,7 @@ fn drain(mut app: StartedServers, handoff: bool) -> io::Result<()> {
     if handoff {
         app.runtime.daemon.requests.refuse();
         app.socket.request_stop();
-        steps.next("finishing admitted requests for the next index");
+        steps.next("finishing accepted requests for the next index");
         app.runtime.finish_requests();
     }
     app.runtime.stop_accepting();

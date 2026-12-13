@@ -33,7 +33,7 @@ impl Operation for RebuildIndex {
     fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
         Ok(Policy {
             bound: ReadTimeLimit::CallerOnly,
-            lane: ConnectionClass::Background,
+            class: ConnectionClass::Background,
             ..Policy::WRITE
         })
     }
@@ -164,7 +164,7 @@ impl Operation for CompleteOperation {
     type Reply = protocol::complete::Answer;
     fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
         Ok(Policy {
-            lane: ConnectionClass::Interactive,
+            class: ConnectionClass::Interactive,
             ..Policy::READ
         })
     }
@@ -265,19 +265,19 @@ impl Operation for Status {
         Ok(if status_is_deep(arguments) {
             Policy {
                 bound: ReadTimeLimit::CallerOnly,
-                lane: ConnectionClass::Background,
+                class: ConnectionClass::Background,
                 ..Policy::READ
             }
         } else if arguments.wait.is_some() {
             Policy {
                 bound: ReadTimeLimit::CallerOnly,
                 pin_scope: false,
-                lane: ConnectionClass::Interactive,
+                class: ConnectionClass::Interactive,
                 ..Policy::READ
             }
         } else {
             Policy {
-                lane: ConnectionClass::Interactive,
+                class: ConnectionClass::Interactive,
                 ..Policy::READ
             }
         })
@@ -353,7 +353,7 @@ impl Operation for SchemaInfer {
     fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
         Ok(Policy {
             bound: ReadTimeLimit::CallerOnly,
-            lane: ConnectionClass::Background,
+            class: ConnectionClass::Background,
             ..Policy::READ
         })
     }
@@ -416,12 +416,12 @@ impl Operation for SchemaUnread {
 pub(crate) struct AssistantEvent;
 impl Operation for AssistantEvent {
     type Arguments = polylogue_sources::assistant::Frame;
-    type Reply = polylogue_engine::AssistantReceipt;
+    type Reply = polylogue_engine::StoredAssistantEvent;
 
     fn policy(_: &Self::Arguments, channel: Channel) -> Result<Policy, Failure> {
         if channel != Channel::Cli {
             return Err(Failure::bad_request(
-                "assistant event admission requires the local producer",
+                "storing an assistant event requires the local producer",
             ));
         }
         Ok(Policy::WRITE)
@@ -462,7 +462,7 @@ impl Operation for Import {
     fn policy(arguments: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
         if arguments.provider().is_none() {
             return Ok(Policy {
-                lane: ConnectionClass::Background,
+                class: ConnectionClass::Background,
                 ..Policy::WRITE
             });
         }
@@ -563,7 +563,7 @@ fn import_files(
     };
     // Preparation holds no serving reader or engine lock. Give foreground
     // requests priority at every group boundary, before submitting new work.
-    let admitted = call.waiting(|| -> Result<_, polylogue_engine::EngineError> {
+    let accepted = call.waiting(|| -> Result<_, polylogue_engine::EngineError> {
         invocation.check_parent_lifetime()?;
         let _turn = d.requests.background()?;
         importer.submit(&paths, &options, &inbox, || {
@@ -571,11 +571,9 @@ fn import_files(
             invocation.check_parent_lifetime()
         })
     });
-    Ok(match admitted {
-        Ok(admission) => {
-            super::import_answer(observe_file_import(admission, call), arguments.dry_run)
-                .map(|r| protocol::import::Answer::Files(Box::new(r)))
-        }
+    Ok(match accepted {
+        Ok(import) => super::import_answer(observe_file_import(import, call), arguments.dry_run)
+            .map(|r| protocol::import::Answer::Files(Box::new(r))),
         Err(polylogue_engine::EngineError::Store(error)) => store_error(&error),
         Err(polylogue_engine::EngineError::Stopped) => {
             store_error(&polylogue_store::StoreError::Stopped)
@@ -596,15 +594,15 @@ fn import_files(
 }
 
 /// Give the normal scheduler a short chance to make these exact inputs
-/// readable. Only the caller waits for the committed receipt.
+/// readable. Only the caller waits for the commit result.
 fn observe_file_import(
-    mut admission: polylogue_engine::AcceptedImport,
+    mut import: polylogue_engine::AcceptedImport,
     call: &Call<'_>,
 ) -> polylogue_engine::ImportReport {
     use polylogue_store::read::limit::ReadLimit;
     use std::time::{Duration, Instant};
 
-    if admission.has_members() {
+    if import.has_members() {
         let until = super::wait::until(Duration::from_secs(2), Some(call.limit));
         let limit = ReadLimit::at(until, call.limit.cancellation.child());
         limit.scope(|| {
@@ -612,7 +610,7 @@ fn observe_file_import(
             loop {
                 let ready = call
                     .reader()
-                    .and_then(|reader| Ok(admission.observe_for_reply(&reader)?));
+                    .and_then(|reader| Ok(import.observe_for_reply(&reader)?));
                 if !matches!(ready, Ok(false)) || Instant::now() >= until {
                     break;
                 }
@@ -620,7 +618,7 @@ fn observe_file_import(
             }
         });
     }
-    admission.into_report()
+    import.into_report()
 }
 
 /// Submit the complete Save as one authored write and one retry receipt.
@@ -838,7 +836,7 @@ pub(crate) fn prepare_context(
     }
 }
 
-/// Capture accepted receipts before checkout, then keep this lane's pinned
+/// Capture the accepted commit results before checkout, then keep this class's pinned
 /// reader through selection, expansion and the delivery's supplying position.
 pub(crate) fn selected_context(
     call: &Call<'_>,
@@ -1081,7 +1079,7 @@ impl Operation for Recompute {
     fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
         Ok(Policy {
             bound: ReadTimeLimit::CallerOnly,
-            lane: ConnectionClass::Background,
+            class: ConnectionClass::Background,
             ..Policy::WRITE
         })
     }
@@ -1130,7 +1128,7 @@ impl Operation for Reparse {
     fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
         Ok(Policy {
             bound: ReadTimeLimit::CallerOnly,
-            lane: ConnectionClass::Background,
+            class: ConnectionClass::Background,
             ..Policy::WRITE
         })
     }

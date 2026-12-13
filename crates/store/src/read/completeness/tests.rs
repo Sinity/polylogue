@@ -107,7 +107,7 @@ fn derived_writes_count_checkpoints_across_counter_domains() {
         before.index > before.inputs,
         "derivation advances only the index domain"
     );
-    // Before any census and with none stored, nothing is known missing.
+    // Before any counts and with none stored, nothing is known missing.
     assert!(file_items(&pinned.missing_during_catch_up(&contracts).unwrap()).is_empty());
     let measured = pinned.missing(&contracts).unwrap();
     assert!(measured.is_empty(), "{measured:?}");
@@ -133,7 +133,7 @@ fn derived_writes_count_checkpoints_across_counter_domains() {
     );
 
     // Replacing the parse writes no source bytes. A new reader must stop
-    // using the census for the previous parser state once the parse commits.
+    // using the counts for the previous parser state once the parse commits.
     let capture = fresh.read_position().unwrap().inputs;
     drop(fresh);
     let mut replacement = step(
@@ -517,7 +517,7 @@ fn refreshing_changed_inputs_has_bounded_work_at_both_archive_sizes() {
         let pool = ReadPool::open(&stored.archive).unwrap();
         let contracts = [expected("claude-code", "synthetic=1")];
         let reader = pool.reader().unwrap();
-        let expected = reader.chain_census_at_position(&contracts).unwrap();
+        let expected = reader.chain_counts_at_position(&contracts).unwrap();
         assert_eq!(expected.chains.values().sum::<u64>(), sessions as u64);
         drop(reader);
 
@@ -550,9 +550,9 @@ fn refreshing_changed_inputs_has_bounded_work_at_both_archive_sizes() {
             }),
         )
         .unwrap();
-        let updated = reader.chain_census_at_position(&contracts).unwrap();
+        let updated = reader.chain_counts_at_position(&contracts).unwrap();
         conn.progress_handler(0, None::<fn() -> bool>).unwrap();
-        assert_eq!(*updated, reader.chain_census(&contracts).unwrap());
+        assert_eq!(*updated, reader.chain_counts(&contracts).unwrap());
         assert_eq!(
             updated.pending["claude-code"][&MissingKind::FilesReadAgain],
             1
@@ -589,7 +589,7 @@ fn parse_changes_cover_the_visible_commit_and_exclude_a_failed_one() {
     let db = crate::archive::open_write(&stored.archive.index_db(), crate::archive::cache::SETUP)
         .unwrap();
     let change = std::slice::from_ref(&unit);
-    let cache = &reader.index_files().unwrap().census;
+    let cache = &reader.index_files().unwrap().counts;
     let base = Arc::clone(&cache.state.locked().latest.as_ref().unwrap().key);
     assert!(
         cache
@@ -609,7 +609,7 @@ fn parse_changes_cover_the_visible_commit_and_exclude_a_failed_one() {
     cache
         .commit_parsing(change, || {
             tx.commit()?;
-            // The new position is already readable. A census racing this
+            // The new position is already readable. A count racing this
             // handoff must wait for the affected inputs before choosing a scan.
             assert_eq!(pool.reader()?.parsing_position()?.commit, next);
             assert!(matches!(
@@ -665,9 +665,9 @@ fn a_parse_during_the_first_census_refreshes_only_the_changed_input() {
         conn.progress_handler(
             1,
             Some(move || {
-                // Synchronize at a real SQLite read after the cold census
+                // Synchronize at a real SQLite read after the cold counts
                 // registers, before its pinned answer can be published.
-                let measuring = !index.census.state.locked().measuring.is_empty();
+                let measuring = !index.counts.state.locked().measuring.is_empty();
                 if !paused && measuring {
                     paused = true;
                     started.send(()).unwrap();
@@ -714,7 +714,7 @@ fn a_parse_during_the_first_census_refreshes_only_the_changed_input() {
     let smaller = measure(12);
     let larger = measure(180);
     eprintln!(
-        "cold census refresh: 12 inputs = {smaller} VM steps; 180 inputs = {larger} VM steps"
+        "cold counts refresh: 12 inputs = {smaller} VM steps; 180 inputs = {larger} VM steps"
     );
     assert!(larger <= 2 * smaller, "{smaller} steps and {larger} steps");
 }

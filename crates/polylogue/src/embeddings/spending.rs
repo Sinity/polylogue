@@ -7,7 +7,7 @@
 //! 2. beyond it, the monthly limit in dollars (`embed.monthly_limit_usd`),
 //!    over the UTC calendar month, at the model's price.
 //!
-//! Admission covers committed charges plus the worst settlement order of
+//! Letting a request in counts committed charges plus the worst settlement order of
 //! all outstanding bounds, including the proposed request. The provider
 //! must respect the token bound and the configured terms. Calls can run
 //! concurrently, and each commit assigns free tokens from the ledger.
@@ -49,8 +49,8 @@ pub(crate) fn month(clock: &polylogue_model::WallClock) -> (String, i64) {
     (format!("{:04}-{:02}", now.year(), now.month()), start)
 }
 
-/// Requests admitted and not yet recorded, so two callers cannot both be
-/// admitted into the room of one.
+/// Requests let in and not yet recorded, so two callers cannot both be
+/// let into the room of one.
 #[derive(Default)]
 pub struct Spending {
     in_flight: Mutex<Vec<InFlight>>,
@@ -201,7 +201,7 @@ impl Account {
 }
 
 /// One model's unrecorded requests, including any whose write failed.
-/// Keep the terms at admission even if settings change between requests.
+/// Keep the terms a request was let in under even if settings change between requests.
 struct Reservations {
     calls: Vec<(i128, u64)>,
     free: u64,

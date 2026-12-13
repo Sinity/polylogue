@@ -10,7 +10,7 @@
 //! names.
 use super::{Daemon, Failure, authored_preparation, error};
 use crate::daemon::handler::{Call, Operation, Policy};
-use crate::hook::handed_over::{Anchor, Progress, Transcripts, Watch};
+use crate::hook::handed_over::{Progress, TranscriptOffset, Transcripts, Watch};
 use crate::hosting::SendFailure;
 use crate::live_acts::{ResumeRun, probe};
 use crate::protocol::acts::{
@@ -740,7 +740,7 @@ fn inbox_send(
         pinned = inbox
             .transcript
             .as_deref()
-            .and_then(|path| anchor(d, session, path));
+            .and_then(|path| transcript_offset(d, session, path));
         consume(
             d,
             invocation,
@@ -750,7 +750,7 @@ fn inbox_send(
                 id: delivery.to_owned(),
                 anchor: pinned
                     .as_ref()
-                    .map(Anchor::encode)
+                    .map(TranscriptOffset::encode)
                     .transpose()
                     .map_err(Failure::io)?,
             },
@@ -1570,8 +1570,12 @@ fn refused(
     }
 }
 
-fn anchor(d: &Daemon, session: &SessionId, path: &std::path::Path) -> Option<Anchor> {
-    Anchor::before(session, path)
+fn transcript_offset(
+    d: &Daemon,
+    session: &SessionId,
+    path: &std::path::Path,
+) -> Option<TranscriptOffset> {
+    TranscriptOffset::before(session, path)
         .map_err(|error| d.acts.mailbox_failed("pin Claude transcript", error))
         .ok()
 }
@@ -1588,15 +1592,15 @@ fn claim(call: &Call<'_>, arguments: Claim) -> Result<Answer<ClaimedDeliveries>,
     let anchor = arguments
         .transcript
         .as_deref()
-        .and_then(|path| anchor(d, session, path));
+        .and_then(|path| transcript_offset(d, session, path));
     let action = Mailbox::Mail {
         anchor: anchor
             .as_ref()
-            .map(Anchor::encode)
+            .map(TranscriptOffset::encode)
             .transpose()
             .map_err(Failure::io)?,
     };
-    // Lower before the writer reads. A later admission raises its own hint.
+    // Lower before the writer reads. A later message raises its own hint.
     crate::mailbox::lower(d.acts.mail(), session).map_err(Failure::io)?;
     let taken =
         consume(d, call.invocation, call.request_id, session, action).inspect_err(|error| {
@@ -1642,7 +1646,7 @@ fn transfer(
 /// daemon stopped is among them).
 /// `starting` reads every session with pending items and only raises their
 /// flags: the index has not caught up at start, so nothing is closed and no
-/// live state or catch-up census is read, which would cost the archive's
+/// live state or catch-up counts is read, which would cost the archive's
 /// size before the daemon serves. Otherwise only sessions whose flag is up
 /// are looked at. Items already handed out are left to their hook or run.
 pub(crate) fn finish_ended(d: &Daemon, now: i64, starting: bool) {
@@ -1670,7 +1674,7 @@ fn finish_pending(
     let writes = d.writer();
     let archive = writes.archive();
     if starting {
-        // Startup runs before admission. Only a committed queue entry
+        // Startup runs before new messages are taken. Only a committed queue entry
         // without a launch claim can switch routes.
         for (session, id) in archive.pending_mail(true, None)? {
             if let Ok(session) = SessionId::parse(&session)
@@ -1780,8 +1784,8 @@ fn finish_pending(
         let reason = state.map_or(NotSentReason::SessionMissing, |state| {
             NotSentReason::SessionNotLive { state }
         });
-        // Clear before the transaction, then re-arm any admissions outside
-        // this settled snapshot, including one just before the clear.
+        // Clear before the transaction, then re-arm any message queued outside
+        // this snapshot, including one just before the clear.
         crate::mailbox::lower(d.acts.mail(), &session).map_err(Failure::io)?;
         let closed = consume(
             d,
@@ -1813,7 +1817,7 @@ pub(crate) enum Observation {
         session: SessionId,
         ids: Vec<String>,
         channel: Channel,
-        anchor: Anchor,
+        anchor: TranscriptOffset,
     },
     Check {
         now: i64,
@@ -1822,7 +1826,13 @@ pub(crate) enum Observation {
     },
 }
 
-fn register(d: &Daemon, session: &SessionId, channel: Channel, anchor: Anchor, ids: Vec<String>) {
+fn register(
+    d: &Daemon,
+    session: &SessionId,
+    channel: Channel,
+    anchor: TranscriptOffset,
+    ids: Vec<String>,
+) {
     // Only a hint. Restart loads the actual obligations from authored rows.
     let dir = crate::mailbox::observing(d.acts.mail());
     if let Err(error) = crate::mailbox::raise(&dir, session) {
@@ -1851,7 +1861,7 @@ fn observe(d: &Daemon, now: i64, scope: Scope) -> Option<mpsc::Receiver<Vec<(Ses
 }
 
 /// The existing acts worker owns all cursors. No client reads a tail or
-/// removes a watch. Restart and lost replies replay only committed anchors.
+/// removes a watch. Restart and lost replies replay only committed transcript offsets.
 #[derive(Default)]
 struct Observer {
     watches: BTreeMap<SessionId, BTreeMap<String, Watch>>,
@@ -1872,17 +1882,17 @@ impl Observer {
                 {
                     let (Ok(session), Ok(anchor), Some(channel)) = (
                         SessionId::parse(&session),
-                        serde_json::from_str::<Anchor>(&detail),
+                        serde_json::from_str::<TranscriptOffset>(&detail),
                         Channel::from_name(&channel),
                     ) else {
                         d.acts
-                            .mailbox_failed("read transcript anchor", "invalid stored identity");
+                            .mailbox_failed("read transcript offset", "invalid stored identity");
                         continue;
                     };
                     observer.add(d, session, vec![id], channel, anchor);
                 }
             }
-            Err(error) => d.acts.mailbox_failed("read transcript anchors", error),
+            Err(error) => d.acts.mailbox_failed("read transcript offsets", error),
         }
         observer
     }
@@ -1893,7 +1903,7 @@ impl Observer {
         session: SessionId,
         ids: Vec<String>,
         channel: Channel,
-        anchor: Anchor,
+        anchor: TranscriptOffset,
     ) {
         let dir = crate::mailbox::observing(d.acts.mail());
         if let Err(error) = crate::mailbox::raise(&dir, &session) {
@@ -2110,7 +2120,7 @@ pub(crate) fn answer(
              or answer ahead with --standing for the same tool and input next time",
         ));
     }
-    let admitted = author(
+    let written = author(
         d,
         invocation,
         request_id.to_owned(),
@@ -2136,8 +2146,8 @@ pub(crate) fn answer(
         }),
     )?;
     let accepted = act_record(d, request_id)?;
-    if admitted.repeat || accepted.deciding_event().is_some() {
-        return answer_reply(&accepted, waiting_now(d, &accepted), admitted.repeat);
+    if written.repeat || accepted.deciding_event().is_some() {
+        return answer_reply(&accepted, waiting_now(d, &accepted), written.repeat);
     }
     let waiting = if chosen == Channel::Protocol {
         let result = match &shown {
@@ -2178,10 +2188,10 @@ pub(crate) fn answer(
 
 const STANDING_NOTE: &str = "applies when the session next asks for the same tool and input";
 
-fn already_answered<T>(reference: &str, winner: &str) -> Answer<T> {
+fn already_answered<T>(reference: &str, answer: &str) -> Answer<T> {
     error(
         polylogue_model::Code::Conflict,
-        format!("already_answered: {reference} was answered by delivery:{winner}"),
+        format!("already_answered: {reference} was answered by delivery:{answer}"),
     )
 }
 

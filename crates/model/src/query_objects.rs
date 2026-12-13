@@ -121,7 +121,7 @@ impl PartialEq for RerunBinding {
     }
 }
 
-/// Complete accepted inputs retained before an execution exposes continuation calls.
+/// Complete accepted inputs, kept before an execution exposes continuation calls.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionBinding {

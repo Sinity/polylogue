@@ -7,7 +7,7 @@
 //! walk stands is kept in memory only: a daemon start walks again, reading
 //! which texts already have vectors and sending nothing for them.
 
-use super::rest::{Rest, Woken};
+use super::idle_wait::{IdleWait, Woken};
 use super::service::Daemon;
 use crate::embeddings::fill::{Chunks, Found, PAGE_MESSAGES, Pending, Sender, Sent, pending};
 use crate::embeddings::spending::Account;
@@ -409,7 +409,7 @@ impl Stage {
 pub(crate) fn run(daemon: &Daemon) {
     let stop = daemon.archive.stop();
     // New text arrives with content commits; a setting is an authored one.
-    let rest = Rest::new(
+    let rest = IdleWait::new(
         daemon,
         polylogue_store::completion::CommittedParts {
             query_records: false,

@@ -480,7 +480,7 @@ fn sidecar_receipts_in_either_order_share_bytes_but_not_interpretations() {
                 let mut admitted = engine
                     .writer
                     .archive()
-                    .admit_group(vec![PreparedBatch::new(batch, vec![staged])])
+                    .commit_group(vec![PreparedBatch::new(batch, vec![staged])])
                     .unwrap();
                 let stored = admitted.outcome.pop().unwrap().unwrap();
                 assert_eq!(stored.input, input);

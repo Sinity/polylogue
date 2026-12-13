@@ -727,8 +727,8 @@ impl AcceptedLine<'_> {
         self,
         reader: &polylogue_store::Reader<'_>,
         step: &Call<'_>,
-    ) -> Result<Option<polylogue_store::StepReceipt>, Failure> {
-        Ok(reader.line_step_receipt(
+    ) -> Result<Option<polylogue_store::StepResult>, Failure> {
+        Ok(reader.line_step_result(
             &self.association(step)?,
             &step.invocation.machine,
             &step.invocation.authorship,
