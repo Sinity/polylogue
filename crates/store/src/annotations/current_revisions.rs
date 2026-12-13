@@ -1,9 +1,9 @@
 //! Derived standing for both authored namespaces. The writer publishes
 //! changes with their immutable facts. Reads seek by kind and ID or family.
-use super::{Entity, StoredLinks, currency_error, native};
+use super::{Entity, StoredLinks, native, revisions_error};
 use crate::row::Columns as _;
 use crate::{Reader, Result};
-use authored::Currency;
+use authored::CurrentRevisions;
 use polylogue_model::{Reference, RevisionReference, Timestamp};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeSet;
@@ -46,7 +46,7 @@ impl Standing {
             (false, false) => Ok(Self::Superseded),
             (false, true) => Ok(Self::Withdrawn),
             (true, true) => Err(crate::StoreError::internal(
-                "the currency rule called a withdrawn revision current",
+                "the current-revisions rule called a withdrawn revision current",
             )),
         }
     }
@@ -73,10 +73,10 @@ fn standings(
     mut visit: impl FnMut(Entity, &str, &str, Standing) -> Result<()>,
 ) -> Result<()> {
     let mut links = StoredLinks::new(conn)?;
-    let mut graph = Currency::new(&mut links);
+    let mut graph = CurrentRevisions::new(&mut links);
     for key in roots {
         let (entity, root) = Entity::split(&key);
-        for state in graph.root_state(&key).map_err(currency_error)?.revisions {
+        for state in graph.root_state(&key).map_err(revisions_error)?.revisions {
             visit(
                 entity,
                 root,
@@ -207,12 +207,12 @@ pub(crate) fn prepare_history(conn: &Connection, cutoff: i64) -> Result<()> {
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut links = StoredLinks::before(conn, until)?;
-    let mut graph = Currency::new(&mut links);
+    let mut graph = CurrentRevisions::new(&mut links);
     let mut rows = Vec::new();
     for root in roots {
         for revision in graph
             .root_state(&Entity::Annotation.key(&root))
-            .map_err(currency_error)?
+            .map_err(revisions_error)?
             .revisions
         {
             rows.push((revision.revision, revision.current));

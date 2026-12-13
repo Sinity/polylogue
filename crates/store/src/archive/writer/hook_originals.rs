@@ -1,6 +1,6 @@
 //! Readmit the immutable originals of the historical hook compaction.
 //! Local commit numbers drive catch-up. The predecessor's observation IDs
-//! retain its commit and ordinal, including the position of acquisition.
+//! retain its commit and ordinal, including the position of capture.
 
 use super::*;
 use crate::ConnExt as _;
@@ -171,8 +171,8 @@ impl WriterThread {
         }
         let blobs = self.shared.location.blobs()?;
         let tx = self.begin()?;
-        let acquisition = self.bump(&tx)?;
-        let mut published = acquisition;
+        let captured_at = self.bump(&tx)?;
+        let mut published = captured_at;
         let mut outcome = HookCompactionResult::default();
         let mut selected = BTreeSet::new();
         for carrier in carriers {
@@ -180,7 +180,7 @@ impl WriterThread {
             if !selected.insert(carrier.input) {
                 return Err(StoreError::Conflict(carrier.input.to_string()));
             }
-            if carrier.insert(&tx, &blobs, &self.stop, acquisition)? {
+            if carrier.insert(&tx, &blobs, &self.stop, captured_at)? {
                 outcome.carriers_selected += 1;
             }
         }
@@ -206,10 +206,10 @@ impl WriterThread {
                 return Err(StoreError::Conflict(input));
             }
             if !original.verify(&tx, &blobs, &self.stop)? {
-                if published == acquisition && original.has_later_sightings() {
+                if published == captured_at && original.has_later_sightings() {
                     published = self.bump(&tx)?;
                 }
-                original.insert(&tx, acquisition, published, &input)?;
+                original.insert(&tx, captured_at, published, &input)?;
                 outcome.originals_restored += 1;
             }
             outcome.originals_selected += tx
@@ -217,7 +217,7 @@ impl WriterThread {
                     "INSERT INTO inputs.hook_original_admission VALUES (?1, ?2)
                  ON CONFLICT (input) DO NOTHING",
                 )?
-                .execute(params![input, acquisition])?;
+                .execute(params![input, captured_at])?;
         }
         if seen != original_count {
             return Err(StoreError::Invalid(

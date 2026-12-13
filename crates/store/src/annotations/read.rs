@@ -106,7 +106,7 @@ impl Reader<'_> {
         let mut links = at
             .map(|at| StoredLinks::at_annotation(conn, at))
             .transpose()?;
-        let mut graph = links.as_mut().map(Currency::new);
+        let mut graph = links.as_mut().map(CurrentRevisions::new);
         let mut rows = statement.query(params![
             reference.to_string(),
             message_prefix,
@@ -131,7 +131,7 @@ impl Reader<'_> {
                             &Entity::Annotation
                                 .revision(&revision.root, revision.revision.as_ref().unwrap()),
                         )
-                        .map_err(currency_error)?
+                        .map_err(revisions_error)?
                 {
                     continue;
                 }
@@ -231,7 +231,7 @@ impl Reader<'_> {
         let mut links = at
             .map(|at| StoredLinks::at_annotation(conn, at))
             .transpose()?;
-        let mut graph = links.as_mut().map(Currency::new);
+        let mut graph = links.as_mut().map(CurrentRevisions::new);
         while let Some(row) = rows.next()? {
             self.check()?;
             let root = row.get::<_, String>(0)?;
@@ -240,7 +240,7 @@ impl Reader<'_> {
             let current = if let Some(graph) = &mut graph {
                 graph
                     .current(&Entity::Annotation.revision(&revision.root, &id))
-                    .map_err(currency_error)?
+                    .map_err(revisions_error)?
             } else {
                 self.annotation_revision_state(&revision)?
                     .is_some_and(|state| state.is_current())

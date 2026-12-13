@@ -103,7 +103,7 @@ fn gemini_cli_jsonl_import_reads_the_same_native_recording() {
         concat!(
             r#"{"sessionId":"restored","projectHash":"sample"}"#,
             "\n",
-            r#"{"id":"u1","type":"user","content":"from custody"}"#,
+            r#"{"id":"u1","type":"user","content":"from storage"}"#,
             "\n",
             r#"{"$set":{"summary":"Recovered session"}}"#,
         ),
@@ -113,7 +113,7 @@ fn gemini_cli_jsonl_import_reads_the_same_native_recording() {
     let report = e.import(&[path]).unwrap();
     assert!(report.refused.is_empty(), "{report:?}");
     assert!(report.work.errors.is_empty(), "{report:?}");
-    assert_eq!(texts(&w, "gemini-cli:restored"), ["from custody"]);
+    assert_eq!(texts(&w, "gemini-cli:restored"), ["from storage"]);
 }
 
 #[test]

@@ -11,7 +11,7 @@ use shared_signals::{
     Trigger,
 };
 
-/// One delivery of the synthetic rule `rule` for `occurrence`, handed off at
+/// One delivery of the synthetic rule `rule` for `occurrence`, routed at
 /// `at`. An interrupting delivery is shown on the desktop; any other is a value
 /// delivery run through its configured target.
 pub fn pending_delivery(

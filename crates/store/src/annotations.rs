@@ -6,7 +6,9 @@
 use crate::row::{Rows as _, row};
 use crate::row::{decode_hash, decode_id, decode_name, decode_time};
 use crate::{Result, StoreError};
-use authored::{Currency, CurrencyError, Holders, Links, Revision, Target, UniqueSlot};
+use authored::{
+    CurrentRevisions, CurrentRevisionsError, Holders, Links, Revision, Target, UniqueSlot,
+};
 use polylogue_model::{
     Author, BlobHash, Reference, RevisionReference, Timestamp,
     annotation::{Annotation, AnnotationFact, AnnotationKind, AnnotationLink, LinkRole, Quote},
@@ -276,7 +278,7 @@ impl Entity {
         match key.split_once(':') {
             Some(("annotation", raw)) => (Self::Annotation, raw),
             Some(("alternate", raw)) => (Self::Alternate, raw),
-            _ => unreachable!("only graph keys constructed by Entity enter Currency"),
+            _ => unreachable!("only graph keys constructed by Entity enter CurrentRevisions"),
         }
     }
     fn revision(self, root: &str, id: &str) -> Revision {
@@ -753,10 +755,10 @@ impl Holders for StoredLinks<'_> {
     }
 }
 
-pub(crate) fn currency_error(error: CurrencyError<StoreError>) -> StoreError {
+pub(crate) fn revisions_error(error: CurrentRevisionsError<StoreError>) -> StoreError {
     match error {
-        CurrencyError::Source(error) => error,
-        CurrencyError::Cycle(revision) => polylogue_model::Reason::WithdrawalCycle {
+        CurrentRevisionsError::Source(error) => error,
+        CurrentRevisionsError::Cycle(revision) => polylogue_model::Reason::WithdrawalCycle {
             revision: reference(&revision).to_string(),
         }
         .into(),

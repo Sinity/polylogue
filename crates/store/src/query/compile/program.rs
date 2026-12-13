@@ -893,8 +893,8 @@ impl<'a> Compiler<'a> {
         let fused = format!("f{}", self.ctes.len() + 1);
         self.ctes.push(format!(
             "{fused} AS MATERIALIZED (SELECT k, CASE WHEN count(n) OVER () = 0 THEN t ELSE \
-             -(1.0 / ({RANK_FUSION_OFFSET} + row_number() OVER (ORDER BY t IS NULL, t, k))) \
-             - CASE WHEN n IS NULL THEN 0.0 ELSE 1.0 / ({RANK_FUSION_OFFSET} + row_number() OVER (ORDER BY n IS NULL, n, k)) END END AS r \
+             -(1.0 / ({FUSION_K} + row_number() OVER (ORDER BY t IS NULL, t, k))) \
+             - CASE WHEN n IS NULL THEN 0.0 ELSE 1.0 / ({FUSION_K} + row_number() OVER (ORDER BY n IS NULL, n, k)) END END AS r \
              FROM {rows})"
         ));
         // The fused rows are the rows the conditions keep: the join

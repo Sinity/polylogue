@@ -143,7 +143,7 @@ fn initial(
         },
         InterruptBudget {
             per_hour: attention.budget,
-            handoffs: vec![],
+            charged: vec![],
         },
     );
     Ok(Checkpoint {

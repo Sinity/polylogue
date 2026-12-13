@@ -276,12 +276,14 @@ fn history(conn: &Connection, key: &str, until: Timestamp) -> Result<Vec<(Timest
     for boundary in boundaries {
         let (mut selected, conflicts) =
             candidates(conn, key, None, families.iter().cloned(), |root| {
-                Ok(Currency::new(&mut StoredLinks::as_of(conn, boundary)?)
-                    .heads(&Entity::Annotation.key(&root))
-                    .map_err(currency_error)?
-                    .iter()
-                    .map(reference)
-                    .collect())
+                Ok(
+                    CurrentRevisions::new(&mut StoredLinks::as_of(conn, boundary)?)
+                        .heads(&Entity::Annotation.key(&root))
+                        .map_err(revisions_error)?
+                        .iter()
+                        .map(reference)
+                        .collect(),
+                )
             })?;
         // A conflicting interval is unknown, not a failure of the whole
         // history; the revision that resolves it ends the interval.
