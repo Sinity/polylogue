@@ -191,6 +191,22 @@ impl<'a> Compiler<'a> {
         let combine_bounds = time_bounds.is_some()
             && conjuncts.iter().any(|x| bound(x, "since").is_some())
             && conjuncts.iter().any(|x| bound(x, "until").is_some());
+        // `since:` and `until:` together ask for overlap with one window,
+        // whichever stored times they test (a session's last activity and
+        // its start). An empty window overlaps nothing.
+        let latest_since = conjuncts
+            .iter()
+            .filter_map(|x| bound(x, "since"))
+            .map(|at| self.resolved(&at).start())
+            .max();
+        let earliest_until = conjuncts
+            .iter()
+            .filter_map(|x| bound(x, "until"))
+            .map(|at| self.resolved(&at).until_bound())
+            .min();
+        let empty_window = latest_since
+            .zip(earliest_until)
+            .is_some_and(|(since, until)| time::ceil_ms(since) >= time::ceil_ms(until));
         let mut since = None;
         let mut until = None;
         let mut parts = vec![];
@@ -220,6 +236,9 @@ impl<'a> Compiler<'a> {
             } else {
                 parts.push(self.lower(x, scope, cx)?);
             }
+        }
+        if empty_window {
+            parts.push("0".into());
         }
         if let Some(stored) = time_bounds.filter(|_| combine_bounds) {
             parts.push(self.time_test(
@@ -279,12 +298,20 @@ impl<'a> Compiler<'a> {
             Search::Hits { rows, .. } => rows,
             Search::Substring(column) => {
                 let mut parts = vec![];
-                for (w, _, _) in words {
-                    let p = self.text_param(w);
-                    parts.push(format!(
-                        "instr(pl_key({}), pl_key({p})) > 0",
-                        a.expand(column)
-                    ));
+                // A bare word is a fragment of the text; a quoted phrase
+                // and a `word*` prefix keep their word boundaries, as the
+                // full-text index would read them.
+                for (w, quoted, _) in words {
+                    let column = a.expand(column);
+                    let prefix = !quoted && w.ends_with('*');
+                    parts.push(if *quoted || prefix {
+                        let p =
+                            self.text_param(w.strip_suffix('*').filter(|_| prefix).unwrap_or(w));
+                        format!("pl_words({column}, {p}, {})", i32::from(prefix))
+                    } else {
+                        let p = self.text_param(w);
+                        format!("instr(pl_key({column}), pl_key({p})) > 0")
+                    });
                 }
                 return Ok(format!("({})", parts.join(" AND ")));
             }
@@ -712,10 +739,13 @@ impl<'a> Compiler<'a> {
     }
 
     /// A time predicate over the time's columns, in three-valued logic: a
-    /// row whose time or period end is unknown meets no bound and fails
-    /// none. At the top of a query only the rows it holds for matter, so
-    /// it is the condition that holds, led by a range of starts an index
-    /// seeks; inside NOT or OR it is true, false or NULL.
+    /// row whose time is unknown meets no bound and fails none, exactly the
+    /// rows `F:unknown` names. A known time whose period has no known end
+    /// (a calendar grain) is decided by its start where the start alone
+    /// decides, and is otherwise unknown. At the top of a query only the
+    /// rows it holds for matter, so it is the condition that holds, led by
+    /// a range of starts an index seeks; inside NOT or OR it is true, false
+    /// or NULL.
     pub(super) fn time_test(
         &mut self,
         stored: &fields::StoredTime,
@@ -741,45 +771,57 @@ impl<'a> Compiler<'a> {
                 until: Some(until),
             } if since >= until => (String::new(), "0".into(), "1".into()),
             P::Overlap { since, until } => {
+                // The period overlaps the window when its last instant is
+                // not before the window and its start is before the window's
+                // end; either side alone can show that it does not.
                 let mut range = String::new();
-                let mut holds = vec![format!("{last} IS NOT NULL")];
+                let mut holds = vec![];
+                let mut fails = vec![];
                 if let Some(since) = since {
                     range.push_str(&widened(ceil_ms(since)));
                     holds.push(format!("{last} >= {}", ceil_ms(since)));
+                    fails.push(format!("{last} < {}", ceil_ms(since)));
                 }
                 if let Some(until) = until {
                     holds.push(format!("{at} < {}", ceil_ms(until)));
+                    fails.push(format!("{at} >= {}", ceil_ms(until)));
                 }
-                let holds = holds.join(" AND ");
-                let fails = format!("NOT ({holds})");
-                (range, holds, fails)
+                if holds.is_empty() {
+                    (range, "1".into(), "0".into())
+                } else {
+                    (
+                        range,
+                        holds.join(" AND "),
+                        format!("({})", fails.join(" OR ")),
+                    )
+                }
             }
             P::Compare { condition, invert } => {
                 let (range, holds, fails) = match condition {
                     C::Before { at: k } => (
                         format!("{at} < {} AND ", ceil_ms(k)),
                         format!("{last} < {}", ceil_ms(k)),
-                        format!("{at} >= {k} AND {last} >= {k}", k = ceil_ms(k)),
+                        format!("{at} >= {}", ceil_ms(k)),
                     ),
                     C::AtOrBefore { at: k } => (
                         format!("{at} <= {} AND ", floor_ms(k)),
                         format!("{last} <= {}", floor_ms(k)),
-                        format!("{at} > {k} AND {last} > {k}", k = floor_ms(k)),
+                        format!("{at} > {}", floor_ms(k)),
                     ),
                     C::After { at: k } => (
                         String::new(),
-                        format!("{at} > {k} AND {last} > {k}", k = floor_ms(k)),
+                        format!("{at} > {}", floor_ms(k)),
                         format!("{last} <= {}", floor_ms(k)),
                     ),
                     C::AtOrAfter { at: k } => (
                         String::new(),
-                        format!("{at} >= {k} AND {last} >= {k}", k = ceil_ms(k)),
+                        format!("{at} >= {}", ceil_ms(k)),
                         format!("{last} < {}", ceil_ms(k)),
                     ),
                     C::Within { range: r } => {
                         let (start, end) = (ceil_ms(r.start), ceil_ms(r.end));
                         if start >= end {
-                            (String::new(), "0".into(), format!("{last} IS NOT NULL"))
+                            (String::new(), "0".into(), "1".into())
                         } else {
                             (
                                 format!("{at} < {end} AND "),
@@ -814,7 +856,7 @@ impl<'a> Compiler<'a> {
             format!("({range}{holds})")
         } else {
             format!(
-                "(CASE WHEN {last} IS NULL THEN NULL WHEN {holds} THEN 1 WHEN {fails} THEN 0 END)"
+                "(CASE WHEN {at} IS NULL THEN NULL WHEN {holds} THEN 1 WHEN {fails} THEN 0 END)"
             )
         }
     }
