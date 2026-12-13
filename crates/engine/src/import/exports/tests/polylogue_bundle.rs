@@ -170,6 +170,21 @@ fn open_restores_stored_authored_state_after_real_interruption() {
         fs::write(&path, authored_bundle()).unwrap();
         interrupt_authored_import(&w, point);
         fs::remove_file(&path).unwrap();
+        // Index preparation may interpret the stored bundle, but only the
+        // serving owner may finish its interrupted authored import.
+        {
+            let (copy, _lock) = engine(&w, 64);
+            let summary = copy.prepare_index().unwrap();
+            assert!(summary.work.errors.is_empty(), "{summary:?}");
+            assert_eq!(
+                w.count("SELECT count(*) AS n FROM authored.request"),
+                if point == "import.before_authored_restore" {
+                    0
+                } else {
+                    1
+                }
+            );
+        }
         let (mut engine, _lock) = engine(&w, 64);
         let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{pass:?}");

@@ -1488,6 +1488,38 @@ fn queued_for_resume(d: &test_daemon::TestDaemon, id: &str) {
 }
 
 #[test]
+fn preparing_an_index_leaves_the_queued_resume_for_the_serving_daemon() {
+    use crate::daemon::server::{DaemonRun, serve};
+    let mut d = test_daemon::start_with_clock("pending", at("2026-03-01T10:05:00Z"));
+    queued_for_resume(&d, "queued");
+    assert!(claim_ids(&d).is_empty());
+    let root = d.daemon.archive.root.clone();
+    let startup = crate::config::Startup::for_test(d.config.clone(), &root);
+    let paths = polylogue_store::paths::HomePaths::of(&root);
+    let position = || {
+        let pool = polylogue_store::ReadPool::observe(&paths).unwrap();
+        let position = pool.reader().unwrap().read_position().unwrap();
+        (position.inputs, position.authored)
+    };
+    d.restart_after_stop(|| {
+        let before = position();
+        let run = serve(
+            &startup,
+            DaemonRun {
+                prepared_index: None,
+                captures: false,
+                lifetime: polylogue_engine::Lifetime::UntilIdle,
+            },
+        );
+        let summary = run.result.unwrap().unwrap();
+        assert_eq!(run.exit, 0, "{summary:?}");
+        assert_eq!(position(), before);
+    });
+    assert_eq!(claim_ids(&d), ["queued"]);
+    assert!(claim_ids(&d).is_empty());
+}
+
+#[test]
 fn a_restart_transfers_only_proven_unstarted_resumes() {
     let mut d = test_daemon::start_with_clock("launch fence", at("2026-03-01T10:05:00Z"));
     prepared_on(&d, "unproven", "unproven", Channel::Resume);
