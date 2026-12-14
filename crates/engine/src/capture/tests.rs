@@ -452,126 +452,147 @@ fn a_capture_that_panicked_waits_for_its_file_to_change() {
     assert!(engine.capture.retries.next().is_none());
 }
 
-/// The bytes the archive's newest chain of `path`'s input holds.
-fn stored_bytes(
-    home: &polylogue_testkit::ClaudeHome,
-    engine: &crate::Engine,
-    path: &Path,
-) -> Vec<u8> {
-    let input = engine.capture.locations[path].input_id.clone();
-    let head = home
-        .read(|r| r.latest_stored_chain(&input))
-        .expect("a stored chain");
-    home.read(|r| r.stored_range(&input, head.chain, 0, head.stored, &engine.blobs))
+/// A session of about `bytes` bytes, written whole.
+fn large_session(home: &polylogue_testkit::ClaudeHome, name: &str, bytes: usize) {
+    let text = "x".repeat(4000);
+    let mut body = String::with_capacity(bytes + 8192);
+    let mut n = 0;
+    while body.len() < bytes {
+        body.push_str(&polylogue_testkit::claude_user(
+            &format!("u{n}"),
+            "big",
+            &text,
+        ));
+        n += 1;
+    }
+    std::fs::create_dir_all(home.file(name).parent().unwrap()).unwrap();
+    std::fs::write(home.file(name), body).unwrap();
 }
 
-/// Overwrites one byte inside the file's first line, keeping its inode.
-fn mutate_in_place(path: &Path) {
-    use std::io::{Seek as _, Write as _};
-    let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
-    file.seek(std::io::SeekFrom::Start(40)).unwrap();
-    file.write_all(b"#").unwrap();
+/// Appends to a large and a small session, then drives the loop until the
+/// small one's append is stored: how long that took, and whether the
+/// large one's comparison was still going on then.
+fn small_append_beside_a_large_one(bytes: usize) -> (Duration, bool, Duration) {
+    let home = polylogue_testkit::ClaudeHome::new();
+    large_session(&home, "big.jsonl", bytes);
+    home.append(
+        "small.jsonl",
+        &polylogue_testkit::claude_user("s0", "small", "first"),
+    );
+    let (mut engine, _lock) = engine_of(&home);
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
+    let (big, small) = (home.file("big.jsonl"), home.file("small.jsonl"));
+    home.append(
+        "big.jsonl",
+        &polylogue_testkit::claude_user("b1", "big", "appended"),
+    );
+    home.append(
+        "small.jsonl",
+        &polylogue_testkit::claude_user("s1", "small", "appended"),
+    );
+    let small_size = std::fs::metadata(&small).unwrap().len();
+    let big_size = std::fs::metadata(&big).unwrap().len();
+    let mut report = Report::default();
+    let started = Instant::now();
+    engine.capture.walk();
+    engine
+        .drive(&mut report, None, |engine| {
+            engine.capture.locations[&small].stored >= small_size
+        })
+        .unwrap();
+    let small_at = started.elapsed();
+    let big_input = engine.capture.locations[&big].input_id.clone();
+    let big_running = engine.capture.locations[&big].stored < big_size;
+    engine
+        .drive(&mut report, None, |engine| {
+            engine.capture.locations[&big].stored >= big_size
+                && !engine.capture.in_flight.contains_key(&big_input)
+        })
+        .unwrap();
+    assert!(report.errors.is_empty(), "{report:?}");
+    (small_at, big_running, started.elapsed())
 }
 
-fn long_session(home: &polylogue_testkit::ClaudeHome, name: &str) {
-    for n in 0..40 {
-        home.append(
-            name,
-            &polylogue_testkit::claude_user(&format!("u{n}"), "long", &"kept ".repeat(40)),
+/// The latency of a small file's append while a 100 MB transcript's
+/// prefix is compared.
+#[test]
+#[ignore]
+fn measure_small_append_beside_a_large_comparison() {
+    for _ in 0..3 {
+        let (small, big_running, all) = small_append_beside_a_large_one(100 << 20);
+        eprintln!(
+            "MEASURE small append stored after {:.3}s (large still comparing: {big_running}); both after {:.3}s",
+            small.as_secs_f64(),
+            all.as_secs_f64()
         );
     }
 }
 
-/// Growth of a file compared whole in this run is compared at its tail. A
-/// change inside the prefix that the tail does not cover is found by the
-/// quiet-time sweep, which stores the file again whole.
+/// A long stored prefix is compared by a worker, not in the loop's slice,
+/// and the append is stored once the whole prefix matched.
 #[test]
-fn the_sweep_finds_a_prefix_changed_behind_a_tail_comparison() {
+fn a_long_prefix_is_compared_by_a_worker() {
     let home = polylogue_testkit::ClaudeHome::new();
-    let path = home.file("grows.jsonl");
-    long_session(&home, "grows.jsonl");
+    large_session(
+        &home,
+        "big.jsonl",
+        (LOOP_COMPARE_BYTES + (1 << 20)) as usize,
+    );
+    let path = home.file("big.jsonl");
     let (mut engine, _lock) = engine_of(&home);
     assert!(engine.run_until_idle().unwrap().errors.is_empty());
-    let verified = engine.capture.locations[&path].verified.unwrap();
-    assert!(!verified.tail_only, "stored whole in this run");
-
     home.append(
-        "grows.jsonl",
-        &polylogue_testkit::claude_user("a1", "long", "appended"),
+        "big.jsonl",
+        &polylogue_testkit::claude_user("b1", "big", "appended"),
+    );
+    let found = FoundFile {
+        path: path.clone(),
+        origin: polylogue_sources::origin::by_name("claude-code").unwrap(),
+    };
+    let facts = FileFacts::of(&std::fs::metadata(&path).unwrap());
+    let mut report = Report::default();
+    let queued = engine
+        .capture
+        .compare_file(&found, facts, false, &mut report)
+        .unwrap();
+    assert!(matches!(queued, Some(Queued::Compare(_))));
+    assert_eq!(
+        report.file_capture.prefix_bytes, 0,
+        "nothing compared in the loop"
     );
     let report = engine.run_until_idle().unwrap();
     assert!(report.errors.is_empty(), "{report:?}");
-    assert!(engine.capture.locations[&path].verified.unwrap().tail_only);
-    assert!(
-        report.file_capture.prefix_bytes <= APPEND_TAIL_BYTES,
-        "the append compared {} prefix bytes",
-        report.file_capture.prefix_bytes
-    );
-    assert_eq!(
-        stored_bytes(&home, &engine, &path),
-        std::fs::read(&path).unwrap()
-    );
-
-    mutate_in_place(&path);
-    home.append(
-        "grows.jsonl",
-        &polylogue_testkit::claude_user("a2", "long", "appended again"),
-    );
-    assert!(engine.run_until_idle().unwrap().errors.is_empty());
-    // The sweep is due: the next quiet step compares the whole file.
-    engine.capture.swept_at = None;
-    let report = engine.run_until_idle().unwrap();
-    assert!(report.errors.is_empty(), "{report:?}");
-    assert_eq!(
-        stored_bytes(&home, &engine, &path),
-        std::fs::read(&path).unwrap()
-    );
-    let verified = engine.capture.locations[&path].verified.unwrap();
-    assert!(!verified.tail_only, "stored whole again");
+    assert!(report.file_capture.prefix_bytes > LOOP_COMPARE_BYTES);
+    assert_eq!(engine.capture.locations[&path].stored, facts.size);
 }
 
-/// A file replaced by another inode is compared whole at once, even when
-/// it only grew.
+/// A same-size change inside a long prefix, coalesced with an append, is
+/// found by the worker's whole comparison and stored as a rewrite.
 #[test]
-fn a_replaced_file_is_compared_whole_at_once() {
+fn a_long_prefix_changed_with_an_append_is_stored_as_a_rewrite() {
+    use std::io::{Seek as _, Write as _};
     let home = polylogue_testkit::ClaudeHome::new();
-    let path = home.file("replaced.jsonl");
-    long_session(&home, "replaced.jsonl");
+    large_session(
+        &home,
+        "big.jsonl",
+        (LOOP_COMPARE_BYTES + (1 << 20)) as usize,
+    );
+    let path = home.file("big.jsonl");
     let (mut engine, _lock) = engine_of(&home);
     assert!(engine.run_until_idle().unwrap().errors.is_empty());
-
-    let mut bytes = std::fs::read(&path).unwrap();
-    bytes[40] = b'#';
-    bytes.extend(polylogue_testkit::claude_user("a1", "long", "appended").as_bytes());
-    let replacement = path.with_extension("tmp");
-    std::fs::write(&replacement, &bytes).unwrap();
-    std::fs::rename(&replacement, &path).unwrap();
-    let report = engine.run_until_idle().unwrap();
-    assert!(report.errors.is_empty(), "{report:?}");
-    assert_eq!(stored_bytes(&home, &engine, &path), bytes);
-}
-
-/// The first growth seen after a restart compares the whole prefix, and a
-/// change inside it is stored as a rewrite.
-#[test]
-fn growth_first_seen_after_a_restart_is_compared_whole() {
-    let home = polylogue_testkit::ClaudeHome::new();
-    let path = home.file("restarted.jsonl");
-    long_session(&home, "restarted.jsonl");
+    let chain = engine.capture.locations[&path].chain;
     {
-        let (mut engine, _lock) = engine_of(&home);
-        assert!(engine.run_until_idle().unwrap().errors.is_empty());
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(std::io::SeekFrom::Start(1 << 20)).unwrap();
+        file.write_all(b"y").unwrap();
     }
-    mutate_in_place(&path);
     home.append(
-        "restarted.jsonl",
-        &polylogue_testkit::claude_user("a1", "long", "appended"),
+        "big.jsonl",
+        &polylogue_testkit::claude_user("b1", "big", "appended"),
     );
-    let (mut engine, _lock) = engine_of(&home);
     let report = engine.run_until_idle().unwrap();
     assert!(report.errors.is_empty(), "{report:?}");
-    assert_eq!(
-        stored_bytes(&home, &engine, &path),
-        std::fs::read(&path).unwrap()
-    );
+    let known = &engine.capture.locations[&path];
+    assert_ne!(known.chain, chain, "a rewrite starts a new chain");
+    assert_eq!(known.stored, std::fs::metadata(&path).unwrap().len());
 }

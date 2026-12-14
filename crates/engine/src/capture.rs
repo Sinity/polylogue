@@ -36,26 +36,10 @@ pub(crate) const WALK_EVERY: Duration = Duration::from_secs(5 * 60);
 /// Found files are compared with the archive in slices of about this long,
 /// so the loop answers between them.
 const COMPARE_FOR: Duration = Duration::from_millis(50);
-/// While capture is quiet, one file whose growth was compared only at its
-/// tail is compared whole with its stored bytes at this interval.
-pub(crate) const SWEEP_EVERY: Duration = Duration::from_secs(30);
-/// The stored bytes, ending where the stored prefix ends, that growth of a
-/// file already compared whole in this run is compared with.
-pub(crate) const APPEND_TAIL_BYTES: u64 = 4096;
-
-/// A file this run of the daemon compared whole with its stored bytes, or
-/// stored itself: growth of that same file is compared only at the end of
-/// the stored prefix.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Verified {
-    pub(crate) device: u64,
-    pub(crate) inode: u64,
-    /// When the whole stored prefix was last compared or stored.
-    pub(crate) at: Instant,
-    /// Whether growth since then was compared only at its tail: the sweep
-    /// compares the whole file again.
-    pub(crate) tail_only: bool,
-}
+/// A stored prefix longer than this is compared with its file by a worker,
+/// so the capture loop goes on with other files meanwhile; a shorter one is
+/// compared in the loop's own slice.
+pub(crate) const LOOP_COMPARE_BYTES: u64 = 4 << 20;
 
 /// The archive's last facts about one watched location.
 pub(crate) struct Location {
@@ -69,9 +53,6 @@ pub(crate) struct Location {
     /// The facts a read failed at: the file is tried again only when its
     /// bytes change or the daemon restarts.
     pub(crate) unread: Option<FileFacts>,
-    /// Whether this run compared or stored the whole stored prefix of the
-    /// file now at the path; never carried across a restart.
-    pub(crate) verified: Option<Verified>,
 }
 
 impl Location {
@@ -83,36 +64,7 @@ impl Location {
             chain: None,
             stored: 0,
             unread: None,
-            verified: None,
         }
-    }
-
-    /// Records that the whole stored prefix now matches the file with
-    /// `facts`.
-    pub(crate) fn verified(&mut self, facts: FileFacts) {
-        self.verified = Some(Verified {
-            device: facts.device,
-            inode: facts.inode,
-            at: Instant::now(),
-            tail_only: false,
-        });
-    }
-
-    /// Whether growth to `now` can be compared at the tail alone: the same
-    /// file on the same device, compared whole or stored in this run, that
-    /// only grew from the facts last seen with times that did not go back.
-    fn grows_verified(&self, now: FileFacts) -> bool {
-        let (Some(verified), Some(last)) = (self.verified, self.facts) else {
-            return false;
-        };
-        verified.device == now.device
-            && verified.inode == now.inode
-            && last.device == now.device
-            && last.inode == now.inode
-            && now.size >= last.size
-            && now.size > self.stored
-            && now.mtime_ns >= last.mtime_ns
-            && now.ctime_ns >= last.ctime_ns
     }
 
     pub(crate) fn never_read(&self) -> bool {
@@ -124,6 +76,9 @@ impl Location {
 enum Queued {
     File(Box<FileCapture>),
     Rollout(Box<compressed::RolloutCapture>),
+    /// A whole stored prefix to compare with its file before what changed
+    /// is known ([`Comparison`]).
+    Compare(Box<Comparison>),
 }
 
 impl Queued {
@@ -131,6 +86,7 @@ impl Queued {
         match self {
             Self::File(file) => &file.input.id,
             Self::Rollout(rollout) => &rollout.input,
+            Self::Compare(comparison) => &comparison.input,
         }
     }
 
@@ -138,6 +94,7 @@ impl Queued {
         match self {
             Self::File(file) => &file.path,
             Self::Rollout(rollout) => &rollout.path,
+            Self::Compare(comparison) => &comparison.path,
         }
     }
 
@@ -145,7 +102,7 @@ impl Queued {
         CaptureKey {
             input: self.input().to_owned(),
             rollout_path: match self {
-                Self::File(_) => None,
+                Self::File(_) | Self::Compare(_) => None,
                 Self::Rollout(rollout) => Some(rollout.path.clone()),
             },
         }
@@ -155,7 +112,7 @@ impl Queued {
     fn kind(&self) -> Kind {
         match self {
             Self::File(file) if !file.holds_worker() => Kind::Other,
-            Self::File(_) | Self::Rollout(_) => Kind::Long,
+            Self::File(_) | Self::Rollout(_) | Self::Compare(_) => Kind::Long,
         }
     }
 
@@ -202,6 +159,148 @@ impl Queued {
                 }),
                 lost: Box::new(move |panic| cut(Some(panic))),
             },
+            Self::Compare(comparison) => Task {
+                kind,
+                rank,
+                long: true,
+                keeps: false,
+                doing: doing("comparing a source prefix", &comparison.path),
+                work: Box::new(CompareWork {
+                    comparison: Some(comparison),
+                    compared: None,
+                    captured,
+                    cut: Some(Box::new(cut.clone())),
+                }),
+                lost: Box::new(move |panic| cut(Some(panic))),
+            },
+        }
+    }
+}
+
+/// A changed file's comparison with the archive, made up to the point
+/// where the file's bytes are compared with its whole stored prefix:
+/// what that comparison then decides ([`Capture::compared`]).
+pub(crate) struct Comparison {
+    path: PathBuf,
+    input: String,
+    now: FileFacts,
+    change: Change,
+    grown: bool,
+    latest: Option<polylogue_store::read::ArchivedChain>,
+    progress: Option<polylogue_store::read::ArchivedChain>,
+    expected_head: Option<polylogue_store::read::RevisionPoint>,
+    observation: Observation,
+    context: crate::source_read::SourceReadContext,
+    /// The stored bytes of an owned spool's tail, compared at their place.
+    tail: Option<Vec<u8>>,
+    /// The whole stored prefix, compared byte for byte with the file.
+    prefix: Option<polylogue_store::blobs::StoredChain>,
+    blobs: Arc<polylogue_store::blobs::Blobs>,
+    staging: PathBuf,
+    /// The capture it decides commits at once.
+    at_once: bool,
+}
+
+impl Comparison {
+    /// Whether its prefix is long enough to be compared by a worker.
+    fn long(&self) -> bool {
+        self.tail.is_none()
+            && self
+                .prefix
+                .as_ref()
+                .is_some_and(|prefix| prefix.length > LOOP_COMPARE_BYTES)
+    }
+
+    /// Whether the file still holds the stored bytes, and the frozen view
+    /// of the file compared when it grew meanwhile.
+    fn run(
+        &mut self,
+        times: &mut crate::CaptureTimes,
+    ) -> std::io::Result<(bool, Option<read::FrozenFile>)> {
+        match (
+            self.progress.as_ref(),
+            self.tail.as_ref(),
+            self.prefix.take(),
+        ) {
+            (Some(progress), Some(tail), _) => read::stored_tail_intact(
+                &self.path,
+                self.now,
+                progress.stored,
+                tail,
+                &self.staging,
+                times,
+            ),
+            (_, _, Some(prefix)) => read::stored_prefix_intact(
+                &self.path,
+                self.now,
+                prefix,
+                &self.blobs,
+                &self.staging,
+                times,
+            ),
+            _ => Ok((false, None)),
+        }
+    }
+}
+
+/// What a comparison decided: how much of it the archive holds, and what
+/// [`Comparison::run`] found.
+pub(crate) enum Plan {
+    Decided(Option<FileCapture>),
+    Compare(Comparison),
+}
+
+/// A long comparison as the pool's work: one part.
+struct CompareWork {
+    comparison: Option<Box<Comparison>>,
+    compared: Option<Compared>,
+    captured: crossbeam_channel::Sender<Captured>,
+    cut: Option<Box<dyn FnOnce(Option<String>) + Send>>,
+}
+
+/// A comparison a worker ran.
+struct Compared {
+    comparison: Box<Comparison>,
+    outcome: std::io::Result<(bool, Option<read::FrozenFile>)>,
+    times: crate::CaptureTimes,
+}
+
+impl crate::pool::Work<crate::pool::Context> for CompareWork {
+    fn bytes(&self) -> u64 {
+        0
+    }
+
+    fn part(&mut self, _: &crate::pool::Context, _: &crate::pool::Hand<'_>) -> bool {
+        if let Some(mut comparison) = self.comparison.take() {
+            let mut times = crate::CaptureTimes::default();
+            let outcome = comparison.run(&mut times);
+            self.compared = Some(Compared {
+                comparison,
+                outcome,
+                times,
+            });
+        }
+        false
+    }
+
+    fn end(mut self: Box<Self>, cut: Option<crate::pool::Cut>) -> crate::pool::Reply {
+        let captured = self.captured.clone();
+        match self.compared.take() {
+            Some(compared) => Box::new(move || {
+                let _ = captured.send(Captured::Compared(Box::new(compared)));
+            }),
+            None => {
+                let tell = self.cut.take();
+                let panic = match cut {
+                    Some(crate::pool::Cut::Panicked(panic)) => Some(panic),
+                    _ => None,
+                };
+                Box::new(move || {
+                    if let Some(tell) = tell {
+                        tell(panic);
+                    }
+                })
+            }
         }
     }
 }
@@ -350,6 +449,7 @@ impl From<PathBuf> for About {
 /// What a worker's capture did.
 enum Captured {
     File(Box<CapturedFile>),
+    Compared(Box<Compared>),
     Rollout(Box<compressed::CapturedRollout>),
     /// The capture of `input` at `path` ended without storing: a stop
     /// came first, or it panicked, with the message.
@@ -405,8 +505,6 @@ pub(crate) struct Capture {
     pub(crate) collected_at: Option<Instant>,
     pub(crate) lookups: repo_lookup::Background,
     pub(crate) lookups_at: Option<Instant>,
-    /// When the last quiet-time comparison of a whole file was made.
-    swept_at: Option<Instant>,
 }
 
 impl Capture {
@@ -446,7 +544,6 @@ impl Capture {
             collected_at: None,
             lookups: Default::default(),
             lookups_at: None,
-            swept_at: None,
         }
     }
 
@@ -555,11 +652,7 @@ impl Capture {
         let databases = (!self.databases.is_empty())
             .then(|| self.capture_checked.map(|at| at + self.config.live_every))
             .flatten();
-        let sweep = (self.quiet() && self.sweep_next().is_some()).then(|| {
-            self.swept_at
-                .map_or_else(Instant::now, |at| at + SWEEP_EVERY)
-        });
-        [walk, again, retries, databases, sweep]
+        [walk, again, retries, databases]
             .into_iter()
             .flatten()
             .min()
@@ -599,9 +692,6 @@ impl Capture {
         self.collect(report);
         self.look(report, phases)?;
         self.compare(report, phases)?;
-        if self.quiet() && self.swept_at.is_none_or(|at| at.elapsed() >= SWEEP_EVERY) {
-            self.sweep(report)?;
-        }
         self.dispatch(pool)?;
         Ok(!self.found.is_empty() || self.walked.is_some())
     }
@@ -613,6 +703,7 @@ impl Capture {
             match captured {
                 Captured::File(file) => self.stored_file(*file, report),
                 Captured::Rollout(rollout) => self.stored_rollout(*rollout, report),
+                Captured::Compared(compared) => self.take_comparison(*compared, report),
                 Captured::Cut { input, path, panic } => {
                     self.ended(&input);
                     if let Some(panic) = panic {
@@ -1028,22 +1119,49 @@ impl Capture {
             return Ok(None);
         }
         let mut times = crate::CaptureTimes::default();
-        let compared = self.compare_with_archive(&file.path, now, &mut times);
+        let compared = match self.plan_comparison(&file.path, now, &mut times) {
+            Ok(Plan::Compare(mut comparison)) if comparison.long() => {
+                comparison.at_once = at_once;
+                return Ok(Some(Queued::Compare(Box::new(comparison))));
+            }
+            Ok(Plan::Compare(mut comparison)) => comparison
+                .run(&mut times)
+                .map_err(EngineError::from)
+                .and_then(|outcome| self.compared(comparison, outcome)),
+            Ok(Plan::Decided(capture)) => Ok(capture),
+            Err(error) => Err(error),
+        };
         report.bytes_read += times.prefix_bytes;
         report.file_capture.add(times);
+        self.settle(&file.path, at_once, compared, report)
+    }
+
+    /// What a comparison decided for the file at `path`: the capture to
+    /// queue, or the file's failure.
+    fn settle(
+        &mut self,
+        path: &Path,
+        at_once: bool,
+        compared: Result<Option<FileCapture>, EngineError>,
+        report: &mut Report,
+    ) -> Result<Option<Queued>, EngineError> {
         match compared {
             Ok(Some(mut capture)) => {
                 capture.at_once |= at_once;
                 Ok(Some(Queued::File(Box::new(capture))))
             }
             Ok(None) => {
-                if self.locations[&file.path].unread.is_none() {
-                    self.works(failing);
+                if self
+                    .locations
+                    .get(path)
+                    .is_some_and(|known| known.unread.is_none())
+                {
+                    self.works(path);
                 }
                 Ok(None)
             }
             Err(error) if error.source_changed() => {
-                self.look_again(file.path.clone());
+                self.look_again(path.to_path_buf());
                 Ok(None)
             }
             // A file that cannot be read while it is compared (gone, or
@@ -1051,8 +1169,8 @@ impl Capture {
             // is the loop's.
             Err(error @ EngineError::Io(_)) => {
                 self.failed(
-                    failing,
-                    Failure::new(file.path.display(), &error).doing("compare"),
+                    path,
+                    Failure::new(path.display(), &error).doing("compare"),
                     report,
                 );
                 Ok(None)
@@ -1061,90 +1179,44 @@ impl Capture {
         }
     }
 
-    /// The file whose growth was compared only at its tail longest ago.
-    fn sweep_next(&self) -> Option<&Path> {
-        self.locations
-            .iter()
-            .filter(|(_, known)| known.verified.is_some_and(|v| v.tail_only))
-            .min_by_key(|(_, known)| known.verified.map(|v| v.at))
-            .map(|(path, _)| path.as_path())
-    }
-
-    /// Compares one file whose growth was compared only at its tail whole
-    /// with its stored bytes. One that differs is captured again as a
-    /// rewrite; one that changed since is compared when it is next seen.
-    pub(crate) fn sweep(&mut self, report: &mut Report) -> Result<(), EngineError> {
-        self.swept_at = Some(Instant::now());
-        let Some(path) = self.sweep_next().map(Path::to_path_buf) else {
-            return Ok(());
-        };
-        let known = &self.locations[&path];
-        let (Some(facts), Some(chain)) = (known.facts, known.chain) else {
-            self.locations.get_mut(&path).expect("tracked").verified = None;
-            return Ok(());
-        };
-        if self.in_flight.contains_key(&known.input_id)
-            || std::fs::metadata(&path)
-                .map(|meta| FileFacts::of(&meta))
-                .ok()
-                != Some(facts)
-        {
-            // It is being captured or has changed: the comparison it gets
-            // then decides.
-            return Ok(());
-        }
-        let reader = self.reads.reader()?;
-        let prefix = reader.stored_chain(&known.input_id, chain, known.stored)?;
-        let expected_head = reader.latest_stored_chain(&known.input_id)?.map(|head| {
-            polylogue_store::read::RevisionPoint {
-                number: head.revision,
-                chain: head.chain,
-                length: head.stored,
-            }
-        });
-        drop(reader);
-        let mut times = crate::CaptureTimes::default();
-        let intact = read::stored_prefix_intact(
-            &path,
-            facts,
-            prefix,
-            &self.blobs,
-            &self.archive.staging_dir(),
-            &mut times,
+    /// A worker compared a long prefix: what it decides is queued as any
+    /// comparison's is.
+    fn take_comparison(&mut self, compared: Compared, report: &mut Report) {
+        let Compared {
+            comparison,
+            outcome,
+            times,
+        } = compared;
+        let (path, input, at_once) = (
+            comparison.path.clone(),
+            comparison.input.clone(),
+            comparison.at_once,
         );
+        self.ended(&input);
         report.bytes_read += times.prefix_bytes;
         report.file_capture.add(times);
-        let known = self.locations.get_mut(&path).expect("tracked");
-        match intact {
-            Ok((true, _)) => known.verified(facts),
-            Ok((false, _)) => {
-                // The stored prefix no longer matches the file: it is
-                // stored whole again as a rewrite.
-                known.verified = None;
-                let origin = known.origin;
-                let observation = self.config.observation(&path, Some(facts));
-                let context = self.source_read_context(&path, origin.name);
-                let capture = self.file_capture(
-                    &path,
-                    facts,
-                    Change::Rewritten,
-                    observation,
-                    context,
-                    expected_head,
-                    None,
-                );
-                self.queue(Queued::File(Box::new(capture)), false, report);
-            }
-            Err(error) if read::changed(&error) => {}
+        let decided = if self.locations.contains_key(&path) {
+            outcome
+                .map_err(EngineError::from)
+                .and_then(|outcome| self.compared(*comparison, outcome))
+        } else {
+            Ok(None)
+        };
+        match self.settle(&path, at_once, decided, report) {
+            Ok(Some(capture)) => self.queue(capture, true, report),
+            Ok(None) => {}
             Err(error) => {
+                // A store failure: the archive's facts are read again and
+                // the file is compared afresh.
                 self.failed(
                     path.as_path(),
-                    Failure::new(path.display(), &EngineError::Io(error)).doing("compare"),
+                    Failure::new(path.display(), &error).doing("compare"),
                     report,
                 );
+                self.reload();
+                self.look_again(path);
             }
         }
-        Ok(())
     }
 
     /// The source at `path` moved while it was read: it is looked at again
@@ -1214,15 +1286,34 @@ impl Capture {
     /// Compares an observed file with the archive's last revision of its
     /// input: the capture that commits the difference, or `None` when an
     /// observation alone records it.
+    #[cfg(test)]
     pub(crate) fn compare_with_archive(
         &mut self,
         path: &Path,
         now: FileFacts,
         times: &mut crate::CaptureTimes,
     ) -> Result<Option<FileCapture>, EngineError> {
+        match self.plan_comparison(path, now, times)? {
+            Plan::Decided(capture) => Ok(capture),
+            Plan::Compare(mut comparison) => {
+                let outcome = comparison.run(times)?;
+                self.compared(comparison, outcome)
+            }
+        }
+    }
+
+    /// Compares an observed file with the archive up to the comparison of
+    /// its bytes with the stored prefix, which [`Comparison::run`] makes.
+    fn plan_comparison(
+        &mut self,
+        path: &Path,
+        now: FileFacts,
+        times: &mut crate::CaptureTimes,
+    ) -> Result<Plan, EngineError> {
+        let decided = |capture: Option<FileCapture>| Plan::Decided(capture);
         let known = self.locations.get_mut(path).expect("a tracked location");
         if known.unread == Some(now) {
-            return Ok(None);
+            return Ok(decided(None));
         }
         let mut change = polylogue_store::blobs::classify(known.facts, Some(now));
         if change == Change::Unchanged && known.stored < now.size {
@@ -1233,7 +1324,7 @@ impl Capture {
             if change == Change::Unchanged {
                 known.facts = Some(now);
             }
-            return Ok(None);
+            return Ok(decided(None));
         }
         let origin = known.origin;
         let context = self.source_read_context(path, origin.name);
@@ -1256,29 +1347,29 @@ impl Capture {
             let known = self.locations.get_mut(path).expect("a tracked location");
             known.stored = point.length;
             known.chain = Some(point.chain);
-            return self.observe(
-                path,
-                now,
-                Change::Observed {
-                    revision: point.number,
-                    chain: point.chain,
-                },
-                point.length,
-            );
+            return self
+                .observe(
+                    path,
+                    now,
+                    Change::Observed {
+                        revision: point.number,
+                        chain: point.chain,
+                    },
+                    point.length,
+                )
+                .map(decided);
         }
         let observation = self.config.observation(path, Some(now));
         let grown = matches!(change, Change::Appended { .. });
         if unchanged && let Some(chain) = self.shorter_prefix(path, now, times)? {
-            return self.observe(path, now, Change::Shorter { chain }, now.size);
+            return self
+                .observe(path, now, Change::Shorter { chain }, now.size)
+                .map(decided);
         }
         let owned_append = grown
             && origin.owned_append_only
             && path.starts_with(self.config.spool_dir(origin.name));
         let known = self.locations.get_mut(path).expect("a tracked location");
-        let verified_growth = grown && known.grows_verified(now);
-        if !grown {
-            known.verified = None;
-        }
         let reader = self.reads.reader()?;
         let latest = reader.latest_stored_chain(&known.input_id)?;
         let expected_head = latest.map(|head| polylogue_store::read::RevisionPoint {
@@ -1291,19 +1382,9 @@ impl Capture {
             // the capture would reuse.
             progress.stored > 0 && progress.stored <= now.size && progress.stored >= known.stored
         });
-        // Growth of Polylogue's own append-only spool, or of a file this
-        // run compared whole, is compared at the end of the stored prefix
-        // alone; for the latter only while the stored chain is still the
-        // one compared. The sweep compares the whole prefix later.
-        let tail_only = progress.as_ref().is_some_and(|progress| {
-            owned_append
-                || (verified_growth
-                    && known.chain == Some(progress.chain)
-                    && known.stored == progress.stored)
-        });
-        let owned_tail = if tail_only {
+        let owned_tail = if owned_append {
             progress.as_ref().and_then(|progress| {
-                let tail = progress.stored.min(APPEND_TAIL_BYTES);
+                let tail = progress.stored.min(read::OWNED_APPEND_TAIL_BYTES);
                 reader
                     .stored_range(
                         &known.input_id,
@@ -1327,33 +1408,46 @@ impl Capture {
             None
         };
         drop(reader);
-        let staging = self.archive.staging_dir();
-        let (matches, frozen, whole) = match (progress.as_ref(), owned_tail, prefix) {
-            (Some(progress), Some(tail), _) => {
-                let (matches, frozen) =
-                    read::stored_tail_intact(path, now, progress.stored, &tail, &staging, times)?;
-                (matches, frozen, false)
-            }
-            (_, _, Some(prefix)) => {
-                let (matches, frozen) =
-                    read::stored_prefix_intact(path, now, prefix, &self.blobs, &staging, times)?;
-                (matches, frozen, true)
-            }
-            _ => (false, None, false),
-        };
-        if !matches {
-            known.verified = None;
-        } else if whole {
-            known.verified(now);
-        } else {
-            let verified = known.verified.get_or_insert(Verified {
-                device: now.device,
-                inode: now.inode,
-                at: Instant::now(),
-                tail_only: true,
-            });
-            verified.tail_only = true;
-        }
+        Ok(Plan::Compare(Comparison {
+            path: path.to_path_buf(),
+            input: known.input_id.clone(),
+            now,
+            change,
+            grown,
+            latest,
+            progress,
+            expected_head,
+            observation,
+            context,
+            tail: owned_tail,
+            prefix,
+            blobs: Arc::clone(&self.blobs),
+            staging: self.archive.staging_dir(),
+            at_once: false,
+        }))
+    }
+
+    /// What a comparison of the file with its stored prefix decides: an
+    /// observation alone, or the capture that commits the difference.
+    fn compared(
+        &mut self,
+        comparison: Comparison,
+        (matches, frozen): (bool, Option<read::FrozenFile>),
+    ) -> Result<Option<FileCapture>, EngineError> {
+        let Comparison {
+            path,
+            now,
+            mut change,
+            grown,
+            latest,
+            progress,
+            expected_head,
+            observation,
+            context,
+            ..
+        } = comparison;
+        let path = path.as_path();
+        let known = self.locations.get_mut(path).expect("a tracked location");
         if let Some(progress) = progress
             && matches
         {
@@ -1384,29 +1478,6 @@ impl Capture {
                 Change::Rewritten
             };
         }
-        Ok(Some(self.file_capture(
-            path,
-            now,
-            change,
-            observation,
-            context,
-            expected_head,
-            frozen,
-        )))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn file_capture(
-        &self,
-        path: &Path,
-        now: FileFacts,
-        change: Change,
-        observation: Observation,
-        context: crate::source_read::SourceReadContext,
-        expected_head: Option<polylogue_store::read::RevisionPoint>,
-        frozen: Option<read::FrozenFile>,
-    ) -> FileCapture {
-        let known = &self.locations[path];
         // A file that grew is being written now: its capture commits at
         // once.
         let (stored, at_once, chain) = match &change {
@@ -1414,7 +1485,7 @@ impl Capture {
             Change::Appended { .. } => (known.stored, true, known.chain),
             _ => unreachable!("a file with new bytes is first, rewritten or appended"),
         };
-        FileCapture {
+        Ok(Some(FileCapture {
             path: path.to_path_buf(),
             input: input_key(known.input_id.clone(), known.origin, false),
             change,
@@ -1430,7 +1501,7 @@ impl Capture {
             context,
             references: crate::local_files::ReferenceCapture::of(known.origin, &self.config),
             collected: Default::default(),
-        }
+        }))
     }
 
     /// Hands queued captures to the pool, one per input, while a worker
@@ -1534,14 +1605,6 @@ impl Capture {
             Ok(()) => {
                 known.unread = None;
                 known.facts = Some(work.facts);
-                // Bytes stored from the start of the file were read from it
-                // now; an append keeps what the comparison established.
-                if matches!(
-                    work.change,
-                    Change::First | Change::Rewritten | Change::Appended { from: 0 }
-                ) {
-                    known.verified(work.facts);
-                }
                 self.works(&failing);
             }
             Err(error) if matches!(error, EngineError::Stopped) || error.source_changed() => {

@@ -295,6 +295,10 @@ pub(crate) fn stored_prefix_intact(
     }
 }
 
+/// Trailing window verified on same-inode appends to Polylogue's own
+/// append-only spool files.
+pub(crate) const OWNED_APPEND_TAIL_BYTES: u64 = 4096;
+
 fn compare_tail(file: &mut File, offset: u64, expected_tail: &[u8]) -> io::Result<bool> {
     file.seek(SeekFrom::Start(offset))?;
     let mut actual = vec![0u8; expected_tail.len()];
@@ -302,10 +306,10 @@ fn compare_tail(file: &mut File, offset: u64, expected_tail: &[u8]) -> io::Resul
     Ok(actual == expected_tail)
 }
 
-/// Verifies continuity of a file that grew by checking only the trailing
-/// window of the stored prefix at its exact offset: Polylogue's own
-/// append-only spool files, and files capture already compared whole in
-/// this run ([`crate::capture::Verified`]).
+/// Verifies continuity for a live owned append-only spool file by checking
+/// only the trailing window of the stored prefix at its exact offset.
+/// External transcripts and imported files never call this; they always use
+/// [`stored_prefix_intact`].
 pub(crate) fn stored_tail_intact(
     path: &Path,
     expected: FileFacts,

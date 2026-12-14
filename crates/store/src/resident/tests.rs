@@ -522,3 +522,86 @@ fn commit_turn_time_on_a_large_held_session() {
         turns.iter().sum::<Duration>()
     );
 }
+
+/// The last message has more lines than a chunk, so the next commit cuts
+/// the held lines back to its first line, inside a full shared chunk. The
+/// lines held afterwards are the table's, and the copy that was held
+/// before keeps its own lines.
+#[test]
+fn a_commit_cut_inside_a_full_chunk_keeps_the_table_lines() {
+    let session = "claude-code:resident";
+    let mut fixture = WriterArchive::new();
+    let mut long = message_row(session, 3);
+    long.message.blocks = (0..LINES_PER_CHUNK + 100)
+        .map(|n| Block::Text {
+            text: format!("part {n}"),
+        })
+        .collect();
+    fixture.write_output(
+        &format!("input-{session}"),
+        "claude-code",
+        &format!("/p/{session}"),
+        Output {
+            sessions: vec![Session::new(
+                SessionId::parse(session).unwrap(),
+                SessionKind::Main,
+            )],
+            messages: (0..3)
+                .map(|n| message_row(session, n))
+                .chain([long])
+                .collect(),
+            ..Default::default()
+        },
+        1,
+    );
+    let id = SessionId::parse(session).unwrap();
+    let reads = fixture.reads().unwrap();
+    let order = order_of(&reads, &id);
+    let pk = order.recent[0];
+    reads
+        .prepare_resident(&order, 1 << 30, &limit(), || true)
+        .unwrap();
+    let before = reads
+        .reader()
+        .unwrap()
+        .resident_session(pk)
+        .unwrap()
+        .expect("held");
+    let unit = (0..before.lines.len())
+        .rev()
+        .find(|&place| starts_unit(&before.lines.get(place).entry))
+        .unwrap();
+    assert!(
+        unit < before.lines.chunks.len() * LINES_PER_CHUNK,
+        "the cut at {unit} lies inside a full chunk"
+    );
+    let held_before: Vec<_> = (0..before.lines.len())
+        .map(|place| before.lines.get(place).seq)
+        .collect();
+
+    write_messages(&mut fixture, session, 4, 1);
+    let (prepared, _) = reads
+        .prepare_resident(&order, 1 << 30, &limit(), || true)
+        .unwrap();
+    assert_eq!(prepared, Prepared::Complete);
+    let reader = reads.reader().unwrap();
+    let count = reader.item_state(&id).unwrap().unwrap().entries;
+    let held = reader.resident_session(pk).unwrap().expect("held");
+    assert!(held.lines.len() > before.lines.len());
+    assert_eq!(
+        held.window(0..count, true, usize::MAX, |_| true),
+        read_entries(
+            reader.conn().unwrap(),
+            pk,
+            0..count as i64,
+            true,
+            usize::MAX,
+            |_| true
+        )
+        .unwrap()
+    );
+    let still: Vec<_> = (0..before.lines.len())
+        .map(|place| before.lines.get(place).seq)
+        .collect();
+    assert_eq!(still, held_before, "the earlier copy is unchanged");
+}
