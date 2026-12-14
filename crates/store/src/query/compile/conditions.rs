@@ -310,10 +310,11 @@ impl<'a> Compiler<'a> {
                 let mut parts = vec![];
                 // A bare word is a fragment of the text; a quoted phrase
                 // and a `word*` prefix keep their word boundaries, as the
-                // full-text index would read them.
+                // full-text index would read them; a trailing `*` is a
+                // prefix inside quotes too.
                 for (w, quoted, _) in words {
                     let column = a.expand(column);
-                    let prefix = !quoted && w.ends_with('*');
+                    let prefix = w.ends_with('*');
                     parts.push(if *quoted || prefix {
                         let p =
                             self.text_param(w.strip_suffix('*').filter(|_| prefix).unwrap_or(w));
@@ -783,13 +784,17 @@ impl<'a> Compiler<'a> {
             P::Overlap { since, until } => {
                 // The period overlaps the window when its last instant is
                 // not before the window and its start is before the window's
-                // end; either side alone can show that it does not.
+                // end; either side alone can show that it does not. A start
+                // inside the window decides `since` alone, also for a period
+                // without a known end.
                 let mut range = String::new();
                 let mut holds = vec![];
                 let mut fails = vec![];
                 if let Some(since) = since {
                     range.push_str(&widened(ceil_ms(since)));
-                    holds.push(format!("{last} >= {}", ceil_ms(since)));
+                    // The last instant is never before the start, so the
+                    // start stands in for it only where it is unknown.
+                    holds.push(format!("coalesce({last}, {at}) >= {}", ceil_ms(since)));
                     fails.push(format!("{last} < {}", ceil_ms(since)));
                 }
                 if let Some(until) = until {

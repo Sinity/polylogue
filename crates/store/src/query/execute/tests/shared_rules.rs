@@ -443,6 +443,38 @@ fn a_day_precision_time_is_decided_where_its_start_decides() {
     );
 }
 
+/// A day that begins inside a window overlaps it, whatever its unknown
+/// end: `since:` holds for it where `at >=` does.
+#[test]
+fn since_holds_for_a_day_that_begins_inside_the_window() {
+    let session = "test:day-since";
+    let day = jiff::Timestamp::from_second(86_400 * 10)
+        .unwrap()
+        .as_millisecond();
+    let mut dated = prompt(session, "test:day-since-dated", day);
+    dated.at_precision = Some(polylogue_model::Precision::Day);
+    let f = archive_of(vec![(
+        session,
+        vec![
+            prompt(session, "test:day-since-instant", day + 3_600_000),
+            dated,
+        ],
+    )]);
+    let pool = f.reads().unwrap();
+    let r = pool.reader().unwrap();
+    let counts: Vec<u64> = [
+        "messages where since:1970-01-09",
+        "messages where NOT since:1970-01-09",
+        "messages where at >= 1970-01-09",
+        "messages where until:1970-01-12",
+        "messages where since:1970-01-09 until:1970-01-12",
+    ]
+    .iter()
+    .map(|text| count(&r, text))
+    .collect();
+    assert_eq!(counts, [2, 0, 2, 2, 2]);
+}
+
 /// On units that search their text without an index, a bare word is a
 /// fragment, `word*` is a word beginning with it and a quoted phrase is its
 /// words in order.
@@ -501,6 +533,7 @@ fn substring_units_read_prefixes_and_phrases_by_words() {
     };
     assert_eq!(ids("annotations where deploy"), ["deployment", "redeploy"]);
     assert_eq!(ids("annotations where deploy*"), ["deployment"]);
+    assert_eq!(ids(r#"annotations where "deploy*""#), ["deployment"]);
     assert_eq!(ids("annotations where zone"), ["ozone", "zone"]);
     assert_eq!(ids(r#"annotations where "zone change""#), ["zone"]);
 }

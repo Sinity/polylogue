@@ -309,14 +309,19 @@ where
         + 'static,
 {
     fn init(&self, _: &mut Context<'_>) -> rusqlite::Result<(Vec<T>, u64)> {
-        Ok((vec![], 50))
+        Ok((vec![], 50_000))
     }
 
     fn step(&self, ctx: &mut Context<'_>, acc: &mut (Vec<T>, u64)) -> rusqlite::Result<()> {
         if let Some(x) = ctx.get::<Option<T>>(0)? {
             acc.0.push(x);
         }
-        acc.1 = ctx.get::<i64>(1)?.clamp(0, 100) as u64;
+        // Kept in thousandths of a percent: a whole percentile ranks
+        // exactly, a fractional one at its thousandth rounded up.
+        acc.1 = match ctx.get_raw(1) {
+            rusqlite::types::ValueRef::Integer(p) => p.clamp(0, 100) as u64 * 1000,
+            _ => (ctx.get::<f64>(1)?.clamp(0.0, 100.0) * 1000.0).ceil() as u64,
+        };
         Ok(())
     }
 
@@ -334,7 +339,7 @@ where
         values.sort_by(self.order);
         // The rank is exact integer arithmetic: a float product such as
         // 0.07 * 100 rounds up a rank too far.
-        let rank = (p * values.len() as u64).div_ceil(100).max(1);
+        let rank = (p * values.len() as u64).div_ceil(100_000).max(1);
         Ok(Some(
             values[usize::try_from(rank)
                 .unwrap_or(usize::MAX)

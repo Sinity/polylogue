@@ -162,6 +162,27 @@ fn percentiles_take_the_exact_nearest_rank() {
     }
 }
 
+/// A fractional percentile is a percentile, not an error: p7.5 of 40
+/// rows is rank 3, and of 10 rows rank 1.
+#[test]
+fn a_fractional_percentile_takes_its_nearest_rank() {
+    let conn = Connection::open_in_memory().unwrap();
+    register(&conn).unwrap();
+    conn.execute_batch("CREATE TABLE v(x INTEGER)").unwrap();
+    for n in 1..=40_i64 {
+        conn.execute("INSERT INTO v VALUES (?1)", [n]).unwrap();
+        let (float, integer): (f64, i64) = conn
+            .query_row(
+                "SELECT pl_percentile(x, 7.5), pl_integer_percentile(x, 7.5) FROM v",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let rank = ((75 * n) as u64).div_ceil(1000).max(1) as i64;
+        assert_eq!((float, integer), (rank as f64, rank), "p7.5 of {n} rows");
+    }
+}
+
 mod calendar;
 
 mod numeric;

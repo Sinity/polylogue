@@ -680,6 +680,63 @@ fn a_session_moved_before_the_cursor_is_named_on_the_next_page() {
     }
 }
 
+/// The note that a session moved before the cursor, for a page sorted by
+/// title. A title is an authored annotation, which changes no indexed
+/// session, so the cursor's authored position is what shows the change.
+fn moved_note(page: &Value) -> Option<String> {
+    page["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|note| note.starts_with("the archive changed since the first page"))
+        .map(str::to_owned)
+}
+
+#[test]
+fn a_session_retitled_before_the_cursor_is_named_on_the_next_page() {
+    let text = "sessions where kind:* | sort by title";
+    let w = morrow();
+    let before = row_ids(&q(&w, text));
+    assert!(before.len() > 3, "{before:?}");
+    let first = next_page(&w, text, 1, None);
+    let cursor = first["next"].as_str().unwrap().to_owned();
+    let moved = before.last().unwrap().clone();
+    w.note(
+        "title",
+        None,
+        Some("!first by title"),
+        &format!("session:{moved}"),
+    );
+    assert_eq!(row_ids(&q(&w, text)).first(), Some(&moved));
+    let page = next_page(&w, text, 1, Some(&cursor));
+    assert!(!row_ids(&page).contains(&moved));
+    let note = moved_note(&page).expect("a note naming the retitled session");
+    assert!(note.ends_with(&format!(": {moved}")), "{note}");
+}
+
+/// A listing in message time cannot reorder: it says nothing about the
+/// archive changing between its pages.
+#[test]
+fn a_message_listing_in_time_order_has_no_moved_note() {
+    let text = "messages";
+    let mut w = morrow();
+    let first = next_page(&w, text, 1, None);
+    let cursor = first["next"].as_str().unwrap().to_owned();
+    let session = row_ids(&q(&w, "sessions")).last().unwrap().clone();
+    w.write_session(
+        session_with(&session, SessionKind::Main, None, None, at(-30, 9)),
+        vec![msg(
+            &session,
+            &format!("{session}-late"),
+            Role::User,
+            "late",
+            at(30, 9),
+        )],
+    );
+    assert_eq!(moved_note(&next_page(&w, text, 1, Some(&cursor))), None);
+}
+
 /// Pages of a query with relative times, each requested a little later
 /// and across midnight, concatenate to the answer at the first page's
 /// time: the cursor carries the time the first page resolved.

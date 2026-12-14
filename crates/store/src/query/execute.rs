@@ -231,60 +231,138 @@ impl Reader<'_> {
     }
 
     /// The rows of a session listing that sort before `before` and whose
-    /// sessions changed after index commit `since`: a continuation read on
-    /// from `before` cannot show them, because their order values may have
-    /// moved them there after the first page. A logical row counts when any
-    /// of its member sessions changed. `None` when the rows are not sessions
-    /// of the listing's own unit, whose change is not recorded per row.
+    /// sessions changed after index commit `index` or whose authored
+    /// annotations (a title, say) changed after authored commit `authored`:
+    /// a continuation read on from `before` cannot show them, because their
+    /// order values may have moved them there after the first page. A
+    /// logical row counts when any of its member sessions changed. Only the
+    /// changed sessions are tested against the cursor. `None` when the rows
+    /// are not sessions of the listing's own unit, whose change is not
+    /// recorded per row.
     pub fn moved_before(
         &self,
         program: &Program,
         before: &[Value],
-        since: i64,
+        index: i64,
+        authored: i64,
     ) -> Result<Option<Vec<Value>>, StoreError> {
+        let super::compile::Statements::Keyed(keyed) = &program.statements else {
+            return Ok(None);
+        };
         if program.unit != polylogue_query::ast::Unit::Sessions
             || !matches!(program.row_kind, super::RowKind::UnitRows { .. })
         {
             return Ok(None);
         }
+        if before.len() != program.order.len() {
+            return Err(StoreError::selection(
+                polylogue_model::Code::InvalidQuery,
+                "selection order position has the wrong arity",
+            ));
+        }
         self.validate_selection(program)?;
+        let Some(hydrate) = program.statements.hydrate(program.params.len()) else {
+            return Ok(None);
+        };
         self.with_clock(&program.clock, || {
             crate::read::limit::ReadLimit::set_stage("moved rows");
-            let changed: std::collections::BTreeSet<String> = {
-                let conn = self.conn()?;
-                let mut statement = conn.prepare_cached(&format!(
-                    "SELECT s.id, {root} FROM session s \
-                     WHERE s.commit_number > ?1 OR s.live_commit_number > ?1 \
-                     OR s.summary_commit_number > ?1",
-                    root = super::fields::logical_root_id("s"),
-                ))?;
-                let rows = statement.query_map([since], |row| {
-                    Ok([row.get::<_, String>(0)?, row.get::<_, String>(1)?])
-                })?;
-                let mut changed = std::collections::BTreeSet::new();
-                for row in rows {
-                    changed.extend(row?);
-                }
-                changed
-            };
+            let changed = self.changed_session_keys(index, authored)?;
             let mut moved = Vec::new();
             if changed.is_empty() {
                 return Ok(Some(moved));
             }
-            self.visit_page(program, Some(before), None, true, -1, |row| {
-                if row
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| changed.contains(id))
-                {
-                    moved.push(row);
-                }
-                Ok::<_, StoreError>(std::ops::ControlFlow::Continue(()))
+            // The changed keys are bound first after the query's own
+            // parameters, then the cursor's order values and the limit.
+            let base = program.params.len();
+            let source = format!(
+                "SELECT k.* FROM ({}) k WHERE k._pk IN (SELECT value FROM json_each(?{}))",
+                keyed.keys,
+                base + 1
+            );
+            let page = page_of(
+                &source,
+                &program.order,
+                base + 1,
+                Some(super::compile::in_second_part(&program.order, before)),
+                true,
+                PageColumns::All,
+            );
+            let mut params = values(&program.params);
+            params.push(SqlValue::Text(
+                Value::Array(changed.into_iter().map(Value::from).collect()).to_string(),
+            ));
+            params.extend(before.iter().map(sql_value));
+            params.push(SqlValue::Int(-1));
+            let mut keys = Vec::new();
+            self.query_each(&page, &params, |key| {
+                keys.push(key);
+                Ok::<_, StoreError>(())
             })?;
+            let result = self.visit_hydrated(program, &hydrate, keys, &mut |row| {
+                moved.push(row);
+                Ok::<_, StoreError>(std::ops::ControlFlow::Continue(()))
+            });
+            match result {
+                Ok(()) | Err(StreamError::Stop) => {}
+                Err(StreamError::Consumer(error) | StreamError::Selection(error)) => {
+                    return Err(error);
+                }
+            }
             // Read nearest first; list them in the listing's order.
             moved.reverse();
             Ok(Some(moved))
         })
+    }
+
+    /// The row keys of the sessions, and of their logical roots, that
+    /// changed after index commit `index`, or that an annotation written
+    /// after authored commit `authored` is about: one in a family that
+    /// gained a revision, or that a later annotation revises or withdraws.
+    fn changed_session_keys(
+        &self,
+        index: i64,
+        authored: i64,
+    ) -> Result<std::collections::BTreeSet<i64>, StoreError> {
+        let conn = self.conn()?;
+        let mut families = std::collections::BTreeSet::new();
+        {
+            let mut statement = conn.prepare_cached(
+                "SELECT a.root, l.role, l.ref FROM authored.annotation a \
+                 LEFT JOIN authored.annotation_link l ON l.annotation = a.id \
+                 AND l.role IN ('revises', 'withdraws') \
+                 WHERE a.commit_number > ?1",
+            )?;
+            let rows = statement.query_map([authored], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(2)?))
+            })?;
+            for row in rows {
+                let (root, target) = row?;
+                families.insert(root);
+                if let Some(polylogue_model::Reference::Annotation(target)) =
+                    target.and_then(|target| polylogue_model::Reference::parse(&target).ok())
+                {
+                    families.insert(target.root);
+                }
+            }
+        }
+        let root = super::fields::logical_root("s");
+        let mut statement = conn.prepare_cached(&format!(
+            "SELECT s.pk, {root} FROM session s \
+             WHERE s.commit_number > ?1 OR s.live_commit_number > ?1 \
+             OR s.summary_commit_number > ?1 \
+             OR 'session:' || s.id IN (SELECT l.ref FROM json_each(?2) f \
+               JOIN authored.annotation a ON a.root = f.value \
+               JOIN authored.annotation_link l ON l.annotation = a.id AND l.role = 'about')"
+        ))?;
+        let families = Value::Array(families.into_iter().map(Value::from).collect()).to_string();
+        let rows = statement.query_map(rusqlite::params![index, families], |row| {
+            Ok([row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?])
+        })?;
+        let mut changed = std::collections::BTreeSet::new();
+        for row in rows {
+            changed.extend(row?.into_iter().flatten());
+        }
+        Ok(changed)
     }
 
     /// Reuse the exact count for the same query and source revisions.
