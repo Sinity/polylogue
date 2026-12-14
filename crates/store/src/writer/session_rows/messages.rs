@@ -1606,6 +1606,17 @@ fn continues(partial: &[Block], complete: &[Block]) -> bool {
                 if !start.is_empty() && whole.len() > start.len() && whole.starts_with(start))
 }
 
+/// Whether `partial` is `whole` read while it was written: the same blocks,
+/// each text of it the start of the text in its place.
+fn caught_while_written(partial: &[Block], whole: &[Block]) -> bool {
+    partial.len() == whole.len()
+        && partial.iter().zip(whole).all(|(part, block)| {
+            part == block
+                || matches!((part, block),
+                    (Block::Text { text: start }, Block::Text { text: all }) if all.starts_with(start.as_str()))
+        })
+}
+
 /// The ID of a conversation's own message for a shown ID its origin shows
 /// with other content: `<origin>:<conversation>~<hash>`, the hash the first
 /// sixteen hex digits of the BLAKE3 of the shown ID, a newline and the
@@ -2064,7 +2075,7 @@ impl<'c> CompositionWork<'_, 'c> {
                     };
                     let partial = blocks(self.context.tx, &mut self.reader, copy)?;
                     let whole = blocks(self.context.tx, &mut self.reader, original)?;
-                    if continues(&partial, &whole) {
+                    if caught_while_written(&partial, &whole) {
                         return Ok(true);
                     }
                 }
