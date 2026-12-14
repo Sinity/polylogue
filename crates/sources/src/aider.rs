@@ -1,12 +1,12 @@
 //! Aider's role-prefixed LLM log and its companion Markdown. Request
 //! snapshots repeat the sent context; equal prefixes are the same messages.
+use crate::RecordOutcome;
 use crate::document::{Sink, session_id};
 use crate::export::{ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats};
-use crate::parse::{DocumentParser, MessageRow, Output, Parse};
-use crate::{RecordOutcome, Records};
+use crate::parse::{DocumentParser, Parse};
 use polylogue_model::{
-    Block, Document, DocumentId, DocumentPurpose, DocumentRow, Event, Json, Message, NativeId,
-    Origin, Role, Session, SessionKind, Usage,
+    Block, Document, DocumentId, DocumentPurpose, Event, Json, Message, NativeId, Origin, Role,
+    Session, SessionKind, Usage,
 };
 use std::path::Path;
 
@@ -167,7 +167,7 @@ impl ExportParser for History {
             }
         }
         self.context = messages;
-        sink.out.push_event({ let (at,time_accuracy)=crate::time::parts(None); Event {session:Some(sid),kind:"aider_request".into(),
+        sink.push_event({ let (at,time_accuracy)=crate::time::parts(None); Event {session:Some(sid),kind:"aider_request".into(),
  at, at_quality:time_accuracy.quality, at_precision:time_accuracy.precision, at_until:time_accuracy.until,after:self.last.clone(),range:None,data:serde_json::json!({"logged_at":header.strip_prefix("TO LLM "),"copied_prefix_messages":copied,"companion_name":COMPANION})} });
         sink.records.record("invocation", &RecordOutcome::Used);
         Ok(())
@@ -210,39 +210,30 @@ impl History {
         self.named += 1;
         let id = crate::content_ids::named(sid, role, &blocks, self.named - 1)
             .ok_or("unusable Aider message identity")?;
-        let offset = sink.position();
-        sink.out.messages.push(MessageRow {
-            response: None,
-            page_text: false,
-            id_kind: polylogue_model::IdKind::Content,
-            offset,
-            end: offset + 1,
-            message: {
-                let (at, time_accuracy) = crate::time::parts(None);
-                Message {
-                    id: id.clone(),
-                    session: sid.clone(),
-                    parent: self.last.clone(),
-                    role,
-                    at,
-                    at_quality: time_accuracy.quality,
-                    at_precision: time_accuracy.precision,
-                    at_until: time_accuracy.until,
-                    model: None,
-                    prompt_kind,
-                    blocks,
-                    usage: Usage::default(),
-                    stop_reason: None,
-                    reported_cost_usd: None,
-                    duration_ms: None,
-                    production: Default::default(),
-                    attrs: serde_json::Map::from_iter([(
-                        "aider_logged_at".into(),
-                        Json::String(logged_at.into()),
-                    )]),
-                }
-            },
-            attributes: Default::default(),
+        sink.push_message(polylogue_model::IdKind::Content, {
+            let (at, time_accuracy) = crate::time::parts(None);
+            Message {
+                id: id.clone(),
+                session: sid.clone(),
+                parent: self.last.clone(),
+                role,
+                at,
+                at_quality: time_accuracy.quality,
+                at_precision: time_accuracy.precision,
+                at_until: time_accuracy.until,
+                model: None,
+                prompt_kind,
+                blocks,
+                usage: Usage::default(),
+                stop_reason: None,
+                reported_cost_usd: None,
+                duration_ms: None,
+                production: Default::default(),
+                attrs: serde_json::Map::from_iter([(
+                    "aider_logged_at".into(),
+                    Json::String(logged_at.into()),
+                )]),
+            }
         });
         self.last = Some(id);
         Ok(())
@@ -289,9 +280,9 @@ fn flush(current: &mut Option<(LogRole, Vec<&str>)>, messages: &mut Vec<(LogRole
 }
 struct Companion;
 impl DocumentParser for Companion {
-    fn document(&self, bytes: &[u8], out: &mut Output, records: &mut Records) {
+    fn document(&self, bytes: &[u8], sink: &mut Sink<'_>) {
         let Ok(text) = std::str::from_utf8(bytes) else {
-            records.record(
+            sink.records.record(
                 "companion",
                 &RecordOutcome::unreadable("Aider Markdown is not UTF-8"),
             );
@@ -309,12 +300,8 @@ impl DocumentParser for Companion {
         document.title = Some(COMPANION.into());
         document.blocks.push(Block::Text { text: text.into() });
         document.metadata = serde_json::json!({"companion":HISTORY,"package_role":"chat-history"});
-        out.documents.push(DocumentRow {
-            offset: 0,
-            end: bytes.len() as u64,
-            document,
-        });
-        records.record("companion", &RecordOutcome::Used);
+        sink.push_document(document);
+        sink.records.record("companion", &RecordOutcome::Used);
     }
 }
 

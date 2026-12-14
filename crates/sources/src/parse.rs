@@ -61,8 +61,6 @@ pub enum ParseError {
     NotWhole(u64),
     #[error("exports require the export item reader")]
     Export,
-    #[error("invalid capture log: {0}")]
-    CaptureLog(String),
     #[error(transparent)]
     Counts(#[from] CountMismatch),
     #[error("parser state is unreadable: {0}")]
@@ -186,47 +184,57 @@ impl<P: Parser + Send> IncrementalParser for P {
 /// A parser for an input read whole: an export, or a
 /// capture file the extension rewrites in place. Records are the
 /// document's own items (one conversation, one span); the parser frames
-/// them and records each outcome in the shared record counts.
+/// them and records each outcome in the sink's record counts. `bytes` start
+/// after any byte order mark; the sink is bound to the bytes the document's
+/// rows cite.
 pub trait DocumentParser {
-    fn document(&self, bytes: &[u8], out: &mut Output, records: &mut Records);
+    fn document(&self, bytes: &[u8], sink: &mut crate::document::Sink<'_>);
 }
 
 /// Parses a complete document. Each step covers the whole input, so there
 /// is no parser state: a changed document is parsed again from its first byte.
+/// Its rows cite the whole input, byte order mark included.
 pub(crate) fn run_document<D: DocumentParser + ?Sized>(
     parser: &D,
     bytes: &[u8],
 ) -> Result<ParseStep, ParseError> {
     let mut output = Output::default();
-    let mut sink = Records::default();
+    let mut records = Records::default();
     parser.document(
         crate::document::after_byte_order_mark(bytes),
-        &mut output,
-        &mut sink,
+        &mut crate::document::Sink::new(&mut output, &mut records, 0..bytes.len() as u64),
     );
-    // Document parsers emit messages in reading order, not at byte offsets.
-    for row in &mut output.messages {
-        row.offset = 0;
-        row.end = bytes.len() as u64;
-    }
-    for row in &mut output.documents {
-        row.offset = 0;
-        row.end = bytes.len() as u64;
-    }
-    for alias in &mut output.aliases {
-        alias.offset = 0;
-        alias.end = bytes.len() as u64;
-    }
-    for event in output.events.iter_mut().map(|row| &mut row.event) {
-        event.range.get_or_insert((0, bytes.len() as u64));
-    }
-    let counts = sink.finish()?;
     Ok(ParseStep {
         output,
-        counts,
+        counts: records.finish()?,
         consumed: bytes.len() as u64,
         start: 0,
         repeats_whole_conversations: false,
+    })
+}
+
+/// Parses one capture whose step covers `covered` of the supplied bytes
+/// (its frame header too). Every row cites `body`, the capture's own bytes,
+/// at `cited` in the input; a capture restates its whole conversation, so a
+/// later capture's rows replace an earlier one's.
+fn run_capture(
+    parser: &dyn DocumentParser,
+    body: &[u8],
+    cited: std::ops::Range<u64>,
+    covered: std::ops::Range<u64>,
+) -> Result<ParseStep, ParseError> {
+    let mut output = Output::default();
+    let mut records = Records::default();
+    parser.document(
+        crate::document::after_byte_order_mark(body),
+        &mut crate::document::Sink::capture(&mut output, &mut records, cited),
+    );
+    Ok(ParseStep {
+        output,
+        counts: records.finish()?,
+        consumed: covered.end,
+        start: covered.start,
+        repeats_whole_conversations: true,
     })
 }
 
@@ -258,51 +266,12 @@ impl Parse {
         matches!(self, Parse::Document(_))
     }
 
-    /// One step over `bytes`, which start at `base` in an input that may
-    /// still grow. A document is given whole, from its first byte, and has
-    /// no parser state.
-    pub fn step(
-        &self,
-        parser_state: Option<&Json>,
-        bytes: &[u8],
-        base: u64,
-    ) -> Result<(ParseStep, Json), ParseError> {
-        self.step_to(parser_state, bytes, base, false)
-    }
-
-    /// [`Parse::step`], where `finished` says the bytes reach the end of an
-    /// input that will not grow (an import, an export member).
-    fn step_to(
-        &self,
-        parser_state: Option<&Json>,
-        bytes: &[u8],
-        base: u64,
-        finished: bool,
-    ) -> Result<(ParseStep, Json), ParseError> {
-        match self {
-            Parse::Export(_) => Err(ParseError::Export),
-            Parse::Lines(p) => p.step(parser_state, bytes, base, finished),
-            Parse::CaptureLog(_) => {
-                let (mut steps, parser_state) = self.steps(parser_state, bytes, base, finished)?;
-                if steps.len() != 1 {
-                    return Err(ParseError::CaptureLog(
-                        "use steps for a range holding several captures".into(),
-                    ));
-                }
-                Ok((steps.remove(0), parser_state))
-            }
-            Parse::Document(d) => {
-                if base != 0 {
-                    return Err(ParseError::NotWhole(base));
-                }
-                Ok((run_document(&**d, bytes)?, Json::Null))
-            }
-        }
-    }
-
-    /// A range can hold several complete captures. Each stays a separate
-    /// writer step, so reading them together keeps every intermediate version.
-    /// `finished` says the bytes reach the end of an input that will not grow.
+    /// The steps over `bytes`, which start at `base` in an input that may
+    /// still grow; `finished` says the bytes reach the end of an input that
+    /// will not grow (an import, an export member). A document is given
+    /// whole, from its first byte, and has no parser state. A capture log's
+    /// range can hold several complete captures: each stays a separate step,
+    /// so reading them together keeps every intermediate version.
     pub fn steps(
         &self,
         parser_state: Option<&Json>,
@@ -311,12 +280,19 @@ impl Parse {
         finished: bool,
     ) -> Result<(Vec<ParseStep>, Json), ParseError> {
         match self {
+            Parse::Export(_) => Err(ParseError::Export),
+            Parse::Lines(p) => p
+                .step(parser_state, bytes, base, finished)
+                .map(|(step, parser_state)| (vec![step], parser_state)),
             Parse::CaptureLog(parser) => {
                 Ok((capture_steps(&**parser, bytes, base, finished)?, Json::Null))
             }
-            _ => self
-                .step_to(parser_state, bytes, base, finished)
-                .map(|(step, parser_state)| (vec![step], parser_state)),
+            Parse::Document(d) => {
+                if base != 0 {
+                    return Err(ParseError::NotWhole(base));
+                }
+                Ok((vec![run_document(&**d, bytes)?], Json::Null))
+            }
         }
     }
 }
@@ -360,9 +336,8 @@ fn capture_steps(
                 }
                 _ => {}
             }
-            let mut step = run_document(parser, bytes)?;
-            mark_whole_capture(&mut step, 0, bytes.len() as u64);
-            return Ok(vec![step]);
+            let whole = 0..bytes.len() as u64;
+            return Ok(vec![run_capture(parser, bytes, whole.clone(), whole)?]);
         }
     }
     let mut steps = Vec::new();
@@ -397,11 +372,12 @@ fn capture_steps(
             position = end;
             continue;
         }
-        let mut step = run_document(parser, &bytes[position..end])?;
-        mark_whole_capture(&mut step, base + position as u64, base + end as u64);
-        step.start = start;
-        step.consumed = end as u64;
-        steps.push(step);
+        steps.push(run_capture(
+            parser,
+            &bytes[position..end],
+            base + position as u64..base + end as u64,
+            start..end as u64,
+        )?);
         position = end;
     }
     if finished && position < bytes.len() {
@@ -441,25 +417,6 @@ fn unreadable_capture(reason: &str, start: u64, end: usize) -> Result<ParseStep,
         start,
         repeats_whole_conversations: false,
     })
-}
-
-fn mark_whole_capture(step: &mut ParseStep, start: u64, end: u64) {
-    for row in &mut step.output.messages {
-        row.offset = start;
-        row.end = end;
-    }
-    for row in &mut step.output.documents {
-        row.offset = start;
-        row.end = end;
-    }
-    for alias in &mut step.output.aliases {
-        alias.offset = start;
-        alias.end = end;
-    }
-    for event in step.output.events.iter_mut().map(|row| &mut row.event) {
-        event.range = Some((start, end));
-    }
-    step.repeats_whole_conversations = true;
 }
 
 fn empty_steps() -> Result<Vec<ParseStep>, ParseError> {

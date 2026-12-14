@@ -1,10 +1,10 @@
 //! Antigravity language-server Markdown exports. Activity markers are agent
 //! actions even when the exporter places them inside a User Input section.
+use crate::RecordOutcome;
 use crate::document::{Sink, message_id, session_id};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
-use crate::parse::{DocumentParser, MessageRow, Output, Parse};
-use crate::{RecordOutcome, Records};
+use crate::parse::{DocumentParser, Parse};
 use polylogue_model::JsonExt;
 use polylogue_model::{
     BlobHash, Block, Event, Json, Message, PromptKind, Role, Session, SessionKind, TitleSource,
@@ -69,10 +69,11 @@ struct ConversationFile {
     session: polylogue_model::SessionId,
 }
 impl DocumentParser for ConversationFile {
-    fn document(&self, bytes: &[u8], out: &mut Output, records: &mut Records) {
-        out.sessions
+    fn document(&self, bytes: &[u8], sink: &mut Sink<'_>) {
+        sink.out
+            .sessions
             .push(Session::new(self.session.clone(), SessionKind::Main));
-        out.push_event({ let (at,time_accuracy)=crate::time::parts(None); Event {
+        sink.push_event({ let (at,time_accuracy)=crate::time::parts(None); Event {
             session: Some(self.session.clone()),
             kind: "antigravity_conversation_bytes".into(),
  at, at_quality:time_accuracy.quality, at_precision:time_accuracy.precision, at_until:time_accuracy.until,
@@ -83,7 +84,7 @@ impl DocumentParser for ConversationFile {
         // The bytes are kept; the transcript in them is encrypted and is read
         // from the language server's export, which the conversion record
         // for this conversation tracks.
-        records.record(
+        sink.records.record(
             "conversation_file",
             &RecordOutcome::skipped(
                 "encrypted; its transcript is read from Antigravity's language server export",
@@ -140,16 +141,16 @@ static FIELDS: Fields = Fields::new(
 );
 
 impl DocumentParser for Antigravity {
-    fn document(&self, bytes: &[u8], out: &mut Output, records: &mut Records) {
+    fn document(&self, bytes: &[u8], sink: &mut Sink<'_>) {
         let Ok(value) = serde_json::from_slice::<Json>(bytes) else {
-            records.record(
+            sink.records.record(
                 "export",
                 &RecordOutcome::unreadable("malformed Antigravity JSON"),
             );
             return;
         };
         if value["source"] == "antigravity_conversion" {
-            records.fields(
+            sink.records.fields(
                 "conversion",
                 &value,
                 &Fields::new(
@@ -176,16 +177,17 @@ impl DocumentParser for Antigravity {
                 .filter(|s| !s.is_empty())
                 .and_then(|id| session_id(ORIGIN, id))
             else {
-                records.record(
+                sink.records.record(
                     "conversion",
                     &RecordOutcome::unreadable("invalid cascadeId"),
                 );
                 return;
             };
             let outcome = conversion_outcome(&value);
-            out.sessions
+            sink.out
+                .sessions
                 .push(Session::new(id.clone(), SessionKind::Main));
-            out.push_event({
+            sink.push_event({
                 let (at, time_accuracy) = crate::time::parts(None);
                 Event {
                     session: Some(id),
@@ -199,35 +201,36 @@ impl DocumentParser for Antigravity {
                     data: value,
                 }
             });
-            records.record("conversion", &outcome);
+            sink.records.record("conversion", &outcome);
             return;
         }
-        records.fields("export", &value, &FIELDS);
+        sink.records.fields("export", &value, &FIELDS);
         let Some((native, markdown)) = value
             .str("cascadeId")
             .filter(|s| !s.is_empty())
             .zip(value["markdown"].as_str())
             .filter(|_| value["source"] == "antigravity_language_server")
         else {
-            records.record(
+            sink.records.record(
                 "export",
                 &RecordOutcome::unreadable("expected Antigravity source, cascadeId and markdown"),
             );
             return;
         };
         let Some(id) = session_id(ORIGIN, native) else {
-            records.record("export", &RecordOutcome::unreadable("invalid cascadeId"));
+            sink.records
+                .record("export", &RecordOutcome::unreadable("invalid cascadeId"));
             return;
         };
         let mut session = Session::new(id.clone(), SessionKind::Main);
         if let Some(title) = value.str("title").filter(|s| !s.is_empty()) {
             session.offer_title(title, TitleSource::Generated);
         }
-        out.sessions.push(session);
+        sink.out.sessions.push(session);
         let mut metadata = value.as_object().expect("validated export object").clone();
         metadata.remove("markdown");
         // The source reports its last update, not the time of each message.
-        out.push_event({
+        sink.push_event({
             let (at, time_accuracy) =
                 crate::time::parts(value.get("lastModifiedTime").and_then(crate::time::rfc3339));
             Event {
@@ -242,7 +245,6 @@ impl DocumentParser for Antigravity {
                 data: Json::Object(metadata),
             }
         });
-        let mut sink = Sink::new(out, records);
         let mut role = Role::Assistant;
         let mut body = String::new();
         let mut sections = Vec::new();
@@ -291,14 +293,9 @@ impl DocumentParser for Antigravity {
                 let mid = message_id(ORIGIN, &format!("{native}:{digest}:{}", *occurrence))
                     .expect("valid native ID");
                 *occurrence += 1;
-                let position = sink.position();
-                sink.out.messages.push(MessageRow {
-                    response: None,
-                    page_text: false,
-                    id_kind: polylogue_model::IdKind::Native,
-                    offset: position,
-                    end: position + 1,
-                    message: Message {
+                sink.push_message(
+                    polylogue_model::IdKind::Native,
+                    Message {
                         attrs: Default::default(),
                         id: mid.clone(),
                         session: id.clone(),
@@ -317,8 +314,7 @@ impl DocumentParser for Antigravity {
                         duration_ms: None,
                         production: Default::default(),
                     },
-                    attributes: Default::default(),
-                });
+                );
                 sink.records.record(
                     if activity { "activity" } else { "message" },
                     &RecordOutcome::Used,

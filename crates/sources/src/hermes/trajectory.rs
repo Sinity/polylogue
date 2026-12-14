@@ -12,7 +12,7 @@ use crate::RecordOutcome;
 use crate::export::{self, ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats};
 use crate::fields::{Fields, Rule};
 use crate::parse::{Output, ParseStep};
-use polylogue_model::{Document, DocumentId, DocumentPurpose, DocumentRow, NativeId, Origin};
+use polylogue_model::{Document, DocumentId, DocumentPurpose, NativeId, Origin};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -374,13 +374,9 @@ impl ExportParser for Trajectory {
         document.metadata["trajectory"] = descriptors(&facts.fields);
         document.metadata["identity"] =
             serde_json::json!({"kind":"input_scoped","input":self.input});
-        sink.out.documents.push(DocumentRow {
-            offset: 0,
-            end: 0,
-            document,
-        });
+        sink.push_document(document);
         if !limits.is_empty() {
-            sink.out.push_event({
+            sink.push_event({
                 let (at, time_accuracy) = crate::time::parts(None);
                 Event {
                     session: None,

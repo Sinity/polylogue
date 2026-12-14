@@ -6,8 +6,8 @@ use crate::origin::ParserPart;
 use crate::time::SourceTime;
 use crate::{Parse, RecordOutcome};
 use polylogue_model::{
-    Attachment, AttachmentDirection, BlobHash, Block, Document, DocumentId, DocumentPurpose,
-    DocumentRow, Json, JsonExt, NativeId, Origin,
+    Attachment, AttachmentDirection, BlobHash, Block, Document, DocumentId, DocumentPurpose, Json,
+    JsonExt, NativeId, Origin,
 };
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -107,11 +107,7 @@ impl ExportParser for SpaceCapture {
             };
             evidence(tool, &record, &page, coverage, sink)?
         };
-        sink.out.documents.push(DocumentRow {
-            offset: 0,
-            end: 0,
-            document,
-        });
+        sink.push_document(document);
         sink.records.record(tool, &RecordOutcome::Used);
         Ok(())
     }

@@ -3,7 +3,7 @@ use super::*;
 struct EmptyDocument;
 
 impl DocumentParser for EmptyDocument {
-    fn document(&self, _: &[u8], _: &mut Output, _: &mut Records) {}
+    fn document(&self, _: &[u8], _: &mut crate::document::Sink<'_>) {}
 }
 
 #[test]
@@ -11,10 +11,13 @@ fn document_parser_requires_the_whole_input() {
     let parser = Parse::Document(Box::new(EmptyDocument));
     assert!(parser.is_document());
     assert!(matches!(
-        parser.step(None, b"{}", 12),
+        parser.steps(None, b"{}", 12, false),
         Err(ParseError::NotWhole(12))
     ));
-    let (step, parser_state) = parser.step(None, b"{}", 0).unwrap();
+    let (steps, parser_state) = parser.steps(None, b"{}", 0, false).unwrap();
+    let [step] = steps.as_slice() else {
+        panic!("a document is one step")
+    };
     assert_eq!(step.consumed, 2);
     assert_eq!(parser_state, Json::Null);
 }
@@ -234,8 +237,8 @@ fn a_capture_frame_has_the_documented_literal_layout() {
 
 struct DocumentEvent;
 impl DocumentParser for DocumentEvent {
-    fn document(&self, _: &[u8], out: &mut Output, records: &mut Records) {
-        out.push_event(polylogue_model::Event {
+    fn document(&self, _: &[u8], sink: &mut crate::document::Sink<'_>) {
+        sink.push_event(polylogue_model::Event {
             session: Some(polylogue_model::SessionId::parse("example:session").unwrap()),
             kind: "metadata".into(),
             at: None,
@@ -246,7 +249,7 @@ impl DocumentParser for DocumentEvent {
             range: None,
             data: serde_json::json!({"kept":true}),
         });
-        records.record("metadata", &RecordOutcome::Used);
+        sink.records.record("metadata", &RecordOutcome::Used);
     }
 }
 
@@ -278,8 +281,8 @@ fn capture_event_ranges_name_the_capture_in_whole_and_incremental_reads() {
 
 struct FirstByte;
 impl DocumentParser for FirstByte {
-    fn document(&self, bytes: &[u8], out: &mut Output, records: &mut Records) {
-        out.push_event(polylogue_model::Event {
+    fn document(&self, bytes: &[u8], sink: &mut crate::document::Sink<'_>) {
+        sink.push_event(polylogue_model::Event {
             session: Some(polylogue_model::SessionId::parse("example:session").unwrap()),
             kind: "metadata".into(),
             at: None,
@@ -290,7 +293,7 @@ impl DocumentParser for FirstByte {
             range: None,
             data: serde_json::json!({"first": bytes[0]}),
         });
-        records.record("metadata", &RecordOutcome::Used);
+        sink.records.record("metadata", &RecordOutcome::Used);
     }
 }
 

@@ -9,7 +9,7 @@ use crate::export::{self, ExportParser, ExportState, Input, ItemSink, ScanError,
 use crate::fields::{ExpectedType as T, Fields, Rule};
 use crate::parse::{Output, Parse, ParseStep};
 use crate::{RecordOutcome, Records, content_ids};
-use polylogue_model::{Event, IdKind, Json, JsonExt, MessageRow, Session, SessionId, SessionKind};
+use polylogue_model::{Event, IdKind, Json, JsonExt, Session, SessionId, SessionKind};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -261,7 +261,7 @@ impl ExportParser for Snapshot {
         message.id = id.clone();
         for (kind, data) in diagnostics {
             let (at, quality) = (message.at, message.time_accuracy());
-            sink.out.push_event(Event {
+            sink.push_event(Event {
                 session: Some(session.clone()),
                 kind,
                 at,
@@ -273,15 +273,7 @@ impl ExportParser for Snapshot {
                 data,
             });
         }
-        sink.out.messages.push(MessageRow {
-            offset: position,
-            end: position + 1,
-            id_kind,
-            page_text: false,
-            response: None,
-            message,
-            attributes: Default::default(),
-        });
+        sink.push_message(id_kind, message);
         sink.records.record("messages", &RecordOutcome::Used);
         Ok(())
     }
