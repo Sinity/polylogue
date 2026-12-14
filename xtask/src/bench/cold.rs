@@ -102,6 +102,11 @@ pub struct ReindexArgs {
     /// or a prefix ending in `*`. Repeat to replace the defaults.
     #[arg(long = "index", default_values = ["index", "index.db*", "search-*"])]
     pub index: Vec<String>,
+    /// Run on `--archive` itself instead of a copy: a disposable writable
+    /// home the caller made for this run (a filesystem snapshot), holding
+    /// no index. It is never removed.
+    #[arg(long)]
+    pub in_place: bool,
     /// Kill and reopen this replay at a condition accepted by bench restart.
     #[arg(long = "at")]
     pub at: Vec<StopAt>,
@@ -125,6 +130,11 @@ pub struct ReparseArgs {
     /// versions and schema. The binary alone determines what needs work.
     #[arg(long, conflicts_with = "origins")]
     pub upgrade: bool,
+    /// Run on `--archive` itself instead of a copy: a disposable writable
+    /// home the caller made for this run (a filesystem snapshot). It is
+    /// never removed.
+    #[arg(long)]
+    pub in_place: bool,
     #[command(flatten)]
     pub cold: ColdArgs,
 }
@@ -1250,10 +1260,53 @@ pub fn run(
     };
     let mut removed_index = Vec::new();
     let mut reparsed_chains = None;
+    let in_place = match start {
+        Start::Sample => None,
+        Start::StoredRecord(from) => from.in_place.then_some(&from.archive),
+        Start::ParsedAgain(from) => from.in_place.then_some(&from.archive),
+    };
+    if let Some(home) = in_place {
+        if args.index_root.is_some() {
+            return Err("--in-place runs on the home's own index; drop --index-root".into());
+        }
+        run.archive = home
+            .canonicalize()
+            .map_err(|e| format!("{}: {e}", home.display()))?;
+    }
     let external_index = match start {
         Start::Sample => None,
+        Start::StoredRecord(from) if from.in_place => {
+            let index: Vec<_> = fs::read_dir(&run.archive)
+                .map_err(|e| format!("{}: {e}", run.archive.display()))?
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| from.index.iter().any(|p| index_entry(name, p)))
+                .collect();
+            if !index.is_empty() {
+                return Err(format!(
+                    "{} already holds index entries {index:?}; a reindex in place starts without one",
+                    run.archive.display()
+                ));
+            }
+            None
+        }
         Start::StoredRecord(from) => {
             removed_index = copy_without_index(&from.archive, &run.archive, &from.index)?;
+            None
+        }
+        Start::ParsedAgain(from) if from.in_place => {
+            if !run.archive.join("index").exists() {
+                return Err(format!(
+                    "{} holds no index to parse again",
+                    run.archive.display()
+                ));
+            }
+            if !from.upgrade {
+                reparsed_chains = Some(mark_parsed_by_another_parser(
+                    &run.archive.join("index/index.db"),
+                    &from.origins,
+                )?);
+            }
             None
         }
         Start::ParsedAgain(from) => {
@@ -1611,6 +1664,7 @@ pub fn run(
     let mut conditions = run.conditions(json!({
         "poll_seconds": args.poll_seconds, "reads_per_minute": args.reads_per_minute,
         "index_root": args.index_root,
+        "in_place": in_place,
         "stops": stops.iter().map(ToString::to_string).collect::<Vec<_>>(),
     }));
     if let Some(reparse) = reparse {
