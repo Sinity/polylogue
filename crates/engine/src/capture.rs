@@ -1025,24 +1025,18 @@ impl Capture {
         if progress.stored <= now.size || progress.stored < known.stored {
             return Ok(None);
         }
-        let prefix = reader
-            .stored_chain(&known.input_id, progress.chain, now.size)
-            .ok();
+        // A store failure is not evidence the prefix changed; capturing a
+        // whole new chain on it would duplicate the stored bytes.
+        let prefix = reader.stored_chain(&known.input_id, progress.chain, now.size)?;
         drop(reader);
-        let intact = match prefix {
-            Some(prefix) => {
-                read::stored_prefix_intact(
-                    path,
-                    now,
-                    prefix,
-                    &self.blobs,
-                    &self.archive.staging_dir(),
-                    times,
-                )?
-                .0
-            }
-            None => false,
-        };
+        let (intact, _) = read::stored_prefix_intact(
+            path,
+            now,
+            prefix,
+            &self.blobs,
+            &self.archive.staging_dir(),
+            times,
+        )?;
         Ok(intact.then_some(progress.chain))
     }
 
