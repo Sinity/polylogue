@@ -42,7 +42,7 @@ fn a_reopened_fold_reaches_a_renamed_command_in_its_saved_prefix() {
         .unwrap();
     let versions = super::builtin_versions();
     super::mark_moved_versions(&mut index, &versions).unwrap();
-    let interrupted = super::Pass::new(polylogue_model::Catalog::builtin(), &versions).run(
+    let interrupted = super::Pass::new(&versions).run(
         &index,
         &mut |write| {
             if write.precedes_folds() {

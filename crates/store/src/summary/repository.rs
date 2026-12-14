@@ -6,13 +6,13 @@
 //! member of its set; its `repo` comes from the lookup too, unless a record
 //! of its own named the repository (`record_repo`).
 
-use super::{Kind, Output, Summary, Version};
+use super::{Kind, Output, Summary};
 use crate::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub(super) const SUMMARY: Summary = Summary {
     name: "repository",
-    version: Version::Rules(2),
+    version: 2,
     kind: Kind::AfterOrdered(compute),
 };
 

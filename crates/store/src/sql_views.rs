@@ -9,7 +9,8 @@
 use rusqlite::Connection;
 
 /// Each view: its name and its query. Times are Unix milliseconds, costs
-/// nano-USD; an unknown value is NULL, never 0. `{title}` stands for the
+/// nano-USD, priced under the reading's catalog (`{cost}`, [`crate::cost`]);
+/// an unknown value is NULL, never 0. `{title}` stands for the
 /// session's displayed title ([`crate::session_sql::display_title`]),
 /// `{conflict}` whether annotation `a` is in conflict
 /// ([`crate::annotations::sql::in_conflict`], the rule queries use).
@@ -27,7 +28,7 @@ pub const VIEWS: &[(&str, &str)] = &[
             (SELECT b.text_id FROM main.block b WHERE b.message_pk = m.pk AND b.kind = 'text' ORDER BY b.position) bt \
             JOIN main.text t ON t.id = bt.text_id JOIN main.content_group g ON g.id = t.group_id) AS text, \
          m.input_tokens, m.output_tokens, m.cache_read_tokens, m.cache_write_tokens, \
-         m.cost_nusd, m.duplicate_of, m.on_active_path \
+         {cost} AS cost_nusd, m.duplicate_of, m.on_active_path \
          FROM main.message m JOIN main.session s ON s.pk = m.session_pk",
     ),
     (
@@ -66,6 +67,7 @@ pub(crate) fn filled(query: &str) -> String {
     query
         .replace("{title}", &crate::session_sql::display_title("s"))
         .replace("{conflict}", &crate::annotations::sql::in_conflict("a"))
+        .replace("{cost}", crate::cost::COST)
 }
 
 #[cfg(test)]

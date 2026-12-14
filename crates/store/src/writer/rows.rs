@@ -278,7 +278,6 @@ impl Pending {
     pub fn finish(
         self,
         tx: &Connection,
-        catalog: &polylogue_model::Catalog,
         work: &mut record::MessageWork,
         foreground: &HashSet<i64>,
     ) -> Result<std::collections::BTreeSet<i64>> {
@@ -288,7 +287,6 @@ impl Pending {
                 tx,
                 counter,
                 changes: &self.changes,
-                catalog,
             },
             self.names,
         )?;

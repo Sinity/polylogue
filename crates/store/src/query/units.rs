@@ -669,9 +669,9 @@ pub fn turns() -> String {
          GROUP BY g.session_pk,g.turn)",
         own_messages = fields::own_messages("m", None),
         unpriced = crate::session_sql::response_unpriced(),
-        input_tokens = crate::session_sql::response_value("input_tokens"),
-        output_tokens = crate::session_sql::response_value("output_tokens"),
-        cost = crate::session_sql::response_value("cost_nusd"),
+        input_tokens = crate::session_sql::response_value("m.input_tokens"),
+        output_tokens = crate::session_sql::response_value("m.output_tokens"),
+        cost = crate::session_sql::response_value(crate::cost::COST),
         unknown_cost = crate::session_sql::response_cost_unknown(),
     )
 }

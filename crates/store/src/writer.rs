@@ -575,7 +575,7 @@ impl IndexWriter {
         let mut index = open_index_writer(archive, &files)?;
         let page_bytes: u64 = index.query_row("PRAGMA main.page_size", [], |row| row.get(0))?;
         // A changed summary version marks every session before the worker's first pass.
-        crate::summary::mark_moved_versions(&mut index, &archive.state.prices.versions)?;
+        crate::summary::mark_moved_versions(&mut index, &crate::summary::VERSIONS)?;
         let archive_reads = open_archive_reads(archive)?;
         let (tx, rx) = sync_channel::<IndexWriterMessage>(QUEUE);
         let stop = archive.stop().clone();
@@ -1170,7 +1170,6 @@ impl IndexWriterThread {
                 let mut meter = record::WorkMeter::compose(&writer.index);
                 let foreground = pending.finish(
                     &writer.index,
-                    writer.location.price_catalog(),
                     &mut meter.messages,
                     &writer.foreground_summaries,
                 )?;
@@ -1692,11 +1691,7 @@ impl IndexWriterThread {
             for (mut write, waited_for, reply) in summary_writes.drain(..) {
                 let needs_commit = waited_for || write.precedes_folds() || write.is_waited_for();
                 let _doing = crate::activity::doing("writing session summaries");
-                let result = crate::summary::apply(
-                    &self.index,
-                    &write,
-                    &self.location.state.prices.versions,
-                );
+                let result = crate::summary::apply(&self.index, &write, &crate::summary::VERSIONS);
                 match &result {
                     Ok(applied) => {
                         if !write.precedes_folds() {
@@ -2112,7 +2107,7 @@ impl IndexWriterThread {
             let moved = capture::take_in_revisions(&tx, after, below)?;
             if !moved.is_empty() {
                 let number = bump_counter(&tx)?;
-                recompute::recompose_inputs(&tx, number, &moved, self.location.price_catalog())?;
+                recompute::recompose_inputs(&tx, number, &moved)?;
                 counter = Some(number);
             }
             content = tx.total_changes() != before;
@@ -2263,10 +2258,7 @@ impl IndexWriterThread {
                     return Err(StoreError::WriterGone);
                 }
                 inner.follow_archive()?;
-                crate::summary::mark_moved_versions(
-                    &mut inner.index,
-                    &inner.location.state.prices.versions,
-                )
+                crate::summary::mark_moved_versions(&mut inner.index, &crate::summary::VERSIONS)
             })
             .and_then(|prepared| prepared.ok_or(StoreError::WriterGone));
         match (prepared, waiting) {
@@ -2696,12 +2688,7 @@ impl IndexWriterThread {
             std::time::Duration::ZERO
         } else {
             meter.composing();
-            let foreground = unit.finish(
-                &tx,
-                self.location.price_catalog(),
-                &mut meter.messages,
-                &self.foreground_summaries,
-            )?;
+            let foreground = unit.finish(&tx, &mut meter.messages, &self.foreground_summaries)?;
             meter.composed();
             let started = std::time::Instant::now();
             self.files

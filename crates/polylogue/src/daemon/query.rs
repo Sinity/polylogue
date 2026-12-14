@@ -1190,6 +1190,25 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
             .versions
             .insert("fixed".into(), "ordinal".into());
     }
+    let began_under = cursor
+        .as_ref()
+        .map(|cursor| &cursor.context.versions)
+        .or_else(|| {
+            waiting_run
+                .and_then(|run| run.binding.original())
+                .map(|binding| &binding.replay.context.versions)
+        });
+    if let Some(began_under) = began_under
+        && began_under.get(polylogue_store::selection::PRICES_VERSION)
+            != prepared_context
+                .versions
+                .get(polylogue_store::selection::PRICES_VERSION)
+    {
+        // Costs, their totals and their order are priced on read.
+        return Err(cursor_failure(Failure::stale_cursor(
+            "the price catalog changed",
+        )));
+    }
     if program.measure.is_some()
         && let Some(previous) = &cursor
     {

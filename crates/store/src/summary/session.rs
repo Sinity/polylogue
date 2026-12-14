@@ -22,7 +22,7 @@
 //! content, so the result is the same in every arrival order.
 
 use super::ordered::{Context, OrderedSummary, ResumeCheck, SessionRow};
-use super::{Kind, Output, Summary, Version};
+use super::{Kind, Output, Summary};
 use crate::Result;
 use polylogue_model::Session;
 use rusqlite::{Connection, params};
@@ -32,7 +32,7 @@ use std::collections::BTreeMap;
 
 pub(super) const SUMMARY: Summary = Summary {
     name: "session",
-    version: Version::Rules(7),
+    version: 7,
     kind: Kind::AfterOrdered(compute),
 };
 

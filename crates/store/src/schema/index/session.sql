@@ -225,7 +225,6 @@ CREATE TABLE message (
   speed             TEXT,
   service_tier      TEXT,
   provider_cost_nusd INTEGER,
-  cost_nusd         INTEGER,
   stop_reason       TEXT,
   duration_ms       INTEGER,
   words             INTEGER NOT NULL DEFAULT 0,

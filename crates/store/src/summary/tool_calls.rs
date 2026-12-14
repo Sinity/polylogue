@@ -1,14 +1,14 @@
 //! A shell call's normalized command (a row value the writer writes with the
 //! call). The call's action comes from its origin's parser.
 
-use super::{RowValue, Version};
+use super::RowValue;
 use crate::Result;
 use rusqlite::{Connection, params};
 
 pub(super) const COMMAND_NORM: RowValue = RowValue {
     name: "command_norm",
-    version: Version::Rules(2),
-    compute: |conn, pk, _, out| {
+    version: 2,
+    compute: |conn, pk, out| {
         out.command_norm = normalize(conn, pk)?;
         Ok(())
     },

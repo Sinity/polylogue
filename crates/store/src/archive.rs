@@ -169,12 +169,12 @@ impl OpenState {
     }
 }
 
-/// The catalog and summary versions fixed when this archive is opened.
+/// The price catalog fixed when this archive is opened, which every reading
+/// prices responses under ([`crate::cost`]).
 #[derive(Debug)]
 pub(crate) struct Prices {
     pub(crate) catalog: std::sync::Arc<polylogue_model::Catalog>,
     pub(crate) hash: std::sync::Arc<str>,
-    pub(crate) versions: crate::summary::Versions,
 }
 
 impl Prices {
@@ -184,12 +184,7 @@ impl Prices {
 
     pub(crate) fn new(catalog: std::sync::Arc<polylogue_model::Catalog>) -> Self {
         let hash: std::sync::Arc<str> = catalog.hash().into();
-        let versions = crate::summary::versions(&catalog, &hash);
-        Self {
-            catalog,
-            hash,
-            versions,
-        }
+        Self { catalog, hash }
     }
 }
 

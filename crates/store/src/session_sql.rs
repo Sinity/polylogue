@@ -407,12 +407,13 @@ pub(crate) fn may_inherit(s: &str) -> String {
 pub fn cost_with_parents(s: &str) -> String {
     format!(
         "CASE WHEN {} THEN
-           (SELECT sum(m.cost_nusd) FROM json_each(pl_composed_keys({s}.pk,{s}.id)) k
+           (SELECT sum({cost}) FROM json_each(pl_composed_keys({s}.pk,{s}.id)) k
             CROSS JOIN message m ON m.pk=k.value WHERE {})
          ELSE {} END",
         may_inherit(s),
         own_responses(),
         own_cost(s),
+        cost = crate::cost::COST,
     )
 }
 
@@ -424,15 +425,18 @@ pub fn cost_complete(s: &str) -> String {
     )
 }
 
-pub(crate) fn response_value(column: &str) -> String {
-    format!("CASE WHEN {} THEN m.{column} END", own_responses())
+/// `value`, an expression over the message `m`, for an own response;
+/// NULL for any other message.
+pub(crate) fn response_value(value: &str) -> String {
+    format!("CASE WHEN {} THEN {value} END", own_responses())
 }
 
 /// A missing price or unknown response boundary, before the session-wide
 /// boundary flag. Callers exclude duplicate messages from this population.
 pub(crate) fn message_cost_unknown() -> String {
     format!(
-        "(m.role='assistant' AND m.written_by='model' AND (m.cost_nusd IS NULL OR NOT ({})))",
+        "(m.role='assistant' AND m.written_by='model' AND ({} IS NULL OR NOT ({})))",
+        crate::cost::COST,
         own_responses()
     )
 }
@@ -485,14 +489,14 @@ pub(crate) fn own_responses() -> String {
 }
 
 pub(crate) fn response_unpriced() -> String {
-    format!("({} AND m.cost_nusd IS NULL)", own_responses())
+    format!("({} AND {} IS NULL)", own_responses(), crate::cost::COST)
 }
 
-/// The sum of `column` over the own responses of the sessions `sessions`.
-pub(crate) fn own_responses_sum(sessions: &str, column: &str) -> String {
+/// The sum of `value`, an expression over the message `m`, over the own responses of the sessions `sessions`.
+pub(crate) fn own_responses_sum(sessions: &str, value: &str) -> String {
     format!(
         "(SELECT sum({}) FROM message m WHERE m.session_pk IN ({sessions}))",
-        response_value(column)
+        response_value(value)
     )
 }
 
@@ -509,7 +513,7 @@ pub(crate) fn unpriced_in(sessions: &str) -> String {
 /// sessions `sessions` (an SQL set of session keys); none when no response
 /// is priced. The field, `agg`, `compare` and `usage` all read it.
 pub(crate) fn cost_of(sessions: &str) -> String {
-    own_responses_sum(sessions, "cost_nusd")
+    own_responses_sum(sessions, crate::cost::COST)
 }
 
 #[cfg(test)]
