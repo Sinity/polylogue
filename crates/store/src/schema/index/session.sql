@@ -230,6 +230,7 @@ CREATE TABLE message (
   duration_ms       INTEGER,
   words             INTEGER NOT NULL DEFAULT 0,
   original_blocks   TEXT,                    -- source count when some original blocks are absent
+  copy_of           TEXT,                    -- the ID its source stated, shown in the origin with other content
   FOREIGN KEY (pk, statement_pk) REFERENCES message_parse(message_pk, pk) DEFERRABLE INITIALLY DEFERRED,
   CHECK ((at IS NULL) = (at_precision IS NULL)),
   CHECK (at_until IS NULL OR at_until > at)
@@ -240,6 +241,7 @@ CREATE INDEX message_session ON message(session_pk, session_order, id);
 CREATE INDEX message_parent ON message(session_pk, parent_id) WHERE duplicate_of IS NULL;
 CREATE INDEX message_time ON message(at, session_order, id);
 CREATE INDEX message_period ON message(at_until - at) WHERE at_until IS NOT NULL;
+CREATE INDEX message_copy ON message(copy_of, session_pk) WHERE copy_of IS NOT NULL;
 CREATE INDEX message_marked ON message(session_pk) WHERE on_active_path IS NOT NULL OR duplicate_of IS NOT NULL;
 
 -- A field group taken from a statement other than the selected one.

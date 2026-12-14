@@ -24,6 +24,7 @@ row! {
         pk: Option<MessagePk>,
         session_pk: Option<SessionPk>,
         owner: Option<SessionId>,
+        shown: Option<String>,
     }
 }
 
@@ -56,10 +57,14 @@ impl Lookup {
             "SELECT p.parent_id,p.child_id,p.mode,p.source_input,p.source_chain,p.source_version,
                   i.id=p.source_input AND p.chain=p.source_chain AS native,p.expected_members,
                   w.message_id,w.position,w.record_position,w.agreeing_blocks,
-                  m.pk,m.session_pk,owner.id AS owner
+                  coalesce(own.pk,m.pk),coalesce(own.session_pk,m.session_pk),
+                  CASE WHEN own.pk IS NULL THEN owner.id ELSE child.id END AS owner,coalesce(own.id,m.id) AS shown
              FROM shared_prefix p JOIN input_key i ON i.pk=p.input_pk
              {join} shared_prefix_message w ON w.prefix_pk=p.pk
-             LEFT JOIN message m ON m.id=w.message_id AND m.duplicate_of IS NULL AND (
+             LEFT JOIN session child ON child.id=p.child_id
+             LEFT JOIN message own INDEXED BY message_copy ON own.copy_of=w.message_id
+                AND own.session_pk=child.pk AND own.duplicate_of IS NULL
+             LEFT JOIN message m ON own.pk IS NULL AND m.id=w.message_id AND m.duplicate_of IS NULL AND (
                 p.mode='restated' OR m.session_pk=(SELECT pk FROM session WHERE id=p.parent_id)
                 OR EXISTS(SELECT 1 FROM message_parse o INDEXED BY message_parse_message WHERE o.message_pk=m.pk
                           AND o.message_id=w.message_id AND o.session_id=p.parent_id)
@@ -72,11 +77,13 @@ impl Lookup {
              WHERE {stored}
              UNION ALL
              SELECT p.parent_id,p.child_id,p.mode,p.source_input,p.source_chain,p.source_version,
-                    1,p.expected_members,m.id,CAST(o.position AS TEXT),CAST(o.record_position AS TEXT),
-                    NULL,m.pk,m.session_pk,owner.id
+                    1,p.expected_members,coalesce(m.copy_of,m.id),CAST(o.position AS TEXT),
+                    CAST(o.record_position AS TEXT),NULL,m.pk,m.session_pk,owner.id,m.id
              FROM message m JOIN message_parse o INDEXED BY {parse_index} ON o.message_pk=m.pk
              JOIN session owner ON owner.pk=m.session_pk
-             {prefix_join} shared_prefix p ON p.input_pk=o.input_pk AND p.chain=o.chain AND p.parent_id=owner.id
+             {prefix_join} shared_prefix p ON p.input_pk=o.input_pk AND p.chain=o.chain
+               AND (p.parent_id=owner.id OR (m.copy_of IS NOT NULL AND p.child_id=owner.id
+                                             AND p.parent_id=o.session_id))
              JOIN input_key i ON i.pk=p.input_pk
              WHERE {chain} AND m.duplicate_of IS NULL AND p.mode='from_chain'
                AND p.source_input=i.id AND p.source_chain=p.chain"
@@ -87,7 +94,7 @@ impl Lookup {
                 " UNION ALL
                  SELECT owner.id,o.session_id,'restated',i.id,o.chain,ps.parser_version,
                         1,NULL,m.id,CAST(o.position AS TEXT),CAST(o.record_position AS TEXT),
-                        CASE WHEN {agreement} THEN selected.blocks_hash END,m.pk,m.session_pk,owner.id
+                        CASE WHEN {agreement} THEN selected.blocks_hash END,m.pk,m.session_pk,owner.id,m.id
                  FROM message_parse o JOIN message m ON m.pk=o.message_pk
                  JOIN session owner ON owner.pk=m.session_pk
                  JOIN message_parse selected ON selected.pk=m.statement_pk
@@ -150,12 +157,12 @@ impl Copies {
             observed.native |= row.native;
             observed.expected = observed.expected.max(row.expected_members);
             if let Some(id) = &row.message_id {
-                let key = match (row.pk, row.session_pk, row.owner.as_ref()) {
-                    (Some(message_pk), Some(session_pk), Some(owner)) => Some(Key {
+                let key = match (row.pk, row.session_pk, row.owner.as_ref(), &row.shown) {
+                    (Some(message_pk), Some(session_pk), Some(owner), Some(shown)) => Some(Key {
                         session_pk,
                         session: owner.clone(),
                         message_pk,
-                        id: id.to_string(),
+                        id: shown.clone(),
                     }),
                     _ => None,
                 };
@@ -204,11 +211,15 @@ impl Copies {
             }
             for ((message, position), key) in observed.members {
                 match key {
-                    Some(key) if key.session_pk != frame.pk => frame.copied.push(CopiedKey {
-                        source: run.source.clone(),
-                        position,
-                        key,
-                    }),
+                    // The child's own message for an ID its origin shows
+                    // otherwise takes the copied slot in place of the origin's.
+                    Some(key) if key.session_pk != frame.pk || key.id != message.to_string() => {
+                        frame.copied.push(CopiedKey {
+                            source: run.source.clone(),
+                            position,
+                            key,
+                        })
+                    }
                     Some(_) => {} // The child's own slot is canonical.
                     None => frame.issues.push(ParentIssue::MissingCopiedMessage {
                         run: Box::new(run.clone()),

@@ -97,7 +97,9 @@ impl<'a> Reader<'a> {
         let Some(pk) = self.session_pk(id)? else {
             return Ok((Vec::new(), Parents { issues: Vec::new() }, false));
         };
-        let (keys, issues, unstored) = parent_keys(self.conn()?, pk, id, KeyScope::Inherited)?;
+        let (mut keys, issues, unstored) = parent_keys(self.conn()?, pk, id, KeyScope::Inherited)?;
+        // The session's own message for a copied ID is read with its own rows.
+        keys.retain(|key| key.session_pk != pk);
         let parents = Parents { issues };
         if keys.is_empty() {
             return Ok((Vec::new(), parents, unstored));
