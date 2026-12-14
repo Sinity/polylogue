@@ -582,6 +582,37 @@ fn import_jobs_text(jobs: &[crate::browser::import_job::JobSummary]) -> String {
     out
 }
 
+/// An answer's failure line and the shared footer (position, hint,
+/// correction, candidates, missing coverage, left out, notes and next calls)
+/// for `via`. The failure line names the product code, so an agent can
+/// branch on it; the rest is the shared renderer's. The whole text is
+/// escaped again with the terminal escape, which also neutralizes
+/// bidirectional overrides the shared escape keeps.
+pub(crate) fn answer_diagnostics(
+    answer: &command_surface::Answer<Value>,
+    via: command_surface::Via,
+    style: DiagnosticStyle,
+) -> String {
+    let mut text = String::new();
+    if let Some(failure) = answer.failure() {
+        let code = failure.code.as_deref().unwrap_or(failure.kind.name());
+        let _ = match style {
+            DiagnosticStyle::Agent => writeln!(text, "error ({code}): {}", failure.message),
+            DiagnosticStyle::Cli => writeln!(text, "{code}: {}", failure.message),
+        };
+    }
+    text.push_str(&crate::commands::declarations().render_footer(via, answer));
+    polylogue_render::terminal::escape(&text)
+}
+
+/// How a failure line reads: `error (code): message` for a model, and
+/// `code: message` under the command line's `polylogue:` prefix.
+#[derive(Clone, Copy)]
+pub(crate) enum DiagnosticStyle {
+    Agent,
+    Cli,
+}
+
 /// A suggested request already offered as a next call needs only one rendering.
 pub(crate) fn separate_suggestion<'a>(
     failure: &'a command_surface::Failure,
@@ -590,34 +621,23 @@ pub(crate) fn separate_suggestion<'a>(
     failure.suggestion().filter(|suggestion| !matches!(suggestion, command_surface::Suggestion::Request(call) if next.iter().any(|offer| &offer.request == call)))
 }
 
-/// A failure with every correction, next line and note carried by its reply.
+/// A failure with every correction, next line and note carried by its reply,
+/// in the command line's style: each line under the `polylogue:` prefix, the
+/// first one emphasized.
 pub(crate) fn failure(answer: &command_surface::Answer<Value>, color: bool) -> String {
-    let mut text = String::new();
-    if let Some(failure) = answer.failure() {
-        let code = failure.code.as_deref().unwrap_or(failure.kind.name());
-        text.push_str(&diagnostic(
-            code,
-            &failure.message,
-            separate_suggestion(failure, &answer.envelope.next)
-                .and_then(|_| crate::protocol::suggestion_text(failure))
-                .as_deref(),
+    let text = answer_diagnostics(answer, command_surface::Via::Cli, DiagnosticStyle::Cli);
+    let mut lines = text.lines();
+    let mut out = String::new();
+    if let Some(first) = lines.next() {
+        out.push_str(&polylogue_render::terminal::heading(
+            &format!("polylogue: {first}\n"),
             color,
         ));
-        if let Some(hint) = &failure.hint {
-            text.push_str(&diagnostic("hint", hint, None, color));
-        }
-        for candidate in failure.candidates() {
-            let _ = writeln!(text, "  {}", polylogue_render::terminal::escape(candidate));
-        }
     }
-    for next in &answer.envelope.next {
-        let line = crate::protocol::person_line(&next.request);
-        text.push_str(&diagnostic(&next.label, &line, None, color));
+    for line in lines {
+        let _ = writeln!(out, "polylogue: {line}");
     }
-    for note in crate::protocol::notes(answer) {
-        text.push_str(&diagnostic("note", note, None, color));
-    }
-    text
+    out
 }
 
 /// One escaped diagnostic for local and remote CLI failures. JSON uses its own encoder.

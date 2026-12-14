@@ -55,47 +55,36 @@ pub fn tools() -> Vec<Value> {
 /// One text form for a failure: its code, message and runnable correction,
 /// so an agent can retry with it as given.
 fn error_text(failure: &command_surface::Failure) -> String {
-    diagnostic(failure, &[])
+    agent_diagnostics(&Answer::error(failure.clone()))
 }
 
-fn diagnostic(failure: &command_surface::Failure, next: &[command_surface::Next]) -> String {
-    let code = failure.code.clone().unwrap_or_else(|| {
-        serde_json::to_value(failure.kind)
-            .ok()
-            .and_then(|kind| kind.as_str().map(str::to_owned))
-            .unwrap_or_default()
-    });
-    let mut text = format!("error ({code}): {}", failure.message);
-    if crate::cli::print::separate_suggestion(failure, next).is_some()
-        && let Some(suggestion) = crate::protocol::suggestion_text(failure).as_deref()
-    {
-        text.push_str(&format!("\ntry: {suggestion}"));
-    }
-    if let Some(hint) = &failure.hint {
-        text.push_str(&format!("\nhint: {hint}"));
-    }
-    for candidate in failure.candidates() {
-        text.push_str(&format!("\n  {candidate}"));
-    }
-    polylogue_render::terminal::escape(&text)
+fn agent_diagnostics(answer: &Answer<Value>) -> String {
+    crate::cli::print::answer_diagnostics(
+        answer,
+        command_surface::Via::Mcp,
+        crate::cli::print::DiagnosticStyle::Agent,
+    )
+    .trim_end_matches('\n')
+    .to_owned()
 }
 
 fn bad_request(message: &str) -> String {
     polylogue_render::terminal::escape(&format!("error (bad_request): {message}"))
 }
 
-/// The text content beside the structured answer. In JSON mode the value
-/// travels only as structured data, with diagnostics still available as text.
+/// The text content beside the structured answer: the value's rendering,
+/// then the shared failure and footer lines. In JSON mode the value travels
+/// only as structured data, with diagnostics still available as text.
 fn format_answer(
     command: &Command,
     answer: &Answer<Value>,
     format: command_surface::Format,
 ) -> String {
-    let mut parts = Vec::new();
+    let mut text = String::new();
     if format != command_surface::Format::Json
         && let Some(value) = answer.value()
     {
-        let text = if command.name == "rows" {
+        let rendered = if command.name == "rows" {
             match LineAnswer::deserialize(value) {
                 Ok(line) => crate::cli::print::line_for(
                     &line,
@@ -107,47 +96,26 @@ fn format_answer(
         } else {
             polylogue_render::terminal::json(value, command.name != "status")
         };
-        if !text.is_empty() {
-            parts.push(text);
+        text = rendered;
+    }
+    let diagnostics = agent_diagnostics(answer);
+    if !diagnostics.is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
         }
+        text.push_str(&diagnostics);
     }
-    if let Some(error) = answer.failure() {
-        parts.push(diagnostic(error, &answer.envelope.next));
-    }
-    for note in crate::protocol::notes(answer) {
-        parts.push(format!(
-            "note: {}",
-            polylogue_render::terminal::escape(note)
-        ));
-    }
-    for next in &answer.envelope.next {
-        parts.push(format!("next: {}", call_text(&next.request)));
-    }
-    parts.join("\n")
-}
-
-/// The call that runs `request` on the smallest tool that can, as a model
-/// writes it: the tool's name, then its arguments.
-fn call_text(request: &command_surface::RunnableRequest) -> String {
-    let call = crate::commands::declarations()
-        .mcp_call(request)
-        .expect("tool request");
-    format!(
-        "{} {}",
-        call["name"].as_str().unwrap_or_default(),
-        call["arguments"]
-    )
+    text
 }
 
 fn refusal(
     failure: command_surface::Failure,
     next: Option<command_surface::Next>,
 ) -> (String, Value, bool) {
-    let text = error_text(&failure);
     let mut answer = Answer::<Value>::error(failure);
     answer.envelope.next.extend(next);
     (
-        text,
+        agent_diagnostics(&answer),
         serde_json::to_value(answer).expect("failure serializes"),
         true,
     )
@@ -159,16 +127,13 @@ fn refusal_with_call(
     failure: command_surface::Failure,
     request: command_surface::RunnableRequest,
 ) -> (String, Value, bool) {
-    let correction = call_text(&request);
-    let mut result = refusal(
+    refusal(
         failure,
         Some(command_surface::Next {
-            label: correction.clone(),
+            label: "corrected call".into(),
             request,
         }),
-    );
-    result.0.push_str(&format!("\nnext: {correction}"));
-    result
+    )
 }
 
 /// A `tools/call`: the tool's operation named by the call, run with its
