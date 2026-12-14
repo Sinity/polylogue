@@ -166,7 +166,7 @@ pub fn new_action(
             .as_bytes(),
     );
     Ok(NewChatAction {
-        id: uuid::Uuid::now_v7().to_string(),
+        id: resource_id(request_key, "chat-action", 0),
         request_key: request_key.to_owned(),
         request_hash,
         request,
@@ -177,15 +177,34 @@ pub fn new_action(
     })
 }
 
-/// A file's attachment row, once its bytes are stored under `blob`.
-pub fn attachment(file: &ChatFile, blob: BlobHash) -> ChatAttachment {
+/// The `n`th file's attachment row for `request`, once its bytes are
+/// stored under `blob`.
+pub fn attachment(request: &str, n: usize, file: &ChatFile, blob: BlobHash) -> ChatAttachment {
     ChatAttachment {
-        id: uuid::Uuid::now_v7().to_string(),
+        id: resource_id(request, "chat-attachment", n),
         blob,
         name: file.name.clone(),
         media_type: file.media_type.clone(),
         size: file.bytes.len() as u64,
     }
+}
+
+/// Names the `n`th `role` resource the accepted request `request` creates.
+/// The stored request carries this name, so a retry of the same request
+/// states the same intent and replays its receipt instead of conflicting
+/// with a freshly generated one.
+pub(crate) fn resource_id(request: &str, role: &str, n: usize) -> String {
+    let mut hasher = blake3::Hasher::new_derive_key("polylogue browser resource id");
+    for part in [request.as_bytes(), role.as_bytes()] {
+        hasher.update(&(part.len() as u64).to_le_bytes());
+        hasher.update(part);
+    }
+    hasher.update(&(n as u64).to_le_bytes());
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+    uuid::Builder::from_custom_bytes(bytes)
+        .into_uuid()
+        .to_string()
 }
 
 pub(super) fn iso(ms: i64) -> Option<String> {

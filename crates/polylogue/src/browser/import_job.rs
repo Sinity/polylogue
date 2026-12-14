@@ -2,7 +2,7 @@
 //! The daemon's writer stores them ([`polylogue_store::import_jobs`]);
 //! this module checks requests and shapes the answers.
 
-use super::actions::{ChatActionRefusal, iso, providers_where};
+use super::actions::{ChatActionRefusal, iso, providers_where, resource_id};
 use polylogue_model::user::NewImportJob;
 use polylogue_model::user::{IMPORT_JOB_CLAIM_MS, ImportJob, ImportJobStatus};
 use serde::{Deserialize, Serialize};
@@ -13,9 +13,13 @@ pub fn providers() -> impl Iterator<Item = &'static str> {
     providers_where(|web| web.import_job)
 }
 
-/// Checks a start request: a known provider, and `since` as a date or a
-/// timestamp.
-pub fn new_job(provider: &str, since: Option<&str>) -> Result<NewImportJob, ChatActionRefusal> {
+/// Checks the start request `request`: a known provider, and `since` as a
+/// date or a timestamp.
+pub fn new_job(
+    request: &str,
+    provider: &str,
+    since: Option<&str>,
+) -> Result<NewImportJob, ChatActionRefusal> {
     if !providers().any(|p| p == provider) {
         return Err(ChatActionRefusal(
             polylogue_model::Code::UnsupportedProvider,
@@ -35,7 +39,7 @@ pub fn new_job(provider: &str, since: Option<&str>) -> Result<NewImportJob, Chat
         })
         .transpose()?;
     Ok(NewImportJob {
-        id: uuid::Uuid::now_v7().to_string(),
+        id: resource_id(request, "import-job", 0),
         provider: provider.to_owned(),
         since,
     })
