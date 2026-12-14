@@ -213,7 +213,6 @@ pub(crate) fn step_words(before: &[String], current: &str) -> Vec<(String, Strin
         Some("judge") => &[
             ("accept", "the annotation holds"),
             ("reject", "the annotation does not hold"),
-            ("defer", "decide later"),
         ],
         Some("answer") => &[
             ("allow", "let the waiting request run"),

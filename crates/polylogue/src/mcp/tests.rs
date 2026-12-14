@@ -289,7 +289,7 @@ fn tools_answer_with_the_daemon_and_refuse_bad_calls() {
     .unwrap_err();
     assert_eq!(
         e,
-        "read failed\n\nerror (not_found): no session claude-code:nope"
+        "read failed\nerror (not_found): no session claude-code:nope"
     );
 }
 
@@ -976,7 +976,7 @@ fn generated_mcp_follow_up_preserves_the_accepted_request() {
     assert!(failed, "{text}");
     assert!(text.contains("synthetic refusal"), "{text}");
     assert!(text.contains("note: synthetic note"), "{text}");
-    assert!(text.contains("next: polylogue_read"), "{text}");
+    assert!(text.contains("next: continue: polylogue_read"), "{text}");
     assert!(!text.contains("synthetic partial value"), "{text}");
     assert_eq!(structured["value"]["text"], "synthetic partial value");
     peer.join().unwrap();

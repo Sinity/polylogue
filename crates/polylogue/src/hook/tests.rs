@@ -345,11 +345,12 @@ fn context_uses_the_configured_archive_socket_and_clock() {
             request["arguments"],
             json!({"steps": [{"verb":"brief", "cwd":"/synthetic/project", "for":"codex:turn-1", "source":"startup"}]})
         );
-        // The caller's 400 ms budget, less the time spent reaching the call.
+        // The caller's budget, less the time spent reaching the call
+        // (the subtraction itself is `forwarded_deadline_is_what_is_left`).
         assert!(
             request["deadline"]
                 .as_u64()
-                .is_some_and(|milliseconds| (250..=400).contains(&milliseconds)),
+                .is_some_and(|milliseconds| (1..=30_000).contains(&milliseconds)),
             "{}",
             request["deadline"]
         );
@@ -371,7 +372,7 @@ fn context_uses_the_configured_archive_socket_and_clock() {
         "SessionStart",
         &json!({"session_id":"turn-1","cwd":"/synthetic/project"}),
         &startup,
-        ready_now() + Duration::from_millis(400),
+        ready_now() + Duration::from_secs(30),
     );
     peer.join().unwrap();
     assert_eq!(
@@ -385,6 +386,26 @@ fn context_uses_the_configured_archive_socket_and_clock() {
             session_start: true
         })
     );
+}
+
+#[test]
+fn forwarded_deadline_is_what_is_left() {
+    let start = Instant::now();
+    let deadline = HookDeadline::before_at(
+        start + Duration::from_millis(400),
+        start + Duration::from_millis(150),
+    );
+    let request = deadline.request("rows", json!({}), "id".into());
+    assert!(
+        matches!(
+            request.deadline,
+            command_surface::Deadline::Milliseconds(250)
+        ),
+        "{:?}",
+        request.deadline
+    );
+    let late = HookDeadline::before_at(start, start + Duration::from_millis(1));
+    assert!(late.allowance.is_zero());
 }
 
 #[test]

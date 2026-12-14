@@ -30,7 +30,12 @@ fn config(cases: u32) -> ProptestConfig {
 
 fn query_config() -> ProptestConfig {
     ProptestConfig {
-        rng_seed: RngSeed::Fixed(42),
+        // A seed from the environment (the gate's pin, or the scheduled
+        // exploration's random one) decides; otherwise the usual one.
+        rng_seed: match ProptestConfig::default().rng_seed {
+            RngSeed::Random => RngSeed::Fixed(42),
+            seed => seed,
+        },
         ..config(48)
     }
 }

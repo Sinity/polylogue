@@ -61,5 +61,8 @@ fn explain_preserves_query_error_kinds_and_correction_hints() {
     )
     .unwrap_err();
     assert!(error.starts_with("error (invalid_query):"), "{error}");
-    assert!(error.contains("try: \"unclosed phrase\""), "{error}");
+    assert!(
+        error.contains("did you mean: \"unclosed phrase\""),
+        "{error}"
+    );
 }

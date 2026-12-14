@@ -139,9 +139,10 @@ fn a_file_written_now_waits_for_one_part_of_a_long_parse() {
         fault::wait_held_within(Duration::from_secs(60)),
         "the long session's parse never began"
     );
+    fault::arm("watch.event", "now.jsonl", Action::Record, 0, u32::MAX);
     w.append("now.jsonl", &user("n1", "now", "written now"));
     // The watcher has the new file before the held part goes on.
-    std::thread::sleep(Duration::from_millis(300));
+    fault::wait_recorded("watch.event");
     fault::release();
     until("the file written now", || w.texts("now").len() == 1);
     let (parsed, stored) = parsed_of(&w, "long.jsonl");
@@ -321,8 +322,10 @@ fn a_file_written_now_waits_for_one_range_of_a_long_capture() {
         fault::wait_held_within(Duration::from_secs(60)),
         "the long file's third range was never read"
     );
+    fault::arm("watch.event", "known.jsonl", Action::Record, 0, u32::MAX);
     w.append("known.jsonl", &user("k2", "known", "written now"));
-    std::thread::sleep(Duration::from_millis(300));
+    // The watcher has the appended file before the held range goes on.
+    fault::wait_recorded("watch.event");
     fault::release();
     until("the line written now", || w.texts("known").len() == 2);
     let (_, stored) = parsed_of(&w, "long.jsonl");
@@ -797,8 +800,8 @@ fn a_loop_told_to_stop_begins_nothing_more() {
     let mut run = running(&w, 1);
     assert!(fault::wait_held_within(Duration::from_secs(60)));
     run.tx.send(LoopMsg::Stop).unwrap();
-    // The loop has the message and waits for the running parse.
-    std::thread::sleep(Duration::from_millis(300));
+    // The loop has taken the message and waits for the running parse.
+    until("the loop to take the stop message", || run.tx.is_empty());
     fault::release();
     run.looping.take().unwrap().join().unwrap();
     let begun = fault::recorded("parse");

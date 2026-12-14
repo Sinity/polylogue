@@ -69,7 +69,7 @@ fn verb_positions_complete_verbs_and_their_closed_words() {
     // A verb's closed words; a verb owed free text is offered nothing.
     assert_eq!(
         values(step_words(&words(&["annotation:x", "judge"]), "")),
-        ["accept", "reject", "defer"]
+        ["accept", "reject"]
     );
     assert_eq!(
         values(step_words(&words(&["session:codex:x", "answer"]), "a")),
