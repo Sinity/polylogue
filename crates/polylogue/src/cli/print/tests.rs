@@ -78,6 +78,7 @@ fn terminal_printers_escape_archived_text() {
         &protocol::browser::ImportJobAnswer::Current(protocol::browser::ImportJobCurrent {
             job: Some(Box::new(job)),
             claim: None,
+            repeat: false,
         }),
         TextStyle::Plain,
     ));

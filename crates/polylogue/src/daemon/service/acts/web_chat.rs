@@ -106,7 +106,7 @@ fn queue(
     attach: &[PathBuf],
 ) -> Result<Answer<ChatAnswer>, Failure> {
     let files = check_queue(call, &request, attach)?;
-    let stored = chat::store_files(call.daemon, call.request_id, &files)?;
+    let stored = chat::store_files(call.daemon, &files)?;
     Ok(
         match actions::new_action(
             call.request_id,
