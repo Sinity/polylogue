@@ -105,7 +105,7 @@ The last paragraph has no slot comment: someone just wrote it, and check-in make
 | an element with no slot comment | a new annotation (kind from its prefix) and a slot, under the heading above, between its neighbours |
 | a heading line added, renamed or re-levelled | a heading slot written or revised |
 | a slot comment in a new place | a slot move: new parent and position from its neighbours |
-| a slot comment gone | nothing; the reply lists `2 slots missing, not withdrawn`; `--withdraw-missing` withdraws those slots, and what they showed survives |
+| a slot comment gone | nothing; the reply lists `2 slots missing, not withdrawn`; `--withdraw-missing` (planned, not built) will withdraw those slots, and what they showed survives |
 | `fixed` ↔ `current` changed | a slot revision of its mode |
 | an excerpt's quote trimmed | the excerpt narrows to the trimmed text's span (contiguous, or with `…` gaps in order); text that is not in the source is refused: `this text is not in codex:01a20000-0005` |
 | a new quotation with a source line | cite by quote ([page-text.md](page-text.md#cite-by-quote)): a new excerpt slot |

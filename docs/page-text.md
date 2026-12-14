@@ -81,6 +81,8 @@ A citation of captured text proves what it quoted three ways: the hash of the ci
 
 ### Citation lines
 
+Planned, not built: `read --format citation` and `--to clipboard` are refused as not built.
+
 `read --format citation` prints, for any selection, footnote definitions ready to paste: one line per item, and a query of messages one line per hit.
 
 ```text
@@ -159,7 +161,7 @@ A page cannot judge whether text is true; it shows which text is grounded.
 - **Queries**: `polylogue uncited` (agent text on pages with no citation) and `polylogue changed-sources` (citations whose source changed, went missing or was withdrawn, grouped by page) are built-in ([saved-queries.md](saved-queries.md#built-in-saved-queries)).
 - **Never a gate.** Uncited text is written, shown and briefed, marked. Removing a citation is allowed and the reply reports it ([page-working-copy.md](page-working-copy.md#check-in)).
 
-An agent drafting a page works so that its grounding is visible: `brief` of the topic, read the hits, `read --format citation` on what it relies on, write prose whose every statement carries a footnote, check in. The reply lists the citations pinned, the quotations refused (`not in the source`) and the paragraphs left uncited ([agents.md](agents.md)).
+An agent drafting a page works so that its grounding is visible: `brief` of the topic, read the hits, `read --format citation` (planned, not built) on what it relies on, write prose whose every statement carries a footnote, check in. The reply lists the citations pinned, the quotations refused (`not in the source`) and the paragraphs left uncited ([agents.md](agents.md)).
 
 ## Laws
 

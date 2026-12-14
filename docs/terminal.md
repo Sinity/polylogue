@@ -75,7 +75,7 @@ The picker and the web use the same letter for the same act wherever both offer 
 | toggle the preview | `Ctrl-/` |
 | cancel | `Esc` |
 
-Over annotations, three more keys make the one-key judging loop: each records a judgment of the highlighted annotation at its shown revision and moves to the next row; moving past a row writes nothing, and each judgment prints its undo line when the picker closes ([judging.md](judging.md)).
+Planned, not built: over annotations, three more keys will make the one-key judging loop: each records a judgment of the highlighted annotation at its shown revision and moves to the next row; moving past a row writes nothing, and each judgment prints its undo line when the picker closes ([judging.md](judging.md)).
 
 | Act, over annotations | Key |
 |---|---|
@@ -83,7 +83,7 @@ Over annotations, three more keys make the one-key judging loop: each records a 
 | reject | `Ctrl-x` |
 | defer | `Ctrl-d` |
 
-Accept and defer are the web's `a` and `d` with Ctrl; reject is `Ctrl-x` because `Ctrl-r` reads. Every other write is typed on the line: `polylogue review pick judge accept` judges the chosen annotations.
+These keys are not bound yet. Accept and defer are the web's `a` and `d` with Ctrl; reject is `Ctrl-x` because `Ctrl-r` reads. Every other write is typed on the line: `polylogue review pick judge accept` judges the chosen annotations.
 
 ## The editor
 
@@ -182,7 +182,7 @@ annotate  note 'TEXT' --as KIND   tag NAME   edit ['TEXT']   withdraw   judge ac
 act       send 'TEXT'   answer allow|deny|'TEXT'   interrupt   resume [--in HARNESS]
 queries   'rate limit'   'repo:sinex since:7d'   'tool_calls where outcome:error | group by tool | count'
 saved     waiting · running · recent · unfinished · review · notices · yours: failing …
-pages     page:NAME read [--view contents]   page:NAME edit (your editor)   ROWS save page:NAME --section S [--as FORM]
+pages     page:NAME read                     page:NAME edit (your editor)   ROWS save page:NAME --section S [--as FORM]
 commands  status · start 'TEXT' · import PATH|chatgpt · set [KEY VALUE] · web · embed · install · demo · dev
 rows      @3  @2-5  @1,4  @all   (this terminal)     a plain word searches; Tab completes everything
 any line  --explain (how it is read, runs nothing) · --dry-run (what it would do) · --all (every matched row)
@@ -193,7 +193,7 @@ more      polylogue help VERB · help query · help fields · help views · help
 - The `queries`, `saved` and `try` lines show the Morrow values.
 - **`polylogue help VERB`** (and `VERB --help`): the sentence, its words and options with their allowed values, its forms (for `brief`: alone, of a session "take it over", of a search "recall", of other rows), its default selection if any, and two to four examples with their first output lines on Morrow (hand-written goldens, never regenerated from output and never run at build time: [testing.md](testing.md#goldens)). `help COMMAND` is the same for a command.
 - **Topics:** `help query` (the grammar and the query language in one screen), `help fields [UNIT]`, `help units`, `help transforms`, `help capabilities` page the generated declarations; `help views` lists each view of `read` with what it reads and shows; `help COMMAND` gives each row of the command with its sentence, why it is a command, its options and examples; `help kinds`, `help keys` and `help saved` are designed and not built, and answer `not_built` naming this section. Over MCP `help(topic)` pages them at about 1,000 tokens a page.
-- **`help --all`** is the full reference and the agents' skill file: every verb, command, option, unit and field, with each row's reason. `help capabilities` publishes every operation's argument and reply schemas, the arguments the MCP tool list leaves out included ([interfaces.md](interfaces.md#operation-table)). `polylogue help --to browser` (or `--format html|markdown --to FILE`) gives a printable page (designed, not built).
+- **`help --all`** is the full reference and the agents' skill file: every verb, command, option, unit and field, with each row's reason. `help capabilities` publishes every operation's argument and reply schemas, the arguments the MCP tool list leaves out included ([interfaces.md](interfaces.md#operation-table)). `polylogue help --to browser` (planned, not built; or `--format html|markdown --to FILE`) gives a printable page (designed, not built).
 - `help` lists the first-word rule in one line: a word that is also a command runs the command, and inner quotes search for it.
 
 ## Explain

@@ -487,7 +487,7 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "install",
-        help: "Install harness hooks, Chrome or shell integration, or authorize Google Drive; --dry-run previews the installation",
+        help: "Install harness hooks, Chrome or shell integration, or authorize Google Drive; --dry-run previews shell, Chrome or Drive installation (harness targets: planned, not built)",
         run: configured_local::<local::arguments::Install>(local::install),
         examples: &["polylogue install zsh --dry-run"],
         ..CLI
