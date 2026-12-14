@@ -505,6 +505,33 @@ impl<'c> CompositionWork<'_, 'c> {
             }
         }
         let tx = self.tx();
+        // A link names which of two conversations is the origin of a message
+        // both state with different content: compose those messages again.
+        for statement in &links {
+            let (parent, child, ..): (
+                String,
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            ) = serde_json::from_slice(statement)?;
+            for session in [parent, child] {
+                let shown = self.ids.session(&session)?;
+                let Some(pk) = self.session_pk(&shown)? else {
+                    continue;
+                };
+                for origin in tx
+                    .prepare_cached(
+                        "SELECT DISTINCT copy_of FROM message INDEXED BY message_copy
+                         WHERE copy_of IS NOT NULL AND session_pk=?1",
+                    )?
+                    .query_map([pk], |row| row.get::<_, String>(0))?
+                {
+                    message_ids.entry(origin?).or_default();
+                }
+            }
+        }
         // Resolve old and new source names together at the commit position.
         // Whole composition also visits every row previously shown there.
         let mut scopes = BTreeMap::new();

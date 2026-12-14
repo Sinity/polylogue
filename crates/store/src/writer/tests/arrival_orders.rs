@@ -1934,3 +1934,82 @@ mod twenty_thousand_generated_worlds {
     }
     two_thousand_cases!(first second third fourth fifth sixth seventh eighth ninth tenth);
 }
+
+/// A message ID two conversations state with different content shows in
+/// each what its own source recorded, whichever arrives first: the origin
+/// keeps the ID, and the copy's file shows its own message, named from the
+/// ID and its text, in the origin's place when the copy is read.
+#[test]
+fn a_message_two_conversations_state_differently_shows_each_its_own_source() {
+    use polylogue_model::{CopyMode, CopyObservation, CopyRun};
+    let mut names = Vec::new();
+    for origin_first in [true, false] {
+        let w = test_archive();
+        let first = text_message("h1", "s", Role::User, "the original text", None);
+        let second = text_message("h2", "s", Role::User, "the same after", None);
+        let origin = batch(
+            "origin",
+            Route::Live,
+            0,
+            vec![row(0, first.clone()), row(1, second.clone())],
+            &["s"],
+        );
+        let redacted = text_message("h1", "s", Role::User, "[redacted]", None);
+        let own = text_message("b1", "b", Role::User, "the copy's own prompt", None);
+        let mut copy = batch(
+            "copy",
+            Route::Live,
+            0,
+            vec![row(0, redacted), row(1, second), row(2, own)],
+            &["b"],
+        );
+        copy.parse[0].output.copies.push(CopyObservation::Source {
+            run: CopyRun {
+                parent: sid("s"),
+                child: sid("b"),
+                mode: CopyMode::FromChain,
+                source: None,
+            },
+            expected_members: None,
+        });
+        let (a, b) = if origin_first {
+            (origin, copy)
+        } else {
+            (copy, origin)
+        };
+        w.store_reading(a, Some(&SOURCE_RECORD)).unwrap();
+        assert!(w.writer.flush().unwrap().errors.is_empty());
+        w.store_reading(b, Some(&SOURCE_RECORD)).unwrap();
+        let report = w.writer.flush().unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let when = format!("origin first: {origin_first}");
+        assert_eq!(
+            texts(&w, "s"),
+            ["the original text", "the same after"],
+            "{when}"
+        );
+        let pool = ReadPool::open(&w.archive).unwrap();
+        let r = pool.reader().unwrap();
+        let read: Vec<String> = r
+            .messages(&sid("b"), true)
+            .unwrap()
+            .iter()
+            .map(Message::text)
+            .collect();
+        assert_eq!(
+            read,
+            ["[redacted]", "the same after", "the copy's own prompt"],
+            "{when}"
+        );
+        let rows = query(
+            &w,
+            "SELECT m.id, m.copy_of FROM message m JOIN session s ON s.pk=m.session_pk
+             WHERE s.id='claude-code:b' ORDER BY m.session_order",
+        );
+        assert_eq!(rows.len(), 2, "{when}: {rows:?}");
+        assert_eq!(rows[0]["copy_of"], "claude-code:h1", "{when}");
+        names.push(rows[0]["id"].clone());
+    }
+    assert_eq!(names[0], names[1], "the name does not depend on arrival");
+    assert!(names[0].as_str().unwrap().starts_with("claude-code:b~"));
+}
