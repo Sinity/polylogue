@@ -225,10 +225,10 @@ pub(in crate::writer) fn write_messages(
             let origin = shown.split_once(':').map_or("", |(origin, _)| origin);
             for copy in &copies {
                 for &call in &named {
-                    let as_stated =
-                        crate::writer::identity::renamed(&format!("{origin}:{call}"), &shown, copy)
-                            .and_then(|id| id.split_once(':').map(|(_, call)| call.to_owned()))
-                            .unwrap_or_else(|| call.to_owned());
+                    let as_stated = dependents
+                        .ids
+                        .call_as_stated(&shown, copy, origin, call)?
+                        .unwrap_or_else(|| call.to_owned());
                     if tx.exists(
                         "SELECT EXISTS(SELECT 1 FROM background_outcome
                          WHERE session_id=?1 AND call_id IN (?2, ?3))",

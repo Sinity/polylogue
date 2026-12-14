@@ -931,8 +931,9 @@ impl<'c> CompositionWork<'_, 'c> {
         for stated in self.ids.stated(session)? {
             // The call as a copy names it, where the session's name for it
             // comes from the copy's.
-            let as_stated = super::identity::renamed(&format!("{origin}:{call}"), session, &stated)
-                .and_then(|id| id.split_once(':').map(|(_, call)| call.to_owned()))
+            let as_stated = self
+                .ids
+                .call_as_stated(session, &stated, origin, call)?
                 .unwrap_or_else(|| call.to_owned());
             let rows = self
                     .tx()

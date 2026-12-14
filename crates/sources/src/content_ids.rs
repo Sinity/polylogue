@@ -45,8 +45,8 @@ pub fn unnumbered_message_id(
         .ok()?
         .to_hex();
     Some(format!(
-        "{}~{}-{}",
-        session.native().as_str(),
+        "{}{}-{}",
+        polylogue_model::IdKind::Content.session_prefix(session.native().as_str())?,
         role.as_str(),
         &hash.as_str()[..HASH_LEN]
     ))

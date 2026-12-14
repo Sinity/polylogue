@@ -1,20 +1,21 @@
 //! Session populations and current derived fields shared by query readers.
 
-/// `names(stated_id)`: every session ID the stored session whose ID is `?1`
-/// is shown as. The rule of the view `session_name`, written for one session
-/// so that each part seeks by that ID: joined to a session's key, the view
-/// is built for every session first.
+/// `names(stated_id)`: every session ID the session whose ID is `?1` is
+/// shown as: `?1` unless it binds to another session, and each alias it
+/// records that binds to it. The rule is the view `session_binding`; this
+/// is its reverse seek for one session (the view `session_name` is the
+/// same set for every session at once), and the writer's identities read
+/// it too.
 macro_rules! session_names {
     () => {
         "names(stated_id) AS (
-            SELECT s.id FROM session s WHERE s.id = ?1
-              AND (SELECT count(DISTINCT a.session_id) FROM session_alias a
-                   WHERE a.alias = s.id AND a.session_id <> s.id) <> 1
+            SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM session_binding b
+                                        WHERE b.alias = ?1 AND b.session_id <> b.alias)
             UNION
-            SELECT a.alias FROM session s JOIN session_alias a ON a.session_id = s.id AND a.alias <> s.id
-            WHERE s.id = ?1
-              AND (SELECT count(DISTINCT b.session_id) FROM session_alias b
-                   WHERE b.alias = a.alias AND b.session_id <> b.alias) = 1)"
+            SELECT a.alias FROM session_alias a INDEXED BY session_alias_session
+            WHERE a.session_id = ?1 AND a.alias <> ?1
+              AND EXISTS (SELECT 1 FROM session_binding b
+                          WHERE b.alias = a.alias AND b.session_id = ?1))"
     };
 }
 pub(crate) use session_names;

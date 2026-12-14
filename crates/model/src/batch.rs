@@ -251,18 +251,37 @@ stored_names! {
     /// Where a message's ID came from. A content ID names a message by what it
     /// says (`content_ids` in the sources crate), so a rewritten input that no
     /// longer holds the message no longer shows it; a native ID stays shown from
-    /// the older chain that held it.
+    /// the older chain that held it. A scoped ID is a source's own ID that the
+    /// parser made unique by writing its session into it; like a native ID it
+    /// stays shown from the older chain. Content and scoped IDs carry their
+    /// session, so a copy's message of either kind is shown with the ID the
+    /// session that records the copy gives it; a native ID is the source's
+    /// and is never rewritten, whatever it is spelled like.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub enum IdKind {
         #[default]
         Native => "native",
         Content => "content",
+        Scoped => "scoped",
     }
 }
 
 impl IdKind {
     pub fn is_native(&self) -> bool {
         *self == Self::Native
+    }
+
+    /// How an ID of this kind starts in the session whose native ID is
+    /// `session`: `<session>~` for a content ID, `<length>:<session>#` for a
+    /// scoped one (the length keeps a session ID holding `#` unambiguous).
+    /// `None` for a native ID, which carries no session. Producers write
+    /// their IDs with it and the writer rebinds only this exact start.
+    pub fn session_prefix(self, session: &str) -> Option<String> {
+        match self {
+            Self::Native => None,
+            Self::Content => Some(format!("{session}~")),
+            Self::Scoped => Some(format!("{}:{session}#", session.len())),
+        }
     }
 }
 

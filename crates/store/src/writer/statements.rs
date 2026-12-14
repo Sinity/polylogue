@@ -379,8 +379,7 @@ impl ReplacedChain {
         }
         for (recording, alias) in before.aliases.symmetric_difference(&after.aliases) {
             // A withdrawn recording is no longer among the alias's current owners.
-            touched.compose_whole(tx, recording)?;
-            touch_copy(tx, alias, touched)?;
+            touch_copy(tx, recording, alias, touched)?;
         }
         for (id, _, _) in before.copies.symmetric_difference(&after.copies) {
             touched.messages.entry(id.clone()).or_default();
@@ -523,9 +522,9 @@ impl Scope {
                 StatementKind::SessionFacts | StatementKind::Message => {}
                 StatementKind::SessionAlias => {
                     if matches!(self, Scope::Input(_)) {
-                        for (alias, _) in items()? {
-                            if let Some(alias) = text(alias) {
-                                touch_copy(tx, &alias, touched)?;
+                        for (alias, recording) in items()? {
+                            if let (Some(alias), Some(recording)) = (text(alias), text(recording)) {
+                                touch_copy(tx, &recording, &alias, touched)?;
                             }
                         }
                     }

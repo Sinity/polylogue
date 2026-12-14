@@ -15,7 +15,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("ai-studio", 2);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("ai-studio", 3);
 
 use crate::document::first_byte;
 use crate::document::{Sink, first_key, message_id, session_id, time_of};
@@ -500,7 +500,7 @@ impl AiStudio {
                 .ok_or("unusable system id")?;
             sink.push_message_at(
                 0..self.state.length,
-                polylogue_model::IdKind::Native,
+                IdKind::Scoped,
                 plain(
                     id.clone(),
                     sid.clone(),
@@ -585,7 +585,7 @@ impl AiStudio {
         let (id, id_kind) = match chunk.str("id").filter(|s| !s.is_empty()) {
             Some(id) => (
                 message_id(ORIGIN, &message_key(&self.native, "id", id)),
-                IdKind::Native,
+                IdKind::Scoped,
             ),
             None => {
                 self.state.named += 1;
@@ -759,8 +759,13 @@ impl AiStudio {
 }
 
 // Lengths keep file names and native IDs containing separators unambiguous.
+// The key starts with the prompt's session, so it is a scoped ID
+// (`IdKind::Scoped`): a copy's chunk is shown under the recording prompt.
 fn message_key(prompt: &str, kind: &str, value: &str) -> String {
-    format!("{}:{prompt}#{kind}:{}:{value}", prompt.len(), value.len())
+    let session = IdKind::Scoped
+        .session_prefix(prompt)
+        .expect("a scoped ID has a session prefix");
+    format!("{session}{kind}:{}:{value}", value.len())
 }
 
 fn plain(

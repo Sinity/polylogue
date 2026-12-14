@@ -218,9 +218,17 @@ pub(super) fn finish_replacement(
     prior.finish(tx, input_pk, chain, touched)
 }
 
-/// A copy's name gained or lost a recording session: the copy and every
-/// session recording the name may now read differently.
-pub(super) fn touch_copy(tx: &Connection, alias: &str, touched: &mut ChangedNames) -> Result<()> {
+/// `recording` gained or lost its claim on a copy's name: the copy, the
+/// recording session and every session still recording the name may now
+/// read differently, whether the name was bound, contested or unclaimed
+/// before.
+pub(super) fn touch_copy(
+    tx: &Connection,
+    recording: &str,
+    alias: &str,
+    touched: &mut ChangedNames,
+) -> Result<()> {
+    touched.compose_whole(tx, recording)?;
     touched.compose_whole(tx, alias)?;
     let recording: Vec<String> = tx
         .prepare_cached("SELECT DISTINCT session_id FROM session_alias WHERE alias=?1")?
@@ -491,7 +499,7 @@ fn write_sessions(
             // ([`finish_replacement`]).
             if !replacing {
                 for alias in before.symmetric_difference(&after) {
-                    touch_copy(tx, alias, touched)?;
+                    touch_copy(tx, &id, alias, touched)?;
                 }
             }
         }

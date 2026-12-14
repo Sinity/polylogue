@@ -32,7 +32,7 @@ fn parent_selection_uses_structural_and_credit_order_after_withdrawal() {
         at: None,
         route: Route::Export,
         completion: FinishState::Finished,
-        content_named: false,
+        id_kind: polylogue_model::IdKind::Native,
         hash: vec![hash],
         blocks_hash: Some(vec![1]),
         stored: range(1, start, 16),
