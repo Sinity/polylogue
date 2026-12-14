@@ -122,18 +122,27 @@ fn refusal(
 }
 
 /// A refusal that carries the corrected call, in the text and as the one
-/// `next` request.
+/// `next` request, labelled with the call itself as a model writes it.
 fn refusal_with_call(
     failure: command_surface::Failure,
     request: command_surface::RunnableRequest,
 ) -> (String, Value, bool) {
-    refusal(
+    let correction = crate::commands::declarations()
+        .follow_up(command_surface::Via::Mcp, &request)
+        .expect("tool request");
+    let (mut text, _, _) = refusal(failure.clone(), None);
+    text.push_str(&format!(
+        "\nnext: {}",
+        polylogue_render::terminal::escape(&correction)
+    ));
+    let (_, structured, failed) = refusal(
         failure,
         Some(command_surface::Next {
-            label: "corrected call".into(),
+            label: correction,
             request,
         }),
-    )
+    );
+    (text, structured, failed)
 }
 
 /// A `tools/call`: the tool's operation named by the call, run with its

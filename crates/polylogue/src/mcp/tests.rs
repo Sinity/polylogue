@@ -562,7 +562,7 @@ fn a_tool_call_names_one_of_its_operations() {
         "rows with these arguments needs polylogue_write"
     );
     assert!(
-        wrong_tool.contains("\nnext: corrected call: polylogue_write {"),
+        wrong_tool.contains("\nnext: polylogue_write {"),
         "{wrong_tool}"
     );
     let inside = run(
