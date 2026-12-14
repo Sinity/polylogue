@@ -428,16 +428,20 @@ fn a_released_text_leaves_both_indexes_after_its_row_is_gone() {
 }
 
 #[test]
-fn a_wanted_entry_without_its_text_is_an_error_not_a_removal() {
+fn a_wanted_entry_without_its_text_is_settled_as_a_removal() {
     let dir = tempfile::tempdir().unwrap();
     let conn = index(dir.path());
+    let kept = text(&conn, "synthetic heron kept", 1);
     conn.execute(
         "INSERT INTO search_pending(text_id,role,wanted) VALUES (?1,1,1)",
         [i64::MAX],
     )
     .unwrap();
-    assert!(index_pending(&conn).is_err());
-    assert_eq!(count(&conn, "SELECT count(*) FROM search_pending"), 1);
+    // The stray row neither stops the queue nor leaves an entry behind.
+    assert_eq!(index_pending(&conn).unwrap(), 2);
+    assert_eq!(held(&conn, kept), (true, false));
+    assert_eq!(held(&conn, i64::MAX), (false, false));
+    assert_eq!(count(&conn, "SELECT count(*) FROM search_pending"), 0);
 }
 
 #[test]

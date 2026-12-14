@@ -296,20 +296,6 @@ CREATE TABLE repository (
 -- paths are stored without a trailing '/', so lookups seek them exactly.
 CREATE INDEX repository_path ON repository(path);
 
--- The statement of each directory that stands: an input's is the one its
--- most recent chain that states the directory makes, and between inputs
--- the one whose ID sorts first stands.
-CREATE VIEW repository_shown AS
-SELECT path, remote, root_commits FROM (
-  SELECT r.path, r.remote, r.root_commits,
-         row_number() OVER (
-           PARTITION BY r.path ORDER BY k.id,
-             coalesce((SELECT p.latest_revision FROM parse_state p
-                       WHERE p.input_pk = r.input_pk AND p.chain = r.chain), r.chain) DESC
-         ) AS place
-  FROM repository r JOIN input_key k ON k.pk = r.input_pk)
-WHERE place = 1;
-
 -- One import's latest change: an index commit number that moves whenever its
 -- members, asset metadata or sidecars change.
 CREATE TABLE import_change (

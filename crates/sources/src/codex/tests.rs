@@ -1694,3 +1694,60 @@ fn shared_item_bytes_take_their_time_and_span_from_each_envelope() {
             .all(|pair| pair[0].end + 1 == pair[1].offset)
     );
 }
+
+/// The sessions a fork's messages land in, for a header and first own prompt.
+fn fork_sessions(header: serde_json::Value, prompt: &str) -> Vec<String> {
+    let records = [
+        meta(header),
+        user(2, "Check the parser."),
+        env(
+            3,
+            "response_item",
+            json!({"type": "function_call", "name": "spawn_agent", "id": "fc_spawn",
+            "arguments": "{\"message\":\"Read codex.rs and report.\",\"fork_context\":true}",
+            "call_id": "call_sp"}),
+        ),
+        user(4, prompt),
+        env(
+            5,
+            "response_item",
+            json!({"type": "message", "id": "msg_own", "role": "assistant",
+            "content": [{"type": "output_text", "text": "Reported."}]}),
+        ),
+    ];
+    let step = run(&rollout(), &mut ParserState::default(), &jsonl(&records), 0).unwrap();
+    final_messages(std::slice::from_ref(&step))
+        .iter()
+        .map(|m| m.session.native().as_str().to_owned())
+        .collect()
+}
+
+#[test]
+fn the_older_fork_boundary_applies_only_where_the_version_cannot_state_it() {
+    let fork = "fork-source";
+    let header = |version: Option<&str>| {
+        let mut header = json!({"thread_source": "subagent", "parent_thread_id": fork,
+            "forked_from_id": fork, "subagent_history_start_ordinal": 6});
+        // `meta` states a current version unless the header overrides it.
+        header["cli_version"] = version.map_or(Json::Null, |version| json!(version));
+        header
+    };
+    let whole_copy = [fork, fork, fork, fork];
+    let own_after = [fork, fork, THREAD, THREAD];
+    // From 0.149 the header's ordinal is the boundary, even at the end.
+    assert_eq!(
+        fork_sessions(header(Some("0.149.0")), "Read codex.rs and report."),
+        whole_copy
+    );
+    // An older fork whose prompt matches no spawn message keeps the stated
+    // boundary: nothing in the records locates another.
+    assert_eq!(
+        fork_sessions(header(Some("0.147.0")), "Something else entirely."),
+        whole_copy
+    );
+    // A header without a version is read as an older one.
+    assert_eq!(
+        fork_sessions(header(None), "Read codex.rs and report."),
+        own_after
+    );
+}

@@ -133,21 +133,27 @@ pub(crate) fn pending_entries(
         wanted,
     } in pending
     {
-        // A block naming the text keeps its row: a wanted entry without
-        // one is a broken index, never a removal.
-        let text = if wanted {
-            let hash: Vec<u8> = tx
-                .value("SELECT hash FROM text WHERE id = ?1", [text_id])?
-                .ok_or_else(|| {
-                    StoreError::stored_data(format!(
-                        "text {text_id} is wanted in a search index but has no row"
-                    ))
-                })?;
-            let (folded, length) = folded_text(read(&tx, text_id)?);
-            bytes += length;
-            Some(EntryText { hash, folded })
+        // A block naming the text keeps its row, so a wanted entry whose
+        // text is gone was overtaken by the text's release. It is settled as
+        // a removal ([`current`]) rather than stopping the search queue.
+        let hash: Option<Vec<u8>> = if wanted {
+            tx.value("SELECT hash FROM text WHERE id = ?1", [text_id])?
         } else {
             None
+        };
+        if wanted && hash.is_none() {
+            crate::log!(
+                warning,
+                "search entry {text_id} was wanted for a text that no longer exists; removing it"
+            );
+        }
+        let text = match hash {
+            Some(hash) => {
+                let (folded, length) = folded_text(read(&tx, text_id)?);
+                bytes += length;
+                Some(EntryText { hash, folded })
+            }
+            None => None,
         };
         entries.push(SearchEntry {
             text_id,
@@ -173,8 +179,11 @@ fn current(conn: &Connection, text_id: i64, role: i64, hash: Option<&[u8]>) -> R
              AND EXISTS(SELECT 1 FROM text WHERE id = ?1 AND hash = ?3)",
             params![text_id, role, hash],
         )?,
+        // A removal answers a row that wants none, and also a wanted row
+        // whose text no longer exists.
         None => conn.value(
-            "SELECT EXISTS(SELECT 1 FROM search_pending WHERE text_id = ?1 AND role = ?2 AND NOT wanted)",
+            "SELECT EXISTS(SELECT 1 FROM search_pending WHERE text_id = ?1 AND role = ?2
+               AND (NOT wanted OR NOT EXISTS(SELECT 1 FROM text WHERE id = ?1)))",
             params![text_id, role],
         )?,
     };

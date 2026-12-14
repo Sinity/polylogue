@@ -106,32 +106,40 @@ impl<'c> Identities<'c> {
     }
 
     /// The session a message name's statement declares it carries, when
-    /// the name starts with exactly that session's prefix for its kind.
+    /// the name starts with exactly that session's prefix for its kind and
+    /// another session claims that session: only a claimed session can bind
+    /// elsewhere, so a name of an unclaimed session is never looked up.
+    /// Of several declaring sessions whose prefixes the name starts with,
+    /// the longest prefix (the most specific session) wins, then the
+    /// session ID and kind, so the answer never depends on row order.
     fn named(&mut self, id: &str) -> Result<Option<Named>> {
         if let Some(named) = self.names.get(id) {
             return Ok(named.clone());
         }
-        // Every session prefix ends in `~` or `#`: a name holding neither
-        // is native whatever its statements say.
-        if !id.contains(['~', '#']) {
-            return Ok(None);
+        let mut candidates = Vec::new();
+        for (session, kind) in spelled_sessions(id) {
+            if self.claimed(&session)? {
+                candidates.push((session, kind));
+            }
         }
-        let statements: Vec<(String, String)> = self
-            .conn
-            .prepare_cached(
-                "SELECT DISTINCT session_id, id_kind FROM message_parse
-                 WHERE message_id=?1 AND id_kind<>'native'",
-            )?
-            .query_map([id], |row| <(String, String)>::try_from(row))?
-            .collect::<rusqlite::Result<_>>()?;
         let mut named = None;
-        for (session, kind) in statements {
-            let Some(kind) = IdKind::from_name(&kind) else {
-                continue;
-            };
-            if prefix(kind, &session).is_some_and(|prefix| id.starts_with(&prefix)) {
-                named = Some(Named { session, kind });
-                break;
+        if !candidates.is_empty() {
+            let mut declared = self.conn.prepare_cached(
+                "SELECT 1 FROM message_parse
+                 WHERE message_id=?1 AND session_id=?2 AND id_kind=?3 LIMIT 1",
+            )?;
+            // Longest prefix first; `spelled_sessions` gives each once.
+            candidates.sort_by(|(a, ak), (b, bk)| {
+                b.len()
+                    .cmp(&a.len())
+                    .then_with(|| a.cmp(b))
+                    .then_with(|| ak.as_str().cmp(bk.as_str()))
+            });
+            for (session, kind) in candidates {
+                if declared.exists(rusqlite::params![id, session, kind.as_str()])? {
+                    named = Some(Named { session, kind });
+                    break;
+                }
             }
         }
         self.names.insert(id.to_owned(), named.clone());
@@ -259,6 +267,33 @@ impl<'c> Identities<'c> {
 }
 
 /// How a name of `kind` starts in the session whose ID is `session`.
+/// Every (session, kind) whose prefix `id` starts with by its spelling:
+/// a content name `origin:<session>~…` for each `~`, and a scoped ID
+/// `origin:<len>:<session>#…`. These are only candidates; a statement of
+/// that session and kind must declare the name ([`Identities::named`]).
+fn spelled_sessions(id: &str) -> Vec<(String, IdKind)> {
+    let Some((origin, native)) = id.split_once(':') else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for (at, _) in native.match_indices('~') {
+        let session = format!("{origin}:{}", &native[..at]);
+        if prefix(IdKind::Content, &session).is_some_and(|p| id.starts_with(&p)) {
+            found.push((session, IdKind::Content));
+        }
+    }
+    if let Some((length, rest)) = native.split_once(':')
+        && let Ok(length) = length.parse::<usize>()
+        && let Some(stated) = rest.get(..length)
+    {
+        let session = format!("{origin}:{stated}");
+        if prefix(IdKind::Scoped, &session).is_some_and(|p| id.starts_with(&p)) {
+            found.push((session, IdKind::Scoped));
+        }
+    }
+    found
+}
+
 fn prefix(kind: IdKind, session: &str) -> Option<String> {
     let (origin, native) = session.split_once(':')?;
     Some(format!("{origin}:{}", kind.session_prefix(native)?))

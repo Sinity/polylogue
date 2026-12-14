@@ -1190,16 +1190,10 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
                 .and_then(|run| run.binding.original())
                 .map(|binding| &binding.replay.context.versions)
         });
-    if let Some(began_under) = began_under
-        && began_under.get(polylogue_store::selection::PRICES_VERSION)
-            != prepared_context
-                .versions
-                .get(polylogue_store::selection::PRICES_VERSION)
+    if let Some(changed) =
+        began_under.and_then(|began| pricing_changed(began, &prepared_context.versions))
     {
-        // Costs, their totals and their order are priced on read.
-        return Err(cursor_failure(Failure::stale_cursor(
-            "the price catalog changed",
-        )));
+        return Err(cursor_failure(Failure::stale_cursor(changed)));
     }
     if program.measure.is_some()
         && let Some(previous) = &cursor
@@ -1735,6 +1729,23 @@ fn read_position(reader: &Reader<'_>) -> Result<crate::protocol::query::Position
 use polylogue_store::selection::values;
 
 use polylogue_store::query::execute::{enrich, present, why};
+
+/// Why a continuation that began under the versions `began` cannot go on
+/// under `now`: costs, their totals and their order are priced on read, so
+/// a page or count continues only under the catalog it began with. A
+/// continuation that names no catalog was issued by an earlier index
+/// generation, which priced costs when they were stored.
+fn pricing_changed(
+    began: &std::collections::BTreeMap<String, String>,
+    now: &std::collections::BTreeMap<String, String>,
+) -> Option<&'static str> {
+    let prices = polylogue_store::selection::PRICES_VERSION;
+    match began.get(prices) {
+        None => Some("the index generation changed"),
+        Some(began) if Some(began) != now.get(prices) => Some("the price catalog changed"),
+        Some(_) => None,
+    }
+}
 
 #[cfg(test)]
 mod tests;

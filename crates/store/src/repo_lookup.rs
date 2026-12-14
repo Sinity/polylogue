@@ -7,13 +7,38 @@ use crate::Result;
 use polylogue_model::RepoLookup;
 use rusqlite::{Connection, OptionalExtension, params};
 
+/// The statement that stands for each directory in the JSON array the SQL
+/// expression `directories` gives (`path, remote, root_commits`): an input's
+/// is the one its most recent chain stating the directory makes, and between
+/// inputs the one whose ID sorts first stands. The directories are filtered
+/// before the statements are ranked, so the lookup seeks `repository_path`.
+pub(crate) fn shown(directories: &str) -> String {
+    format!(
+        "SELECT path, remote, root_commits FROM (
+           SELECT r.path, r.remote, r.root_commits,
+                  row_number() OVER (
+                    PARTITION BY r.path ORDER BY k.id,
+                      coalesce((SELECT p.latest_revision FROM parse_state p
+                                WHERE p.input_pk = r.input_pk AND p.chain = r.chain), r.chain) DESC
+                  ) AS place
+           FROM repository r INDEXED BY repository_path JOIN input_key k ON k.pk = r.input_pk
+           WHERE r.path IN (SELECT value FROM json_each({directories})))
+         WHERE place = 1"
+    )
+}
+
 impl crate::Reader<'_> {
     /// Recorded repository identities at these exact worktree roots.
     pub fn repository_roots_at_paths(&self, paths: &[String]) -> Result<Vec<String>> {
-        let mut statement = self.conn()?.prepare_cached(
-            "SELECT root_commits FROM repository_shown WHERE path IN (SELECT value FROM json_each(?1)) ORDER BY path",
-        )?;
-        let mut rows = statement.query([serde_json::to_string(paths)?])?;
+        let mut statement = self.conn()?.prepare_cached(&format!(
+            "SELECT root_commits FROM ({}) ORDER BY path",
+            shown("?1")
+        ))?;
+        let keys: Vec<&str> = paths
+            .iter()
+            .map(|path| crate::session_sql::directory_key(path))
+            .collect();
+        let mut rows = statement.query([serde_json::to_string(&keys)?])?;
         let mut roots = std::collections::BTreeSet::new();
         while let Some(row) = rows.next()? {
             let encoded: String = row.get(0)?;

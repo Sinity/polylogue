@@ -25,11 +25,11 @@ pub(super) fn compute(conn: &Connection, session_pk: i64, out: &mut Output) -> R
     let (cwd, own) = super::session::place(conn, session_pk, facts)?;
     let lookup: Option<(Option<String>, Option<String>)> = match &cwd {
         Some(cwd) => conn
-            .prepare_cached(
-                "SELECT remote, json_extract(root_commits, '$[0]') FROM repository_shown
-                 WHERE path IN (SELECT value FROM json_each(pl_directories_above(?1)))
-                 ORDER BY length(path) DESC LIMIT 1",
-            )?
+            .prepare_cached(&format!(
+                "SELECT remote, json_extract(root_commits, '$[0]')
+                 FROM ({}) ORDER BY length(path) DESC LIMIT 1",
+                crate::repo_lookup::shown("pl_directories_above(?1)")
+            ))?
             .query_row([cwd], |r| <(_, _)>::try_from(r))
             .optional()?,
         None => None,
