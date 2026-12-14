@@ -195,7 +195,7 @@ fn tag_reports_show_skips_and_escape_row_references() {
 #[test]
 fn a_day_zone_this_machine_cannot_load_is_named_not_replaced() {
     let data = json!({"by": "day", "rows": [{"day": "2026-01-01", "sessions": 2}]});
-    let text = measurement("time", &data, None, "Nowhere/Unlisted");
+    let text = measurement("time", &data, "Nowhere/Unlisted");
     let (shown, note) = text.trim_end().rsplit_once('\n').unwrap();
     assert_eq!(serde_json::from_str::<Value>(shown).unwrap(), data);
     assert!(

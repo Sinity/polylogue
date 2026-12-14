@@ -69,6 +69,59 @@ fn mcp_listing_pages_carry_their_offset_and_previous_cursor() {
     assert!(back["previous"].is_null(), "{back}");
 }
 
+/// An MCP listing says how much it showed and pages by calls an agent runs
+/// unchanged on the same tool, never by command-line flags.
+#[test]
+fn mcp_listing_text_pages_by_runnable_calls() {
+    let daemon = test_daemon::start_with_sources_and_workers(
+        "first prompt",
+        &|home| {
+            for n in 2..=3 {
+                std::fs::write(
+                    home.join(format!(".claude/projects/-p/s{n}.jsonl")),
+                    polylogue_testkit::claude_user(
+                        &format!("u{n}"),
+                        &format!("s{n}"),
+                        "another prompt",
+                    ),
+                )
+                .unwrap();
+            }
+        },
+        2,
+        2,
+    );
+    let archive = daemon.daemon.archive.paths();
+    let call_labelled = |text: &str, label: &str| -> Value {
+        let prefix = format!("next: {label}: polylogue_read ");
+        let line = text
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("no {label} call in {text}"));
+        serde_json::from_str(line).unwrap()
+    };
+    let (first, _, failed) = invoke(
+        archive,
+        Tool::Read,
+        json!({"arguments":{"selection":"sessions | sort by id","fields":["id"],"page_size":2}}),
+    );
+    assert!(!failed, "{first}");
+    assert!(!first.contains("--cursor"), "{first}");
+    assert!(first.contains("\nshown 2 of 3\n"), "{first}");
+    let (second, answer, failed) = invoke(archive, Tool::Read, call_labelled(&first, "next page"));
+    assert!(!failed, "{second}");
+    assert_eq!(
+        answer.value().unwrap()["reply"]["rows"],
+        json!([{"id":"claude-code:s3"}])
+    );
+    assert!(!second.contains("next: next page"), "{second}");
+    let (back, answer, failed) =
+        invoke(archive, Tool::Read, call_labelled(&second, "previous page"));
+    assert!(!failed, "{back}");
+    assert_eq!(answer.value().unwrap()["reply"]["offset"], 0);
+    assert_eq!(answer.envelope.shown, Some(2));
+}
+
 #[test]
 fn mcp_retry_without_request_id_repeats() {
     let daemon = test_daemon::start("a prompt for the note");

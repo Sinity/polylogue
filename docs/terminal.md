@@ -107,7 +107,7 @@ Row numbers name rows of the last list printed on this terminal. The other refer
 
 ## Footers and next lines
 
-Every list, read and write ends, on standard error, with what it was and up to three runnable next lines from the verb's next-call table:
+Every list, read and write ends, on standard error, with what it was and up to three runnable next lines from the verb's next-call table, then a listing's paging lines:
 
 ```
 20 of 143 sessions · words in prose and tool output · ranked · query:3f9a1c2e
@@ -163,10 +163,10 @@ With `--json` the reply has `outcome: "error"` and an `error` object on standard
 - **Colour and decoration** only when standard output is a terminal, `NO_COLOR` is unset and `TERM` is not `dumb`; standard error is judged on its own. There is no `--plain` option, because detection decides. Only the 16 ANSI colours are used, so the terminal's palette applies.
 - **Width:** the terminal's; 100 columns for pipes, so piped columns are stable.
 - **Tables:** columns sized by display width; numbers right-aligned; unknown shown as `—`, never `0`. When a table is wider than the terminal, columns drop in a declared order per unit (for sessions: working directory, origin, message count; row number, time, short ID, title and cost stay), then the title is cut with `…`. Row numbers are plain and dimmed.
-- **Pages of a listing:** under the rows, the count line of a page past the first says which rows it holds (`rows 51–100 of 120`); then `more: --cursor C` reads the next page and `back: --cursor C` the page before, from the reply's `offset`, `next` and `previous` ([query.md](query.md#replies)).
+- **Pages of a listing:** an empty listing says `no rows`. Under the rows, the shared footer goes to standard error: `shown 50 of 120` when the page holds fewer rows than matched, then one `next:` line per paging call as a command to run, such as `next: next page: polylogue … --cursor C`, `previous page`, `first page` (left out when the previous page is the first) and the `why` explanation. MCP prints the same footer with each call in its tool's call shape ([query.md](query.md#replies)).
 - **Values:** times local to the logical day's zone, with the year dropped in the current year; durations `3m 43s`; costs `$2.85`, unknown `—`.
 - **Pager:** on a terminal, output longer than the screen goes to `$PAGER` (default `less -FRX`). The first page is written as soon as it arrives, later pages are requested only as the pager consumes earlier ones, and quitting the pager stops the reading.
-- **Archived text:** C0 and C1 control characters other than tab and newline, and bidirectional overrides, are shown escaped (`\x1b`) in every terminal output, the picker preview included. This protects the terminal and alters no stored text.
+- **Archived text:** C0 and C1 control characters other than tab and newline, and bidirectional overrides, are shown escaped (`\x1b` for a control, `\u{202e}` for a bidirectional override) in every terminal output, the picker preview included. This protects the terminal and alters no stored text.
 
 ## Help
 

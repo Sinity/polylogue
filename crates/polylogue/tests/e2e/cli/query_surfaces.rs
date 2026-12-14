@@ -593,12 +593,25 @@ fn unavailable_rankings_and_empty_reads_explain_themselves_on_morrow() {
     };
     assert_eq!(error.kind.name(), "bad_value");
     assert_eq!(error.code.as_deref(), Some("bad_value"));
-    let origins = "codex, aider, grok, grok-cli, hermes, llm, pi, ai-studio, chatgpt, claude-ai, hook-spool, openai-chat, openrouter, claude-code, codex-cloud, gemini-app, gemini-cli, antigravity, browser-file, export-file, otel-genai, tool-context, chatgpt-space, browser-capture, claude-design, tool-database, codex-database, direct-llm-api, hermes-snapshot, claude-code-side, codex-compressed, codex-local-file, polylogue-bundle, shell-assistant, claude-code-history, antigravity-exports, antigravity-database, polylogue-repo-lookup, ai-studio-drive-assets, ai-studio-drive-attachment";
+    // No origin is a typing mistake away, so they keep their declared order.
+    let origins = "claude-code, shell-assistant, claude-code-side, claude-code-history, codex, codex-database, gemini-cli, antigravity, antigravity-database, antigravity-exports, hermes, hermes-snapshot, grok-cli, polylogue-repo-lookup, hook-spool, browser-capture, browser-file, pi, llm, direct-llm-api, tool-context, tool-database, codex-local-file, codex-compressed, codex-cloud, aider, export-file, polylogue-bundle, chatgpt, chatgpt-space, claude-ai, claude-design, ai-studio, ai-studio-drive-attachment, ai-studio-drive-assets, gemini-app, grok, otel-genai, openrouter, openai-chat";
     assert_eq!(error.candidates(), origins.split(", ").collect::<Vec<_>>());
     assert_eq!(
         error.message.lines().next().unwrap(),
         format!("`origin` on `sessions` is one of: {origins}")
     );
+    // A typing mistake leads, then the origins the word begins.
+    for (typed, leading) in [
+        ("codx", &["codex"][..]),
+        ("gemini", &["gemini-cli", "gemini-app"][..]),
+        ("openai", &["openai-chat"][..]),
+    ] {
+        let answer = answer(&format!("origin:{typed}"), false);
+        let command_surface::Outcome::Error(error) = answer.outcome else {
+            panic!("{answer:?}")
+        };
+        assert_eq!(&error.candidates()[..leading.len()], leading, "{typed}");
+    }
     // The embedding settings are the operator's to change.
     let set = |key: &str, value: &str| {
         let output = env.operator_output(&["set", key, value]);

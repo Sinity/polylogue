@@ -1022,7 +1022,8 @@ async fn day(
     answer_page(&strip, &details, || {
         let replies = std::array::from_fn(|i| &asked[i].answer.value().unwrap()["reply"]);
         let commands = std::array::from_fn(|i| asked[i].command.as_str());
-        pages::day(date, &replies, &commands).with_tool_call(asked[0].tool_call.clone())
+        let next = std::array::from_fn(|i| asked[i].answer.envelope.next.as_slice());
+        pages::day(date, &replies, &next, &commands).with_tool_call(asked[0].tool_call.clone())
     })
 }
 

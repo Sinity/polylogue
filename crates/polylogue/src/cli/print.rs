@@ -32,13 +32,11 @@ pub fn query(answer: &protocol::query::Answer, style: TextStyle) -> String {
         Answer::PagedMeasure(measure) => measurement(
             &measure.measure,
             &measure.data,
-            measure.next.as_deref(),
             &measure.resolved.context.clock.day.zone,
         ),
         Answer::Measure(measure) => measurement(
             &measure.measure,
             &measure.data,
-            None,
             &measure.resolved.context.clock.day.zone,
         ),
         Answer::Rows(found) => rows(found, style),
@@ -54,12 +52,12 @@ pub fn rows(found: &protocol::query::Rows, style: TextStyle) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// A measurement in its measure's text view, with the continuation line.
+/// A measurement in its measure's text view.
 /// Measure data is JSON: each measure declares its own shape.
 /// Its local times are in the answer's day zone; a zone this machine
 /// cannot load leaves the data as it came, never shown in another zone.
-fn measurement(what: &str, data: &Value, next: Option<&str>, zone: &str) -> String {
-    let mut out = match crate::daemon::measure::find(what) {
+fn measurement(what: &str, data: &Value, zone: &str) -> String {
+    match crate::daemon::measure::find(what) {
         None => polylogue_render::measures::json(data),
         Some((measure, _)) => match jiff::tz::TimeZone::get(zone) {
             Ok(zone) => (measure.text)(data, &zone),
@@ -78,14 +76,7 @@ fn measurement(what: &str, data: &Value, next: Option<&str>, zone: &str) -> Stri
                 out
             }
         },
-    };
-    if let Some(next) = next {
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-        let _ = writeln!(out, "{}", polylogue_render::results::continuation(next));
     }
-    out
 }
 
 /// Use model-facing Markdown only for the MCP channel.
@@ -585,9 +576,9 @@ fn import_jobs_text(jobs: &[crate::browser::import_job::JobSummary]) -> String {
 /// An answer's failure line and the shared footer (position, hint,
 /// correction, candidates, missing coverage, left out, notes and next calls)
 /// for `via`. The failure line names the product code, so an agent can
-/// branch on it; the rest is the shared renderer's. Text fields are escaped
-/// before rendering, which also neutralizes bidirectional overrides; a
-/// request is left whole so a next call stays the JSON it runs as.
+/// branch on it; the rest is the shared renderer's, which escapes control
+/// and bidirectional characters in the fields it prints. Lines written here
+/// are escaped here.
 ///
 /// On the command line a request is shown as the line a person types
 /// ([`crate::protocol::person_line`]), and a candidate with several lines
@@ -613,52 +604,27 @@ pub(crate) fn answer_diagnostics(
             DiagnosticStyle::Cli => writeln!(text, "{code}: {message}"),
         };
         let mut failure = failure.clone();
-        failure.hint = failure.hint.as_deref().map(escape);
-        let candidates: Vec<String> = failure.candidates().iter().map(|c| escape(c)).collect();
-        if cli && candidates.iter().any(|c| c.contains('\n')) {
-            for candidate in &candidates {
-                let _ = writeln!(candidate_lines, "  {candidate}");
+        if cli && failure.candidates().iter().any(|c| c.contains('\n')) {
+            for candidate in failure.candidates() {
+                let _ = writeln!(candidate_lines, "  {}", escape(candidate));
             }
             failure = failure.with_candidates(vec![]);
-        } else {
-            failure = failure.with_candidates(candidates);
         }
-        let suggestion = match failure.suggestion() {
-            Some(command_surface::Suggestion::Query(query)) => {
-                Some(command_surface::Suggestion::Query(escape(query)))
-            }
-            Some(command_surface::Suggestion::Request(request)) if cli => Some(
-                command_surface::Suggestion::Query(crate::protocol::person_line(request)),
-            ),
-            _ => None,
-        };
-        if let Some(suggestion) = suggestion {
-            failure = failure.with_suggestion(suggestion);
+        if cli && let Some(command_surface::Suggestion::Request(request)) = failure.suggestion() {
+            let line = crate::protocol::person_line(request);
+            failure = failure.with_suggestion(command_surface::Suggestion::Query(line));
         }
         shown.outcome = command_surface::Outcome::Error(failure);
     }
     if let command_surface::Outcome::Degraded { missing, .. } = &answer.outcome {
         shown.outcome = command_surface::Outcome::Degraded {
             value: Value::Null,
-            missing: missing.iter().map(|m| escape(m)).collect(),
+            missing: missing.clone(),
         };
-    }
-    for note in &mut shown.envelope.notes {
-        *note = escape(note);
-    }
-    for item in &mut shown.envelope.left_out {
-        item.what = escape(&item.what);
     }
     let next = std::mem::take(&mut shown.envelope.next);
     if !cli {
-        shown.envelope.next = next
-            .iter()
-            .cloned()
-            .map(|mut next| {
-                next.label = escape(&next.label);
-                next
-            })
-            .collect();
+        shown.envelope.next = next.clone();
     }
     let footer = crate::commands::declarations().render_footer(via, &shown);
     // Candidates of several lines go right after the shared correction lines.
@@ -717,6 +683,30 @@ pub(crate) fn failure(answer: &command_surface::Answer<Value>, color: bool) -> S
     }
     for line in lines {
         let _ = writeln!(out, "polylogue: {line}");
+    }
+    out
+}
+
+/// How much of a listing was shown and the calls that page through it, as
+/// the shared footer gives them, under the `polylogue:` prefix: the next
+/// page and every other call the answer offers.
+pub(crate) fn paging(answer: &command_surface::Answer<Value>, color: bool) -> String {
+    let shown = command_surface::Answer::<Value> {
+        outcome: command_surface::Outcome::Empty(Value::Null),
+        envelope: command_surface::Envelope {
+            count: answer.envelope.count,
+            shown: answer.envelope.shown,
+            next: answer.envelope.next.clone(),
+            ..Default::default()
+        },
+    };
+    let text = answer_diagnostics(&shown, command_surface::Via::Cli, DiagnosticStyle::Cli);
+    let mut out = String::new();
+    for line in text.lines() {
+        out.push_str(&polylogue_render::terminal::heading(
+            &format!("polylogue: {line}\n"),
+            color,
+        ));
     }
     out
 }

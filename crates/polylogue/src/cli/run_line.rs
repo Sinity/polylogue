@@ -896,6 +896,10 @@ pub(crate) fn output(
                     return *state.local_exit.get_or_insert(error.kind.exit_code());
                 }
             };
+            eprint!(
+                "{}",
+                super::print::paging(answer, client.output.stderr_color())
+            );
             if eligible
                 && displayed
                 && let crate::protocol::query::Answer::Rows(rows) = found.as_ref()
@@ -1116,7 +1120,13 @@ fn candidates(
             let references = rows.references.as_ref().ok_or_else(|| {
                 crate::protocol::failure(Code::BadRequest, "pick needs rows with native identities")
             })?;
-            let next = rows.navigation.and_then(|nav| nav.next);
+            let next = crate::protocol::query::paging::call(
+                &answer.envelope.next,
+                crate::protocol::query::paging::NEXT,
+            )
+            .map(|request| polylogue_model::read::ReadyCall {
+                request: request.clone(),
+            });
             if references.len() != rows.rows.len() || next.is_some() != rows.next.is_some() {
                 return Err(crate::protocol::protocol_mismatch(
                     "rows",

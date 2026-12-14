@@ -56,8 +56,8 @@ fn part(title: &str, listed: &Listed<'_>, figures: impl FnOnce(&Value) -> String
     );
     if let Some(value) = listed.answer.value() {
         body.push_str(&figures(&value["reply"]));
-        body.push_str(&search::section_links(&value["reply"]));
     }
+    body.push_str(&search::section_links(&listed.answer.envelope.next));
     let _ = write!(
         body,
         "<p class=\"meta\"><code>{}</code></p></section>",

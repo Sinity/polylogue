@@ -199,26 +199,6 @@ fn time_comparison_and_facets_page_with_the_query_cursor() {
             }
             match page["next"].as_str() {
                 Some(next) => {
-                    // The test helper puts the typed outcome beside the document.
-                    let mut document = page.clone();
-                    document.as_object_mut().unwrap().remove("outcome");
-                    assert!(
-                        crate::commands::declarations()
-                            .render_text(
-                                "rows",
-                                &command_surface::Answer::ok(
-                                    serde_json::to_value(
-                                        crate::protocol::line::LineAnswer::Listing(Box::new(
-                                            serde_json::from_value(document).unwrap()
-                                        ))
-                                    )
-                                    .unwrap()
-                                ),
-                                command_surface::TextStyle::Plain
-                            )
-                            .unwrap()
-                            .contains(&format!("--cursor {next}"))
-                    );
                     cursor = Some(next.into());
                 }
                 None => break page["count"].as_u64().unwrap(),

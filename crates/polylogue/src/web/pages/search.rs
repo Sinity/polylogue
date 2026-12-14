@@ -1,37 +1,34 @@
 use super::*;
-use crate::protocol::query::Navigation;
-use polylogue_model::read::ReadyCall;
+use crate::protocol::query::paging;
+use command_surface::{Next, RunnableRequest};
 
-fn url(call: &ReadyCall) -> Option<String> {
-    polylogue_render::ready::reader_url(crate::commands::declarations(), &call.request).ok()
+fn url(request: &RunnableRequest) -> Option<String> {
+    polylogue_render::ready::reader_url(crate::commands::declarations(), request).ok()
 }
 
-fn next_link(links: &Navigation) -> Option<String> {
-    let href = url(links.next.as_ref()?)?;
+fn next_link(next: &[Next]) -> Option<String> {
+    let href = url(paging::call(next, paging::NEXT)?)?;
     Some(format!(
         "<a rel=\"next\" data-next href=\"{}\">Next</a>",
         esc(&href)
     ))
 }
 
-/// A dashboard can continue the listing exactly as it was asked. The
-/// section is part of the scrubbed browser projection of the line.
-pub(super) fn section_links(data: &Value) -> String {
-    use serde::Deserialize;
-    let Some(next) = data
-        .get("navigation")
-        .and_then(|value| Navigation::deserialize(value).ok())
-        .and_then(|links| next_link(&links))
-    else {
+/// A dashboard can continue the listing exactly as it was asked, by the
+/// answer's next page call.
+pub(super) fn section_links(next: &[Next]) -> String {
+    let Some(next) = next_link(next) else {
         return String::new();
     };
     format!("<nav class=\"paging\" aria-label=\"Result pages\">{next}</nav>")
 }
 
-fn navigation(data: &Value, links: &Navigation, continued: bool) -> String {
+fn navigation(data: &Value, links: &[Next]) -> String {
     let next = next_link(links);
+    let previous = paging::call(links, paging::PREVIOUS).and_then(url);
+    let first = paging::call(links, paging::FIRST).and_then(url);
     let mut nav = String::from("<nav class=\"paging\" aria-label=\"Result pages\">");
-    if (continued || next.is_some() || links.previous.is_some())
+    if (first.is_some() || next.is_some() || previous.is_some())
         && let Some(rows) = data["rows"].as_array().filter(|rows| !rows.is_empty())
     {
         let offset = data["offset"].as_u64().unwrap_or_default();
@@ -42,11 +39,10 @@ fn navigation(data: &Value, links: &Navigation, continued: bool) -> String {
             offset + rows.len() as u64
         );
     }
-    if let Some(first) = url(&links.first) {
-        let label = if continued { "First" } else { "Rerun" };
-        let _ = write!(nav, "<a href=\"{}\">{label}</a>", esc(&first));
+    if let Some(first) = first {
+        let _ = write!(nav, "<a href=\"{}\">First</a>", esc(&first));
     }
-    if let Some(previous) = links.previous.as_ref().and_then(url) {
+    if let Some(previous) = previous {
         let _ = write!(
             nav,
             "<a rel=\"prev\" href=\"{}\">Previous</a>",
@@ -61,14 +57,7 @@ fn navigation(data: &Value, links: &Navigation, continued: bool) -> String {
 }
 
 /// A row page has a table or a list of hits. A measure has its own report.
-pub fn search(
-    query: &str,
-    data: &Value,
-    links: Option<&Navigation>,
-    continued: bool,
-    report: &str,
-    command: &str,
-) -> Page {
+pub fn search(query: &str, data: &Value, links: &[Next], report: &str, command: &str) -> Page {
     let mut body = String::new();
     if let Some(rows) = results(data, true) {
         let _ = write!(
@@ -89,23 +78,20 @@ pub fn search(
             esc(report)
         );
     }
-    if let Some(links) = links {
-        if let Some(why) = url(&links.why) {
-            let label = if links.why.request.arguments["why"] != true {
-                "Hide explanation"
-            } else if continued {
-                "Explain from the first page"
-            } else {
-                "Explain these rows"
-            };
+    for (label, shown) in [
+        (paging::EXPLAIN, "Explain these rows"),
+        (paging::EXPLAIN_FROM_FIRST, "Explain from the first page"),
+        (paging::UNEXPLAIN, "Hide explanation"),
+    ] {
+        if let Some(why) = paging::call(links, label).and_then(url) {
             let _ = write!(
                 body,
-                "<p class=\"meta\"><a href=\"{}\">{label}</a></p>",
+                "<p class=\"meta\"><a href=\"{}\">{shown}</a></p>",
                 esc(&why)
             );
         }
-        body.push_str(&navigation(data, links, continued));
     }
+    body.push_str(&navigation(data, links));
     let mut page = layout(query, query, command, &body).in_section(Section::Search);
     page.handle = data["resolved"]["query"].as_str().map(str::to_owned);
     page
