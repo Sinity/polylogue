@@ -191,6 +191,10 @@ pub struct Program {
     /// continues after the last row's values of these columns. Empty for a
     /// summary, which is one row.
     pub order: Vec<OrderKey>,
+    /// No row's order values can change: the order is a unit's own
+    /// recorded times and identity, so a row never moves in the listing.
+    #[serde(skip)]
+    pub order_fixed: bool,
 }
 
 impl Program {
@@ -686,6 +690,7 @@ impl<'a> Compiler<'a> {
             clock: self.opts.clock.clone(),
             resolved_times: self.resolved_times.into_inner(),
             measure: relation.measure,
+            order_fixed: relation.fixed_order.as_ref() == Some(&relation.order),
             order: relation.order,
         }
     }

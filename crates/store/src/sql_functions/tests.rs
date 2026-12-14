@@ -139,6 +139,50 @@ fn functions_read_compressed_text_and_percentiles() {
     assert_eq!((p90, p50, empty), (9.0, 2.0, None));
 }
 
+/// Nearest rank is the exact integer `ceil(p * n / 100)`: a float product
+/// such as 0.07 * 100 = 7.000000000000001 must not round up a rank.
+#[test]
+fn percentiles_take_the_exact_nearest_rank() {
+    let conn = Connection::open_in_memory().unwrap();
+    register(&conn).unwrap();
+    conn.execute_batch("CREATE TABLE v(x INTEGER)").unwrap();
+    for n in 1..=100_i64 {
+        conn.execute("INSERT INTO v VALUES (?1)", [n]).unwrap();
+        for p in 0..=100_i64 {
+            let rank = ((p * n) as u64).div_ceil(100).max(1) as i64;
+            let (float, integer): (f64, i64) = conn
+                .query_row(
+                    "SELECT pl_percentile(x, ?1), pl_integer_percentile(x, ?1) FROM v",
+                    [p],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!((float, integer), (rank as f64, rank), "p{p} of {n} rows");
+        }
+    }
+}
+
+/// A fractional percentile is a percentile, not an error: p7.5 of 40
+/// rows is rank 3, and of 10 rows rank 1.
+#[test]
+fn a_fractional_percentile_takes_its_nearest_rank() {
+    let conn = Connection::open_in_memory().unwrap();
+    register(&conn).unwrap();
+    conn.execute_batch("CREATE TABLE v(x INTEGER)").unwrap();
+    for n in 1..=40_i64 {
+        conn.execute("INSERT INTO v VALUES (?1)", [n]).unwrap();
+        let (float, integer): (f64, i64) = conn
+            .query_row(
+                "SELECT pl_percentile(x, 7.5), pl_integer_percentile(x, 7.5) FROM v",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let rank = ((75 * n) as u64).div_ceil(1000).max(1) as i64;
+        assert_eq!((float, integer), (rank as f64, rank), "p7.5 of {n} rows");
+    }
+}
+
 mod calendar;
 
 mod numeric;
