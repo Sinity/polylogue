@@ -50,9 +50,15 @@ impl StorageFailure {
             }
             _ => None,
         };
+        // The display names `path` already; an error naming its own path
+        // gives only its cause.
+        let message = match error {
+            crate::StoreError::IoAt { source, .. } => source.to_string(),
+            error => error.to_string(),
+        };
         Self {
             path,
-            message: error.to_string(),
+            message,
             errno,
         }
     }

@@ -464,6 +464,8 @@ pub fn person_line(request: &command_surface::RunnableRequest) -> String {
     )
 }
 
+/// A failure's suggestion as one line; the query tests compare it.
+#[cfg(test)]
 pub fn suggestion_text(failure: &Failure) -> Option<std::borrow::Cow<'_, str>> {
     match failure.suggestion()? {
         command_surface::Suggestion::Query(text) => Some(text.as_str().into()),

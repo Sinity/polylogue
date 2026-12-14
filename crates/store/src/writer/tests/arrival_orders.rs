@@ -3128,6 +3128,10 @@ fn two_thousand_generated_worlds_give_the_same_rows_in_any_order() {
                     let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
                         cases,
                         failure_persistence: None,
+                        // Each thread and each run draws its own cases; a
+                        // seed pinned for the gate would repeat one set
+                        // on every core. A failure prints its case.
+                        rng_seed: proptest::test_runner::RngSeed::Random,
                         ..ProptestConfig::default()
                     });
                     runner

@@ -269,7 +269,6 @@ fn grammar_failure_prints_the_working_line() {
         failure(&answer, false),
         concat!(
             "polylogue: not_a_verb: \"claude-code:ID\" is not a verb; read takes no words\n",
-            "polylogue: at byte 1 (1 bytes)\n",
             "polylogue: did you mean: polylogue claude-code:ID read\n"
         )
     );

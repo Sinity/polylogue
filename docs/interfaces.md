@@ -174,7 +174,7 @@ Commands are not about selected rows.
 | Command | Form | Why it is a command |
 |---|---|---|
 | *(bare)* | `polylogue` | where things stand and what to type next ([terminal.md](terminal.md#the-start-screen)) |
-| `help` | `help [VERB\|TOPIC] [--all] [--to FILE] [--format html\|markdown]` (`--to browser` planned, not built) | teaches the words; local and generated ([terminal.md](terminal.md#help)) |
+| `help` | `help [VERB\|TOPIC] [--all] [--to FILE]` (`--to browser` and `--format html\|markdown` planned, not built) | teaches the words; local and generated ([terminal.md](terminal.md#help)) |
 | `status` | `status [--line] [--vectors] [--verify [--index \| --manifest FILE]] [--log] [--details] [--watch] [--wait D [--after-changes N]]` | health of the daemon and archive, not rows ([operations.md](operations.md#status)) |
 | `assistant-event` | `polylogue --json assistant-event < FRAME` | records one versioned shell assistant event and returns the stored record of it |
 | `start` | `start TEXT [--in HARNESS\|WEBCHAT \| --role NAME] [--cwd DIR] [--attach FILE]… [--model M] [--effort E] [--project P] [--submit]` | starts something that has no row yet ([session-control.md](session-control.md#start)) |

@@ -170,8 +170,9 @@ fn read_after_a_write_times_out_and_the_line_keeps_the_write_result() {
         );
         if follow {
             assert_eq!(
-                text.lines()
-                    .find_map(|line| line.strip_prefix("polylogue: complete without a deadline: ")),
+                text.lines().find_map(
+                    |line| line.strip_prefix("polylogue: next: complete without a deadline: ")
+                ),
                 Some(concat!(
                     "polylogue --request-id note-before-follow --deadline none -- ",
                     "session:claude-code:7f3a2c10-0001-4000-8000-000000000001 ",

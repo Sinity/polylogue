@@ -102,17 +102,18 @@ impl Destination {
 pub(crate) struct Refusal {
     pub code: Code,
     pub message: String,
+    /// The index of the refused word in the command line's words.
     pub position: Option<usize>,
     pub try_line: Option<String>,
     pub candidates: Vec<String>,
 }
 impl Refusal {
+    /// The failure for any surface. `position` indexes the words of the
+    /// command line, not bytes of one input, so it does not become the
+    /// failure's byte span; the corrected line carries the fix.
     pub(crate) fn failure(self) -> command_surface::Failure {
         let mut failure =
             crate::protocol::failure(self.code, self.message).with_candidates(self.candidates);
-        failure.position = self
-            .position
-            .map(|offset| command_surface::InputSpan { offset, length: 1 });
         if let Some(line) = self.try_line {
             failure = failure.with_suggestion(command_surface::Suggestion::Query(line));
         }
