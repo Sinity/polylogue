@@ -63,9 +63,6 @@ fn shown(w: &TestArchive) -> Vec<Json> {
             &[],
         )
         .unwrap()
-        .into_iter()
-        .map(Json::from)
-        .collect()
 }
 
 fn expected(session: &str, name: &str, scoped: &str) -> Vec<Json> {
