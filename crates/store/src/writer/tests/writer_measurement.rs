@@ -66,7 +66,7 @@ fn writer_measurement_counts_deferred_writes_at_the_outer_commit() {
 #[test]
 fn writer_measurement_counts_rolled_back_units_as_work() {
     let w = test_archive();
-    let group = ["refused", "first", "second"]
+    let group = ["first", "refused", "second"]
         .into_iter()
         .map(|input| {
             let batch = reading(input);
@@ -76,32 +76,41 @@ fn writer_measurement_counts_rolled_back_units_as_work() {
         .collect();
     let before = record();
 
-    // The first unit wrote statements before its transaction rolled back.
-    // Both units after it reach projection together at the outer commit.
-    crate::fault::arm("write.index_commit", "", crate::fault::Action::Fail, 0, 1);
+    // The middle unit wrote statements before it was refused, rolling back
+    // the batch the first unit had joined; the last begins a batch.
+    crate::fault::arm(
+        "write.unit_rows",
+        "refused",
+        crate::fault::Action::Refuse,
+        0,
+        1,
+    );
     let answers = w.writer.store_group(group).unwrap();
     let report = w.writer.flush_rows().unwrap();
     crate::fault::clear();
 
     assert!(
-        matches!(answers.as_slice(), [Err(_), Ok(_), Ok(_)]),
+        matches!(answers.as_slice(), [Err(_), Err(_), Ok(_)]),
         "{answers:?}"
     );
     assert!(
-        answers[0]
+        answers[1]
             .as_ref()
             .unwrap_err()
             .to_string()
-            .contains("write.index_commit")
+            .contains("injected refusal")
     );
     assert!(report.errors.is_empty(), "{report:?}");
-    assert_eq!(report.messages, 2);
+    // Only the last unit's batch commits; the first is read again later.
+    assert_eq!(report.messages, 1);
     let after = record();
     assert_eq!(after.units - before.units, 3);
+    assert_eq!(after.units_refused - before.units_refused, 1);
+    assert_eq!(after.batches_lost - before.batches_lost, 1);
     assert_eq!(after.batches - before.batches, 1);
-    assert_eq!(after.inserted_messages - before.inserted_messages, 2);
+    assert_eq!(after.inserted_messages - before.inserted_messages, 1);
     assert_eq!(after.composed_messages - before.composed_messages, 0);
-    assert_eq!(after.messages - before.messages, 2);
+    assert_eq!(after.messages - before.messages, 1);
     assert!(after.parse_statements > before.parse_statements);
 }
 

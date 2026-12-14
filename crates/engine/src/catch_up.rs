@@ -543,6 +543,16 @@ impl CatchUp {
                 None | Some(PublicationOutcome::Visible) => {
                     self.ended(&input, *done, stopping, report)
                 }
+                // Rolled back with a unit the writer refused: nothing of
+                // this chain failed, so it is read again at once.
+                Some(PublicationOutcome::RolledBack(failure))
+                    if failure.code == polylogue_model::Code::Stale =>
+                {
+                    if !stopping {
+                        self.read_later(input.clone(), done.chain.walked);
+                    }
+                    self.release(&input);
+                }
                 Some(PublicationOutcome::RolledBack(failure)) => {
                     if !stopping {
                         self.retries.failed(

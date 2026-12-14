@@ -26,6 +26,17 @@ fn begin_on_main(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+std::thread_local! {
+    /// A joined unit on this thread rolled back the transaction it joined.
+    static ROLLED_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a joined unit rolled back its batch since this was last asked,
+/// as opposed to SQLite ending the transaction itself.
+pub(crate) fn take_rolled_back() -> bool {
+    ROLLED_BACK.replace(false)
+}
+
 pub(crate) struct Unit<'c> {
     conn: &'c Connection,
     /// Inside an open transaction: the connection's row changes when the
@@ -80,11 +91,15 @@ impl Drop for Unit<'_> {
         }
         // A joined unit that changed nothing leaves its batch whole; one
         // that changed rows cannot be separated from its batch.
-        if self
-            .joined
-            .is_none_or(|before| self.conn.total_changes() != before)
-        {
-            let _ = self.conn.execute_batch("ROLLBACK");
+        match self.joined {
+            None => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+            }
+            Some(before) if self.conn.total_changes() != before => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                ROLLED_BACK.set(true);
+            }
+            Some(_) => {}
         }
     }
 }

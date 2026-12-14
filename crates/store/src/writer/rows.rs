@@ -33,6 +33,37 @@ pub(crate) struct AppendWrite<'a> {
     pub changes: &'a ChangeSummary,
 }
 
+/// The refusals [`write_append`] would meet for `parts` of `chain`, read
+/// from the stored state before the unit changes a row: a part that does
+/// not start where the state ends, a replacement that a longer reading
+/// overtook, a range outside the stored input. An export delivery's state
+/// follows what is already applied, so the check stops at the first one.
+pub(crate) fn preflight<'p>(
+    tx: &Connection,
+    b: &Batch,
+    chain: i64,
+    mode: AppendMode,
+    parts: impl IntoIterator<Item = &'p PreparedPart>,
+) -> Result<()> {
+    let mut previous = crate::parse_state::state_of_input(tx, &b.input.id, chain)?;
+    for (n, p) in parts.into_iter().enumerate() {
+        validate_range(b, p)?;
+        if p.delivery.is_some() {
+            break;
+        }
+        if n == 0 && mode == AppendMode::ReplacementStart && previous.seen_to() > b.length {
+            return Err(longer_reading());
+        }
+        state::check_start(&b.input.id, chain, &previous, p)?;
+        previous = state::next(&previous, p, b.length)?;
+    }
+    Ok(())
+}
+
+fn longer_reading() -> StoreError {
+    StoreError::SourceChanged("a longer reading of this chain committed before its replacement")
+}
+
 /// Writes a parse step's rows into its chain's parse, recording what they
 /// state in `touched`; returns the chain's state after the step.
 pub(crate) fn write_append(
@@ -82,9 +113,7 @@ pub(crate) fn write_append(
     };
     let first_replacement = w.mode == AppendMode::ReplacementStart;
     if first_replacement && previous.seen_to() > b.length {
-        return Err(StoreError::SourceChanged(
-            "a longer reading of this chain committed before its replacement",
-        ));
+        return Err(longer_reading());
     }
     state::check_start(&b.input.id, chain, &previous, p)?;
     let source_commit = w.source_commit;

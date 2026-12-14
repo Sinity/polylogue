@@ -1727,7 +1727,7 @@ fn joined_resets_withdraw_the_same_competing_statements_as_separate_batches() {
     // Refuse the second reset after it withdrew its competing statements.
     // It cannot be separated from the batch holding the first reset: both
     // roll back, the first answered as stale, and both apply when retried.
-    fault::arm("write.index_commit", "", Action::Fail, 1, 1);
+    fault::arm("write.unit_rows", "", Action::Refuse, 1, 1);
     let mut answers = write(&retried, &replacements).into_iter();
     fault::clear();
     let beside = answers.next().unwrap().unwrap_err();
@@ -1742,7 +1742,7 @@ fn joined_resets_withdraw_the_same_competing_statements_as_separate_batches() {
             .unwrap()
             .unwrap_err()
             .to_string()
-            .contains("write.index_commit")
+            .contains("injected refusal")
     );
     assert!(answers.next().is_none());
     check(&retried, "synthetic=1", 1);
@@ -1779,22 +1779,36 @@ fn statement_holds_follow_successful_units_and_live_appends() {
         .unwrap();
     w.writer.flush_rows().unwrap();
 
-    let group = [rejected, first, last]
+    let first_again = w
+        .commit_source(competing("first", "shared"), &SOURCE_RECORD)
+        .unwrap();
+    let group = [first, rejected, last]
         .into_iter()
         .map(|batch| crate::staging::PreparedBatch::new(batch, Vec::new()))
         .collect();
-    // The first unit fails after writing its statements and rolls back
-    // the transaction it began; the others form the batch.
-    fault::arm("write.index_commit", "", Action::Fail, 0, 1);
+    // Only the middle unit is refused after writing its statements. It
+    // rolls back the batch the first unit joined; the first is answered as
+    // stale and read again, as catch-up does, and the last begins a batch.
+    fault::arm("write.unit_rows", "rejected", Action::Refuse, 0, 1);
     let before = record().batches;
     let mut answers = w.writer.store_group(group).unwrap().into_iter();
     fault::clear();
+    let beside = answers.next().unwrap().unwrap_err();
+    assert_eq!(
+        polylogue_model::HasCause::code(&beside),
+        polylogue_model::Code::Stale,
+        "{beside}"
+    );
     let error = answers.next().unwrap().unwrap_err();
-    assert!(error.to_string().contains("write.index_commit"), "{error}");
-    answers.next().unwrap().unwrap();
+    assert!(error.to_string().contains("injected refusal"), "{error}");
     answers.next().unwrap().unwrap();
     assert!(answers.next().is_none());
-    assert_eq!(record().batches - before, 1);
+    let again = vec![crate::staging::PreparedBatch::new(first_again, Vec::new())];
+    for answer in w.writer.store_group(again).unwrap() {
+        answer.unwrap();
+    }
+    w.writer.flush_rows().unwrap();
+    assert_eq!(record().batches - before, 2);
     let counts = |expected| {
         assert_eq!(
             super::reparse::text_storage(&w),

@@ -397,15 +397,106 @@ fn sqlite_rollback_loses_earlier_members_but_later_work_can_publish() {
         BTreeMap::from([("last".into(), vec!["claude-code:last".into()])])
     );
     assert_eq!(positions(&w).1, BTreeMap::from([("last".into(), 100)]));
-    // The lost batch is the failed unit's failure, answered to it; the
-    // members it took with it are answered as stale and read again.
-    assert_eq!(
-        polylogue_model::HasCause::code(answers[0].as_ref().unwrap_err()),
-        polylogue_model::Code::Stale
+    let report = w.writer.flush_rows().unwrap();
+    assert_eq!(report.errors.len(), 1, "{report:?}");
+    assert_eq!((report.batches, report.messages), (1, 1));
+}
+
+fn stale(answer: &crate::Result<impl std::fmt::Debug>) -> bool {
+    answer
+        .as_ref()
+        .is_err_and(|error| polylogue_model::HasCause::code(error) == polylogue_model::Code::Stale)
+}
+
+/// A unit refused after it wrote rows takes the units already in its batch
+/// with it. They are answered as stale, so catch-up reads them again at
+/// once; the loss is counted, not reported as the writer's failure.
+#[cfg(feature = "faults")]
+#[test]
+fn a_unit_refused_mid_batch_answers_the_units_before_it_as_stale() {
+    let w = test_archive();
+    let pending = group(&w, &["first", "refused", "last"]);
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let before = record();
+    fault::arm("write.unit_rows", "refused", Action::Refuse, 0, 1);
+    let answers = w.writer.store_group(pending).unwrap();
+    fault::clear();
+    assert!(stale(&answers[0]), "{answers:?}");
+    assert!(
+        answers[1]
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("injected refusal"),
+        "{answers:?}"
     );
+    assert!(answers[2].is_ok(), "{answers:?}");
     let report = w.writer.flush_rows().unwrap();
     assert!(report.errors.is_empty(), "{report:?}");
-    assert_eq!((report.batches, report.messages), (1, 1));
+    assert_eq!(
+        read(&w),
+        BTreeMap::from([("last".into(), vec!["claude-code:last".into()])])
+    );
+    let after = record();
+    assert_eq!(after.units_refused - before.units_refused, 1);
+    assert_eq!(after.batches_lost - before.batches_lost, 1);
+}
+
+/// A unit refused before it changed a row (the input moved after its parse
+/// was planned) leaves the units already in its batch to commit.
+#[cfg(feature = "faults")]
+#[test]
+fn a_unit_refused_before_writing_leaves_its_batch_to_commit() {
+    let w = test_archive();
+    let pending = group(&w, &["first", "refused", "last"]);
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let before = record();
+    fault::arm("write.catch_up_rows", "", Action::Refuse, 1, 1);
+    let answers = w.writer.store_group(pending).unwrap();
+    fault::clear();
+    assert!(
+        matches!(answers.as_slice(), [Ok(_), Err(_), Ok(_)]),
+        "{answers:?}"
+    );
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    assert_eq!(read(&w).len(), 2);
+    let after = record();
+    assert_eq!(after.units_refused - before.units_refused, 1);
+    assert_eq!(after.batches_lost - before.batches_lost, 0);
+}
+
+/// A unit that is refused every time it writes takes one batch down, once:
+/// its input's next unit begins a batch of its own, which the units after
+/// it join.
+#[cfg(feature = "faults")]
+#[test]
+fn a_poison_unit_takes_down_one_batch_at_most() {
+    let w = test_archive();
+    let first = group(&w, &["a", "poison", "b"]);
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let before = record();
+    fault::arm("write.unit_rows", "poison", Action::Refuse, 0, 2);
+    let answers = w.writer.store_group(first).unwrap();
+    assert!(stale(&answers[0]), "{answers:?}");
+    assert!(answers[1].is_err() && !stale(&answers[1]), "{answers:?}");
+    assert!(answers[2].is_ok(), "{answers:?}");
+
+    let again = group(&w, &["c", "poison", "d"]);
+    let answers = w.writer.store_group(again).unwrap();
+    fault::clear();
+    assert!(
+        matches!(answers.as_slice(), [Ok(_), Err(_), Ok(_)]),
+        "{answers:?}"
+    );
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let seen = read(&w);
+    assert_eq!(
+        seen.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["b", "c", "d"]
+    );
+    let after = record();
+    assert_eq!(after.units_refused - before.units_refused, 2);
+    assert_eq!(after.batches_lost - before.batches_lost, 1);
 }
 
 #[test]

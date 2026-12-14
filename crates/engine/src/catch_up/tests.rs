@@ -244,3 +244,55 @@ fn publication_delayed_failure_waits_for_the_admitted_prefix() {
     assert_eq!(home.texts("delayed"), ["valid prefix"]);
     assert!(engine.pending(&input).unwrap().is_none());
 }
+
+/// A chain whose rows rolled back only because another unit of its batch
+/// was refused is read again at once: no retry delay and no failure.
+#[cfg(feature = "faults")]
+#[test]
+fn a_chain_lost_with_a_refused_unit_is_read_again_at_once() {
+    use polylogue_store::fault::{self, Action};
+    fault::clear();
+    let home = ClaudeHome::new();
+    let (mut engine, lock) = crate::import::tests::engine_with_workers(&home, 1 << 20, 1);
+    engine.capture_line(&home, "one", "one", 1);
+    engine.capture_line(&home, "two", "two", 2);
+    let one = engine.capture.locations[&home.file("one.jsonl")]
+        .input_id
+        .clone();
+    // Reopened, the stored chains are read by the walk, whose units nobody
+    // waits for: they share a batch, as in a rebuild.
+    drop(engine);
+    drop(lock);
+    let (mut engine, _lock) = crate::import::tests::engine_with_workers(&home, 1 << 20, 1);
+    let before = polylogue_store::writer::record();
+    let mut report = Report::default();
+    engine.catch_up.begin_walk().unwrap();
+    // Hold the first unit after it wrote its rows until the second chain's
+    // rows wait behind it, so both join one batch; refuse the second.
+    fault::arm("write.unit_rows", "", Action::Hold, 0, 1);
+    fault::arm("write.unit_rows", "", Action::Refuse, 0, 1);
+    fault::arm("write.enqueued", "", Action::Record, 1, 1);
+    let release = std::thread::spawn(|| {
+        fault::wait_held();
+        while fault::recorded("write.enqueued").is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        fault::release();
+    });
+    engine.finish_catch_up(&mut report).unwrap();
+    release.join().unwrap();
+    let units = fault::recorded("write.unit_rows");
+    fault::clear();
+    let after = polylogue_store::writer::record();
+    assert_eq!(after.batches_lost - before.batches_lost, 1);
+    let innocent = &units[0].0;
+    assert!(
+        !engine
+            .catch_up
+            .retries
+            .keys()
+            .any(|(input, ..)| input == innocent)
+    );
+    let session = if innocent == &one { "one" } else { "two" };
+    assert_eq!(home.texts(session), [session]);
+}
