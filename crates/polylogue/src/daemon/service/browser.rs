@@ -152,6 +152,13 @@ fn import_job_then_view(
 ) -> Answer<protocol::ImportJobAnswer> {
     let generation =
         matches!(write, UserWrite::ImportJobClaim { .. }).then(user_writes::new_request_id);
+    // A request ID with a receipt replays that receipt, however long ago it
+    // was accepted; the answer says so rather than acting again.
+    let earlier = match request.map(|id| d.writer().archive().committed_for(id)) {
+        Some(Ok(receipt)) => receipt.map(|receipt| receipt.request.at),
+        Some(Err(e)) => return refused(&e).answer(),
+        None => None,
+    };
     let outcome = match apply(d, invocation, write, generation.as_deref().or(request)) {
         Ok(Some(outcome)) => outcome,
         Ok(None) => {
@@ -159,6 +166,7 @@ fn import_job_then_view(
                 protocol::ImportJobCurrent {
                     job: None,
                     claim: None,
+                    repeat: false,
                 },
             ));
         }
@@ -176,12 +184,22 @@ fn import_job_then_view(
         Err(e) => return refused(&e).answer(),
     };
     match reader.current_import_job(&outcome.id) {
-        Ok(Some(job)) => Answer::ok(protocol::ImportJobAnswer::Current(
-            protocol::ImportJobCurrent {
-                job: Some(Box::new(import_job::view(&job, invocation.at.unix_ms()))),
-                claim,
-            },
-        )),
+        Ok(Some(job)) => {
+            let answer = Answer::ok(protocol::ImportJobAnswer::Current(
+                protocol::ImportJobCurrent {
+                    job: Some(Box::new(import_job::view(&job, invocation.at.unix_ms()))),
+                    claim,
+                    repeat: earlier.is_some(),
+                },
+            ));
+            match earlier {
+                Some(at) => answer.with_note(format!(
+                    "repeats the request this request ID already recorded at {at}; \
+                     a new request ID acts again"
+                )),
+                None => answer,
+            }
+        }
         Ok(None) => browser_refusal(actions::ChatActionRefusal(
             polylogue_model::Code::UnknownImportJob,
         )),
@@ -255,7 +273,14 @@ pub(super) fn import_provider(
     // running now.
     let chosen = match d.writer().archive().committed_for(call.request_id) {
         Ok(Some(receipt)) => match receipt.request.write {
-            UserWrite::ImportJobCancel { job } => Some(job),
+            UserWrite::ImportJobCancel { job }
+                if call
+                    .reader()?
+                    .import_job(&job)?
+                    .is_some_and(|stopped| stopped.provider == provider) =>
+            {
+                Some(job)
+            }
             _ => return Err(Failure::conflict(call.request_id)),
         },
         Ok(None) => None,
@@ -358,6 +383,7 @@ fn import_job_answer(
     protocol::ImportJobAnswer::Current(protocol::ImportJobCurrent {
         job: Some(Box::new(import_job::view(job, now))),
         claim: None,
+        repeat: false,
     })
 }
 
@@ -372,17 +398,16 @@ pub(super) fn unreadable_request(error: &serde_json::Error) -> Failure {
 /// Stores each file's bytes as a blob and makes its attachment row.
 pub(super) fn store_files(
     d: &Daemon,
-    request: &str,
     files: &[actions::ChatFile],
 ) -> Result<Vec<polylogue_model::user::ChatAttachment>, Failure> {
     let mut attachments = Vec::with_capacity(files.len());
     let mut bodies = Vec::with_capacity(files.len());
-    for (n, file) in files.iter().enumerate() {
+    for file in files {
         let body = d
             .archive
             .prepare_bytes(file.bytes.as_slice())
             .map_err(Failure::from)?;
-        attachments.push(actions::attachment(request, n, file, body.hash()));
+        attachments.push(actions::attachment(file, body.hash()));
         bodies.push(body);
     }
     d.writer()
