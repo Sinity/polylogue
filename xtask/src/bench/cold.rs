@@ -52,8 +52,9 @@ pub struct ColdArgs {
     #[arg(long)]
     pub sample: PathBuf,
     /// Read the whole inventoried population where it lies instead of a
-    /// sample copy: no draw, caps or copies. Its home is read in place and
-    /// made read-only for the daemon's unit, whose state stays in the run.
+    /// sample copy: no draw, caps or copies. Its home, which must be
+    /// read-only (a read-only bind mount), is read in place; the daemon's
+    /// own state and data stay in the run.
     #[arg(long)]
     pub population: bool,
     /// The `polylogue` executable to measure.
@@ -726,14 +727,23 @@ impl Run {
                 .map_err(|e| format!("{}: {e}", private.display()))?;
         }
         let source_home = sample.map(|sample| sample.dir.join("home"));
-        let mut limits = limits;
         let (home, state) = match (in_place, source_home) {
             (true, Some(source_home)) => {
-                // The population's own home: read where it lies, never written.
+                // The population's own home: read where it lies, never
+                // written. A user unit cannot make it read-only for the
+                // daemon (its mount namespace hides callers' processes,
+                // which the daemon inspects), so it must already be.
                 let home = source_home
                     .canonicalize()
                     .map_err(|e| format!("{}: {e}", source_home.display()))?;
-                limits.read_only.push(home.clone());
+                let probe = home.join(".polylogue-bench-write-probe");
+                if fs::File::create_new(&probe).is_ok() {
+                    let _ = fs::remove_file(&probe);
+                    return Err(format!(
+                        "{} is writable; a population run reads a read-only home (a read-only bind mount)",
+                        home.display()
+                    ));
+                }
                 (home, dir.join("state"))
             }
             (_, source_home) => {
@@ -817,10 +827,21 @@ impl Run {
         limit: Duration,
     ) -> Result<(Value, f64), String> {
         let began = Instant::now();
+        let mut last = None;
         while began.elapsed() < limit {
-            if let Some(status) = self.client.status().filter(|s| s["pid"].is_u64()) {
-                return Ok((status, started.elapsed().as_secs_f64()));
+            let reply = self
+                .client
+                .request(&["status", "--details", "--deadline", "2000"]);
+            if matches!(reply.code, Some(0 | 5))
+                && let Some(status) = reply
+                    .value
+                    .as_ref()
+                    .and_then(|v| v.get("value"))
+                    .filter(|s| s["pid"].is_u64())
+            {
+                return Ok((status.clone(), started.elapsed().as_secs_f64()));
             }
+            last = Some(reply);
             if !unit.running() {
                 return Err(format!(
                     "the daemon exited at startup; see {}",
@@ -829,7 +850,19 @@ impl Run {
             }
             thread::sleep(Duration::from_millis(100));
         }
-        Err(format!("the daemon did not answer status within {limit:?}"))
+        let last = last.map_or_else(String::new, |reply| {
+            let value = reply.value.map(|v| v.to_string()).unwrap_or_default();
+            format!(
+                "; the last reply exited {:?} after {:.1} s: {} {}",
+                reply.code,
+                reply.seconds,
+                value.chars().take(600).collect::<String>(),
+                reply.error
+            )
+        });
+        Err(format!(
+            "the daemon did not answer status within {limit:?}{last}"
+        ))
     }
 
     /// Keeps the archive for another benchmark after this run reports.
@@ -1275,7 +1308,6 @@ pub fn run(
         memory_max: args.memory_max.clone(),
         cpus: args.cpus.clone(),
         priority: args.priority.clone(),
-        read_only: Vec::new(),
     };
     let workload = match (start, stops.is_empty()) {
         (Start::StoredRecord(_), _) => "reindex",
@@ -1317,6 +1349,8 @@ pub fn run(
         run.archive = home
             .canonicalize()
             .map_err(|e| format!("{}: {e}", home.display()))?;
+        // The client names the daemon's socket by its archive.
+        run.client.archive = run.archive.clone();
     }
     let external_index = match start {
         Start::Sample => None,

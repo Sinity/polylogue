@@ -209,8 +209,6 @@ pub struct Limits {
     pub memory_max: Option<String>,
     pub cpus: Option<String>,
     pub priority: Priority,
-    /// Paths the daemon may read but never change.
-    pub read_only: Vec<PathBuf>,
 }
 
 /// The priority the measured daemon runs at. A benchmark raises it for the
@@ -420,15 +418,6 @@ impl Unit {
                 .arg("-p")
                 .arg(format!("MemoryMax={max}"))
                 .args(["-p", "MemorySwapMax=0"]);
-        }
-        // No user namespace (`PrivateUsers`): the daemon inspects each
-        // caller's process to attribute its request.
-        if !limits.read_only.is_empty() {
-            for path in &limits.read_only {
-                command
-                    .arg("-p")
-                    .arg(format!("ReadOnlyPaths={}", path.display()));
-            }
         }
         for property in enclosing().into_iter().chain(limits.priority.properties()) {
             command.arg("-p").arg(property);
