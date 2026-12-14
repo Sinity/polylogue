@@ -642,6 +642,64 @@ pub fn chatgpt_export(name: &str, count: usize) -> File {
     }
 }
 
+/// A later ChatGPT export of the same `count` conversations, for
+/// `exports/<name>`: each restates its message and now ends at a reply to
+/// it, and the first was branched into a conversation of its own that
+/// restates that message beside the conversation it came from (a joint
+/// export's shared node).
+pub fn newer_chatgpt_export(name: &str, count: usize) -> File {
+    let conversation = |id: String, n: usize, reply: &str| {
+        let m = format!("m{n}");
+        serde_json::json!({
+            "id": id,
+            "create_time": 1_700_000_000 + n as u64,
+            "update_time": 1_700_100_000 + n as u64,
+            "current_node": reply,
+            "mapping": {
+                m.clone(): {"id": m, "parent": null, "children": [reply],
+                    "message": {"id": m, "author": {"role": "user"},
+                        "content": {"content_type": "text", "parts": [format!("export text {n} ").repeat(20)]},
+                        "create_time": 1_700_000_000 + n as u64}},
+                reply: {"id": reply, "parent": m, "children": [],
+                    "message": {"id": reply, "author": {"role": "assistant"},
+                        "content": {"content_type": "text", "parts": [format!("reply {reply}")]},
+                        "create_time": 1_700_000_500 + n as u64}}}
+        })
+    };
+    let mut conversations: Vec<_> = (0..count)
+        .map(|n| conversation(format!("conversation-{n}"), n, &format!("a{n}")))
+        .collect();
+    conversations.push(conversation("conversation-0-branch".into(), 0, "b0"));
+    File {
+        path: Path::new(EXPORTS).join(name),
+        bytes: serde_json::to_vec(&conversations).expect("an export"),
+    }
+}
+
+/// A Claude.ai export of `count` two-message conversations, for
+/// `exports/<name>`.
+pub fn claude_ai_export(name: &str, count: usize) -> File {
+    let conversations: Vec<_> = (0..count)
+        .map(|n| {
+            serde_json::json!({
+                "uuid": format!("claude-conversation-{n}"),
+                "name": format!("conversation {n}"),
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:01Z",
+                "chat_messages": [
+                    {"uuid": format!("claude-{n}-q"), "sender": "human",
+                        "text": format!("question {n}"), "created_at": "2026-01-01T00:00:00Z"},
+                    {"uuid": format!("claude-{n}-a"), "sender": "assistant",
+                        "text": format!("answer {n}"), "created_at": "2026-01-01T00:00:01Z"}]
+            })
+        })
+        .collect();
+    File {
+        path: Path::new(EXPORTS).join(name),
+        bytes: serde_json::to_vec(&conversations).expect("an export"),
+    }
+}
+
 /// Runs the engine until nothing is pending and reports a failure where it
 /// happened.
 pub fn store_pass(engine: &mut Engine) -> polylogue_engine::Report {

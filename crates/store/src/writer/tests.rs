@@ -38,6 +38,7 @@ mod index_writer;
 mod input_events;
 mod items;
 mod message_statements;
+mod one_fact_cuts;
 mod parallel_summaries;
 mod parent_order;
 mod recompute;
