@@ -8,9 +8,7 @@ use crate::fields::{Fields, Rule};
 use crate::parse::{Output, Parse, ParseStep};
 use crate::{RecordOutcome, Records};
 use polylogue_model::JsonExt;
-use polylogue_model::{
-    Block, Document, DocumentId, DocumentPurpose, DocumentRow, Json, NativeId, Origin,
-};
+use polylogue_model::{Block, Document, DocumentId, DocumentPurpose, Json, NativeId, Origin};
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -495,11 +493,7 @@ impl ExportParser for Sidecars {
             return Ok(());
         };
         doc.blocks.extend(blocks);
-        sink.out.documents.push(DocumentRow {
-            offset: 0,
-            end: 0,
-            document: doc,
-        });
+        sink.push_document(doc);
         sink.records.record(item.kind, &RecordOutcome::Used);
         Ok(())
     }

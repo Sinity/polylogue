@@ -4,9 +4,10 @@ use super::*;
 fn read_export(bytes: &[u8]) -> polylogue_sources::ParseStep {
     polylogue_sources::antigravity::open(Path::new("polylogue/antigravity/one.json"))
         .expect("an Antigravity export")
-        .step(None, bytes, 0)
+        .steps(None, bytes, 0, false)
         .unwrap()
         .0
+        .remove(0)
 }
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};

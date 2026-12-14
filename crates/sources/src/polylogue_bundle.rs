@@ -201,7 +201,6 @@ impl ExportParser for Bundle {
         _: &mut dyn ExportState,
     ) -> Result<(), String> {
         let record: Record = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
-        let at = sink.position();
         let kind = match record {
             Record::Manifest(_) => "manifest",
             Record::Session(record) => {
@@ -223,56 +222,42 @@ impl ExportParser for Bundle {
                         agreeing_blocks: copy.agreeing_blocks,
                     });
                 }
-                sink.out.messages.push(polylogue_model::MessageRow {
-                    response: None,
-                    page_text: false,
-                    id_kind: polylogue_model::IdKind::Native,
-                    offset: at,
-                    end: at,
-                    message: record.message,
-                    attributes: polylogue_model::MessageAttributes {
-                        owner: Some(record.owner),
-                        declared_injections: record
-                            .injections
-                            .into_iter()
-                            .map(|injection| injection.into_declared())
-                            .collect(),
-                        order: Some(record.order),
-                        block_selection: Some(polylogue_model::bundle::ShownBlocks {
-                            source_version: record.source_version,
-                            block_count: record.block_count,
-                            block_ordinals: record.block_ordinals,
-                        }),
-                        ..Default::default()
-                    },
-                });
+                sink.push_message(polylogue_model::IdKind::Native, record.message)
+                    .attributes = polylogue_model::MessageAttributes {
+                    owner: Some(record.owner),
+                    declared_injections: record
+                        .injections
+                        .into_iter()
+                        .map(|injection| injection.into_declared())
+                        .collect(),
+                    order: Some(record.order),
+                    block_selection: Some(polylogue_model::bundle::ShownBlocks {
+                        source_version: record.source_version,
+                        block_count: record.block_count,
+                        block_ordinals: record.block_ordinals,
+                    }),
+                    ..Default::default()
+                };
                 "message"
             }
             Record::TextFragment(record) => {
-                sink.out
-                    .fragments
-                    .push(polylogue_model::batch::FragmentRow {
-                        offset: at,
-                        end: at,
-                        record: *record,
-                    });
+                sink.push_fragment(*record);
                 "text_fragment"
             }
             Record::Event(record) => {
+                // An imported event is named by its exported identity; the
+                // empty range at the item's start stands for no source
+                // range of its own.
                 let mut event = record.event;
-                event.range = Some((at, at));
-                sink.out.events.push(polylogue_model::EventRow {
+                event.range = Some((0, 0));
+                sink.push_event_row(polylogue_model::EventRow {
                     imported: Some(record.identity),
                     ..event.into()
                 });
                 "event"
             }
             Record::Document(record) => {
-                sink.out.documents.push(polylogue_model::DocumentRow {
-                    offset: at,
-                    end: at,
-                    document: record.document,
-                });
+                sink.push_document(record.document);
                 "document"
             }
             Record::Link(record) => {

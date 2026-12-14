@@ -542,11 +542,15 @@ fn a_response_joins_its_records_across_any_records_and_steps_between() {
     );
     let parser = Parse::Lines(Box::new(main_file("s1")));
     for cut in 0..=bytes.len() {
-        let (first, state) = parser.step(None, &bytes[..cut], 0).unwrap();
+        let ([first], state) = parser
+            .steps(None, &bytes[..cut], 0, false)
+            .map(|(steps, state)| (<[_; 1]>::try_from(steps).expect("one step"), state))
+            .unwrap();
         let used = first.consumed as usize;
         let state = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
-        let (second, _) = parser
-            .step(Some(&state), &bytes[used..], used as u64)
+        let ([second], _) = parser
+            .steps(Some(&state), &bytes[used..], used as u64, false)
+            .map(|(steps, state)| (<[_; 1]>::try_from(steps).expect("one step"), state))
             .unwrap();
         assert_eq!(final_messages(&[first, second]), whole, "cut {cut}");
     }

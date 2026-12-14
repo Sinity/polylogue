@@ -112,12 +112,7 @@ fn invalid_selection_fails_before_any_scan() {
 
 struct Document;
 impl polylogue_sources::DocumentParser for Document {
-    fn document(
-        &self,
-        bytes: &[u8],
-        out: &mut polylogue_sources::Output,
-        records: &mut polylogue_sources::Records,
-    ) {
+    fn document(&self, bytes: &[u8], sink: &mut polylogue_sources::document::Sink<'_>) {
         assert_eq!(bytes, b"{}", "the document must be complete");
         let mut document = polylogue_model::Document::new(
             polylogue_model::DocumentId::parse("claude-ai:synthetic-account-memory").unwrap(),
@@ -126,12 +121,9 @@ impl polylogue_sources::DocumentParser for Document {
         document.blocks.push(polylogue_model::Block::Text {
             text: "PRIVATE_BODY_MARKER".into(),
         });
-        out.documents.push(polylogue_model::DocumentRow {
-            offset: 0,
-            end: 0,
-            document,
-        });
-        records.record("document", &polylogue_sources::RecordOutcome::Used);
+        sink.push_document(document);
+        sink.records
+            .record("document", &polylogue_sources::RecordOutcome::Used);
     }
 }
 
@@ -191,7 +183,9 @@ fn parser_failures_are_not_skipped_records_or_source_diagnostics() {
     ));
     assert_eq!(scanned.counts.bytes, 19);
     assert_eq!(scanned.counts.counts.records, 0);
-    let diagnostic = Failure::parse(ParseError::CaptureLog("PRIVATE_BODY_MARKER".into()));
+    let unreadable_state = serde_json::from_str::<u8>(r#""PRIVATE_BODY_MARKER""#).unwrap_err();
+    assert!(unreadable_state.to_string().contains("PRIVATE_BODY_MARKER"));
+    let diagnostic = Failure::parse(ParseError::ParserState(unreadable_state));
     assert!(
         !serde_json::to_string(&diagnostic)
             .unwrap()

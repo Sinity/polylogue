@@ -15,7 +15,10 @@ pub(crate) fn parse_input(
     bytes: &[u8],
 ) -> Result<ParseStep, String> {
     let Parse::Export(export) = parser else {
-        let (mut step, _) = parser.step(None, bytes, 0).map_err(|e| e.to_string())?;
+        let (steps, _) = parser
+            .steps(None, bytes, 0, true)
+            .map_err(|e| e.to_string())?;
+        let [mut step] = <[_; 1]>::try_from(steps).map_err(|_| "one step expected")?;
         polylogue_sources::chain_names::settle(
             &mut step.output,
             &mut polylogue_sources::chain_names::NoEarlierRows,

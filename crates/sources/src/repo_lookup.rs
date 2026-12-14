@@ -8,8 +8,9 @@ use polylogue_model::JsonExt;
 /// change here changes the rows a parser yields.
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("repo-lookup", 1);
 
-use crate::parse::{DocumentParser, Output, Parse};
-use crate::{RecordOutcome, Records};
+use crate::RecordOutcome;
+use crate::document::Sink;
+use crate::parse::{DocumentParser, Parse};
 use polylogue_model::{Json, RepoLookup};
 use std::path::Path;
 
@@ -31,16 +32,18 @@ pub fn open(_path: &Path) -> Option<Parse> {
 pub(crate) struct Lookup;
 
 impl DocumentParser for Lookup {
-    fn document(&self, bytes: &[u8], out: &mut Output, records: &mut Records) {
+    fn document(&self, bytes: &[u8], sink: &mut Sink<'_>) {
         let v: Json = match serde_json::from_slice(bytes) {
             Ok(v) => v,
             Err(e) => {
-                records.record("repo_lookup", &RecordOutcome::unreadable(e.to_string()));
+                sink.records
+                    .record("repo_lookup", &RecordOutcome::unreadable(e.to_string()));
                 return;
             }
         };
         let Some(path) = v.str("path").filter(|s| !s.is_empty()).map(str::to_owned) else {
-            records.record("repo_lookup", &RecordOutcome::unreadable("no path"));
+            sink.records
+                .record("repo_lookup", &RecordOutcome::unreadable("no path"));
             return;
         };
         // An empty list means no root commits were found, so a value that is
@@ -54,7 +57,7 @@ impl DocumentParser for Lookup {
             Some(_) => None,
         };
         let Some(root_commits) = roots else {
-            records.record(
+            sink.records.record(
                 "repo_lookup",
                 &RecordOutcome::unreadable("root_commits is not a list of strings"),
             );
@@ -62,12 +65,12 @@ impl DocumentParser for Lookup {
         };
         // `read_at` says when the lookup was taken; the row needs only what
         // it found.
-        out.repo_lookups.push(RepoLookup {
+        sink.out.repo_lookups.push(RepoLookup {
             path,
             remote: v.str("remote").filter(|s| !s.is_empty()).map(str::to_owned),
             root_commits,
         });
-        records.record("repo_lookup", &RecordOutcome::Used);
+        sink.records.record("repo_lookup", &RecordOutcome::Used);
     }
 }
 
