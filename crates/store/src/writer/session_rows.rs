@@ -693,6 +693,19 @@ impl<'c> CompositionWork<'_, 'c> {
             stated_at_all |= own || self.tx().exists(SESSION_STATED_BY_AN_EVENT, [id])?;
         }
         let held = self.session_pk(session)?;
+        // A copy run in another session's file states this conversation's
+        // own message for an ID its origin shows otherwise.
+        if !own
+            && let Some(pk) = held
+            && self.tx().exists(
+                "SELECT EXISTS(SELECT 1 FROM message INDEXED BY message_copy
+                               WHERE copy_of IS NOT NULL AND session_pk=?1)",
+                [pk],
+            )?
+        {
+            own = true;
+            stated_at_all = true;
+        }
         match (held, stated_at_all) {
             (None, false) => Ok(()),
             (Some(pk), false) => {

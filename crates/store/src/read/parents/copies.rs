@@ -82,8 +82,8 @@ impl Lookup {
              FROM message m JOIN message_parse o INDEXED BY {parse_index} ON o.message_pk=m.pk
              JOIN session owner ON owner.pk=m.session_pk
              {prefix_join} shared_prefix p ON p.input_pk=o.input_pk AND p.chain=o.chain
-               AND (p.parent_id=owner.id OR (m.copy_of IS NOT NULL AND p.child_id=owner.id
-                                             AND p.parent_id=o.session_id))
+               AND p.parent_id=CASE WHEN m.copy_of IS NULL THEN owner.id ELSE o.session_id END
+               AND (m.copy_of IS NULL OR p.child_id=owner.id)
              JOIN input_key i ON i.pk=p.input_pk
              WHERE {chain} AND m.duplicate_of IS NULL AND p.mode='from_chain'
                AND p.source_input=i.id AND p.source_chain=p.chain"
