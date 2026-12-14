@@ -1492,17 +1492,22 @@ fn resume_send(
         .reader()
         .and_then(|reader| reader.resume_directory(session));
     let reason = match (argv, cwd) {
-        (None, _) => NotSentReason::Unsupported {
+        (Ok(None), _) => NotSentReason::Unsupported {
             message: format!("{} has no headless resume", session.origin()),
         },
         (_, Err(error)) => NotSentReason::Failed {
             message: error.to_string(),
         },
         (_, Ok(None)) => NotSentReason::DirectoryUnknown,
-        (Some(_), Ok(Some(dir))) if !std::path::Path::new(&dir).is_dir() => {
+        (_, Ok(Some(dir))) if !std::path::Path::new(&dir).is_dir() => {
             NotSentReason::DirectoryMissing { path: dir.into() }
         }
-        (Some(argv), Ok(Some(cwd))) => {
+        // An imported file can name any ID; one the harness does not issue
+        // is never put in its command line.
+        (Err(unsafe_id), Ok(Some(_))) => NotSentReason::Failed {
+            message: unsafe_id.to_string(),
+        },
+        (Ok(Some(argv)), Ok(Some(cwd))) => {
             let run = ResumeRun {
                 session: session.clone(),
                 delivery: delivery.to_owned(),

@@ -33,16 +33,35 @@ pub struct Command {
     pub cwd: Option<String>,
 }
 
-/// The harness's own resume command for a session, when it has one.
-fn harness_resume(session: &SessionId, cwd: Option<&str>) -> Option<Command> {
-    let mut argv = polylogue_model::live::channel::harness(session.origin().as_str())?
+/// The harness's own resume command for a session, when it has one; an
+/// error when building it refused the session's native ID.
+fn harness_resume(
+    session: &SessionId,
+    cwd: Option<&str>,
+) -> Result<Option<Command>, polylogue_model::live::channel::UnsafeNativeId> {
+    let Some(harness) = polylogue_model::live::channel::harness(session.origin().as_str()) else {
+        return Ok(None);
+    };
+    let Some(mut argv) = harness
         .resume_command(session.native().as_str(), None)?
-        .into_iter();
-    Some(Command {
-        program: argv.next()?,
+        .map(Vec::into_iter)
+    else {
+        return Ok(None);
+    };
+    Ok(argv.next().map(|program| Command {
+        program,
         args: argv.collect(),
         cwd: cwd.map(str::to_owned),
-    })
+    }))
+}
+
+/// Why a session has no harness resume command: building it refused the
+/// session's native ID, which is never put in a command line. `None` for a
+/// session that has a command, or has none for another reason.
+pub fn unsafe_native_id(
+    session: &SessionId,
+) -> Option<polylogue_model::live::channel::UnsafeNativeId> {
+    harness_resume(session, None).err()
 }
 
 /// How to continue a session: its harness resume command if any, and the
@@ -62,7 +81,7 @@ pub fn plan(reader: &Reader<'_>, session: &SessionId) -> Result<Plan, StoreError
     let cwd = reader.resume_directory(session)?;
     Ok(Plan {
         session: session.clone(),
-        harness_command: harness_resume(session, cwd.as_deref()),
+        harness_command: harness_resume(session, cwd.as_deref()).ok().flatten(),
         context_assisted: Command {
             program: "polylogue".into(),
             args: vec![

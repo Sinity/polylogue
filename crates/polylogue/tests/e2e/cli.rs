@@ -1026,6 +1026,10 @@ mod entry;
 
 mod again;
 
+/// A Claude Code session ID as the harness issues them.
+#[cfg(target_os = "linux")]
+const S1: &str = "7f3a2c10-0001-4000-8000-000000000001";
+
 #[cfg(target_os = "linux")]
 #[test]
 fn terminal_resume_without_recorded_directory_is_refused_with_exit_3() {
@@ -1038,7 +1042,7 @@ fn terminal_resume_without_recorded_directory_is_refused_with_exit_3() {
     let project = home.join(".claude/projects/-p");
     std::fs::create_dir_all(&project).unwrap();
     // The record names no working directory.
-    std::fs::write(project.join("s1.jsonl"), line("u1", "s1", "no directory")).unwrap();
+    std::fs::write(project.join("s1.jsonl"), line("u1", S1, "no directory")).unwrap();
     let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
     let bin = dir.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
@@ -1064,7 +1068,7 @@ fn terminal_resume_without_recorded_directory_is_refused_with_exit_3() {
     let out = env
         .command()
         .env("PATH", path)
-        .args(["session:claude-code:s1", "resume"])
+        .args([format!("session:claude-code:{S1}").as_str(), "resume"])
         .stdin(terminal.try_clone().unwrap())
         .stdout(terminal)
         .stderr(Stdio::piped())
@@ -1092,7 +1096,10 @@ fn terminal_resume_without_recorded_directory_is_refused_with_exit_3() {
         String::from_utf8_lossy(&continued.stdout).contains("no directory"),
         "{continued:?}"
     );
-    assert_eq!(fallback, "polylogue session:claude-code:s1 brief");
+    assert_eq!(
+        fallback,
+        format!("polylogue session:claude-code:{S1} brief")
+    );
 }
 
 #[test]
@@ -2042,6 +2049,8 @@ fn resaving_a_query_keeps_each_numbered_revision_readable() {
 
 #[test]
 fn resume_without_rows_uses_unfinished_here_and_explicit_targets_still_work() {
+    // A finished session, with an ID as Claude Code issues them.
+    const CLOSED: &str = "7f3a2c10-0003-4000-8000-000000000003";
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let home = root.join("home");
@@ -2056,7 +2065,7 @@ fn resume_without_rows_uses_unfinished_here_and_explicit_targets_still_work() {
     for (id, cwd, closed) in [
         ("open", &logical_here, false),
         ("open-physical", &here, false),
-        ("closed", &here, true),
+        (CLOSED, &here, true),
         ("elsewhere", &elsewhere, false),
     ] {
         let mut user: serde_json::Value =
@@ -2094,7 +2103,7 @@ fn resume_without_rows_uses_unfinished_here_and_explicit_targets_still_work() {
         .unwrap();
     assert!(would.contains("claude-code:open  "), "{automatic}");
     assert!(would.contains("claude-code:open-physical  "), "{automatic}");
-    assert!(!would.contains("claude-code:closed"), "{automatic}");
+    assert!(!would.contains(CLOSED), "{automatic}");
     assert!(!would.contains("claude-code:elsewhere"), "{automatic}");
     let stale_pwd = command(&env)
         .current_dir(&here)
@@ -2112,7 +2121,7 @@ fn resume_without_rows_uses_unfinished_here_and_explicit_targets_still_work() {
     let explicit = run(&[
         "--json",
         "--dry-run",
-        "session:claude-code:closed",
+        &format!("session:claude-code:{CLOSED}"),
         "resume",
     ]);
     assert!(explicit.status.success(), "{explicit:?}");
@@ -2120,8 +2129,11 @@ fn resume_without_rows_uses_unfinished_here_and_explicit_targets_still_work() {
     let would = explicit["reply"]["steps"][0]["outcome"]["would"]
         .as_str()
         .unwrap();
-    assert!(would.contains("claude-code:closed"), "{explicit}");
-    assert!(would.contains("--resume"), "{explicit}");
+    assert!(
+        would.contains(&format!("claude-code:{CLOSED}")),
+        "{explicit}"
+    );
+    assert!(would.contains(&format!("--resume={CLOSED}")), "{explicit}");
 }
 
 #[test]
