@@ -142,14 +142,17 @@ pub(super) fn chat_then_view(
     }
 }
 
+/// `request` is the caller's request ID when its receipt owns the retry of
+/// this write. A claim always starts a generation of its own.
 fn import_job_then_view(
     d: &Daemon,
     invocation: &Invocation,
     write: UserWrite,
+    request: Option<&str>,
 ) -> Answer<protocol::ImportJobAnswer> {
     let generation =
         matches!(write, UserWrite::ImportJobClaim { .. }).then(user_writes::new_request_id);
-    let outcome = match apply(d, invocation, write, generation.as_deref()) {
+    let outcome = match apply(d, invocation, write, generation.as_deref().or(request)) {
         Ok(Some(outcome)) => outcome,
         Ok(None) => {
             return Answer::ok(protocol::ImportJobAnswer::Current(
@@ -213,6 +216,7 @@ pub(super) fn import_provider(
                 d,
                 invocation,
                 UserWrite::ImportJobCancel { job: job.id },
+                Some(call.request_id),
             ))
         } else if let Some(wait) = &arguments.wait {
             wait_for_job(call, arguments, id, provider, wait)
@@ -221,10 +225,16 @@ pub(super) fn import_provider(
         };
     }
     if !arguments.cancel {
-        let answer = match import_job::new_job(provider, arguments.since.as_deref()) {
-            Ok(new) => import_job_then_view(d, invocation, UserWrite::ImportJobStart(new)),
-            Err(refusal) => return Ok(browser_refusal(refusal)),
-        };
+        let answer =
+            match import_job::new_job(call.request_id, provider, arguments.since.as_deref()) {
+                Ok(new) => import_job_then_view(
+                    d,
+                    invocation,
+                    UserWrite::ImportJobStart(new),
+                    Some(call.request_id),
+                ),
+                Err(refusal) => return Ok(browser_refusal(refusal)),
+            };
         let started = match &answer.outcome {
             command_surface::Outcome::Ok(protocol::ImportJobAnswer::Current(current)) => {
                 current.job.as_ref().map(|job| job.id.clone())
@@ -241,19 +251,38 @@ pub(super) fn import_provider(
             "--cancel takes neither --wait nor --since",
         ));
     }
-    let now = invocation.at.unix_ms();
-    let running = call.reader()?.import_jobs()?.into_iter().rev().find(|job| {
-        job.provider == provider && job.execution == RunsHere::Live && !job.status(now).0.ended()
-    });
-    let Some(job) = running else {
-        return Err(Failure::not_found(format!(
-            "no import of {provider} is running; start one with `polylogue import {provider}`"
-        )));
+    // A retry stops the job its first attempt chose, not whichever job is
+    // running now.
+    let chosen = match d.writer().archive().committed_for(call.request_id) {
+        Ok(Some(receipt)) => match receipt.request.write {
+            UserWrite::ImportJobCancel { job } => Some(job),
+            _ => return Err(Failure::conflict(call.request_id)),
+        },
+        Ok(None) => None,
+        Err(e) => return Err(refused(&e)),
+    };
+    let job = match chosen {
+        Some(job) => job,
+        None => {
+            let now = invocation.at.unix_ms();
+            let running = call.reader()?.import_jobs()?.into_iter().rev().find(|job| {
+                job.provider == provider
+                    && job.execution == RunsHere::Live
+                    && !job.status(now).0.ended()
+            });
+            let Some(job) = running else {
+                return Err(Failure::not_found(format!(
+                    "no import of {provider} is running; start one with `polylogue import {provider}`"
+                )));
+            };
+            job.id
+        }
     };
     Ok(import_job_then_view(
         d,
         invocation,
-        UserWrite::ImportJobCancel { job: job.id },
+        UserWrite::ImportJobCancel { job },
+        Some(call.request_id),
     ))
 }
 
@@ -343,16 +372,17 @@ pub(super) fn unreadable_request(error: &serde_json::Error) -> Failure {
 /// Stores each file's bytes as a blob and makes its attachment row.
 pub(super) fn store_files(
     d: &Daemon,
+    request: &str,
     files: &[actions::ChatFile],
 ) -> Result<Vec<polylogue_model::user::ChatAttachment>, Failure> {
     let mut attachments = Vec::with_capacity(files.len());
     let mut bodies = Vec::with_capacity(files.len());
-    for file in files {
+    for (n, file) in files.iter().enumerate() {
         let body = d
             .archive
             .prepare_bytes(file.bytes.as_slice())
             .map_err(Failure::from)?;
-        attachments.push(actions::attachment(file, body.hash()));
+        attachments.push(actions::attachment(request, n, file, body.hash()));
         bodies.push(body);
     }
     d.writer()
@@ -474,6 +504,7 @@ browser!(
                 by: a.by,
                 deferred: a.deferred,
             },
+            None,
         )
     }
 );
@@ -500,6 +531,7 @@ browser!(
                     historical_position: None,
                 },
             },
+            None,
         )
     }
 );

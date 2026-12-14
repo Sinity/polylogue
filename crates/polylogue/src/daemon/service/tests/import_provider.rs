@@ -195,3 +195,34 @@ fn exact_cancellation_never_stops_a_new_import_using_the_same_provider() {
     assert_eq!(jobs[0].events.len(), 2);
     assert_eq!(jobs[1].events.len(), 1);
 }
+
+/// A retried start or stop, as after a lost reply, answers the job its first
+/// attempt chose: a stop retried after a newer job started leaves that job
+/// running.
+#[test]
+fn a_retried_start_or_stop_answers_the_job_its_request_chose() {
+    let d = test_daemon::start("import retries");
+    let start = || Call::new("import", json!({"paths": ["chatgpt"]})).id("start-1");
+    let started = crate::test_answers::ok(start().answer(&d.daemon));
+    let id = started["job"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        crate::test_answers::ok(start().answer(&d.daemon))["job"]["id"],
+        id.as_str()
+    );
+
+    let stop = || Call::new("import", json!({"paths": ["chatgpt"], "cancel": true})).id("stop-1");
+    assert_eq!(
+        crate::test_answers::ok(stop().answer(&d.daemon))["job"]["id"],
+        id.as_str()
+    );
+    let newer = crate::test_answers::ok(import(&d, json!({"paths": ["chatgpt"]})));
+    let newer = newer["job"]["id"].as_str().unwrap().to_owned();
+    assert_ne!(newer, id);
+
+    let retried = crate::test_answers::ok(stop().answer(&d.daemon));
+    assert_eq!(retried["job"]["id"], id.as_str());
+    assert_eq!(retried["job"]["status"], "cancelled");
+    let current = crate::test_answers::ok(import(&d, json!({"paths": ["chatgpt"]})));
+    assert_eq!(current["job"]["id"], newer.as_str());
+    assert_eq!(current["job"]["status"], "waiting");
+}

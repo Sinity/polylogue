@@ -52,7 +52,7 @@ fn a_request_is_checked_and_shaped_into_an_action_row() {
         new_action(
             "k",
             &request(None, false),
-            vec![attachment(&file, blob)],
+            vec![attachment("k", 0, &file, blob)],
             &Author::Operator
         )
         .unwrap_err(),
@@ -65,7 +65,7 @@ fn a_request_is_checked_and_shaped_into_an_action_row() {
     let attached = new_action(
         "k",
         &request(None, false),
-        vec![attachment(&file, blob)],
+        vec![attachment("k", 0, &file, blob)],
         &Author::Operator,
     )
     .unwrap();
@@ -91,7 +91,7 @@ fn files_with_equal_bytes_and_another_name_or_media_type_are_another_request() {
         new_action(
             "same-key",
             &request(None, false),
-            vec![attachment(file, blob)],
+            vec![attachment("same-key", 0, file, blob)],
             &Author::Operator,
         )
         .unwrap()
@@ -108,4 +108,32 @@ fn files_with_equal_bytes_and_another_name_or_media_type_are_another_request() {
     assert_eq!(hash(&file), hash(&file.clone()));
     assert_ne!(hash(&file), hash(&renamed));
     assert_ne!(hash(&file), hash(&retyped));
+}
+
+#[test]
+fn a_retried_request_names_the_same_resources_and_another_request_other_ones() {
+    let file = ChatFile {
+        name: "notes.txt".into(),
+        media_type: "text/plain".into(),
+        bytes: b"bytes".to_vec(),
+    };
+    let blob = BlobHash::of(&file.bytes);
+    let queue = |key: &str| {
+        new_action(
+            key,
+            &request(None, false),
+            vec![
+                attachment(key, 0, &file, blob),
+                attachment(key, 1, &file, blob),
+            ],
+            &Author::Operator,
+        )
+        .unwrap()
+    };
+    let (first, retry, other) = (queue("k"), queue("k"), queue("k2"));
+    assert_eq!(first, retry);
+    assert_ne!(first.id, other.id);
+    assert_ne!(first.attachments[0].id, first.attachments[1].id);
+    assert_ne!(first.attachments[0].id, other.attachments[0].id);
+    assert_ne!(first.id, first.attachments[0].id);
 }
