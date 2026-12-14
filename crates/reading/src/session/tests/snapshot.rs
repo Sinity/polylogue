@@ -113,6 +113,7 @@ fn snapshot_read_composes_a_whole_continuation_chain_with_summaries_held() {
             background.wait().unwrap();
         }
     }
+    archive.end_summary_quiet_intervals();
 
     let pool = archive.reads().unwrap();
     let limit = ReadLimit::new(Duration::from_secs(5), archive.archive.stop().child());

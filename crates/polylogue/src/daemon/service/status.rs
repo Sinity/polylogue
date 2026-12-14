@@ -237,7 +237,12 @@ impl StatusSnapshot {
                 snapshot.files.as_ref().ok(),
                 store.map(|store| store.messages),
                 polylogue_store::writer::record().messages,
-                store.map(|store| store.summaries_pending),
+                store.map(|store| {
+                    (
+                        store.summaries_pending,
+                        polylogue_store::writer::record().summaries_finished,
+                    )
+                }),
                 store.map(|store| (store.search_pending, store.search_pending_is_minimum)),
                 &polylogue_store::activity::stages(),
                 Some(&progress),
@@ -880,7 +885,9 @@ fn recent_log(whole: bool, details: bool) -> Vec<polylogue_store::log::Record> {
 
 /// The stages an answer carries: all of them with `--details`; otherwise
 /// every running stage, and of those that ended in the last minute only the
-/// newest of each name, without its parts (their times are in the log).
+/// newest of each name, without its parts (their times are in the log). A
+/// running stage's parts are shown the same way: a stage that runs one part
+/// per session or file shows each part name once, not one line per run.
 fn shown_work(
     stages: Vec<polylogue_store::activity::Stage>,
     details: bool,
@@ -888,16 +895,30 @@ fn shown_work(
     if details {
         return stages;
     }
-    let mut shown: Vec<polylogue_store::activity::Stage> = Vec::new();
-    for mut stage in stages.into_iter().rev() {
+    let mut shown = newest_ended_of_each_name(stages);
+    for stage in &mut shown {
         if stage.ended.is_some() {
-            if shown
+            stage.children.clear();
+        } else {
+            let children = std::mem::take(&mut stage.children);
+            stage.children = newest_ended_of_each_name(children);
+        }
+    }
+    shown
+}
+
+/// `stages` in their order, with only the newest ended stage of each name.
+fn newest_ended_of_each_name(
+    stages: Vec<polylogue_store::activity::Stage>,
+) -> Vec<polylogue_store::activity::Stage> {
+    let mut shown: Vec<polylogue_store::activity::Stage> = Vec::new();
+    for stage in stages.into_iter().rev() {
+        if stage.ended.is_some()
+            && shown
                 .iter()
                 .any(|kept| kept.ended.is_some() && kept.name == stage.name)
-            {
-                continue;
-            }
-            stage.children.clear();
+        {
+            continue;
         }
         shown.push(stage);
     }

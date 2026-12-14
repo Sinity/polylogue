@@ -858,8 +858,15 @@ impl Reader<'_> {
         if files.from_previous_run {
             missing.push(Missing::new(MissingKind::CountFromPreviousRun));
         }
-        // Bounded counts: this runs for every reply.
-        let (sessions, more) = bounded(conn, "SELECT 1 FROM main.summary_pending")?;
+        // Bounded counts: this runs for every reply. A session whose
+        // summary waits within its quiet interval for its input to stop
+        // growing is current as far as it has been written: an agent
+        // writing continuously restarts that interval with every write.
+        let (sessions, more) = bounded_with(
+            conn,
+            &format!("SELECT 1 FROM main.summary_pending WHERE {SUMMARY_DUE}"),
+            [settled_before()],
+        )?;
         if sessions > 0 {
             missing.push(Missing::counted(
                 MissingKind::SessionDetails,
@@ -875,6 +882,21 @@ impl Reader<'_> {
         Ok(missing)
     }
 
+    /// Whether `session`'s summary is counted as missing by
+    /// [`Self::missing`]: pending and past its quiet interval.
+    pub fn session_details_missing(&self, session: &polylogue_model::SessionId) -> Result<bool> {
+        let Some(pk) = self.session_pk(session)? else {
+            return Ok(false);
+        };
+        self.conn()?.exists(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM main.summary_pending
+                   WHERE session_pk = ?2 AND {SUMMARY_DUE})"
+            ),
+            rusqlite::params![settled_before(), pk],
+        )
+    }
+
     /// The file counts the last run stored ([`crate::run_state`]), marked as
     /// from before this run's count.
     pub fn stored_file_counts(&self) -> Result<FileCounts> {
@@ -882,11 +904,29 @@ impl Reader<'_> {
     }
 }
 
+/// A pending summary not waiting within its quiet interval; `?1` is the
+/// [`settled_before`] time.
+const SUMMARY_DUE: &str = "(waiting_since IS NULL OR waiting_since <= ?1)";
+
+/// Pending summaries marked waiting before this Unix ms time are due.
+fn settled_before() -> i64 {
+    polylogue_model::Timestamp::from(jiff::Timestamp::now()).unix_ms()
+        - crate::summary::QUIET_FOR.as_millis() as i64
+}
+
 /// The rows of `sql` counted up to [`COUNT_BOUND`], and whether it stopped there.
 fn bounded(conn: &Connection, sql: &str) -> Result<(u64, bool)> {
+    bounded_with(conn, sql, [])
+}
+
+fn bounded_with(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<(u64, bool)> {
     let n: i64 = conn.scalar(
         &format!("SELECT count(*) FROM ({sql} LIMIT {})", COUNT_BOUND + 1),
-        [],
+        params,
     )?;
     let n = u64::try_from(n).unwrap_or(0);
     Ok((n.min(COUNT_BOUND), n > COUNT_BOUND))

@@ -129,17 +129,19 @@ impl Missing {
         let n = self.count.unwrap_or(0);
         let files = || files_of(self.origin.as_deref(), n);
         let left = self.left();
-        let many = |unit: &str| {
+        let many = |one: &str, more: &str| {
             if self.at_least {
-                format!("more than {} {unit}", thousands(n))
+                format!("more than {} {more}", thousands(n))
+            } else if n == 1 {
+                format!("1 {one}")
             } else {
-                format!("{} {unit}", thousands(n))
+                format!("{} {more}", thousands(n))
             }
         };
-        let (is, has, they, show) = if n == 1 {
-            ("is", "has", "it is", "it shows")
+        let (is, has, they, show, them) = if n == 1 && !self.at_least {
+            ("is", "has", "it is", "it shows", "it")
         } else {
-            ("are", "have", "they are", "they show")
+            ("are", "have", "they are", "they show", "them")
         };
         match self.kind {
             FoldersBeingChecked => format!(
@@ -166,11 +168,11 @@ impl Missing {
             CountFromPreviousRun => "the file counts are from before the restart; this run's count is still being made".to_owned(),
             SessionDetails => format!(
                 "titles and message counts of {} are still being computed{left}",
-                many("sessions")
+                many("session", "sessions")
             ),
             SearchText => format!(
-                "{} are not in the search index yet, so a search can miss matches in them; search fills newest first{left}",
-                many("texts")
+                "{} {is} not in the search index yet, so a search can miss matches in {them}; search fills newest first{left}",
+                many("text", "texts")
             ),
             LiveStates => "live session states are being replayed after the upgrade; a running session can show as finished for a few seconds".to_owned(),
             IndexBuilding => {
@@ -215,6 +217,24 @@ impl Missing {
 /// tool with no reader yet (`pi`, `llm`).
 pub fn is_side_file_origin(origin: &str) -> bool {
     matches!(origin, "tool-context" | "tool-database")
+}
+
+/// `missing` without one unit of `kind`: the item's count is one less, and
+/// an item left with none is removed. A count at its bound stays as it is.
+pub fn leave_out_one(missing: &mut Vec<Missing>, kind: MissingKind) {
+    let Some(at) = missing.iter().position(|item| item.kind == kind) else {
+        return;
+    };
+    let item = &mut missing[at];
+    if item.at_least {
+        return;
+    }
+    match item.count {
+        Some(n) if n > 1 => item.count = Some(n - 1),
+        _ => {
+            missing.remove(at);
+        }
+    }
 }
 
 /// Whether a reply with these items is degraded: some item is not a note.

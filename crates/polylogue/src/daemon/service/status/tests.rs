@@ -1126,3 +1126,49 @@ fn commits_after_a_snapshot_read_wait_for_a_pause_in_proportion_to_the_read() {
         end + REFRESH_GAP
     );
 }
+
+fn stage(name: &str, ended: bool) -> polylogue_store::activity::Stage {
+    let at = polylogue_model::Timestamp::from_unix_ms(1_000).expect("time");
+    polylogue_store::activity::Stage {
+        name: name.into(),
+        reason: None,
+        unit: None,
+        done: 0,
+        total: None,
+        started: Some(at),
+        ended: ended.then_some(at),
+        last_progress: None,
+        subject: None,
+        reached: None,
+        per_second: None,
+        rate_seconds: None,
+        left_seconds: None,
+        estimate_from: None,
+        children: Vec::new(),
+    }
+}
+
+#[test]
+fn a_running_stage_shows_each_ended_part_name_once() {
+    let mut running = stage("importing", false);
+    for _ in 0..116 {
+        running.children.push(stage("reading the file", true));
+        running.children.push(stage("summarizing", true));
+    }
+    running.children.push(stage("reading the file", false));
+    let shown = shown_work(vec![running.clone()], false);
+    let names: Vec<_> = shown[0]
+        .children
+        .iter()
+        .map(|child| (child.name.as_str(), child.ended.is_some()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("reading the file", true),
+            ("summarizing", true),
+            ("reading the file", false)
+        ]
+    );
+    assert_eq!(shown_work(vec![running], true)[0].children.len(), 233);
+}

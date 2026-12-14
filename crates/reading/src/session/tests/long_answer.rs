@@ -81,6 +81,7 @@ fn snapshot_read_page_and_stream_keep_parent_and_child_while_summaries_are_held(
     fork.branch_point = Some(parent_id.clone());
     archive.links.push(fork);
     archive.write_underived("child", prose("child", 0, 3, "after the fork"));
+    archive.end_summary_quiet_intervals();
 
     let clock = polylogue_model::WallClock::fixed("2026-03-01T11:00:00Z".parse().unwrap());
     let services = Services {

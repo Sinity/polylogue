@@ -554,3 +554,37 @@ fn a_finished_foreground_summary_releases_its_priority_for_background_hooks() {
     assert_counts(&w, 4, 3);
     pause.release();
 }
+
+/// A session whose summary waits for its live growth to settle is not
+/// missing work: an agent writing continuously would otherwise keep every
+/// reply degraded. Once it is due, it counts.
+#[test]
+fn a_summary_waiting_for_live_growth_is_not_missing() {
+    use polylogue_model::missing::MissingKind;
+    let w = test_archive();
+    let pause = w.writer.pause_summary_for_test();
+    opening(&w, 4);
+    pause.wait().unwrap();
+    assert_eq!(summaries(&w, true), 1);
+    background(&w, hooks("growing-hook", [0]));
+    assert!(waiting_since(&w).is_some());
+    let missing = |w: &TestArchive| {
+        let reads = ReadPool::open(&w.archive).unwrap();
+        let read = reads.reader().unwrap();
+        let details = read
+            .missing(&[])
+            .unwrap()
+            .into_iter()
+            .find(|item| item.kind == MissingKind::SessionDetails)
+            .and_then(|item| item.count);
+        (details, read.session_details_missing(&sid("s")).unwrap())
+    };
+    assert_eq!(missing(&w), (None, false));
+
+    Connection::open(w.archive.index_db())
+        .unwrap()
+        .execute("UPDATE summary_pending SET waiting_since = NULL", [])
+        .unwrap();
+    assert_eq!(missing(&w), (Some(1), true));
+    pause.release();
+}

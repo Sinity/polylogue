@@ -254,9 +254,21 @@ pub(crate) fn context(
             ask,
             BriefRequest::SessionStart { .. } | BriefRequest::Compact { .. }
         )
-        .then(|| {
-            d.missing(&reader)
-                .map(|missing| brief::BriefArchiveScope { position, missing })
+        .then(|| -> polylogue_store::Result<_> {
+            let mut missing = d.missing(&reader)?;
+            // The session asking for its brief is being written as it asks;
+            // its own pending summary is not archive work it waits on.
+            if let BriefRequest::SessionStart {
+                session: Some(me), ..
+            } = &ask
+                && reader.session_details_missing(me)?
+            {
+                polylogue_model::missing::leave_out_one(
+                    &mut missing,
+                    polylogue_model::missing::MissingKind::SessionDetails,
+                );
+            }
+            Ok(brief::BriefArchiveScope { position, missing })
         })
         .transpose()
         .map_err(|e| Box::new(store_error(&e)))?;

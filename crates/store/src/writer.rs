@@ -98,7 +98,7 @@ pub use chain::Replacement;
 pub(crate) use recompute::queue_recompute;
 pub use recompute::{Again, RecomputeProgress};
 pub use record::{WriterRecord, record};
-pub(crate) use record::{content_decoded, folded, records_summary};
+pub(crate) use record::{content_decoded, folded, records_summary, summaries_finished};
 
 use crate::archive::writer::Position;
 use crate::archive::writer::captured::stored_parse_chain;
