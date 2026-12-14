@@ -93,23 +93,20 @@ impl Reader<'_> {
                 // A selection larger than its best texts are likely to
                 // reach is ranked from those texts; a smaller one has each
                 // of its texts scored.
-                let best_texts = match &program.statements {
-                    super::compile::Statements::Keyed(rows) => match &rows.similar {
-                        Some(plan) => self
-                            .query(
-                                &format!(
-                                    "SELECT 1 FROM ({}) LIMIT 1 OFFSET {}",
-                                    plan.selected,
-                                    best_texts_from()
-                                ),
-                                &params,
-                            )
-                            .map_err(E::from)?
-                            .first()
-                            .map(|_| plan),
-                        None => None,
-                    },
-                    _ => None,
+                let best_texts = match &program.statements.similar {
+                    Some(plan) => self
+                        .query(
+                            &format!(
+                                "SELECT 1 FROM ({}) LIMIT 1 OFFSET {}",
+                                plan.selected,
+                                best_texts_from()
+                            ),
+                            &params,
+                        )
+                        .map_err(E::from)?
+                        .first()
+                        .map(|_| plan),
+                    None => None,
                 };
                 let driven = match best_texts {
                     Some(plan) => self
@@ -415,10 +412,7 @@ impl Reader<'_> {
         );
         let result = match program.statements.hydrate(program.params.len()) {
             Some(hydrate) => {
-                let search = match &program.statements {
-                    super::compile::Statements::Keyed(rows) if plans => rows.search.as_ref(),
-                    _ => None,
-                };
+                let search = program.statements.search.as_ref().filter(|_| plans);
                 let driver = if limit != 0
                     && let Some(search) = search
                     && let Some(scope) = &search.scope
@@ -458,14 +452,11 @@ impl Reader<'_> {
                 // A large selection ranked by similarity alone reads a
                 // page forward from its best texts, a cut too while the rows
                 // it has left are known.
-                let similar = match &program.statements {
-                    super::compile::Statements::Keyed(rows)
-                        if plans && !reverse && limit > 0 && search.is_none() =>
-                    {
-                        rows.similar.as_ref()
-                    }
-                    _ => None,
-                };
+                let similar = program
+                    .statements
+                    .similar
+                    .as_ref()
+                    .filter(|_| plans && !reverse && limit > 0 && search.is_none());
                 let driven = match similar {
                     Some(plan) => self
                         .similar_keys(program, plan, after, limit)
@@ -1005,13 +996,10 @@ pub fn snippets(
         polylogue_query::ast::Unit::Messages => HitScope::Message,
         _ => return Ok(hits),
     };
-    let reuse = match &program.statements {
-        super::compile::Statements::Keyed(keyed) => keyed.search.as_ref().is_some_and(|search| {
-            queries[0].index == search.index
-                && queries[0].fts().as_deref() == Some(search.expression.as_str())
-        }),
-        _ => false,
-    };
+    let reuse = program.statements.search.as_ref().is_some_and(|search| {
+        queries[0].index == search.index
+            && queries[0].fts().as_deref() == Some(search.expression.as_str())
+    });
     let mut supply = |row: &mut Value, index: usize, snippet: crate::search::Snippet| {
         if let Ok(message) = polylogue_model::MessageId::parse(&snippet.message) {
             hits.insert(index, polylogue_model::Reference::Message(message));

@@ -6,36 +6,64 @@
 
 use super::OrderKey;
 use serde::Serialize;
+use serde::ser::SerializeMap;
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Statements {
-    Keyed(KeyedRows),
-    Derived(DerivedRows),
-}
-
-/// A unit's rows read in two statements: every selected row's key with its
-/// order values, of which a page takes its rows' keys, then the row columns
-/// of only those keys.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct KeyedRows {
-    /// `_pk`, `_rank` when ranked, `_near` and the order columns of every
-    /// selected row, unordered.
-    pub keys: String,
+/// The statements of one prepared selection. Every answer selects, counts
+/// and pages its rows from `selected`; only a unit's own rows are read key
+/// first, in which case `hydration` reads the page's rows by key and the
+/// search and similarity drivers can supply those keys instead.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Statements {
+    /// With `hydration`: `_pk`, `_rank` when ranked, `_near` and the order
+    /// columns of every selected row, unordered. Without it: every row with
+    /// its columns, in the answer's order.
+    pub selected: String,
+    /// The count of selected rows and of those without a similarity, when a
+    /// statement cheaper than counting `selected` gives them.
+    pub count: Option<String>,
+    /// The selected `_pk` and `_near`, when a statement without the
+    /// presentation work gives them. Unordered membership is sufficient
+    /// until a window cuts the keys.
+    pub members: Option<String>,
     /// The row columns read from the unit's rows, without the condition
     /// that names which: [`Statements::hydrate`] adds it.
-    pub rows: String,
-    /// The count of selected rows and of those without a similarity.
-    pub count: String,
-    /// Unordered membership is sufficient until a window cuts the keys.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub members: Option<String>,
+    pub hydration: Option<String>,
     /// Text-selection alternatives before row hydration.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub search: Option<TextSearch>,
     /// The best texts by similarity can drive the page instead.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub similar: Option<Box<SimilarSearch>>,
+}
+
+// The explanation keeps the shape it has always shown: a keyed answer's
+// keys and rows, or a derived relation's rows.
+impl Serialize for Statements {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        match &self.hydration {
+            Some(rows) => {
+                map.serialize_entry("kind", "keyed")?;
+                map.serialize_entry("keys", &self.selected)?;
+                map.serialize_entry("rows", rows)?;
+                map.serialize_entry("count", &self.count)?;
+                if let Some(members) = &self.members {
+                    map.serialize_entry("members", members)?;
+                }
+                if let Some(search) = &self.search {
+                    map.serialize_entry("search", search)?;
+                }
+                if let Some(similar) = &self.similar {
+                    map.serialize_entry("similar", similar)?;
+                }
+            }
+            None => {
+                map.serialize_entry("kind", "derived")?;
+                map.serialize_entry("rows", &self.selected)?;
+                map.serialize_entry("count", &self.count)?;
+                map.serialize_entry("members", &self.members)?;
+            }
+        }
+        map.end()
+    }
 }
 
 /// The statements a `similar:` ranking is read by from its best texts
@@ -58,7 +86,7 @@ pub struct SimilarSearch {
 
 /// The other statements a ranked text search can be read by
 /// (docs/search.md: The search leg). Each selects the same rows as
-/// [`KeyedRows::keys`] in the same order; the store picks one by the size
+/// [`Statements::selected`] in the same order; the store picks one by the size
 /// of the hit set. Every statement is complete as built: its inputs are
 /// bound after the query's parameters, never written into them.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -95,19 +123,6 @@ pub struct RecentSearch {
     pub batch: String,
 }
 
-/// A derived relation's rows.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct DerivedRows {
-    /// Every row with its columns, in the answer's order.
-    pub rows: String,
-    /// The count and missing similarities, when a statement cheaper than
-    /// counting `rows` gives them.
-    pub count: Option<String>,
-    /// The selected `_pk` and `_near`, when a statement without the
-    /// presentation work gives them.
-    pub members: Option<String>,
-}
-
 /// What a page statement reads of each row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageColumns {
@@ -118,30 +133,30 @@ pub enum PageColumns {
 }
 
 impl Statements {
-    #[cfg(test)]
-    pub(super) fn derived(&self) -> &DerivedRows {
-        match self {
-            Statements::Derived(rows) => rows,
-            Statements::Keyed(_) => {
-                unreachable!("a relation's input is lowered to a derived statement")
-            }
+    /// A derived relation, read whole in its order.
+    pub fn derived(selected: String, count: Option<String>, members: Option<String>) -> Self {
+        Self {
+            selected,
+            count,
+            members,
+            hydration: None,
+            search: None,
+            similar: None,
         }
     }
 
     /// `count(*)` and the count of rows without a similarity.
     pub fn count(&self, counts_near: bool) -> String {
-        match self {
-            Statements::Keyed(keyed) => keyed.count.clone(),
-            Statements::Derived(DerivedRows {
-                count: Some(count), ..
-            }) => count.clone(),
-            Statements::Derived(DerivedRows { rows, .. }) => format!(
-                "SELECT count(*), {} FROM ({rows})",
+        match &self.count {
+            Some(count) => count.clone(),
+            None => format!(
+                "SELECT count(*), {} FROM ({})",
                 if counts_near {
                     "count(*) FILTER (WHERE _near IS NULL)"
                 } else {
                     "0"
-                }
+                },
+                self.selected
             ),
         }
     }
@@ -149,19 +164,9 @@ impl Statements {
     /// The selected rows' `_pk` and `_near` (similarity), unordered.
     pub fn members(&self, counts_near: bool) -> String {
         let near = if counts_near { "_near" } else { "1" };
-        match self {
-            Statements::Keyed(KeyedRows {
-                members: Some(members),
-                ..
-            })
-            | Statements::Derived(DerivedRows {
-                members: Some(members),
-                ..
-            }) => members.clone(),
-            Statements::Keyed(KeyedRows { keys: rows, .. })
-            | Statements::Derived(DerivedRows { rows, .. }) => {
-                format!("SELECT _pk, {near} AS _near FROM ({rows})")
-            }
+        match &self.members {
+            Some(members) => members.clone(),
+            None => format!("SELECT _pk, {near} AS _near FROM ({})", self.selected),
         }
     }
 
@@ -179,23 +184,19 @@ impl Statements {
         reverse: bool,
         columns: PageColumns,
     ) -> String {
-        match self {
-            Statements::Keyed(keyed) => {
-                page_of(&keyed.keys, order, params, after, reverse, columns)
-            }
-            // A derived relation is computed whole, so reading it as two
-            // parts would compute it twice; it is sorted as one.
-            Statements::Derived(derived) => {
-                let order: Vec<OrderKey> = order
-                    .iter()
-                    .map(|key| OrderKey {
-                        partition: false,
-                        ..key.clone()
-                    })
-                    .collect();
-                page_of(&derived.rows, &order, params, after, reverse, columns)
-            }
+        if self.hydration.is_some() {
+            return page_of(&self.selected, order, params, after, reverse, columns);
         }
+        // A derived relation is computed whole, so reading it as two parts
+        // would compute it twice; it is sorted as one.
+        let order: Vec<OrderKey> = order
+            .iter()
+            .map(|key| OrderKey {
+                partition: false,
+                ..key.clone()
+            })
+            .collect();
+        page_of(&self.selected, &order, params, after, reverse, columns)
     }
 
     /// The row columns of the keys bound as one JSON array after the
@@ -204,14 +205,12 @@ impl Statements {
     // Drive from the page keys. With IN, ANALYZE can choose to scan an
     // entire unit table even though only a few rows need hydration.
     pub fn hydrate(&self, params: usize) -> Option<String> {
-        match self {
-            Statements::Keyed(keyed) => Some(format!(
-                "SELECT found.* FROM json_each(?{}) selected CROSS JOIN ({}) found ON found._pk=selected.value",
+        self.hydration.as_ref().map(|rows| {
+            format!(
+                "SELECT found.* FROM json_each(?{}) selected CROSS JOIN ({rows}) found ON found._pk=selected.value",
                 params + 1,
-                keyed.rows
-            )),
-            Statements::Derived(_) => None,
-        }
+            )
+        })
     }
 
     /// The one derived row at the order values bound after the query's
@@ -219,9 +218,9 @@ impl Statements {
     /// order values alone and reads each row at its own, so no row before
     /// the last one visited is decoded.
     pub fn row_at(&self, order: &[OrderKey], params: usize) -> Option<String> {
-        let Statements::Derived(derived) = self else {
+        if self.hydration.is_some() {
             return None;
-        };
+        }
         let predicate = order
             .iter()
             .enumerate()
@@ -230,7 +229,7 @@ impl Statements {
             .join(" AND ");
         Some(format!(
             "SELECT * FROM ({}) WHERE {predicate} LIMIT 1",
-            derived.rows
+            self.selected
         ))
     }
 }
@@ -263,7 +262,7 @@ impl super::Relation {
         };
         match &mut self.rows {
             super::RowSql::Keyed(keyed) => {
-                keyed.keys = cut(&keyed.keys, &self.order);
+                keyed.selected = cut(&keyed.selected, &self.order);
                 keyed.members = None;
                 // The cut holds the selection's rows from its offset on, so
                 // its count follows from the selection's, which ranks
@@ -274,11 +273,11 @@ impl super::Relation {
                     Some(count) => format!("min(c, {})", offset.saturating_add(count)),
                     None => "c".to_owned(),
                 };
-                keyed.count = format!(
+                keyed.count = Some(format!(
                     "WITH whole(c, w) AS ({}) SELECT max(0, {end} - {offset}), \
                      max(0, {end} - max({offset}, c - w)) FROM whole",
-                    keyed.count
-                );
+                    keyed.count.as_deref().expect("a keyed answer has a count")
+                ));
                 self.window = Some(window);
             }
             super::RowSql::Derived(rows) => {

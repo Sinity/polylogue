@@ -278,7 +278,7 @@ fn bundle_hook_fields_keep_sparse_ordinals_and_local_storage_across_replay() {
     let path = home.dir.path().join("sparse-hook.jsonl");
     let bundle;
     {
-        let (mut engine, _lock) = home.installed_engine(64 << 20);
+        let (mut engine, _lock) = home.engine(64 << 20);
         let manifest = Manifest::from_snapshot(
             ReadSnapshot {
                 selection: SelectionProof::fixed(vec![reference.clone()]).unwrap(),

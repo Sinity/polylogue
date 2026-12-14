@@ -73,11 +73,7 @@ fn count_execution_plans_do_not_change_page_cursor_binding() {
     page::check(&cursor, &program, &opts, false).unwrap();
     // Execution-plan spelling does not define the query's identity.
     program.statements =
-        polylogue_store::query::Statements::Derived(polylogue_store::query::DerivedRows {
-            rows: "SELECT 1 AS _pk WHERE 0".into(),
-            count: None,
-            members: None,
-        });
+        polylogue_store::query::Statements::derived("SELECT 1 AS _pk WHERE 0".into(), None, None);
     page::check(&cursor, &program, &opts, false).unwrap();
     let other = reader
         .prepare_query_plan("messages where parser | limit 1", &opts)

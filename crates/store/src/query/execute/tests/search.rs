@@ -543,12 +543,11 @@ fn fused_members_avoid_relevance_work() {
         &options_for_search(),
     )
     .unwrap();
-    let crate::query::Statements::Keyed(keyed) = &program.statements else {
-        panic!("expected keyed search");
-    };
+    let keyed = &program.statements;
+    assert!(keyed.hydration.is_some(), "expected keyed search");
     // Both statements answer the same request. The reference enumerates
     // members from the ranked page keys, as keyed member reads used to.
-    let ranked = format!("SELECT _pk, _near FROM ({})", keyed.keys);
+    let ranked = format!("SELECT _pk, _near FROM ({})", keyed.selected);
     let members = program.statements.members(true);
     let params = crate::selection::values(&program.params);
     let read = |sql| {
@@ -597,11 +596,7 @@ fn rare_ranked_pages_skip_a_catalog_sized_scope_probe() {
             crate::query::compile("sessions where kind:main needle", &options_for_search())
                 .unwrap();
         program.page_size = 1;
-        assert!(matches!(
-            &program.statements,
-            crate::query::compile::Statements::Keyed(rows)
-                if rows.search.as_ref().unwrap().scope.is_some()
-        ));
+        assert!(program.statements.search.as_ref().unwrap().scope.is_some());
         for analyzed in [false, true] {
             if analyzed {
                 analyze(&fixture);
@@ -731,7 +726,6 @@ fn shared_body_outside_scope(fixture: &mut WriterArchive, text: &str, output: bo
 
 #[test]
 fn recency_scope_and_index_agree_across_batches_shared_children_and_unknown_times() {
-    use crate::query::compile::Statements;
     for output in [false, true] {
         let mut fixture = WriterArchive::new();
         for parent in ["a", "d", "e"] {
@@ -819,26 +813,20 @@ fn recency_scope_and_index_agree_across_batches_shared_children_and_unknown_time
         ] {
             let mut program = crate::query::compile(&query, &options_for_search()).unwrap();
             program.page_size = page_size;
-            let scope = match &program.statements {
-                Statements::Keyed(rows) => rows
-                    .search
-                    .as_ref()
-                    .unwrap()
-                    .scope
-                    .as_ref()
-                    .unwrap()
-                    .clone(),
-                _ => panic!("direct recency sort stays keyed"),
-            };
+            let scope = program
+                .statements
+                .search
+                .as_ref()
+                .expect("direct recency sort stays keyed")
+                .scope
+                .as_ref()
+                .unwrap()
+                .clone();
             assert!(scope.recent.is_some());
             let mut indexed = program.clone();
-            if let Statements::Keyed(rows) = &mut indexed.statements {
-                rows.search = None;
-            }
+            indexed.statements.search = None;
             let mut scoped = indexed.clone();
-            if let Statements::Keyed(rows) = &mut scoped.statements {
-                rows.keys = scope.by_scope.clone();
-            }
+            scoped.statements.selected = scope.by_scope.clone();
             for analyzed in [false, true] {
                 if analyzed {
                     analyze(&fixture);
@@ -894,7 +882,6 @@ fn recency_scope_and_index_agree_across_batches_shared_children_and_unknown_time
 
 #[test]
 fn recent_page_skips_older_matching_sessions() {
-    use crate::query::compile::Statements;
     let mut work = Vec::new();
     for outside in [512, 4096] {
         let mut fixture = WriterArchive::new();
@@ -928,9 +915,7 @@ fn recent_page_skips_older_matching_sessions() {
             .unwrap();
             program.page_size = 1;
             let mut indexed = program.clone();
-            if let Statements::Keyed(rows) = &mut indexed.statements {
-                rows.search = None;
-            }
+            indexed.statements.search = None;
             for analyzed in [false, true] {
                 if analyzed {
                     analyze(&fixture);
@@ -981,27 +966,21 @@ fn scope_and_index_plans_agree_on_rows_sources_counts_and_continuations() {
             ] {
                 let mut program = crate::query::compile(&query, &options_for_search()).unwrap();
                 program.page_size = 1;
-                let by_scope = match &program.statements {
-                    crate::query::compile::Statements::Keyed(rows) => rows
-                        .search
-                        .as_ref()
-                        .unwrap()
-                        .scope
-                        .as_ref()
-                        .unwrap()
-                        .by_scope
-                        .clone(),
-                    _ => panic!("scoped search has keyed rows"),
-                };
+                let by_scope = program
+                    .statements
+                    .search
+                    .as_ref()
+                    .expect("scoped search has keyed rows")
+                    .scope
+                    .as_ref()
+                    .unwrap()
+                    .by_scope
+                    .clone();
                 let mut scoped = program.clone();
-                if let crate::query::compile::Statements::Keyed(rows) = &mut scoped.statements {
-                    rows.keys = by_scope;
-                    rows.search = None;
-                }
+                scoped.statements.selected = by_scope;
+                scoped.statements.search = None;
                 let mut indexed = program.clone();
-                if let crate::query::compile::Statements::Keyed(rows) = &mut indexed.statements {
-                    rows.search = None;
-                }
+                indexed.statements.search = None;
                 let expected = reader.query_rows(&indexed).unwrap();
                 for candidate in [&program, &scoped] {
                     assert_eq!(
@@ -1037,7 +1016,6 @@ fn scope_and_index_plans_agree_on_rows_sources_counts_and_continuations() {
 /// reference that ranks every hit at once.
 #[test]
 fn a_search_runs_each_plan_as_its_own_statement() {
-    use crate::query::compile::Statements;
     for (shared, query, plan) in [
         (0, "sessions where id:test:new needle", SearchDriver::Index),
         (
@@ -1067,15 +1045,10 @@ fn a_search_runs_each_plan_as_its_own_statement() {
         }
         let mut program = crate::query::compile(query, &options_for_search()).unwrap();
         program.page_size = 1;
-        let Statements::Keyed(rows) = &program.statements else {
-            panic!("a ranked search has keyed rows: {query}");
-        };
-        let search = rows.search.clone().expect("search plans");
+        let search = program.statements.search.clone().expect("search plans");
         let scope = search.scope.as_ref().expect("a scope can drive");
         let mut reference = program.clone();
-        if let Statements::Keyed(rows) = &mut reference.statements {
-            rows.search = None;
-        }
+        reference.statements.search = None;
         let pool = fixture.reads().unwrap();
         let reader = pool.reader().unwrap();
         assert_eq!(
@@ -1110,7 +1083,10 @@ fn a_search_runs_each_plan_as_its_own_statement() {
         let mut by_index = reader.query(&search.by_index, &params).unwrap();
         by_index.sort_by(|a, b| a["_pk"].as_i64().cmp(&b["_pk"].as_i64()));
         let mut whole = reader
-            .query(&rows.keys, &crate::selection::values(&program.params))
+            .query(
+                &program.statements.selected,
+                &crate::selection::values(&program.params),
+            )
             .unwrap();
         whole.sort_by(|a, b| a["_pk"].as_i64().cmp(&b["_pk"].as_i64()));
         // A full ranking has no unseen text at its boundary.
@@ -1129,9 +1105,7 @@ fn a_narrow_search_scope_does_not_expand_shared_bodies_outside_it() {
         shared_body_outside_scope(&mut fixture, "needle token000032", false, outside);
         let program = crate::query::compile("id:test:new needle", &options_for_search()).unwrap();
         let mut unlimited = program.clone();
-        if let crate::query::compile::Statements::Keyed(rows) = &mut unlimited.statements {
-            rows.search = None;
-        }
+        unlimited.statements.search = None;
         for analyzed in [false, true] {
             if analyzed {
                 analyze(&fixture);
@@ -1624,10 +1598,10 @@ fn first_ranked_page_skips_worse_shared_body_sessions() {
         // The same logical selection without the prefix driver is the old
         // full-index page, not an unpaged answer with extra hydration work.
         let mut unlimited = program.clone();
-        match &mut unlimited.statements {
-            crate::query::compile::Statements::Keyed(rows) => rows.search = None,
-            _ => panic!("search has keyed rows"),
-        }
+        assert!(
+            unlimited.statements.search.take().is_some(),
+            "search has keyed rows"
+        );
         for statistics in [false, true] {
             if statistics {
                 analyze(&fixture);
@@ -1829,10 +1803,8 @@ fn ranking_reuses_one_score_for_the_rank_field() {
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let program = crate::query::compile("needle", &options_for_search()).unwrap();
-    let keys = match &program.statements {
-        crate::query::compile::Statements::Keyed(rows) => &rows.keys,
-        _ => panic!("ranked keyed rows"),
-    };
+    assert!(program.statements.hydration.is_some(), "ranked keyed rows");
+    let keys = &program.statements.selected;
     for row in reader
         .query(keys, &crate::selection::values(&program.params))
         .unwrap()

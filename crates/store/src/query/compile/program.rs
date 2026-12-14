@@ -607,11 +607,11 @@ impl<'a> Compiler<'a> {
             let rows = projection_sql(scope, &self.ctes[row_ctes_start..], &select);
             let keys_sql = self.keys_statement(ctes, (&from, &wh), &pk, &hidden, ranking);
             (
-                RowSql::Keyed(Box::new(KeyedRows {
-                    keys: keys_sql,
-                    rows,
-                    count: count.expect("an executable keyed answer has a count"),
+                RowSql::Keyed(Box::new(Statements {
+                    selected: keys_sql,
+                    count: Some(count.expect("an executable keyed answer has a count")),
                     members: Some(members),
+                    hydration: Some(rows),
                     search,
                     similar,
                 })),
