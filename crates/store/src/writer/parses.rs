@@ -45,6 +45,10 @@ pub(crate) struct ChangedNames {
     pub replaced: BTreeMap<(i64, i64), super::statements::ReplacedChain>,
     /// Link statements, as stated.
     pub links: BTreeSet<Vec<u8>>,
+    /// Link statements that appeared or were withdrawn. Only these can
+    /// change which conversation is the origin of a message both state;
+    /// restating a stored link leaves every origin as it was.
+    pub origin_links: BTreeSet<Vec<u8>>,
     pub documents: BTreeSet<String>,
     /// Calls whose background outcomes changed: (stated session, call ID).
     pub calls: BTreeSet<(String, String)>,
@@ -82,6 +86,7 @@ impl ChangedNames {
             self.event_rows.entry(session).or_default().extend(rows);
         }
         self.links.extend(unit.links);
+        self.origin_links.extend(unit.origin_links);
         self.documents.extend(unit.documents);
         self.calls.extend(unit.calls);
         debug_assert!(unit.order.is_empty());
@@ -728,6 +733,9 @@ fn write_links(
             params![chain.input_pk, chain.chain, statement],
         )?;
         let mut merged = link.clone();
+        if stored.is_none() {
+            touched.origin_links.insert(statement.clone());
+        }
         if let Some(stored) = stored {
             let stored: Link = serde_json::from_slice(&stored)?;
             merged = merge_link(merged, stored);

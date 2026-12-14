@@ -542,6 +542,7 @@ impl Scope {
                 StatementKind::Link => {
                     for (statement, _) in items()? {
                         if let Value::Blob(statement) = statement {
+                            touched.origin_links.insert(statement.clone());
                             touched.links.insert(statement);
                         }
                     }

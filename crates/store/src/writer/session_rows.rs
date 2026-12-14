@@ -490,6 +490,7 @@ impl<'c> CompositionWork<'_, 'c> {
             named_sessions: _,
             newly_stated,
             links,
+            origin_links,
             documents,
             calls,
             order: _,
@@ -522,8 +523,10 @@ impl<'c> CompositionWork<'_, 'c> {
         }
         let tx = self.tx();
         // A link names which of two conversations is the origin of a message
-        // both state with different content: compose those messages again.
-        for statement in &links {
+        // both state with different content: compose those messages again
+        // when such a link appears or leaves. A message stated while the
+        // link stands is composed through its own change.
+        for statement in &origin_links {
             let (parent, child, ..): (
                 String,
                 String,
