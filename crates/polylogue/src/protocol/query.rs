@@ -1,6 +1,5 @@
 //! The listing's reply. Result rows follow the columns selected by the query.
 use command_surface::JsonSchema;
-use polylogue_model::read::ReadyCall;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -45,25 +44,45 @@ pub enum Answer {
     PagedMeasure(PagedMeasure),
     Measure(Measure),
 }
-/// Links derived from the admitted operation, including its execution options.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Navigation {
-    pub first: ReadyCall,
-    pub previous: Option<ReadyCall>,
-    pub next: Option<ReadyCall>,
-    pub why: ReadyCall,
+/// Labels of the paging calls a listing's answer carries in `next`, each
+/// the accepted request with its execution options and another cursor.
+pub mod paging {
+    pub const NEXT: &str = "next page";
+    pub const PREVIOUS: &str = "previous page";
+    /// Offered on a page past the first.
+    pub const FIRST: &str = "first page";
+    /// The same request with `why`, from the first page; or, when `why`
+    /// is on, without it.
+    pub const EXPLAIN: &str = "explain these rows";
+    pub const EXPLAIN_FROM_FIRST: &str = "explain from the first page";
+    pub const UNEXPLAIN: &str = "without the explanation";
+
+    /// Whether `label` names a paging call, which a view showing the
+    /// listing draws as its own navigation.
+    pub fn is_paging(label: &str) -> bool {
+        [
+            NEXT,
+            PREVIOUS,
+            FIRST,
+            EXPLAIN,
+            EXPLAIN_FROM_FIRST,
+            UNEXPLAIN,
+        ]
+        .contains(&label)
+    }
+
+    /// The request of the call labelled `label`.
+    pub fn call<'a>(
+        next: &'a [command_surface::Next],
+        label: &str,
+    ) -> Option<&'a command_surface::RunnableRequest> {
+        next.iter()
+            .find(|next| next.label == label)
+            .map(|next| &next.request)
+    }
 }
 
 impl Answer {
-    pub fn navigation(&self) -> Option<&Navigation> {
-        match self {
-            Self::Rows(page) => page.navigation.as_deref(),
-            Self::PagedMeasure(page) => page.navigation.as_deref(),
-            Self::Measure(page) => page.navigation.as_deref(),
-        }
-    }
-
     #[cfg(test)]
     pub fn rows(&self) -> Option<&[Map<String, Value>]> {
         match self {
@@ -129,8 +148,6 @@ impl Answer {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Rows {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub navigation: Option<Box<Navigation>>,
     pub read_position: Position,
     pub unit: String,
     pub shape: polylogue_query::Shape,
@@ -174,8 +191,6 @@ pub struct PagedMeasure {
     pub offset: u64,
     pub measure: String,
     pub data: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub navigation: Option<Box<Navigation>>,
     pub read_position: Position,
     pub resolved: ResolvedQuery,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -194,8 +209,6 @@ pub struct PagedMeasure {
 pub struct Measure {
     pub measure: String,
     pub data: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub navigation: Option<Box<Navigation>>,
     pub read_position: Position,
     pub resolved: ResolvedQuery,
 }

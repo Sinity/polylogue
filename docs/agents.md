@@ -143,7 +143,7 @@ When a call carries no `request_id`, the MCP server derives one from `tool ‖ o
 
 ## Next calls
 
-Every reply carries at most three ready calls in `next`, chosen from the verb's declared next-call table (the same table the CLI's `next:` lines and the web's actions use, [terminal.md#footers-and-next-lines](terminal.md#footers-and-next-lines)), in the same tool's call shape, to run unchanged. A budgeted page puts its continuation first. An error carries one corrected call plus its candidates. The `next` array of a reply stays under 150 tokens.
+Every reply carries at most three ready calls in `next`, besides a listing's paging calls ([query.md](query.md#replies)), chosen from the verb's declared next-call table (the same table the CLI's `next:` lines and the web's actions use, [terminal.md#footers-and-next-lines](terminal.md#footers-and-next-lines)), in the same tool's call shape, to run unchanged. A budgeted page puts its continuation first. An error carries one corrected call plus its candidates. The `next` array of a reply stays under 150 tokens.
 
 ## Examples parse
 

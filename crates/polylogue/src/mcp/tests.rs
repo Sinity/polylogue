@@ -720,7 +720,13 @@ fn generated_ready_mcp_call_executes_its_typed_envelope() {
             );
         } else {
             assert_eq!(reply["result"]["isError"], false, "{reply}");
-            assert_eq!(reply["result"]["content"], json!([]), "{reply}");
+            // JSON carries the value as structured data alone; the text
+            // keeps only the footer, here the explanation call.
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.lines().all(|line| line.starts_with("next: ")),
+                "{reply}"
+            );
             let answer =
                 serde_json::from_value(reply["result"]["structuredContent"].clone()).unwrap();
             let listing = crate::test_answers::ok(crate::test_answers::listing(answer));

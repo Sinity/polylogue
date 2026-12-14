@@ -114,7 +114,10 @@ pub(super) fn answer_content<T>(answers: &[(&command_surface::Answer<T>, &str)])
                     _ => {},
                 }
                 @for note in &answer.envelope.notes { p class="note" { (note) } }
-                @for next in &answer.envelope.next { p { (follow(table, &next.request, &next.label)) } }
+                // A listing's view draws its paging calls as navigation.
+                @for next in answer.envelope.next.iter().filter(|next| !crate::protocol::query::paging::is_paging(&next.label)) {
+                    p { (follow(table, &next.request, &next.label)) }
+                }
             }
         }
     }

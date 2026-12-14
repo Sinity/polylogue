@@ -1097,26 +1097,12 @@ pub fn closed_set_message(def: &Field, value: &str) -> String {
 
 /// A field `unit` does not have, with the nearest names it does.
 pub fn unknown_field(text: &str, field: &str, unit: Unit, span: Span) -> QueryError {
-    let lower = field.to_ascii_lowercase();
     let mut pool: Vec<&str> = fields::names(unit).collect();
     if fields::has_session(unit) {
         pool.extend(fields::names(Unit::Sessions));
     }
-    let mut scored: Vec<(usize, &str)> = pool
-        .into_iter()
-        .map(|n| (strsim::damerau_levenshtein(&lower, n), n))
-        .filter(|(d, n)| *d <= 2.max(n.len() / 4))
-        .collect();
-    scored.sort();
-    scored.dedup_by(|a, b| a.1 == b.1);
-    // Only the nearest names: one typing mistake beats two.
-    let best = scored.first().map_or(0, |(d, _)| *d);
-    let similar: Vec<String> = scored
-        .iter()
-        .filter(|(d, _)| *d == best)
-        .take(3)
-        .map(|(_, n)| (*n).to_owned())
-        .collect();
+    let mut similar = query_language::parse::closest(field, pool.into_iter());
+    similar.truncate(3);
     let suggestion = match similar.as_slice() {
         [one] => text.get(span.start..).and_then(|source| {
             let spelling = source.get(..field.len())?;

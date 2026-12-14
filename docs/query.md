@@ -198,7 +198,7 @@ carry the declared columns in order.
 
 ## Paging
 
-A listing supplies ready calls for its first page, for each available neighbor and for toggling `why` from the start. They retain the accepted request options. A page's native targets follow the order of its cells independently of the projected fields. Its zero-based `offset` plus the position on the page identifies a displayed occurrence. Search hits point at the message that supplied each snippet, keyed by position within the page. A reference-valued cell alone never makes a row actionable.
+A listing's answer counts what matched (`count`) and what the page shows (`shown`), and its `next` carries labelled ready calls: `next page`, and on a later page `previous page` and `first page`, then the `why` explanation from the first page (`explain these rows`, `explain from the first page`, or `without the explanation` when `why` is on), left out while the listing waits for rows. They retain the accepted request options. A page's native targets follow the order of its cells independently of the projected fields. Its zero-based `offset` plus the position on the page identifies a displayed occurrence. Search hits point at the message that supplied each snippet, keyed by position within the page. A reference-valued cell alone never makes a row actionable.
 
 An explicit list of native references supplies its own order and count. Each occurrence is a separate row, including repeated references. Its cursor binds the ordered population and uses the occurrence number as its key. Only the current page needs projected values. A saved question that joins references with `OR` retains ordinary union semantics.
 

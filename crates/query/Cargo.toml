@@ -19,7 +19,6 @@ canonical-json.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 serde.workspace = true
-strsim.workspace = true
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
 
 [dev-dependencies]

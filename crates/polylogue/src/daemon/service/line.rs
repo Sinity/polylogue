@@ -1341,8 +1341,9 @@ fn rows_page<'daemon>(
                     crate::daemon::handler::hand_over("optional query count")?;
                     prepared.complete_within(call.limit)?
                 };
-                use crate::protocol::query::{Answer as Listing, Navigation};
+                use crate::protocol::query::{Answer as Listing, paging};
                 let mut next = None;
+                let mut links = Vec::new();
                 if let Some(accepted) = context.invocation().accepted_request() {
                     let ready = |cursor: Option<&str>, toggle| {
                         let mut request = accepted.clone();
@@ -1352,25 +1353,43 @@ fn rows_page<'daemon>(
                         }
                         d.ready_call(&request).map_err(|error| Failure { error })
                     };
+                    let link = |label: &str, call: polylogue_model::read::ReadyCall| {
+                        command_surface::Next {
+                            label: label.to_owned(),
+                            request: call.request,
+                        }
+                    };
                     next = answer
                         .value
                         .next()
                         .map(|cursor| ready(Some(cursor), false))
                         .transpose()?;
-                    let (destination, previous) = match &mut answer.value {
-                        Listing::Rows(page) => (&mut page.navigation, page.previous.as_deref()),
-                        Listing::PagedMeasure(page) => (&mut page.navigation, None),
-                        Listing::Measure(page) => (&mut page.navigation, None),
-                    };
-                    *destination = Some(Box::new(Navigation {
-                        first: ready(None, false)?,
-                        previous: previous
-                            .map(|cursor| ready(Some(cursor), false))
-                            .transpose()?,
-                        next: next.clone(),
-                        why: ready(None, true)?,
-                    }));
+                    links.extend(next.clone().map(|call| link(paging::NEXT, call)));
+                    // A later page goes back and to the start; `why`
+                    // explains from the first page. A page that waits for
+                    // rows has nothing to explain yet.
+                    let continued = accepted.cursor.is_some();
+                    if continued {
+                        if let Listing::Rows(page) = &answer.value
+                            && let Some(previous) = page.previous.as_deref()
+                        {
+                            links.push(link(paging::PREVIOUS, ready(Some(previous), false)?));
+                        }
+                        links.push(link(paging::FIRST, ready(None, false)?));
+                    }
+                    if !wait_again {
+                        let label = match (rows.why, continued) {
+                            (true, _) => paging::UNEXPLAIN,
+                            (false, false) => paging::EXPLAIN,
+                            (false, true) => paging::EXPLAIN_FROM_FIRST,
+                        };
+                        links.push(link(label, ready(None, true)?));
+                    }
                 }
+                let shown = match &answer.value {
+                    Listing::Rows(page) => Some(page.rows.len() as u64),
+                    _ => None,
+                };
                 let count = answer.value.count();
                 let exact = answer.value.count_exact().unwrap_or_else(|| {
                     count.is_some()
@@ -1380,8 +1399,16 @@ fn rows_page<'daemon>(
                 answer.value.set_count_exact(count.map(|_| exact));
                 Ok(polylogue_reading::execution::InvocationResult {
                     value: (
-                        super::query_outcome(answer, &missing)
-                            .map(|found| LineAnswer::Listing(Box::new(found))),
+                        {
+                            let mut found = super::query_outcome(answer, &missing);
+                            found.envelope.count = count.map(|value| command_surface::Count {
+                                value,
+                                lower_bound: !exact,
+                            });
+                            found.envelope.shown = shown;
+                            found.envelope.next.extend(links);
+                            found.map(|found| LineAnswer::Listing(Box::new(found)))
+                        },
                         wait_again,
                     ),
                     count,

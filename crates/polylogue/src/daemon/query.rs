@@ -1371,7 +1371,6 @@ fn answer(
                 })
                 .transpose()?;
             Answer::PagedMeasure(PagedMeasure {
-                navigation: None,
                 offset: place.offset,
                 measure,
                 data,
@@ -1383,7 +1382,6 @@ fn answer(
             })
         } else {
             Answer::Measure(Measure {
-                navigation: None,
                 measure,
                 data,
                 read_position,
@@ -1525,7 +1523,6 @@ fn answer(
             rows,
             references,
             short_references,
-            navigation: None,
             hits: hits
                 .into_iter()
                 .map(|(index, hit)| (index.to_string(), hit))

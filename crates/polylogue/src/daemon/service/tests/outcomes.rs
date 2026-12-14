@@ -24,7 +24,6 @@ fn query(outcome: Outcome, notes: &[&str]) -> QueryAnswer {
             columns: vec![],
             rows: vec![],
             hits: Default::default(),
-            navigation: None,
             references: None,
             short_references: None,
             count: Some(0),

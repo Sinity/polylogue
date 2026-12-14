@@ -167,9 +167,14 @@ impl QueryError {
                 .next()
                 .unwrap_or_default();
             let listed = error.candidates.join(", ");
-            error
-                .candidates
-                .sort_by_key(|name| (strsim::damerau_levenshtein(value, name), name.clone()));
+            let nearest =
+                query_language::parse::closest(value, error.candidates.iter().map(String::as_str));
+            error.candidates.sort_by_key(|name| {
+                nearest
+                    .iter()
+                    .position(|near| near == name)
+                    .unwrap_or(usize::MAX)
+            });
             error.message = error.message.replace(&listed, &error.candidates.join(", "));
         }
         if error.kind == query_language::ErrorKind::UnknownField

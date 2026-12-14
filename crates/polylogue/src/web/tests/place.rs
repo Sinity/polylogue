@@ -518,7 +518,6 @@ fn listing_links_execute_with_the_accepted_options_and_exact_identity() {
         let first = page(&r, tail).await;
         let next = link(&first, "Next").unwrap();
         let accepted = linked_request(tail);
-        assert_eq!(linked_request(&link(&first, "Rerun").unwrap()), accepted);
         let mut continued = linked_request(&next);
         let cursor = continued.cursor.take().expect("signed cursor");
         assert_eq!(continued, accepted);

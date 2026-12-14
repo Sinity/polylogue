@@ -1,7 +1,7 @@
 //! A query's answer as a terminal table or an HTML table: rows, groups and
 //! summaries alike, each text hit with its snippet (matches in bold on a
-//! terminal, `<mark>` in HTML), then the count, what the next page needs,
-//! notes, and the `--why` breakdown of an empty result.
+//! terminal, `<mark>` in HTML), then notes and the `--why` breakdown of an
+//! empty result. The count and the calls that page on are the answer's.
 
 use crate::{Format, html::escape};
 use serde_json::Value;
@@ -25,7 +25,28 @@ pub fn linked_html(data: &Value, out: &mut dyn Write, counted: bool) -> io::Resu
 /// What a listing shows of what matched, in its unit's name: `4 sessions`,
 /// `50 of 120 messages`, `no sessions`.
 pub fn summary(data: &Value) -> String {
-    count_line(data, data["unit"].as_str().unwrap_or("rows"))
+    let things = data["unit"].as_str().unwrap_or("rows");
+    let count = data["count"].as_u64();
+    let shown = data["rows"].as_array().map_or(0, Vec::len);
+    let incomplete = data["incomplete"]
+        .as_array()
+        .is_some_and(|parts| !parts.is_empty());
+    // Units are named in the plural.
+    let named = |count: u64| match count {
+        1 => things.strip_suffix('s').unwrap_or(things),
+        _ => things,
+    };
+    // A page past the first says which rows it holds.
+    let first = data["offset"].as_u64().unwrap_or(0) + 1;
+    let last = first - 1 + shown as u64;
+    match count {
+        Some(count) if first > 1 && shown > 0 => format!("{things} {first}–{last} of {count}"),
+        None if first > 1 && shown > 0 => format!("{things} {first}–{last}; count deferred"),
+        Some(0) if !incomplete => format!("no {things}"),
+        Some(count) if shown as u64 == count => format!("{count} {}", named(count)),
+        Some(count) => format!("{shown} of {count} {things}"),
+        None => format!("{shown} {things} shown; count deferred"),
+    }
 }
 
 /// The web reader's page for a cell of a column that holds references.
@@ -42,7 +63,7 @@ fn cell_url(reference: &str, value: &Value) -> Option<String> {
     crate::html::safe_url(&url).then_some(url)
 }
 
-/// `format` is `Terminal` or `Html`; `counted` leaves out the count line.
+/// `format` is `Terminal` or `Html`; `counted` leaves out the HTML count line.
 fn render_table(
     data: &Value,
     format: Format,
@@ -601,56 +622,20 @@ fn nested_rows(summary: &str, items: &[Value]) -> String {
     out
 }
 
-/// The shared continuation line for row and measure text views.
-pub fn continuation(next: &str) -> String {
-    format!("more: --cursor {next}")
-}
-
-fn next_page(data: &Value) -> Option<String> {
-    data["next"].as_str().map(continuation)
-}
-
-/// What the listing shows of what matched, counted in `things`.
-fn count_line(data: &Value, things: &str) -> String {
-    let count = data["count"].as_u64();
-    let shown = data["rows"].as_array().map_or(0, Vec::len);
+fn footer(data: &Value, format: Format, out: &mut dyn Write, counted: bool) -> io::Result<()> {
+    let mut lines = vec![];
+    // How much was shown and the calls that page on are the answer's own
+    // footer; a web page without a heading that counts gives the count here.
+    // A text table says when nothing matched, unless a part failed.
     let incomplete = data["incomplete"]
         .as_array()
         .is_some_and(|parts| !parts.is_empty());
-    // Units are named in the plural.
-    let named = |count: u64| match count {
-        1 => things.strip_suffix('s').unwrap_or(things),
-        _ => things,
-    };
-    // A page past the first says which rows it holds.
-    let first = data["offset"].as_u64().unwrap_or(0) + 1;
-    let last = first - 1 + shown as u64;
-    match count {
-        Some(count) if first > 1 && shown > 0 => format!("{things} {first}–{last} of {count}"),
-        None if first > 1 && shown > 0 => format!("{things} {first}–{last}; count deferred"),
-        Some(0) if !incomplete => format!("no {things}"),
-        Some(count) if shown as u64 == count => format!("{count} {}", named(count)),
-        Some(count) => format!("{shown} of {count} {things}"),
-        None => format!("{shown} {things} shown; count deferred"),
-    }
-}
-
-/// The line that reads the page before this one.
-fn previous_page(data: &Value) -> Option<String> {
-    data["previous"]
-        .as_str()
-        .map(|previous| format!("back: --cursor {previous}"))
-}
-
-fn footer(data: &Value, format: Format, out: &mut dyn Write, counted: bool) -> io::Result<()> {
-    let mut lines = vec![];
-    if !counted {
-        lines.push(count_line(data, "rows"));
-    }
-    // A page of the web reader continues, and goes back, by its own links.
-    if format != Format::Html {
-        lines.extend(next_page(data));
-        lines.extend(previous_page(data));
+    if format == Format::Html {
+        if !counted {
+            lines.push(summary(data));
+        }
+    } else if data["count"] == 0 && !incomplete {
+        lines.push("no rows".to_owned());
     }
     for n in data["incomplete"]
         .as_array()

@@ -91,32 +91,50 @@ fn listing_navigation_retains_the_accepted_envelope_and_hit_positions() {
     original.deadline = command_surface::Deadline::None;
     original.budget_tokens = command_surface::TokenBudget::Unlimited;
     let answer = Call::from_request(&original).answer(&d.daemon);
+    use crate::protocol::query::paging;
     let crate::protocol::line::LineAnswer::Listing(listing) =
         crate::cli::run_line::decoded(&answer).unwrap()
     else {
         panic!()
     };
-    let navigation = listing.navigation().unwrap();
-    assert_eq!(navigation.first.request, original);
+    let labels: Vec<_> = answer
+        .envelope
+        .next
+        .iter()
+        .map(|n| n.label.as_str())
+        .collect();
+    assert_eq!(labels, [paging::NEXT, paging::EXPLAIN]);
+    assert_eq!(answer.envelope.shown, Some(1));
+    assert_eq!(
+        answer.envelope.count,
+        Some(command_surface::Count::exact(2))
+    );
     let mut toggle = original.clone();
     toggle.arguments["why"] = json!(true);
-    assert_eq!(navigation.why.request, toggle);
-    let next = &navigation.next.as_ref().unwrap().request;
+    assert_eq!(
+        paging::call(&answer.envelope.next, paging::EXPLAIN),
+        Some(&toggle)
+    );
+    let next = paging::call(&answer.envelope.next, paging::NEXT).unwrap();
     original.cursor = listing.next().map(str::to_owned);
     assert_eq!(next, &original);
     let second = Call::from_request(next).answer(&d.daemon);
-    let crate::protocol::line::LineAnswer::Listing(listing) =
-        crate::cli::run_line::decoded(&second).unwrap()
-    else {
-        panic!()
-    };
-    let back = &listing
-        .navigation()
-        .unwrap()
-        .previous
-        .as_ref()
-        .unwrap()
-        .request;
+    let labels: Vec<_> = second
+        .envelope
+        .next
+        .iter()
+        .map(|n| n.label.as_str())
+        .collect();
+    assert_eq!(
+        labels,
+        [paging::PREVIOUS, paging::FIRST, paging::EXPLAIN_FROM_FIRST]
+    );
+    original.cursor = None;
+    assert_eq!(
+        paging::call(&second.envelope.next, paging::FIRST),
+        Some(&original)
+    );
+    let back = paging::call(&second.envelope.next, paging::PREVIOUS).unwrap();
     let first = crate::test_answers::ok(Call::from_request(back).answer(&d.daemon));
     assert_eq!(
         first["reply"]["references"],
@@ -1732,7 +1750,12 @@ fn picker_global_stream_supplies_native_targets_and_hits() {
         candidates[0]["hit"].as_str().unwrap()
     );
     assert_eq!(
-        rows.navigation.unwrap().next.unwrap().request.cursor,
+        crate::protocol::query::paging::call(
+            &listing.envelope.next,
+            crate::protocol::query::paging::NEXT
+        )
+        .unwrap()
+        .cursor,
         rows.next
     );
 }
