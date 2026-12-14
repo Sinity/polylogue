@@ -334,7 +334,8 @@ fn listed(root: &Path, discovery: &Discovery) -> Result<Vec<Value>, String> {
         Discovery::Binary(binary) => {
             let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
             let home = root.join("home");
-            let environment = super::daemon::environment(scratch.path(), &home)?;
+            let environment =
+                super::daemon::environment(scratch.path(), &home, &home.join(".local/state"))?;
             let output = Command::new(binary)
                 .env_clear()
                 .envs(environment)

@@ -756,6 +756,41 @@ pub struct Sample {
 }
 
 impl Sample {
+    /// A whole `bench inventory` population, read where it lies: every row,
+    /// no draw and no caps. Its files are not copied or hashed; files that
+    /// change during a run are what a live population does.
+    pub fn population(dir: &Path) -> Result<Sample, String> {
+        let inventory = super::inventory::read(dir)?;
+        let mut sizes = BTreeMap::new();
+        let mut exports = Vec::new();
+        let mut export_origins = BTreeMap::new();
+        let mut watched = BTreeMap::<String, (u64, u64)>::new();
+        for row in &inventory.rows {
+            if row.export {
+                exports.push(row.rel.clone());
+                if let Some(origin) = &row.import_origin {
+                    export_origins.insert(row.rel.clone(), origin.clone());
+                }
+            } else if row.rel.starts_with("home/") {
+                let totals = watched.entry(row.origin.clone()).or_default();
+                totals.0 += 1;
+                totals.1 += row.bytes;
+            }
+            sizes.insert(row.rel.clone(), row.bytes);
+        }
+        Ok(Sample {
+            dir: inventory.root,
+            name: "population".into(),
+            manifest_hash: inventory.blake3,
+            files: sizes.len(),
+            bytes: sizes.values().sum(),
+            exports,
+            export_origins,
+            watched,
+            sizes,
+        })
+    }
+
     /// Checks that the sample still contains the bytes recorded in its manifest.
     pub fn load(dir: &Path) -> Result<Sample, String> {
         let path = dir.join("manifest.json");

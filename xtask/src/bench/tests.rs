@@ -1146,7 +1146,8 @@ fn a_long_socket_path_is_refused_before_the_daemon_starts() {
 fn nested_reports_get_a_short_private_socket_directory() {
     let temp = tempfile::tempdir().unwrap();
     let run = temp.path().join("deep".repeat(30));
-    let mut environment = daemon::environment(&run, &run.join("home")).unwrap();
+    let mut environment =
+        daemon::environment(&run, &run.join("home"), &run.join("home/.local/state")).unwrap();
     let runtime = daemon::short_runtime(&mut environment).unwrap();
     let configured = &environment
         .iter()

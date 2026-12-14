@@ -20,7 +20,11 @@ const SOCKET_PATH_MAX: usize = 107;
 /// directories at their defaults inside that home (tools keep sessions
 /// there), and configuration, cache, runtime and temporary directories
 /// under the run.
-pub fn environment(run: &Path, home: &Path) -> Result<Vec<(String, OsString)>, String> {
+pub fn environment(
+    run: &Path,
+    home: &Path,
+    state: &Path,
+) -> Result<Vec<(String, OsString)>, String> {
     let root = run.join("env");
     let sandbox = polylogue_sandbox::Sandbox::with_home(&root, home, &root.join("config"))
         .map_err(|e| format!("{}: {e}", root.display()))?;
@@ -32,9 +36,16 @@ pub fn environment(run: &Path, home: &Path) -> Result<Vec<(String, OsString)>, S
         .into_iter()
         .map(|(name, value)| (name.to_owned(), value))
         .collect();
+    let data = if state.starts_with(home) {
+        home.join(".local/share")
+    } else {
+        // A home read in place keeps its data and state; the daemon's own
+        // stay in the run.
+        state.with_file_name("data")
+    };
     for (name, value) in [
-        ("XDG_DATA_HOME", home.join(".local/share")),
-        ("XDG_STATE_HOME", home.join(".local/state")),
+        ("XDG_DATA_HOME", data),
+        ("XDG_STATE_HOME", state.to_owned()),
     ] {
         environment.retain(|(existing, _)| existing != name);
         environment.push((name.to_owned(), value.into_os_string()));
@@ -198,6 +209,8 @@ pub struct Limits {
     pub memory_max: Option<String>,
     pub cpus: Option<String>,
     pub priority: Priority,
+    /// Paths the daemon may read but never change.
+    pub read_only: Vec<PathBuf>,
 }
 
 /// The priority the measured daemon runs at. A benchmark raises it for the
@@ -407,6 +420,14 @@ impl Unit {
                 .arg("-p")
                 .arg(format!("MemoryMax={max}"))
                 .args(["-p", "MemorySwapMax=0"]);
+        }
+        if !limits.read_only.is_empty() {
+            command.args(["-p", "PrivateUsers=yes"]);
+            for path in &limits.read_only {
+                command
+                    .arg("-p")
+                    .arg(format!("ReadOnlyPaths={}", path.display()));
+            }
         }
         for property in enclosing().into_iter().chain(limits.priority.properties()) {
             command.arg("-p").arg(property);

@@ -91,7 +91,7 @@ impl Served {
         )?;
         let home = copy.path().join("home");
         fs::create_dir_all(&home).map_err(|e| e.to_string())?;
-        let mut environment = daemon::environment(copy.path(), &home)?;
+        let mut environment = daemon::environment(copy.path(), &home, &home.join(".local/state"))?;
         environment.push(("POLYLOGUE_LOG_PERFORMANCE".into(), "1".into()));
         let runtime = daemon::short_runtime(&mut environment)?;
         Ok(Self {

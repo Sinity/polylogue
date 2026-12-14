@@ -47,9 +47,15 @@ use std::{
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct ColdArgs {
-    /// A sample directory from `bench sample`.
+    /// A sample directory from `bench sample`, or with `--population` a
+    /// `bench inventory` directory.
     #[arg(long)]
     pub sample: PathBuf,
+    /// Read the whole inventoried population where it lies instead of a
+    /// sample copy: no draw, caps or copies. Its home is read in place and
+    /// made read-only for the daemon, whose state stays in the run.
+    #[arg(long)]
+    pub population: bool,
     /// The `polylogue` executable to measure.
     #[arg(long)]
     pub binary: Option<PathBuf>,
@@ -575,6 +581,10 @@ pub struct Run {
     pub dir: PathBuf,
     pub out: PathBuf,
     pub home: PathBuf,
+    /// The daemon's state home (`--state-home`, `XDG_STATE_HOME`).
+    pub state: PathBuf,
+    /// Where offered exports are read from: the run, or an in-place population.
+    pub exports_root: PathBuf,
     pub archive: PathBuf,
     pub log: PathBuf,
     pub client: Client,
@@ -694,6 +704,7 @@ impl Run {
     pub fn prepare(
         workload: &str,
         sample: Option<&Sample>,
+        in_place: bool,
         out: &Path,
         binary: &Path,
         limits: Limits,
@@ -714,14 +725,29 @@ impl Run {
             fs::set_permissions(private, std::os::unix::fs::PermissionsExt::from_mode(0o700))
                 .map_err(|e| format!("{}: {e}", private.display()))?;
         }
-        let home = dir.join("home");
         let source_home = sample.map(|sample| sample.dir.join("home"));
-        if let Some(source_home) = source_home.filter(|path| path.is_dir()) {
-            reflink(&source_home, &home)?;
-        } else {
-            fs::create_dir_all(&home).map_err(|e| e.to_string())?;
-        }
-        if let Some(sample) = sample {
+        let mut limits = limits;
+        let (home, state) = match (in_place, source_home) {
+            (true, Some(source_home)) => {
+                // The population's own home: read where it lies, never written.
+                let home = source_home
+                    .canonicalize()
+                    .map_err(|e| format!("{}: {e}", source_home.display()))?;
+                limits.read_only.push(home.clone());
+                (home, dir.join("state"))
+            }
+            (_, source_home) => {
+                let home = dir.join("home");
+                if let Some(source_home) = source_home.filter(|path| path.is_dir()) {
+                    reflink(&source_home, &home)?;
+                } else {
+                    fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+                }
+                let state = home.join(".local/state");
+                (home, state)
+            }
+        };
+        if let Some(sample) = sample.filter(|_| !in_place) {
             for rel in &sample.exports {
                 let destination = dir.join(rel);
                 fs::create_dir_all(destination.parent().expect("an export has a directory"))
@@ -729,8 +755,12 @@ impl Run {
                 reflink(&sample.dir.join(rel), &destination)?;
             }
         }
+        let exports_root = match sample {
+            Some(sample) if in_place => sample.dir.clone(),
+            _ => dir.clone(),
+        };
         let archive = dir.join("archive");
-        let mut environment = daemon::environment(&dir, &home)?;
+        let mut environment = daemon::environment(&dir, &home, &state)?;
         let runtime = daemon::short_runtime(&mut environment)?;
         Ok(Run {
             log: dir.join("daemon.log"),
@@ -744,6 +774,8 @@ impl Run {
             dir,
             out,
             home,
+            state,
+            exports_root,
             archive,
             limits,
             wrapper,
@@ -761,7 +793,7 @@ impl Run {
         // An explicit archive otherwise gets its own empty state directory,
         // separate from the hook and browser spools in the copied home.
         program.push("--state-home".into());
-        program.push(self.home.join(".local/state").into_os_string());
+        program.push(self.state.clone().into_os_string());
         program.push("daemon".into());
         program.extend(extra.iter().map(OsString::from));
         let name = format!("polylogue-bench-{}-{}.service", self.id, self.segments);
@@ -1230,7 +1262,11 @@ pub fn run(
     wrapper: Wrapper,
     out: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    let sample = Sample::load(&args.sample)?;
+    let sample = if args.population {
+        Sample::population(&args.sample)?
+    } else {
+        Sample::load(&args.sample)?
+    };
     let out = out
         .map(Path::to_owned)
         .or_else(|| args.out.clone())
@@ -1239,6 +1275,7 @@ pub fn run(
         memory_max: args.memory_max.clone(),
         cpus: args.cpus.clone(),
         priority: args.priority.clone(),
+        read_only: Vec::new(),
     };
     let workload = match (start, stops.is_empty()) {
         (Start::StoredRecord(_), _) => "reindex",
@@ -1248,7 +1285,15 @@ pub fn run(
     };
     let from_sample = matches!(start, Start::Sample);
     let capture_sample = from_sample.then_some(&sample);
-    let mut run = Run::prepare(workload, capture_sample, &out, binary, limits, wrapper)?;
+    let mut run = Run::prepare(
+        workload,
+        capture_sample,
+        args.population,
+        &out,
+        binary,
+        limits,
+        wrapper,
+    )?;
     // A reindex and a reparse start from stored originals alone, including
     // stored exports. A reparse keeps the index they were parsed into.
     let reparse = match start {
@@ -1370,7 +1415,7 @@ pub fn run(
             .map(|rel| {
                 (
                     rel.clone(),
-                    run.dir.join(rel),
+                    run.exports_root.join(rel),
                     sample.export_origins.get(rel).cloned(),
                 )
             })

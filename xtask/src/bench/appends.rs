@@ -329,8 +329,17 @@ pub fn run(
         memory_max: args.memory_max.clone(),
         cpus: args.cpus.clone(),
         priority: args.priority.clone(),
+        read_only: Vec::new(),
     };
-    let mut run = Run::prepare("appends", Some(&sample), &out, binary, limits, wrapper)?;
+    let mut run = Run::prepare(
+        "appends",
+        Some(&sample),
+        false,
+        &out,
+        binary,
+        limits,
+        wrapper,
+    )?;
     let external_index = args
         .index_root
         .as_ref()

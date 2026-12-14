@@ -50,10 +50,12 @@ pub fn run(
         memory_max: args.memory_max.clone(),
         cpus: args.cpus.clone(),
         priority: args.priority.clone(),
+        read_only: Vec::new(),
     };
     let mut run = Run::prepare(
         "start",
         None,
+        false,
         out.unwrap_or(&args.out),
         binary,
         limits,
