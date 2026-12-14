@@ -54,10 +54,12 @@ fn update(path: &Path, change: impl FnOnce(&mut RunState)) -> Result<()> {
     let mut state = read(path)?;
     change(&mut state);
     let staged = path.with_extension("json.new");
-    let mut file = std::fs::File::create(&staged)?;
-    file.write_all(&serde_json::to_vec_pretty(&state)?)?;
-    file.sync_all()?;
-    std::fs::rename(&staged, path)?;
+    let at = || crate::StoreError::at(&staged);
+    let mut file = std::fs::File::create(&staged).map_err(at())?;
+    file.write_all(&serde_json::to_vec_pretty(&state)?)
+        .map_err(at())?;
+    file.sync_all().map_err(at())?;
+    std::fs::rename(&staged, path).map_err(crate::StoreError::at(path))?;
     Ok(())
 }
 

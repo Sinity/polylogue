@@ -44,6 +44,7 @@ pub const DECLARED_POINTS: &[&str] = &[
     "segment.after_rotation",
     "segment.after_sync",
     "source.walk",
+    "status.live_spool",
     "status_snapshot.refresh",
     "tool_database.replay",
     "vectors.call",

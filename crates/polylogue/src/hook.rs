@@ -337,9 +337,14 @@ fn ready_now() -> Instant {
 
 impl HookDeadline {
     fn before(until: Instant) -> Self {
+        Self::before_at(until, ready_now())
+    }
+
+    /// The budget left at `now` before `until`.
+    fn before_at(until: Instant, now: Instant) -> Self {
         Self {
             until,
-            allowance: until.saturating_duration_since(ready_now()),
+            allowance: until.saturating_duration_since(now),
         }
     }
 

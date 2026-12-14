@@ -299,14 +299,23 @@ fn cancelling_a_sleeping_status_wait_wakes_it() {
 /// clears the listener's record, and every other status request, go on.
 #[test]
 fn a_status_waiting_on_one_lock_holds_no_other() {
+    use polylogue_store::fault::{self, Action};
+    use polylogue_store::read::limit::ReadLimit;
     let daemon = crate::test_daemon::start("synthetic source");
+    fault::clear();
+    fault::arm("status.live_spool", "", Action::Record, 0, u32::MAX);
+    let limit = ReadLimit::new(std::time::Duration::from_secs(60), Default::default());
     let spool = daemon.daemon.live_spool.lock().unwrap();
     std::thread::scope(|scope| {
         let asking = scope.spawn(|| {
-            crate::test_daemon::Call::new("status", serde_json::json!({})).answer(&daemon.daemon)
+            crate::test_daemon::Call::new("status", serde_json::json!({}))
+                .within(&limit)
+                .answer(&daemon.daemon)
         });
-        // Long enough for the request to reach the lock it waits on.
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        // The request has come to the lock it waits on.
+        fault::wait_recorded("status.live_spool");
+        // Its deadline passes while it waits there.
+        limit.stop_by(std::time::Instant::now());
         let listener_free = daemon.daemon.web.try_lock().is_ok();
         drop(spool);
         let answer = asking.join().unwrap();

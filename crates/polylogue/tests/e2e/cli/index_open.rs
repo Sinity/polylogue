@@ -113,8 +113,10 @@ fn the_daemon_starts_an_empty_index_over_one_from_another_schema_and_serves() {
     }
 }
 
-#[test]
-fn the_daemon_refuses_an_archive_in_another_format_and_leaves_it_unchanged() {
+/// Changes `inputs.db` of a fresh archive with `change`, starts the daemon
+/// over it and returns its standard error once it has refused: exit 78,
+/// no socket, the file unchanged.
+fn daemon_refusal_of_inputs(change: impl FnOnce(&rusqlite::Connection)) -> String {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
@@ -123,7 +125,7 @@ fn the_daemon_refuses_an_archive_in_another_format_and_leaves_it_unchanged() {
     drop(lock);
     let inputs = archive.paths.inputs_db();
     let conn = rusqlite::Connection::open(&inputs).unwrap();
-    conn.execute_batch("DROP TABLE revision").unwrap();
+    change(&conn);
     conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
         .unwrap();
     drop(conn);
@@ -144,11 +146,6 @@ fn the_daemon_refuses_an_archive_in_another_format_and_leaves_it_unchanged() {
         .read_to_string(&mut stderr)
         .unwrap();
     assert_eq!(daemon.0.wait().unwrap().code(), Some(78), "{stderr}");
-    assert!(
-        stderr
-            .contains("inputs.db has a schema this Polylogue build cannot reach by adding tables"),
-        "{stderr}"
-    );
     assert!(!stderr.contains("serving"), "{stderr}");
     let socket = crate::Fixture::new(
         &dir.path().join("archive"),
@@ -158,4 +155,37 @@ fn the_daemon_refuses_an_archive_in_another_format_and_leaves_it_unchanged() {
     .socket();
     assert!(!socket.exists());
     assert_eq!(std::fs::read(&inputs).unwrap(), before);
+    stderr
+}
+
+#[test]
+fn the_daemon_refuses_an_archive_in_another_format_and_leaves_it_unchanged() {
+    let stderr =
+        daemon_refusal_of_inputs(|conn| conn.execute_batch("DROP TABLE revision").unwrap());
+    assert!(
+        stderr
+            .contains("inputs.db has a schema this Polylogue build cannot reach by adding tables"),
+        "{stderr}"
+    );
+}
+
+/// An archive a newer build has written is refused, not converted, and
+/// the refusal says to run a build at least as new.
+#[test]
+fn the_daemon_refuses_an_archive_from_a_newer_build_and_leaves_it_unchanged() {
+    let mut current = 0;
+    let stderr = daemon_refusal_of_inputs(|conn| {
+        current = conn
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+            .unwrap();
+        conn.pragma_update(None, "user_version", current + 1)
+            .unwrap();
+    });
+    let newer = current + 1;
+    assert!(
+        stderr.contains(&format!(
+            "inputs.db is at version {newer}, newer than this Polylogue build's {current}; run a build at least as new"
+        )),
+        "{stderr}"
+    );
 }

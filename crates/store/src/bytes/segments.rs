@@ -273,16 +273,22 @@ fn record_length(paths: &HomePaths, length: u64, durable: bool) -> Result<()> {
             .write(true)
             .create(true)
             .truncate(false)
-            .open(&path)?;
-        file.write_all_at(&length.to_le_bytes(), 0)?;
+            .open(&path)
+            .map_err(crate::StoreError::at(&path))?;
+        file.write_all_at(&length.to_le_bytes(), 0)
+            .map_err(crate::StoreError::at(&path))?;
         return Ok(());
     }
     use std::io::Write as _;
     let staged = path.with_extension("new");
-    let mut file = std::fs::File::create(&staged)?;
-    file.write_all(&length.to_le_bytes())?;
-    file.sync_all()?;
-    std::fs::rename(&staged, &path)?;
-    std::fs::File::open(paths.segments_dir())?.sync_all()?;
+    let at = || crate::StoreError::at(&staged);
+    let mut file = std::fs::File::create(&staged).map_err(at())?;
+    file.write_all(&length.to_le_bytes()).map_err(at())?;
+    file.sync_all().map_err(at())?;
+    std::fs::rename(&staged, &path).map_err(crate::StoreError::at(&path))?;
+    let directory = paths.segments_dir();
+    std::fs::File::open(&directory)
+        .and_then(|directory| directory.sync_all())
+        .map_err(crate::StoreError::at(directory))?;
     Ok(())
 }

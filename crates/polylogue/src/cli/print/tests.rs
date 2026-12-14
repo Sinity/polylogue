@@ -235,8 +235,8 @@ fn deadline_failure_prints_the_hint_the_line_to_type_and_notes() {
         concat!(
             "polylogue: deadline_exceeded: the read deadline was exceeded\n",
             "polylogue: hint: rerun with `--deadline none`, or narrow to one session\n",
-            "polylogue: complete without a deadline: polylogue --request-id 01971abc-dabc-7000-8000-000000000001 --deadline none -- session:claude-code:ID read\n",
-            "polylogue: note: stopped during reading\n"
+            "polylogue: note: stopped during reading\n",
+            "polylogue: next: complete without a deadline: polylogue --request-id 01971abc-dabc-7000-8000-000000000001 --deadline none -- session:claude-code:ID read\n"
         )
     );
 }
@@ -246,7 +246,7 @@ fn a_rerun_line_keeps_the_options_typed_and_a_chosen_request_id() {
     let line = |words: &[&str]| {
         let text = failure(&deadline_failure(typed_request(words)), false);
         text.lines()
-            .find_map(|line| line.strip_prefix("polylogue: complete without a deadline: "))
+            .find_map(|line| line.strip_prefix("polylogue: next: complete without a deadline: "))
             .unwrap()
             .to_owned()
     };
@@ -269,7 +269,7 @@ fn grammar_failure_prints_the_working_line() {
         failure(&answer, false),
         concat!(
             "polylogue: not_a_verb: \"claude-code:ID\" is not a verb; read takes no words\n",
-            "polylogue: try: polylogue claude-code:ID read\n"
+            "polylogue: did you mean: polylogue claude-code:ID read\n"
         )
     );
 }
@@ -301,10 +301,9 @@ fn a_failed_step_prints_its_suggestion_hint_and_candidates() {
         failure(&answer, false),
         concat!(
             "polylogue: ambiguous: choose a session\n",
-            "polylogue: try: polylogue session:codex:one read\n",
             "polylogue: hint: use the full reference\n",
-            "  session:codex:one\n",
-            "  session:codex:two\n"
+            "polylogue: did you mean: polylogue session:codex:one read\n",
+            "polylogue: candidates: session:codex:one · session:codex:two\n"
         )
     );
 }

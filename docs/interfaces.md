@@ -165,7 +165,7 @@ Verbs act on the selected rows. Each row states why it exists.
 | `interrupt` | stop a session's current turn | an act | [session-control.md](session-control.md#interrupt) |
 | `resume` | reopen a session where it ran (`--fork`, planned, forks it); `--in HARNESS` continues its work in another harness | an act that starts a harness | [session-control.md](session-control.md#resume) |
 
-Listing is the selection alone; the running list, the waiting list, notices and the sessions that ended open are built-in saved queries; a day is a query with a time condition; reports are queries with `| measure`; writing out is `read --to` (a file replaces its target only once complete; a new file gets the mode a new file normally gets under the caller's umask, and an existing file keeps its mode); citing is `read --format citation`; opening in the browser is `read --to browser`; attachment bytes are `attachment:MESSAGE#N read --to FILE`; the stored records behind a row are `read --view raw`, and where a quote, a paste or a file line came from is `read --view trace`; the table of contents of a page is `read --view contents`; pinning is `save page:pinned`. Derived work is the daemon's, so there are no build or repair commands; `rebuild-index` replaces the whole installed index from the archive's originals ([installing.md](installing.md)) ([architecture.md](architecture.md#principles)).
+Listing is the selection alone; the running list, the waiting list, notices and the sessions that ended open are built-in saved queries; a day is a query with a time condition; reports are queries with `| measure`; writing out is `read --to` (a file replaces its target only once complete; a new file gets the mode a new file normally gets under the caller's umask, and an existing file keeps its mode); citing will be `read --format citation` and opening in the browser `read --to browser` (both planned, not built); attachment bytes are `attachment:MESSAGE#N read --to FILE`; the stored records behind a row are `read --view raw`, and where a quote, a paste or a file line came from is `read --view trace`; the table of contents of a page will be `read --view contents` (planned, not built); pinning is `save page:pinned`. Derived work is the daemon's, so there are no build or repair commands; `rebuild-index` replaces the whole installed index from the archive's originals ([installing.md](installing.md)) ([architecture.md](architecture.md#principles)).
 
 ## Commands
 
@@ -174,12 +174,12 @@ Commands are not about selected rows.
 | Command | Form | Why it is a command |
 |---|---|---|
 | *(bare)* | `polylogue` | where things stand and what to type next ([terminal.md](terminal.md#the-start-screen)) |
-| `help` | `help [VERB\|TOPIC] [--all] [--to browser\|FILE] [--format html\|markdown]` | teaches the words; local and generated ([terminal.md](terminal.md#help)) |
+| `help` | `help [VERB\|TOPIC] [--all] [--to FILE]` (`--to browser` and `--format html\|markdown` planned, not built) | teaches the words; local and generated ([terminal.md](terminal.md#help)) |
 | `status` | `status [--line] [--vectors] [--verify [--index \| --manifest FILE]] [--log] [--details] [--watch] [--wait D [--after-changes N]]` | health of the daemon and archive, not rows ([operations.md](operations.md#status)) |
 | `assistant-event` | `polylogue --json assistant-event < FRAME` | records one versioned shell assistant event and returns the stored record of it |
 | `start` | `start TEXT [--in HARNESS\|WEBCHAT \| --role NAME] [--cwd DIR] [--attach FILE]… [--model M] [--effort E] [--project P] [--submit]` | starts something that has no row yet ([session-control.md](session-control.md#start)) |
 | `web` | `web` | opens the web UI ([web.md](web.md)) |
-| `import` | `import PATH… [--origin NAME] [--withdraw-missing]` · `import PROVIDER [--since TIME] [--cancel] [--wait D]` · `import PROVIDER --job ID [--wait D | --cancel]` | takes files or a provider, not rows ([capture.md](capture.md#import), [extension.md](extension.md#importing-a-provider)) |
+| `import` | `import PATH… [--origin NAME]` · `import PROVIDER [--since TIME] [--cancel] [--wait D]` · `import PROVIDER --job ID [--wait D | --cancel]` | takes files or a provider, not rows ([capture.md](capture.md#import), [extension.md](extension.md#importing-a-provider)) |
 | `set` | `set [KEY [VALUE]] [--machine NAME]` | lists, shows or changes a setting ([installing.md](installing.md#configuration)) |
 | `embed` | `embed [--query 'QUERY'] [--yes]` | spending money is an explicit act ([search.md](search.md#semantic-ranking)) |
 | `install` | `install TARGET [--remove] [--dry-run] [--instructions] [--extension-id ID] [--program NAME]` | wires Polylogue into a harness, Chrome, a shell or Google Drive ([installing.md](installing.md#installing)) |
@@ -214,7 +214,7 @@ One name per concept, on every verb and command that has the concept.
 | act on every row of a query | `--all` | lines with a write or act |
 | show what would happen | `--dry-run` | every line; `install` |
 | how a line is read | `--explain` | every line and command |
-| where the CLI writes | `--to stdout\|pager\|FILE\|DIR\|clipboard\|browser` | the listing, `read`, `brief`, `help` |
+| where the CLI writes | `--to stdout\|pager\|FILE\|DIR` (`clipboard`, `browser` planned, not built) | the listing, `read`, `brief`, `help` |
 | document encoding | `--format F` | `read`, `help` |
 | the reply as JSON | `--json` | everything |
 | keep printing as it happens | `--follow`, with `--until-idle` | `read` |
@@ -240,14 +240,14 @@ One name per concept, on every verb and command that has the concept.
 | labels for excerpts | `--neutral-names` | `read` |
 | as it stood | `--at TIME\|POSITION` | `read` |
 | where this reader stopped | `--from seen`, and `since:seen` in queries | `read` |
-| other compare alignments | `--align prompt\|lineage\|time\|file` | `read --view compare` |
+| other compare alignments | `--align prompt\|lineage\|time\|file` (planned, not built) | `read --view compare` |
 | wait for rows, an import or the daemon | `--wait D` | every listing; `import PROVIDER`; `status` |
 | a page's place | `--page NAME`, `--section S`, `--after SLOT`, `--level N` | `note`, `save`, `send` |
 | a page's shape | `--template T`, `--param KEY=VALUE`, `--layout linear\|board\|table` | `note --as page`; `--template` also on `save page:NAME` |
 | slot modes | `--fixed`, `--live`, `--saved` | `save page:NAME` |
 | the subject or topic | `--about REF` | `note --as page`, `send` |
-| check-in deletions | `--withdraw-missing` | `import` of a page's working copy |
-| reopen differently | `--fork`, `--anyway` | `resume` |
+| check-in deletions | `--withdraw-missing` (planned, not built) | `import` of a page's working copy |
+| reopen differently | `--fork`, `--anyway` (planned, not built) | `resume` |
 | send a new web chat | `--submit` | `start --in WEBCHAT` |
 | scope a setting | `--machine NAME` | `set` |
 | also the instructions | `--instructions` | `install` |

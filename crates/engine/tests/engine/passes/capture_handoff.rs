@@ -24,7 +24,7 @@ impl Drop for FaultGuard {
     }
 }
 
-/// Captures an input, stops after archive commit and before parse dispatch,
+/// Captures an input, stops after archive commit and before any parse,
 /// removes the original file, restarts, and compares reader replies against
 /// an uninterrupted run.
 #[test]
@@ -45,6 +45,10 @@ fn captured_input_survives_stop_before_parse_and_deleted_source() {
     let _guard = FaultGuard;
     fault::clear();
     fault::arm("capture.after_commit", "", Action::Hold, 0, 1);
+    // Parsing takes turns with capture and may reach the committed chain
+    // while capture is held; hold it too. After the stop, a released parse
+    // ends at its stop check before producing rows.
+    fault::arm("parse", "", Action::Hold, 0, u32::MAX);
 
     let (archive, lock) = Archive::open_or_create(&w.root).unwrap();
     let stop = archive.stop().clone();
@@ -74,10 +78,7 @@ fn captured_input_survives_stop_before_parse_and_deleted_source() {
         assert_eq!(known.stored, body.len() as u64);
         assert_eq!(known.chain, Some(1));
     }
-    assert!(
-        w.texts("handoff").is_empty(),
-        "stopped before parse dispatch"
-    );
+    assert!(w.texts("handoff").is_empty(), "stopped before any parse");
 
     // Delete the original source file before restarting.
     fs::remove_file(w.file("handoff.jsonl")).unwrap();
@@ -107,6 +108,10 @@ fn a_stored_input_no_longer_watched_is_indexed_from_its_bytes() {
     let _guard = FaultGuard;
     fault::clear();
     fault::arm("capture.after_commit", "", Action::Hold, 0, 1);
+    // Parsing takes turns with capture and may reach the committed chain
+    // while capture is held; hold it too. After the stop, a released parse
+    // ends at its stop check before producing rows.
+    fault::arm("parse", "", Action::Hold, 0, u32::MAX);
 
     let (archive, lock) = Archive::open_or_create(&w.root).unwrap();
     let stop = archive.stop().clone();
@@ -121,7 +126,7 @@ fn a_stored_input_no_longer_watched_is_indexed_from_its_bytes() {
     let _ = run.join().unwrap();
     fault::clear();
 
-    assert!(w.texts("unwatched").is_empty());
+    assert!(w.texts("unwatched").is_empty(), "stopped before any parse");
 
     // Restart with captures = false so no watched folders are scanned.
     let mut config = w.config(64 << 20);

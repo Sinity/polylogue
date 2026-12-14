@@ -40,6 +40,8 @@ For a Claude Code sidechain whose first record has no UUID, give its session or 
 
 A test sits in the module of the area that owns its behaviour. The query language's shared tests live in common's [query-language](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/query-language/README.md) and run against Polylogue's catalog; the signal evaluator's conformance cases are in common's [signals](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/signals/README.md) and run against Polylogue's occurrence keys.
 
+Generated cases use a fixed seed in the gate (`PROPTEST_RNG_SEED` in `.cargo/config.toml`), so a check passes or fails the same way on every run; a seed already in the environment overrides it. The scheduled `properties` workflow explores new cases with a random seed it prints, so a failure there can be rerun exactly. A counterexample worth keeping becomes a named example test beside the property (as in `arrival_orders.rs`'s `saved_cases`), not only a regressions-file seed.
+
 These properties are required for every input; named tests identify existing coverage. A verification result states which cases ran:
 
 - Appending to an input in steps gives the same rows as reading it whole (`append_equivalence`).

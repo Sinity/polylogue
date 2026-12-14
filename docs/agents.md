@@ -86,7 +86,7 @@ the server reports the installed build mismatch and stops retrying.
 The shared request envelope: `{operation?, arguments, request_id?, deadline?, budget_tokens?, cursor?}`. `operation` defaults to `rows`; `request_id` is optional ([Retries never write twice](#retries-never-write-twice)); `deadline` is milliseconds or `null` for none. For `rows`, `arguments` holds:
 
 - `selection`: one query or reference, the text that would be inside the quotes on the command line, so no shell quoting. It may be left out only when the one step is `brief` (the brief for the directory `cwd`).
-- `steps`: an array of `{verb, …}` objects, run in order on the same rows ([interfaces.md#steps](interfaces.md#steps)). Each step's other keys are the CLI's option and word names with `_` for `-`: `text`, `as`, `name`, `verdict`, `value`, `in`, `on`, `seed`, `view`, `show`, `around`, `format`, `section`, `brief`, `stop_source`, ….
+- `steps`: an array of `{verb, …}` objects, run in order on the same rows ([interfaces.md#steps](interfaces.md#steps)). Each step's other keys are the CLI's option and word names with `_` for `-`: `text`, `as`, `name`, `verdict`, `reason`, `value`, `in`, `view`, `show`, `around`, `format`, `section`, `brief`, `stop_source`, ….
 - `all`: the `--all` that a write or act over several query rows needs.
 - `dry_run` and `explain`.
 
@@ -96,7 +96,7 @@ polylogue_read  {"arguments": {"selection": "rate limit", "steps": [{"verb": "re
 polylogue_read  {"arguments": {"selection": "retry after rate limit", "steps": [{"verb": "brief"}]}}
 polylogue_read  {"arguments": {"steps": [{"verb": "brief", "cwd": "/home/op/morrow"}]}}
 polylogue_write {"arguments": {"selection": "sessions where repo:sinex since:30d", "steps": [{"verb": "tag", "name": "needs-tests"}], "all": true}}
-polylogue_write {"arguments": {"selection": "result:01JD7Q4M", "steps": [{"verb": "judge", "verdict": "B", "on": "correctness", "seed": 7}]}}
+polylogue_write {"arguments": {"selection": "annotation:01JB7Q2M@2", "steps": [{"verb": "judge", "verdict": "accept", "reason": "matches the test run"}]}}
 polylogue_act   {"arguments": {"selection": "self", "steps": [{"verb": "resume", "in": "codex", "stop_source": true}]}}
 ```
 
@@ -113,6 +113,8 @@ the exact current list; `help capabilities` gives every operation's reply
 schema. The table above gives what each tool holds.
 
 ### Resources
+
+Planned, not built: the server publishes no `polylogue://` resources yet; read the same things through `polylogue_read`.
 
 Resources cost no tool-list tokens: a client lists them once and reads one when it needs it.
 
@@ -173,7 +175,7 @@ Agents with a shell may use the CLI, which is the same grammar with equally inst
 
 An agent uses a page when the page is in its scope or named to it; how pages reach briefs is [agent-context.md](agent-context.md#pages-here), and the page model is [pages.md](pages.md).
 
-- **Reading.** `page:NAME read` over MCP pages at 4,000 tokens with `next`, like any reading. `view: "contents"` (or the resource `polylogue://page/<root>/contents`) is the cheap first read; `view: "changes"` with `from: "seen"` is the re-entry read.
+- **Reading.** `page:NAME read` over MCP pages at 4,000 tokens with `next`, like any reading. `view: "contents"` (or the resource `polylogue://page/<root>/contents`; both planned, not built) will be the cheap first read; `view: "changes"` with `from: "seen"` is the re-entry read.
 - **Writing with citations.** The flow the tool descriptions teach: `brief` of the topic, read the hits, `read` with `format: "citation"` on what the text will rest on, write prose whose every statement carries a footnote, then write it: `note` steps with `section` on the page, or a working copy written with the agent's file tools and checked in with `import` ([page-working-copy.md](page-working-copy.md#check-in)). A footnote may give a session and a quotation instead of a span; the write finds the exact span ([page-text.md](page-text.md#cite-by-quote)). The reply lists the citations pinned, the quotes refused (`this text is not in codex:01a20000-0005`) and the paragraphs left uncited ([page-text.md](page-text.md#grounding)). Nothing is blocked for lack of citations; the page shows each paragraph's grounding to the operator.
 - **Proposed until judged.** Text an agent writes on a page shows as proposed until the operator judges it, and an agent's revision of accepted text shows as a tracked change ([pages.md](pages.md#authorship-and-proposals)). The agent sees this in `read` and in its next brief: `your 6 paragraphs on page:flaky-ci: 4 accepted, 1 rejected, 1 proposed`.
 

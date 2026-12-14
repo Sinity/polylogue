@@ -138,6 +138,7 @@ pub(super) fn prepare(
         Ok(resolved) => resolved,
         Err(
             error @ (StoreError::Io(_)
+            | StoreError::IoAt { .. }
             | StoreError::Blobs(_)
             | StoreError::BlobCorrupt(_)
             | StoreError::NotFound(_)
