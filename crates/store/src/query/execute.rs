@@ -243,9 +243,6 @@ impl Reader<'_> {
         index: i64,
         authored: i64,
     ) -> Result<Option<Vec<Value>>, StoreError> {
-        let super::compile::Statements::Keyed(keyed) = &program.statements else {
-            return Ok(None);
-        };
         if program.unit != polylogue_query::ast::Unit::Sessions
             || !matches!(program.row_kind, super::RowKind::UnitRows { .. })
         {
@@ -273,7 +270,7 @@ impl Reader<'_> {
             let base = program.params.len();
             let source = format!(
                 "SELECT k.* FROM ({}) k WHERE k._pk IN (SELECT value FROM json_each(?{}))",
-                keyed.keys,
+                program.statements.selected,
                 base + 1
             );
             let page = page_of(
