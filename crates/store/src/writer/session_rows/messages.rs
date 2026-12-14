@@ -1606,6 +1606,17 @@ fn continues(partial: &[Block], complete: &[Block]) -> bool {
                 if !start.is_empty() && whole.len() > start.len() && whole.starts_with(start))
 }
 
+/// Whether `partial` is `whole` read while it was written: the same blocks,
+/// each text of it the start of the text in its place.
+fn caught_while_written(partial: &[Block], whole: &[Block]) -> bool {
+    partial.len() == whole.len()
+        && partial.iter().zip(whole).all(|(part, block)| {
+            part == block
+                || matches!((part, block),
+                    (Block::Text { text: start }, Block::Text { text: all }) if all.starts_with(start.as_str()))
+        })
+}
+
 /// The ID of a conversation's own message for a shown ID its origin shows
 /// with other content: `<origin>:<conversation>~<hash>`, the hash the first
 /// sixteen hex digits of the BLAKE3 of the shown ID, a newline and the
@@ -1810,6 +1821,13 @@ impl<'c> CompositionWork<'_, 'c> {
         } else {
             self.counts.composed_messages += 1;
         }
+        // The origin keeps the place every statement of the ID gives it, so
+        // a conversation's own message never moves the origin's among its
+        // neighbours, which those statements also place.
+        let place = candidates
+            .iter()
+            .map(|&i| standing[i].display_order())
+            .min_by(|a, b| order_rank(a).cmp(&order_rank(b)));
         let groups = if candidates.is_empty() {
             Vec::new()
         } else {
@@ -1820,7 +1838,12 @@ impl<'c> CompositionWork<'_, 'c> {
         for (conversation, members) in groups {
             let mut reduced = self.reduce_message(shown, &standing, &members)?;
             let (id, existing) = match &conversation {
-                None => (shown.to_owned(), row),
+                None => {
+                    if let Some(place) = &place {
+                        reduced.order = place.clone();
+                    }
+                    (shown.to_owned(), row)
+                }
                 Some(conversation) => {
                     let versions = sparse_versions(&standing);
                     let body = self.body(reduced.content, &versions)?;
@@ -1874,15 +1897,28 @@ impl<'c> CompositionWork<'_, 'c> {
             .collect();
         for (pk, session_pk, id) in &ours {
             if !kept.contains(pk) {
+                // The session that showed it is settled again: a conversation
+                // shown only by its own copy ends with it.
+                if let Some(session) = tx
+                    .prepare_cached("SELECT id FROM session WHERE pk=?1")?
+                    .query_row([session_pk], |row| row.get::<_, String>(0))
+                    .optional()?
+                {
+                    sessions.push(session);
+                }
                 self.remove_message(*pk, *session_pk, id)?;
                 self.counts.written_messages += 1;
             }
         }
         for (i, existing) in standing.iter().enumerate() {
+            // A statement an input's newer chain supersedes still belongs to
+            // the origin's row; a retracted one belongs to none.
             let membership = produced
                 .iter()
                 .find(|(members, _)| members.contains(&i))
-                .map(|(_, pk)| *pk);
+                .or(produced.first())
+                .map(|(_, pk)| *pk)
+                .filter(|_| !retracted[i]);
             if let Some(old) = existing.message_pk
                 && Some(old) != membership
                 && !ours.iter().any(|(pk, ..)| *pk == old)
@@ -1987,12 +2023,12 @@ impl<'c> CompositionWork<'_, 'c> {
                 origins.push(origin.clone());
             }
         }
-        // Without one recorded origin, the conversation whose ID sorts first
-        // keeps the ID, so the choice never depends on arrival.
-        let origin = match origins.as_slice() {
-            [one] => one.clone(),
-            _ => names[0].clone(),
+        // Without one recorded origin the conversations are not known to
+        // copy one another, and their statements compose one message.
+        let [origin] = origins.as_slice() else {
+            return Ok(vec![(None, candidates)]);
         };
+        let origin = origin.clone();
         let (mut kept, _) = by.remove(&origin).expect("the origin is a conversation");
         let mut groups = Vec::new();
         for (conversation, (members, _)) in by {
@@ -2039,7 +2075,7 @@ impl<'c> CompositionWork<'_, 'c> {
                     };
                     let partial = blocks(self.context.tx, &mut self.reader, copy)?;
                     let whole = blocks(self.context.tx, &mut self.reader, original)?;
-                    if continues(&partial, &whole) {
+                    if caught_while_written(&partial, &whole) {
                         return Ok(true);
                     }
                 }

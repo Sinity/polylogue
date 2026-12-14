@@ -125,12 +125,19 @@ impl Activity {
                 })
                 .collect();
             // A file whose own records are all sidechain records states no
-            // main session: only its sidechain and the sessions it copied.
+            // main session: only its sidechain and the sessions it copied,
+            // and its own message for an edited copied line, whose
+            // directory no record of the session states.
             if !own.is_empty() {
+                let stated = transcript.entries.iter().any(|entry| !entry.sidechain);
                 sessions.push(SessionView {
                     id: main.clone(),
                     kind: SessionKind::Main,
-                    cwd: vec![transcript.cwd.clone()],
+                    cwd: if stated {
+                        vec![transcript.cwd.clone()]
+                    } else {
+                        Vec::new()
+                    },
                     messages: own,
                     read,
                 });

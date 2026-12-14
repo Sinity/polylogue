@@ -528,6 +528,17 @@ impl<'c> CompositionWork<'_, 'c> {
                 Option<String>,
                 Option<String>,
             ) = serde_json::from_slice(statement)?;
+            let shared: Vec<String> = tx
+                .prepare_cached(
+                    "SELECT DISTINCT a.message_id FROM message_parse a
+                     JOIN message_parse b ON b.message_id=a.message_id AND b.session_id=?2
+                     WHERE a.session_id=?1 AND a.blocks_hash IS NOT b.blocks_hash",
+                )?
+                .query_map([&child, &parent], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for stated in shared {
+                message_ids.entry(self.ids.message(&stated)?).or_default();
+            }
             for session in [parent, child] {
                 let shown = self.ids.session(&session)?;
                 let Some(pk) = self.session_pk(&shown)? else {
@@ -694,6 +705,19 @@ impl<'c> CompositionWork<'_, 'c> {
             stated_at_all |= own || self.tx().exists(SESSION_STATED_BY_AN_EVENT, [id])?;
         }
         let held = self.session_pk(session)?;
+        // A copy run in another session's file states this conversation's
+        // own message for an ID its origin shows otherwise.
+        if !own
+            && let Some(pk) = held
+            && self.tx().exists(
+                "SELECT EXISTS(SELECT 1 FROM message INDEXED BY message_copy
+                               WHERE copy_of IS NOT NULL AND session_pk=?1)",
+                [pk],
+            )?
+        {
+            own = true;
+            stated_at_all = true;
+        }
         match (held, stated_at_all) {
             (None, false) => Ok(()),
             (Some(pk), false) => {
@@ -860,6 +884,24 @@ impl<'c> CompositionWork<'_, 'c> {
                 calls.insert((pk, call));
             }
         }
+        // A conversation's own message for an ID its origin shows otherwise
+        // can make a call whose result the copied prefix holds in the
+        // origin's session: pair it there too.
+        for (session_pk, call_id) in calls.clone() {
+            for copy in self
+                .tx()
+                .prepare_cached(
+                    "SELECT DISTINCT c.session_pk FROM message c INDEXED BY message_copy
+                     JOIN message o ON o.id=c.copy_of
+                     WHERE c.copy_of IS NOT NULL AND o.session_pk=?1 AND c.session_pk<>?1
+                       AND EXISTS(SELECT 1 FROM tool_call t
+                                  WHERE t.session_pk=c.session_pk AND t.call_id=?2)",
+                )?
+                .query_map(params![session_pk, call_id], |row| row.get::<_, i64>(0))?
+            {
+                calls.insert((copy?, call_id.clone()));
+            }
+        }
         for (session_pk, call_id) in calls {
             let session: Option<String> = self
                 .tx()
@@ -876,8 +918,16 @@ impl<'c> CompositionWork<'_, 'c> {
                 .prepare_cached(
                     "SELECT m.id,b.position,b.content_group,b.content_start,b.content_length,b.data_length,m.at
                      FROM block b JOIN message m ON m.pk=b.message_pk
-                     WHERE b.session_pk=?1 AND b.call_id=?2 AND b.kind='tool_result'
-                     ORDER BY m.session_order,m.id,b.position LIMIT 1",
+                     WHERE b.call_id=?2 AND b.kind='tool_result' AND (b.session_pk=?1
+                        OR (NOT EXISTS(SELECT 1 FROM block own WHERE own.session_pk=?1
+                                         AND own.call_id=?2 AND own.kind='tool_result')
+                            AND b.session_pk IN (
+                              SELECT o.session_pk FROM tool_call t
+                              JOIN block cb ON cb.pk=t.call_block_pk
+                              JOIN message c ON c.pk=cb.message_pk
+                              JOIN message o ON o.id=c.copy_of
+                              WHERE t.session_pk=?1 AND t.call_id=?2)))
+                     ORDER BY b.session_pk<>?1,m.session_order,m.id,b.position LIMIT 1",
                 )?
                 .query_row(params![session_pk, call_id], |r| {
                     Ok((r.get(0)?, r.get(1)?, crate::content::ContentPiece::of(r, 2)?, r.get(6)?))
