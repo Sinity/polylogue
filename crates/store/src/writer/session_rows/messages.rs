@@ -167,8 +167,9 @@ fn statements(
         .collect::<rusqlite::Result<_>>()?)
 }
 
-static BY_ID: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| format!("{STATEMENTS} WHERE p.message_id=?1"));
+static BY_ID: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!("{STATEMENTS} WHERE pl_id_key(p.message_id)=pl_id_key(?1) AND p.message_id=?1")
+});
 static THIS_CHAIN_STATEMENTS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
         "{STATEMENTS} WHERE p.input_pk=?2 AND p.chain=?3
@@ -178,7 +179,8 @@ static THIS_CHAIN_STATEMENTS: std::sync::LazyLock<String> = std::sync::LazyLock:
 const INDEPENDENT_STATEMENTS: &str =
     "SELECT message_id,session_id,hash,block_shape,content_group,content_start,content_length
        FROM message_parse WHERE pk IN (
-            SELECT (SELECT w.pk FROM message_parse w WHERE w.message_id=json_each.value
+            SELECT (SELECT w.pk FROM message_parse w
+                      WHERE pl_id_key(w.message_id)=pl_id_key(json_each.value) AND w.message_id=json_each.value
                       AND (w.input_pk<>?2 OR w.chain<>?3) LIMIT 1)
             FROM json_each(?1))";
 const PREDECESSOR: &str = "SELECT order_time FROM message_parse
@@ -198,7 +200,8 @@ const SPARSE_SESSIONS: &str =
     "SELECT DISTINCT message_id FROM message_parse WHERE typeof(block_shape)='blob'
        AND session_id IN (SELECT value FROM json_each(?1))";
 const SHARED_PIECES: &str = "SELECT content_group,content_start,content_length FROM message_parse
-     WHERE message_id=?1 AND hash=?2 AND typeof(block_shape)='integer' AND content_length=?3";
+     WHERE pl_id_key(message_id)=pl_id_key(?1) AND message_id=?1 AND hash=?2
+       AND typeof(block_shape)='integer' AND content_length=?3";
 const STATED_KEYS: &str =
     "SELECT message_id,content_group,content_start FROM message_parse WHERE session_id=?1";
 const PARENT_CONSUMERS: &str =
@@ -354,7 +357,8 @@ fn parent_is_stated(
         }
         for stated in ids.stated(session)? {
             if tx.exists(
-                "SELECT EXISTS(SELECT 1 FROM message_parse WHERE message_id=?1 AND session_id=?2)",
+                "SELECT EXISTS(SELECT 1 FROM message_parse
+                  WHERE pl_id_key(message_id)=pl_id_key(?1) AND message_id=?1 AND session_id=?2)",
                 params![name, stated],
             )? {
                 return Ok(true);

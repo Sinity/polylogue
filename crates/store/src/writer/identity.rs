@@ -126,7 +126,8 @@ impl<'c> Identities<'c> {
         if !candidates.is_empty() {
             let mut declared = self.conn.prepare_cached(
                 "SELECT 1 FROM message_parse
-                 WHERE message_id=?1 AND session_id=?2 AND id_kind=?3 LIMIT 1",
+                 WHERE pl_id_key(message_id)=pl_id_key(?1) AND message_id=?1
+                   AND session_id=?2 AND id_kind=?3 LIMIT 1",
             )?;
             // Longest prefix first; `spelled_sessions` gives each once.
             candidates.sort_by(|(a, ak), (b, bk)| {

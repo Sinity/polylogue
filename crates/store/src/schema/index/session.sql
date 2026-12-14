@@ -183,7 +183,7 @@ CREATE TABLE message_parse (
   message_pk        INTEGER REFERENCES message(pk) ON DELETE SET NULL,
   UNIQUE (input_pk, chain, message_id, session_id)
 ) STRICT;
-CREATE INDEX message_parse_id ON message_parse(message_id, session_id);
+CREATE INDEX message_parse_id ON message_parse(pl_id_key(message_id));
 CREATE INDEX message_parse_sparse ON message_parse(message_id) WHERE typeof(block_shape)='blob';
 CREATE UNIQUE INDEX message_parse_message ON message_parse(message_pk, pk);
 CREATE INDEX message_parse_session ON message_parse(session_id,input_pk,chain,position,record_position);
@@ -364,7 +364,7 @@ CREATE TABLE event_parse (
   data_length       INTEGER NOT NULL,
   UNIQUE (input_pk, chain, event_id)
 ) STRICT;
-CREATE INDEX event_parse_id ON event_parse(coalesce(shown_as,event_id));
+CREATE INDEX event_parse_id ON event_parse(pl_id_key(coalesce(shown_as,event_id)));
 CREATE INDEX event_parse_session ON event_parse(session_id) WHERE session_id IS NOT NULL;
 CREATE INDEX event_parse_source ON event_parse(input_pk, chain, source_start);
 CREATE INDEX event_parse_group ON event_parse(content_group);

@@ -217,7 +217,8 @@ row! {
             WHERE m.id=?1 AND p.hash=?2";
         const OF_STATED_VERSION = "SELECT m.at_time, m.model
             FROM message_parse p JOIN message m ON m.statement_pk=p.pk
-            WHERE p.message_id=?1 AND p.hash=?2 ORDER BY m.id LIMIT 1";
+            WHERE pl_id_key(p.message_id)=pl_id_key(?1) AND p.message_id=?1 AND p.hash=?2
+            ORDER BY m.id LIMIT 1";
     }
 }
 

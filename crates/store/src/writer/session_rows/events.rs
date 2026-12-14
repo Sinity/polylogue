@@ -93,13 +93,14 @@ const STATEMENT: &str = "SELECT p.pk,p.input_pk,i.id,p.chain,p.event_id,p.sessio
 const OWN: &str = "p.input_pk=?2 AND p.chain=?3
     AND p.event_id IN (SELECT value FROM json_each(?1))";
 const AFFECTED_SESSIONS: &str = "SELECT DISTINCT session_id FROM event_parse
-    WHERE coalesce(shown_as,event_id) IN (SELECT value FROM json_each(?1)) AND session_id IS NOT NULL";
+    WHERE pl_id_key(coalesce(shown_as,event_id)) IN (SELECT pl_id_key(value) FROM json_each(?1))
+      AND coalesce(shown_as,event_id) IN (SELECT value FROM json_each(?1)) AND session_id IS NOT NULL";
 const NAMES: &str = "SELECT p.pk,p.event_id,p.shown_as,p.after_message_id,
     p.content_group,p.content_start,p.content_length,p.data_length,e.pk,p.session_id
     FROM event_parse p LEFT JOIN event e ON e.statement_pk=p.pk";
 const SESSION_NAMES: &str = "p.session_id=?1 AND p.pk>?2 ORDER BY p.pk LIMIT ?3";
 const WRITTEN_NAMES: &str = "p.pk IN (SELECT value FROM json_each(?1))";
-const SHOWN_SOURCES: &str = "coalesce(p.shown_as,p.event_id)=?1";
+const SHOWN_SOURCES: &str = "pl_id_key(coalesce(p.shown_as,p.event_id))=pl_id_key(?1) AND coalesce(p.shown_as,p.event_id)=?1";
 
 const PROJECTIONS: &str = "SELECT pk,id,statement_pk,session_pk,position,
     after_message_id,session_order,kind,at,at_until,at_precision FROM event
@@ -110,7 +111,8 @@ const CANDIDATES: &str = "SELECT p.pk,p.event_id,p.input_pk,p.chain,i.id,p.route
     p.session_id,p.after_message_id,p.position,p.source_start,p.kind,p.at,
     p.content_group,p.content_start,p.content_length,p.data_length,p.shown_as
     FROM event_parse p JOIN input_key i ON i.pk=p.input_pk
-    WHERE coalesce(p.shown_as,p.event_id) IN (SELECT value FROM json_each(?1))";
+    WHERE pl_id_key(coalesce(p.shown_as,p.event_id)) IN (SELECT pl_id_key(value) FROM json_each(?1))
+      AND coalesce(p.shown_as,p.event_id) IN (SELECT value FROM json_each(?1))";
 
 #[cfg(test)]
 pub(crate) fn statement_reads() -> Vec<String> {
