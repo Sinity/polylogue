@@ -1558,6 +1558,68 @@ fn a_spawned_thread_without_a_fork_keeps_its_own_records() {
     );
 }
 
+/// Codex before 0.149 writes a fork's copied-history ordinal as its whole
+/// record count. The copy ends at the fork's first prompt, the message of
+/// the last spawn call it copied: that prompt and what follows are the
+/// fork's own, and the prompt is the delegating agent's.
+#[test]
+fn an_older_fork_keeps_its_own_records_after_the_copy() {
+    let fork = "fork-source";
+    let records = [
+        meta(
+            json!({"cli_version": "0.147.0", "thread_source": "subagent",
+            "parent_thread_id": fork, "forked_from_id": fork,
+            "subagent_history_start_ordinal": 6}),
+        ),
+        user(2, "Check the parser."),
+        env(
+            3,
+            "response_item",
+            json!({"type": "function_call", "name": "spawn_agent", "id": "fc_spawn",
+            "arguments": "{\"message\":\"Read codex.rs and report.\",\"fork_context\":true}",
+            "call_id": "call_sp"}),
+        ),
+        user(4, "Read codex.rs and report."),
+        env(
+            5,
+            "response_item",
+            json!({"type": "message", "id": "msg_own", "role": "assistant",
+            "content": [{"type": "output_text", "text": "Reported."}]}),
+        ),
+    ];
+    let step = run(&rollout(), &mut ParserState::default(), &jsonl(&records), 0).unwrap();
+    let messages = final_messages(std::slice::from_ref(&step));
+    let stated: Vec<_> = messages
+        .iter()
+        .map(|m| {
+            (
+                m.session.native().as_str(),
+                m.role,
+                polylogue_model::WrittenBy::of(m),
+            )
+        })
+        .collect();
+    assert_eq!(
+        stated,
+        [
+            (fork, Role::User, polylogue_model::WrittenBy::Human),
+            (fork, Role::Assistant, polylogue_model::WrittenBy::Model),
+            (THREAD, Role::User, polylogue_model::WrittenBy::Model),
+            (THREAD, Role::Assistant, polylogue_model::WrittenBy::Model),
+        ]
+    );
+    let fork_link = step
+        .output
+        .links
+        .iter()
+        .find(|link| link.copies_prefix)
+        .expect("fork relation");
+    assert_eq!(
+        fork_link.branch_point.as_ref().unwrap().native().as_str(),
+        "fc_spawn"
+    );
+}
+
 /// A message item's role is one the Responses item format defines; one with
 /// another role or none is an unreadable record, never given a guessed role
 /// (docs/capture.md, "A bad record is not a bad file").
