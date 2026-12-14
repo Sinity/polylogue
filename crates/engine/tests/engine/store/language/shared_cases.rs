@@ -927,8 +927,10 @@ fn generated_query(seed: &mut u64) -> Query {
 /// reference evaluator has no product adapter for `since:`/`until:`, so a
 /// time case is answered by the reference over a time-free query naming the
 /// rows independently known to overlap: an empty window holds nothing, even
-/// a session that spans it. A nearest rank over a hundred rows is the
-/// reference's exact integer rank.
+/// a session that spans it. A nearest rank is the reference's exact integer
+/// rank: p28 of 25 rows is rank 7, where the float product 0.28 * 25 rounds
+/// up to 8. Every page size and rotation installs the fixture again, so it
+/// stays as small as that case allows.
 #[test]
 fn spanning_times_and_larger_aggregates_equal_reference() {
     use query_language::conformance::ReferenceEvaluator;
@@ -956,9 +958,9 @@ fn spanning_times_and_larger_aggregates_equal_reference() {
             span("c-long", 10, 40, 1.),
         ],
     )]);
-    let hundred = BTreeMap::from([(
+    let ranked = BTreeMap::from([(
         "sessions".to_owned(),
-        (1..=100)
+        (1..=25)
             .map(|n| span(&format!("s{n:03}"), 1_000 - n, 1_000 - n, n as f64))
             .collect::<Vec<_>>(),
     )]);
@@ -988,9 +990,9 @@ fn spanning_times_and_larger_aggregates_equal_reference() {
             &spanning,
         ),
         (
-            "sessions | agg p7(input_tokens), p50(input_tokens), p99(input_tokens)".to_owned(),
-            "sessions | agg p7(input_tokens), p50(input_tokens), p99(input_tokens)".to_owned(),
-            &hundred,
+            "sessions | agg p28(input_tokens), p50(input_tokens), p99(input_tokens)".to_owned(),
+            "sessions | agg p28(input_tokens), p50(input_tokens), p99(input_tokens)".to_owned(),
+            &ranked,
         ),
     ] {
         let parse = |text: &str| {
