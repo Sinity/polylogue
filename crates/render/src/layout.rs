@@ -351,10 +351,11 @@ fn visit_message(
             block,
             Block::Thinking {
                 text: None,
+                summary: None,
                 signature: None,
                 redacted: false
             }
-        ) || matches!(block,Block::Thinking {text:Some(text),signature:None,redacted:false} if text.is_empty());
+        ) || matches!(block,Block::Thinking {text:Some(text),summary:None,signature:None,redacted:false} if text.is_empty());
         if empty && options.thinking() != Expansion::None {
             if let Some((first, count)) = &mut absent
                 && first.block.is_some_and(|first| first + *count == *ordinal)
@@ -508,24 +509,33 @@ fn block_items(
         Block::Text { text } => ItemKind::Text { text: text.clone() },
         Block::Thinking {
             text,
+            summary,
             redacted,
             signature,
         } => {
             if options.thinking() == Expansion::None {
                 return Ok(true);
             }
-            let content = match text {
-                Some(text) if options.thinking() == Expansion::Full => {
+            // The reasoning when it was kept, else its summary.
+            let content = match (text, summary) {
+                (Some(text), _) if options.thinking() == Expansion::Full => {
                     ThinkingContent::Text { text: text.clone() }
                 }
-                Some(_) => ThinkingContent::Collapsed,
-                None if *redacted => ThinkingContent::Redacted,
-                None if signature.is_some() => ThinkingContent::Encrypted,
-                None => ThinkingContent::Absent { blocks: 1 },
+                (None, Some(summary)) if options.thinking() == Expansion::Full => {
+                    ThinkingContent::Summary {
+                        text: summary.clone(),
+                    }
+                }
+                (Some(_), _) => ThinkingContent::Collapsed,
+                (None, Some(_)) => ThinkingContent::CollapsedSummary,
+                (None, None) if *redacted => ThinkingContent::Redacted,
+                (None, None) if signature.is_some() => ThinkingContent::Encrypted,
+                (None, None) => ThinkingContent::Absent { blocks: 1 },
             };
             ItemKind::Thinking {
                 words: text
                     .as_ref()
+                    .or(summary.as_ref())
                     .map(|text| ValueState::known(text.split_whitespace().count() as u64))
                     .unwrap_or_default(),
                 content,

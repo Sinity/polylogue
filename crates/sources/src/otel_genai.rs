@@ -10,7 +10,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("otel-genai", 1);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("otel-genai", 2);
 
 mod spans;
 mod stream;
@@ -348,7 +348,8 @@ fn model_span(
     // The call's usage goes on the first output message this span stores,
     // even when outputs before it were empty or stored by another span.
     let mut usage = Some(Usage {
-        input: tokens("gen_ai.usage.input_tokens").and_then(|i| i.checked_sub(cached.unwrap_or(0))),
+        input: Usage::uncached_input(tokens("gen_ai.usage.input_tokens"), cached),
+        input_including_cache: tokens("gen_ai.usage.input_tokens"),
         cached_input: cached,
         output: tokens("gen_ai.usage.output_tokens"),
         ..Usage::default()
@@ -622,6 +623,7 @@ fn parts(m: &Json) -> Vec<Block> {
                 }
             }
             Some("reasoning") => blocks.push(Block::Thinking {
+                summary: None,
                 text: text(),
                 signature: None,
                 redacted: false,

@@ -27,6 +27,7 @@ pub(crate) fn usage_at(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Resul
             .map(|v| v.map(|v| v as u64))
     };
     Ok(Usage {
+        input_including_cache: None,
         input: n(0)?,
         output: n(1)?,
         cached_input: n(2)?,

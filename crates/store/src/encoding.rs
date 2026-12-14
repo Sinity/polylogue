@@ -670,6 +670,8 @@ impl RowPacker {
                 let field = match block {
                     Block::ToolResult { .. } => "output",
                     Block::ToolCall { .. } => "written_text",
+                    // A summary standing alone is the block's text.
+                    Block::Thinking { text: None, .. } => "summary",
                     _ => "text",
                 };
                 stored[field] = serde_json::Value::String(String::new());
@@ -719,10 +721,24 @@ fn block_bytes(block: &Block) -> Result<Vec<u8>> {
         },
         Block::Thinking {
             text: Some(_),
+            summary,
             signature,
             redacted,
         } => Block::Thinking {
             text: Some(String::new()),
+            summary: summary.clone(),
+            signature: signature.clone(),
+            redacted: *redacted,
+        },
+        // A summary standing alone is the block's text.
+        Block::Thinking {
+            text: None,
+            summary: Some(_),
+            signature,
+            redacted,
+        } => Block::Thinking {
+            text: None,
+            summary: Some(String::new()),
             signature: signature.clone(),
             redacted: *redacted,
         },
@@ -863,6 +879,11 @@ pub(crate) fn block_text(block: &Block) -> Option<&str> {
     match block {
         Block::Text { text } if !text.is_empty() => Some(text),
         Block::Thinking { text: Some(t), .. } if !t.is_empty() => Some(t),
+        Block::Thinking {
+            text: None,
+            summary: Some(t),
+            ..
+        } if !t.is_empty() => Some(t),
         Block::ToolCall {
             written_text: Some(t),
             ..
@@ -897,6 +918,11 @@ pub(crate) fn set_data(block: &mut Block, value: serde_json::Value) {
 pub(crate) fn restore_text(block: &mut Block, text: String) {
     match block {
         Block::Text { text: t } => *t = text,
+        Block::Thinking {
+            text: None,
+            summary: summary @ Some(_),
+            ..
+        } => *summary = Some(text),
         Block::Thinking { text: t, .. } => *t = Some(text),
         Block::ToolResult { output, .. } => *output = Some(text),
         Block::ToolCall { written_text, .. } => *written_text = Some(text),

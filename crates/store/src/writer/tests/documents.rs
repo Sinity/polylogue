@@ -800,3 +800,24 @@ fn superseded_search_entry(pause: &str) {
     assert_eq!(reader.status(&[]).unwrap().search_pending, 0);
     fault::clear();
 }
+
+#[test]
+fn a_thinking_summary_standing_alone_reads_back_as_a_summary() {
+    let w = test_archive();
+    let mut original = document("summary-only", "first", 1);
+    original.blocks.push(Block::Thinking {
+        text: None,
+        summary: Some("a summary of withheld reasoning".into()),
+        signature: None,
+        redacted: true,
+    });
+    w.store_reading(
+        doc_batch("summary-source", original.clone()),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    assert_eq!(reader.document(&original.id).unwrap(), Some(original));
+}

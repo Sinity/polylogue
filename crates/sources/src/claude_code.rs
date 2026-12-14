@@ -1203,6 +1203,7 @@ pub(crate) fn usage(u: &Json) -> Usage {
         (None, Some(_)) => None,
     };
     Usage {
+        input_including_cache: None,
         input: n("input_tokens"),
         cached_input: n("cache_read_input_tokens"),
         cache_write: n("cache_creation_input_tokens"),

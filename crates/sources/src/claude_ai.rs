@@ -11,9 +11,9 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-ai", 3);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-ai", 4);
 pub const DESIGN_PART: crate::origin::ParserPart =
-    crate::origin::ParserPart::new("claude-design", 1);
+    crate::origin::ParserPart::new("claude-design", 2);
 
 mod fields;
 mod sidecars;
@@ -212,6 +212,18 @@ static MESSAGE_FIELDS: Fields = Fields::new(
             "content[].stop_timestamp",
             Rule::ReadWhole("indexed block time"),
         ),
+        (
+            "content[].cut_off",
+            Rule::ReadWhole("message content attributes: the block was cut off"),
+        ),
+        (
+            "content[].flags",
+            Rule::ReadWhole("message content attributes"),
+        ),
+        (
+            "content[].display_content",
+            Rule::ReadWhole("message content attributes: the call as displayed"),
+        ),
         ("content[].id", Rule::Read(T::String)),
         ("content[].name", Rule::Read(T::String)),
         (
@@ -377,6 +389,14 @@ pub(crate) fn conversation(conv: &Json, sink: &mut Sink<'_>) {
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let mut stated_messages = HashSet::new();
+    let mut refused = crate::document::RefusedMessages::default();
+    for m in messages.iter() {
+        if sender_role(m.str("sender").unwrap_or("")).is_none()
+            && let Some(uuid) = m.str("uuid").filter(|s| !s.is_empty())
+        {
+            refused.insert(uuid, stated_parent(m));
+        }
+    }
     for (i, m) in messages.iter().enumerate() {
         // A compaction summary occupies the place immediately before its
         // message. They can have the same content and need distinct positions.
@@ -392,6 +412,7 @@ pub(crate) fn conversation(conv: &Json, sink: &mut Sink<'_>) {
             position + 1,
             m,
             model.as_deref(),
+            &refused,
             &mut stated_messages,
             &mut sink.out.blobs,
         ) {
@@ -505,22 +526,39 @@ pub(crate) fn conversation(conv: &Json, sink: &mut Sink<'_>) {
     }
 }
 
+/// What a sender says: author, prompt kind and attachment direction;
+/// `None` for a sender this reader does not know.
+fn sender_role(sender: &str) -> Option<(Role, Option<PromptKind>, AttachmentDirection)> {
+    match sender {
+        "human" => Some((
+            Role::User,
+            Some(PromptKind::Prose),
+            AttachmentDirection::Input,
+        )),
+        "assistant" => Some((Role::Assistant, None, AttachmentDirection::Output)),
+        _ => None,
+    }
+}
+
+/// The parent a message names; the export's root placeholder names none.
+fn stated_parent(m: &Json) -> Option<&str> {
+    m.str("parent_message_uuid")
+        .filter(|s| !s.is_empty())
+        .filter(|p| *p != ROOT_PARENT)
+}
+
 fn message(
     sid: &SessionId,
     position: u64,
     m: &Json,
     model: Option<&str>,
+    refused: &crate::document::RefusedMessages<'_>,
     stated_messages: &mut HashSet<MessageId>,
     blobs: &mut Vec<ExtractedBlob>,
 ) -> Result<(Message, IdKind, bool), RecordOutcome> {
     let (role, prompt_kind, direction) = match m.str("sender").filter(|s| !s.is_empty()) {
-        Some("human") => (
-            Role::User,
-            Some(PromptKind::Prose),
-            AttachmentDirection::Input,
-        ),
-        Some("assistant") => (Role::Assistant, None, AttachmentDirection::Output),
-        Some(other) => return Err(RecordOutcome::unreadable(format!("unknown role {other}"))),
+        Some(sender) => sender_role(sender)
+            .ok_or_else(|| RecordOutcome::unreadable(format!("unknown role {sender}")))?,
         None => return Err(RecordOutcome::unreadable("no sender")),
     };
     let native = m
@@ -548,10 +586,8 @@ fn message(
         ),
     };
     blobs.extend(media.blobs);
-    let parent = m
-        .str("parent_message_uuid")
-        .filter(|s| !s.is_empty())
-        .filter(|p| *p != ROOT_PARENT)
+    let parent = refused
+        .parent(stated_parent(m))
         .and_then(|p| message_id(ORIGIN, p));
     Ok({
         let (at, time_accuracy) = crate::time::parts(m.get("created_at").and_then(time_of));
@@ -598,8 +634,7 @@ fn conversation_blocks(
     media: &InlineMedia,
 ) -> Vec<Block> {
     let mut blocks = Vec::new();
-    let content = m.array("content");
-    for (position, b) in content.into_iter().flatten().enumerate() {
+    for (position, b) in m.array("content").into_iter().flatten().enumerate() {
         if let Some(block) = content_block(b, direction, media) {
             blocks.push(block);
         }
@@ -613,8 +648,9 @@ fn conversation_blocks(
             });
         }
     }
-    // Older exports carry only the flat text.
-    if content.is_none_or(|c| c.is_empty())
+    // Older exports carry only the flat text, and content whose blocks all
+    // hold nothing (an empty text block) does not hide it.
+    if blocks.is_empty()
         && let Some(text) = m.str("text").filter(|s| !s.is_empty()).map(str::to_owned)
     {
         blocks.push(Block::Text { text });
@@ -667,26 +703,24 @@ fn content_block(b: &Json, direction: AttachmentDirection, media: &InlineMedia) 
             text: b.str("text").filter(|s| !s.is_empty()).map(str::to_owned)?,
         },
         "thinking" => {
-            let text = b
-                .str("thinking")
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .or_else(|| {
-                    // When the reasoning itself is withheld, its summaries remain.
-                    let summaries: Vec<&str> = b
-                        .array("summaries")
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|s| {
-                            s.str("summary")
-                                .filter(|s| !s.is_empty())
-                                .or_else(|| s.str("text").filter(|s| !s.is_empty()))
-                        })
-                        .collect();
-                    (!summaries.is_empty()).then(|| summaries.join("\n"))
-                });
+            // Summaries are written for display; when the reasoning itself
+            // is withheld they are all that remains of it.
+            let summaries: Vec<&str> = b
+                .array("summaries")
+                .into_iter()
+                .flatten()
+                .filter_map(|s| {
+                    s.str("summary")
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| s.str("text").filter(|s| !s.is_empty()))
+                })
+                .collect();
             Block::Thinking {
-                text,
+                text: b
+                    .str("thinking")
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                summary: (!summaries.is_empty()).then(|| summaries.join("\n")),
                 signature: b
                     .str("signature")
                     .filter(|s| !s.is_empty())

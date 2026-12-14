@@ -21,6 +21,7 @@ fn message(role: Role, prompt_kind: Option<PromptKind>) -> Message {
                 text: "visible λ".into(),
             },
             Block::Thinking {
+                summary: None,
                 text: Some("private thought".into()),
                 signature: None,
                 redacted: false,
@@ -216,6 +217,7 @@ fn estimator_uses_utf8_and_long_runs_consistently() {
 fn encrypted_only_thinking_is_omitted() {
     let mut source = message(Role::Assistant, None);
     source.blocks.push(Block::Thinking {
+        summary: None,
         text: None,
         signature: Some("opaque-provider-reasoning".into()),
         redacted: false,

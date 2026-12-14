@@ -55,7 +55,7 @@ fn repeated_history_is_written_once_in_order() {
     assert_eq!(msgs[1].usage.output, Some(4));
     assert_eq!(msgs[1].model.as_deref(), Some("gpt-4o"));
     assert_eq!(msgs[1].duration_ms, Some(2000));
-    assert_eq!(msgs[3].usage.input, Some(30));
+    assert_eq!(msgs[3].usage.output, Some(9));
     assert!(matches!(&msgs[3].blocks[1], Block::ToolCall { tool: Some(t), .. } if t == "search"));
     let first = msgs[0].id.native().as_str().strip_suffix("-0").unwrap();
     assert_eq!(msgs[2].id.native().as_str(), format!("{first}-1"));
@@ -133,7 +133,6 @@ fn usage_goes_on_the_first_stored_output_when_an_earlier_output_is_empty() {
     let msgs: Vec<&Message> = step.output.messages.iter().map(|r| &r.message).collect();
     assert_eq!(msgs.len(), 2);
     assert_eq!(msgs[1].text(), "hello");
-    assert_eq!(msgs[1].usage.input, Some(10));
     assert_eq!(msgs[1].usage.output, Some(4));
 }
 
@@ -525,4 +524,28 @@ fn rejected_lines_and_parent_cycles_cannot_assign_a_conversation() {
     assert_eq!(step.output.messages.len(), 2);
     assert_eq!(step.output.events.len(), 1);
     assert_eq!(step.counts.unreadable.values().sum::<u64>(), 1);
+}
+
+#[test]
+fn a_missing_cache_count_leaves_uncached_input_unknown() {
+    // The semantic conventions count cached tokens inside the input total,
+    // so without the cache attribute the split is unknown, not all uncached.
+    let user = json!({"role": "user", "parts": [{"type": "text", "content": "hi"}]});
+    let reply = json!({"role": "assistant", "parts": [{"type": "text", "content": "hello"}]});
+    let span = chat_span(
+        "a",
+        1_000_000_000_000,
+        json!([user]),
+        json!([reply]),
+        (10, 4),
+    );
+    let doc = json!({"resourceSpans": [{"resource": {"attributes": []},
+        "scopeSpans": [{"scope": {"name": "s"}, "spans": [span]}]}]});
+    let step = parse(&serde_json::to_vec(&doc).unwrap());
+    let reply = &step.output.messages[1].message.usage;
+    assert_eq!(reply.input, None);
+    assert_eq!(reply.cached_input, None);
+    assert_eq!(reply.output, Some(4));
+    // The context size stays known.
+    assert_eq!(reply.total_input(), Some(10));
 }

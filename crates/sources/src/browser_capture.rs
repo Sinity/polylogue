@@ -15,7 +15,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("browser-capture", 6);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("browser-capture", 7);
 
 mod files;
 
@@ -601,6 +601,26 @@ fn page_elsewhere(capture: &Json, origin: &str, session: &Json) -> Option<String
     ))
 }
 
+/// What a turn's role says: its author, prompt kind and attachment
+/// direction; `None` for a role this reader does not know.
+fn turn_role(name: &str) -> Option<(Role, Option<PromptKind>, AttachmentDirection)> {
+    Some(match name {
+        "user" | "human" => (
+            Role::User,
+            Some(PromptKind::Prose),
+            AttachmentDirection::Input,
+        ),
+        "assistant" | "model" => (Role::Assistant, None, AttachmentDirection::Output),
+        "system" => (Role::System, None, AttachmentDirection::Input),
+        _ => return None,
+    })
+}
+
+/// The turn a turn follows, when it names one.
+fn stated_turn_parent(turn: &Json) -> Option<&str> {
+    turn.str("parent_turn_id").filter(|s| !s.is_empty())
+}
+
 /// The extension's normalized turns, for a provider page that exposed no
 /// conversation JSON.
 fn turns(origin: &str, session: &Json, sink: &mut Sink<'_>) {
@@ -629,6 +649,14 @@ fn turns(origin: &str, session: &Json, sink: &mut Sink<'_>) {
     sink.records.record("session", &RecordOutcome::Used);
     let mut list: Vec<&Json> = session.array("turns").into_iter().flatten().collect();
     list.sort_by_key(|t| t.i64("ordinal").unwrap_or(i64::MAX));
+    let mut refused = crate::document::RefusedMessages::default();
+    for turn in &list {
+        if turn_role(turn.str("role").unwrap_or("")).is_none()
+            && let Some(native) = turn.str("provider_turn_id").filter(|s| !s.is_empty())
+        {
+            refused.insert(native, stated_turn_parent(turn));
+        }
+    }
     for (position, turn) in list.into_iter().enumerate() {
         let role_name = turn
             .str("role")
@@ -651,21 +679,12 @@ fn turns(origin: &str, session: &Json, sink: &mut Sink<'_>) {
                 },
             );
         }
-        let (role, prompt_kind, direction) = match role_name.as_str() {
-            "user" | "human" => (
-                Role::User,
-                Some(PromptKind::Prose),
-                AttachmentDirection::Input,
-            ),
-            "assistant" | "model" => (Role::Assistant, None, AttachmentDirection::Output),
-            "system" => (Role::System, None, AttachmentDirection::Input),
-            other => {
-                sink.records.record(
-                    other,
-                    &RecordOutcome::unreadable(format!("unknown role {other}")),
-                );
-                continue;
-            }
+        let Some((role, prompt_kind, direction)) = turn_role(&role_name) else {
+            sink.records.record(
+                &role_name,
+                &RecordOutcome::unreadable(format!("unknown role {role_name}")),
+            );
+            continue;
         };
         let mut blocks: Vec<Block> = turn
             .array("blocks")
@@ -711,9 +730,8 @@ fn turns(origin: &str, session: &Json, sink: &mut Sink<'_>) {
             Message {
                 id,
                 session: sid.clone(),
-                parent: turn
-                    .str("parent_turn_id")
-                    .filter(|s| !s.is_empty())
+                parent: refused
+                    .parent(stated_turn_parent(turn))
                     .and_then(|p| message_id(origin, p)),
                 role,
                 at,
@@ -757,6 +775,7 @@ fn turn_block(b: &Json, direction: AttachmentDirection) -> Option<Block> {
             text: b.str("text").filter(|s| !s.is_empty()).map(str::to_owned)?,
         },
         "thinking" | "reasoning" => Block::Thinking {
+            summary: None,
             text: b.str("text").filter(|s| !s.is_empty()).map(str::to_owned),
             signature: None,
             redacted: false,

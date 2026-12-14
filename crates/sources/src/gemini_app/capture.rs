@@ -165,6 +165,7 @@ fn read_turn(
             .filter(|t| !t.is_empty())
         {
             blocks.push(Block::Thinking {
+                summary: None,
                 text: Some(thinking.to_owned()),
                 signature: None,
                 redacted: false,

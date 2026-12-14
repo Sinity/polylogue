@@ -27,6 +27,7 @@ fn stored_batch(w: &TestArchive) -> crate::staging::PreparedBatch {
     let (bytes, [reasoning, compaction]) = records();
     let mut message = text_message("rs", "s", Role::Assistant, "", None);
     message.blocks = vec![Block::Thinking {
+        summary: None,
         text: None,
         signature: Some(SIGNATURE.into()),
         redacted: true,
@@ -96,6 +97,7 @@ fn encrypted_reasoning_and_restated_history_are_read_from_the_record_when_shown(
     assert_eq!(
         messages[0].blocks,
         [Block::Thinking {
+            summary: None,
             text: None,
             signature: Some(SIGNATURE.into()),
             redacted: true,
@@ -188,6 +190,7 @@ fn a_message_reads_while_the_record_holding_its_value_is_not_at_hand() {
     assert_eq!(
         message.blocks,
         [Block::Thinking {
+            summary: None,
             text: None,
             signature: Some(gone),
             redacted: true,

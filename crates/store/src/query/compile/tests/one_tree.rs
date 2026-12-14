@@ -24,6 +24,7 @@ fn fixture() -> WriterArchive {
         }];
         if title.is_some() {
             blocks.push(Block::Thinking {
+                summary: None,
                 text: Some("Unknown cause of the failure".into()),
                 signature: None,
                 redacted: false,

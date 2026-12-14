@@ -163,6 +163,8 @@ fn block_rows_separate_text_and_data_and_restore_the_complete_value() {
     for value in [
         json!({"type": "text", "text": "prose"}),
         json!({"type": "thinking", "text": "reasoning", "signature": "sig", "redacted": false}),
+        json!({"type": "thinking", "text": "reasoning", "summary": "a summary", "redacted": false}),
+        json!({"type": "thinking", "text": null, "summary": "a summary", "signature": "sig", "redacted": true}),
         json!({"type": "tool_result", "call_id": "call:1", "output": "result", "data": {"kept": [1, null]}, "outcome": {"kind":"ok"}}),
         json!({"type": "tool_result", "call_id": "call:2", "output": null, "data": [true], "outcome": {"kind":"ok"}}),
         json!({"type": "tool_call", "call_id": "call:1", "tool": "shell", "input": {"command": "true"}}),
@@ -183,6 +185,12 @@ fn block_rows_separate_text_and_data_and_restore_the_complete_value() {
         }
         assert_eq!(restored, block);
     }
+    // A summary standing alone is the block's searchable text.
+    let summary: Block = serde_json::from_value(
+        json!({"type": "thinking", "text": null, "summary": "a summary", "redacted": true}),
+    )
+    .unwrap();
+    assert_eq!(block_text(&summary), Some("a summary"));
 }
 
 #[test]

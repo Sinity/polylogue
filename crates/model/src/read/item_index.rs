@@ -201,15 +201,17 @@ impl BlockMetrics {
             }
             Block::Thinking {
                 text,
+                summary,
                 signature,
                 redacted,
             } => {
-                entry.kind = if text.is_none() && signature.is_some() && !redacted {
-                    EntryKind::ThinkingEncrypted
-                } else {
-                    EntryKind::Thinking
-                };
-                let text = text.as_deref().unwrap_or("");
+                entry.kind =
+                    if text.is_none() && summary.is_none() && signature.is_some() && !redacted {
+                        EntryKind::ThinkingEncrypted
+                    } else {
+                        EntryKind::Thinking
+                    };
+                let text = block.text().unwrap_or("");
                 entry.body_bytes = text.len() as u64;
                 entry.tokens_line = THINKING_LINE;
                 entry.tokens_full = estimate(text).max(THINKING_LINE);

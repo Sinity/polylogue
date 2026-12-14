@@ -83,6 +83,7 @@ fn stated_hook_fields_bind_record_and_text_block() {
 #[test]
 fn a_stated_hook_field_must_name_a_text_block() {
     let step = step_with_second_block(Block::Thinking {
+        summary: None,
         text: Some("reasoning".into()),
         signature: None,
         redacted: false,

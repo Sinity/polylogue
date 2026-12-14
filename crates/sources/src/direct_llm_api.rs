@@ -36,7 +36,7 @@ use std::path::Path;
 pub const ORIGIN: &str = "direct-llm-api";
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("direct-llm-api", 3);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("direct-llm-api", 4);
 
 /// The client's capture directory: its own variable, which the client
 /// writes to and a deployment sets for both.
@@ -900,10 +900,13 @@ fn output_item(item: &Json) -> Vec<Block> {
                 .filter_map(|part| part.str("text"))
                 .collect();
             let encrypted = item.str("encrypted_content").is_some();
+            // OpenAI returns the reasoning itself only encrypted; the summary
+            // is written for display and kept apart from it.
             vec![Block::Thinking {
-                text: (!summary.is_empty()).then(|| summary.join("\n\n")),
+                text: None,
+                summary: (!summary.is_empty()).then(|| summary.join("\n\n")),
                 signature: None,
-                redacted: summary.is_empty() && encrypted,
+                redacted: encrypted,
             }]
         }
         Some("function_call") => vec![Block::ToolCall {
@@ -938,11 +941,10 @@ fn openai_usage(u: &Json, service_tier: Option<&str>) -> Usage {
     // `Usage` keeps in the same place as Anthropic's one-hour writes.
     let written_long = detail("/input_tokens_details/cache_write_tokens_details/ttl_12h_tokens");
     let reasoning = detail("/output_tokens_details/reasoning_tokens");
-    let input = u.u64("input_tokens").and_then(|total| {
-        total
-            .checked_sub(cached.unwrap_or(0))?
-            .checked_sub(written.unwrap_or(0))
-    });
+    // OpenAI reports cache writes only where it bills them; a missing count
+    // is no writes, while a missing cached count leaves the split unknown.
+    let input = Usage::uncached_input(u.u64("input_tokens"), cached)
+        .and_then(|uncached| uncached.checked_sub(written.unwrap_or(0)));
     let output = u
         .u64("output_tokens")
         .and_then(|total| total.checked_sub(reasoning.unwrap_or(0)));
@@ -957,6 +959,7 @@ fn openai_usage(u: &Json, service_tier: Option<&str>) -> Usage {
             .filter(|tier| !tier.is_empty())
             .map(str::to_owned),
         speed: None,
+        input_including_cache: u.u64("input_tokens"),
     }
 }
 

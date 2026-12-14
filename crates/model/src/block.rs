@@ -9,7 +9,14 @@ pub enum Block {
         text: String,
     },
     Thinking {
+        /// The reasoning as the model wrote it; absent when the provider
+        /// withheld it, sent it encrypted or redacted it.
         text: Option<String>,
+        /// A summary of the reasoning written for display (Claude's summaries
+        /// of hidden thinking, OpenAI's reasoning summaries), kept apart from
+        /// the reasoning itself. It can stand beside the text or alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
         /// Present when the provider sent the reasoning encrypted or
         /// redacted; the text is then absent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -146,7 +153,7 @@ impl Block {
     pub fn text(&self) -> Option<&str> {
         match self {
             Block::Text { text } => Some(text),
-            Block::Thinking { text, .. } => text.as_deref(),
+            Block::Thinking { text, summary, .. } => text.as_deref().or(summary.as_deref()),
             _ => None,
         }
     }

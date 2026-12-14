@@ -163,6 +163,7 @@ fn missing_and_unrecorded_text_never_become_an_accessible_empty_hash() {
             source(
                 "unknown",
                 vec![Block::Thinking {
+                    summary: None,
                     text: None,
                     signature: Some("opaque".into()),
                     redacted: true,
