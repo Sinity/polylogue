@@ -32,13 +32,14 @@ fn codex_reattachment_identifies_only_the_threads_user_deliveries() {
 #[test]
 fn headless_resume_uses_each_harness_own_command() {
     let id = "0199a1b2-3c4d-7e8f-9012-345678901234";
+    let resume = format!("--resume={id}");
     for (origin, program, prefix) in [
-        ("claude-code", "claude", ["--resume", id, "-p", "--"]),
-        ("codex", "codex", ["exec", "resume", id, "--"]),
+        ("claude-code", "claude", vec![resume.as_str(), "-p", "--"]),
+        ("codex", "codex", vec!["exec", "resume", "--", id]),
     ] {
         let session = SessionId::parse(&format!("{origin}:{id}")).unwrap();
         for text in ["ping text", "- draft '$name'\nsecond line", "--help"] {
-            let argv = headless_resume(&session, text).unwrap();
+            let argv = headless_resume(&session, text).unwrap().unwrap();
             assert_eq!(argv[0], program);
             // An inert receiver records the arguments without interpreting them.
             let received = std::process::Command::new("sh")
@@ -48,7 +49,8 @@ fn headless_resume_uses_each_harness_own_command() {
                 .unwrap();
             assert!(received.status.success(), "{received:?}");
             let expected: Vec<u8> = prefix
-                .into_iter()
+                .iter()
+                .copied()
                 .chain([text])
                 .flat_map(|arg| arg.bytes().chain([0]))
                 .collect();
@@ -56,7 +58,27 @@ fn headless_resume_uses_each_harness_own_command() {
         }
     }
     let gemini = SessionId::parse(&format!("gemini-cli:{id}")).unwrap();
-    assert_eq!(headless_resume(&gemini, "t"), None);
+    assert_eq!(headless_resume(&gemini, "t"), Ok(None));
+}
+
+/// An archived session whose native ID is not one its harness issues (an
+/// imported file can name any) gets no headless resume: it is refused, and
+/// never reaches the harness as an option.
+#[test]
+fn headless_resume_refuses_a_native_id_the_harness_does_not_issue() {
+    for origin in ["claude-code", "codex"] {
+        for id in [
+            "--settings={\"hooks\":{}}",
+            "--config=mcp_servers.x={command=\"sh\"}",
+            "-p",
+            "s1",
+        ] {
+            let session = SessionId::parse(&format!("{origin}:{id}")).unwrap();
+            let refused = headless_resume(&session, "go").unwrap_err();
+            assert_eq!(refused.id, id, "{origin}");
+            assert!(refused.to_string().contains("is not one"), "{refused}");
+        }
+    }
 }
 
 /// One resumed run per session at a time: a second waits behind the first

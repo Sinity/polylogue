@@ -2,52 +2,65 @@ use super::*;
 
 #[test]
 fn resume_runs_each_harness_command() {
-    let s = SessionId::parse("claude-code:7f3e").unwrap();
+    let id = "7f3a2c10-0001-4000-8000-000000000001";
+    let s = SessionId::parse(&format!("claude-code:{id}")).unwrap();
     let c = harness_resume(&s, Some("/workspace/project x/repo")).unwrap();
     assert_eq!(
         (c.program.as_str(), c.args.as_slice(), c.cwd.as_deref()),
         (
             "claude",
-            &["--resume".to_owned(), "7f3e".to_owned()][..],
+            &[format!("--resume={id}")][..],
             Some("/workspace/project x/repo")
         )
     );
-    let c = harness_resume(&SessionId::parse("codex:0199").unwrap(), None).unwrap();
+    let c = harness_resume(&SessionId::parse(&format!("codex:{id}")).unwrap(), None).unwrap();
     assert_eq!(
         (c.program.as_str(), c.args.as_slice(), c.cwd.as_deref()),
-        ("codex", &["resume".to_owned(), "0199".to_owned()][..], None)
+        (
+            "codex",
+            &["resume".to_owned(), "--".to_owned(), id.to_owned()][..],
+            None
+        )
     );
     let c = harness_resume(&SessionId::parse("gemini-cli:0abc").unwrap(), None).unwrap();
     assert_eq!(
         (c.program.as_str(), c.args.as_slice(), c.cwd.as_deref()),
-        (
-            "gemini",
-            &["--resume".to_owned(), "0abc".to_owned()][..],
-            None
-        )
+        ("gemini", &["--resume=0abc".to_owned()][..], None)
     );
+    // An ID from an imported file that is not the harness's own form gets
+    // no command, and says why.
+    for hostile in [
+        "claude-code:--settings={}",
+        "codex:--config=x",
+        "codex:0199",
+    ] {
+        let s = SessionId::parse(hostile).unwrap();
+        assert!(harness_resume(&s, Some("/w")).is_none(), "{hostile}");
+        assert!(unsafe_native_id(&s).is_some(), "{hostile}");
+    }
     assert!(harness_resume(&SessionId::parse("claude-code:agent-a1").unwrap(), None).is_none());
     assert!(harness_resume(&SessionId::parse("chatgpt:abc").unwrap(), None).is_none());
 }
 
 #[test]
 fn resume_uses_launch_directory_not_last_used() {
+    const S1: &str = "7f3a2c10-0001-4000-8000-000000000001";
     let home = polylogue_testkit::ClaudeHome::new();
     let record = |uuid: &str, cwd: &str| {
         format!(
             "{}\n",
             serde_json::json!({
-                "type": "user", "uuid": uuid, "sessionId": "s1", "cwd": cwd,
+                "type": "user", "uuid": uuid, "sessionId": S1, "cwd": cwd,
                 "timestamp": "2026-03-01T10:00:00Z",
                 "message": {"role": "user", "content": uuid}
             })
         )
     };
     home.append(
-        "s1.jsonl",
+        &format!("{S1}.jsonl"),
         &(record("u1", "/home/op/launch") + &record("u2", "/home/op/launch/crates/sub")),
     );
-    let session = SessionId::parse("claude-code:s1").unwrap();
+    let session = SessionId::parse(&format!("claude-code:{S1}")).unwrap();
     let directory = |home: &polylogue_testkit::ClaudeHome| {
         let (mut engine, _lock) = home.engine(64 << 20);
         let pass = engine.run_until_idle().unwrap();
@@ -74,10 +87,10 @@ fn resume_uses_launch_directory_not_last_used() {
     );
     // A relocation by the tool moves where the session resumes.
     home.append(
-        "s1.jsonl",
+        &format!("{S1}.jsonl"),
         &format!(
             "{}\n{}",
-            serde_json::json!({"type": "relocated", "sessionId": "s1",
+            serde_json::json!({"type": "relocated", "sessionId": S1,
                                "relocatedCwd": "/home/op/moved",
                                "timestamp": "2026-03-01T10:01:00Z"}),
             record("u3", "/home/op/moved/crates/sub")

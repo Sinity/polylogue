@@ -33,16 +33,29 @@ pub struct Command {
     pub cwd: Option<String>,
 }
 
-/// The harness's own resume command for a session, when it has one.
+/// The harness's own resume command for a session, when it has one. A
+/// session whose native ID the harness does not issue has none
+/// ([`unsafe_native_id`] says why).
 fn harness_resume(session: &SessionId, cwd: Option<&str>) -> Option<Command> {
     let mut argv = polylogue_model::live::channel::harness(session.origin().as_str())?
-        .resume_command(session.native().as_str(), None)?
+        .resume_command(session.native().as_str(), None)
+        .ok()??
         .into_iter();
     Some(Command {
         program: argv.next()?,
         args: argv.collect(),
         cwd: cwd.map(str::to_owned),
     })
+}
+
+/// Why a session's harness resume is refused: its native ID is not one its
+/// harness issues, so it is never put in a command line.
+pub fn unsafe_native_id(
+    session: &SessionId,
+) -> Option<polylogue_model::live::channel::UnsafeNativeId> {
+    polylogue_model::live::channel::harness(session.origin().as_str())?
+        .check_native_id(session.native().as_str())
+        .err()
 }
 
 /// How to continue a session: its harness resume command if any, and the

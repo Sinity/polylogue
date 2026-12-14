@@ -96,6 +96,10 @@ pub struct Harness {
     /// Whether the session with this native ID can be resumed on its own:
     /// a Claude Code subagent or sidechain cannot, its main session can.
     pub resumes_alone: fn(&str) -> bool,
+    /// Whether a native ID is one this harness issues, so it may stand in
+    /// its command line. The ID comes from imported file content; one it
+    /// rejects is never put in a command.
+    pub native_id: fn(&str) -> bool,
     /// The protocol its hosted sessions run on.
     pub host: Option<HostProtocol>,
     /// Its running sessions have an inbox that takes a message and wakes an
@@ -118,38 +122,92 @@ fn claude_code_main_session(native: &str) -> bool {
     !native.starts_with("agent-") && !native.contains("~side-")
 }
 
+/// A UUID in its canonical hyphenated form, as Claude Code and Codex issue.
+fn uuid(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => *b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+/// A plain token: ASCII letters, digits, `.`, `_` and `-`, starting with a
+/// letter or digit, at most 128 bytes.
+fn token(id: &str) -> bool {
+    id.len() <= 128
+        && id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// A native ID refused for a harness's command line: it is not an ID the
+/// harness issues, and could be read as an option.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{harness} session ID {id:?} is not one {harness} issues; it is not put in a command")]
+pub struct UnsafeNativeId {
+    pub harness: &'static str,
+    pub id: String,
+}
+
 impl Harness {
+    /// Refuses a native ID this harness does not issue. An ID starting with
+    /// `-` is always refused.
+    pub fn check_native_id(&self, id: &str) -> Result<(), UnsafeNativeId> {
+        if !id.starts_with('-') && (self.native_id)(id) {
+            Ok(())
+        } else {
+            Err(UnsafeNativeId {
+                harness: self.name,
+                id: id.to_owned(),
+            })
+        }
+    }
+
     /// The command that resumes the session `native` in the harness's
     /// terminal interface, or headlessly with `text` when it is given. `None`
-    /// when the harness cannot, or the session is not resumed on its own.
-    pub fn resume_command(&self, native: &str, text: Option<&str>) -> Option<Vec<String>> {
+    /// when the harness cannot, or the session is not resumed on its own;
+    /// an error for a native ID the harness does not issue.
+    pub fn resume_command(
+        &self,
+        native: &str,
+        text: Option<&str>,
+    ) -> Result<Option<Vec<String>>, UnsafeNativeId> {
         if !(self.resumes_alone)(native) {
-            return None;
+            return Ok(None);
         }
         let arguments = match text {
-            Some(_) => self.headless_resume?,
-            None => self.resume?,
+            Some(_) => self.headless_resume,
+            None => self.resume,
         };
-        self.command(arguments, Some(native), text)
+        match arguments {
+            Some(arguments) => self.command(arguments, Some(native), text),
+            None => Ok(None),
+        }
     }
 
     /// The command line of `arguments` (this harness's `headless_resume` or
     /// `host_arguments`), with the session ID and the prompt in their
-    /// places. `None` when the arguments name an ID and there is none.
+    /// places: `{id}` stands for the ID wherever it appears in a word,
+    /// `{text}` for a whole word. `None` when the arguments name an ID and
+    /// there is none; an error for an ID the harness does not issue.
     pub fn command(
         &self,
         arguments: &[&str],
         id: Option<&str>,
         text: Option<&str>,
-    ) -> Option<Vec<String>> {
-        std::iter::once(Some(self.program))
+    ) -> Result<Option<Vec<String>>, UnsafeNativeId> {
+        if let Some(id) = id {
+            self.check_native_id(id)?;
+        }
+        Ok(std::iter::once(Some(self.program.to_owned()))
             .chain(arguments.iter().map(|word| match *word {
-                "{id}" => id,
-                "{text}" => text,
-                word => Some(word),
+                "{text}" => text.map(str::to_owned),
+                word if word.contains("{id}") => id.map(|id| word.replace("{id}", id)),
+                word => Some(word.to_owned()),
             }))
-            .map(|word| word.map(str::to_owned))
-            .collect()
+            .collect())
     }
 }
 
@@ -180,9 +238,10 @@ pub const HARNESSES: &[Harness] = &[
         mail_events: &["PostToolUse", "UserPromptSubmit"],
         permission_hook: Some("PermissionRequest"),
         program: "claude",
-        resume: Some(&["--resume", "{id}"]),
-        headless_resume: Some(&["--resume", "{id}", "-p", "--", "{text}"]),
+        resume: Some(&["--resume={id}"]),
+        headless_resume: Some(&["--resume={id}", "-p", "--", "{text}"]),
         resumes_alone: claude_code_main_session,
+        native_id: uuid,
         host: Some(HostProtocol::ClaudeStreamJson),
         // Permission prompts go to the host process.
         host_arguments: Some(&[
@@ -195,8 +254,7 @@ pub const HARNESSES: &[Harness] = &[
             "--include-hook-events",
             "--permission-prompts",
             "host",
-            "--session-id",
-            "{id}",
+            "--session-id={id}",
         ]),
         inbox: true,
     },
@@ -213,9 +271,10 @@ pub const HARNESSES: &[Harness] = &[
         mail_events: &["PostToolUse", "UserPromptSubmit"],
         permission_hook: None,
         program: "codex",
-        resume: Some(&["resume", "{id}"]),
-        headless_resume: Some(&["exec", "resume", "{id}", "--", "{text}"]),
+        resume: Some(&["resume", "--", "{id}"]),
+        headless_resume: Some(&["exec", "resume", "--", "{id}", "{text}"]),
         resumes_alone: every_session,
+        native_id: uuid,
         host: Some(HostProtocol::CodexAppServer),
         host_arguments: None,
         inbox: true,
@@ -236,9 +295,10 @@ pub const HARNESSES: &[Harness] = &[
         mail_events: &["AfterTool", "BeforeAgent"],
         permission_hook: None,
         program: "gemini",
-        resume: Some(&["--resume", "{id}"]),
+        resume: Some(&["--resume={id}"]),
         headless_resume: None,
         resumes_alone: every_session,
+        native_id: token,
         host: Some(HostProtocol::Acp),
         host_arguments: Some(&["--acp"]),
         inbox: false,
@@ -254,6 +314,7 @@ pub const HARNESSES: &[Harness] = &[
         resume: None,
         headless_resume: None,
         resumes_alone: every_session,
+        native_id: token,
         host: Some(HostProtocol::Acp),
         host_arguments: Some(&["acp"]),
         inbox: false,

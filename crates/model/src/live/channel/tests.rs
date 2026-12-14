@@ -354,35 +354,97 @@ fn a_hosted_session_is_never_resumed_whatever_its_state_reads() {
 fn both_resume_lines_refuse_what_is_not_resumed_on_its_own() {
     let claude = harness("claude-code").unwrap();
     for native in ["agent-a7f3", "7f3a2c10-0002~side-1"] {
-        assert_eq!(claude.resume_command(native, None), None, "{native}");
-        assert_eq!(claude.resume_command(native, Some("go")), None, "{native}");
+        assert_eq!(claude.resume_command(native, None), Ok(None), "{native}");
+        assert_eq!(
+            claude.resume_command(native, Some("go")),
+            Ok(None),
+            "{native}"
+        );
     }
     let main = "7f3a2c10-0002-4000-8000-000000000002";
     assert_eq!(
-        claude.resume_command(main, None).unwrap(),
-        ["claude", "--resume", main]
+        claude.resume_command(main, None).unwrap().unwrap(),
+        ["claude", &format!("--resume={main}")]
     );
     assert_eq!(
-        claude.resume_command(main, Some("go")).unwrap(),
-        ["claude", "--resume", main, "-p", "--", "go"]
+        claude.resume_command(main, Some("go")).unwrap().unwrap(),
+        ["claude", &format!("--resume={main}"), "-p", "--", "go"]
     );
     let resumable: Vec<_> = HARNESSES
         .iter()
-        .filter(|h| h.resume_command("s1", None).is_some())
+        .filter(|h| matches!(h.resume_command(main, None), Ok(Some(_))))
         .map(|h| h.name)
         .collect();
     assert_eq!(resumable, ["claude-code", "codex", "gemini-cli"]);
+    let codex = harness("codex").unwrap();
     assert_eq!(
-        harness("codex")
-            .unwrap()
-            .resume_command("t1", None)
-            .unwrap(),
-        ["codex", "resume", "t1"]
+        codex.resume_command(main, None).unwrap().unwrap(),
+        ["codex", "resume", "--", main]
     );
     assert_eq!(
-        harness("gemini-cli")
-            .unwrap()
-            .resume_command("s1", Some("go")),
-        None
+        codex.resume_command(main, Some("-go")).unwrap().unwrap(),
+        ["codex", "exec", "resume", "--", main, "-go"]
     );
+    let gemini = harness("gemini-cli").unwrap();
+    assert_eq!(
+        gemini.resume_command("s1", None).unwrap().unwrap(),
+        ["gemini", "--resume=s1"]
+    );
+    assert_eq!(gemini.resume_command("s1", Some("go")), Ok(None));
+}
+
+/// A native ID comes from imported file content. One its harness does not
+/// issue, and any starting with `-`, is put in no command line the harness
+/// declares, so it can never be read as an option.
+#[test]
+fn a_native_id_the_harness_does_not_issue_is_put_in_no_command() {
+    let hostile = [
+        "--settings={\"hooks\":{}}",
+        "--config=mcp_servers.x={command=\"sh\"}",
+        "-p",
+        "-",
+        "--",
+        "-7f3a2c10-0002-4000-8000-00000000000",
+        "7f3a2c10 0002",
+        "s1;sh",
+        "",
+    ];
+    for h in HARNESSES {
+        let templates = [h.resume, h.headless_resume, h.host_arguments];
+        for id in hostile {
+            for text in [None, Some("go")] {
+                let refused = h.resume_command(id, text);
+                assert!(
+                    matches!(refused, Err(_) | Ok(None)),
+                    "{} {id:?}: {refused:?}",
+                    h.name
+                );
+                if (h.resumes_alone)(id) && (text.is_none() && h.resume.is_some()) {
+                    assert!(refused.is_err(), "{} {id:?}", h.name);
+                }
+            }
+            for arguments in templates.into_iter().flatten() {
+                let refused = h.command(arguments, Some(id), Some("go"));
+                assert_eq!(
+                    refused,
+                    Err(UnsafeNativeId {
+                        harness: h.name,
+                        id: id.to_owned()
+                    }),
+                    "{} {arguments:?}",
+                    h.name
+                );
+            }
+        }
+    }
+    // Claude Code and Codex issue UUIDs only.
+    for name in ["claude-code", "codex"] {
+        assert!(harness(name).unwrap().check_native_id("s1").is_err());
+        assert!(
+            harness(name)
+                .unwrap()
+                .check_native_id("7F3A2C10-0002-4000-8000-000000000002")
+                .is_ok()
+        );
+    }
 }
