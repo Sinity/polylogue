@@ -840,6 +840,9 @@ fn run_plan(plan: &crate::resume::Plan, output: crate::config::OutputConfig, rep
         failure_status(output, polylogue_model::Code::Refused, &message)
     };
     let Some(resume) = &plan.harness_command else {
+        if let Some(unsafe_id) = crate::resume::unsafe_native_id(&plan.session) {
+            return refused(&unsafe_id.to_string());
+        }
         return refused("this session has no harness resume");
     };
     // The harness reopens the session from its resume directory; the CLI's

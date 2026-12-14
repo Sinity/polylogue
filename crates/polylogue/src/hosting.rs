@@ -196,10 +196,18 @@ pub(crate) fn remove(dir: &Path, key: &str) {
 
 /// The command line `polylogue internal host` runs for a harness, from its
 /// declaration; `None` for a harness without one, or without the session ID
-/// its arguments name.
-pub fn agent_command(harness: &str, session_id: Option<&str>) -> Option<Vec<String>> {
-    let harness = polylogue_model::live::channel::harness(harness)?;
-    harness.command(harness.host_arguments?, session_id, None)
+/// its arguments name; an error for a session ID the harness does not issue.
+pub fn agent_command(
+    harness: &str,
+    session_id: Option<&str>,
+) -> Result<Option<Vec<String>>, polylogue_model::live::channel::UnsafeNativeId> {
+    match polylogue_model::live::channel::harness(harness) {
+        Some(harness) => match harness.host_arguments {
+            Some(arguments) => harness.command(arguments, session_id, None),
+            None => Ok(None),
+        },
+        None => Ok(None),
+    }
 }
 
 /// What `polylogue internal host` is asked to run.
@@ -443,8 +451,11 @@ pub(crate) fn spawn_host(
         .arg(harness)
         .arg("--socket")
         .arg(socket)
-        .arg("--cwd")
-        .arg(cwd)
+        .arg({
+            let mut flag = std::ffi::OsString::from("--cwd=");
+            flag.push(cwd);
+            flag
+        })
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::inherit());

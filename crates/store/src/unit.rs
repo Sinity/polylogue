@@ -1,7 +1,17 @@
 //! One group of writes on a connection that takes effect together or not
 //! at all. On a connection with no transaction open it is a transaction of
-//! its own. The first parse can roll back a newly opened index batch in
-//! full. Subsequent units use savepoints to preserve their predecessors.
+//! its own. Inside an open transaction (an index batch) it joins that
+//! transaction: a unit that fails before changing a row leaves the batch as
+//! it was, and one that fails after rolls the whole transaction back, which
+//! its writer handles as a lost batch.
+//!
+//! A unit inside a batch takes no savepoint. While a savepoint is open,
+//! SQLite copies every existing page a statement changes into the
+//! statement journal, once for the savepoint and again for each statement
+//! inside it. Units of a large batch wrote that journal past its in-memory
+//! limit (`SQLITE_STMTJRNL_SPILL` in `.cargo/config.toml`) to a temporary
+//! file: hundreds of megabytes per batch, several times the index's own
+//! growth during a rebuild.
 use crate::Result;
 use rusqlite::Connection;
 
@@ -16,9 +26,22 @@ fn begin_on_main(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+std::thread_local! {
+    /// A joined unit on this thread rolled back the transaction it joined.
+    static ROLLED_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a joined unit rolled back its batch since this was last asked,
+/// as opposed to SQLite ending the transaction itself.
+pub(crate) fn take_rolled_back() -> bool {
+    ROLLED_BACK.replace(false)
+}
+
 pub(crate) struct Unit<'c> {
     conn: &'c Connection,
-    nested: bool,
+    /// Inside an open transaction: the connection's row changes when the
+    /// unit began.
+    joined: Option<u64>,
     open: bool,
 }
 
@@ -31,31 +54,26 @@ impl<'c> Unit<'c> {
     /// write locks from their threads and fixes the state of the attached
     /// archive files the transaction sees.
     pub(crate) fn begin(conn: &'c Connection) -> Result<Self> {
-        let nested = !conn.is_autocommit();
-        if nested {
-            conn.prepare_cached("SAVEPOINT unit")?.execute([])?;
-        } else {
+        let joined = (!conn.is_autocommit()).then(|| conn.total_changes());
+        if joined.is_none() {
             begin_on_main(conn)?;
         }
         Ok(Self {
             conn,
-            nested,
+            joined,
             open: true,
         })
     }
 
     /// Hand the first unit's transaction to the batch writer. Later units
-    /// release their savepoint into that same transaction.
+    /// already belong to that same transaction.
     pub(crate) fn release_into_batch(mut self) -> Result<()> {
-        if self.nested {
-            self.conn.prepare_cached("RELEASE unit")?.execute([])?;
-        }
         self.open = false;
         Ok(())
     }
 
     pub(crate) fn commit(mut self) -> Result<()> {
-        if self.nested {
+        if self.joined.is_some() {
             return self.release_into_batch();
         }
         self.conn.execute_batch("COMMIT")?;
@@ -71,15 +89,17 @@ impl Drop for Unit<'_> {
         if !self.open || self.conn.is_autocommit() {
             return;
         }
-        // If the savepoint cannot be restored, the outer transaction
-        // cannot safely publish any of its units.
-        if !self.nested
-            || self
-                .conn
-                .execute_batch("ROLLBACK TO unit; RELEASE unit")
-                .is_err()
-        {
-            let _ = self.conn.execute_batch("ROLLBACK");
+        // A joined unit that changed nothing leaves its batch whole; one
+        // that changed rows cannot be separated from its batch.
+        match self.joined {
+            None => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+            }
+            Some(before) if self.conn.total_changes() != before => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                ROLLED_BACK.set(true);
+            }
+            Some(_) => {}
         }
     }
 }
@@ -91,3 +111,6 @@ impl std::ops::Deref for Unit<'_> {
         self.conn
     }
 }
+
+#[cfg(test)]
+mod tests;

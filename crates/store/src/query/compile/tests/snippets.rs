@@ -112,15 +112,17 @@ fn highlight_offsets_are_characters() {
 fn word_search_isolates_why_ctes_and_hydrates_without_search_ctes() {
     let fixture = fixture();
     let program = compile("alpha", &opts(&[])).unwrap();
-    let crate::query::compile::Statements::Keyed(keyed) = &program.statements else {
-        panic!("expected keyed statements for word search");
-    };
+    let keyed = &program.statements;
+    assert!(
+        keyed.hydration.is_some(),
+        "expected keyed statements for word search"
+    );
     let search = keyed.search.as_ref().expect("expected text search plans");
     assert_eq!(
-        keyed.keys.matches("_sessions AS MATERIALIZED").count(),
+        keyed.selected.matches("_sessions AS MATERIALIZED").count(),
         1,
         "keys SQL leaked why-clause CTE: {}",
-        keyed.keys
+        keyed.selected
     );
     assert_eq!(
         search.by_index.matches("_sessions AS MATERIALIZED").count(),
@@ -129,9 +131,9 @@ fn word_search_isolates_why_ctes_and_hydrates_without_search_ctes() {
         search.by_index
     );
     assert!(
-        !keyed.rows.starts_with("WITH "),
+        !keyed.hydration.as_deref().unwrap().starts_with("WITH "),
         "hydration SQL must not materialize search CTEs: {}",
-        keyed.rows
+        keyed.hydration.as_deref().unwrap()
     );
     assert_eq!(program.why.len(), 1);
     let pool = fixture.reads().unwrap();
@@ -175,18 +177,20 @@ fn word_search_isolates_why_ctes_and_hydrates_without_search_ctes() {
 fn session_since_uses_last_active_index_with_period_bound() {
     let fixture = fixture();
     let program = compile("since:1970-01-01T00:00:01Z", &opts(&[])).unwrap();
-    let crate::query::compile::Statements::Keyed(keyed) = &program.statements else {
-        panic!("expected keyed statements for session listing");
-    };
+    let keyed = &program.statements;
     assert!(
-        keyed.keys.contains("session_last_active_period"),
-        "session since: must bound last_active_at with session_last_active_period: {}",
-        keyed.keys
+        keyed.hydration.is_some(),
+        "expected keyed statements for session listing"
     );
     assert!(
-        keyed.keys.contains("s.last_active_at >="),
+        keyed.selected.contains("session_last_active_period"),
+        "session since: must bound last_active_at with session_last_active_period: {}",
+        keyed.selected
+    );
+    assert!(
+        keyed.selected.contains("s.last_active_at >="),
         "session since: must emit indexable s.last_active_at lower bound: {}",
-        keyed.keys
+        keyed.selected
     );
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();

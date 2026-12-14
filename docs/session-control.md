@@ -93,7 +93,7 @@ $ polylogue @3 answer 'use the staging bucket'
 
 ## Resume
 
-`resume` reopens a session in its own harness, in the directory where it ran, using the harness's resume command from its origin declaration (`claude --resume ID`, `codex resume ID`, `gemini --resume ID`).
+`resume` reopens a session in its own harness, in the directory where it ran, using the harness's resume command from its origin declaration (`claude --resume=ID`, `codex resume -- ID`, `gemini --resume=ID`). The ID comes from imported files, so it is put in the command only when it has the harness's own form (a UUID for Claude Code, Codex and Gemini, never `latest` or an index; never starting with `-`); any other is refused.
 
 ```console
 $ polylogue resume

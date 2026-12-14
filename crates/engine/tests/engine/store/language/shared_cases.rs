@@ -244,20 +244,31 @@ struct Metadata {
 struct Loaded {
     reads: polylogue_store::ReadPool,
     _fixture: WriterArchive,
-    dataset: Dataset,
+    /// The installed rows in identity order ([`rows_of`]).
+    rows: Dataset,
     metadata: BTreeMap<(String, String), Metadata>,
     parents: BTreeSet<String>,
 }
-/// The installations made so far, newest last. Cases share fixtures and
-/// each case runs every rotation and reversal of its fixture, so a case
-/// after the first finds its installations here.
+/// The installations made so far, newest last. Cases share fixtures, and
+/// each case runs every rotation and reversal of its fixture: those hold
+/// the same rows, so they read one installation, made in the order of the
+/// first enumeration seen. That the index does not depend on the order
+/// its inputs arrive in is the archive's own guarantee, tested there.
 #[derive(Default)]
 struct Execution {
     loaded: Vec<Loaded>,
 }
-/// Installations kept at once: the rotations and reversals of a case's
-/// fixture fit, so later cases over the same fixture install nothing.
+/// Installations kept at once: later cases over a recent fixture install
+/// nothing.
 const KEPT_INSTALLATIONS: usize = 16;
+/// A dataset's rows whatever their enumeration order.
+fn rows_of(dataset: &Dataset) -> Dataset {
+    let mut rows = dataset.clone();
+    for unit in rows.values_mut() {
+        unit.sort_by(|a, b| a.id.cmp(&b.id));
+    }
+    rows
+}
 fn tokens(value: Option<&Scalar>) -> Result<Option<u64>, Error> {
     match value {
         None | Some(Scalar::Unknown) => Ok(None),
@@ -525,7 +536,7 @@ impl Execution {
         self.loaded.push(Loaded {
             reads: fixture.reads().map_err(error)?,
             _fixture: fixture,
-            dataset: dataset.clone(),
+            rows: rows_of(dataset),
             metadata,
             parents: sessions,
         });
@@ -603,14 +614,11 @@ impl compiler_cases::Executor<Plan> for Execution {
         fixture: &Dataset,
         request: &PageRequest,
     ) -> Result<compiler_cases::Page, Error> {
-        // Each enumeration is installed once through the fixture store.
-        // Every page size and every later case over the same rows reads
-        // that same immutable installation.
-        let index = match self
-            .loaded
-            .iter()
-            .position(|loaded| loaded.dataset == *fixture)
-        {
+        // Each set of rows is installed once through the fixture store.
+        // Every enumeration, page size and later case over the same rows
+        // reads that same immutable installation.
+        let rows = rows_of(fixture);
+        let index = match self.loaded.iter().position(|loaded| loaded.rows == rows) {
             Some(index) => index,
             None => {
                 self.load(fixture)?;
@@ -929,8 +937,7 @@ fn generated_query(seed: &mut u64) -> Query {
 /// rows independently known to overlap: an empty window holds nothing, even
 /// a session that spans it. A nearest rank is the reference's exact integer
 /// rank: p28 of 25 rows is rank 7, where the float product 0.28 * 25 rounds
-/// up to 8. Every page size and rotation installs the fixture again, so it
-/// stays as small as that case allows.
+/// up to 8.
 #[test]
 fn spanning_times_and_larger_aggregates_equal_reference() {
     use query_language::conformance::ReferenceEvaluator;

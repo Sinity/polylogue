@@ -109,19 +109,74 @@ fn resume_over_several_is_ambiguous_with_candidates() {
 #[test]
 fn resume_dry_run_without_a_directory_is_refused() {
     let d = test_daemon::start("resume this work");
-    let answer = crate::test_answers::ok(
+    let id = "7f3a2c10-0001-4000-8000-000000000001";
+    std::fs::write(
+        d.home.join(format!(".claude/projects/-p/{id}.jsonl")),
+        format!(
+            "{}\n",
+            json!({
+                "type": "user", "uuid": "u9", "sessionId": id,
+                "timestamp": "2026-03-01T10:00:00Z",
+                "message": {"role": "user", "content": "no directory"}
+            })
+        ),
+    )
+    .unwrap();
+    d.wait_for(|status| status["store"]["messages"] == 2);
+    let refusal = |selection: &str| {
+        crate::test_answers::ok(
+            Call::new(
+                "rows",
+                json!({
+                    "selection": selection, "dry_run": true,
+                    "steps": [{"verb": "resume"}],
+                }),
+            )
+            .answer(&d.daemon),
+        )["reply"]["steps"][0]["outcome"]["refusal"]["message"]
+            .clone()
+    };
+    assert_eq!(
+        refusal(&format!("session:claude-code:{id}")),
+        format!(
+            "directory_unknown: the session recorded no directory to resume in; continue with context instead: polylogue session:claude-code:{id} brief"
+        )
+    );
+    // A session with no resume command of its own gets the typed refusal,
+    // not an unsafe-ID one.
+    std::fs::write(
+        d.home.join(".claude/projects/-p/agent-a1.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "type": "user", "uuid": "u10", "sessionId": "agent-a1",
+                "timestamp": "2026-03-01T10:00:00Z",
+                "message": {"role": "user", "content": "a subagent"}
+            })
+        ),
+    )
+    .unwrap();
+    d.wait_for(|status| status["store"]["messages"] == 3);
+    let answer = crate::test_answers::line(
         Call::new(
             "rows",
             json!({
-                "selection": "session:claude-code:s1", "dry_run": true,
+                "selection": "session:claude-code:agent-a1", "dry_run": true,
                 "steps": [{"verb": "resume"}],
             }),
         )
         .answer(&d.daemon),
     );
+    let outcome = &answer["reply"]["steps"][0]["outcome"];
     assert_eq!(
-        answer["reply"]["steps"][0]["outcome"]["refusal"]["message"],
-        "directory_unknown: the session recorded no directory to resume in; continue with context instead: polylogue session:claude-code:s1 brief"
+        outcome["refusal"]["reason"]["name"], "no_harness_resume",
+        "{answer}"
+    );
+    // The synthetic `s1` is not an ID Claude Code issues, so it is never
+    // put in a resume command.
+    assert_eq!(
+        refusal("session:claude-code:s1"),
+        "claude-code session ID \"s1\" is not one claude-code issues; it is not put in a command"
     );
 }
 
@@ -146,6 +201,9 @@ fn resume_options_for_a_hand_off_need_in() {
     }
 }
 
+/// An ended session, with an ID as Claude Code issues them.
+const S2: &str = "7f3a2c10-0002-4000-8000-000000000002";
+
 /// A session with live events showing a tool call in progress is running:
 /// `resume` refuses it with the lines that reach it, while an ended one gets
 /// its resume command.
@@ -155,8 +213,8 @@ fn resume_refuses_a_running_session() {
         "running session",
         &|home| {
             std::fs::write(
-                home.join(".claude/projects/-p/s2.jsonl"),
-                polylogue_testkit::claude_user("u2", "s2", "ended session"),
+                home.join(format!(".claude/projects/-p/{S2}.jsonl")),
+                polylogue_testkit::claude_user("u2", S2, "ended session"),
             )
             .unwrap();
             let spool = test_daemon::engine_config(home.to_owned())
@@ -165,7 +223,7 @@ fn resume_refuses_a_running_session() {
             let now = jiff::Timestamp::now().as_nanosecond().to_string();
             let events = [
                 json!({"at_ns": now, "event": "PreToolUse", "provider": "claude-code", "session_id": "s1", "payload": {"tool_name": "Read", "tool_input": {"file_path": "/home/op/project/lib.rs"}}}),
-                json!({"at_ns": now, "event": "SessionEnd", "provider": "claude-code", "session_id": "s2", "payload": {}}),
+                json!({"at_ns": now, "event": "SessionEnd", "provider": "claude-code", "session_id": S2, "payload": {}}),
             ];
             std::fs::write(
                 spool.join("session-events.ndjson"),
@@ -206,7 +264,7 @@ fn resume_refuses_a_running_session() {
         Call::new(
             "rows",
             json!({
-                "selection": "session:claude-code:s2", "dry_run": true,
+                "selection": format!("session:claude-code:{S2}"), "dry_run": true,
                 "steps": [{"verb": "resume"}],
             }),
         )
@@ -217,6 +275,8 @@ fn resume_refuses_a_running_session() {
     // (docs/session-control.md, the resume directory).
     assert_eq!(
         ended["reply"]["steps"][0]["outcome"]["refusal"]["message"],
-        "directory_unknown: the session recorded no directory to resume in; continue with context instead: polylogue session:claude-code:s2 brief"
+        format!(
+            "directory_unknown: the session recorded no directory to resume in; continue with context instead: polylogue session:claude-code:{S2} brief"
+        )
     );
 }

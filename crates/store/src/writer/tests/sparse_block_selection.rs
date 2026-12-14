@@ -578,8 +578,11 @@ fn a_new_record_pointer_replaces_an_equal_length_piece_of_the_same_version() {
     assert_eq!(crate::content::stored_at(marker), Some((0, 100, "/b")));
 }
 
+/// The refused unit had written its statements, so its batch rolls back
+/// with it; the unit before it is read again, as catch-up reads a chain
+/// whose rows did not commit.
 #[test]
-fn a_conflicting_partial_view_is_refused_inside_its_own_unit() {
+fn a_conflicting_partial_view_is_refused_with_its_batch() {
     let w = test_archive();
     let message = original();
     let part = |input, ordinals: &[u64], conflict| {
@@ -593,6 +596,7 @@ fn a_conflicting_partial_view_is_refused_inside_its_own_unit() {
             .unwrap()
     };
     let first = part("a", &[0], false);
+    let first_again = part("a", &[0], false);
     let conflict = part("b", &[0], true);
     let last = part("c", &[1, 2, 3], false);
     w.writer.flush_rows().unwrap();
@@ -604,6 +608,17 @@ fn a_conflicting_partial_view_is_refused_inside_its_own_unit() {
             .contains("partial message observations conflict"),
         "{refusal}"
     );
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let pool = ReadPool::open(&w.archive).unwrap();
+    assert_eq!(
+        pool.reader()
+            .unwrap()
+            .message_with_block_selection(&message.id)
+            .unwrap(),
+        None
+    );
+    drop(pool);
+    commit_unit(&w.writer, first_again).unwrap();
     commit_unit(&w.writer, last).unwrap();
     w.writer.flush_rows().unwrap();
     assert_eq!(current(&w, &message.id), selected(&message, &[0, 1, 2, 3]));
@@ -649,6 +664,7 @@ fn a_completed_sparse_union_does_not_admit_a_later_conflicting_view() {
         .unwrap();
     w.writer.flush_rows().unwrap();
     commit_unit(&w.writer, rest).unwrap();
+    w.writer.flush_rows().unwrap();
     let refusal = commit_unit(&w.writer, conflicting).unwrap_err();
     assert!(
         refusal
@@ -741,6 +757,7 @@ fn a_retired_complete_witness_does_not_certify_reused_bytes() {
     for part in [other_copy, withdrawn, sparse] {
         commit_unit(&w.writer, part).unwrap();
     }
+    w.writer.flush_rows().unwrap();
     let refusal = commit_unit(&w.writer, complete_again).unwrap_err();
     assert!(
         refusal

@@ -58,12 +58,6 @@ impl ClaudeHome {
         )
     }
 
-    /// [`Self::engine`]: opening an archive installs an empty index when it
-    /// has none, so imports parse into it at once.
-    pub fn installed_engine(&self, chunk: u64) -> (Engine, ArchiveLock) {
-        self.engine(chunk)
-    }
-
     /// A session file in the project directory.
     pub fn file(&self, name: &str) -> PathBuf {
         self.home.join(".claude/projects/-proj").join(name)

@@ -520,6 +520,13 @@ fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
                 count_words(log.truncations_refused)
             ));
         }
+        if log.units_refused > 0 || log.batches_lost > 0 {
+            lines.push(format!(
+                "index writer: {} units refused, {} batches rolled back with a refused unit and read again",
+                count_words(log.units_refused),
+                count_words(log.batches_lost)
+            ));
+        }
         if log.held_seconds > 0.0 {
             lines.push(format!(
                 "index log: writing held {:.0} s until the log was truncated",

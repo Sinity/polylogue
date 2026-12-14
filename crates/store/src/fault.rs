@@ -60,6 +60,8 @@ pub const DECLARED_POINTS: &[&str] = &[
     "write.wait_snapshot_lock",
     "write.coverage",
     "write.index_commit",
+    "write.enqueued",
+    "write.unit_rows",
     "write.input",
     "write.archive_sync",
     "write.batch_commit",
@@ -72,6 +74,9 @@ pub const DECLARED_POINTS: &[&str] = &[
 pub enum Action {
     /// Return an error, as a failing disk or database would.
     Fail,
+    /// Refuse the step's rows, as a race with the stored state or rows
+    /// that conflict would.
+    Refuse,
     /// Panic, as a bug would, or as the process dying at that step would
     /// look to the transaction it leaves open.
     Panic,
@@ -261,6 +266,11 @@ pub fn check(point: &str, subject: &str) -> crate::Result<()> {
                 return Err(crate::StoreError::Io(std::io::Error::other(format!(
                     "injected fault at {point} ({subject})"
                 ))));
+            }
+            Some(Action::Refuse) => {
+                return Err(crate::StoreError::Invalid(format!(
+                    "injected refusal at {point} ({subject})"
+                )));
             }
             Some(Action::Panic) => panic!("injected panic at {point} ({subject})"),
             Some(Action::StopProcess) => {

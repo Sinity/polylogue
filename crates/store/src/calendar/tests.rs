@@ -231,3 +231,88 @@ fn month_labels_follow_the_logical_day_across_a_clock_change() {
         "2026-11"
     );
 }
+
+/// Hourly instants through March 2026 in Los Angeles with a day starting at
+/// 06:00:01: the 23-hour day of the spring change (02:00 on 2026-03-08, inside logical day 03-07) and the day
+/// start away from midnight give known counts, and the remembered day agrees
+/// with the uncached walk in time order, in reverse, and when another
+/// setting interleaves.
+#[test]
+fn remembered_day_matches_the_walk_across_dst_and_a_late_day_start() {
+    let los_angeles = day("America/Los_Angeles", "06:00:01");
+    let warsaw = day("Europe/Warsaw", "04:00:00");
+    let first = "2026-03-01T00:00:00Z".parse::<Timestamp>().unwrap();
+    let hours = (0..31 * 24)
+        .map(|h| first.as_millisecond() + h * 3_600_000)
+        .collect::<Vec<_>>();
+    let mut counts = std::collections::BTreeMap::<Date, usize>::new();
+    for &ms in &hours {
+        let found = date(&los_angeles, ms).unwrap();
+        assert_eq!(
+            found,
+            los_angeles
+                .logical_day(Timestamp::from_millisecond(ms).unwrap())
+                .unwrap()
+        );
+        *counts.entry(found).or_default() += 1;
+        assert_eq!(
+            date(&warsaw, ms).unwrap(),
+            warsaw
+                .logical_day(Timestamp::from_millisecond(ms).unwrap())
+                .unwrap()
+        );
+    }
+    for &ms in hours.iter().rev() {
+        assert_eq!(
+            date(&los_angeles, ms).unwrap(),
+            los_angeles
+                .logical_day(Timestamp::from_millisecond(ms).unwrap())
+                .unwrap()
+        );
+    }
+    let on = |text: &str| counts[&text.parse::<Date>().unwrap()];
+    // 2026-03-01T00Z is 2026-02-28 16:00 PST, before 06:00:01 on 03-01, so
+    // the first 14 hours (through 13:00Z) belong to February 28.
+    assert_eq!(on("2026-02-28"), 15);
+    assert_eq!(on("2026-03-01"), 24);
+    // The logical day holding the spring change (02:00 on 03-08) is 03-07:
+    // 14:00:01Z on 03-07 to 13:00:01Z on 03-08.
+    assert_eq!(on("2026-03-07"), 23);
+    assert_eq!(on("2026-03-08"), 24);
+    assert_eq!(counts.values().sum::<usize>(), 31 * 24);
+    // The month ends at 2026-03-31T23:00Z, 16:00 PDT on 03-31.
+    assert_eq!(on("2026-03-31"), 10);
+}
+
+/// Times the remembered day against the uncached walk over a month of
+/// minute-spaced instants. Run with `--ignored --nocapture`.
+#[test]
+#[ignore = "measurement"]
+fn remembered_day_cost() {
+    let setting = day("America/Los_Angeles", "06:00:01");
+    let first = "2026-03-01T00:00:00Z".parse::<Timestamp>().unwrap();
+    let instants = (0..31 * 24 * 60 * 3)
+        .map(|n| first.as_millisecond() + n * 20_000)
+        .collect::<Vec<_>>();
+    let started = std::time::Instant::now();
+    let walked = instants
+        .iter()
+        .map(|&ms| {
+            setting
+                .logical_day(Timestamp::from_millisecond(ms).unwrap())
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let walk = started.elapsed();
+    let started = std::time::Instant::now();
+    let remembered = instants
+        .iter()
+        .map(|&ms| date(&setting, ms).unwrap())
+        .collect::<Vec<_>>();
+    let cached = started.elapsed();
+    assert_eq!(walked, remembered);
+    eprintln!(
+        "{} instants: logical_day {walk:?}, date {cached:?}",
+        instants.len()
+    );
+}

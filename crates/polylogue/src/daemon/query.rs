@@ -331,21 +331,14 @@ fn saved_rows<'a>(
 fn capture_matches(
     reader: &Reader<'_>,
     near: Option<&NearFn<'_>>,
-    plan: &polylogue_query::plan::Plan,
-    opts: &Options,
+    prepared: &polylogue_store::selection::PreparedSelection<'_>,
 ) -> Result<Option<LineMatches>, Failure> {
-    let Some(bound) = plan.match_rows(opts)? else {
-        return Ok(None);
-    };
-    let mut opts = opts.clone();
-    opts.saved_results = plan.bindings().saved_results.clone();
-    let program = polylogue_store::query::lower_bound(plan, Some(&bound), &opts)?;
     let mut rows = Vec::new();
-    reader.visit_query_values(&program, near, |value| {
+    let program = reader.visit_selection_matches(prepared, near, |value| {
         rows.push(serde_json::from_value(value).map_err(Failure::internal)?);
         Ok::<_, Failure>(std::ops::ControlFlow::Continue(()))
     })?;
-    Ok(Some(LineMatches {
+    Ok(program.map(|program| LineMatches {
         rows,
         schema: Some(program.output_schema().clone()),
         columns: json!(program.columns),
@@ -589,7 +582,6 @@ pub(super) fn accept_selection(
         };
         let near = ask.near.map(|_| &ready as &NearFn<'_>);
         let program = prepared.program();
-        let plan = prepared.plan();
         if picking && (!current || !program.incomplete.is_empty()) {
             return Err(Failure::not_yet_available(
                 "the picker needs a complete population",
@@ -690,7 +682,7 @@ pub(super) fn accept_selection(
         let retained = if capture || (!picking && references.as_ref().is_some_and(Vec::is_empty)) {
             let current_fields = current_fields.cloned();
             let matches = if capture && !measure {
-                capture_matches(reader, near, plan, &options)?
+                capture_matches(reader, near, &prepared)?
             } else {
                 None
             };

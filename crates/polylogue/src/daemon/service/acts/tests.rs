@@ -808,7 +808,21 @@ fn resume_with_missing_directory_is_refused_by_name() {
         ),
     )
     .unwrap();
-    d.wait_for(|status| status["store"]["messages"] == 2);
+    // An imported file names a session ID that would be read as an option.
+    let hostile = "--settings={\"hooks\":{}}";
+    std::fs::write(
+        d.home.join(".claude/projects/-p/hostile.jsonl"),
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "user", "uuid": "u10", "sessionId": hostile,
+                "timestamp": "2026-03-01T10:00:00Z", "cwd": d.home,
+                "message": {"role": "user", "content": "plan the otter release"}
+            })
+        ),
+    )
+    .unwrap();
+    d.wait_for(|status| status["store"]["messages"] == 3);
     let reason = |session: &str, request: &str| {
         let send = || {
             crate::test_answers::ok(
@@ -866,6 +880,14 @@ fn resume_with_missing_directory_is_refused_by_name() {
     assert_eq!(
         reason("claude-code:s9", "resume-missing"),
         json!({"kind": "directory_missing", "path": "/home/op/gone"})
+    );
+    let refused = reason(&format!("claude-code:{hostile}"), "resume-hostile");
+    assert_eq!(refused["kind"], "failed", "{refused}");
+    assert!(
+        refused["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("is not one claude-code issues")),
+        "{refused}"
     );
 }
 

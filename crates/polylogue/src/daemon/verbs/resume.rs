@@ -58,9 +58,12 @@ impl Verb for Resume {
                 match found {
                     resume::Answer::Plan(plan) => {
                         let command = plan.harness_command.ok_or_else(|| {
-                            Failure::refusal(Reason::NoHarnessResume {
-                                session: plan.session.to_string(),
-                            })
+                            match crate::resume::unsafe_native_id(&plan.session) {
+                                Some(unsafe_id) => Failure::refused(unsafe_id.to_string()),
+                                None => Failure::refusal(Reason::NoHarnessResume {
+                                    session: plan.session.to_string(),
+                                }),
+                            }
                         })?;
                         if command.cwd.is_none() {
                             return Err(Reason::ResumeDirectoryUnknown {

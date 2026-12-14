@@ -276,7 +276,9 @@ impl Callback {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
-        // The first result wins; later requests find the one slot full.
+        // The first result of this authorization wins; later requests find
+        // the one slot full. A request without its state is ignored, so
+        // another page reaching the port cannot take the slot.
         let (send, reply) = mpsc::sync_channel(1);
         let report_failure = send.clone();
         let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -291,7 +293,9 @@ impl Callback {
                         let state = state.clone();
                         let send = send.clone();
                         async move {
-                            let result = callback_code(query.as_deref().unwrap_or(""), &state);
+                            let Some(result) = callback_code(query.as_deref().unwrap_or(""), &state) else {
+                                return (axum::http::StatusCode::BAD_REQUEST, "This is not the Drive authorization in progress.");
+                            };
                             let good = result.is_ok();
                             let _ = send.try_send(result);
                             (if good { axum::http::StatusCode::OK } else { axum::http::StatusCode::BAD_REQUEST },
@@ -364,8 +368,10 @@ fn provider_reason(body: &serde_json::Value) -> String {
         (None, None) => String::new(),
     }
 }
-fn callback_code(query: &str, state: &str) -> io::Result<String> {
-    let url = Url::parse(&format!("http://127.0.0.1/?{query}")).map_err(io::Error::other)?;
+/// The authorization code a callback carries; `None` for a request without
+/// this authorization's state, which is not its answer.
+fn callback_code(query: &str, state: &str) -> Option<io::Result<String>> {
+    let url = Url::parse(&format!("http://127.0.0.1/?{query}")).ok()?;
     let pairs: Vec<_> = url.query_pairs().collect();
     let field = |key| {
         let values: Vec<_> = pairs
@@ -380,30 +386,30 @@ fn callback_code(query: &str, state: &str) -> io::Result<String> {
         }
     };
     if field("state") != Some(state) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Drive authorization state did not match",
-        ));
+        return None;
     }
-    if let Some((_, reason)) = pairs.iter().find(|(name, _)| name == "error") {
-        let reason: String = reason
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("Drive authorization failed: {reason}"),
-        ));
-    }
-    field("code")
-        .filter(|code| !code.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Drive authorization returned no single code",
-            )
-        })
+    Some(
+        if let Some((_, reason)) = pairs.iter().find(|(name, _)| name == "error") {
+            let reason: String = reason
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("Drive authorization failed: {reason}"),
+            ))
+        } else {
+            field("code")
+                .filter(|code| !code.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Drive authorization returned no single code",
+                    )
+                })
+        },
+    )
 }
 
 #[cfg(test)]

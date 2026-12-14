@@ -53,8 +53,7 @@ use polylogue_query::filter::{bind_unit, value_text};
 use ranking::{LoweringContext, Ranking, RowPurpose};
 use relations::{Relation, RelationColumn, RowSql};
 pub use statements::{
-    DerivedRows, KeyedRows, PageColumns, RecentSearch, ScopedSearch, SimilarSearch, Statements,
-    TextSearch, page_of,
+    PageColumns, RecentSearch, ScopedSearch, SimilarSearch, Statements, TextSearch, page_of,
 };
 
 /// Reciprocal rank fusion gives a row `1 / (FUSION_K + place)` in each ranked
@@ -201,22 +200,17 @@ impl Program {
     /// Whether changes to the full-text files can change this population.
     pub fn uses_search_postings(&self) -> bool {
         let reads = crate::search::publication::reads_postings;
-        match &self.statements {
-            Statements::Keyed(rows) => reads(&rows.keys) || reads(&rows.count),
-            Statements::Derived(rows) => reads(&rows.rows),
-        }
+        reads(&self.statements.selected) || self.statements.count.as_deref().is_some_and(reads)
     }
 
     /// Whether a cursor must keep the original full-text publication.
     pub fn cursor_depends_on_search_rank(&self) -> bool {
         self.order_uses_rank
-            || match &self.statements {
-                Statements::Keyed(_) => false,
-                // A relation can consume rank through an earlier cut, a
-                // renamed column, a predicate or a nested operand. The final
-                // output order alone cannot establish independence.
-                Statements::Derived(rows) => crate::search::publication::ranks_postings(&rows.rows),
-            }
+            // A relation can consume rank through an earlier cut, a renamed
+            // column, a predicate or a nested operand. The final output order
+            // alone cannot establish independence.
+            || (self.statements.hydration.is_none()
+                && crate::search::publication::ranks_postings(&self.statements.selected))
     }
 }
 
@@ -643,14 +637,21 @@ impl<'a> Compiler<'a> {
             .map(|column| (column.name.clone(), column.slot.clone()))
             .collect();
         let statements = match relation.rows {
-            RowSql::Keyed(rows) => Statements::Keyed(*rows),
-            RowSql::Derived(rows) => Statements::Derived(DerivedRows {
-                rows,
-                count: relation.count,
-                members: relation.members,
-            }),
+            RowSql::Keyed(rows) => *rows,
+            RowSql::Derived(rows) => Statements::derived(rows, relation.count, relation.members),
             RowSql::Step(_) => unreachable!("the final relation has a statement"),
         };
+        // A keyed answer always counts by its own statement; the drivers
+        // that supply page keys exist only where keys are hydrated.
+        debug_assert!(
+            statements.hydration.is_some()
+                || (statements.search.is_none() && statements.similar.is_none()),
+            "search and similarity drivers need hydration"
+        );
+        debug_assert!(
+            statements.hydration.is_none() || statements.count.is_some(),
+            "a keyed answer has a count"
+        );
         let (why, why_of, why_defaults) = self.why;
         Program {
             query: self.text.to_owned(),

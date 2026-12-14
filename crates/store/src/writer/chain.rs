@@ -26,6 +26,8 @@ struct PartFacts {
     failed: bool,
     /// Some part is not an export's delivery.
     local_parts: bool,
+    /// The first part starts the chain's parse again (not a delivery).
+    starts_again: bool,
     rows: usize,
     /// Whether the last part read to the end of its bytes.
     at_end: bool,
@@ -166,6 +168,9 @@ impl Replacement {
             .parse_version
             .get_or_insert_with(|| step.parse_version.clone());
         facts.failed = step.failure.is_some();
+        if facts.parts == 0 {
+            facts.starts_again = step.reset && step.delivery.is_none();
+        }
         facts.local_parts |= step.delivery.is_none();
         facts.rows = facts.rows.saturating_add(super::part_weight(&step));
         facts.at_end = step.at_end;
@@ -386,6 +391,7 @@ impl IndexWriterThread {
                 &[input.id.as_str()],
                 Some(&input.id),
                 super::Settling::default(),
+                |_, _| Ok(()),
                 |tx, _, _, _| sidecar.apply(tx, &input.id, chain, length, &replacement.path),
             );
         }
@@ -400,10 +406,28 @@ impl IndexWriterThread {
             return Ok(0);
         }
         // A replacement reads its chain whole: its sessions wait for nothing.
+        // Its parts stream from a file, so only what needs no part is
+        // checked before the unit writes.
+        let starts_again = replacement.facts.starts_again;
+        let checkpoint = replacement.checkpoint.as_ref();
+        let preflight = |tx: &Connection, archive: &Connection| {
+            if let Some(checkpoint) = checkpoint {
+                checkpoint.check_source(archive)?;
+            }
+            if starts_again
+                && crate::parse_state::state_of_input(tx, &input.id, chain)?.seen_to() > length
+            {
+                return Err(StoreError::SourceChanged(
+                    "a longer reading of this chain committed before its replacement",
+                ));
+            }
+            Ok(())
+        };
         self.commit_parse_rows(
             &[input.id.as_str()],
             Some(&input.id),
             super::Settling::default(),
+            preflight,
             |tx, archive, changes, touched| {
                 if let Some(checkpoint) = &replacement.checkpoint {
                     checkpoint.check_source(archive)?;

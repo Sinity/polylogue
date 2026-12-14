@@ -257,7 +257,7 @@ fn sort_takes_tie_breaking_keys() {
         ..opts(&[])
     };
     let program = compile(fast, &options).unwrap();
-    assert!(matches!(program.statements, Statements::Keyed(_)));
+    assert!(program.statements.hydration.is_some());
     let mut after = None;
     for expected in [
         "claude-code:a",

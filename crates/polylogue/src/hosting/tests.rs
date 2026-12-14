@@ -892,7 +892,9 @@ fn records_list_every_hosted_session() {
     assert!(!dir.path().join("hermes-x.sock").exists());
     assert_eq!(records(dir.path()).len(), 1);
     assert_eq!(
-        agent_command("claude-code", Some("u")).unwrap(),
+        agent_command("claude-code", Some("7f3a2c10-0002-4000-8000-000000000002"))
+            .unwrap()
+            .unwrap(),
         [
             "claude",
             "-p",
@@ -904,12 +906,15 @@ fn records_list_every_hosted_session() {
             "--include-hook-events",
             "--permission-prompts",
             "host",
-            "--session-id",
-            "u"
+            "--session-id=7f3a2c10-0002-4000-8000-000000000002",
         ]
     );
-    assert_eq!(agent_command("claude-code", None), None);
-    assert_eq!(agent_command("hermes", None).unwrap(), ["hermes", "acp"]);
+    assert!(agent_command("claude-code", Some("--settings={}")).is_err());
+    assert_eq!(agent_command("claude-code", None), Ok(None));
+    assert_eq!(
+        agent_command("hermes", None).unwrap().unwrap(),
+        ["hermes", "acp"]
+    );
 }
 
 #[test]

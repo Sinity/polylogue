@@ -560,7 +560,8 @@ pub struct Store {
 
 /// The index writer's write-ahead log since the daemon started
 /// (docs/architecture.md, index commits): what readers kept from being
-/// copied into the index and truncated, and what that cost.
+/// copied into the index and truncated, what that cost, and the units the
+/// writer refused and the batches they rolled back.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct IndexLog {
     /// Copies of the log a reader on an earlier state of it stopped short.
@@ -569,6 +570,13 @@ pub struct IndexLog {
     pub truncations_refused: u64,
     /// The largest log a committed batch left, in bytes.
     pub largest_log_bytes: u64,
+    /// Units of parsed rows the writer refused.
+    #[serde(default)]
+    pub units_refused: u64,
+    /// Open batches a unit's failure rolled back; catch-up reads their
+    /// other units again.
+    #[serde(default)]
+    pub batches_lost: u64,
     /// Seconds the writer held its work back until the log, past its limit,
     /// was truncated.
     pub held_seconds: f64,
@@ -580,6 +588,8 @@ impl IndexLog {
             copies_stopped_short: record.copies_stopped_short,
             truncations_refused: record.truncations_refused,
             largest_log_bytes: record.largest_log_bytes,
+            units_refused: record.units_refused,
+            batches_lost: record.batches_lost,
             held_seconds: record.log_held.as_secs_f64(),
         }
     }
