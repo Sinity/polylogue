@@ -28,6 +28,8 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 /// Lines read in one stretch of a load: a stretch is the unit a foreground
 /// request waits for.
 const LINES_PER_STRETCH: i64 = 2048;
+/// Lines per shared chunk of a held session.
+const LINES_PER_CHUNK: usize = 2048;
 /// A line's size before any is read; then the mean of those read. A session
 /// that cannot fit is passed over without reading it.
 const ESTIMATED_LINE_BYTES: u64 = 192;
@@ -36,11 +38,102 @@ const ESTIMATED_LINE_BYTES: u64 = 192;
 const TAIL_MESSAGES: i64 = 64;
 const TAIL_BLOCKS: i64 = 256;
 
+/// A session's lines in place order: full chunks of [`LINES_PER_CHUNK`]
+/// shared between a held session and the load that extends it, then the
+/// open stretch. Extending held lines copies at most the open stretch and
+/// one chunk, never the whole session.
+#[derive(Default)]
+struct Lines {
+    chunks: Vec<(Arc<[StoredEntry]>, u64)>,
+    open: Vec<StoredEntry>,
+    chunk_bytes: u64,
+    open_bytes: u64,
+    /// The first place whose line's `seq` is not that place.
+    misplaced: Option<usize>,
+}
+
+impl Lines {
+    /// Every line, one per place.
+    fn in_place(&self) -> bool {
+        self.misplaced.is_none()
+    }
+
+    fn len(&self) -> usize {
+        self.chunks.len() * LINES_PER_CHUNK + self.open.len()
+    }
+
+    fn bytes(&self) -> u64 {
+        self.chunk_bytes + self.open_bytes
+    }
+
+    fn last(&self) -> Option<&StoredEntry> {
+        self.open
+            .last()
+            .or_else(|| self.chunks.last().and_then(|(chunk, _)| chunk.last()))
+    }
+
+    fn get(&self, place: usize) -> &StoredEntry {
+        let sealed = self.chunks.len() * LINES_PER_CHUNK;
+        if place < sealed {
+            &self.chunks[place / LINES_PER_CHUNK].0[place % LINES_PER_CHUNK]
+        } else {
+            &self.open[place - sealed]
+        }
+    }
+
+    fn push(&mut self, line: StoredEntry) {
+        if self.misplaced.is_none() && line.seq != self.len() as u64 {
+            self.misplaced = Some(self.len());
+        }
+        self.open_bytes += line_bytes(&line);
+        self.open.push(line);
+        if self.open.len() == LINES_PER_CHUNK {
+            let chunk: Arc<[StoredEntry]> = std::mem::take(&mut self.open).into();
+            self.chunk_bytes += self.open_bytes;
+            self.chunks
+                .push((chunk, std::mem::take(&mut self.open_bytes)));
+        }
+    }
+
+    /// Keeps the first `len` lines; a chunk cut short becomes the open
+    /// stretch.
+    fn truncate(&mut self, len: usize) {
+        if len >= self.len() {
+            return;
+        }
+        let sealed = self.chunks.len() * LINES_PER_CHUNK;
+        if len >= sealed {
+            self.open.truncate(len - sealed);
+        } else {
+            self.chunks.truncate(len / LINES_PER_CHUNK + 1);
+            let (chunk, _) = self.chunks.pop().expect("a chunk holds the cut");
+            self.open = chunk[..len % LINES_PER_CHUNK].to_vec();
+        }
+        self.open_bytes = self.open.iter().map(line_bytes).sum();
+        self.chunk_bytes = self.chunks.iter().map(|(_, bytes)| bytes).sum();
+        self.misplaced = self.misplaced.filter(|&place| place < len);
+    }
+
+    /// A copy to extend that shares the chunks.
+    fn share(&self) -> Self {
+        Self {
+            chunks: self.chunks.clone(),
+            open: self.open.clone(),
+            chunk_bytes: self.chunk_bytes,
+            open_bytes: self.open_bytes,
+            misplaced: self.misplaced,
+        }
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.open.shrink_to_fit();
+    }
+}
+
 /// One session's lines at one line state.
 pub(crate) struct ResidentSession {
     version: LineVersion,
-    entries: Vec<StoredEntry>,
-    bytes: u64,
+    lines: Lines,
 }
 
 impl ResidentSession {
@@ -54,9 +147,11 @@ impl ResidentSession {
         limit: usize,
         wanted: impl Fn(EntryClass) -> bool,
     ) -> Vec<StoredEntry> {
-        let start = self.entries.partition_point(|line| line.seq < range.start);
-        let end = self.entries.partition_point(|line| line.seq < range.end);
-        let lines = self.entries[start..end.max(start)].iter();
+        // Held lines are every line, one per place.
+        let held = self.lines.len() as u64;
+        let start = range.start.min(held) as usize;
+        let end = (range.end.min(held) as usize).max(start);
+        let lines = (start..end).map(|place| self.lines.get(place));
         let kept = |line: &&StoredEntry| wanted(line.class);
         if forward {
             lines.filter(kept).take(limit).cloned().collect()
@@ -70,8 +165,7 @@ impl ResidentSession {
 struct Loading {
     session: i64,
     version: LineVersion,
-    entries: Vec<StoredEntry>,
-    bytes: u64,
+    lines: Lines,
 }
 
 /// The resident set of one physical index.
@@ -99,7 +193,10 @@ impl ResidentSet {
             let sessions = self.sessions.read().unwrap_or_else(|e| e.into_inner());
             (
                 sessions.len() as u64,
-                sessions.values().map(|held| held.bytes).sum::<u64>(),
+                sessions
+                    .values()
+                    .map(|held| held.lines.bytes())
+                    .sum::<u64>(),
             )
         };
         let loading = self
@@ -107,7 +204,7 @@ impl ResidentSet {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .map_or(0, |loading| loading.bytes);
+            .map_or(0, |loading| loading.lines.bytes());
         (sessions, bytes + loading)
     }
 
@@ -351,7 +448,7 @@ impl<'r> Filling<'r> {
             seen: HashSet::new(),
         };
         let mut loading = set.loading.lock().unwrap_or_else(|e| e.into_inner());
-        let partial = loading.as_ref().map_or(0, |loading| loading.bytes);
+        let partial = loading.as_ref().map_or(0, |loading| loading.lines.bytes());
         if !filling.make_room(partial) {
             *loading = None;
             filling.make_room(0);
@@ -415,7 +512,7 @@ impl<'r> Filling<'r> {
         if let Some(held) = &held
             && held.version == version
         {
-            self.keep(session, held.bytes);
+            self.keep(session, held.lines.bytes());
             return Ok(Prepared::Complete);
         }
         if held.is_some() {
@@ -446,26 +543,24 @@ impl<'r> Filling<'r> {
             .unwrap_or_else(|e| e.into_inner())
             .take()
             .filter(|loading| loading.session == session)
-            .map(|loading| (loading.version, loading.entries));
-        let mut entries = match resumed.or_else(|| {
-            held.as_ref()
-                .map(|held| (held.version, held.entries.clone()))
-        }) {
-            Some((from, mut entries))
+            .map(|loading| (loading.version, loading.lines));
+        let mut lines = match resumed
+            .or_else(|| held.as_ref().map(|held| (held.version, held.lines.share())))
+        {
+            Some((from, mut lines))
                 if from.versions.rewrite_version == version.versions.rewrite_version =>
             {
-                let unit = entries
-                    .iter()
-                    .rposition(|line| starts_unit(&line.entry))
+                let unit = (0..lines.len())
+                    .rev()
+                    .find(|&place| starts_unit(&lines.get(place).entry))
                     .unwrap_or(0);
-                entries.truncate(unit);
-                entries
+                lines.truncate(unit);
+                lines
             }
-            _ => Vec::new(),
+            _ => Lines::default(),
         };
-        let mut bytes = entries.iter().map(line_bytes).sum::<u64>();
         loop {
-            let from = entries.last().map_or(0, |line| line.seq as i64 + 1);
+            let from = lines.last().map_or(0, |line| line.seq as i64 + 1);
             if from as u64 >= version.entries {
                 break;
             }
@@ -473,8 +568,7 @@ impl<'r> Filling<'r> {
                 *self.set.loading.lock().unwrap_or_else(|e| e.into_inner()) = Some(Loading {
                     session,
                     version,
-                    entries,
-                    bytes,
+                    lines,
                 });
                 return Ok(Prepared::Stopped);
             }
@@ -489,31 +583,26 @@ impl<'r> Filling<'r> {
             if read.is_empty() {
                 break;
             }
-            let read_bytes = read.iter().map(line_bytes).sum::<u64>();
-            self.set.lines_read.fetch_add(read.len() as u64, Relaxed);
-            self.set.line_bytes_read.fetch_add(read_bytes, Relaxed);
-            bytes += read_bytes;
-            entries.extend(read);
-            if !self.make_room(bytes) {
+            let before = lines.bytes();
+            let count = read.len() as u64;
+            read.into_iter().for_each(|line| lines.push(line));
+            self.set.lines_read.fetch_add(count, Relaxed);
+            self.set
+                .line_bytes_read
+                .fetch_add(lines.bytes() - before, Relaxed);
+            if !self.make_room(lines.bytes()) {
                 return Ok(Prepared::Complete);
             }
         }
         // Held lines are served for every place below the line count, so
         // they must be every line, one per place.
-        let whole = entries.len() as u64 == version.entries
-            && entries
-                .iter()
-                .enumerate()
-                .all(|(place, line)| line.seq == place as u64);
+        let bytes = lines.bytes();
+        let whole = lines.len() as u64 == version.entries && lines.in_place();
         if !whole || !self.make_room(bytes) {
             return Ok(Prepared::Complete);
         }
-        entries.shrink_to_fit();
-        let held = Arc::new(ResidentSession {
-            version,
-            entries,
-            bytes,
-        });
+        lines.shrink_to_fit();
+        let held = Arc::new(ResidentSession { version, lines });
         self.set
             .sessions
             .write()
@@ -537,7 +626,7 @@ impl<'r> Filling<'r> {
             return false;
         }
         let mut sessions = self.set.sessions.write().unwrap_or_else(|e| e.into_inner());
-        let mut held: u64 = sessions.values().map(|held| held.bytes).sum();
+        let mut held: u64 = sessions.values().map(|held| held.lines.bytes()).sum();
         if held.saturating_add(loading) <= self.room {
             return true;
         }
@@ -546,7 +635,7 @@ impl<'r> Filling<'r> {
             .filter(|(session, _)| !self.kept.contains(session))
             .map(|(session, entry)| {
                 let rank = self.ranks.get(session).copied().unwrap_or(usize::MAX);
-                (rank, *session, entry.bytes)
+                (rank, *session, entry.lines.bytes())
             })
             .collect();
         evictable.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));

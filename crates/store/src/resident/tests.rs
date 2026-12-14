@@ -461,3 +461,64 @@ fn a_summary_read_while_fills_write_always_returns() {
         fill.join().unwrap();
     }
 }
+
+/// Commits after a large session is held: each turn reads only what was
+/// appended, and the held lines stay what the table holds. Run with
+/// `--ignored --nocapture` for the per-turn timing.
+fn appends_to_a_large_held_session(messages: usize, commits: usize) -> Vec<Duration> {
+    let (mut fixture, session) = archive_with(messages);
+    let reads = fixture.reads().unwrap();
+    let order = order_of(&reads, &session);
+    let pk = order.recent[0];
+    let budget = 1 << 30;
+    reads
+        .prepare_resident(&order, budget, &limit(), || true)
+        .unwrap();
+    let mut turns = Vec::new();
+    for n in 0..commits {
+        write_messages(&mut fixture, "claude-code:resident", messages + n, 1);
+        let started = std::time::Instant::now();
+        let (prepared, _) = reads
+            .prepare_resident(&order, budget, &limit(), || true)
+            .unwrap();
+        turns.push(started.elapsed());
+        assert_eq!(prepared, Prepared::Complete);
+    }
+    let reader = reads.reader().unwrap();
+    let count = reader.item_state(&session).unwrap().unwrap().entries;
+    let held = reader.resident_session(pk).unwrap().expect("held");
+    assert_eq!(
+        held.window(0..count, true, usize::MAX, |_| true),
+        read_entries(
+            reader.conn().unwrap(),
+            pk,
+            0..count as i64,
+            true,
+            usize::MAX,
+            |_| true
+        )
+        .unwrap()
+    );
+    turns
+}
+
+#[test]
+fn held_lines_after_several_commits_are_the_table_lines() {
+    // Spans several chunks so commits reopen and reseal them.
+    appends_to_a_large_held_session(LINES_PER_CHUNK + 7, 5);
+}
+
+#[test]
+#[ignore = "timing"]
+fn commit_turn_time_on_a_large_held_session() {
+    let turns = appends_to_a_large_held_session(8_000, 10);
+    let mut sorted = turns.clone();
+    sorted.sort();
+    eprintln!(
+        "turns={} median={:?} max={:?} total={:?}",
+        turns.len(),
+        sorted[sorted.len() / 2],
+        sorted.last().unwrap(),
+        turns.iter().sum::<Duration>()
+    );
+}

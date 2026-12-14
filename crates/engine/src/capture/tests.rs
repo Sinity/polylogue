@@ -451,3 +451,127 @@ fn a_capture_that_panicked_waits_for_its_file_to_change() {
     );
     assert!(engine.capture.retries.next().is_none());
 }
+
+/// The bytes the archive's newest chain of `path`'s input holds.
+fn stored_bytes(
+    home: &polylogue_testkit::ClaudeHome,
+    engine: &crate::Engine,
+    path: &Path,
+) -> Vec<u8> {
+    let input = engine.capture.locations[path].input_id.clone();
+    let head = home
+        .read(|r| r.latest_stored_chain(&input))
+        .expect("a stored chain");
+    home.read(|r| r.stored_range(&input, head.chain, 0, head.stored, &engine.blobs))
+}
+
+/// Overwrites one byte inside the file's first line, keeping its inode.
+fn mutate_in_place(path: &Path) {
+    use std::io::{Seek as _, Write as _};
+    let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.seek(std::io::SeekFrom::Start(40)).unwrap();
+    file.write_all(b"#").unwrap();
+}
+
+fn long_session(home: &polylogue_testkit::ClaudeHome, name: &str) {
+    for n in 0..40 {
+        home.append(
+            name,
+            &polylogue_testkit::claude_user(&format!("u{n}"), "long", &"kept ".repeat(40)),
+        );
+    }
+}
+
+/// Growth of a file compared whole in this run is compared at its tail. A
+/// change inside the prefix that the tail does not cover is found by the
+/// quiet-time sweep, which stores the file again whole.
+#[test]
+fn the_sweep_finds_a_prefix_changed_behind_a_tail_comparison() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    let path = home.file("grows.jsonl");
+    long_session(&home, "grows.jsonl");
+    let (mut engine, _lock) = engine_of(&home);
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
+    let verified = engine.capture.locations[&path].verified.unwrap();
+    assert!(!verified.tail_only, "stored whole in this run");
+
+    home.append(
+        "grows.jsonl",
+        &polylogue_testkit::claude_user("a1", "long", "appended"),
+    );
+    let report = engine.run_until_idle().unwrap();
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert!(engine.capture.locations[&path].verified.unwrap().tail_only);
+    assert!(
+        report.file_capture.prefix_bytes <= APPEND_TAIL_BYTES,
+        "the append compared {} prefix bytes",
+        report.file_capture.prefix_bytes
+    );
+    assert_eq!(
+        stored_bytes(&home, &engine, &path),
+        std::fs::read(&path).unwrap()
+    );
+
+    mutate_in_place(&path);
+    home.append(
+        "grows.jsonl",
+        &polylogue_testkit::claude_user("a2", "long", "appended again"),
+    );
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
+    // The sweep is due: the next quiet step compares the whole file.
+    engine.capture.swept_at = None;
+    let report = engine.run_until_idle().unwrap();
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(
+        stored_bytes(&home, &engine, &path),
+        std::fs::read(&path).unwrap()
+    );
+    let verified = engine.capture.locations[&path].verified.unwrap();
+    assert!(!verified.tail_only, "stored whole again");
+}
+
+/// A file replaced by another inode is compared whole at once, even when
+/// it only grew.
+#[test]
+fn a_replaced_file_is_compared_whole_at_once() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    let path = home.file("replaced.jsonl");
+    long_session(&home, "replaced.jsonl");
+    let (mut engine, _lock) = engine_of(&home);
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
+
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[40] = b'#';
+    bytes.extend(polylogue_testkit::claude_user("a1", "long", "appended").as_bytes());
+    let replacement = path.with_extension("tmp");
+    std::fs::write(&replacement, &bytes).unwrap();
+    std::fs::rename(&replacement, &path).unwrap();
+    let report = engine.run_until_idle().unwrap();
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(stored_bytes(&home, &engine, &path), bytes);
+}
+
+/// The first growth seen after a restart compares the whole prefix, and a
+/// change inside it is stored as a rewrite.
+#[test]
+fn growth_first_seen_after_a_restart_is_compared_whole() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    let path = home.file("restarted.jsonl");
+    long_session(&home, "restarted.jsonl");
+    {
+        let (mut engine, _lock) = engine_of(&home);
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
+    }
+    mutate_in_place(&path);
+    home.append(
+        "restarted.jsonl",
+        &polylogue_testkit::claude_user("a1", "long", "appended"),
+    );
+    let (mut engine, _lock) = engine_of(&home);
+    let report = engine.run_until_idle().unwrap();
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(
+        stored_bytes(&home, &engine, &path),
+        std::fs::read(&path).unwrap()
+    );
+}

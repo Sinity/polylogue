@@ -6,21 +6,27 @@
 
 use super::*;
 
-/// Three appends to one file: each proves the whole stored prefix, and
-/// none reads a stored byte to do it.
+/// Three appends to a file this run stored: each compares the last 4 KiB
+/// before the stored end, not the whole stored prefix, and none reads a
+/// stored byte through a blob comparison.
 #[test]
-fn an_append_proves_its_stored_prefix_without_reading_the_archive() {
+fn an_append_to_a_file_stored_in_this_run_compares_its_tail() {
     let w = ClaudeHome::new();
     let (mut engine, _lock) = w.engine(64 << 20);
     let mut stored = 0;
     for n in 0..4 {
-        let line = user(&format!("u{n}"), "grows", &format!("line {n} ").repeat(200));
+        let line = user(
+            &format!("u{n}"),
+            "grows",
+            &format!("line {n} ").repeat(1000),
+        );
         w.append("grows.jsonl", &line);
         let report = engine.run_until_idle().unwrap();
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(
-            report.file_capture.prefix_bytes, stored,
-            "append {n} compared the bytes stored before it"
+            report.file_capture.prefix_bytes,
+            stored.min(4096),
+            "append {n} compared the tail of the bytes stored before it"
         );
         assert_eq!(
             report.file_capture.prefix_stored_bytes, 0,

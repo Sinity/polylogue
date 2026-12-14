@@ -36,6 +36,26 @@ pub(crate) const WALK_EVERY: Duration = Duration::from_secs(5 * 60);
 /// Found files are compared with the archive in slices of about this long,
 /// so the loop answers between them.
 const COMPARE_FOR: Duration = Duration::from_millis(50);
+/// While capture is quiet, one file whose growth was compared only at its
+/// tail is compared whole with its stored bytes at this interval.
+pub(crate) const SWEEP_EVERY: Duration = Duration::from_secs(30);
+/// The stored bytes, ending where the stored prefix ends, that growth of a
+/// file already compared whole in this run is compared with.
+pub(crate) const APPEND_TAIL_BYTES: u64 = 4096;
+
+/// A file this run of the daemon compared whole with its stored bytes, or
+/// stored itself: growth of that same file is compared only at the end of
+/// the stored prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Verified {
+    pub(crate) device: u64,
+    pub(crate) inode: u64,
+    /// When the whole stored prefix was last compared or stored.
+    pub(crate) at: Instant,
+    /// Whether growth since then was compared only at its tail: the sweep
+    /// compares the whole file again.
+    pub(crate) tail_only: bool,
+}
 
 /// The archive's last facts about one watched location.
 pub(crate) struct Location {
@@ -49,6 +69,9 @@ pub(crate) struct Location {
     /// The facts a read failed at: the file is tried again only when its
     /// bytes change or the daemon restarts.
     pub(crate) unread: Option<FileFacts>,
+    /// Whether this run compared or stored the whole stored prefix of the
+    /// file now at the path; never carried across a restart.
+    pub(crate) verified: Option<Verified>,
 }
 
 impl Location {
@@ -60,7 +83,36 @@ impl Location {
             chain: None,
             stored: 0,
             unread: None,
+            verified: None,
         }
+    }
+
+    /// Records that the whole stored prefix now matches the file with
+    /// `facts`.
+    pub(crate) fn verified(&mut self, facts: FileFacts) {
+        self.verified = Some(Verified {
+            device: facts.device,
+            inode: facts.inode,
+            at: Instant::now(),
+            tail_only: false,
+        });
+    }
+
+    /// Whether growth to `now` can be compared at the tail alone: the same
+    /// file on the same device, compared whole or stored in this run, that
+    /// only grew from the facts last seen with times that did not go back.
+    fn grows_verified(&self, now: FileFacts) -> bool {
+        let (Some(verified), Some(last)) = (self.verified, self.facts) else {
+            return false;
+        };
+        verified.device == now.device
+            && verified.inode == now.inode
+            && last.device == now.device
+            && last.inode == now.inode
+            && now.size >= last.size
+            && now.size > self.stored
+            && now.mtime_ns >= last.mtime_ns
+            && now.ctime_ns >= last.ctime_ns
     }
 
     pub(crate) fn never_read(&self) -> bool {
@@ -353,6 +405,8 @@ pub(crate) struct Capture {
     pub(crate) collected_at: Option<Instant>,
     pub(crate) lookups: repo_lookup::Background,
     pub(crate) lookups_at: Option<Instant>,
+    /// When the last quiet-time comparison of a whole file was made.
+    swept_at: Option<Instant>,
 }
 
 impl Capture {
@@ -392,6 +446,7 @@ impl Capture {
             collected_at: None,
             lookups: Default::default(),
             lookups_at: None,
+            swept_at: None,
         }
     }
 
@@ -500,7 +555,11 @@ impl Capture {
         let databases = (!self.databases.is_empty())
             .then(|| self.capture_checked.map(|at| at + self.config.live_every))
             .flatten();
-        [walk, again, retries, databases]
+        let sweep = (self.quiet() && self.sweep_next().is_some()).then(|| {
+            self.swept_at
+                .map_or_else(Instant::now, |at| at + SWEEP_EVERY)
+        });
+        [walk, again, retries, databases, sweep]
             .into_iter()
             .flatten()
             .min()
@@ -540,6 +599,9 @@ impl Capture {
         self.collect(report);
         self.look(report, phases)?;
         self.compare(report, phases)?;
+        if self.quiet() && self.swept_at.is_none_or(|at| at.elapsed() >= SWEEP_EVERY) {
+            self.sweep(report)?;
+        }
         self.dispatch(pool)?;
         Ok(!self.found.is_empty() || self.walked.is_some())
     }
@@ -999,6 +1061,92 @@ impl Capture {
         }
     }
 
+    /// The file whose growth was compared only at its tail longest ago.
+    fn sweep_next(&self) -> Option<&Path> {
+        self.locations
+            .iter()
+            .filter(|(_, known)| known.verified.is_some_and(|v| v.tail_only))
+            .min_by_key(|(_, known)| known.verified.map(|v| v.at))
+            .map(|(path, _)| path.as_path())
+    }
+
+    /// Compares one file whose growth was compared only at its tail whole
+    /// with its stored bytes. One that differs is captured again as a
+    /// rewrite; one that changed since is compared when it is next seen.
+    pub(crate) fn sweep(&mut self, report: &mut Report) -> Result<(), EngineError> {
+        self.swept_at = Some(Instant::now());
+        let Some(path) = self.sweep_next().map(Path::to_path_buf) else {
+            return Ok(());
+        };
+        let known = &self.locations[&path];
+        let (Some(facts), Some(chain)) = (known.facts, known.chain) else {
+            self.locations.get_mut(&path).expect("tracked").verified = None;
+            return Ok(());
+        };
+        if self.in_flight.contains_key(&known.input_id)
+            || std::fs::metadata(&path)
+                .map(|meta| FileFacts::of(&meta))
+                .ok()
+                != Some(facts)
+        {
+            // It is being captured or has changed: the comparison it gets
+            // then decides.
+            return Ok(());
+        }
+        let reader = self.reads.reader()?;
+        let prefix = reader.stored_chain(&known.input_id, chain, known.stored)?;
+        let expected_head = reader.latest_stored_chain(&known.input_id)?.map(|head| {
+            polylogue_store::read::RevisionPoint {
+                number: head.revision,
+                chain: head.chain,
+                length: head.stored,
+            }
+        });
+        drop(reader);
+        let mut times = crate::CaptureTimes::default();
+        let intact = read::stored_prefix_intact(
+            &path,
+            facts,
+            prefix,
+            &self.blobs,
+            &self.archive.staging_dir(),
+            &mut times,
+        );
+        report.bytes_read += times.prefix_bytes;
+        report.file_capture.add(times);
+        let known = self.locations.get_mut(&path).expect("tracked");
+        match intact {
+            Ok((true, _)) => known.verified(facts),
+            Ok((false, _)) => {
+                // The stored prefix no longer matches the file: it is
+                // stored whole again as a rewrite.
+                known.verified = None;
+                let origin = known.origin;
+                let observation = self.config.observation(&path, Some(facts));
+                let context = self.source_read_context(&path, origin.name);
+                let capture = self.file_capture(
+                    &path,
+                    facts,
+                    Change::Rewritten,
+                    observation,
+                    context,
+                    expected_head,
+                    None,
+                );
+                self.queue(Queued::File(Box::new(capture)), false, report);
+            }
+            Err(error) if read::changed(&error) => {}
+            Err(error) => {
+                self.failed(
+                    path.as_path(),
+                    Failure::new(path.display(), &EngineError::Io(error)).doing("compare"),
+                    report,
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// The source at `path` moved while it was read: it is looked at again
     /// after `live_every`.
     pub(crate) fn look_again(&mut self, path: PathBuf) {
@@ -1127,6 +1275,10 @@ impl Capture {
             && origin.owned_append_only
             && path.starts_with(self.config.spool_dir(origin.name));
         let known = self.locations.get_mut(path).expect("a tracked location");
+        let verified_growth = grown && known.grows_verified(now);
+        if !grown {
+            known.verified = None;
+        }
         let reader = self.reads.reader()?;
         let latest = reader.latest_stored_chain(&known.input_id)?;
         let expected_head = latest.map(|head| polylogue_store::read::RevisionPoint {
@@ -1139,9 +1291,19 @@ impl Capture {
             // the capture would reuse.
             progress.stored > 0 && progress.stored <= now.size && progress.stored >= known.stored
         });
-        let owned_tail = if owned_append {
+        // Growth of Polylogue's own append-only spool, or of a file this
+        // run compared whole, is compared at the end of the stored prefix
+        // alone; for the latter only while the stored chain is still the
+        // one compared. The sweep compares the whole prefix later.
+        let tail_only = progress.as_ref().is_some_and(|progress| {
+            owned_append
+                || (verified_growth
+                    && known.chain == Some(progress.chain)
+                    && known.stored == progress.stored)
+        });
+        let owned_tail = if tail_only {
             progress.as_ref().and_then(|progress| {
-                let tail = progress.stored.min(read::OWNED_APPEND_TAIL_BYTES);
+                let tail = progress.stored.min(APPEND_TAIL_BYTES);
                 reader
                     .stored_range(
                         &known.input_id,
@@ -1166,15 +1328,32 @@ impl Capture {
         };
         drop(reader);
         let staging = self.archive.staging_dir();
-        let (matches, frozen) = match (progress.as_ref(), owned_tail, prefix) {
+        let (matches, frozen, whole) = match (progress.as_ref(), owned_tail, prefix) {
             (Some(progress), Some(tail), _) => {
-                read::stored_tail_intact(path, now, progress.stored, &tail, &staging, times)?
+                let (matches, frozen) =
+                    read::stored_tail_intact(path, now, progress.stored, &tail, &staging, times)?;
+                (matches, frozen, false)
             }
             (_, _, Some(prefix)) => {
-                read::stored_prefix_intact(path, now, prefix, &self.blobs, &staging, times)?
+                let (matches, frozen) =
+                    read::stored_prefix_intact(path, now, prefix, &self.blobs, &staging, times)?;
+                (matches, frozen, true)
             }
-            _ => (false, None),
+            _ => (false, None, false),
         };
+        if !matches {
+            known.verified = None;
+        } else if whole {
+            known.verified(now);
+        } else {
+            let verified = known.verified.get_or_insert(Verified {
+                device: now.device,
+                inode: now.inode,
+                at: Instant::now(),
+                tail_only: true,
+            });
+            verified.tail_only = true;
+        }
         if let Some(progress) = progress
             && matches
         {
@@ -1205,6 +1384,29 @@ impl Capture {
                 Change::Rewritten
             };
         }
+        Ok(Some(self.file_capture(
+            path,
+            now,
+            change,
+            observation,
+            context,
+            expected_head,
+            frozen,
+        )))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn file_capture(
+        &self,
+        path: &Path,
+        now: FileFacts,
+        change: Change,
+        observation: Observation,
+        context: crate::source_read::SourceReadContext,
+        expected_head: Option<polylogue_store::read::RevisionPoint>,
+        frozen: Option<read::FrozenFile>,
+    ) -> FileCapture {
+        let known = &self.locations[path];
         // A file that grew is being written now: its capture commits at
         // once.
         let (stored, at_once, chain) = match &change {
@@ -1212,7 +1414,7 @@ impl Capture {
             Change::Appended { .. } => (known.stored, true, known.chain),
             _ => unreachable!("a file with new bytes is first, rewritten or appended"),
         };
-        Ok(Some(FileCapture {
+        FileCapture {
             path: path.to_path_buf(),
             input: input_key(known.input_id.clone(), known.origin, false),
             change,
@@ -1228,7 +1430,7 @@ impl Capture {
             context,
             references: crate::local_files::ReferenceCapture::of(known.origin, &self.config),
             collected: Default::default(),
-        }))
+        }
     }
 
     /// Hands queued captures to the pool, one per input, while a worker
@@ -1332,6 +1534,14 @@ impl Capture {
             Ok(()) => {
                 known.unread = None;
                 known.facts = Some(work.facts);
+                // Bytes stored from the start of the file were read from it
+                // now; an append keeps what the comparison established.
+                if matches!(
+                    work.change,
+                    Change::First | Change::Rewritten | Change::Appended { from: 0 }
+                ) {
+                    known.verified(work.facts);
+                }
                 self.works(&failing);
             }
             Err(error) if matches!(error, EngineError::Stopped) || error.source_changed() => {
