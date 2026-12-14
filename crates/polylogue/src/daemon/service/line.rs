@@ -1370,12 +1370,19 @@ fn rows_page<'daemon>(
                     // rows has nothing to explain yet.
                     let continued = accepted.cursor.is_some();
                     if continued {
+                        // The page before reads back at most a page, and no
+                        // page holds more: from an offset within this page's
+                        // length it is already the first page.
+                        let mut reaches_start = false;
                         if let Listing::Rows(page) = &answer.value
                             && let Some(previous) = page.previous.as_deref()
                         {
+                            reaches_start = page.offset <= page.rows.len() as u64;
                             links.push(link(paging::PREVIOUS, ready(Some(previous), false)?));
                         }
-                        links.push(link(paging::FIRST, ready(None, false)?));
+                        if !reaches_start {
+                            links.push(link(paging::FIRST, ready(None, false)?));
+                        }
                     }
                     if !wait_again {
                         let label = match (rows.why, continued) {

@@ -169,11 +169,15 @@ impl QueryError {
             let listed = error.candidates.join(", ");
             let nearest =
                 query_language::parse::closest(value, error.candidates.iter().map(String::as_str));
+            // A typing mistake first, then the family the word begins
+            // (`gemini` → gemini-cli, gemini-app), then the declared order.
+            let typed = value.to_lowercase();
             error.candidates.sort_by_key(|name| {
-                nearest
-                    .iter()
-                    .position(|near| near == name)
-                    .unwrap_or(usize::MAX)
+                match nearest.iter().position(|near| near == name) {
+                    Some(at) => (0, at),
+                    None if !typed.is_empty() && name.to_lowercase().starts_with(&typed) => (1, 0),
+                    None => (2, 0),
+                }
             });
             error.message = error.message.replace(&listed, &error.candidates.join(", "));
         }

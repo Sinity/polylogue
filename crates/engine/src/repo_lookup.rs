@@ -136,10 +136,15 @@ fn read_with(
         return Some(old.lookup.clone());
     }
     let deadline = Instant::now() + answer_within;
-    let (Ok(remote), Ok(root_commits)) = (
-        git_identity::remote(repo, deadline),
-        git_identity::root_commits(repo, deadline),
-    ) else {
+    // Git refusing the remote (an unreadable or invalid `remote.origin.url`)
+    // leaves the repository without one; its root commits still identify it.
+    let remote = match git_identity::remote(repo, deadline) {
+        Ok(remote) => Ok(remote),
+        Err(git_identity::Unavailable::GitFailed { .. }) => Ok(None),
+        Err(error) => Err(error),
+    };
+    let (Ok(remote), Ok(root_commits)) = (remote, git_identity::root_commits(repo, deadline))
+    else {
         cache.lookups.remove(repo);
         return None;
     };

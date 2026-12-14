@@ -600,6 +600,18 @@ fn unavailable_rankings_and_empty_reads_explain_themselves_on_morrow() {
         error.message.lines().next().unwrap(),
         format!("`origin` on `sessions` is one of: {origins}")
     );
+    // A typing mistake leads, then the origins the word begins.
+    for (typed, leading) in [
+        ("codx", &["codex"][..]),
+        ("gemini", &["gemini-cli", "gemini-app"][..]),
+        ("openai", &["openai-chat"][..]),
+    ] {
+        let answer = answer(&format!("origin:{typed}"), false);
+        let command_surface::Outcome::Error(error) = answer.outcome else {
+            panic!("{answer:?}")
+        };
+        assert_eq!(&error.candidates()[..leading.len()], leading, "{typed}");
+    }
     // The embedding settings are the operator's to change.
     let set = |key: &str, value: &str| {
         let output = env.operator_output(&["set", key, value]);

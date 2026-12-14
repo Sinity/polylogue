@@ -105,6 +105,49 @@ fn git_snapshot_records_common_directory_roots_and_head_from_git() {
     );
 }
 
+/// A remote Git refuses to print is recorded as unavailable with Git's
+/// reason, not as a repository without an origin.
+#[test]
+fn a_refused_remote_is_unavailable_rather_than_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "fixture command failed");
+    };
+    git(&["init", "--initial-branch=topic"]);
+    git(&[
+        "-c",
+        "user.name=Synthetic",
+        "-c",
+        "user.email=synthetic@example.test",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "root",
+    ]);
+    git(&["remote", "add", "origin", "https://u:p@example.test/r.git"]);
+    git(&["config", "transfer.credentialsInUrl", "die"]);
+    let (identity, repository, unavailable) = git_identity(
+        dir.path(),
+        &paths(dir.path()),
+        Instant::now() + Duration::from_secs(10),
+    )
+    .unwrap();
+    assert_eq!(identity["root_commits"].as_array().unwrap().len(), 1);
+    assert_eq!(repository, None);
+    assert_eq!(unavailable.len(), 1, "{unavailable:?}");
+    assert!(
+        unavailable[0].starts_with("repository: remote unavailable: git failed"),
+        "{unavailable:?}"
+    );
+    assert!(!unavailable[0].contains(":p@"), "{unavailable:?}");
+}
+
 #[test]
 fn the_session_start_snapshot_never_stores_remote_credentials() {
     let dir = tempfile::tempdir().unwrap();

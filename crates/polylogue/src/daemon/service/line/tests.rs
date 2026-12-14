@@ -127,12 +127,8 @@ fn listing_navigation_retains_the_accepted_envelope_and_hit_positions() {
         .collect();
     assert_eq!(
         labels,
-        [paging::PREVIOUS, paging::FIRST, paging::EXPLAIN_FROM_FIRST]
-    );
-    original.cursor = None;
-    assert_eq!(
-        paging::call(&second.envelope.next, paging::FIRST),
-        Some(&original)
+        [paging::PREVIOUS, paging::EXPLAIN_FROM_FIRST],
+        "the page before the second is the first"
     );
     let back = paging::call(&second.envelope.next, paging::PREVIOUS).unwrap();
     let first = crate::test_answers::ok(Call::from_request(back).answer(&d.daemon));

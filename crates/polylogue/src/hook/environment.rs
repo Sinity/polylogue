@@ -237,8 +237,12 @@ fn git_identity(
     if identity.branch.is_none() {
         unavailable.push("branch: HEAD is detached".to_owned());
     }
-    if identity.remote.is_none() {
-        unavailable.push("repository: no origin remote".to_owned());
+    match (&identity.remote, &identity.remote_unavailable) {
+        (Some(_), _) => {}
+        (None, Some(reason)) => {
+            unavailable.push(format!("repository: remote unavailable: {reason}"))
+        }
+        (None, None) => unavailable.push("repository: no origin remote".to_owned()),
     }
     Ok((
         json!({
