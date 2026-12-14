@@ -641,6 +641,17 @@ impl<'a> Compiler<'a> {
             RowSql::Derived(rows) => Statements::derived(rows, relation.count, relation.members),
             RowSql::Step(_) => unreachable!("the final relation has a statement"),
         };
+        // A keyed answer always counts by its own statement; the drivers
+        // that supply page keys exist only where keys are hydrated.
+        debug_assert!(
+            statements.hydration.is_some()
+                || (statements.search.is_none() && statements.similar.is_none()),
+            "search and similarity drivers need hydration"
+        );
+        debug_assert!(
+            statements.hydration.is_none() || statements.count.is_some(),
+            "a keyed answer has a count"
+        );
         let (why, why_of, why_defaults) = self.why;
         Program {
             query: self.text.to_owned(),
