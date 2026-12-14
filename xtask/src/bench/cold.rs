@@ -53,7 +53,7 @@ pub struct ColdArgs {
     pub sample: PathBuf,
     /// Read the whole inventoried population where it lies instead of a
     /// sample copy: no draw, caps or copies. Its home is read in place and
-    /// made read-only for the daemon, whose state stays in the run.
+    /// made read-only for the daemon's unit, whose state stays in the run.
     #[arg(long)]
     pub population: bool,
     /// The `polylogue` executable to measure.

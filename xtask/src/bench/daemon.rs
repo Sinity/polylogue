@@ -421,8 +421,9 @@ impl Unit {
                 .arg(format!("MemoryMax={max}"))
                 .args(["-p", "MemorySwapMax=0"]);
         }
+        // No user namespace (`PrivateUsers`): the daemon inspects each
+        // caller's process to attribute its request.
         if !limits.read_only.is_empty() {
-            command.args(["-p", "PrivateUsers=yes"]);
             for path in &limits.read_only {
                 command
                     .arg("-p")
