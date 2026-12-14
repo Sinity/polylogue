@@ -126,6 +126,7 @@ impl WriterSender {
                 "a continuation needs a parse of stored bytes",
             ));
         }
+        let input = batch.input.id.clone();
         let parsed = ParsedBatch::prepare(self, batch, &decoded)?;
         self.archive.store_blobs(decoded)?;
         let (reply, wait) = sync_channel(1);
@@ -138,6 +139,7 @@ impl WriterSender {
                 reply: Reply::Parse { checkpoint, reply },
             }))
             .map_err(|_| StoreError::WriterGone)?;
+        crate::fault::check("write.enqueued", &input)?;
         Ok(wait)
     }
 }

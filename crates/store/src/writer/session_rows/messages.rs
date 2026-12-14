@@ -574,7 +574,7 @@ fn touch_member(
 
 /// A partial view can disagree with another source about a shared
 /// ordinal or complete a version whose hash it does not reproduce. Refuse
-/// that input inside its savepoint, without deciding any display fields.
+/// that input inside its unit, without deciding any display fields.
 pub(in crate::writer) fn validate_sparse(tx: &Connection, touched: &ChangedNames) -> Result<()> {
     if touched.messages.is_empty() && touched.whole.is_empty() {
         return Ok(());
