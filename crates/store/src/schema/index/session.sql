@@ -273,10 +273,12 @@ CREATE TABLE block (
   url               TEXT,
   encrypted         INTEGER NOT NULL DEFAULT 0,
   other_type        TEXT,
-  source_position   TEXT                     -- original u64 position; NULL: the dense position the source implies
+  source_position   TEXT,                    -- original u64 position; NULL: the dense position the source implies
+  -- The search index its text belongs to: 1 prose, 2 tool output.
+  role              INTEGER GENERATED ALWAYS AS (iif(kind IN ('tool_call', 'tool_result'), 2, 1)) VIRTUAL
 ) STRICT;
 CREATE UNIQUE INDEX block_message ON block(message_pk, position);
-CREATE INDEX block_text ON block(text_id) WHERE text_id IS NOT NULL;
+CREATE INDEX block_text ON block(text_id, role) WHERE text_id IS NOT NULL;
 CREATE INDEX block_call ON block(session_pk, call_id) WHERE call_id IS NOT NULL;
 CREATE INDEX block_sparse_source_position ON block(message_pk, source_position)
   WHERE source_position IS NOT NULL AND source_position IS NOT CAST(position AS TEXT);

@@ -2164,7 +2164,7 @@ impl IndexWriterThread {
         let boundary = (|| {
             self.stop.check()?;
             Ok(self.index.prepare_cached(
-                "SELECT text_id, fts_table FROM search_pending ORDER BY text_id DESC, fts_table DESC LIMIT 1"
+                "SELECT text_id, role FROM search_pending ORDER BY text_id DESC, role DESC LIMIT 1"
             )?.query_row([], |row| <crate::text_rows::SearchKey>::try_from(row)).optional()?)
         })();
         match boundary {

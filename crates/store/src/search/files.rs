@@ -242,31 +242,18 @@ fn in_schema(sql: &str, schema: &str) -> String {
     .replace("INSERT INTO ", &format!("INSERT INTO {schema}."))
 }
 
-/// Restore text membership and queue the full-text entries for ordinary
-/// search workers. Refresh authored search text in the same writer
+/// Queue a full-text entry for every text a block names, in each role it
+/// is named in, for the ordinary search workers; the group starts with an
+/// empty set of files. Refresh authored search text in the same writer
 /// transaction. Return the number of entries waiting.
 pub(crate) fn refill(conn: &Connection) -> Result<u64> {
-    conn.execute(
-        "UPDATE text SET indexed = b.bits
-         FROM (SELECT text_id, max(bit) | min(bit) AS bits FROM (
-                   SELECT text_id, iif(kind IN ('tool_result','tool_call'), 2, 1) AS bit
-                   FROM block WHERE text_id IS NOT NULL
-                   UNION ALL
-                   SELECT text_id, 1 FROM document_block WHERE text_id IS NOT NULL)
-               GROUP BY text_id) b
-         WHERE text.id = b.text_id AND text.indexed <> b.bits",
-        [],
-    )?;
-    conn.execute(
-        "UPDATE text SET indexed = 0 WHERE indexed <> 0
-           AND NOT EXISTS (SELECT 1 FROM block WHERE text_id = text.id)
-           AND NOT EXISTS (SELECT 1 FROM document_block WHERE text_id = text.id)",
-        [],
-    )?;
     let waiting = conn.execute(
-        "INSERT OR IGNORE INTO search_pending(text_id, fts_table)
-         SELECT t.id, b.bit FROM text t JOIN (SELECT 1 AS bit UNION ALL SELECT 2) b
-         ON t.indexed & b.bit <> 0",
+        "INSERT INTO search_pending(text_id, role, wanted)
+         SELECT text_id, role, 1 FROM block WHERE text_id IS NOT NULL
+         UNION
+         SELECT text_id, 1, 1 FROM document_block WHERE text_id IS NOT NULL
+         ORDER BY 1, 2
+         ON CONFLICT (text_id, role) DO UPDATE SET wanted = 1",
         [],
     )?;
     crate::alternates::project(conn)?;

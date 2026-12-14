@@ -265,13 +265,13 @@ CREATE TABLE row_key_state (
   entries           INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;
 
--- One distinct text: its hashes, search membership and place in a content group.
+-- One distinct text: its hash and place in a content group.
 -- A text stays while a block row names it or a statement lists it.
--- parse_holds counts statements, once per text per statement.
+-- parse_holds counts statements, once per text per statement. Which search
+-- indexes hold it follows from the blocks naming it (search.sql).
 CREATE TABLE text (
   id                INTEGER PRIMARY KEY AUTOINCREMENT, -- the rowid of its full-text entries; never reused
   hash              BLOB NOT NULL,           -- BLAKE3 of the UTF-8 text; vectors are keyed by it; one row per hash (row_keys.rs)
-  indexed           INTEGER NOT NULL DEFAULT 0, -- bit 1: in text_fts; bit 2: in output_fts
   group_id          INTEGER NOT NULL REFERENCES content_group(id),
   start             INTEGER NOT NULL,
   length            INTEGER NOT NULL,

@@ -13,7 +13,7 @@ use crate::writer::search::{SETTLES_IN_FLIGHT, SearchWait, Worker, answer_settle
 use std::sync::mpsc::{Sender, channel};
 use std::time::Duration;
 
-/// The prose index's bit in `text.indexed` and `search_pending.fts_table`.
+/// The prose index's role in `block.role` and `search_pending.role`.
 const PROSE: i64 = 1;
 
 enum Event {
@@ -68,7 +68,7 @@ impl Settles {
         let index = rusqlite::Connection::open(&index_db).unwrap();
         index.busy_timeout(Duration::from_secs(30)).unwrap();
         let queued: Vec<i64> = index
-            .prepare("SELECT text_id FROM search_pending WHERE fts_table = 1 ORDER BY text_id")
+            .prepare("SELECT text_id FROM search_pending WHERE role = 1 ORDER BY text_id")
             .unwrap()
             .query_map([], |row| row.get(0))
             .unwrap()
@@ -191,28 +191,20 @@ impl Settles {
         self.received + self.answering.take().map_or(0, |a| a.join().unwrap())
     }
 
-    /// A block holding `text` is written (`member`) or its last one goes,
-    /// as the writer's membership triggers do.
+    /// The document blocks naming `text` come back (`member`) or leave,
+    /// in one transaction; the membership triggers queue the change.
     fn set_member(&self, text: i64, member: bool) {
         let tx = self.index.unchecked_transaction().unwrap();
-        tx.execute(
-            "INSERT OR IGNORE INTO search_pending(text_id, fts_table) VALUES (?1, ?2)",
-            [text, PROSE],
-        )
-        .unwrap();
-        let set = if member {
-            "UPDATE text SET indexed = indexed | ?2 WHERE id = ?1"
-        } else {
-            "UPDATE text SET indexed = indexed & ~?2 WHERE id = ?1"
-        };
-        tx.execute(set, [text, PROSE]).unwrap();
+        flip_member(&tx, text, member);
         tx.commit().unwrap();
     }
 
+    /// Whether a block in the prose role names `text`.
     fn member(&self, text: i64) -> bool {
         self.index
             .query_row(
-                "SELECT indexed & ?2 <> 0 FROM text WHERE id = ?1",
+                "SELECT EXISTS(SELECT 1 FROM document_block WHERE text_id = ?1)
+                    OR EXISTS(SELECT 1 FROM block WHERE text_id = ?1 AND role = ?2)",
                 [text, PROSE],
                 |row| row.get(0),
             )
@@ -222,7 +214,7 @@ impl Settles {
     fn pending(&self, text: i64) -> bool {
         self.index
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM search_pending WHERE text_id = ?1 AND fts_table = ?2)",
+                "SELECT EXISTS(SELECT 1 FROM search_pending WHERE text_id = ?1 AND role = ?2)",
                 [text, PROSE],
                 |row| row.get(0),
             )
@@ -240,13 +232,35 @@ impl Settles {
             .query_row(
                 &format!(
                     "SELECT EXISTS(SELECT 1 FROM {}_docsize WHERE id = ?1)",
-                    crate::search::table_of_bit(PROSE)
+                    crate::search::table_of_role(PROSE)
                 ),
                 [text],
                 |row| row.get(0),
             )
             .unwrap()
     }
+}
+
+/// Moves the document blocks naming `text` back from (`member`) or into a
+/// side table of this connection, through the ordinary delete and insert
+/// the membership triggers follow.
+fn flip_member(conn: &rusqlite::Connection, text: i64, member: bool) {
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS held_back AS SELECT * FROM main.document_block WHERE 0",
+    )
+    .unwrap();
+    let (from, to) = if member {
+        ("temp.held_back", "main.document_block")
+    } else {
+        ("main.document_block", "temp.held_back")
+    };
+    conn.execute(
+        &format!("INSERT INTO {to} SELECT * FROM {from} WHERE text_id = ?1"),
+        [text],
+    )
+    .unwrap();
+    conn.execute(&format!("DELETE FROM {from} WHERE text_id = ?1"), [text])
+        .unwrap();
 }
 
 fn answer(index: &rusqlite::Connection, request: IndexWriterMessage) {
@@ -434,12 +448,7 @@ fn a_settle_in_an_open_batch_is_answered_at_its_commit(member_at_end: bool) {
     // current and removes it.
     s.set_member(text, !member_at_end);
     s.index.execute_batch("BEGIN").unwrap();
-    let flip = if member_at_end {
-        "UPDATE text SET indexed = indexed | ?2 WHERE id = ?1"
-    } else {
-        "UPDATE text SET indexed = indexed & ~?2 WHERE id = ?1"
-    };
-    s.index.execute(flip, [text, PROSE]).unwrap();
+    flip_member(&s.index, text, member_at_end);
     let IndexWriterMessage::SearchSettle(entries, reply) = s.unanswered.remove(0) else {
         panic!("expected a settle");
     };
