@@ -111,7 +111,10 @@ fn reading_an_aliased_session_again_keeps_unchanged_and_rewritten_event_ids() {
         "copied",
         Route::Capture,
         0,
-        vec![row(1, copied_prompt)],
+        vec![MessageRow {
+            id_kind: polylogue_model::IdKind::Content,
+            ..row(1, copied_prompt)
+        }],
         &[],
     );
     source.parse[0]
@@ -199,11 +202,17 @@ fn a_copied_session_finds_its_parses_through_both_renamed_id_forms() {
         Route::Capture,
         0,
         vec![
-            row(1, message("ai-studio:content-copy~tilde", "tilde form")),
-            row(
-                2,
-                message("ai-studio:12:content-copy#scoped", "scoped form"),
-            ),
+            MessageRow {
+                id_kind: polylogue_model::IdKind::Content,
+                ..row(1, message("ai-studio:content-copy~tilde", "tilde form"))
+            },
+            MessageRow {
+                id_kind: polylogue_model::IdKind::Scoped,
+                ..row(
+                    2,
+                    message("ai-studio:12:content-copy#scoped", "scoped form"),
+                )
+            },
         ],
         &[],
     );

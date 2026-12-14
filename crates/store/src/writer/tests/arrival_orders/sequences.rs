@@ -299,11 +299,11 @@ fn a_source_parsed_again_with_another_block_shows_that_block() {
     );
 }
 
-/// A message of the session names its parent and a call in the copy. The
-/// session's record of the copy arrives before or after the message: the
-/// parent and the call are named as the session shows them.
+/// A message of the session names its parent and a call by names of the
+/// copy that no statement of the copy declares. Whenever the session's
+/// record of the copy arrives, they are kept as the source wrote them.
 #[test]
-fn a_parent_and_a_call_in_the_copy_are_renamed_when_the_record_arrives_later() {
+fn a_parent_and_a_call_named_in_an_unstated_copy_message_are_kept_in_every_order() {
     let world = World {
         inputs: vec![
             input(
@@ -335,7 +335,7 @@ fn a_parent_and_a_call_in_the_copy_are_renamed_when_the_record_arrives_later() {
             &w,
             "SELECT m.parent_id, b.call_id FROM message m JOIN block b ON b.message_pk = m.pk"
         ),
-        [json!({"parent_id": "claude-code:s~t0", "call_id": "s~t0:code1"})]
+        [json!({"parent_id": "claude-code:c~t0", "call_id": "c~t0:code1"})]
     );
 }
 
@@ -489,11 +489,12 @@ fn a_copy_shown_in_a_session_returns_to_itself_when_a_second_session_claims_it()
     );
 }
 
-/// One step states an event twice: once following the copy's message and
-/// once following the session's. The session records the copy, so both are
-/// one event; it has one row.
+/// One step states an event twice: once following a name of the copy and
+/// once following the session's message. No statement of the copy declares
+/// that name, so it is not renamed with the copy: the two events stay two,
+/// the copy's unresolved, in every order.
 #[test]
-fn one_step_stating_an_event_under_the_copy_and_the_session_writes_one_row() {
+fn one_step_stating_an_event_after_an_unstated_copy_name_keeps_two_rows() {
     let world = World {
         inputs: vec![
             input(
@@ -540,7 +541,10 @@ fn one_step_stating_an_event_under_the_copy_and_the_session_writes_one_row() {
             &w,
             "SELECT e.position, (SELECT count(*) FROM event_parse) AS statements FROM event e"
         ),
-        [json!({"position": 10, "statements": 2})]
+        [
+            json!({"position": 0, "statements": 2}),
+            json!({"position": 10, "statements": 2})
+        ]
     );
 }
 
@@ -1087,11 +1091,11 @@ fn an_outcome_reported_under_a_copy_pairs_when_the_record_arrives_last() {
     );
 }
 
-/// The call can also arrive after both the record of the copy and the
-/// outcome the copy states for it under the copy's name for the call
-/// (`c~t2`): the call is paired with it as in every other order.
+/// An outcome the copy states for a call named after a message the copy
+/// never states (`c~t2`) names no message of the copy: it is not renamed
+/// to the session's call, which stays unknown, in every order.
 #[test]
-fn an_outcome_reported_under_a_copy_pairs_when_the_call_arrives_last() {
+fn an_outcome_for_a_call_of_an_unstated_copy_message_leaves_the_call_unknown() {
     let world = World {
         inputs: vec![
             input(
@@ -1134,7 +1138,7 @@ fn an_outcome_reported_under_a_copy_pairs_when_the_call_arrives_last() {
         ],
     );
     assert_eq!(query(&w, &calls()).len(), 1);
-    assert_eq!(query(&w, &calls())[0]["outcome"], "ok");
+    assert_eq!(query(&w, &calls())[0]["outcome"], "unknown");
 }
 
 /// A second session records the copy too: the copy's outcome is the first
@@ -2178,10 +2182,10 @@ fn a_message_under_a_copys_id_joins_the_copys_statement_when_its_session_records
 fn the_copy_sequences_give_the_same_rows_in_pages_of_one_and_two_events() {
     for events in [1, 2] {
         crate::writer::session_rows::set_events_per_page(events);
-        a_parent_and_a_call_in_the_copy_are_renamed_when_the_record_arrives_later();
+        a_parent_and_a_call_named_in_an_unstated_copy_message_are_kept_in_every_order();
         a_copy_claimed_by_a_second_session_leaves_the_firsts_summaries();
         a_copy_shown_in_a_session_returns_to_itself_when_a_second_session_claims_it();
-        one_step_stating_an_event_under_the_copy_and_the_session_writes_one_row();
+        one_step_stating_an_event_after_an_unstated_copy_name_keeps_two_rows();
         an_outcome_reported_under_a_copy_pairs_when_the_record_arrives_last();
     }
 }

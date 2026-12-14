@@ -463,6 +463,17 @@ impl<'c> CompositionWork<'_, 'c> {
     }
 
     fn run(&mut self, mut touched: ChangedNames) -> Result<()> {
+        // A reference names a content or scoped message by the kind its
+        // statement declares, so a statement arriving or leaving can rename
+        // references other statements make in the session the name is
+        // shown in. Only a claimed session's names are ever renamed.
+        for session in std::mem::take(&mut touched.named_sessions) {
+            if self.ids.claimed(&session)? {
+                let shown = self.ids.session(&session)?;
+                touched.whole.insert(session);
+                touched.whole.insert(shown);
+            }
+        }
         self.affected_event_sessions(&mut touched)?;
         let ChangedNames {
             sessions,
@@ -472,6 +483,7 @@ impl<'c> CompositionWork<'_, 'c> {
             message_facts,
             events,
             event_rows: _,
+            named_sessions: _,
             newly_stated,
             links,
             documents,
