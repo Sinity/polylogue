@@ -311,6 +311,37 @@ impl StoreError {
         }
     }
 
+    /// Whether this ended a unit as a refusal of its rows (a race with the
+    /// stored state, rows that conflict), not as a failure of storage,
+    /// SQLite or the writer.
+    pub(crate) fn is_refusal(&self) -> bool {
+        !matches!(
+            self,
+            Self::Sqlite(_)
+                | Self::Io(_)
+                | Self::Blobs(_)
+                | Self::BlobCorrupt(_)
+                | Self::StorageFailed(_)
+                | Self::Stopped
+                | Self::WriterGone
+        )
+    }
+
+    /// The answer of a unit whose batch rolled back because another unit of
+    /// it was refused after changing rows: stale, so its chain stays pending
+    /// and is read again at once. A stop stays a stop.
+    pub(crate) fn beside_failed_unit(&self) -> Self {
+        if matches!(self, Self::Stopped) {
+            return Self::Stopped;
+        }
+        Self::Failed(polylogue_model::Failure::stated(
+            "an index batch",
+            polylogue_model::Cause::Transient,
+            polylogue_model::Code::Stale,
+            format!("rolled back with a unit beside it that was refused: {self}"),
+        ))
+    }
+
     /// A stored value at `column` of the row being decoded that this build
     /// cannot read back.
     pub(crate) fn stored(column: usize, reason: impl Into<String>) -> Self {

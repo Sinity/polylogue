@@ -26,6 +26,13 @@ pub struct WriterRecord {
     pub batches_ended: [u64; 7],
     /// Parse units attempted, including units that rolled back.
     pub units: u64,
+    /// Units the writer refused (a race with the stored state, rows that
+    /// conflict): those refused before changing a row leave their batch
+    /// whole.
+    pub units_refused: u64,
+    /// Open batches a unit's failure rolled back, with the units already in
+    /// them, which catch-up reads again.
+    pub batches_lost: u64,
     /// Destinations evaluated at publication, including work rolled back.
     pub messages: u64,
     /// Destinations reconsidered without creating a new display row.
@@ -88,6 +95,8 @@ static RECORD: Mutex<WriterRecord> = Mutex::new(WriterRecord {
     commits_by: [0; 5],
     batches_ended: [0; 7],
     units: 0,
+    units_refused: 0,
+    batches_lost: 0,
     messages: 0,
     composed_messages: 0,
     sessions_composed_whole: 0,
@@ -160,7 +169,8 @@ impl WriterRecord {
     pub fn line(&self) -> String {
         let per = |n: u64| n as f64 / self.messages.max(1) as f64;
         format!(
-            "{} transactions, {} batches, {} groups of parsed rows, {} messages ({} new, {} reconsidered), {} rows, \
+            "{} transactions, {} batches ({} lost to a unit's failure), {} groups of parsed rows \
+             ({} refused), {} messages ({} new, {} reconsidered), {} rows, \
              {} statements ({:.1} per message, {:.1} writing parse rows), \
              {} VM steps ({:.0} per message, {:.0} writing parse rows), \
              {} pages written ({:.2} per message), {} sessions composed whole; parse rows {:.3} s, compose {:.3} s, \
@@ -176,7 +186,9 @@ impl WriterRecord {
              {} no catch-up in them, {} their size or age, {} no group arriving",
             self.transactions,
             self.batches,
+            self.batches_lost,
             self.units,
+            self.units_refused,
             self.messages,
             self.inserted_messages,
             self.composed_messages,
@@ -438,6 +450,16 @@ pub(super) fn checkpointed(pages: u64, time: Duration, stopped_short: bool) {
     record.checkpoint_pages += pages;
     record.checkpoint_time += time;
     record.copies_stopped_short += u64::from(stopped_short);
+}
+
+/// The writer refused a unit.
+pub(super) fn unit_refused() {
+    RECORD.locked().units_refused += 1;
+}
+
+/// A unit's failure rolled back the open batch it joined.
+pub(super) fn batch_lost() {
+    RECORD.locked().batches_lost += 1;
 }
 
 /// A reader kept a wholly copied log from being truncated.

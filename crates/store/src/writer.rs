@@ -19,9 +19,11 @@
 //!
 //! **Batches.** One `index.db` transaction holds a batch of independent
 //! units: each group of parsed rows, summary write or search update. The
-//! first unit can roll back the empty transaction; later units run inside
-//! savepoints, so a refused unit rolls back alone and its neighbours in the
-//! queue never run again to find out which one failed. Each parse unit
+//! first unit begins the transaction and later units join it without a
+//! savepoint ([`crate::unit`]). A unit checks the races that refuse it
+//! before it changes a row, leaving the batch whole; one refused after
+//! rolls the batch back, its neighbours are answered as stale and read
+//! again, and its input's next unit gets a batch of its own. Each parse unit
 //! writes its statements, checks that the partial parses of one version
 //! agree, and withdraws statements missing from its last part before it is
 //! accepted. Only accepted units contribute changed names and earliest
@@ -611,6 +613,8 @@ impl IndexWriter {
         let mut inner = IndexWriterThread {
             foreground_summaries: HashSet::new(),
             batch: None,
+            isolated: HashSet::new(),
+            lost_batch: None,
             log_copier: log_copy::LogCopier::start(path.clone(), queue.clone())?,
             page_bytes,
             copying: None,
@@ -1012,6 +1016,14 @@ struct IndexWriterThread {
     foreground_summaries: HashSet<i64>,
     /// The index transaction the writer has open across turns.
     batch: Option<OpenBatch>,
+    /// Inputs whose unit, refused after changing rows, rolled back a batch
+    /// other units had joined. Their next unit starts a batch of its own,
+    /// so a unit that always fails takes no other unit down with it.
+    isolated: HashSet<String>,
+    /// Set when a failed unit lost the open batch: whether because it was
+    /// refused (`true`), not because storage or SQLite ended the
+    /// transaction.
+    lost_batch: Option<bool>,
     /// Copies the index log into the index between batches.
     log_copier: log_copy::LogCopier,
     /// The index's page size.
@@ -1247,6 +1259,12 @@ impl IndexWriterThread {
     /// is told. The inputs it covered are still pending by their stored
     /// parse positions.
     fn lose_batch(&mut self, batch: OpenBatch, error: &StoreError) {
+        self.lose_batch_reporting(batch, error, true);
+    }
+
+    /// `report`: whether the loss is the writer's failure, or a refused
+    /// unit's, which is answered to that unit.
+    fn lose_batch_reporting(&mut self, batch: OpenBatch, error: &StoreError, report: bool) {
         if !self.index.is_autocommit() && self.index.execute_batch("ROLLBACK").is_err() {
             batch.publisher.resolve(PublicationOutcome::Unknown);
             self.stop.cancel();
@@ -1255,7 +1273,7 @@ impl IndexWriterThread {
         let failure = polylogue_model::Failure::new("an index batch did not commit", error);
         // A stop interrupts the statement in progress, and the batch with
         // it: that is the stop taking effect, not a failure.
-        if !self.stop.is_cancelled() {
+        if report && !self.stop.is_cancelled() {
             self.report.errors.push(failure.clone());
             crate::log!(error, "writer: an index batch did not commit: {error}");
         }
@@ -1267,14 +1285,31 @@ impl IndexWriterThread {
         }
     }
 
-    /// A unit failed inside the open batch. SQLite ends the whole
-    /// transaction itself after some failures (a full disk, an interrupt);
-    /// the batch is then lost with it.
-    fn after_failed_unit(&mut self, error: &StoreError) {
+    /// A unit failed. One refused before it changed a row leaves the open
+    /// batch whole. One refused after rolled the batch back ([`crate::unit`]):
+    /// the units already in it are answered as stale and read again at
+    /// once, and the refused unit's input gets a batch of its own next time.
+    /// When storage or SQLite ended the transaction (a full disk, an I/O
+    /// error, a trigger's `RAISE`), the batch is lost with that error and
+    /// reported, as before.
+    fn after_failed_unit(&mut self, error: &StoreError, inputs: &[&str]) {
+        let unit_rolled_back = crate::unit::take_rolled_back();
+        if error.is_refusal() {
+            record::unit_refused();
+        }
         if self.index.is_autocommit()
             && let Some(batch) = self.batch.take_if(|batch| batch.pending.is_some())
         {
-            self.lose_batch(batch, error);
+            let refused = unit_rolled_back && error.is_refusal();
+            self.lost_batch = Some(refused);
+            if refused {
+                record::batch_lost();
+                self.isolated
+                    .extend(inputs.iter().map(|&input| input.to_owned()));
+                self.lose_batch_reporting(batch, &error.beside_failed_unit(), false);
+            } else {
+                self.lose_batch(batch, error);
+            }
         }
     }
 
@@ -1709,7 +1744,7 @@ impl IndexWriterThread {
                             });
                         }
                     }
-                    Err(error) => self.after_failed_unit(error),
+                    Err(error) => self.after_failed_unit(error, &[]),
                 }
                 let claims = std::mem::take(&mut write.claims);
                 let cache_update = result
@@ -1785,7 +1820,7 @@ impl IndexWriterThread {
                         });
                     }
                     Ok(_) => {}
-                    Err(error) => self.after_failed_unit(error),
+                    Err(error) => self.after_failed_unit(error, &[]),
                 }
                 if search_waited
                     && result.is_ok()
@@ -1929,7 +1964,11 @@ impl IndexWriterThread {
             }
             for (budget, reply) in recomputes.drain(..) {
                 let _doing = crate::activity::doing("recomputing an index group");
-                let _ = reply.send(self.recompute_step(budget));
+                let result = self.recompute_step(budget);
+                if let Err(error) = &result {
+                    self.after_failed_unit(error, &[]);
+                }
+                let _ = reply.send(result);
             }
             if let Some(counts) = counts_cache.drain(..).next_back()
                 && let Err(error) =
@@ -1945,6 +1984,7 @@ impl IndexWriterThread {
                     tx.commit()
                 })();
                 if let Err(error) = written {
+                    self.after_failed_unit(&error, &[]);
                     crate::log!(warning, "writer: stage runs: {error}");
                 }
             }
@@ -2427,7 +2467,7 @@ impl IndexWriterThread {
         answers: &mut Vec<Result<Option<ParseCommitted>>>,
     ) {
         let start = answers.len();
-        let had_batch = self.batch.is_some();
+        self.lost_batch = None;
         let replay = parsed.replay && batches.iter().all(cancellable_catch_up);
         let mut write = |writer: &mut Self| {
             writer.write_uninterrupted(
@@ -2451,9 +2491,13 @@ impl IndexWriterThread {
             }
             Err(error) => {
                 answers.truncate(start);
-                if had_batch && self.batch.is_none() {
+                if let Some(refused) = self.lost_batch.take() {
                     for answer in answers.iter_mut().filter(|answer| answer.is_ok()) {
-                        *answer = Err(error.for_group_member());
+                        *answer = Err(if refused {
+                            error.beside_failed_unit()
+                        } else {
+                            error.for_group_member()
+                        });
                     }
                 }
                 answers.extend((1..batches.len()).map(|_| Err(error.for_group_member())));
@@ -2521,12 +2565,26 @@ impl IndexWriterThread {
         }
         let inputs: Vec<&str> = batches.iter().map(|b| b.source.input.id.as_str()).collect();
         let settling = Settling::of(batches.iter().map(|b| (b, unwaited)));
-        let messages =
-            self.commit_parse_rows(&inputs, None, settling, |tx, archive, changes, touched| {
+        let preflight = |tx: &Connection, archive: &Connection| {
+            for (b, chain) in batches.iter().zip(&chains) {
+                if let Some(checkpoint) = checkpoint {
+                    checkpoint.check_source(archive)?;
+                    checkpoint.check_state(tx)?;
+                }
+                rows::preflight(tx, &b.source, *chain, rows::AppendMode::Step, &b.parts)?;
+            }
+            Ok(())
+        };
+        let messages = self.commit_parse_rows(
+            &inputs,
+            None,
+            settling,
+            preflight,
+            |tx, archive, changes, touched| {
                 for (b, chain) in batches.iter().zip(&chains) {
                     if let Some(checkpoint) = checkpoint {
                         checkpoint.check_source(archive)?;
-                        // An earlier member of this same savepoint can
+                        // An earlier member of this same unit can
                         // have replaced the checkpoint since preflight.
                         checkpoint.check_state(tx)?;
                     }
@@ -2564,7 +2622,8 @@ impl IndexWriterThread {
                     answers.push(Ok(report));
                 }
                 Ok(())
-            })?;
+            },
+        )?;
         let batch = self
             .batch
             .as_mut()
@@ -2600,6 +2659,7 @@ impl IndexWriterThread {
         inputs: &[&str],
         reparsed: Option<&str>,
         settling: Settling,
+        preflight: impl FnOnce(&Connection, &Connection) -> Result<()>,
         write: impl FnOnce(
             &Connection,
             &Connection,
@@ -2607,7 +2667,15 @@ impl IndexWriterThread {
             &mut parses::ChangedNames,
         ) -> Result<()>,
     ) -> Result<u64> {
-        match self.write_parse_rows(inputs, reparsed, settling, write) {
+        if inputs.iter().any(|&input| self.isolated.remove(input))
+            && self
+                .batch
+                .as_ref()
+                .is_some_and(|batch| batch.pending.is_some())
+        {
+            self.commit_batch(record::Ended::Request);
+        }
+        match self.write_parse_rows(inputs, reparsed, settling, preflight, write) {
             Ok((messages, commit_time)) => {
                 self.after_commit(AfterCommit {
                     content: true,
@@ -2619,18 +2687,21 @@ impl IndexWriterThread {
                 Ok(messages)
             }
             Err(error) => {
-                self.after_failed_unit(&error);
+                self.after_failed_unit(&error, inputs);
                 Err(error)
             }
         }
     }
 
     /// Writes one unit and returns its message row changes and commit time.
+    /// `preflight` reads the index and the archive before the unit changes
+    /// a row: the races it refuses leave an open batch whole.
     fn write_parse_rows(
         &mut self,
         inputs: &[&str],
         reparsed: Option<&str>,
         settling: Settling,
+        preflight: impl FnOnce(&Connection, &Connection) -> Result<()>,
         write: impl FnOnce(
             &Connection,
             &Connection,
@@ -2646,6 +2717,7 @@ impl IndexWriterThread {
         // The next unit in this batch may already depend on a newer commit.
         // Keep the source pinned only for this unit, even on rollback.
         let archive = self.archive_reads.unchecked_transaction()?;
+        preflight(&tx, &archive)?;
         self.consult(&tx, &archive, ArchiveSchema::Inputs)?;
         let previous = crate::read::completeness::parsing_commit(&tx)?;
         let counter = bump_counter(&tx)?;
@@ -2658,6 +2730,10 @@ impl IndexWriterThread {
             ..Default::default()
         };
         write(&tx, &archive, &unit.changes, &mut unit.names)?;
+        crate::fault::check(
+            "write.unit_rows",
+            inputs.first().copied().unwrap_or_default(),
+        )?;
         archive.commit()?;
         unit.finish_chains(&tx)?;
         crate::fault::check("write.index_commit", "")?;

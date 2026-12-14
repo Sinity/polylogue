@@ -8,7 +8,7 @@
 
 use super::{Kind, Output, Summary};
 use crate::Result;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 
 pub(super) const SUMMARY: Summary = Summary {
     name: "repository",
@@ -51,4 +51,118 @@ pub(super) fn apply(
     )?
     .execute(params![session_pk, repo, root])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::fixture::writer::WriterArchive;
+    use rusqlite::{Connection, OptionalExtension};
+
+    /// The whole-view scan this lookup replaced: the reference result.
+    fn scanned(conn: &Connection, cwd: &str) -> Option<(Option<String>, Option<String>)> {
+        conn.query_row(
+            &format!(
+                "SELECT remote, json_extract(root_commits, '$[0]') FROM repository_shown
+                 WHERE {} ORDER BY length(path) DESC LIMIT 1",
+                crate::session_sql::path_under_column("?1", "path")
+            ),
+            [cwd],
+            |r| <(_, _)>::try_from(r),
+        )
+        .optional()
+        .unwrap()
+    }
+
+    fn index_with(paths: &[&str]) -> (WriterArchive, Connection) {
+        let mut w = WriterArchive::new();
+        w.writer.stop();
+        let index = crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP)
+            .unwrap();
+        index
+            .execute("INSERT INTO input_key(pk, id) VALUES (1, 'synthetic')", [])
+            .unwrap();
+        for path in paths {
+            index
+                .execute(
+                    "INSERT INTO repository(input_pk, chain, path, remote, root_commits)
+                     VALUES (1, 0, ?1, 'remote:' || ?1, json_array('root:' || ?1))",
+                    [path],
+                )
+                .unwrap();
+        }
+        (w, index)
+    }
+
+    #[test]
+    fn the_longest_containing_lookup_wins_as_the_whole_scan_chose() {
+        let (_w, index) = index_with(&[
+            "/r",
+            "/r/x",
+            "/r/x/",
+            "/r/x/inner",
+            "/r/xy",
+            "/q//",
+            "/",
+            "/s/t",
+            "rel",
+        ]);
+        let named = |p: &str| Some((Some(format!("remote:{p}")), Some(format!("root:{p}"))));
+        let cases = [
+            ("/r/x/inner/deep", named("/r/x/inner")),
+            ("/r/x/inner", named("/r/x/inner")),
+            ("/r/x/innerz", named("/r/x/")),
+            ("/r/x", named("/r/x/")),
+            ("/r/xy/z", named("/r/xy")),
+            ("/r/other", named("/r")),
+            ("/q", named("/q//")),
+            ("/q/a", named("/q//")),
+            ("/elsewhere", named("/")),
+            ("/", named("/")),
+            ("/s/t/", named("/s/t")),
+            ("rel/a", named("rel")),
+            ("other-relative", None),
+            ("", None),
+        ];
+        for (cwd, expected) in cases {
+            assert_eq!(super::containing(&index, cwd).unwrap(), expected, "{cwd}");
+            assert_eq!(scanned(&index, cwd), expected, "{cwd}");
+        }
+    }
+
+    #[test]
+    fn a_directory_no_lookup_contains_has_no_repository() {
+        let (_w, index) = index_with(&["/r/x", "/r/x/inner"]);
+        assert_eq!(super::containing(&index, "/r/xz").unwrap(), None);
+        assert_eq!(super::containing(&index, "/elsewhere").unwrap(), None);
+    }
+
+    #[test]
+    #[ignore = "timing: run with --ignored --nocapture"]
+    fn lookup_timing_over_thousands_of_repositories() {
+        let paths: Vec<String> = (0..5000)
+            .map(|i| format!("/home/u/src/group{}/repo{i}", i % 50))
+            .collect();
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let (_w, index) = index_with(&refs);
+        let cwds: Vec<String> = (0..500)
+            .map(|i| format!("/home/u/src/group{}/repo{}/crates/x", i % 50, i * 7))
+            .collect();
+        for cwd in &cwds {
+            assert_eq!(
+                super::containing(&index, cwd).unwrap(),
+                scanned(&index, cwd)
+            );
+        }
+        let start = std::time::Instant::now();
+        for cwd in &cwds {
+            std::hint::black_box(scanned(&index, cwd));
+        }
+        let old = start.elapsed();
+        let start = std::time::Instant::now();
+        for cwd in &cwds {
+            std::hint::black_box(super::containing(&index, cwd).unwrap());
+        }
+        let new = start.elapsed();
+        eprintln!("5000 repositories, 500 lookups: scan {old:?}, candidates {new:?}");
+    }
 }

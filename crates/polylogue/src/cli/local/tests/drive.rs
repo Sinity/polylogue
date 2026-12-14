@@ -344,7 +344,9 @@ fn install_drive_authorizes_reopens_collects_and_removes_through_one_token() {
 #[test]
 fn install_drive_refused_callback_and_exchange_keep_credentials_absent() {
     // The last field is how many token exchanges the case reaches: none when
-    // the callback is refused, one when the provider refuses the exchange.
+    // the callback is refused, one when the provider refuses the exchange. A
+    // callback with another state is ignored, so that case ends only at its
+    // deadline.
     for (consent, status, token, exchanges) in [
         (Consent::Deny, 200, json!({"refresh_token":"unexpected"}), 0),
         (
@@ -369,8 +371,13 @@ fn install_drive_refused_callback_and_exchange_keep_credentials_absent() {
     ] {
         let (_dir, _fixture, startup) = setup(Some("synthetic-client"));
         let server = Provider::new(consent, status, token, 200);
+        let deadline: &[&str] = if matches!(consent, Consent::WrongState) {
+            &["--deadline", "10"]
+        } else {
+            &[]
+        };
         assert_eq!(
-            install(&startup, &server.driver(), &[]).0,
+            install(&startup, &server.driver(), deadline).0,
             ExitCode::from(4)
         );
         assert!(!token_path(&startup.engine.state_dir()).exists());
