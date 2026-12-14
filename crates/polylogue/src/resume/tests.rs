@@ -4,7 +4,9 @@ use super::*;
 fn resume_runs_each_harness_command() {
     let id = "7f3a2c10-0001-4000-8000-000000000001";
     let s = SessionId::parse(&format!("claude-code:{id}")).unwrap();
-    let c = harness_resume(&s, Some("/workspace/project x/repo")).unwrap();
+    let c = harness_resume(&s, Some("/workspace/project x/repo"))
+        .unwrap()
+        .unwrap();
     assert_eq!(
         (c.program.as_str(), c.args.as_slice(), c.cwd.as_deref()),
         (
@@ -13,7 +15,9 @@ fn resume_runs_each_harness_command() {
             Some("/workspace/project x/repo")
         )
     );
-    let c = harness_resume(&SessionId::parse(&format!("codex:{id}")).unwrap(), None).unwrap();
+    let c = harness_resume(&SessionId::parse(&format!("codex:{id}")).unwrap(), None)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         (c.program.as_str(), c.args.as_slice(), c.cwd.as_deref()),
         (
@@ -22,10 +26,15 @@ fn resume_runs_each_harness_command() {
             None
         )
     );
-    let c = harness_resume(&SessionId::parse("gemini-cli:0abc").unwrap(), None).unwrap();
+    let c = harness_resume(
+        &SessionId::parse(&format!("gemini-cli:{id}")).unwrap(),
+        None,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(
         (c.program.as_str(), c.args.as_slice(), c.cwd.as_deref()),
-        ("gemini", &["--resume=0abc".to_owned()][..], None)
+        ("gemini", &[format!("--resume={id}")][..], None)
     );
     // An ID from an imported file that is not the harness's own form gets
     // no command, and says why.
@@ -33,13 +42,26 @@ fn resume_runs_each_harness_command() {
         "claude-code:--settings={}",
         "codex:--config=x",
         "codex:0199",
+        "gemini-cli:latest",
+        "gemini-cli:5",
     ] {
         let s = SessionId::parse(hostile).unwrap();
-        assert!(harness_resume(&s, Some("/w")).is_none(), "{hostile}");
+        assert!(harness_resume(&s, Some("/w")).is_err(), "{hostile}");
         assert!(unsafe_native_id(&s).is_some(), "{hostile}");
     }
-    assert!(harness_resume(&SessionId::parse("claude-code:agent-a1").unwrap(), None).is_none());
-    assert!(harness_resume(&SessionId::parse("chatgpt:abc").unwrap(), None).is_none());
+    // A session with no resume command of its own is not an unsafe ID: a
+    // Claude Code subagent resumes through its main session, and Hermes has
+    // no resume command.
+    for none in [
+        "claude-code:agent-a1",
+        "claude-code:7f3a2c10-0002~side-1",
+        "hermes:20260506_061005_d5a35b@profile-default",
+        "chatgpt:abc",
+    ] {
+        let s = SessionId::parse(none).unwrap();
+        assert_eq!(harness_resume(&s, None), Ok(None), "{none}");
+        assert!(unsafe_native_id(&s).is_none(), "{none}");
+    }
 }
 
 #[test]

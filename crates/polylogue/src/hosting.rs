@@ -451,8 +451,11 @@ pub(crate) fn spawn_host(
         .arg(harness)
         .arg("--socket")
         .arg(socket)
-        .arg("--cwd")
-        .arg(cwd)
+        .arg({
+            let mut flag = std::ffi::OsString::from("--cwd=");
+            flag.push(cwd);
+            flag
+        })
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::inherit());

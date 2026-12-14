@@ -142,6 +142,36 @@ fn resume_dry_run_without_a_directory_is_refused() {
             "directory_unknown: the session recorded no directory to resume in; continue with context instead: polylogue session:claude-code:{id} brief"
         )
     );
+    // A session with no resume command of its own gets the typed refusal,
+    // not an unsafe-ID one.
+    std::fs::write(
+        d.home.join(".claude/projects/-p/agent-a1.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "type": "user", "uuid": "u10", "sessionId": "agent-a1",
+                "timestamp": "2026-03-01T10:00:00Z",
+                "message": {"role": "user", "content": "a subagent"}
+            })
+        ),
+    )
+    .unwrap();
+    d.wait_for(|status| status["store"]["messages"] == 3);
+    let answer = crate::test_answers::line(
+        Call::new(
+            "rows",
+            json!({
+                "selection": "session:claude-code:agent-a1", "dry_run": true,
+                "steps": [{"verb": "resume"}],
+            }),
+        )
+        .answer(&d.daemon),
+    );
+    let outcome = &answer["reply"]["steps"][0]["outcome"];
+    assert_eq!(
+        outcome["refusal"]["reason"]["name"], "no_harness_resume",
+        "{answer}"
+    );
     // The synthetic `s1` is not an ID Claude Code issues, so it is never
     // put in a resume command.
     assert_eq!(

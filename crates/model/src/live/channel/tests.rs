@@ -387,10 +387,21 @@ fn both_resume_lines_refuse_what_is_not_resumed_on_its_own() {
     );
     let gemini = harness("gemini-cli").unwrap();
     assert_eq!(
-        gemini.resume_command("s1", None).unwrap().unwrap(),
-        ["gemini", "--resume=s1"]
+        gemini.resume_command(main, None).unwrap().unwrap(),
+        ["gemini", &format!("--resume={main}")]
     );
-    assert_eq!(gemini.resume_command("s1", Some("go")), Ok(None));
+    assert_eq!(gemini.resume_command(main, Some("go")), Ok(None));
+    // `latest` or an index would resume another session.
+    for other in ["latest", "5"] {
+        assert!(gemini.resume_command(other, None).is_err(), "{other}");
+    }
+    let hermes = harness("hermes").unwrap();
+    assert!(
+        hermes
+            .check_native_id("20260506_061005_d5a35b@profile-default")
+            .is_ok()
+    );
+    assert!(hermes.check_native_id("-x@profile").is_err());
 }
 
 /// A native ID comes from imported file content. One its harness does not
@@ -437,8 +448,8 @@ fn a_native_id_the_harness_does_not_issue_is_put_in_no_command() {
             }
         }
     }
-    // Claude Code and Codex issue UUIDs only.
-    for name in ["claude-code", "codex"] {
+    // Claude Code, Codex and Gemini issue UUIDs only.
+    for name in ["claude-code", "codex", "gemini-cli"] {
         assert!(harness(name).unwrap().check_native_id("s1").is_err());
         assert!(
             harness(name)

@@ -132,14 +132,15 @@ fn uuid(id: &str) -> bool {
         })
 }
 
-/// A plain token: ASCII letters, digits, `.`, `_` and `-`, starting with a
-/// letter or digit, at most 128 bytes.
-fn token(id: &str) -> bool {
+/// A Hermes session ID (`20260506_061005_d5a35b@profile-default`): ASCII
+/// letters, digits, `.`, `_`, `@` and `-`, starting with a letter or digit,
+/// at most 128 bytes.
+fn hermes_id(id: &str) -> bool {
     id.len() <= 128
         && id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
         && id
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b'-'))
 }
 
 /// A native ID refused for a harness's command line: it is not an ID the
@@ -298,7 +299,7 @@ pub const HARNESSES: &[Harness] = &[
         resume: Some(&["--resume={id}"]),
         headless_resume: None,
         resumes_alone: every_session,
-        native_id: token,
+        native_id: uuid,
         host: Some(HostProtocol::Acp),
         host_arguments: Some(&["--acp"]),
         inbox: false,
@@ -314,7 +315,7 @@ pub const HARNESSES: &[Harness] = &[
         resume: None,
         headless_resume: None,
         resumes_alone: every_session,
-        native_id: token,
+        native_id: hermes_id,
         host: Some(HostProtocol::Acp),
         host_arguments: Some(&["acp"]),
         inbox: false,
