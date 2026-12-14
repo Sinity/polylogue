@@ -196,33 +196,58 @@ fn exact_cancellation_never_stops_a_new_import_using_the_same_provider() {
     assert_eq!(jobs[1].events.len(), 1);
 }
 
-/// A retried start or stop, as after a lost reply, answers the job its first
-/// attempt chose: a stop retried after a newer job started leaves that job
-/// running.
+/// A reused request ID replays its receipt, however late, with `repeat`
+/// and a note that a new request ID acts again: a replayed stop leaves a
+/// newer job running, and a replayed start answers its own, ended job.
 #[test]
-fn a_retried_start_or_stop_answers_the_job_its_request_chose() {
+fn a_reused_request_id_replays_its_import_receipt_and_says_so() {
     let d = test_daemon::start("import retries");
     let start = || Call::new("import", json!({"paths": ["chatgpt"]})).id("start-1");
     let started = crate::test_answers::ok(start().answer(&d.daemon));
     let id = started["job"]["id"].as_str().unwrap().to_owned();
-    assert_eq!(
-        crate::test_answers::ok(start().answer(&d.daemon))["job"]["id"],
-        id.as_str()
-    );
+    assert!(started.get("repeat").is_none(), "{started}");
 
     let stop = || Call::new("import", json!({"paths": ["chatgpt"], "cancel": true})).id("stop-1");
-    assert_eq!(
-        crate::test_answers::ok(stop().answer(&d.daemon))["job"]["id"],
-        id.as_str()
-    );
+    let stopped = crate::test_answers::ok(stop().answer(&d.daemon));
+    assert_eq!(stopped["job"]["id"], id.as_str());
     let newer = crate::test_answers::ok(import(&d, json!({"paths": ["chatgpt"]})));
     let newer = newer["job"]["id"].as_str().unwrap().to_owned();
     assert_ne!(newer, id);
 
-    let retried = crate::test_answers::ok(stop().answer(&d.daemon));
-    assert_eq!(retried["job"]["id"], id.as_str());
-    assert_eq!(retried["job"]["status"], "cancelled");
+    let replayed = stop().answer(&d.daemon);
+    let shown = format!("{replayed:?}");
+    assert!(shown.contains("a new request ID acts again"), "{shown}");
+    let replayed = crate::test_answers::ok(replayed);
+    assert_eq!(replayed["repeat"], true);
+    assert_eq!(replayed["job"]["id"], id.as_str());
+    assert_eq!(replayed["job"]["status"], "cancelled");
+
+    // The start's job has ended; replaying the start answers it, not the
+    // newer job, and says it is a repeat.
+    let restarted = crate::test_answers::ok(start().answer(&d.daemon));
+    assert_eq!(restarted["repeat"], true);
+    assert_eq!(restarted["job"]["id"], id.as_str());
+    assert_eq!(restarted["job"]["status"], "cancelled");
     let current = crate::test_answers::ok(import(&d, json!({"paths": ["chatgpt"]})));
     assert_eq!(current["job"]["id"], newer.as_str());
     assert_eq!(current["job"]["status"], "waiting");
+}
+
+/// A stop whose request ID already stopped another provider's job is a
+/// conflict, not a replay under the wrong provider.
+#[test]
+fn a_reused_stop_for_another_provider_conflicts() {
+    let d = test_daemon::start("import stop provider");
+    crate::test_answers::ok(import(&d, json!({"paths": ["chatgpt"]})));
+    crate::test_answers::ok(import(&d, json!({"paths": ["grok"]})));
+    let stop = |provider: &str| {
+        Call::new("import", json!({"paths": [provider], "cancel": true}))
+            .id("stop-1")
+            .answer(&d.daemon)
+    };
+    crate::test_answers::ok(stop("chatgpt"));
+    let refused = crate::test_answers::refusal(stop("grok"));
+    assert_eq!(refused.code.as_deref(), Some("conflict"), "{refused:?}");
+    let grok = crate::test_answers::ok(import(&d, json!({"paths": ["grok"]})));
+    assert_eq!(grok["job"]["status"], "waiting");
 }

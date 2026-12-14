@@ -2,7 +2,7 @@
 //! The daemon's writer stores them ([`polylogue_store::import_jobs`]);
 //! this module checks requests and shapes the answers.
 
-use super::actions::{ChatActionRefusal, iso, providers_where, resource_id};
+use super::actions::{ChatActionRefusal, iso, providers_where};
 use polylogue_model::user::NewImportJob;
 use polylogue_model::user::{IMPORT_JOB_CLAIM_MS, ImportJob, ImportJobStatus};
 use serde::{Deserialize, Serialize};
@@ -39,10 +39,21 @@ pub fn new_job(
         })
         .transpose()?;
     Ok(NewImportJob {
-        id: resource_id(request, "import-job", 0),
+        id: job_id(request),
         provider: provider.to_owned(),
         since,
     })
+}
+
+/// The job a start request creates is named by that request, so a retry
+/// of the same request states the same intent and replays its receipt.
+fn job_id(request: &str) -> String {
+    let hash = blake3::derive_key("polylogue import job id", request.as_bytes());
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&hash[..16]);
+    uuid::Builder::from_custom_bytes(bytes)
+        .into_uuid()
+        .to_string()
 }
 
 /// One import job as the CLI and the extension read it.
