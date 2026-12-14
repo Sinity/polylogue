@@ -506,7 +506,11 @@ fn reading(
             row.attributes.block_selection = selection;
             row.attributes.order = part.ordered.then_some(turn.order);
             MessageRow {
-                id_kind: if turn.content_named {
+                // The copy's names carry its session: the fixture forms
+                // them from it, so it declares them content names and the
+                // session recording the copy shows them under its own.
+                id_kind: if turn.content_named || row.message.id.native().as_str().starts_with("c~")
+                {
                     polylogue_model::IdKind::Content
                 } else {
                     polylogue_model::IdKind::Native

@@ -35,6 +35,10 @@ pub(crate) struct ChangedNames {
     /// Written statements grouped by the session whose aliases could
     /// rename them. Previously renamed statements always need resolution.
     pub event_rows: BTreeMap<Option<String>, Vec<i64>>,
+    /// Stated sessions that gained or lost a statement of a content or
+    /// scoped message: a reference made in the session such a name is
+    /// shown in can follow it, whichever arrived first.
+    pub named_sessions: BTreeSet<String>,
     /// Chains whose parse is being replaced, with what each has stated
     /// again since: when the transaction's rows are finished, the
     /// statements a chain made before and has not made again are withdrawn.
@@ -73,6 +77,7 @@ impl ChangedNames {
             *held = (*held).max(scope);
         }
         self.events.extend(unit.events);
+        self.named_sessions.extend(unit.named_sessions);
         for (session, rows) in unit.event_rows {
             self.event_rows.entry(session).or_default().extend(rows);
         }

@@ -566,17 +566,24 @@ fn follows(session: &str) -> Event {
     }
 }
 
+/// The session's message and the copy's statement of it: the copy names it
+/// by a content name of the copy, which the session recording the copy
+/// shows under its own.
+fn copy_and_own_message() -> Vec<MessageRow> {
+    vec![
+        row(10, text_message("s~m", "s", Role::User, "text", None)),
+        MessageRow {
+            id_kind: polylogue_model::IdKind::Content,
+            ..row(10, text_message("c~m", "c", Role::User, "text", None))
+        },
+    ]
+}
+
 #[test]
 fn a_multipart_replacement_names_an_event_using_the_restored_alias() {
     use polylogue_model::bundle::StatedSource;
 
-    let mut original = batch(
-        "chain",
-        Route::Live,
-        0,
-        vec![row(10, text_message("s~m", "s", Role::User, "text", None))],
-        &["s"],
-    );
+    let mut original = batch("chain", Route::Live, 0, copy_and_own_message(), &["s"]);
     original.parse[0].output.sessions[0].aliases.push(sid("c"));
 
     // The same session and anchor survive. Only the second callback says
@@ -654,13 +661,7 @@ fn one_step_stating_an_event_under_a_copy_and_the_session_writes_one_row() {
         let w = test_archive();
         let mut names = batch("names", Route::Live, 0, Vec::new(), &["s"]);
         names.parse[0].output.sessions[0].aliases.push(sid("c"));
-        let message = batch(
-            "message",
-            Route::Capture,
-            0,
-            vec![row(10, text_message("s~m", "s", Role::User, "text", None))],
-            &["s"],
-        );
+        let message = batch("message", Route::Capture, 0, copy_and_own_message(), &["s"]);
         let both = stating("events", Route::Live, vec![follows("c"), follows("s")]);
         let order = if message_first {
             [names, message, both]

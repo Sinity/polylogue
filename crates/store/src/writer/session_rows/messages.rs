@@ -552,6 +552,9 @@ fn touch(existing: &MessageStatement, touched: &mut ChangedNames) {
         .or_default()
         .merge(ChangedMessage { place: Some(place) });
     touched.sessions.insert(existing.session.clone());
+    if !existing.id_kind.is_native() {
+        touched.named_sessions.insert(existing.session.clone());
+    }
 }
 
 fn touch_member(
