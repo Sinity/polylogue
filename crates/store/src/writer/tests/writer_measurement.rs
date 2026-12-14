@@ -66,7 +66,7 @@ fn writer_measurement_counts_deferred_writes_at_the_outer_commit() {
 #[test]
 fn writer_measurement_counts_rolled_back_units_as_work() {
     let w = test_archive();
-    let group = ["first", "refused", "second"]
+    let group = ["refused", "first", "second"]
         .into_iter()
         .map(|input| {
             let batch = reading(input);
@@ -76,19 +76,19 @@ fn writer_measurement_counts_rolled_back_units_as_work() {
         .collect();
     let before = record();
 
-    // The middle unit wrote statements before its savepoint rolled back.
-    // Both neighbours reach projection together at the outer commit.
-    crate::fault::arm("write.index_commit", "", crate::fault::Action::Fail, 1, 1);
+    // The first unit wrote statements before its transaction rolled back.
+    // Both units after it reach projection together at the outer commit.
+    crate::fault::arm("write.index_commit", "", crate::fault::Action::Fail, 0, 1);
     let answers = w.writer.store_group(group).unwrap();
     let report = w.writer.flush_rows().unwrap();
     crate::fault::clear();
 
     assert!(
-        matches!(answers.as_slice(), [Ok(_), Err(_), Ok(_)]),
+        matches!(answers.as_slice(), [Err(_), Ok(_), Ok(_)]),
         "{answers:?}"
     );
     assert!(
-        answers[1]
+        answers[0]
             .as_ref()
             .unwrap_err()
             .to_string()

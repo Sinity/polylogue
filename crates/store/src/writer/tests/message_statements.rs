@@ -1725,11 +1725,17 @@ fn joined_resets_withdraw_the_same_competing_statements_as_separate_batches() {
 
     let retried = setup();
     // Refuse the second reset after it withdrew its competing statements.
-    // Rolling back that savepoint must keep the first reset.
+    // It cannot be separated from the batch holding the first reset: both
+    // roll back, the first answered as stale, and both apply when retried.
     fault::arm("write.index_commit", "", Action::Fail, 1, 1);
     let mut answers = write(&retried, &replacements).into_iter();
     fault::clear();
-    answers.next().unwrap().unwrap();
+    let beside = answers.next().unwrap().unwrap_err();
+    assert_eq!(
+        polylogue_model::HasCause::code(&beside),
+        polylogue_model::Code::Stale,
+        "{beside}"
+    );
     assert!(
         answers
             .next()
@@ -1739,8 +1745,12 @@ fn joined_resets_withdraw_the_same_competing_statements_as_separate_batches() {
             .contains("write.index_commit")
     );
     assert!(answers.next().is_none());
-    check(&retried, "synthetic=2", 2);
-    write(&retried, &replacements[1..]).pop().unwrap().unwrap();
+    check(&retried, "synthetic=1", 1);
+    assert!(
+        write(&retried, &replacements)
+            .into_iter()
+            .all(|answer| answer.is_ok())
+    );
     check(&retried, "synthetic=3", 0);
 }
 
@@ -1769,18 +1779,19 @@ fn statement_holds_follow_successful_units_and_live_appends() {
         .unwrap();
     w.writer.flush_rows().unwrap();
 
-    let group = [first, rejected, last]
+    let group = [rejected, first, last]
         .into_iter()
         .map(|batch| crate::staging::PreparedBatch::new(batch, Vec::new()))
         .collect();
-    // Only the middle savepoint fails after writing its statements.
-    fault::arm("write.index_commit", "", Action::Fail, 1, 1);
+    // The first unit fails after writing its statements and rolls back
+    // the transaction it began; the others form the batch.
+    fault::arm("write.index_commit", "", Action::Fail, 0, 1);
     let before = record().batches;
     let mut answers = w.writer.store_group(group).unwrap().into_iter();
     fault::clear();
-    answers.next().unwrap().unwrap();
     let error = answers.next().unwrap().unwrap_err();
     assert!(error.to_string().contains("write.index_commit"), "{error}");
+    answers.next().unwrap().unwrap();
     answers.next().unwrap().unwrap();
     assert!(answers.next().is_none());
     assert_eq!(record().batches - before, 1);

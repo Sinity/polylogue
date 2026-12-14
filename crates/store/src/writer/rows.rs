@@ -243,7 +243,7 @@ fn recompose_shared_chatgpt(
     Ok(())
 }
 
-/// A unit collects only its own changes. Once its savepoint succeeds
+/// A unit collects only its own changes. Once it succeeds
 /// they join the work of the enclosing transaction. All statement bytes
 /// stay in the ordinary index tables.
 #[derive(Default)]
@@ -254,7 +254,7 @@ pub(super) struct Pending {
 }
 
 impl Pending {
-    /// Complete each chain inside its own savepoint. A refusal must leave
+    /// Complete each chain inside its unit. A refusal must leave
     /// neither a withdrawn statement nor a pending change in the batch.
     pub fn finish_chains(&mut self, tx: &Connection) -> Result<()> {
         let touched = &mut self.names;

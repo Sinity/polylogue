@@ -602,6 +602,13 @@ inside one transaction.
   batch. A failed batch is rolled back whole and its waiting callers are
   told. Its inputs are still pending by their chains' parse positions and
   are read again from their stored bytes; earlier batches are not.
+- **A unit joins its batch without a savepoint.** A unit refused before it
+  changed a row leaves the batch whole; one refused after it changed rows
+  fails the batch, and the other units' chains are read again. Refusals
+  are rare, and a savepoint per unit made SQLite copy every page each
+  statement changed into a statement journal that spilled to disk: during
+  a rebuild from empty that journal was several times the index's growth
+  and about a third of the writer's time.
 ### The index's table groups
 
 The index's tables are in groups. Each group has its SQL and a rule version

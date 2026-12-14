@@ -302,6 +302,18 @@ impl StoreError {
 
     /// The error of a group member that a write of the whole group lost:
     /// the group's cause, code and sentence.
+    /// The answer of a unit whose batch rolled back because another unit of
+    /// it failed after changing rows: stale, so its chain stays pending and
+    /// is read again, whatever ended the other unit.
+    pub(crate) fn beside_failed_unit(&self) -> Self {
+        Self::Failed(polylogue_model::Failure::stated(
+            "an index batch",
+            polylogue_model::Cause::Transient,
+            polylogue_model::Code::Stale,
+            format!("rolled back with a unit beside it that failed: {self}"),
+        ))
+    }
+
     pub(crate) fn for_group_member(&self) -> Self {
         match self {
             Self::Stopped => Self::Stopped,

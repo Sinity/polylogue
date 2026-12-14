@@ -19,9 +19,10 @@
 //!
 //! **Batches.** One `index.db` transaction holds a batch of independent
 //! units: each group of parsed rows, summary write or search update. The
-//! first unit can roll back the empty transaction; later units run inside
-//! savepoints, so a refused unit rolls back alone and its neighbours in the
-//! queue never run again to find out which one failed. Each parse unit
+//! first unit begins the transaction and later units join it without a
+//! savepoint ([`crate::unit`]): a unit refused before it changed a row
+//! leaves the batch whole, and one refused after rolls the batch back; its
+//! neighbours stay pending and are read again from their stored state. Each parse unit
 //! writes its statements, checks that the partial parses of one version
 //! agree, and withdraws statements missing from its last part before it is
 //! accepted. Only accepted units contribute changed names and earliest
@@ -1255,8 +1256,11 @@ impl IndexWriterThread {
         self.foreground_summaries = batch.foreground_before;
         let failure = polylogue_model::Failure::new("an index batch did not commit", error);
         // A stop interrupts the statement in progress, and the batch with
-        // it: that is the stop taking effect, not a failure.
-        if !self.stop.is_cancelled() {
+        // it: that is the stop taking effect, not a failure. A batch a
+        // failed unit rolled back is that unit's failure, answered to it.
+        if !self.stop.is_cancelled()
+            && polylogue_model::HasCause::code(error) != polylogue_model::Code::Stale
+        {
             self.report.errors.push(failure.clone());
             crate::log!(error, "writer: an index batch did not commit: {error}");
         }
@@ -1268,14 +1272,17 @@ impl IndexWriterThread {
         }
     }
 
-    /// A unit failed inside the open batch. SQLite ends the whole
-    /// transaction itself after some failures (a full disk, an interrupt);
-    /// the batch is then lost with it.
+    /// A unit failed inside the open batch. A unit that changed rows
+    /// before failing rolls the batch back ([`crate::unit`]), as SQLite
+    /// does itself after some failures (a full disk, an interrupt); the
+    /// batch is then lost with it. Its other members wrote nothing that
+    /// failed: they are answered as stale, so their chains stay pending
+    /// and are read again from their stored state.
     fn after_failed_unit(&mut self, error: &StoreError) {
         if self.index.is_autocommit()
             && let Some(batch) = self.batch.take_if(|batch| batch.pending.is_some())
         {
-            self.lose_batch(batch, error);
+            self.lose_batch(batch, &error.beside_failed_unit());
         }
     }
 
@@ -1934,7 +1941,11 @@ impl IndexWriterThread {
             }
             for (budget, reply) in recomputes.drain(..) {
                 let _doing = crate::activity::doing("recomputing an index group");
-                let _ = reply.send(self.recompute_step(budget));
+                let result = self.recompute_step(budget);
+                if let Err(error) = &result {
+                    self.after_failed_unit(error);
+                }
+                let _ = reply.send(result);
             }
             if let Some(counts) = counts_cache.drain(..).next_back()
                 && let Err(error) =
@@ -1950,6 +1961,7 @@ impl IndexWriterThread {
                     tx.commit()
                 })();
                 if let Err(error) = written {
+                    self.after_failed_unit(&error);
                     crate::log!(warning, "writer: stage runs: {error}");
                 }
             }
@@ -2461,7 +2473,7 @@ impl IndexWriterThread {
                 answers.truncate(start);
                 if had_batch && self.batch.is_none() {
                     for answer in answers.iter_mut().filter(|answer| answer.is_ok()) {
-                        *answer = Err(error.for_group_member());
+                        *answer = Err(error.beside_failed_unit());
                     }
                 }
                 answers.extend((1..batches.len()).map(|_| Err(error.for_group_member())));
@@ -2534,7 +2546,7 @@ impl IndexWriterThread {
                 for (b, chain) in batches.iter().zip(&chains) {
                     if let Some(checkpoint) = checkpoint {
                         checkpoint.check_source(archive)?;
-                        // An earlier member of this same savepoint can
+                        // An earlier member of this same unit can
                         // have replaced the checkpoint since preflight.
                         checkpoint.check_state(tx)?;
                     }

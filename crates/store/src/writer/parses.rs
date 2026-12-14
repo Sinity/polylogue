@@ -44,7 +44,7 @@ pub(crate) struct ChangedNames {
     pub documents: BTreeSet<String>,
     /// Calls whose background outcomes changed: (stated session, call ID).
     pub calls: BTreeSet<(String, String)>,
-    /// Source coordinates changed inside the current savepoint.
+    /// Source coordinates changed inside the current unit.
     pub order: super::session_rows::OrderChanges,
     /// Text rows a withdrawn statement listed; those nothing holds any
     /// more leave before the commit.
@@ -56,7 +56,7 @@ pub(crate) struct ChangedNames {
 }
 
 impl ChangedNames {
-    /// Fold a released savepoint into the open transaction. Replacement
+    /// Fold an accepted unit into the open transaction. Replacement
     /// inventories never cross this boundary, only their actual withdrawals.
     pub(super) fn merge(&mut self, unit: Self) {
         debug_assert!(unit.replaced.is_empty());

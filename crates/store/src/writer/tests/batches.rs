@@ -397,8 +397,14 @@ fn sqlite_rollback_loses_earlier_members_but_later_work_can_publish() {
         BTreeMap::from([("last".into(), vec!["claude-code:last".into()])])
     );
     assert_eq!(positions(&w).1, BTreeMap::from([("last".into(), 100)]));
+    // The lost batch is the failed unit's failure, answered to it; the
+    // members it took with it are answered as stale and read again.
+    assert_eq!(
+        polylogue_model::HasCause::code(answers[0].as_ref().unwrap_err()),
+        polylogue_model::Code::Stale
+    );
     let report = w.writer.flush_rows().unwrap();
-    assert_eq!(report.errors.len(), 1, "{report:?}");
+    assert!(report.errors.is_empty(), "{report:?}");
     assert_eq!((report.batches, report.messages), (1, 1));
 }
 
