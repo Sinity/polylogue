@@ -1810,6 +1810,13 @@ impl<'c> CompositionWork<'_, 'c> {
         } else {
             self.counts.composed_messages += 1;
         }
+        // The origin keeps the place every statement of the ID gives it, so
+        // a conversation's own message never moves the origin's among its
+        // neighbours, which those statements also place.
+        let place = candidates
+            .iter()
+            .map(|&i| standing[i].display_order())
+            .min_by(|a, b| order_rank(a).cmp(&order_rank(b)));
         let groups = if candidates.is_empty() {
             Vec::new()
         } else {
@@ -1820,7 +1827,12 @@ impl<'c> CompositionWork<'_, 'c> {
         for (conversation, members) in groups {
             let mut reduced = self.reduce_message(shown, &standing, &members)?;
             let (id, existing) = match &conversation {
-                None => (shown.to_owned(), row),
+                None => {
+                    if let Some(place) = &place {
+                        reduced.order = place.clone();
+                    }
+                    (shown.to_owned(), row)
+                }
                 Some(conversation) => {
                     let versions = sparse_versions(&standing);
                     let body = self.body(reduced.content, &versions)?;
