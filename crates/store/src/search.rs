@@ -111,9 +111,10 @@ pub(crate) fn table(index: SnippetIndex) -> &'static str {
     }
 }
 
-/// The full-text table of the index whose bit is `bit`.
-pub(crate) fn table_of_bit(bit: impl Into<i64>) -> &'static str {
-    match bit.into() {
+/// The full-text table of the index of `role` (`block.role`,
+/// `search_pending.role`): 1 prose, 2 tool output.
+pub(crate) fn table_of_role(role: impl Into<i64>) -> &'static str {
+    match role.into() {
         1 => table(SnippetIndex::Prose),
         _ => table(SnippetIndex::Output),
     }

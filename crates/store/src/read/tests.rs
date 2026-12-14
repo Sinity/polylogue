@@ -387,7 +387,11 @@ fn status_counts_pending_search_text_up_to_a_bound() {
         crate::archive::open_write(&f.archive.index_db(), crate::archive::cache::SETUP).unwrap();
     for n in 0..5 {
         let text = crate::text_rows::intern(&conn, &format!("queued text {n}")).unwrap();
-        crate::text_rows::mark_searched(&conn, text, 1).unwrap();
+        conn.execute(
+            "INSERT INTO search_pending(text_id, role, wanted) VALUES (?1, 1, 1)",
+            [text],
+        )
+        .unwrap();
     }
     assert_eq!(super::search_pending(&conn, 3).unwrap(), (3, true));
     assert_eq!(super::search_pending(&conn, 5).unwrap(), (5, false));

@@ -107,7 +107,7 @@ impl PreparedTexts {
 }
 
 row! {
-    /// A text row as it is inserted; `id` and `indexed` take their defaults.
+    /// A text row as it is inserted; `id` and `parse_holds` take their defaults.
     struct NewText {
         hash: [u8; 32],
         group_id: i64,

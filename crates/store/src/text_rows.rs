@@ -2,11 +2,13 @@
 //! by its hash, or inserted under the next key AUTOINCREMENT gives, so a key a
 //! removed text had is never given to another text while an entry may still
 //! name it. Which search indexes a text belongs to follows the blocks that
-//! hold it, through the index schema's triggers (`schema/index/search.sql`);
-//! after the writer commits, one search thread per full-text file computes
-//! the queued changes to its file's entries and writes them there on its own
-//! connection, and the writer settles the queue rows they answer
-//! ([`settle_entries`]).
+//! name it (`block.role`, document blocks are prose): the index schema's
+//! triggers (`schema/index/search.sql`) queue the wanted membership when the
+//! first block of a role arrives or the last one leaves. After the writer
+//! commits, one search thread per full-text file computes the queued changes
+//! to its file's entries and writes them there on its own connection, and
+//! the writer settles the queue rows they answer ([`settle_entries`]). A
+//! text's statement holds (`parse_holds`) keep its row, not its entries.
 
 use crate::{Result, StoreError};
 mod groups;
@@ -37,23 +39,6 @@ pub(crate) fn intern(conn: &Connection, body: &str) -> Result<i64> {
     resolve(conn, hash.as_bytes(), prepared.get(hash.as_bytes()))
 }
 
-/// Makes text `id` a member of the search index `bit` names and queues its
-/// entry, as a block of that kind holding it would.
-#[cfg(test)]
-pub(crate) fn mark_searched(conn: &Connection, id: i64, bit: i64) -> Result<()> {
-    let changed = conn.execute(
-        "UPDATE text SET indexed = indexed | ?2 WHERE id = ?1 AND indexed & ?2 = 0",
-        params![id, bit],
-    )?;
-    if changed != 0 {
-        conn.execute(
-            "INSERT OR IGNORE INTO search_pending(text_id, fts_table) VALUES (?1, ?2)",
-            params![id, bit],
-        )?;
-    }
-    Ok(())
-}
-
 // Limit each batch of search entries independently of compressed row sizes.
 // A single oversized text is still decoded whole and ends its batch.
 const SEARCH_ROWS: i64 = 2_000;
@@ -73,9 +58,8 @@ pub(crate) const LAST_SEARCH_KEY: SearchKey = (i64::MAX, i64::MAX);
 #[derive(Debug)]
 struct SearchEntry {
     text_id: i64,
-    fts_table: i64,
-    /// What the entry becomes: `None` when the text is no longer a member
-    /// of the index (or no longer exists), so its entry leaves.
+    role: i64,
+    /// What the entry becomes: `None` when the queue wants it removed.
     text: Option<EntryText>,
 }
 
@@ -95,9 +79,7 @@ impl SearchEntries {
 
     /// The last key read by this batch.
     pub(crate) fn last_key(&self) -> Option<SearchKey> {
-        self.entries
-            .last()
-            .map(|last| (last.text_id, last.fts_table))
+        self.entries.last().map(|last| (last.text_id, last.role))
     }
 }
 
@@ -105,13 +87,14 @@ row! {
     /// A queued change to a text's full-text entry.
     struct PendingEntry {
         text_id: i64,
-        fts_table: i64,
+        role: i64,
+        wanted: bool,
     }
     statements {
-        const NEXT = "SELECT text_id, fts_table FROM search_pending
-            WHERE (text_id, fts_table) > (?1, ?2) AND (text_id, fts_table) <= (?3, ?4)
+        const NEXT = "SELECT text_id, role, wanted FROM search_pending
+            WHERE (text_id, role) > (?1, ?2) AND (text_id, role) <= (?3, ?4)
               AND (?6 IS NULL OR ((text_id % ?7) + ?7) % ?7 = ?6)
-            ORDER BY text_id, fts_table LIMIT ?5";
+            ORDER BY text_id, role LIMIT ?5";
     }
 }
 
@@ -144,22 +127,31 @@ pub(crate) fn pending_entries(
     )?;
     let mut entries = Vec::new();
     let mut bytes = 0;
-    for PendingEntry { text_id, fts_table } in pending {
-        let member: Option<Vec<u8>> = tx.value(
-            "SELECT hash FROM text WHERE id = ?1 AND indexed & ?2 <> 0",
-            [text_id, fts_table],
-        )?;
-        let text = match member {
-            Some(hash) => {
-                let (folded, length) = folded_text(read(&tx, text_id)?);
-                bytes += length;
-                Some(EntryText { hash, folded })
-            }
-            None => None,
+    for PendingEntry {
+        text_id,
+        role,
+        wanted,
+    } in pending
+    {
+        // A block naming the text keeps its row: a wanted entry without
+        // one is a broken index, never a removal.
+        let text = if wanted {
+            let hash: Vec<u8> = tx
+                .value("SELECT hash FROM text WHERE id = ?1", [text_id])?
+                .ok_or_else(|| {
+                    StoreError::stored_data(format!(
+                        "text {text_id} is wanted in a search index but has no row"
+                    ))
+                })?;
+            let (folded, length) = folded_text(read(&tx, text_id)?);
+            bytes += length;
+            Some(EntryText { hash, folded })
+        } else {
+            None
         };
         entries.push(SearchEntry {
             text_id,
-            fts_table,
+            role,
             text,
         });
         if bytes >= byte_limit {
@@ -170,20 +162,20 @@ pub(crate) fn pending_entries(
     Ok(SearchEntries { entries })
 }
 
-/// Whether a computed change still answers its queue row: the row is there
-/// and the text's membership and content are what the change was computed
-/// from. A change overtaken by a later write is left for the next read.
-fn current(conn: &Connection, text_id: i64, fts_table: i64, hash: Option<&[u8]>) -> Result<bool> {
+/// Whether a computed change still answers its queue row: the row for the
+/// text and role still wants what the change made of it, and an entry
+/// written holds the text's current content. A change overtaken by a later
+/// write is left for the next read.
+fn current(conn: &Connection, text_id: i64, role: i64, hash: Option<&[u8]>) -> Result<bool> {
     let current = match hash {
         Some(hash) => conn.value(
-            "SELECT EXISTS(SELECT 1 FROM search_pending WHERE text_id = ?1 AND fts_table = ?2)
-             AND EXISTS(SELECT 1 FROM text WHERE id = ?1 AND indexed & ?2 <> 0 AND hash = ?3)",
-            params![text_id, fts_table, hash],
+            "SELECT EXISTS(SELECT 1 FROM search_pending WHERE text_id = ?1 AND role = ?2 AND wanted)
+             AND EXISTS(SELECT 1 FROM text WHERE id = ?1 AND hash = ?3)",
+            params![text_id, role, hash],
         )?,
         None => conn.value(
-            "SELECT EXISTS(SELECT 1 FROM search_pending WHERE text_id = ?1 AND fts_table = ?2)
-             AND NOT EXISTS(SELECT 1 FROM text WHERE id = ?1 AND indexed & ?2 <> 0)",
-            params![text_id, fts_table],
+            "SELECT EXISTS(SELECT 1 FROM search_pending WHERE text_id = ?1 AND role = ?2 AND NOT wanted)",
+            params![text_id, role],
         )?,
     };
     Ok(current == Some(true))
@@ -224,7 +216,7 @@ pub(crate) fn write_file_entries(
     let mut entries = Vec::with_capacity(computed.entries.len());
     for entry in computed.entries {
         let hash = entry.text.as_ref().map(|text| text.hash.as_slice());
-        if current(&snapshot, entry.text_id, entry.fts_table, hash)? {
+        if current(&snapshot, entry.text_id, entry.role, hash)? {
             entries.push(entry);
         }
     }
@@ -238,15 +230,11 @@ pub(crate) fn write_file_entries(
         write_entry(
             &tx,
             "main",
-            crate::search::table_of_bit(entry.fts_table),
+            crate::search::table_of_role(entry.role),
             entry.text_id,
             entry.text.as_ref().map(|text| text.folded.as_str()),
         )?;
-        written.push((
-            entry.text_id,
-            entry.fts_table,
-            entry.text.map(|text| text.hash),
-        ));
+        written.push((entry.text_id, entry.role, entry.text.map(|text| text.hash)));
     }
     crate::search::publication::commit(tx, paths)?;
     Ok(WrittenEntries { entries: written })
@@ -263,10 +251,10 @@ pub(crate) fn settle_entries(conn: &Connection, written: &WrittenEntries) -> Res
     crate::fault::check("search.before_queue", conn.path().unwrap_or_default())?;
     let tx = crate::unit::Unit::begin(conn)?;
     let mut settled = 0;
-    for (text_id, fts_table, hash) in &written.entries {
-        if current(&tx, *text_id, *fts_table, hash.as_deref())? {
-            tx.prepare_cached("DELETE FROM search_pending WHERE text_id = ?1 AND fts_table = ?2")?
-                .execute(params![text_id, fts_table])?;
+    for (text_id, role, hash) in &written.entries {
+        if current(&tx, *text_id, *role, hash.as_deref())? {
+            tx.prepare_cached("DELETE FROM search_pending WHERE text_id = ?1 AND role = ?2")?
+                .execute(params![text_id, role])?;
             settled += 1;
         }
     }
@@ -290,14 +278,14 @@ pub(crate) fn apply_entries(conn: &Connection, computed: &SearchEntries) -> Resu
     let mut applied = Vec::new();
     for entry in &computed.entries {
         let hash = entry.text.as_ref().map(|text| text.hash.as_slice());
-        if current(&tx, entry.text_id, entry.fts_table, hash)? {
+        if current(&tx, entry.text_id, entry.role, hash)? {
             set_entry(
                 &tx,
                 entry.text_id,
-                entry.fts_table,
+                entry.role,
                 entry.text.as_ref().map(|text| text.folded.as_str()),
             )?;
-            applied.push((entry.text_id, entry.fts_table, hash.map(<[u8]>::to_vec)));
+            applied.push((entry.text_id, entry.role, hash.map(<[u8]>::to_vec)));
         }
     }
     tx.commit()?;
@@ -334,13 +322,13 @@ fn folded_text(text: String) -> (String, usize) {
     (folded, length)
 }
 
-/// Makes text `id`'s entry in the index `bit` names hold `folded`, or
+/// Makes text `id`'s entry in the index of `role` hold `folded`, or
 /// removes it, in the file that holds the text's entries. Writing the same
 /// entry twice leaves one.
 #[cfg(test)]
-fn set_entry(conn: &Connection, id: i64, bit: i64, folded: Option<&str>) -> Result<()> {
+fn set_entry(conn: &Connection, id: i64, role: i64, folded: Option<&str>) -> Result<()> {
     let file = crate::search::files::schema(crate::search::files::file_of(id));
-    let table = crate::search::table_of_bit(bit);
+    let table = crate::search::table_of_role(role);
     write_entry(conn, &file, table, id, folded)
 }
 
@@ -406,15 +394,10 @@ fn entry_length(size: &[u8]) -> Option<i64> {
     None
 }
 
-/// Removes a text row and queues the removal of its search entries; its
-/// group leaves once nothing names it.
+/// Removes a text row no block names; its group leaves once nothing names
+/// it. The removal of its search entries was queued when its last block
+/// left, and that queue row outlives the text.
 pub(crate) fn remove(i: &Connection, id: i64) -> Result<()> {
-    i.execute(
-        "INSERT OR IGNORE INTO search_pending(text_id, fts_table)
-         SELECT ?1, bit FROM (SELECT 1 AS bit UNION ALL SELECT 2)
-         WHERE (SELECT indexed FROM text WHERE id = ?1) & bit <> 0",
-        [id],
-    )?;
     groups::delete(i, id)
 }
 
