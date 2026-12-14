@@ -45,9 +45,9 @@ pub(crate) struct ChangedNames {
     pub replaced: BTreeMap<(i64, i64), super::statements::ReplacedChain>,
     /// Link statements, as stated.
     pub links: BTreeSet<Vec<u8>>,
-    /// Link statements that appeared or were withdrawn. Only these can
-    /// change which conversation is the origin of a message both state;
-    /// restating a stored link leaves every origin as it was.
+    /// Links stated for the first time, and link statements withdrawn.
+    /// Only these can change which conversation is the origin of a message
+    /// both state; restating a stored link leaves every origin as it was.
     pub origin_links: BTreeSet<Vec<u8>>,
     pub documents: BTreeSet<String>,
     /// Calls whose background outcomes changed: (stated session, call ID).
@@ -733,7 +733,14 @@ fn write_links(
             params![chain.input_pk, chain.chain, statement],
         )?;
         let mut merged = link.clone();
-        if stored.is_none() {
+        // Only the first statement of a link anywhere can change an origin:
+        // another input stating the same link already decided it.
+        if stored.is_none()
+            && !tx.exists(
+                "SELECT EXISTS(SELECT 1 FROM link_parse WHERE statement=?1)",
+                [&statement],
+            )?
+        {
             touched.origin_links.insert(statement.clone());
         }
         if let Some(stored) = stored {
