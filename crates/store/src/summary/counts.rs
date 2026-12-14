@@ -9,7 +9,7 @@
 use super::Output;
 use super::ordered::{Context, OrderedSummary, ResumeCheck, SessionRow};
 use crate::Result;
-use crate::session_sql::{counts_as_action, failed_calls, own_messages};
+use crate::session_sql::{COUNT_COLUMNS, CountPopulation, failed_calls};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
@@ -134,40 +134,49 @@ fn tool_errors(conn: &Connection, pk: i64) -> Result<String> {
 /// The counts computed from all the session's rows in SQL: what a read of a
 /// session whose summaries are pending shows.
 pub(crate) fn compute(conn: &Connection, pk: i64) -> Result<Value> {
-    let own = own_messages("m", Some("=?1"));
-    let aggregates = crate::session_sql::MESSAGE_COUNTS
-        .iter()
-        .map(|(_, expr)| *expr)
-        .collect::<Vec<_>>()
-        .join(",");
-    let mut counts = conn
-        .prepare_cached(&format!("SELECT {aggregates} FROM message m WHERE {own}"))?
-        .query_row([pk], |r| {
-            Ok(Value {
-                messages: r.get(0)?,
-                human_prompts: r.get(1)?,
-                human_commands: r.get(2)?,
-                words: r.get(3)?,
-                human_words: r.get(4)?,
-                model_words: r.get(5)?,
-                thinking_messages: r.get(6)?,
-                compactions: 0,
-                tool_calls: 0,
-                errors: 0,
-            })
+    let mut columns = Vec::with_capacity(COUNT_COLUMNS.len());
+    for population in [
+        CountPopulation::Messages,
+        CountPopulation::Events,
+        CountPopulation::Calls,
+    ] {
+        let mut statement = conn.prepare_cached(&format!(
+            "SELECT {} {}",
+            population.aggregates(),
+            population.source("=?1")
+        ))?;
+        let width = statement.column_count();
+        statement.query_row([pk], |r| {
+            for i in 0..width {
+                columns.push(r.get::<_, i64>(i)?);
+            }
+            Ok(())
         })?;
-    counts.compactions = conn
-        .prepare_cached("SELECT count(*) FROM event WHERE session_pk=?1 AND kind='compaction'")?
-        .query_row([pk], |row| row.get(0))?;
-    (counts.tool_calls, counts.errors) = conn
-        .prepare_cached(&format!(
-            "SELECT count(*),coalesce(sum(t.outcome='error'),0) FROM tool_call t
-             JOIN block b ON b.pk=t.call_block_pk JOIN message m ON m.pk=b.message_pk
-             WHERE {own} AND {}",
-            counts_as_action("t")
-        ))?
-        .query_row([pk], |r| <(_, _)>::try_from(r))?;
-    Ok(counts)
+    }
+    let [
+        messages,
+        human_prompts,
+        human_commands,
+        words,
+        human_words,
+        model_words,
+        thinking_messages,
+        compactions,
+        tool_calls,
+        errors,
+    ] = <[i64; 10]>::try_from(columns).expect("one value per count column");
+    Ok(Value {
+        messages,
+        human_prompts,
+        human_commands,
+        words,
+        human_words,
+        model_words,
+        thinking_messages,
+        compactions,
+        tool_calls,
+        errors,
+    })
 }
 
 /// The session's counts: the stored ones when they are current, else

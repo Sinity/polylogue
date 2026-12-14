@@ -1,8 +1,11 @@
 -- index/index.db, group `summary`: session summaries, computed per session
 -- from its session rows by the summary worker, off the index writer, for the
--- sessions marked pending. Each declared session summary keeps its own rule
--- version (meta `summary_versions`, summary.rs); the group identity covers
--- the SQL below.
+-- sessions marked pending. Each independently invalidated session summary
+-- keeps its own rule version; the ordered summaries, which resume, run and
+-- publish together, share one stamp `ordered`, a digest of their declared
+-- rules and checkpoint codec (summary/ordered.rs). Meta `summary_versions`
+-- records every stamp and the rules the ordered one covers; the group
+-- identity covers the SQL below.
 
 -- The rule version used for each session summary.
 CREATE TABLE summary_state (
