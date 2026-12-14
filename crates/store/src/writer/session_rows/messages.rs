@@ -2078,7 +2078,6 @@ impl<'c> CompositionWork<'_, 'c> {
                 message,
                 crate::encoding::time_bytes(message.at, message.time_accuracy())?,
                 value.measured.words,
-                self.context.catalog,
             ),
             &place,
         );

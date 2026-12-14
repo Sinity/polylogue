@@ -8,20 +8,17 @@
 //! affected row ([`ordered`]), after any changed row values commit. The
 //! writer accepts results only under the same [`Token`] the worker read.
 //!
-//! A row value (a message's cost, a shell call's normalized command) is
-//! not a summary: the writer writes it with its row by the same function,
+//! A row value (a shell call's normalized command) is not a summary: the writer writes it with its row by the same function,
 //! and it is computed here only when its version moves ([`RowValue`]).
 
 use crate::ConnExt as _;
 use crate::{Result, StoreError};
-use polylogue_model::Catalog;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 
 mod active_path;
 pub(crate) mod ask;
-pub(crate) mod cost;
 pub(crate) mod counts;
 mod duplicates;
 mod lineage;
@@ -69,8 +66,8 @@ enum Kind {
     AfterOrdered(fn(&Connection, i64, &mut Output) -> Result<()>),
 }
 
-/// A value of one row (a message's cost, a shell call's normalized
-/// command): not a session summary, since the writer writes it with its row
+/// A value of one row (a shell call's normalized command): not a session
+/// summary, since the writer writes it with its row
 /// by the same function; it is computed here, for a session's rows, only
 /// when its version moves.
 #[derive(Clone, Copy)]
@@ -78,11 +75,11 @@ struct RowValue {
     /// Its key in `summary_state`; stable across versions.
     name: &'static str,
     version: Version,
-    compute: fn(&Connection, i64, &Catalog, &mut Output) -> Result<()>,
+    compute: fn(&Connection, i64, &mut Output) -> Result<()>,
 }
 
 /// Every row value.
-const ROW_VALUES: &[RowValue] = &[tool_calls::COMMAND_NORM, cost::ROW_VALUE];
+const ROW_VALUES: &[RowValue] = &[tool_calls::COMMAND_NORM];
 
 /// The name and version of every summary in [`ALL`], then of every row
 /// value: the places the pass's resolved versions and a session's computed
@@ -97,23 +94,19 @@ fn name_of(place: usize) -> &'static str {
     declared().nth(place).expect("a declared place").0
 }
 
-/// Rule versions stay readable; catalog-derived rows also name the complete
-/// catalog content; the ordered summaries share one digest of their
-/// declarations ([`ordered::version`]).
+/// Rule versions stay readable; no summary reads the price catalog (costs
+/// are priced on read, [`crate::cost`]); the ordered summaries share one
+/// digest of their declarations ([`ordered::version`]).
 #[derive(Clone, Copy)]
-enum Version {
+pub(crate) enum Version {
     Rules(i64),
-    Catalog(i64),
     Ordered,
 }
 
 impl Version {
-    fn resolve(self, catalog: &Catalog, hash: &str) -> String {
+    fn resolve(self) -> String {
         match self {
             Self::Rules(n) => n.to_string(),
-            Self::Catalog(n) => {
-                serde_json::json!(["catalog", n, catalog.version, hash]).to_string()
-            }
             Self::Ordered => ordered::version(),
         }
     }
@@ -166,7 +159,6 @@ fn recorded(current: &Versions) -> BTreeMap<String, String> {
 pub(crate) struct Output {
     pub lineage: Option<polylogue_model::read::SessionLineage>,
     pub command_norm: Vec<(i64, Option<String>)>,
-    pub cost: Vec<(i64, Option<i64>)>,
     pub counts: Option<counts::Projection>,
     pub inputs: Option<session::Spans>,
     pub span: Option<
@@ -185,16 +177,16 @@ pub(crate) struct Output {
 
 pub(crate) type Versions = BTreeMap<&'static str, String>;
 
-pub(crate) fn versions(catalog: &Catalog, hash: &str) -> Versions {
+/// Every declared summary and row value with its current version.
+pub(crate) static VERSIONS: std::sync::LazyLock<Versions> = std::sync::LazyLock::new(|| {
     declared()
-        .map(|(name, version)| (name, version.resolve(catalog, hash)))
+        .map(|(name, version)| (name, version.resolve()))
         .collect()
-}
+});
 
 #[cfg(test)]
 fn builtin_versions() -> Versions {
-    let catalog = Catalog::builtin();
-    versions(catalog, &catalog.hash())
+    VERSIONS.clone()
 }
 
 /// Whether the session summary `name` of the session `pk` is current, by
@@ -403,18 +395,13 @@ pub(crate) fn mark_every_session(conn: &Connection) -> Result<()> {
 /// connection and the writer's [`apply`]; this one serves tests.
 #[cfg(test)]
 pub(crate) fn run(index: &mut Connection) -> Result<u64> {
-    run_with_catalog(index, Catalog::builtin())
-}
-
-#[cfg(test)]
-pub(crate) fn run_with_catalog(index: &mut Connection, catalog: &Catalog) -> Result<u64> {
-    let versions = versions(catalog, &catalog.hash());
-    mark_moved_versions(index, &versions)?;
-    let pass = Pass::new(catalog, &versions);
+    let versions = &*VERSIONS;
+    mark_moved_versions(index, versions)?;
+    let pass = Pass::new(versions);
     let index: &Connection = index;
     pass.run(
         index,
-        &mut |write| apply(index, &write, &versions),
+        &mut |write| apply(index, &write, versions),
         &|| false,
         true,
         &mut || Ok(()),
@@ -424,7 +411,6 @@ pub(crate) fn run_with_catalog(index: &mut Connection, catalog: &Catalog) -> Res
 /// One summary pass: the resolved declarations, and the sessions pending taken
 /// a round at a time.
 pub(crate) struct Pass<'a> {
-    catalog: &'a Catalog,
     versions: &'a Versions,
     /// The summary thread's in-memory end states, which folds resume from.
     end_states: Option<std::sync::Arc<std::sync::Mutex<ordered::EndStates>>>,
@@ -497,13 +483,11 @@ pub(crate) fn mark_moved_versions(index: &mut Connection, current: &Versions) ->
 
 impl<'a> Pass<'a> {
     pub(crate) fn for_archive(archive: &'a crate::Archive) -> Self {
-        Self::new(archive.price_catalog(), &archive.state.prices.versions)
-            .with_work_kib(archive.memory_budget().summary_work_kib())
+        Self::new(&VERSIONS).with_work_kib(archive.memory_budget().summary_work_kib())
     }
 
-    pub(crate) fn new(catalog: &'a Catalog, versions: &'a Versions) -> Self {
+    pub(crate) fn new(versions: &'a Versions) -> Self {
         Self {
-            catalog,
             versions,
             end_states: None,
             fold_workers: None,
@@ -783,12 +767,7 @@ impl<'a> Pass<'a> {
             let mut computed = Vec::new();
             for &i in &stale {
                 match ALL.get(i).map(|summary| summary.kind) {
-                    None => (ROW_VALUES[i - ALL.len()].compute)(
-                        snapshot,
-                        pk,
-                        self.catalog,
-                        &mut output,
-                    )?,
+                    None => (ROW_VALUES[i - ALL.len()].compute)(snapshot, pk, &mut output)?,
                     Some(Kind::Lineage(compute)) => compute(snapshot, pk, &mut output)?,
                     Some(Kind::Ordered | Kind::AfterOrdered(_)) => continue,
                 }
@@ -804,9 +783,8 @@ impl<'a> Pass<'a> {
             drop(doing);
             // A version stamp or a lineage row is not an input to the fold.
             // Publish them with its result when there is no earlier row
-            // write to make. Repricing still publishes changed prices and
-            // their version together, before the fold.
-            let needs_write = !output.command_norm.is_empty() || !output.cost.is_empty();
+            // write to make.
+            let needs_write = !output.command_norm.is_empty();
             let lineage = if needs_write {
                 stale.retain(|i| !computed.contains(i));
                 first.push(SessionWrite {
@@ -1279,7 +1257,6 @@ fn apply_output(tx: &Connection, pk: i64, output: &Output) -> Result<()> {
         lineage::apply(tx, pk, value)?;
     }
     tool_calls::apply_command_norm(tx, &output.command_norm)?;
-    cost::apply(tx, &output.cost)?;
     if let Some(value) = &output.counts {
         counts::apply(tx, pk, value)?;
     }

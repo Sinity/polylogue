@@ -64,7 +64,7 @@ Kind: Parameterized. Unit: nano-USD; tokens. Denominator: one UTC billing cycle,
 
 Unknown: Each unit counts known and unknown items; absent usage stays null; untimed items stay outside the cycle.
 
-Reads: setting.set_at, setting.value, message.at, message.cost_nusd, message.provider_cost_nusd, message token kinds, usage_report.
+Reads: setting.set_at, setting.value, message.at, message cost priced on read, message.provider_cost_nusd, message token kinds, usage_report.
 
 Parameter: trailing_observed_days = 7 observed UTC days (trailing-7d-mean method only).
 
@@ -92,7 +92,7 @@ Kind: Exact. Unit: field values per physical session. Denominator: the full sele
 
 Unknown: Missing values remain null and are counted by field; sessions whose stored products are not yet derived are counted as pending and show no value.
 
-Reads: session count columns, session_span, session_time, message.cost_nusd.
+Reads: session count columns, session_span, session_time, message cost priced on read.
 
 Parameter: cluster_gap = 300000 milliseconds.
 

@@ -131,12 +131,7 @@ impl IndexWriterThread {
 /// is the most recent has changed. Every session they name is composed
 /// whole, and each input's place in the catch-up order is taken from its
 /// most recent chain.
-pub(crate) fn recompose_inputs(
-    tx: &Connection,
-    counter: i64,
-    input_pks: &[i64],
-    catalog: &polylogue_model::Catalog,
-) -> Result<()> {
+pub(crate) fn recompose_inputs(tx: &Connection, counter: i64, input_pks: &[i64]) -> Result<()> {
     let changes = crate::change_summary::ChangeSummary::default();
     let mut touched = parses::ChangedNames::default();
     for pk in input_pks {
@@ -147,7 +142,6 @@ pub(crate) fn recompose_inputs(
             tx,
             counter,
             changes: &changes,
-            catalog,
         },
         touched,
     )?;

@@ -968,7 +968,12 @@ macro_rules! polylogue_field_declarations {
                     Money,
                     "per message; unknown when unpriced",
                 )
-                => Rule::NONE.sql("{m}.cost_nusd"),
+                // Priced on read under the archive's catalog (store `cost.rs`).
+                => Rule::NONE.sql(
+                    "pl_cost({m}.model,{m}.at,{m}.input_tokens,{m}.output_tokens,\
+                     {m}.cache_read_tokens,{m}.cache_write_tokens,{m}.reasoning_tokens,\
+                     {m}.cache_write_1h_tokens,{m}.service_tier,{m}.speed)",
+                ),
             MessagesStopReason = f(Messages, "stop_reason", Match, "") => Rule::NONE.sql("{m}.stop_reason"),
             MessagesSince = sp(Messages, "since", "at or after the time") => Rule::NONE.custom(custom::since),
             MessagesUntil = sp(

@@ -223,11 +223,11 @@ pub fn outlook(
     // One grouped response read serves every setting span and every unit.
     let mut statement=reader.conn()?.prepare(&format!("WITH spans AS (SELECT CAST(key AS INTEGER) AS id,json_extract(value,'$.from') AS starts,json_extract(value,'$.until') AS ends,json_extract(value,'$.origin') AS origin FROM json_each(?{scope_param}))
         SELECT w.id,(m.at-?{start_param})/{DAY},({response}) AS known,count(*),
-        sum(m.cost_nusd),count(m.cost_nusd),sum(m.provider_cost_nusd),count(m.provider_cost_nusd),
+        sum({cost}),count({cost}),sum(m.provider_cost_nusd),count(m.provider_cost_nusd),
         sum(m.input_tokens),count(m.input_tokens),sum(m.cache_read_tokens),count(m.cache_read_tokens),sum(m.cache_write_tokens),count(m.cache_write_tokens),sum(m.output_tokens),count(m.output_tokens),sum(m.reasoning_tokens),count(m.reasoning_tokens)
         FROM message m JOIN session s ON s.pk=m.session_pk LEFT JOIN spans w ON w.origin=s.origin AND m.at>=w.starts AND m.at<w.ends
         WHERE {condition} AND m.duplicate_of IS NULL AND m.role='assistant' AND m.written_by='model' AND (m.at IS NULL OR m.at<?{now_param}) AND (w.id IS NOT NULL OR (m.at IS NULL AND s.origin IN (SELECT origin FROM spans)))
-        GROUP BY w.id,2,known",response=usage::response_rows()))?;
+        GROUP BY w.id,2,known",response=usage::response_rows(),cost=crate::cost::COST))?;
     let mut rows = statement.query(rusqlite::params_from_iter(values.iter()))?;
     while let Some(row) = rows.next()? {
         let n = row.get::<_, i64>(3)? as u64;

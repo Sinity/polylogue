@@ -72,7 +72,6 @@ pub(crate) struct Context<'a> {
     pub tx: &'a Connection,
     pub counter: i64,
     pub changes: &'a ChangeSummary,
-    pub catalog: &'a polylogue_model::Catalog,
 }
 
 /// Only block facts survive preparation. The chosen header supplies
@@ -1206,7 +1205,6 @@ pub(super) const VALUE_COLUMNS: &[&str] = &[
     "speed",
     "service_tier",
     "provider_cost_nusd",
-    "cost_nusd",
     "stop_reason",
     "duration_ms",
     "words",
@@ -1232,23 +1230,10 @@ static UPDATE_MESSAGE: std::sync::LazyLock<String> = std::sync::LazyLock::new(||
     format!("UPDATE message SET {assignments} WHERE pk=?")
 });
 
-fn message_cost(catalog: &polylogue_model::Catalog, m: &Message) -> Option<i64> {
-    catalog.cost_nusd(
-        m.model.as_deref(),
-        m.at.map(polylogue_model::Timestamp::unix_ms),
-        &m.usage,
-    )
-}
-
 /// The columns of a message row its value decides ([`VALUE_COLUMNS`]).
 /// `time` is its time with its accuracy and `words` the words of its text
 /// blocks.
-pub(super) fn value_columns(
-    m: &Message,
-    time: Vec<u8>,
-    words: i64,
-    catalog: &polylogue_model::Catalog,
-) -> Vec<Value> {
+pub(super) fn value_columns(m: &Message, time: Vec<u8>, words: i64) -> Vec<Value> {
     let author = polylogue_model::WrittenBy::of(m);
     let attrs = {
         let mut a = serde_json::Map::new();
@@ -1296,9 +1281,6 @@ pub(super) fn value_columns(
         text(u.speed.clone()),
         text(u.service_tier.clone()),
         int(reported_nusd(m.reported_cost_usd.as_ref())),
-        // The cost derivation's value, written with the row so a first
-        // build's derive does not rewrite every priced message.
-        int(message_cost(catalog, m)),
         text(m.stop_reason.clone()),
         int(n(m.duration_ms)),
         Value::Integer(words),

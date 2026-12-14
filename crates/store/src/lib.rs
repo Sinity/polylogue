@@ -30,6 +30,7 @@ pub mod completion;
 mod container_members;
 mod content;
 pub mod context;
+pub(crate) mod cost;
 pub(crate) mod documents;
 mod encoding;
 mod events;

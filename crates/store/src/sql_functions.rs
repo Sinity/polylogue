@@ -106,6 +106,7 @@ pub(crate) fn register_with_prices(
 ) -> rusqlite::Result<()> {
     temporal::register(conn)?;
     register_index(conn)?;
+    crate::cost::register(conn, std::sync::Arc::clone(&prices.catalog))?;
     crate::row_keys::register_rows_found(conn)?;
     conn.create_scalar_function(
         "pl_composed_keys",
@@ -156,8 +157,7 @@ pub(crate) fn register_with_prices(
     conn.create_scalar_function("pl_summary_current", 2, FLAGS, move |ctx| {
         let name: String = ctx.get(0)?;
         let version: String = ctx.get(1)?;
-        Ok(prices
-            .versions
+        Ok(crate::summary::VERSIONS
             .get(name.as_str())
             .is_some_and(|wanted| *wanted == version))
     })?;
