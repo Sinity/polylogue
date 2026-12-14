@@ -712,9 +712,12 @@ impl CompositionWork<'_, '_> {
         }
         for (session, rows) in std::mem::take(&mut touched.event_rows) {
             // A statement can only move with its own session or an
-            // anchor belonging to a copy of that session.
+            // anchor belonging to a copy of that session. Only a session
+            // no other session claims is sure to stay where it is: a
+            // contested claim names the session itself, but withdrawing
+            // either claimant moves it.
             if let Some(session) = session
-                && self.ids.session(&session)? == session
+                && !self.ids.claimed(&session)?
                 && self.ids.copies(&session)?.is_empty()
             {
                 continue;

@@ -439,15 +439,32 @@ CREATE TABLE vanished_session (
 ) STRICT;
 CREATE INDEX vanished_session_commit_number ON vanished_session(commit_number);
 
--- Every session ID a session is shown as: its own, unless exactly one other
--- session records it as an alias, and each alias it alone records.
+-- The one rule binding a session ID to the session it is shown as: one row
+-- per claim another session records on an ID as its alias (a session
+-- recording its own ID claims nothing). A claim binds the ID to its
+-- claimant when no other session claims it; a contested ID binds to
+-- itself. An ID without a row is unclaimed and names itself. The view
+-- stays flat so that a seek by alias reads only that alias's claims
+-- (session_alias_name); the reverse direction takes a session's recorded
+-- aliases (session_alias_session) and tests each by this rule
+-- (`session_names!` in session_sql.rs).
+CREATE VIEW session_binding AS
+SELECT a.alias, a.session_id AS claimant,
+       CASE WHEN EXISTS (SELECT 1 FROM session_alias c
+                         WHERE c.alias = a.alias AND c.session_id <> a.session_id
+                           AND c.session_id <> c.alias)
+            THEN a.alias ELSE a.session_id END AS session_id
+FROM session_alias a WHERE a.session_id <> a.alias;
+
+-- Every session ID a session is shown as: its own unless it binds to
+-- another session, and each alias that binds to it (`session_binding`).
 CREATE VIEW session_name AS
 SELECT s.pk AS session_pk, s.id AS stated_id FROM session s
-WHERE (SELECT count(DISTINCT a.session_id) FROM session_alias a WHERE a.alias = s.id AND a.session_id <> s.id) <> 1
+WHERE NOT EXISTS (SELECT 1 FROM session_binding b WHERE b.alias = s.id AND b.session_id <> b.alias)
 UNION ALL
-SELECT s.pk, a.alias FROM session s JOIN session_alias a ON a.session_id = s.id AND a.alias <> s.id
-WHERE (SELECT count(DISTINCT b.session_id) FROM session_alias b WHERE b.alias = a.alias AND b.session_id <> b.alias) = 1
-GROUP BY s.pk, a.alias;
+SELECT s.pk, b.alias FROM session_binding b JOIN session s ON s.id = b.session_id
+WHERE b.session_id <> b.alias
+GROUP BY s.pk, b.alias;
 
 -- The message statements an input still holds: a content-named message a
 -- more recent parsed chain of its input (by latest revision) no longer

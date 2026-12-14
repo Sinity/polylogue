@@ -32,8 +32,8 @@ pub(crate) struct MessageStatement {
     pub at: Option<i64>,
     pub route: Route,
     pub completion: FinishState,
-    /// The message is named by its content.
-    pub content_named: bool,
+    /// Where the message's ID came from.
+    pub id_kind: IdKind,
     pub hash: Vec<u8>,
     /// The hash of the blocks it holds; `None` when it holds none.
     pub blocks_hash: Option<Vec<u8>>,
@@ -77,7 +77,7 @@ impl MessageStatement {
                 existing.length,
                 existing.route,
                 existing.completion,
-                existing.content_named,
+                existing.id_kind,
             )
         };
         placed(self) == placed(other)
@@ -111,18 +111,15 @@ impl MessageStatement {
         )
     }
 
-    fn id_kind(&self) -> &'static str {
-        if self.content_named {
-            "content"
-        } else {
-            "native"
-        }
+    /// The message is named by its content.
+    pub(crate) fn content_named(&self) -> bool {
+        self.id_kind == IdKind::Content
     }
 }
 
 const STATEMENTS: &str =
     "SELECT p.input_pk,i.id,p.chain,p.message_id,p.session_id,p.position,p.record_position,
-            p.order_time,p.at,p.route,p.finish_state,p.id_kind='content',p.hash,p.content_group,
+            p.order_time,p.at,p.route,p.finish_state,p.id_kind,p.hash,p.content_group,
             p.content_start,p.content_length,p.block_shape,p.text_keys,p.source_start,p.source_length,
             p.response_key,p.content_name,p.pk,p.message_pk,p.blocks_hash
      FROM message_parse p JOIN input_key i ON i.pk=p.input_pk";
@@ -142,7 +139,7 @@ fn statement(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageStatement> {
         at: r.get(8)?,
         route: r.name(9)?,
         completion: r.name(10)?,
-        content_named: r.get(11)?,
+        id_kind: r.name(11)?,
         hash: r.get(12)?,
         blocks_hash: r.get(24)?,
         stored: ContentRange {
@@ -506,7 +503,7 @@ fn store_claim(tx: &Connection, existing: &MessageStatement, old: Option<i64>) -
         existing.at,
         existing.route.as_str(),
         existing.completion.as_str(),
-        existing.id_kind(),
+        existing.id_kind.as_str(),
         existing.hash,
         existing.response_key,
         existing.content_name,
@@ -1369,7 +1366,7 @@ pub(in crate::writer) fn write(
                 at: row.at.map(Timestamp::unix_ms),
                 route,
                 completion: row.completion(route),
-                content_named: row.id_kind == IdKind::Content,
+                id_kind: row.id_kind,
                 start: offset,
                 length: parses::position(row.end.max(row.offset))? - offset,
                 response_key: row.response.clone(),
@@ -1655,8 +1652,8 @@ impl Candidate<'_> {
             || partial.kind != Some(SessionKind::Main)
             || current.id != original.id
             || !current.id.starts_with("claude-code:")
-            || current.content_named
-            || original.content_named
+            || current.content_named()
+            || original.content_named()
             || !current.layout.is_complete()
             || !original.layout.is_complete()
             || message.role != polylogue_model::Role::Assistant
@@ -1798,7 +1795,7 @@ impl<'c> CompositionWork<'_, 'c> {
         })?;
         let mut retracted = vec![false; standing.len()];
         for (i, existing) in standing.iter().enumerate() {
-            retracted[i] = existing.content_named
+            retracted[i] = existing.content_named()
                 && self
                     .facts
                     .newer_complete(tx, existing.input_pk, existing.chain)?;

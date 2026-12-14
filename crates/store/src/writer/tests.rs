@@ -1551,6 +1551,8 @@ mod restating;
 
 mod content_ids;
 
+mod name_binding;
+
 mod array_order;
 
 mod record_order;
