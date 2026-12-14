@@ -1876,10 +1876,14 @@ impl<'c> CompositionWork<'_, 'c> {
             }
         }
         for (i, existing) in standing.iter().enumerate() {
+            // A statement an input's newer chain supersedes still belongs to
+            // the origin's row; a retracted one belongs to none.
             let membership = produced
                 .iter()
                 .find(|(members, _)| members.contains(&i))
-                .map(|(_, pk)| *pk);
+                .or(produced.first())
+                .map(|(_, pk)| *pk)
+                .filter(|_| !retracted[i]);
             if let Some(old) = existing.message_pk
                 && Some(old) != membership
                 && !ours.iter().any(|(pk, ..)| *pk == old)
