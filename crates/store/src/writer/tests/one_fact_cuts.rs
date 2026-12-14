@@ -1,8 +1,9 @@
 //! Changes a display diff would miss. Two inputs A and B state the same
 //! blocks of message `m` at different record ranges; A's covering
-//! observation is earlier and B's finished statement is shown. B also
+//! observation is earlier and B's finished statement is shown. B's export
 //! states `m` without blocks under another conversation, supplying its
-//! usage. Each cut varies one fact and checks what the shown text cannot:
+//! usage. (B's own live chain cannot: within one input a chain keeps only
+//! its first statement of a message, docs/sessions.md, Sources.) Each cut varies one fact and checks what the shown text cannot:
 //! the trace, first-seen time, which statement is credited with each field
 //! group, the original coordinates a citation holds, a pinned reader, and
 //! ancestry after a parent edge is supplied and retracted.
@@ -67,19 +68,35 @@ fn input_a() -> Batch {
     )
 }
 
-/// B: the finished statement of `m` at `offset`, and its usage stated
-/// under `usage_from`.
-fn input_b(offset: u64, usage_from: &str) -> Batch {
+/// B: the finished statement of `m` at `offset`.
+fn input_b(offset: u64) -> Batch {
     seen_at(
         batch(
             "b",
             Route::Live,
             0,
-            vec![
-                ranged(offset, shown_message(Some("end_turn"))),
-                usage_supplier(usage_from, 70),
-            ],
-            &["s", usage_from],
+            vec![ranged(offset, shown_message(Some("end_turn")))],
+            &["s"],
+        ),
+        B_SEEN,
+    )
+}
+
+const EXPORT_BYTES: [u8; 100] = [b'x'; 100];
+
+fn export_id() -> String {
+    polylogue_model::BlobHash::of(&EXPORT_BYTES).to_string()
+}
+
+/// B's export: `m` without blocks under `usage_from`, with its usage.
+fn export_of_b(usage_from: &str) -> Batch {
+    seen_at(
+        batch(
+            &export_id(),
+            Route::Export,
+            0,
+            vec![usage_supplier(usage_from, 70)],
+            &[usage_from],
         ),
         B_SEEN,
     )
@@ -109,7 +126,11 @@ fn flushed(w: &TestArchive) {
 }
 
 fn store(w: &TestArchive, read: Batch) {
-    let body = bytes_of(&read.input.id);
+    let body = if read.input.id == export_id() {
+        EXPORT_BYTES
+    } else {
+        bytes_of(&read.input.id)
+    };
     w.store_reading(read, Some(&body)).unwrap();
     flushed(w);
 }
@@ -130,7 +151,8 @@ fn replace(w: &TestArchive, mut read: Batch) {
 fn base() -> TestArchive {
     let w = test_archive();
     store(&w, input_a());
-    store(&w, input_b(40, "t"));
+    store(&w, input_b(40));
+    store(&w, export_of_b("t"));
     w
 }
 
@@ -222,17 +244,20 @@ fn the_base_credits_each_field_to_the_statement_that_supplied_it() {
     let reader = pool.reader().unwrap();
     assert_eq!(shown(&reader), [(TEXT.to_owned(), Some(USAGE))]);
     assert_eq!(first_seen(&reader), Some(A_SEEN));
-    assert_eq!(
-        trace(&reader),
-        [
-            statement("b", 1, (40, 45), true, "s"),
-            statement("a", 1, (10, 15), false, "s"),
-            Statement {
-                credited: vec![FieldGroup::Usage],
-                ..statement("b", 1, (70, 75), false, "t")
-            },
-        ]
-    );
+    let found = trace(&reader);
+    let expected = [
+        statement("b", 1, (40, 45), true, "s"),
+        statement("a", 1, (10, 15), false, "s"),
+        Statement {
+            credited: vec![FieldGroup::Usage],
+            ..statement(&export_id(), 1, (70, 75), false, "t")
+        },
+    ];
+    assert_eq!(found[0], expected[0]);
+    assert_eq!(found.len(), expected.len(), "{found:?}");
+    for statement in &expected {
+        assert!(found.contains(statement), "{statement:?} in {found:?}");
+    }
 }
 
 /// Withdrawing A's interpretation removes its statement and the earlier
@@ -263,7 +288,7 @@ fn moving_usage_to_another_conversation_changes_its_credit_alone() {
     let pool = ReadPool::open(&w.archive).unwrap();
     let pinned = pool.reader().unwrap();
     let before = trace(&pinned);
-    replace(&w, input_b(40, "u"));
+    replace(&w, export_of_b("u"));
     let reader = pool.reader().unwrap();
     assert_eq!(shown(&reader), shown(&pinned));
     let after = trace(&reader);
@@ -292,7 +317,7 @@ fn a_rewrite_at_the_same_key_leaves_earlier_coordinates_readable() {
         .find(|statement| statement.shown)
         .unwrap();
     assert_eq!((cited.input.as_str(), cited.range), ("b", (40, 45)));
-    let mut rewritten = input_b(60, "t");
+    let mut rewritten = input_b(60);
     rewritten.change = Change::Rewritten;
     let body = [b'B'; 100];
     w.store_reading(rewritten, Some(&body)).unwrap();
@@ -369,7 +394,8 @@ fn a_parent_edge_supplied_then_withdrawn_before_restart_leaves_a_fresh_builds_an
     w.restart();
     let fresh = test_archive();
     store(&fresh, input_a());
-    store(&fresh, input_b(40, "t"));
+    store(&fresh, input_b(40));
+    store(&fresh, export_of_b("t"));
     store(&fresh, withdrawn(input_c()));
     let found = super::arrival_orders::differences(&fresh, &w);
     assert!(found.is_empty(), "{found}");
