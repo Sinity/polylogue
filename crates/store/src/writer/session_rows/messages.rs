@@ -1984,12 +1984,12 @@ impl<'c> CompositionWork<'_, 'c> {
                 origins.push(origin.clone());
             }
         }
-        // Without one recorded origin, the conversation whose ID sorts first
-        // keeps the ID, so the choice never depends on arrival.
-        let origin = match origins.as_slice() {
-            [one] => one.clone(),
-            _ => names[0].clone(),
+        // Without one recorded origin the conversations are not known to
+        // copy one another, and their statements compose one message.
+        let [origin] = origins.as_slice() else {
+            return Ok(vec![(None, candidates)]);
         };
+        let origin = origin.clone();
         let (mut kept, _) = by.remove(&origin).expect("the origin is a conversation");
         let mut groups = Vec::new();
         for (conversation, (members, _)) in by {

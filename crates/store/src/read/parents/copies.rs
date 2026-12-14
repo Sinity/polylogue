@@ -57,7 +57,7 @@ impl Lookup {
             "SELECT p.parent_id,p.child_id,p.mode,p.source_input,p.source_chain,p.source_version,
                   i.id=p.source_input AND p.chain=p.source_chain AS native,p.expected_members,
                   w.message_id,w.position,w.record_position,w.agreeing_blocks,
-                  coalesce(own.pk,m.pk),coalesce(own.session_pk,m.session_pk),
+                  coalesce(own.pk,m.pk) AS pk,coalesce(own.session_pk,m.session_pk) AS session_pk,
                   CASE WHEN own.pk IS NULL THEN owner.id ELSE child.id END AS owner,coalesce(own.id,m.id) AS shown
              FROM shared_prefix p JOIN input_key i ON i.pk=p.input_pk
              {join} shared_prefix_message w ON w.prefix_pk=p.pk

@@ -1945,8 +1945,18 @@ fn a_message_two_conversations_state_differently_shows_each_its_own_source() {
     let mut names = Vec::new();
     for origin_first in [true, false] {
         let w = test_archive();
-        let first = text_message("h1", "s", Role::User, "the original text", None);
-        let second = text_message("h2", "s", Role::User, "the same after", None);
+        let at = |mut message: Message, ms: i64| {
+            message.at = Timestamp::from_unix_ms(ms);
+            message
+        };
+        let first = at(
+            text_message("h1", "s", Role::User, "the original text", None),
+            1_000,
+        );
+        let second = at(
+            text_message("h2", "s", Role::User, "the same after", None),
+            2_000,
+        );
         let origin = batch(
             "origin",
             Route::Live,
@@ -1954,8 +1964,14 @@ fn a_message_two_conversations_state_differently_shows_each_its_own_source() {
             vec![row(0, first.clone()), row(1, second.clone())],
             &["s"],
         );
-        let redacted = text_message("h1", "s", Role::User, "[redacted]", None);
-        let own = text_message("b1", "b", Role::User, "the copy's own prompt", None);
+        let redacted = at(
+            text_message("h1", "s", Role::User, "[redacted]", None),
+            1_000,
+        );
+        let own = at(
+            text_message("b1", "b", Role::User, "the copy's own prompt", None),
+            3_000,
+        );
         let mut copy = batch(
             "copy",
             Route::Live,
