@@ -31,6 +31,33 @@ pub fn directory_bounds(directory: &str) -> [String; 3] {
     [exact.into(), format!("{base}/"), format!("{base}0")]
 }
 
+/// A directory as `repository.path` stores it: without trailing `/`,
+/// except the root itself.
+pub fn directory_key(directory: &str) -> &str {
+    let base = directory.trim_end_matches('/');
+    if base.is_empty() && !directory.is_empty() {
+        "/"
+    } else {
+        base
+    }
+}
+
+/// The directory `path` and each directory above it, nearest first, in
+/// [`directory_key`] form: the stored directories a path lies under.
+pub fn directories_above(path: &str) -> Vec<&str> {
+    let mut at = directory_key(path);
+    let mut above = Vec::new();
+    while !at.is_empty() {
+        above.push(at);
+        at = match at.rfind('/') {
+            Some(0) if at != "/" => "/",
+            Some(0) | None => break,
+            Some(cut) => &at[..cut],
+        };
+    }
+    above
+}
+
 pub fn path_under(path: &str, directory: &str) -> bool {
     let [exact, first, end] = directory_bounds(directory);
     path == exact || (path >= first.as_str() && path < end.as_str())

@@ -292,6 +292,9 @@ CREATE TABLE repository (
   root_commits      TEXT NOT NULL,           -- JSON array, sorted
   PRIMARY KEY (input_pk, chain, path)
 ) STRICT, WITHOUT ROWID;
+-- A session's repository is the nearest stored directory above its cwd:
+-- paths are stored without a trailing '/', so lookups seek them exactly.
+CREATE INDEX repository_path ON repository(path);
 
 -- The statement of each directory that stands: an input's is the one its
 -- most recent chain that states the directory makes, and between inputs

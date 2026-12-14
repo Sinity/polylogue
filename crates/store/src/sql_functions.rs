@@ -22,6 +22,8 @@
 //! - `pl_day(ms)`, `pl_week(ms)`, `pl_month(ms)`, `pl_weekday(ms)`,
 //!   `pl_month_day(ms)`, `pl_hour(ms)`, `pl_year(ms)`: calendar labels and
 //!   numbers of an instant on the logical day ([`register_calendar`]);
+//! - `pl_directories_above(path)`: a JSON array of the directory and each
+//!   one above it, in the stored `repository.path` form;
 //! - `pl_summary_current(name, version)`, `pl_is_prompt(role, kind)`,
 //!   `pl_source_alias(values, fallback)`: model rules over stored names;
 //! - `pl_reference(…)`, `pl_reference_message(reference)`,
@@ -60,6 +62,12 @@ pub(crate) fn register_index(conn: &Connection) -> rusqlite::Result<()> {
         Ok(ctx
             .get::<Option<String>>(0)?
             .map(|text| text.to_lowercase()))
+    })?;
+    conn.create_scalar_function("pl_directories_above", 1, FLAGS, |ctx| {
+        Ok(ctx.get::<Option<String>>(0)?.map(|path| {
+            serde_json::to_string(&crate::session_sql::directories_above(&path))
+                .expect("strings serialize")
+        }))
     })?;
     conn.create_scalar_function("pl_source_alias", 2, FLAGS, |ctx| {
         let values: String = ctx.get(0)?;

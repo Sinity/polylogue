@@ -41,23 +41,22 @@ pub(crate) fn upsert_lookup(
     let mut sorted = lookup.root_commits.clone();
     sorted.sort();
     let roots = serde_json::to_string(&sorted)?;
+    let path = crate::session_sql::directory_key(&lookup.path);
     let previous: Option<(Option<String>, String)> = tx
         .prepare_cached(
             "SELECT remote, root_commits FROM repository
              WHERE input_pk = ?1 AND chain = ?2 AND path = ?3",
         )?
-        .query_row(params![input_pk, chain, lookup.path], |r| {
-            <(_, _)>::try_from(r)
-        })
+        .query_row(params![input_pk, chain, path], |r| <(_, _)>::try_from(r))
         .optional()?;
     tx.prepare_cached(
         "INSERT INTO repository(path, remote, root_commits, input_pk, chain) VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(input_pk, chain, path) DO UPDATE SET remote = excluded.remote,
              root_commits = excluded.root_commits",
     )?
-    .execute(params![lookup.path, lookup.remote, roots, input_pk, chain])?;
+    .execute(params![path, lookup.remote, roots, input_pk, chain])?;
     if previous != Some((lookup.remote.clone(), roots)) {
-        mark_sessions_under(tx, &lookup.path)?;
+        mark_sessions_under(tx, path)?;
     }
     Ok(())
 }
