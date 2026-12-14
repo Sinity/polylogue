@@ -93,6 +93,33 @@ pub fn tokens(text: &str) -> Vec<(usize, usize)> {
     out
 }
 
+/// Whether `text` holds the words of `term` in order, as the index would
+/// match the phrase: each token compared by its [`key`], and with `prefix`
+/// the last one only by its start (`deploy*` matches `deployment`). `false`
+/// when the term has no token.
+pub fn has_words(text: &str, term: &str, prefix: bool) -> bool {
+    let keys = |text: &str| -> Vec<String> {
+        tokens(text)
+            .into_iter()
+            .map(|(start, end)| key(&text[start..end]))
+            .collect()
+    };
+    let wanted = keys(term);
+    let Some((last, before)) = wanted.split_last() else {
+        return false;
+    };
+    let words = keys(text);
+    words.windows(wanted.len()).any(|window| {
+        let (word, others) = window.split_last().expect("a window of at least one word");
+        others == before
+            && if prefix {
+                word.starts_with(last.as_str())
+            } else {
+                word == last
+            }
+    })
+}
+
 /// One typed search term as an FTS5 expression: its tokens as a phrase
 /// (`weekday_offset()` becomes `"weekday offset"`), with a trailing `*`
 /// kept as a prefix search on the last token. `None` when the term holds

@@ -738,3 +738,65 @@ fn an_empty_chain_is_done_without_a_parse_state() {
         BTreeMap::from([("done".to_owned(), 1)])
     );
 }
+
+/// A read that may not count meets a count of its own position in progress:
+/// it waits for that count within its optional-work time and answers from
+/// it, and past that time answers from the stored counts without waiting
+/// for the count to end.
+#[test]
+fn a_running_count_of_the_same_position_is_waited_for_within_optional_work() {
+    let stored = WriterArchive::new();
+    stored_bytes(&stored, "cold-0", 0, 2);
+    let pool = stored.reads().unwrap();
+    let contracts = [expected("synthetic", "v1")];
+    let (started, measuring) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (pool, contracts) = (&pool, &contracts);
+    std::thread::scope(|threads| {
+        let counter = threads.spawn(move || {
+            let reader = pool.reader().unwrap();
+            let index = Arc::clone(reader.index_files().unwrap());
+            let conn = reader.conn().unwrap();
+            let mut paused = false;
+            conn.progress_handler(
+                1,
+                Some(move || {
+                    if !paused && !index.counts.state.locked().measuring.is_empty() {
+                        paused = true;
+                        started.send(()).unwrap();
+                        released.recv().unwrap();
+                    }
+                    false
+                }),
+            )
+            .unwrap();
+            let counted = file_items(&reader.missing(contracts).unwrap());
+            conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+            counted
+        });
+        measuring.recv().unwrap();
+
+        // Past its optional work the read answers from the stored counts
+        // (none here) while the count still runs.
+        let soon = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        let limit = limit::ReadLimit::new(std::time::Duration::from_secs(60), Default::default())
+            .with_optional_until(soon);
+        let reader = pool.checkout(ConnectionClass::Ordinary, &limit).unwrap();
+        assert!(file_items(&reader.missing_during_catch_up(contracts).unwrap()).is_empty());
+        assert!(std::time::Instant::now() < soon + std::time::Duration::from_secs(5));
+        drop(reader);
+
+        // Within its optional work it answers from the running count.
+        let limit = limit::ReadLimit::new(std::time::Duration::from_secs(60), Default::default())
+            .with_optional_until(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        let waiter = threads.spawn(move || {
+            let reader = pool.checkout(ConnectionClass::Ordinary, &limit).unwrap();
+            file_items(&reader.missing_during_catch_up(contracts).unwrap())
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        release.send(()).unwrap();
+        let counted = counter.join().unwrap();
+        assert!(!counted.is_empty(), "the stored bytes are not read yet");
+        assert_eq!(waiter.join().unwrap(), counted);
+    });
+}

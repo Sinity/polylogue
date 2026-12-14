@@ -371,7 +371,7 @@ fn context_uses_the_configured_archive_socket_and_clock() {
         "SessionStart",
         &json!({"session_id":"turn-1","cwd":"/synthetic/project"}),
         &startup,
-        Instant::now() + Duration::from_millis(400),
+        ready_now() + Duration::from_millis(400),
     );
     peer.join().unwrap();
     assert_eq!(
@@ -453,7 +453,7 @@ fn pasted_session_briefs_use_rows() {
             )
             .unwrap();
         });
-        let reply = context(&startup, ask, Some(1000), Instant::now() + CONTEXT_BUDGET);
+        let reply = context(&startup, ask, Some(1000), ready_now() + CONTEXT_BUDGET);
         peer.join().unwrap();
         assert_eq!(
             reply,
@@ -481,7 +481,7 @@ fn hooks_fail_open_without_a_daemon() {
             "SessionStart",
             &start,
             &startup(),
-            Instant::now() + CONTEXT_BUDGET
+            ready_now() + CONTEXT_BUDGET
         )
         .is_none()
     );
@@ -493,7 +493,7 @@ fn hooks_fail_open_without_a_daemon() {
             "UserPromptSubmit",
             &prompt,
             &startup(),
-            Instant::now() + CONTEXT_BUDGET
+            ready_now() + CONTEXT_BUDGET
         )
         .is_none()
     );
@@ -1003,7 +1003,7 @@ fn a_context_timeout_emits_an_unreferenced_notice_and_reports_no_delivery() {
             source: StartSource::Startup,
         },
         None,
-        Instant::now() + CONTEXT_BUDGET,
+        ready_now() + CONTEXT_BUDGET,
     )
     .unwrap();
     let listener = peer.join().unwrap();
@@ -1067,7 +1067,7 @@ fn file_advisory_hook_uses_the_shared_request_and_silences_timeout() {
             "UserPromptSubmit",
             &json!({"session_id":"turn-1","cwd":"/synthetic/project","prompt":"Inspect src/parser.rs"}),
             &startup,
-            Instant::now() + CONTEXT_BUDGET,
+            ready_now() + CONTEXT_BUDGET,
         );
         let listener = peer.join().unwrap();
         if timed_out {
@@ -1095,7 +1095,7 @@ fn a_forked_session_start_asks_for_no_context() {
             "SessionStart",
             &json!({"session_id":"fork-1","cwd":"/synthetic/project","source":"fork"}),
             &startup,
-            Instant::now() + CONTEXT_BUDGET
+            ready_now() + CONTEXT_BUDGET
         )
         .is_none()
     );
@@ -1111,7 +1111,7 @@ fn prompt_without_a_path_needs_no_advisory_exchange() {
     let startup = Startup::for_test(startup().engine, dir.path());
     let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
     listener.set_nonblocking(true).unwrap();
-    assert!(respond(Harness::Codex, "UserPromptSubmit", &json!({"session_id":"turn-1","cwd":"/synthetic/project","prompt":"Continue the current work"}), &startup, Instant::now() + CONTEXT_BUDGET).is_none());
+    assert!(respond(Harness::Codex, "UserPromptSubmit", &json!({"session_id":"turn-1","cwd":"/synthetic/project","prompt":"Continue the current work"}), &startup, ready_now() + CONTEXT_BUDGET).is_none());
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
@@ -1254,7 +1254,7 @@ fn three_pasted_sessions_give_one_index() {
         &json!({"session_id": "receiving"}),
         "compare claude-code:s1, claude-code:s2 and claude-code:s3",
         &startup,
-        Instant::now() + CONTEXT_BUDGET,
+        ready_now() + CONTEXT_BUDGET,
     );
     peer.join().unwrap();
     assert_eq!(
@@ -1343,7 +1343,7 @@ fn capture_only_records_start_and_prompt_without_preparing_context() {
                 event,
                 payload,
                 &startup,
-                Instant::now() + CONTEXT_BUDGET,
+                ready_now() + CONTEXT_BUDGET,
                 |_, _, _| panic!("capture-only hook emitted context")
             ),
             ExitCode::SUCCESS
@@ -1395,7 +1395,7 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
             "SessionStart",
             payload.clone(),
             &startup,
-            Instant::now() + CONTEXT_BUDGET,
+            ready_now() + CONTEXT_BUDGET,
             |_, _, _| panic!("no context to emit")
         ),
         ExitCode::SUCCESS
@@ -1449,7 +1449,7 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
             "UserPromptSubmit",
             &json!({"session_id":session.native(), "prompt":reference}),
             &startup,
-            Instant::now() + CONTEXT_BUDGET,
+            ready_now() + CONTEXT_BUDGET,
         )
         .unwrap();
         assert_eq!(reply.text, expected);
@@ -1461,7 +1461,7 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
             "pre_llm_call",
             json!({"session_id":"starting", "extra":{"is_first_turn":true,"user_message":"claude-code:absent"}}),
             &startup,
-            Instant::now() + CONTEXT_BUDGET,
+            ready_now() + CONTEXT_BUDGET,
             |_, _, context| {
                 text = context.into();
                 true
@@ -1493,7 +1493,7 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
                 source: StartSource::Startup,
             },
             Some(1),
-            Instant::now() + CONTEXT_BUDGET
+            ready_now() + CONTEXT_BUDGET
         ),
         None
     );
@@ -1512,7 +1512,7 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
             "SessionStart",
             payload.clone(),
             &startup,
-            Instant::now() + CONTEXT_BUDGET,
+            ready_now() + CONTEXT_BUDGET,
             |_, _, context| {
                 text = context.into();
                 true
@@ -1587,7 +1587,7 @@ fn a_session_start_names_a_wrong_archive_path() {
             "SessionStart",
             &json!({"session_id":"s1", "cwd":"/home/op/morrow"}),
             &startup,
-            Instant::now() + CONTEXT_BUDGET
+            ready_now() + CONTEXT_BUDGET
         ),
         None
     );
@@ -1629,7 +1629,7 @@ fn a_failed_spool_write_leaves_the_harness_running() {
             "SessionStart",
             json!({"session_id":"s1", "cwd":"/home/op/morrow"}),
             &startup,
-            Instant::now() + CONTEXT_BUDGET,
+            ready_now() + CONTEXT_BUDGET,
             |_, _, _| panic!("no context to emit after a failed spool write")
         ),
         ExitCode::SUCCESS

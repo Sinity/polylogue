@@ -309,3 +309,231 @@ fn session_measurement_windows_round_as_the_session_conditions_do() {
         (Some(start + 1), Some(start + 2))
     );
 }
+
+fn count(reader: &crate::Reader<'_>, query: &str) -> u64 {
+    group_rows(reader, &format!("{query} | count"))[0]["count"]
+        .as_u64()
+        .unwrap()
+}
+
+/// `since:A until:B` asks for overlap with the window `[A, B)`. A session
+/// tests its last activity against `since` and its start against `until`,
+/// so a session spanning an empty window (A after B) met both tests alone.
+#[test]
+fn an_empty_window_holds_no_session() {
+    let mut session = Session::new(SessionId::parse("test:span").unwrap(), SessionKind::Main);
+    session.started = polylogue_model::Timestamp::from_unix_ms(1_000);
+    session.started_quality = polylogue_model::TimeQuality::Intrinsic;
+    session.started_precision = Some(polylogue_model::Precision::Instant);
+    let mut f = WriterArchive::new();
+    f.write_session(
+        session,
+        vec![
+            prompt("test:span", "test:span-1", 1_000),
+            prompt("test:span", "test:span-2", 9_000),
+        ],
+    );
+    let pool = f.reads().unwrap();
+    let r = pool.reader().unwrap();
+    let window = |since: u32, until: u32| {
+        format!("sessions where since:1970-01-01T00:00:0{since}Z until:1970-01-01T00:00:0{until}Z")
+    };
+    assert_eq!(count(&r, &window(3, 6)), 1);
+    assert_eq!(count(&r, &window(6, 4)), 0);
+    // `until:` a second includes that second: [5s, 6s) is not empty and
+    // [6s, 6s) is.
+    assert_eq!(count(&r, &window(5, 5)), 1);
+    assert_eq!(count(&r, &window(6, 5)), 0);
+    // The empty window is false, not unknown: its negation holds.
+    assert_eq!(
+        count(&r, &format!("sessions where NOT ({})", &window(6, 4)[15..])),
+        1
+    );
+}
+
+/// A call without a result has no known end. It overlaps `since:T` when it
+/// began at or after T; one that began before T may or may not have, so
+/// neither the condition nor its negation holds for it.
+#[test]
+fn since_leaves_an_unanswered_call_that_began_before_it_unknown() {
+    use crate::fixture::query_archives::call_block;
+    let session = "test:calls";
+    let call = |id: &str, call: &str, at: i64| {
+        message_in(
+            session,
+            id,
+            Role::Assistant,
+            at,
+            vec![call_block(call, "Bash", Some("true"), None)],
+        )
+    };
+    let f = archive_of(vec![(
+        session,
+        vec![
+            prompt(session, "test:calls-prompt", 500),
+            call("test:calls-open-early", "open-early", 1_000),
+            call("test:calls-answered", "answered", 1_000),
+            message_in(
+                session,
+                "test:calls-result",
+                Role::User,
+                2_000,
+                vec![result_block("answered", ToolOutcome::Ok, "ok")],
+            ),
+            call("test:calls-open-late", "open-late", 7_000),
+        ],
+    )]);
+    let pool = f.reads().unwrap();
+    let r = pool.reader().unwrap();
+    let since = "since:1970-01-01T00:00:05Z";
+    assert_eq!(count(&r, "tool_calls"), 3);
+    // Only the open call that began after the bound is known to overlap.
+    assert_eq!(count(&r, &format!("tool_calls where {since}")), 1);
+    // The answered call is known not to; the early open one is unknown.
+    assert_eq!(count(&r, &format!("tool_calls where NOT {since}")), 1);
+    assert_eq!(
+        count(&r, &format!("tool_calls where {since} OR tool:Bash")),
+        3
+    );
+}
+
+/// A time known only to its day has no known end. The rows whose time is
+/// unknown are the rows `at:unknown` names and every time condition skips;
+/// a day the condition's start alone decides is decided, so a condition, its
+/// negation and `unknown` partition the rows when the bound is clear of it.
+#[test]
+fn a_day_precision_time_is_decided_where_its_start_decides() {
+    let session = "test:day";
+    let day = jiff::Timestamp::from_second(86_400 * 10)
+        .unwrap()
+        .as_millisecond();
+    let mut dated = prompt(session, "test:day-dated", day);
+    dated.at_precision = Some(polylogue_model::Precision::Day);
+    let mut undated = prompt(session, "test:day-undated", 0);
+    undated.at = None;
+    undated.at_precision = None;
+    undated.at_quality = polylogue_model::TimeQuality::Unknown;
+    let f = archive_of(vec![(
+        session,
+        vec![
+            prompt(session, "test:day-instant", day + 3_600_000),
+            dated,
+            undated,
+        ],
+    )]);
+    let pool = f.reads().unwrap();
+    let r = pool.reader().unwrap();
+    let total = count(&r, "messages");
+    assert_eq!(total, 3);
+    assert_eq!(count(&r, "messages where at:unknown"), 1);
+    assert_eq!(count(&r, "messages where at:known"), 2);
+    // Both known times begin after 1970-01-05: neither overlaps a window
+    // ending then, and both are known to fall outside it.
+    let before = "until:1970-01-05";
+    assert_eq!(count(&r, &format!("messages where {before}")), 0);
+    assert_eq!(count(&r, &format!("messages where NOT {before}")), 2);
+    // Both begin on or after day 10: the start alone decides `>=`.
+    assert_eq!(count(&r, "messages where at >= 1970-01-10"), 2);
+    assert_eq!(count(&r, "messages where NOT at < 1970-01-10"), 2);
+    // Whether the day's period reaches past noon of that day is unknown.
+    assert_eq!(count(&r, "messages where since:1970-01-11T12:00:00Z"), 0);
+    assert_eq!(
+        count(&r, "messages where NOT since:1970-01-11T12:00:00Z"),
+        1
+    );
+}
+
+/// A day that begins inside a window overlaps it, whatever its unknown
+/// end: `since:` holds for it where `at >=` does.
+#[test]
+fn since_holds_for_a_day_that_begins_inside_the_window() {
+    let session = "test:day-since";
+    let day = jiff::Timestamp::from_second(86_400 * 10)
+        .unwrap()
+        .as_millisecond();
+    let mut dated = prompt(session, "test:day-since-dated", day);
+    dated.at_precision = Some(polylogue_model::Precision::Day);
+    let f = archive_of(vec![(
+        session,
+        vec![
+            prompt(session, "test:day-since-instant", day + 3_600_000),
+            dated,
+        ],
+    )]);
+    let pool = f.reads().unwrap();
+    let r = pool.reader().unwrap();
+    let counts: Vec<u64> = [
+        "messages where since:1970-01-09",
+        "messages where NOT since:1970-01-09",
+        "messages where at >= 1970-01-09",
+        "messages where until:1970-01-12",
+        "messages where since:1970-01-09 until:1970-01-12",
+    ]
+    .iter()
+    .map(|text| count(&r, text))
+    .collect();
+    assert_eq!(counts, [2, 0, 2, 2, 2]);
+}
+
+/// On units that search their text without an index, a bare word is a
+/// fragment, `word*` is a word beginning with it and a quoted phrase is its
+/// words in order.
+#[test]
+fn substring_units_read_prefixes_and_phrases_by_words() {
+    use polylogue_model::annotation::{AnnotationFact, AnnotationKind, AnnotationLink, LinkRole};
+    let fixture = archive_of(vec![one_prompt("test:a")]);
+    for (id, value) in [
+        ("deployment", "the deployment finished"),
+        ("redeploy", "we redeployed it"),
+        ("zone", "a zone change today"),
+        ("ozone", "ozone changes"),
+    ] {
+        fixture
+            .writer
+            .archive()
+            .restore_annotation(
+                AnnotationFact {
+                    id: id.into(),
+                    root: id.into(),
+                    kind: AnnotationKind::from_name("note").unwrap(),
+                    key: None,
+                    value: Some(serde_json::json!(value)),
+                    author: polylogue_model::Author::Operator,
+                    via: polylogue_model::authorship::Channel::Cli,
+                    machine: "another-machine".into(),
+                    created_at: Some(polylogue_model::Timestamp::from_unix_ms(1_000).unwrap()),
+                    valid_until: None,
+                    links: vec![AnnotationLink {
+                        role: LinkRole::About,
+                        reference: polylogue_model::Reference::parse("session:test:a").unwrap(),
+                        seen_hash: None,
+                        quote: None,
+                    }],
+                },
+                None,
+            )
+            .unwrap();
+    }
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let mut options = options();
+    options.page_size = None;
+    options.fields = vec!["id".into()];
+    let ids = |text: &str| -> Vec<String> {
+        let program = crate::query::compile(text, &options).unwrap();
+        let mut ids: Vec<String> = reader
+            .query_page(&program, None)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(ids("annotations where deploy"), ["deployment", "redeploy"]);
+    assert_eq!(ids("annotations where deploy*"), ["deployment"]);
+    assert_eq!(ids(r#"annotations where "deploy*""#), ["deployment"]);
+    assert_eq!(ids("annotations where zone"), ["ozone", "zone"]);
+    assert_eq!(ids(r#"annotations where "zone change""#), ["zone"]);
+}

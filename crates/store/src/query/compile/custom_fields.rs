@@ -281,19 +281,24 @@ pub(crate) fn since(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
         if x.unit != Unit::ToolCalls {
             return Ok(test);
         }
-        // A call without a result meets since: at any time. A call's own
-        // time is its message's start, so where only matches count, the
-        // calls with a result are also a range of the call's time widened
-        // by the longest message period, which tool_call_outcome_time (with an
-        // outcome) or tool_call_result_time seeks beside the calls without one.
+        // A call without a result has no known end: it overlaps the window
+        // when it began inside it, and otherwise may or may not have. A
+        // call's own time is its message's start, so where only matches
+        // count, the calls with a result are a range of the call's time
+        // widened by the longest message period, which tool_call_outcome_time
+        // (with an outcome) or tool_call_result_time seeks beside the calls
+        // without one.
         let call = &x.scope.a.t;
+        let start = time::ceil_ms(t.start());
         return Ok(match stored.longest() {
             Some(longest) if x.cx.requires_match() => format!(
-                "(((({call}.result_message_id IS NULL) = 0 AND {call}.at >= {} - {longest}) AND {test}) \
-                 OR ({call}.result_message_id IS NULL) = 1)",
-                time::ceil_ms(t.start())
+                "(((({call}.result_message_id IS NULL) = 0 AND {call}.at >= {start} - {longest}) AND {test}) \
+                 OR (({call}.result_message_id IS NULL) = 1 AND {call}.at >= {start}))"
             ),
-            _ => format!("({test} OR {call}.result_message_id IS NULL)"),
+            _ => format!(
+                "(CASE WHEN {call}.result_message_id IS NOT NULL THEN {test} \
+                 WHEN {call}.at >= {start} THEN 1 END)"
+            ),
         });
     }
     Ok(x.scope
