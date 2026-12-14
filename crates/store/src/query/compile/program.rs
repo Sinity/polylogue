@@ -661,6 +661,11 @@ impl<'a> Compiler<'a> {
         relation.ranked = ranking.is_some();
         relation.order_uses_rank = relation.ranked && parts.explicit_order.is_none();
         relation.counts_near = similarity.is_some();
+        // A message's recorded time, session order and identity never
+        // change, so neither does its default order.
+        if unit == Unit::Messages && ranking.is_none() && parts.explicit_order.is_none() {
+            relation.fixed_order = Some(keys.clone());
+        }
         relation.order = keys;
         Ok(relation)
     }

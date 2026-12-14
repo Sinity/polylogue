@@ -26,12 +26,8 @@ pub const DECLARED_POINTS: &[&str] = &[
     "index.new.finished",
     "parse",
     "parser.checkpoint",
-    "pass.admit",
-    "plan.part",
-    "pool.chain_reply",
     "pool.give_way",
     "read.annotation_validity",
-    "read.pending_chains",
     "read.query",
     "read.source_range",
     "read.watched_inputs",
@@ -41,8 +37,6 @@ pub const DECLARED_POINTS: &[&str] = &[
     "search.before_apply",
     "search.before_pin",
     "search.before_queue",
-    "search.build.before_commit",
-    "search.build.fold_text",
     "search.read_queue",
     "search.waiting_for_snapshot",
     "search.wait_settle",
@@ -290,3 +284,6 @@ fn stop_process() {
         libc::raise(libc::SIGSTOP);
     }
 }
+
+#[cfg(test)]
+mod tests;
