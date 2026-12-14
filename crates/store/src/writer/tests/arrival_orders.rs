@@ -11,7 +11,12 @@
 //! parts hold messages (text, no content, a tool call, a tool result, some
 //! blocks of a longer message), with times, stop reasons, models, token
 //! counts, parents and explicit reading order; a session header or none;
-//! events that follow messages or are about the input; documents; a link.
+//! events that follow messages or are about the input; documents; a link
+//! to a session that continues it, was spawned by it or forked from it
+//! with a copy of its history. Two exports, either of them the newer,
+//! restate the conversations, one beside another conversation as a joint
+//! export does; an input's interpretation can be withdrawn after an older
+//! parse of it was shown, taking the fields it supplied with it.
 //! Each world is stored through the writer under generated schedules and
 //! compared row by row ([`crate::index_rows`]) with one build of its final
 //! parses in the inputs' own order.
@@ -106,8 +111,10 @@ struct Part {
     header: Option<Header>,
     events: Vec<StatedEvent>,
     documents: Vec<Doc>,
-    /// States that a session `k` continues the session.
-    link: bool,
+    /// States how a session `k` follows the session: continues it, is
+    /// spawned by it, or forks from it, with or without a copy of its
+    /// history.
+    link: Option<(LinkKind, bool)>,
     /// The turns carry an explicit reading order.
     ordered: bool,
     /// Outcomes of background calls reported here, after their results
@@ -563,15 +570,15 @@ fn reading(
             document: document(doc),
         })
         .collect();
-    if part.link {
+    if let Some((kind, copies_prefix)) = part.link {
         output
             .sessions
             .push(Session::new(session_id("k"), SessionKind::Main));
         output.links.push(polylogue_model::Link {
             parent: session_id(session),
             child: session_id("k"),
-            kind: LinkKind::Continuation,
-            copies_prefix: false,
+            kind,
+            copies_prefix: kind == LinkKind::Fork && copies_prefix,
             reason: None,
             branch_point: None,
             call_id: None,
@@ -1307,6 +1314,21 @@ struct Odds {
     /// The live file's times are a second later than the other inputs'
     /// times for the same messages.
     live_later: f64,
+    /// An input's interpretation is withdrawn: its last parse fails at the
+    /// chain's start, after an older parse was shown.
+    withdrawn: f64,
+    /// An input was first read by another parser version.
+    parsed_before: f64,
+    /// An input restates whole conversations.
+    restates: f64,
+    /// A second export, older or newer than the first, restates the
+    /// conversations.
+    second_export: f64,
+    /// A part states another conversation beside its own, as a joint
+    /// export does.
+    joint: f64,
+    /// A part states a session `k` that follows the session.
+    linked: f64,
 }
 
 const GENERAL: Odds = Odds {
@@ -1326,6 +1348,12 @@ const GENERAL: Odds = Odds {
     follows_stated: 0.3,
     events: 0,
     live_later: 0.1,
+    withdrawn: 1.0 / 6.0,
+    parsed_before: 1.0 / 6.0,
+    restates: 1.0 / 6.0,
+    second_export: 0.1,
+    joint: 0.1,
+    linked: 1.0 / 6.0,
 };
 /// A file rewritten and saved back under a copy the session records, with
 /// marks of the active path.
@@ -1352,6 +1380,23 @@ const BACKGROUND_CALLS: Odds = Odds {
     claimed: 0.03,
     paired: 0.7,
     live_later: 0.8,
+    ..GENERAL
+};
+/// Sources that state the same messages and displace each other: a better
+/// statement arriving before or after the shown one, interpretations and
+/// donors withdrawn, exports newer and older than each other restating
+/// whole and joint conversations, and sessions spawned or forked with a
+/// copy of their history.
+const SWAPS_AND_WITHDRAWALS: Odds = Odds {
+    timed: 0.8,
+    in_copy: 0.1,
+    claimed: 0.05,
+    withdrawn: 0.35,
+    parsed_before: 0.5,
+    restates: 0.4,
+    second_export: 0.7,
+    joint: 0.4,
+    linked: 0.4,
     ..GENERAL
 };
 /// Sessions whose rows name each other's messages.
@@ -1528,7 +1573,17 @@ fn stated_part(names: &'static [&'static str], odds: Odds) -> impl Strategy<Valu
             ),
             0..2,
         ),
-        rarely(),
+        prop::option::weighted(
+            odds.linked,
+            (
+                prop::sample::select(vec![
+                    LinkKind::Continuation,
+                    LinkKind::Spawn,
+                    LinkKind::Fork,
+                ]),
+                any::<bool>(),
+            ),
+        ),
         rarely(),
         prop::option::weighted(
             odds.outcomes,
@@ -1543,7 +1598,7 @@ fn stated_part(names: &'static [&'static str], odds: Odds) -> impl Strategy<Valu
             ),
         ),
         (
-            prop::option::weighted(0.1, prop::option::weighted(0.5, 0u8..2)),
+            prop::option::weighted(odds.joint, prop::option::weighted(0.5, 0u8..2)),
             prop::option::weighted(0.2, 0u8..2),
         ),
     )
@@ -1604,12 +1659,12 @@ fn stated_input(
         0.75,
         (
             prop::bool::weighted(odds.in_copy),
-            rarely(),
+            prop::bool::weighted(odds.restates),
             prop::collection::vec(stated_part(SHARED, odds), 1..=parts),
             prop::collection::vec(stated_part(SHARED, odds), parts),
+            prop::bool::weighted(odds.parsed_before),
             rarely(),
-            rarely(),
-            rarely(),
+            prop::bool::weighted(odds.withdrawn),
             prop::bool::weighted(odds.live_later),
         )
             .prop_map(
@@ -1658,6 +1713,13 @@ fn world(odds: Odds) -> impl Strategy<Value = World> {
         stated_input("b2", Route::Capture, 1, odds),
         stated_input("b3", Route::Capture, 1, odds),
         stated_input("x", Route::Export, 1, odds),
+        // A second export, delivered before or after the first, that
+        // restates the same conversations with what it holds then.
+        (
+            stated_input("x2", Route::Export, 1, odds),
+            prop::bool::weighted(odds.second_export),
+        )
+            .prop_map(|(x2, present)| x2.filter(|_| present)),
         // A second session that records the copy: the copy then belongs to
         // neither when `s` records it too.
         prop::bool::weighted(odds.claimed),
@@ -1679,8 +1741,8 @@ fn world(odds: Odds) -> impl Strategy<Value = World> {
             ),
         ),
     )
-        .prop_map(|(a, b, b2, b3, x, claimed_twice, long, rewritten)| {
-            let mut inputs: Vec<Input> = [a, b, b2, b3, x].into_iter().flatten().collect();
+        .prop_map(|(a, b, b2, b3, x, x2, claimed_twice, long, rewritten)| {
+            let mut inputs: Vec<Input> = [a, b, b2, b3, x, x2].into_iter().flatten().collect();
             if claimed_twice {
                 inputs.push(Input {
                     session: "o",
@@ -1726,6 +1788,7 @@ fn worlds() -> impl Strategy<Value = World> {
         1 => world(A_COPYS_FILE),
         1 => world(BACKGROUND_CALLS),
         1 => world(ACROSS_SESSIONS),
+        2 => world(SWAPS_AND_WITHDRAWALS),
     ]
 }
 
