@@ -626,3 +626,19 @@ fn version_two_cannot_apply_legacy_attachment_bytes() {
     assert_eq!(image.blob, None);
     assert!(step.output.blobs.is_empty());
 }
+
+/// A turn whose parent was refused takes the nearest stored turn above it,
+/// so its parent is a message that exists.
+#[test]
+fn a_refused_turn_is_not_a_parent() {
+    let session = json!({"provider": "grok", "provider_session_id": "lineage", "turns": [
+        {"provider_turn_id": "t1", "role": "user", "text": "question", "ordinal": 0},
+        {"provider_turn_id": "t2", "parent_turn_id": "t1", "role": "narrator", "text": "aside", "ordinal": 1},
+        {"provider_turn_id": "t3", "parent_turn_id": "t2", "role": "assistant", "text": "answer", "ordinal": 2}
+    ]});
+    let bytes = capture_from("https://grok.com/c/lineage", json!(null), session);
+    let step = run_document(&Capture, &bytes).unwrap();
+    let answer = &step.output.messages[1].message;
+    assert_eq!(answer.id.native().as_str(), "t3");
+    assert_eq!(answer.parent.as_ref().unwrap().native().as_str(), "t1");
+}

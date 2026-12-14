@@ -266,7 +266,7 @@ fn an_export_imported_into_a_fresh_archive_gives_the_same_sessions_ids_and_user_
         "s1.jsonl",
         &(user("u1", "s1", "hello") + &assistant("a1", "s1", "hi") + &user("u2", "s1", "more")),
     );
-    let (mut e, _lock) = w.installed_engine(64 << 20);
+    let (mut e, _lock) = w.engine(64 << 20);
     assert!(e.run_until_idle().unwrap().errors.is_empty());
     let writes = e.writer();
     let agent = Author::Agent(Some(SessionId::parse("claude-code:s1").unwrap()));
@@ -471,7 +471,7 @@ fn conflicting_forks_survive_bundle_export_and_import() {
         record["forkedFrom"] = serde_json::json!({"sessionId":"parent","messageUuid":fork_point});
         original.append("child.jsonl", &format!("{record}\n"));
     }
-    let (mut source, _lock) = original.installed_engine(64 << 20);
+    let (mut source, _lock) = original.engine(64 << 20);
     let pass = source.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     let child = SessionId::parse("claude-code:child").unwrap();
@@ -483,7 +483,7 @@ fn conflicting_forks_survive_bundle_export_and_import() {
     );
     let path = export_file(&original, &["claude-code:child"]);
     let receiving = ClaudeHome::new();
-    let (mut target, _target_lock) = receiving.installed_engine(64 << 20);
+    let (mut target, _target_lock) = receiving.engine(64 << 20);
     let report = target.import(&[path]).unwrap();
     assert!(report.refused.is_empty(), "{report:?}");
     assert!(report.work.errors.is_empty(), "{report:?}");
@@ -498,7 +498,7 @@ fn earlier_bundle_is_refused_by_version_before_commit() {
         "source.jsonl",
         &user("prompt", "source", "synthetic prompt"),
     );
-    let (mut source, _lock) = original.installed_engine(64 << 20);
+    let (mut source, _lock) = original.engine(64 << 20);
     assert!(source.run_until_idle().unwrap().errors.is_empty());
     let path = export_file(&original, &["claude-code:source"]);
     let bytes = fs::read_to_string(&path).unwrap();
@@ -514,7 +514,7 @@ fn earlier_bundle_is_refused_by_version_before_commit() {
     fs::write(&path, &old).unwrap();
 
     let restored = ClaudeHome::new();
-    let (mut target, _lock) = restored.installed_engine(64 << 20);
+    let (mut target, _lock) = restored.engine(64 << 20);
     let report = target.import(std::slice::from_ref(&path)).unwrap();
     assert!(report.imported.is_empty(), "{report:?}");
     let [refusal] = report.refused.as_slice() else {
@@ -545,7 +545,7 @@ fn chatgpt_conversation(id: &str, time: u64, messages: &[(&str, &str)]) -> serde
 #[test]
 fn separate_chatgpt_captures_round_trip_as_restatements() {
     let original = ClaudeHome::new();
-    let (mut source, _source_lock) = original.installed_engine(64 << 20);
+    let (mut source, _source_lock) = original.engine(64 << 20);
     for (name, start, messages) in [
         (
             "owner",
@@ -607,7 +607,7 @@ fn separate_chatgpt_captures_round_trip_as_restatements() {
     let sessions = ["chatgpt:owner", "chatgpt:restated"];
     let file = export_file(&original, &sessions);
     let receiving = ClaudeHome::new();
-    let (mut target, _target_lock) = receiving.installed_engine(64 << 20);
+    let (mut target, _target_lock) = receiving.engine(64 << 20);
     let report = target.import(&[file]).unwrap();
     assert!(
         report.refused.is_empty() && report.work.errors.is_empty(),
@@ -617,7 +617,7 @@ fn separate_chatgpt_captures_round_trip_as_restatements() {
 
     let second = ClaudeHome::new();
     let file = export_file(&receiving, &sessions);
-    let (mut target, _second_lock) = second.installed_engine(64 << 20);
+    let (mut target, _second_lock) = second.engine(64 << 20);
     let report = target.import(&[file]).unwrap();
     assert!(
         report.refused.is_empty() && report.work.errors.is_empty(),
@@ -671,7 +671,7 @@ fn copied_subset_survives_whole_parent_bundle_and_later_parent_import() {
         .unwrap(),
     )
     .unwrap();
-    let (mut source, _source_lock) = original.installed_engine(64 << 20);
+    let (mut source, _source_lock) = original.engine(64 << 20);
     let report = source.import(&[path]).unwrap();
     assert!(report.refused.is_empty(), "{report:?}");
     assert!(report.work.errors.is_empty(), "{report:?}");
@@ -679,7 +679,7 @@ fn copied_subset_survives_whole_parent_bundle_and_later_parent_import() {
     let whole = export_file(&original, &["chatgpt:parent", "chatgpt:child"]);
     let later = export_file(&original, &["chatgpt:parent"]);
     let receiving = ClaudeHome::new();
-    let (mut target, _target_lock) = receiving.installed_engine(64 << 20);
+    let (mut target, _target_lock) = receiving.engine(64 << 20);
     for file in [whole, later] {
         let report = target.import(&[file]).unwrap();
         assert!(report.refused.is_empty(), "{report:?}");
@@ -716,7 +716,7 @@ fn copied_file_subset_survives_export_with_parent() {
         "child.jsonl",
         &(user("first", "parent", "copied first") + &user("own", "child", "own child")),
     );
-    let (mut source, _source_lock) = original.installed_engine(64 << 20);
+    let (mut source, _source_lock) = original.engine(64 << 20);
     let pass = source.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     let child = SessionId::parse("claude-code:child").unwrap();
@@ -737,7 +737,7 @@ fn copied_file_subset_survives_export_with_parent() {
     assert_eq!(bodies(&original), ["copied first", "own child"]);
     let file = export_file(&original, &["claude-code:parent", "claude-code:child"]);
     let target = ClaudeHome::new();
-    let (mut engine, _target_lock) = target.installed_engine(64 << 20);
+    let (mut engine, _target_lock) = target.engine(64 << 20);
     let report = engine.import(&[file]).unwrap();
     assert!(report.refused.is_empty(), "{report:?}");
     assert!(report.work.errors.is_empty(), "{report:?}");
@@ -769,7 +769,7 @@ fn later_copy_annotations_preserve_declared_parent_without_expanding_earlier_bun
         );
         original.append("other.jsonl", &user("other-own", "other", "other own"));
         original.append("child.jsonl", &user("own", "child", "own"));
-        let (mut source, _source_lock) = original.installed_engine(64 << 20);
+        let (mut source, _source_lock) = original.engine(64 << 20);
         assert!(source.run_until_idle().unwrap().errors.is_empty());
         let sessions = [
             "claude-code:parent",
@@ -819,7 +819,7 @@ fn later_copy_annotations_preserve_declared_parent_without_expanding_earlier_bun
         }
         drop(file);
         let receiving = ClaudeHome::new();
-        let (mut target, _target_lock) = receiving.installed_engine(64 << 20);
+        let (mut target, _target_lock) = receiving.engine(64 << 20);
         let report = target.import(&[base]).unwrap();
         assert!(report.refused.is_empty(), "{report:?}");
         assert!(report.work.errors.is_empty(), "{report:?}");
@@ -850,7 +850,7 @@ fn later_copy_annotations_preserve_declared_parent_without_expanding_earlier_bun
         );
         let portable = export_file(&receiving, &sessions);
         let final_home = ClaudeHome::new();
-        let (mut final_engine, _final_lock) = final_home.installed_engine(64 << 20);
+        let (mut final_engine, _final_lock) = final_home.engine(64 << 20);
         let report = final_engine.import(&[portable]).unwrap();
         assert!(report.refused.is_empty(), "{report:?}");
         assert!(report.work.errors.is_empty(), "{report:?}");
@@ -876,7 +876,7 @@ fn rebuilding_an_import_keeps_a_record_without_a_final_newline() {
     let bytes = polylogue_testkit::claude_user("at-eof", "copy", "Last record");
     fs::write(&file, bytes.trim_end_matches('\n')).unwrap();
     {
-        let (mut engine, _lock) = w.installed_engine(64 << 20);
+        let (mut engine, _lock) = w.engine(64 << 20);
         let report = engine
             .import_with_options(
                 &[file],
@@ -916,7 +916,7 @@ fn deliveries_converted_to_typed_facts_export_and_import_with_the_same_build() {
         &(user("u1", "s1", "hello") + &assistant("a1", "s1", "hi")),
     );
     {
-        let (mut e, _lock) = w.installed_engine(64 << 20);
+        let (mut e, _lock) = w.engine(64 << 20);
         assert!(e.run_until_idle().unwrap().errors.is_empty());
     }
     let message = |id, sender, events| OldDelivery {
@@ -983,7 +983,7 @@ fn deliveries_converted_to_typed_facts_export_and_import_with_the_same_build() {
         ],
     )
     .unwrap();
-    let (mut e, _lock) = w.installed_engine(64 << 20);
+    let (mut e, _lock) = w.engine(64 << 20);
     assert!(e.run_until_idle().unwrap().errors.is_empty());
     assert_eq!(
         w.count("SELECT count(*) AS n FROM authored.delivery WHERE control IS NOT NULL"),

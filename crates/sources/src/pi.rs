@@ -460,6 +460,7 @@ fn content_block(block: &Json, out: &mut Output) -> Block {
     match kind {
         "text" if let Some(text) = block.str("text") => Block::Text { text: text.into() },
         "thinking" => Block::Thinking {
+            summary: None,
             text: block.str("thinking").map(str::to_owned),
             signature: block.str("thinkingSignature").map(str::to_owned),
             redacted: block["redacted"].as_bool().unwrap_or(false),

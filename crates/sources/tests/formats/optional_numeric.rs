@@ -7,7 +7,8 @@ use serde_json::{Value, json};
 fn counted(origin: &str, supplied: Option<Value>) -> Value {
     let (path, document) = match origin {
         "gemini-cli" => {
-            let mut tokens = json!({"output": 3});
+            // Gemini CLI writes every count, zero when the response had none.
+            let mut tokens = json!({"output": 3, "cached": 0});
             if let Some(value) = supplied {
                 tokens["input"] = value;
             }

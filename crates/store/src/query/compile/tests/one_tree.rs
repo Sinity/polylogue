@@ -24,6 +24,7 @@ fn fixture() -> WriterArchive {
         }];
         if title.is_some() {
             blocks.push(Block::Thinking {
+                summary: None,
                 text: Some("Unknown cause of the failure".into()),
                 signature: None,
                 redacted: false,
@@ -248,10 +249,9 @@ fn a_spliced_prose_term_keeps_the_callers_same_position_filter() {
     let frozen = polylogue_query::plan::rerun(&object).unwrap();
     for plan in [plan, frozen] {
         let mut program = lower(&plan, &options).unwrap();
-        let Statements::Keyed(rows) = &mut program.statements else {
-            panic!("ranked search should page by key");
-        };
-        rows.keys = rows
+        let rows = &mut program.statements;
+        assert!(rows.hydration.is_some(), "ranked search should page by key");
+        rows.selected = rows
             .search
             .as_ref()
             .unwrap()

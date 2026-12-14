@@ -103,11 +103,13 @@ fn block(record: &Json, item: &Json, sole_result: bool, blobs: &mut Vec<Extracte
             text: item.str("text").map(str::to_owned).unwrap_or_default(),
         },
         "thinking" => Block::Thinking {
+            summary: None,
             text: item.str("thinking").map(str::to_owned),
             signature: item.str("signature").map(str::to_owned),
             redacted: false,
         },
         "redacted_thinking" => Block::Thinking {
+            summary: None,
             text: None,
             signature: item.str("data").map(str::to_owned),
             redacted: true,

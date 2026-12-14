@@ -120,6 +120,12 @@ pub enum StoreError {
     Sqlite(rusqlite::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// An I/O failure on a named file or directory of the archive.
+    #[error("{}: {source}", .path.display())]
+    IoAt {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
     #[error(transparent)]
     Blobs(#[from] hashed_blobs::Error),
     #[error(transparent)]
@@ -340,7 +346,7 @@ impl StoreError {
                     Code::Store
                 }
             }
-            Self::Io(_) => Code::Io,
+            Self::Io(_) | Self::IoAt { .. } => Code::Io,
             Self::Blobs(
                 hashed_blobs::Error::Io(_)
                 | hashed_blobs::Error::Locked(_)
@@ -391,11 +397,19 @@ impl StoreError {
     }
 }
 
+impl StoreError {
+    /// Names `path` on an I/O failure, so the message says which file failed.
+    pub fn at(path: impl Into<std::path::PathBuf>) -> impl FnOnce(std::io::Error) -> Self {
+        let path = path.into();
+        move |source| Self::IoAt { path, source }
+    }
+}
+
 impl polylogue_model::HasCause for StoreError {
     fn cause(&self) -> Cause {
         match self {
             Self::Sqlite(error) => sqlite_cause(error),
-            Self::Io(error) => Self::io_cause(error),
+            Self::Io(error) | Self::IoAt { source: error, .. } => Self::io_cause(error),
             Self::Blobs(error) => Self::blob_cause(error),
             Self::Json(_) => Cause::StoredData,
             Self::Bundle(_) => Cause::Request,

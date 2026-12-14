@@ -95,7 +95,7 @@ Navigation, selection, the palette, help and the copy menu keys come from the sh
 | `m` | move the focused slot: arrows, then `Enter` ([web-views.md](web-views.md#moving-and-layouts)) | `SLOT save page:NAME --after SLOT` | page |
 | `Alt-↑` `Alt-↓` | move the focused slot before its previous or after its next sibling; on the board, the arrow keys move the focused card | `SLOT save page:NAME --after SLOT` | page |
 | `z` then a letter | show or hide: `t` tools in full, `k` thinking in full, `h` harness messages, `i` inherited, `b` branches, `s` spawns, `a` annotations, `u` turns, `c` the context meter | `REF read --show WORD` | reader |
-| `c` | compare: with one target opens the chooser, with two or more opens Compare | `'QUERY' read --view compare` | lists, reader |
+| `c` | compare (planned, not built): with one target opens the chooser, with two or more opens Compare | `'QUERY' read --view compare` | lists, reader |
 | `l` | read live on or off | `REF read --follow` | reader |
 | `i` | focus the live-session composer | `REF send TEXT` | reader, Running |
 | `1` `2` `3` | outcome `solved` / `partial` / `abandoned` | `REF note solved --as outcome` | reader, review |
@@ -256,7 +256,7 @@ The visual style of MK2 (graphite and slate, dark only, Inter and JetBrains Mono
 | [06 Pastes](web/boards/mk3/index.html#a06), [07 Attachments](web/boards/mk3/index.html#a07) | how each paste kind and each attachment state renders; the pastes and attachments views |
 | [08 Inspector](web/boards/mk3/index.html#a08) | the inspector for each selection context |
 | [09 Topology](web/boards/mk3/index.html#a09) | the lineage view over the closed set of session links ([sessions.md](sessions.md#session-links)), with unresolved parents shown as unresolved |
-| [10 Flows](web/boards/mk3/index.html#a10) | resuming from a message in another harness (`resume --in`), forking (`resume --fork`) and a bundle from a selection (a `bundle` page), each explicit and previewed ([Web reader](web-views.md#session-reader-ssession)) |
+| [10 Flows](web/boards/mk3/index.html#a10) | resuming from a message in another harness (`resume --in`), forking (`resume --fork`, planned, not built) and a bundle from a selection (a `bundle` page), each explicit and previewed ([Web reader](web-views.md#session-reader-ssession)) |
 | [11 Tabs](web/boards/mk3/index.html#a11), [12 Columns](web/boards/mk3/index.html#a12) | the workspace modes, saved as `workspace` pages ([Workspaces](web.md#workspaces)) |
 | [13 Compare](web/boards/mk3/index.html#a13), [14 Timeline](web/boards/mk3/index.html#a14) | compare with its four alignments, the timeline, and the matching workspace modes |
 | [15 User state](web/boards/mk3/index.html#a15) | marks, notes, saved queries, bundles and workspaces as the notes list shows them; marks are tags ([annotations.md](annotations.md#kinds)) |

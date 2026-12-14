@@ -190,6 +190,7 @@ impl Parser for Transcript {
                 let mut pending = VecDeque::new();
                 if let Some(text) = value.str("thinking") {
                     blocks.push(Block::Thinking {
+                        summary: None,
                         text: Some(text.into()),
                         signature: None,
                         redacted: false,

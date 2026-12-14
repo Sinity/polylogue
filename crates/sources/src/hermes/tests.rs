@@ -278,6 +278,7 @@ fn prose_and_reasoning_reach_blocks_without_duplicates() {
             .any(|block| matches!(block,Block::Text{text} if text=="only native item prose"))
     );
     assert!(blocks.contains(&Block::Thinking {
+        summary: None,
         text: Some("native summary\n\nnative detail".into()),
         signature: Some("opaque encrypted evidence".into()),
         redacted: true,

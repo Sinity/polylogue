@@ -13,9 +13,13 @@ pub fn providers() -> impl Iterator<Item = &'static str> {
     providers_where(|web| web.import_job)
 }
 
-/// Checks a start request: a known provider, and `since` as a date or a
-/// timestamp.
-pub fn new_job(provider: &str, since: Option<&str>) -> Result<NewImportJob, ChatActionRefusal> {
+/// Checks the start request `request`: a known provider, and `since` as a
+/// date or a timestamp.
+pub fn new_job(
+    request: &str,
+    provider: &str,
+    since: Option<&str>,
+) -> Result<NewImportJob, ChatActionRefusal> {
     if !providers().any(|p| p == provider) {
         return Err(ChatActionRefusal(
             polylogue_model::Code::UnsupportedProvider,
@@ -35,10 +39,21 @@ pub fn new_job(provider: &str, since: Option<&str>) -> Result<NewImportJob, Chat
         })
         .transpose()?;
     Ok(NewImportJob {
-        id: uuid::Uuid::now_v7().to_string(),
+        id: job_id(request),
         provider: provider.to_owned(),
         since,
     })
+}
+
+/// The job a start request creates is named by that request, so a retry
+/// of the same request states the same intent and replays its receipt.
+fn job_id(request: &str) -> String {
+    let hash = blake3::derive_key("polylogue import job id", request.as_bytes());
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&hash[..16]);
+    uuid::Builder::from_custom_bytes(bytes)
+        .into_uuid()
+        .to_string()
 }
 
 /// One import job as the CLI and the extension read it.

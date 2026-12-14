@@ -922,3 +922,93 @@ fn generated_query(seed: &mut u64) -> Query {
         transforms,
     }
 }
+
+/// Polylogue's own cases over spanning times and larger aggregates. The
+/// reference evaluator has no product adapter for `since:`/`until:`, so a
+/// time case is answered by the reference over a time-free query naming the
+/// rows independently known to overlap: an empty window holds nothing, even
+/// a session that spans it. A nearest rank is the reference's exact integer
+/// rank: p28 of 25 rows is rank 7, where the float product 0.28 * 25 rounds
+/// up to 8. Every page size and rotation installs the fixture again, so it
+/// stays as small as that case allows.
+#[test]
+fn spanning_times_and_larger_aggregates_equal_reference() {
+    use query_language::conformance::ReferenceEvaluator;
+    raise_open_file_limit();
+    // Identities follow the unit's order (newest start first), so the
+    // reference's identity order agrees with it.
+    let span = |id: &str, start: i64, end: i64, tokens: f64| {
+        let mut row = Row::new(id)
+            .with("input_tokens", tokens)
+            .with("output_tokens", 1.)
+            .with("repo", "east")
+            .with("title", id);
+        row.time = Some(Extent {
+            start,
+            end,
+            coarse: end != start,
+        });
+        row
+    };
+    let spanning = BTreeMap::from([(
+        "sessions".to_owned(),
+        vec![
+            span("a-late", 35, 35, 3.),
+            span("b-early", 12, 12, 2.),
+            span("c-long", 10, 40, 1.),
+        ],
+    )]);
+    let ranked = BTreeMap::from([(
+        "sessions".to_owned(),
+        (1..=25)
+            .map(|n| span(&format!("s{n:03}"), 1_000 - n, 1_000 - n, n as f64))
+            .collect::<Vec<_>>(),
+    )]);
+    let catalog = polylogue_query::catalog::catalog(&options(vec![]).origins);
+    let at = |tick: i64| {
+        jiff::Timestamp::from_second(tick)
+            .unwrap()
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+            .to_string()
+    };
+    let window = |since: i64, until: i64| format!("since:{} until:{}", at(since), at(until));
+    let mut cases = vec![];
+    for (text, answered_as, fixture) in [
+        (
+            format!("sessions where {}", window(30, 20)),
+            "sessions where title:nothing".to_owned(),
+            &spanning,
+        ),
+        (
+            format!("sessions where NOT ({})", window(30, 20)),
+            "sessions".to_owned(),
+            &spanning,
+        ),
+        (
+            format!("sessions where {}", window(13, 30)),
+            "sessions where title:long".to_owned(),
+            &spanning,
+        ),
+        (
+            "sessions | agg p28(input_tokens), p50(input_tokens), p99(input_tokens)".to_owned(),
+            "sessions | agg p28(input_tokens), p50(input_tokens), p99(input_tokens)".to_owned(),
+            &ranked,
+        ),
+    ] {
+        let parse = |text: &str| {
+            query_language::parse::parse(text, &catalog).unwrap_or_else(|e| panic!("{text}: {e}"))
+        };
+        let expected = ReferenceEvaluator::new(fixture)
+            .with_catalog(&catalog)
+            .execute(&parse(&answered_as))
+            .unwrap_or_else(|e| panic!("reference refused {answered_as}: {e}"));
+        cases.push(compiler_cases::Case {
+            query: parse(&text),
+            name: text,
+            fixture: fixture.clone(),
+            expected,
+        });
+    }
+    let failures = compiler_cases::check(&Product, &mut Execution::default(), &cases);
+    assert!(failures.is_empty(), "{failures:#?}");
+}

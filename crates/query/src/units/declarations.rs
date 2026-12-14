@@ -198,7 +198,7 @@ macro_rules! polylogue_unit_declarations {
                     time: "{t}.at",
                     newest_first: false,
                     session_order: false,
-                    since: Some("({t}.at >= {v} OR {t}.result_message_id IS NULL)"),
+                    since: Some("{t}.at >= {v}"),
                     until: Some("{t}.at < {v}"),
                     session_pk: "{t}.session_pk",
                     session_scope: None,

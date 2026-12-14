@@ -530,6 +530,7 @@ fn a_new_record_pointer_replaces_an_equal_length_piece_of_the_same_version() {
     bytes.resize(100, b' ');
     let mut message = original();
     message.blocks = vec![Block::Thinking {
+        summary: None,
         text: None,
         signature: Some("opaque".into()),
         redacted: true,

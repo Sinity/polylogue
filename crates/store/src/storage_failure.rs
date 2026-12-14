@@ -45,12 +45,20 @@ impl StorageFailure {
 
     fn of(path: PathBuf, error: &crate::StoreError) -> Self {
         let errno = match error {
-            crate::StoreError::Io(error) => error.raw_os_error(),
+            crate::StoreError::Io(error) | crate::StoreError::IoAt { source: error, .. } => {
+                error.raw_os_error()
+            }
             _ => None,
+        };
+        // The display names `path` already; an error naming its own path
+        // gives only its cause.
+        let message = match error {
+            crate::StoreError::IoAt { source, .. } => source.to_string(),
+            error => error.to_string(),
         };
         Self {
             path,
-            message: error.to_string(),
+            message,
             errno,
         }
     }

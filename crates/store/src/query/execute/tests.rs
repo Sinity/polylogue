@@ -864,12 +864,12 @@ fn cached_counts_follow_the_resolved_calendar() {
     let before: jiff::Timestamp = "2026-01-01T23:30:00Z".parse().unwrap();
     let after: jiff::Timestamp = "2026-01-02T00:30:00Z".parse().unwrap();
     match &mut program.statements {
-        crate::query::Statements::Keyed(rows) => {
-            rows.count = format!(
+        rows if rows.hydration.is_some() => {
+            rows.count = Some(format!(
                 "SELECT count(DISTINCT pl_day(at)), 0 FROM (SELECT {} AS at UNION ALL SELECT {})",
                 before.as_millisecond(),
                 after.as_millisecond()
-            );
+            ));
         }
         _ => panic!("session selection"),
     }
@@ -890,7 +890,7 @@ fn slow_count_still_returns_rows() {
     options.fields = vec!["id".into()];
     let mut program = crate::query::compile("sessions", &options).unwrap();
     match &mut program.statements {
-        crate::query::Statements::Keyed(rows) => rows.count = "WITH RECURSIVE slow(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM slow WHERE n<1000000000) SELECT count(*), 0 FROM slow".into(),
+        rows if rows.hydration.is_some() => rows.count = Some("WITH RECURSIVE slow(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM slow WHERE n<1000000000) SELECT count(*), 0 FROM slow".into()),
         _ => panic!("session selection"),
     }
     let pool = fixture.reads().unwrap();
@@ -973,10 +973,10 @@ fn cached_counts_follow_the_vector_snapshot() {
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     match &mut program.statements {
-        crate::query::Statements::Keyed(rows) => {
-            rows.count = format!(
+        rows if rows.hydration.is_some() => {
+            rows.count = Some(format!(
                 "SELECT count(*), count(*) FILTER (WHERE pl_similarity(hash) IS NULL) FROM text WHERE hash=x'{hex}'"
-            )
+            ))
         }
         _ => panic!("message selection"),
     }

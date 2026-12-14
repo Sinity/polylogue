@@ -370,3 +370,20 @@ fn unknown_time_object_fields_stay_unread_in_the_identity() {
             .contains("unrecognized Grok creation time")
     );
 }
+
+/// A response whose parent was refused takes the nearest stored response
+/// above it, so its parent is a message that exists.
+#[test]
+fn a_refused_response_is_not_a_parent() {
+    let parsed = parse(json!({"conversations":[
+        {"conversation":{"id":"lineage"}, "responses":[
+            {"response":{"responseId":"r1", "sender":"human", "message":"question"}},
+            {"response":{"responseId":"r2", "parentResponseId":"r1", "sender":"critic", "message":"aside"}},
+            {"response":{"responseId":"r3", "parentResponseId":"r2", "sender":"assistant", "message":"answer"}}
+        ]}
+    ]}));
+    assert_eq!(parsed.counts.unreadable["response: unknown role critic"], 1);
+    let answer = &parsed.output.messages[1].message;
+    assert_eq!(answer.id.native().as_str(), "r3");
+    assert_eq!(answer.parent.as_ref().unwrap().native().as_str(), "r1");
+}

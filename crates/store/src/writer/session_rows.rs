@@ -139,9 +139,13 @@ impl MeasuredBlocks {
                 0
             }
             Block::Thinking {
-                text, signature, ..
+                text,
+                summary,
+                signature,
+                ..
             } => {
                 *text = None;
+                *summary = None;
                 *signature = None;
                 0
             }

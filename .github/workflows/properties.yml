@@ -1,0 +1,49 @@
+name: properties
+
+# The suite's property tests draw from the fixed seed in .cargo/config.toml,
+# so the gate is reproducible. Each night this run explores new cases: it
+# runs the packages that hold property tests with a fresh seed, printed in
+# the log and the job summary. A failure reproduces locally with
+# `PROPTEST_RNG_SEED=<seed> cargo xtask test -p <package> -E 'test(<name>)'`;
+# its minimal case then becomes a named example test.
+on:
+  schedule:
+    - cron: "41 2 * * *"
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: Seed to run with (empty draws a new one)
+        default: ""
+
+env:
+  CARGO_TERM_COLOR: always
+  NEXTEST_STATUS_LEVEL: fail
+  NEXTEST_FINAL_STATUS_LEVEL: slow
+  NEXTEST_FAILURE_OUTPUT: immediate-final
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  explore:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/rust
+      - name: Choose the seed
+        env:
+          SEED: ${{ inputs.seed || '' }}
+        run: |
+          seed=${SEED:-$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')}
+          echo "PROPTEST_RNG_SEED=$seed" >> "$GITHUB_ENV"
+          echo "Property seed: $seed" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Property tests with the chosen seed
+        run: |
+          TMPDIR=$(mktemp -d /dev/shm/polylogue-tests.XXXXXXXX)
+          export TMPDIR
+          cargo xtask test -p polylogue-model -p polylogue-sources -p polylogue-store -p polylogue-engine --no-fail-fast
+          cargo xtask test -p polylogue -E 'test(read_step_round_trips_every_option)'
+      - name: Twenty thousand generated arrival-order worlds
+        run: |
+          TMPDIR=$(mktemp -d /dev/shm/polylogue-tests.XXXXXXXX)
+          export TMPDIR
+          cargo xtask test -p polylogue-store --lib --run-ignored only --test-threads 1 -E 'test(twenty_thousand_generated_worlds)'

@@ -2539,6 +2539,7 @@ fn prepared_projection_follows_omissions_and_spooled_replacement() {
         };
         messages[0] = said("a", version, 1_000);
         messages[0].blocks.push(Block::Thinking {
+            summary: None,
             text: Some("two words".into()),
             signature: Some("synthetic".into()),
             redacted: false,

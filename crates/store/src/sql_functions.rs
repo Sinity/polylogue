@@ -13,6 +13,8 @@
 //!   ([`crate::content::register_group_body`]);
 //! - `pl_key(text)`: [`polylogue_model::text::key`], for case- and
 //!   accent-blind substring tests;
+//! - `pl_words(text, term, prefix)`: [`polylogue_model::text::has_words`],
+//!   word and prefix terms on units that search their text without an index;
 //! - `pl_lower(text)`: the text in lower case, every script's letters
 //!   included (SQLite's `lower` folds ASCII only);
 //! - `pl_glob(text, pattern)`: the shared language's glob match;
@@ -204,6 +206,14 @@ pub(crate) fn register_with_prices(
             .get::<Option<String>>(0)?
             .map(|t| polylogue_model::text::key(&t)))
     })?;
+    conn.create_scalar_function("pl_words", 3, FLAGS, |ctx| {
+        let Some(text) = ctx.get::<Option<String>>(0)? else {
+            return Ok(None);
+        };
+        let term: String = ctx.get(1)?;
+        let prefix: bool = ctx.get(2)?;
+        Ok(Some(polylogue_model::text::has_words(&text, &term, prefix)))
+    })?;
     conn.create_scalar_function("pl_random", 2, FLAGS, |ctx| {
         // Callers cast numeric row keys to TEXT. Hash opaque string IDs as
         // bytes so numeric-looking IDs keep their spelling and precision.
@@ -297,7 +307,7 @@ struct Percentile<T> {
     order: fn(&T, &T) -> std::cmp::Ordering,
 }
 
-impl<T> rusqlite::functions::Aggregate<(Vec<T>, f64), Option<T>> for Percentile<T>
+impl<T> rusqlite::functions::Aggregate<(Vec<T>, u64), Option<T>> for Percentile<T>
 where
     T: rusqlite::types::FromSql
         + rusqlite::types::ToSql
@@ -306,22 +316,27 @@ where
         + std::panic::UnwindSafe
         + 'static,
 {
-    fn init(&self, _: &mut Context<'_>) -> rusqlite::Result<(Vec<T>, f64)> {
-        Ok((vec![], 50.0))
+    fn init(&self, _: &mut Context<'_>) -> rusqlite::Result<(Vec<T>, u64)> {
+        Ok((vec![], 50_000))
     }
 
-    fn step(&self, ctx: &mut Context<'_>, acc: &mut (Vec<T>, f64)) -> rusqlite::Result<()> {
+    fn step(&self, ctx: &mut Context<'_>, acc: &mut (Vec<T>, u64)) -> rusqlite::Result<()> {
         if let Some(x) = ctx.get::<Option<T>>(0)? {
             acc.0.push(x);
         }
-        acc.1 = ctx.get::<f64>(1)?.clamp(0.0, 100.0);
+        // Kept in thousandths of a percent: a whole percentile ranks
+        // exactly, a fractional one at its thousandth rounded up.
+        acc.1 = match ctx.get_raw(1) {
+            rusqlite::types::ValueRef::Integer(p) => p.clamp(0, 100) as u64 * 1000,
+            _ => (ctx.get::<f64>(1)?.clamp(0.0, 100.0) * 1000.0).ceil() as u64,
+        };
         Ok(())
     }
 
     fn finalize(
         &self,
         _: &mut Context<'_>,
-        acc: Option<(Vec<T>, f64)>,
+        acc: Option<(Vec<T>, u64)>,
     ) -> rusqlite::Result<Option<T>> {
         let Some((mut values, p)) = acc else {
             return Ok(None);
@@ -330,8 +345,15 @@ where
             return Ok(None);
         }
         values.sort_by(self.order);
-        let rank = ((p / 100.0) * values.len() as f64).ceil() as usize;
-        Ok(Some(values[rank.clamp(1, values.len()) - 1]))
+        // The rank is exact integer arithmetic: a float product such as
+        // 0.07 * 100 rounds up a rank too far.
+        let rank = (p * values.len() as u64).div_ceil(100_000).max(1);
+        Ok(Some(
+            values[usize::try_from(rank)
+                .unwrap_or(usize::MAX)
+                .min(values.len())
+                - 1],
+        ))
     }
 }
 

@@ -134,8 +134,14 @@ fn a_turn_with_a_server_tool_keeps_call_and_result_together() {
         other => panic!("{other:?}"),
     }
     match &msgs[1].blocks[0] {
-        Block::Thinking { text, redacted, .. } => {
-            assert_eq!(text.as_deref(), Some("planning"));
+        Block::Thinking {
+            text,
+            summary,
+            redacted,
+            ..
+        } => {
+            assert_eq!(text.as_deref(), None);
+            assert_eq!(summary.as_deref(), Some("planning"));
             assert!(*redacted);
         }
         other => panic!("{other:?}"),
@@ -601,4 +607,120 @@ fn a_message_without_a_time_stays_after_the_message_before_it() {
         .map(|r| r.message.text())
         .collect();
     assert_eq!(texts, ["a", "b", "c"]);
+}
+
+/// A message whose parent was refused takes the nearest stored message
+/// above it, so its parent is a message that exists.
+#[test]
+fn a_refused_message_is_not_a_parent() {
+    let step = run(vec![conv(vec![
+        m(
+            "u1",
+            "human",
+            ROOT_PARENT,
+            "2026-01-01T00:00:00Z",
+            json!([{"type": "text", "text": "hello"}]),
+        ),
+        m(
+            "u2",
+            "narrator",
+            "u1",
+            "2026-01-01T00:00:01Z",
+            json!([{"type": "text", "text": "aside"}]),
+        ),
+        m(
+            "u3",
+            "assistant",
+            "u2",
+            "2026-01-01T00:00:02Z",
+            json!([{"type": "text", "text": "answer"}]),
+        ),
+    ])]);
+    assert_eq!(step.counts.unreadable["narrator: unknown role narrator"], 1);
+    let answer = &step.output.messages[1].message;
+    assert_eq!(answer.id.native().as_str(), "u3");
+    assert_eq!(answer.parent.as_ref().unwrap().native().as_str(), "u1");
+}
+
+/// Summaries of hidden thinking are kept as summaries: the reasoning itself
+/// stays absent, and visible reasoning keeps its summaries beside it.
+#[test]
+fn thinking_summaries_are_not_the_reasoning() {
+    let step = run(vec![conv(vec![m(
+        "a1",
+        "assistant",
+        ROOT_PARENT,
+        "2026-01-01T00:00:05Z",
+        json!([
+            {"type": "thinking", "thinking": "", "summaries": [{"summary": "Planning the search"}],
+             "thinking_hidden": true, "signature": "sig"},
+            {"type": "thinking", "thinking": "Compare both sources first.",
+             "summaries": [{"summary": "Comparing sources"}]}
+        ]),
+    )])]);
+    let blocks = &step.output.messages[0].message.blocks;
+    assert_eq!(
+        blocks[0],
+        Block::Thinking {
+            text: None,
+            summary: Some("Planning the search".into()),
+            signature: Some("sig".into()),
+            redacted: true,
+        }
+    );
+    assert_eq!(
+        blocks[1],
+        Block::Thinking {
+            text: Some("Compare both sources first.".into()),
+            summary: Some("Comparing sources".into()),
+            signature: None,
+            redacted: false,
+        }
+    );
+}
+
+/// Content blocks that hold nothing do not hide the message's flat text.
+#[test]
+fn empty_content_blocks_do_not_hide_the_flat_text() {
+    let mut message = m(
+        "u1",
+        "human",
+        ROOT_PARENT,
+        "2026-01-01T00:00:00Z",
+        json!([{"type": "text", "text": ""}]),
+    );
+    message["text"] = json!("the prompt as typed");
+    let step = run(vec![conv(vec![message])]);
+    assert_eq!(
+        step.output.messages[0].message.blocks,
+        [Block::Text {
+            text: "the prompt as typed".into()
+        }]
+    );
+}
+
+/// Fields the reader keeps in the message's content attributes are
+/// declared, so field accounting does not report them unread.
+#[test]
+fn kept_content_block_fields_are_declared() {
+    let step = run(vec![conv(vec![m(
+        "a1",
+        "assistant",
+        ROOT_PARENT,
+        "2026-01-01T00:00:05Z",
+        json!([
+            {"type": "text", "text": "partial answer", "cut_off": true, "flags": null},
+            {"type": "tool_use", "id": "t1", "name": "web_search", "input": {"query": "q"},
+             "display_content": {"type": "json_block", "json_block": "{\"query\": \"q\"}"}}
+        ]),
+    )])]);
+    let unread: Vec<&String> = step.counts.unread_fields.keys().collect();
+    assert!(
+        !unread.iter().any(|path| path.contains("cut_off")
+            || path.contains("flags")
+            || path.contains("display_content")),
+        "{unread:?}"
+    );
+    let content = &step.output.messages[0].message.attrs["content"];
+    assert_eq!(content[0]["fields"]["cut_off"], json!(true));
 }

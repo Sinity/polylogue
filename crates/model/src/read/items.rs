@@ -431,8 +431,19 @@ pub enum ThinkingContent {
     Collapsed,
     Encrypted,
     Redacted,
-    Text { text: String },
-    Absent { blocks: u64 },
+    Text {
+        text: String,
+    },
+    /// Only a summary of the reasoning was kept: the provider withheld,
+    /// encrypted or redacted the reasoning itself.
+    Summary {
+        text: String,
+    },
+    /// A summary standing alone, not expanded.
+    CollapsedSummary,
+    Absent {
+        blocks: u64,
+    },
 }
 stored_names! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]

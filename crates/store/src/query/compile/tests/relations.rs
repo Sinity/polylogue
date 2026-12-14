@@ -349,7 +349,7 @@ fn a_grouped_row_count_reads_the_selected_relation_once() {
     let fixture = fixture();
     let query = "sessions | group by repo | count";
     let program = compile(query, &opts(&[])).unwrap();
-    let sql = &program.statements.derived().rows;
+    let sql = &program.statements.selected;
     assert!(!sql.contains("JOIN _step1 r ON"), "{sql}");
     assert_eq!(
         rows(&fixture, query),
@@ -580,8 +580,7 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
             compile(text, &opts(&[]))
                 .unwrap()
                 .statements
-                .derived()
-                .rows
+                .selected
                 .contains("tool_error_counts"),
             "{text}"
         );
@@ -589,8 +588,7 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
             !compile(&calls(text), &opts(&[]))
                 .unwrap()
                 .statements
-                .derived()
-                .rows
+                .selected
                 .contains("tool_error_counts")
         );
         let answer = rows(&fixture, &calls(text));
@@ -615,8 +613,7 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
         compile(text, &with_fields)
             .unwrap()
             .statements
-            .derived()
-            .rows
+            .selected
             .contains("tool_error_counts")
     );
     assert_eq!(rows_with(&fixture, text, &with_fields), expected[0]);
@@ -630,8 +627,7 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
             !compile(text, &opts(&[]))
                 .unwrap()
                 .statements
-                .derived()
-                .rows
+                .selected
                 .contains("tool_error_counts")
         );
         assert_eq!(rows(&fixture, text), rows(&fixture, &calls(text)), "{text}");

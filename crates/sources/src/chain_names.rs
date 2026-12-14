@@ -174,7 +174,7 @@ pub struct ChainNames<B> {
 
 /// What one entry of the maps holds besides a response's row: its key and
 /// value (IDs of a few dozen bytes each) and the map's own slot.
-const ENTRY_BYTES: u64 = 240;
+const ENTRY_BYTES: u64 = 256;
 
 /// What a response's row holds, from the bytes it was read from: parsed,
 /// a record's blocks and fields take up to about two and a half times its

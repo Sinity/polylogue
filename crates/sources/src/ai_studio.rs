@@ -822,6 +822,7 @@ fn push_text(blocks: &mut Vec<Block>, item: &Json, thought: bool, signature: Opt
             }
         }
         (_, true) => blocks.push(Block::Thinking {
+            summary: None,
             text: Some(text.to_owned()),
             signature: signature.map(str::to_owned),
             redacted: false,

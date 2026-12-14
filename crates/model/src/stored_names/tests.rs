@@ -5,6 +5,7 @@ fn block_kind_names_are_the_serde_tags() {
     let blocks = [
         Block::Text { text: "t".into() },
         Block::Thinking {
+            summary: None,
             text: None,
             signature: None,
             redacted: false,

@@ -2282,7 +2282,7 @@ fn grammar_and_feed_failures_show_the_correction_and_exit_two() {
         String::from_utf8(output.stderr).unwrap(),
         concat!(
             "polylogue: not_a_verb: \"claude-code:ID\" is not a verb; read takes no words\n",
-            "polylogue: try: polylogue claude-code:ID read\n"
+            "polylogue: did you mean: polylogue claude-code:ID read\n"
         )
     );
     let output = cli(&env, &["dev", "feed", "--after", "bogus"]);
@@ -2322,7 +2322,7 @@ fn streamed_read_deadline_prints_its_hint_and_next_command() {
     );
     let next = text
         .lines()
-        .find_map(|line| line.strip_prefix("polylogue: complete without a deadline: "))
+        .find_map(|line| line.strip_prefix("polylogue: next: complete without a deadline: "))
         .unwrap();
     assert_eq!(
         next,

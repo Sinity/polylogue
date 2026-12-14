@@ -24,18 +24,18 @@ Tab completes every position of a line, with descriptions and real values from t
 | `'repo:sinex since:7d' ` | the verbs valid for the selection's unit, grouped **look** (`read`, `pick`, `brief`, with the brief's form as its description: `brief  take this session over` or `brief  recall what is known`), **annotate** (`note`, `tag`, `save`; on annotations, pages among them, also `edit  open in your editor, or give the new text`, `withdraw`, `judge`), **act** (`send`, `answer`, `interrupt`, `resume`); then the listing options |
 | `… note 'x' --as ` | kinds with what each is for (`decision  a choice made, with the alternatives`) |
 | `… tag ` | tags in use with counts (`rate-limits  14`) |
-| `… judge ` | `accept`, `reject`, `defer` on annotations; on several rows, their row numbers or the labels `A`, `B`, and `tie`, `incomparable`, `abstain`, `insufficient-evidence` |
+| `… judge ` | `accept`, `reject` (verdicts over several rows are planned, not built) |
 | `… save ` | your saved names, to save again |
 | `… save page:NAME --as ` | the forms valid for the selection's rows, one line each (`card  title, origin, when, cost, outcome`; `excerpt  the exact text with its source line`; `value  one number with its denominator`) ([pages.md](pages.md#forms)) |
 | `… --brief ` | `off`, `contents`, `full`, one line each (`full  the page's text goes into briefs for its scope`) |
 | `… answer ` | `allow`, `deny`, and for a waiting question its text as the description |
 | `… --section ` | the headings of the page named in the line, in page order |
 | `… --template ` | templates with their sections (`investigation  Goal, Assumptions, …`) |
-| `… resume --` | the resume options, `--fork  use the harness's own fork` and `--anyway  reopen it in a second client` among them |
+| `… resume --` | the resume options (`--fork` and `--anyway` are planned, not built, and not offered) |
 | `… resume --in ` | harnesses installed (`codex  continue this work in a new Codex session`) |
 | `… read --` | the read options, `--follow  keep printing what happens, like tail -f` among them |
 | `… read --view ` | views valid for the unit, one line each: `contents` on a page, `trace` on a message, span, block, tool call or file line |
-| `… --to ` | `clipboard`, `browser`, `pager`, then file paths |
+| `… --to ` | file paths (`stdout` and `pager` are typed in full; `clipboard` and `browser` are planned, not built) |
 | any position, `--` | the line options, `--explain  how this line is read; runs nothing` among them |
 | `@` | rows of the last list on this terminal, with their titles; beside them, member aliases with their sessions and roles (`reviewer  codex:019d0f2a · reviewer`) |
 | `page:` | current page names with their titles and open-item counts (a renamed page's earlier names still resolve but are not offered); after `page:template/`, templates |

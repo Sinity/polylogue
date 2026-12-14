@@ -6,7 +6,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("grok", 2);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("grok", 3);
 
 mod identity;
 
@@ -256,6 +256,15 @@ impl Export {
         // A response's place among the responses that state a message, ID
         // or not; one without an ID is named by its text and this place.
         let mut encountered = 0u64;
+        let mut refused = crate::document::RefusedMessages::default();
+        for entry in responses {
+            let fields = entry.get("response").unwrap_or(entry);
+            if fields.str("sender").and_then(sender_role).is_none()
+                && let Ok(Some(native)) = identity::native_id(fields, "id", "responseId")
+            {
+                refused.insert(native, stated_parent(fields));
+            }
+        }
         for entry in responses {
             let fields = if let Some(response) = entry.get("response") {
                 sink.records.fields(
@@ -275,22 +284,18 @@ impl Export {
                 );
                 continue;
             };
-            let sender = fields
-                .str("sender")
-                .map(|sender| sender.trim().to_ascii_lowercase());
-            let role = match sender.as_deref() {
-                Some("human" | "user") => Role::User,
-                Some("assistant" | "grok") => Role::Assistant,
-                other => {
-                    sink.records.record(
-                        "response",
-                        &RecordOutcome::unreadable(match other {
-                            Some(other) => format!("unknown role {other}"),
-                            None => "no sender".to_owned(),
-                        }),
-                    );
-                    continue;
-                }
+            let sender = fields.str("sender");
+            let Some(role) = sender.and_then(sender_role) else {
+                sink.records.record(
+                    "response",
+                    &RecordOutcome::unreadable(match sender {
+                        Some(other) => {
+                            format!("unknown role {}", other.trim().to_ascii_lowercase())
+                        }
+                        None => "no sender".to_owned(),
+                    }),
+                );
+                continue;
             };
             let Some(text) = fields.str("message") else {
                 sink.records.record(
@@ -354,9 +359,8 @@ impl Export {
                 Message {
                     id,
                     session: sid.clone(),
-                    parent: fields
-                        .str("parentResponseId")
-                        .filter(|id| !id.is_empty())
+                    parent: refused
+                        .parent(stated_parent(fields))
                         .and_then(|id| message_id(ORIGIN, id)),
                     role,
                     at,
@@ -477,6 +481,21 @@ fn time(fields: &Json, warnings: &mut Vec<String>) -> Option<crate::time::Source
             None
         }
     }
+}
+
+/// The author a sender names, in any case; `None` for one this reader does
+/// not know.
+fn sender_role(sender: &str) -> Option<Role> {
+    match sender.trim().to_ascii_lowercase().as_str() {
+        "human" | "user" => Some(Role::User),
+        "assistant" | "grok" => Some(Role::Assistant),
+        _ => None,
+    }
+}
+
+/// The response a response answers, when it names one.
+fn stated_parent(fields: &Json) -> Option<&str> {
+    fields.str("parentResponseId").filter(|id| !id.is_empty())
 }
 
 #[cfg(test)]

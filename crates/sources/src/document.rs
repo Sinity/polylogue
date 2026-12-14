@@ -192,6 +192,32 @@ pub fn message_id(origin: &str, native: &str) -> Option<MessageId> {
     ))
 }
 
+/// Native message IDs a conversation states but its reader refuses (a role
+/// it does not know), each with the parent the refused message names. A
+/// message whose parent was refused takes the nearest stored message above
+/// it, so no parent names a message that is not stored.
+#[derive(Default)]
+pub(crate) struct RefusedMessages<'a>(std::collections::HashMap<&'a str, Option<&'a str>>);
+
+impl<'a> RefusedMessages<'a> {
+    pub(crate) fn insert(&mut self, id: &'a str, parent: Option<&'a str>) {
+        self.0.insert(id, parent);
+    }
+
+    /// The nearest stated parent that is not refused.
+    pub(crate) fn parent(&self, mut parent: Option<&'a str>) -> Option<&'a str> {
+        // Each step leaves one refused message; more steps than refused
+        // messages means the parents form a cycle.
+        for _ in 0..=self.0.len() {
+            match parent {
+                Some(id) if self.0.contains_key(id) => parent = self.0[id],
+                other => return other,
+            }
+        }
+        None
+    }
+}
+
 /// The first non-whitespace byte of a document.
 pub(crate) fn first_byte(head: &[u8]) -> Option<u8> {
     head.iter().copied().find(|b| !b.is_ascii_whitespace())

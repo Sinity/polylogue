@@ -75,7 +75,7 @@ The picker and the web use the same letter for the same act wherever both offer 
 | toggle the preview | `Ctrl-/` |
 | cancel | `Esc` |
 
-Over annotations, three more keys make the one-key judging loop: each records a judgment of the highlighted annotation at its shown revision and moves to the next row; moving past a row writes nothing, and each judgment prints its undo line when the picker closes ([judging.md](judging.md)).
+Planned, not built: over annotations, three more keys will make the one-key judging loop: each records a judgment of the highlighted annotation at its shown revision and moves to the next row; moving past a row writes nothing, and each judgment prints its undo line when the picker closes ([judging.md](judging.md)).
 
 | Act, over annotations | Key |
 |---|---|
@@ -83,7 +83,7 @@ Over annotations, three more keys make the one-key judging loop: each records a 
 | reject | `Ctrl-x` |
 | defer | `Ctrl-d` |
 
-Accept and defer are the web's `a` and `d` with Ctrl; reject is `Ctrl-x` because `Ctrl-r` reads. Every other write is typed on the line: `polylogue review pick judge accept` judges the chosen annotations.
+These keys are not bound yet. Accept and defer are the web's `a` and `d` with Ctrl; reject is `Ctrl-x` because `Ctrl-r` reads. Every other write is typed on the line: `polylogue review pick judge accept` judges the chosen annotations.
 
 ## The editor
 
@@ -124,23 +124,23 @@ Standard output stays rows only, so pipes receive rows; `--json` carries `query`
 
 ## Refusals
 
-One printer for every failure: what is wrong, a caret under it when there is a position, and one `try:` line that runs as shown, shell-quoted so a pasted ID cannot inject. Each refusal of the grammar is exit 2 and answers within the local budget. Command and verb names are never guessed; near-miss suggestions exist only inside a query, where the catalog knows the candidates.
+One printer for every failure: what is wrong, a caret under it when there is a position, and one `did you mean:` line that runs as shown, shell-quoted so a pasted ID cannot inject. Each refusal of the grammar is exit 2 and answers within the local budget. Command and verb names are never guessed; near-miss suggestions exist only inside a query, where the catalog knows the candidates.
 
 | Line | Reply |
 |---|---|
-| `polylogue repo:sinex since:7d read` | `"since:7d" is not a verb; a query is one argument` · `try: polylogue 'repo:sinex since:7d' read` |
-| `polylogue 'repo:x' tag later flaky` | `"flaky" is not a verb; tag takes one word` · `try: polylogue 'repo:x' tag later` |
-| `polylogue @1 note flaky clock` | `note takes one text argument` · `try: polylogue @1 note 'flaky clock'` |
+| `polylogue repo:sinex since:7d read` | `"since:7d" is not a verb; a query is one argument` · `did you mean: polylogue 'repo:sinex since:7d' read` |
+| `polylogue 'repo:x' tag later flaky` | `"flaky" is not a verb; tag takes one word` · `did you mean: polylogue 'repo:x' tag later` |
+| `polylogue @1 note flaky clock` | `note takes one text argument` · `did you mean: polylogue @1 note 'flaky clock'` |
 | `polylogue status code 500` | `status takes no words` · `to search: polylogue 'status code 500'` |
 | `polylogue 'repo:x' tagg later` | `"tagg" is not a verb` and the verbs valid on sessions, one line each |
 | `polylogue note 'x'` | `note needs rows first` · `polylogue @1 note 'x'` · `polylogue 'QUERY' pick note 'x'` |
-| `polylogue @1 tag` | `tag needs a name` · `try: polylogue @1 tag NAME` · the tags in use with counts |
+| `polylogue @1 tag` | `tag needs a name` · `did you mean: polylogue @1 tag NAME` · the tags in use with counts |
 | `polylogue - note -` | `standard input can be read once per line` |
-| `polylogue 'sessions \| grup by origin'` | a caret under `grup` · `try: polylogue 'sessions \| group by origin'` (the shared query language's suggestion) |
+| `polylogue 'sessions \| grup by origin'` | a caret under `grup` · `did you mean: polylogue 'sessions \| group by origin'` (the shared query language's suggestion) |
 | a write over 214 query rows without `--all` | `214 sessions match; to tag all: polylogue 'repo:x' tag later --all`, the first rows, and `pick` as the way to choose |
 | a one-row verb over several rows, off a terminal | the candidates (short ID, time, title) and `polylogue SESSION resume` lines |
 | `@3` off a terminal | `row numbers work on a terminal; use the references printed above` |
-| `polylogue page:flaky-ci edit` off a terminal | `edit needs its text off a terminal` · `try: polylogue page:flaky-ci read --to .page/` · then `polylogue import .page/flaky-ci.md` |
+| `polylogue page:flaky-ci edit` off a terminal | `edit needs its text off a terminal` · `did you mean: polylogue page:flaky-ci read --to .page/` · then `polylogue import .page/flaky-ci.md` |
 | `--blind` on a selection that is not a saved result | `blind judging needs saved rows: polylogue '@1,2' save` |
 | a timeout (exit 7) | `narrower:` when a shorter query exists, and `complete: … --deadline none`, both runnable ([operations.md](operations.md#writes-and-deadlines)) |
 | a stale cursor or a re-parsed session | what changed and the line to run again |
@@ -151,7 +151,7 @@ $ polylogue 'sessions | grup by origin'
 polylogue: invalid_query at 11: unknown transform "grup"
   sessions | grup by origin
              ^^^^
-try: polylogue 'sessions | group by origin'
+did you mean: polylogue 'sessions | group by origin'
 ```
 
 With `--json` the reply has `outcome: "error"` and an `error` object on standard output and nothing on standard error; `candidates` lists what an ambiguous reference matched, each on its own line for a person.
@@ -182,7 +182,7 @@ annotate  note 'TEXT' --as KIND   tag NAME   edit ['TEXT']   withdraw   judge ac
 act       send 'TEXT'   answer allow|deny|'TEXT'   interrupt   resume [--in HARNESS]
 queries   'rate limit'   'repo:sinex since:7d'   'tool_calls where outcome:error | group by tool | count'
 saved     waiting · running · recent · unfinished · review · notices · yours: failing …
-pages     page:NAME read [--view contents]   page:NAME edit (your editor)   ROWS save page:NAME --section S [--as FORM]
+pages     page:NAME read                     page:NAME edit (your editor)   ROWS save page:NAME --section S [--as FORM]
 commands  status · start 'TEXT' · import PATH|chatgpt · set [KEY VALUE] · web · embed · install · demo · dev
 rows      @3  @2-5  @1,4  @all   (this terminal)     a plain word searches; Tab completes everything
 any line  --explain (how it is read, runs nothing) · --dry-run (what it would do) · --all (every matched row)
@@ -193,7 +193,7 @@ more      polylogue help VERB · help query · help fields · help views · help
 - The `queries`, `saved` and `try` lines show the Morrow values.
 - **`polylogue help VERB`** (and `VERB --help`): the sentence, its words and options with their allowed values, its forms (for `brief`: alone, of a session "take it over", of a search "recall", of other rows), its default selection if any, and two to four examples with their first output lines on Morrow (hand-written goldens, never regenerated from output and never run at build time: [testing.md](testing.md#goldens)). `help COMMAND` is the same for a command.
 - **Topics:** `help query` (the grammar and the query language in one screen), `help fields [UNIT]`, `help units`, `help transforms`, `help capabilities` page the generated declarations; `help views` lists each view of `read` with what it reads and shows; `help COMMAND` gives each row of the command with its sentence, why it is a command, its options and examples; `help kinds`, `help keys` and `help saved` are designed and not built, and answer `not_built` naming this section. Over MCP `help(topic)` pages them at about 1,000 tokens a page.
-- **`help --all`** is the full reference and the agents' skill file: every verb, command, option, unit and field, with each row's reason. `help capabilities` publishes every operation's argument and reply schemas, the arguments the MCP tool list leaves out included ([interfaces.md](interfaces.md#operation-table)). `polylogue help --to browser` (or `--format html|markdown --to FILE`) gives a printable page (designed, not built).
+- **`help --all`** is the full reference and the agents' skill file: every verb, command, option, unit and field, with each row's reason. `help capabilities` publishes every operation's argument and reply schemas, the arguments the MCP tool list leaves out included ([interfaces.md](interfaces.md#operation-table)). `polylogue help --to browser` (planned, not built; or `--format html|markdown --to FILE`) gives a printable page (designed, not built).
 - `help` lists the first-word rule in one line: a word that is also a command runs the command, and inner quotes search for it.
 
 ## Explain
@@ -213,7 +213,7 @@ step 1:     would tag each matched session needs-tests; needs --all if more than
 - A daemon line explanation gives each step an `access` word in JSON (`read`, `write`, or `act`). It names the smallest MCP tool that can run the step.
 - For the two optional words it says which reading the line got: `polylogue page:flaky-ci edit read --explain` prints `step 1: edit with no text: opens page:flaky-ci in your editor` and `step 2: read`, and `polylogue annotation:01JB7Q2M edit 'read.' --explain` prints `step 1: edit with the text "read."`.
 - On a command it says what the command would do with its arguments: `polylogue import chatgpt --explain` prints `would ask the browser extension to fetch chatgpt conversations the archive lacks`.
-- A line that does not parse is explained up to where it fails, with the refusal's `try:` line.
+- A line that does not parse is explained up to where it fails, with the refusal's `did you mean:` line.
 - The grammar part needs no daemon; reading the selection back in words asks the daemon's compiler without running the query. For a single plain word the grammar part says it is searched unless a saved query has that name, and the daemon's part adds `read as: saved query NAME, rule 5` when one has; with `--json` the explanation carries the name as `saved_query`.
 - `--dry-run` instead resolves the selection and reports counts and per-step effects ([interfaces.md](interfaces.md#steps)).
 - Over MCP it is `explain: true` on any call, and the reply carries the parsed query with spans, which the web uses for facet editing.

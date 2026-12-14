@@ -24,6 +24,7 @@ pub(crate) fn usage_at(row: &Row<'_>, first: usize) -> rusqlite::Result<Usage> {
             .map(|v| v.map(|v| v as u64))
     };
     Ok(Usage {
+        input_including_cache: None,
         input: n(0)?,
         output: n(1)?,
         cached_input: n(2)?,
@@ -57,6 +58,7 @@ pub(crate) fn register(conn: &Connection, catalog: Arc<Catalog>) -> rusqlite::Re
         let at: Option<i64> = ctx.get(1)?;
         let n = |i| ctx.get::<Option<i64>>(i).map(|v| v.map(|v| v as u64));
         let usage = Usage {
+            input_including_cache: None,
             input: n(2)?,
             output: n(3)?,
             cached_input: n(4)?,

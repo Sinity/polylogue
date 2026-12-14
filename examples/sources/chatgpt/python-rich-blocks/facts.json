@@ -42,7 +42,8 @@
           "at": "1970-01-01T00:00:04Z",
           "parent": "chatgpt:result",
           "text": "",
-          "thinking": "Weighing options\n\nFirst I considered X, then Y."
+          "thinking": "First I considered X, then Y.",
+          "thinking_summary": "Weighing options"
         },
         {
           "id": "chatgpt:search",

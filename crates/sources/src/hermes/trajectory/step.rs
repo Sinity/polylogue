@@ -9,6 +9,7 @@ pub(super) fn blocks(step: &Json) -> (Vec<Block>, Vec<&'static str>) {
     let mut limits = Vec::new();
     if let Some(text) = step.str("reasoning_content") {
         out.push(Block::Thinking {
+            summary: None,
             text: Some(text.into()),
             signature: None,
             redacted: false,

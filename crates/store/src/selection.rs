@@ -68,6 +68,7 @@ pub struct PreparedSelection<'read> {
     program: Program,
     scope: ReadScopeToken,
     context: CursorContext,
+    options: Options,
     execution_options: polylogue_model::query_objects::QueryExecutionOptions,
 }
 impl PreparedSelection<'_> {
@@ -485,6 +486,7 @@ impl Reader<'_> {
             scope,
             context,
             execution_options: crate::query::execute::options_snapshot(options, false, None)?,
+            options: options.clone(),
         })
     }
 
@@ -802,6 +804,38 @@ impl Reader<'_> {
         Ok(())
     }
 
+    /// Visit the match rows of a selection with one top-level pattern and no
+    /// stages, bound from the same expanded question, definitions and
+    /// options as its rows. Returns the match program whose columns the
+    /// rows have, or `None` when the selection has no match part.
+    pub fn visit_selection_matches<E>(
+        &self,
+        selection: &PreparedSelection<'_>,
+        near: Option<&NearFn<'_>>,
+        visit: impl FnMut(Value) -> Result<ControlFlow<()>, E>,
+    ) -> Result<Option<Program>, E>
+    where
+        E: From<StoreError>,
+    {
+        selection.check_owner(self).map_err(E::from)?;
+        let options = &selection.options;
+        let Some(bound) = selection
+            .plan
+            .match_rows(options)
+            .map_err(|error| E::from(error.into()))?
+        else {
+            return Ok(None);
+        };
+        let program = self
+            .with_clock(&options.clock, || {
+                self.lower_bound_plan(&selection.plan, Some(&bound), options)
+            })
+            .map_err(E::from)?;
+        self.visit_query_values(&program, near, visit)?;
+        selection.scope.check().map_err(E::from)?;
+        Ok(Some(program))
+    }
+
     /// Run a consumer on this prepared relation under its clock, ranking,
     /// pinned reader and disclosure scope. SQL consumers use Program::population_sql.
     pub fn with_selection<T, E>(
@@ -964,6 +998,15 @@ impl Reader<'_> {
     /// Lower a plan against the saved results it reads as this snapshot holds
     /// them: lowering checks each against the plan's bound columns.
     pub fn lower_plan(&self, plan: &Plan, options: &Options) -> Result<Program, StoreError> {
+        self.lower_bound_plan(plan, None, options)
+    }
+
+    fn lower_bound_plan(
+        &self,
+        plan: &Plan,
+        bound: Option<&polylogue_query::bound::QueryBinding>,
+        options: &Options,
+    ) -> Result<Program, StoreError> {
         let conn = self.conn()?;
         let mut options = options.clone();
         options.saved_results = saved_results_named(
@@ -971,7 +1014,7 @@ impl Reader<'_> {
             plan.bindings().saved_results.keys().map(String::as_str),
         )?;
         self.conn()?;
-        Ok(crate::query::lower(plan, &options)?)
+        Ok(crate::query::lower_bound(plan, bound, &options)?)
     }
 }
 /// The saved results with these ids, read from their stored columns; an id

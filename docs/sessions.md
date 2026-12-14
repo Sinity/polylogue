@@ -22,7 +22,7 @@ The parsed model every other area reads: sessions and what identifies them, mess
 - **Blocks.** A message is a sequence of blocks: text, thinking, tool calls and results, attachments, and the special output parts providers produce (artifacts, canvas, projects, citations), which are parsed as blocks and documents of their message rather than left as kept attributes.
 - Codex rollout code parts are readable as message text. A language supplied by the source is recorded for its block.
 - Adjacent Codex prompt records that mirror one another as a user event and a response item yield one message. Attachments supplied by either record are kept, including when the rollout grows after the first record was read.
-- **Thinking** keeps its text, or its encrypted or redacted state, and its word count.
+- **Thinking** keeps its text, or its encrypted or redacted state, and its word count. A summary of the reasoning written for display (claude.ai summaries of hidden thinking, OpenAI reasoning summaries, ChatGPT thought headings) is kept apart from the reasoning text, beside it or alone.
 - **Tool calls and results are paired by the stored call and result relation**, never by serialization order. A tool call records its action (the origin's tool mapped to a closed set), target, input, exit code, outcome (`ok`, `error`, or `unknown` with a reason; `pending` is computed at read) and the time of its result. A duration the source reports is stored separately from the difference between the call and result times.
 
 ## Names and references

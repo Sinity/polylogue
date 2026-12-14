@@ -607,11 +607,11 @@ impl<'a> Compiler<'a> {
             let rows = projection_sql(scope, &self.ctes[row_ctes_start..], &select);
             let keys_sql = self.keys_statement(ctes, (&from, &wh), &pk, &hidden, ranking);
             (
-                RowSql::Keyed(Box::new(KeyedRows {
-                    keys: keys_sql,
-                    rows,
-                    count: count.expect("an executable keyed answer has a count"),
+                RowSql::Keyed(Box::new(Statements {
+                    selected: keys_sql,
+                    count: Some(count.expect("an executable keyed answer has a count")),
                     members: Some(members),
+                    hydration: Some(rows),
                     search,
                     similar,
                 })),
@@ -661,6 +661,11 @@ impl<'a> Compiler<'a> {
         relation.ranked = ranking.is_some();
         relation.order_uses_rank = relation.ranked && parts.explicit_order.is_none();
         relation.counts_near = similarity.is_some();
+        // A message's recorded time, session order and identity never
+        // change, so neither does its default order.
+        if unit == Unit::Messages && ranking.is_none() && parts.explicit_order.is_none() {
+            relation.fixed_order = Some(keys.clone());
+        }
         relation.order = keys;
         Ok(relation)
     }

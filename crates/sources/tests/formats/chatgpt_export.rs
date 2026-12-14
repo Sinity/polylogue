@@ -411,7 +411,7 @@ fn reasoning_reaches_thinking_blocks() {
     ));
     assert_eq!(
         message(&p, ":t")["blocks"][0],
-        json!({"type": "thinking", "text": "S\n\nC"})
+        json!({"type": "thinking", "text": "C", "summary": "S"})
     );
     assert_eq!(
         message(&p, ":r")["blocks"][0],

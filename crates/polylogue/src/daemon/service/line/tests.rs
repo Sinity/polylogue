@@ -2051,3 +2051,39 @@ fn saved_occurrences_keep_repetitions_while_the_named_question_is_a_union() {
     ));
     assert_eq!(refused.code.as_deref(), Some("needs_all"));
 }
+
+#[test]
+fn a_line_is_held_to_the_class_of_its_steps_and_selection() {
+    use crate::daemon::handler::Operation;
+    use command_surface::LatencyClass;
+    let class = |rows: Value| {
+        let rows: crate::protocol::line::Rows = serde_json::from_value(rows).unwrap();
+        super::Line::policy(&rows, polylogue_model::authorship::Channel::Cli)
+            .unwrap()
+            .latency
+    };
+    assert_eq!(
+        class(json!({"references": ["session:claude-code:s1"], "steps": [{"verb": "read"}]})),
+        Some(LatencyClass::Read)
+    );
+    assert_eq!(
+        class(json!({"selection": "session:claude-code:s1", "steps": [{"verb": "read"}]})),
+        Some(LatencyClass::Read)
+    );
+    assert_eq!(
+        class(json!({"steps": [{"verb": "brief"}]})),
+        Some(LatencyClass::Brief)
+    );
+    assert_eq!(
+        class(json!({"selection": "parser", "steps": [{"verb": "brief"}]})),
+        Some(LatencyClass::Brief)
+    );
+    assert_eq!(
+        class(json!({"selection": "parser"})),
+        Some(LatencyClass::Search)
+    );
+    assert_eq!(
+        class(json!({"selection": "origin:claude-code"})),
+        Some(LatencyClass::Search)
+    );
+}

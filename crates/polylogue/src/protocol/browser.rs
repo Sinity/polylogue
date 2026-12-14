@@ -157,6 +157,10 @@ pub struct ImportJobCurrent {
     /// Only returned to the extension taking this claim.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claim: Option<polylogue_model::user::ImportClaim>,
+    /// The request ID already had a receipt: this answer replays it and
+    /// nothing new was done.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repeat: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]

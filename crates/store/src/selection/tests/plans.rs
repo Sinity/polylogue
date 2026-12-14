@@ -89,11 +89,7 @@ fn default_pages_read_in_index_order() {
         // A derived relation, and a unit whose rows are computed (`files`,
         // `turns`), is computed whole before its page.
         let spec = crate::query::units::spec(unit);
-        if !matches!(
-            program.statements,
-            crate::query::compile::Statements::Keyed(_)
-        ) || !spec.reads_a_table()
-        {
+        if program.statements.hydration.is_none() || !spec.reads_a_table() {
             continue;
         }
         // The units over the large tables, and links, read in an index's
@@ -175,11 +171,14 @@ fn time_bounds_seek_the_time_index() {
         &options(),
     )
     .unwrap();
-    let crate::query::compile::Statements::Keyed(keyed) = &program.statements else {
-        panic!("messages are read by key");
-    };
+    let keyed = &program.statements;
+    assert!(keyed.hydration.is_some(), "messages are read by key");
     for function in ["pl_time", "at_time", "json_extract", " OR "] {
-        assert!(!keyed.keys.contains(function), "{function}: {}", keyed.keys);
+        assert!(
+            !keyed.selected.contains(function),
+            "{function}: {}",
+            keyed.selected
+        );
     }
 }
 
@@ -332,7 +331,10 @@ fn a_bounded_failure_query_seeks_dates_and_retains_unpaired_failures() {
             false,
         ),
         ("ok", 7_000, Some(ToolOutcome::Ok), false),
-        ("unpaired", 300, None, false),
+        ("unpaired", 5_500, None, false),
+        // No result and begun before the bound: whether it reached the
+        // bound is unknown, so a bound neither keeps nor rejects it.
+        ("stale", 300, None, false),
     ] {
         let mut call = message_in(
             session,
@@ -371,7 +373,7 @@ fn a_bounded_failure_query_seeks_dates_and_retains_unpaired_failures() {
         (
             "tool_calls where since:1970-01-01T00:00:05Z",
             "INDEX tool_call_result_time",
-            &["unpaired", "coarse", "recent", "ok"][..],
+            &["coarse", "unpaired", "recent", "ok"][..],
         ),
         (
             "tool_calls where since:1970-01-01T00:00:05Z outcome:ok",
@@ -398,9 +400,10 @@ fn a_bounded_failure_query_seeks_dates_and_retains_unpaired_failures() {
         let pool = fixture.reads().unwrap();
         let reader = pool.reader().unwrap();
         let program = crate::query::compile(query, &options()).unwrap();
-        let statement = match &program.statements {
-            crate::query::Statements::Derived(rows) => rows.rows.clone(),
-            keyed => keyed.count(false),
+        let statements = &program.statements;
+        let statement = match statements.hydration {
+            None => statements.selected.clone(),
+            Some(_) => statements.count(false),
         };
         let steps = plan(&reader, &statement);
         assert!(
@@ -423,7 +426,7 @@ fn a_bounded_failure_query_seeks_dates_and_retains_unpaired_failures() {
     // keeps the time condition out of the optimizer's required conjuncts.
     let oracle =
         "tool_calls where outcome:error AND (since:1970-01-01T00:00:05Z OR outcome:pending)";
-    let expected = ["unpaired", "coarse", "recent"];
+    let expected = ["coarse", "unpaired", "recent"];
     assert_eq!(ids(&fixture, oracle, "command"), expected);
     assert_eq!(ids(&fixture, query, "command"), expected);
 }

@@ -192,11 +192,13 @@ fn varied_entries() -> Vec<IndexEntry> {
         run_by_script: false,
     };
     let thinking = Block::Thinking {
+        summary: None,
         text: Some("synthetic thought".into()),
         signature: None,
         redacted: false,
     };
     let encrypted = Block::Thinking {
+        summary: None,
         text: None,
         signature: Some("sig".into()),
         redacted: false,

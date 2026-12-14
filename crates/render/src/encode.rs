@@ -340,6 +340,21 @@ impl<'a, W: Write> Encoder<'a, W> {
                     self.line(&format!("thinking ({} words)", value_text(words)))?;
                     self.literal(text, "")?;
                 }
+                ThinkingContent::Summary { text } if md => {
+                    writeln!(
+                        self.out,
+                        "<details><summary>thinking summary ({} words)</summary>\n\n{}\n</details>\n",
+                        markdown_escape(&value_text(words)),
+                        fence(text, "")
+                    )?;
+                }
+                ThinkingContent::Summary { text } => {
+                    self.line(&format!("thinking summary ({} words)", value_text(words)))?;
+                    self.literal(text, "")?;
+                }
+                ThinkingContent::CollapsedSummary => {
+                    self.line(&format!("thinking summary ({} words)", value_text(words)))?
+                }
                 ThinkingContent::Collapsed => {
                     self.line(&format!("thinking ({} words)", value_text(words)))?
                 }
