@@ -1886,6 +1886,15 @@ impl<'c> CompositionWork<'_, 'c> {
             .collect();
         for (pk, session_pk, id) in &ours {
             if !kept.contains(pk) {
+                // The session that showed it is settled again: a conversation
+                // shown only by its own copy ends with it.
+                if let Some(session) = tx
+                    .prepare_cached("SELECT id FROM session WHERE pk=?1")?
+                    .query_row([session_pk], |row| row.get::<_, String>(0))
+                    .optional()?
+                {
+                    sessions.push(session);
+                }
                 self.remove_message(*pk, *session_pk, id)?;
                 self.counts.written_messages += 1;
             }
