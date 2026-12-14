@@ -16,11 +16,7 @@ fn all(reader: &Reader<'_>, selection: &str, options: &str) -> (Vec<Value>, Summ
     );
     let mut program = crate::query::compile("sessions | measure facets", &opts).unwrap();
     // These family fixtures choose a physical set and denominator explicitly.
-    program.statements = crate::query::Statements::Derived(crate::query::DerivedRows {
-        rows: selection.into(),
-        count: None,
-        members: None,
-    });
+    program.statements = crate::query::Statements::derived(selection.into(), None, None);
     program.measure.as_mut().unwrap().population_sql =
         Some("SELECT pk AS _pk FROM session WHERE kind='main' AND has_transcript=1".into());
     let page = Page::default();

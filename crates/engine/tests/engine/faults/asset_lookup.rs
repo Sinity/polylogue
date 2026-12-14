@@ -23,7 +23,7 @@ fn sidecar_crash_replays_only_complete_metadata() {
     )
     .unwrap();
     {
-        let (mut engine, _lock) = w.installed_engine(64 << 20);
+        let (mut engine, _lock) = w.engine(64 << 20);
         let report = engine.import(std::slice::from_ref(&export)).unwrap();
         assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
     }

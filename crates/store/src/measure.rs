@@ -27,7 +27,7 @@ pub mod tool_calls;
 mod usage;
 use crate::StoreError;
 use crate::query::fields::STRUCTURAL_KINDS;
-use crate::query::{OrderKey, PageColumns, Param, Program, Statements};
+use crate::query::{OrderKey, PageColumns, Param, Program};
 use rusqlite::types::Value as Sql;
 use serde_json::Value;
 pub(crate) use usage::{cost_of, own_responses_sum, unpriced_in};
@@ -341,10 +341,7 @@ impl Reader<'_> {
         let conn = self.conn()?;
         let ordered = matches!(access, Access::Page(Paging::Sessions));
         let sql = if ordered {
-            let source = match &program.statements {
-                Statements::Derived(rows) => &rows.rows,
-                Statements::Keyed(rows) => &rows.keys,
-            };
+            let source = &program.statements.selected;
             format!(
                 "SELECT _pk FROM ({source}) ORDER BY {}",
                 crate::query::compile::order_by(&program.order)

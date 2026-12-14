@@ -152,7 +152,7 @@ pub(super) enum RowSql {
     Derived(String),
     Step(String),
     // Only a native executable root lowers its keys and hydration separately.
-    Keyed(Box<KeyedRows>),
+    Keyed(Box<Statements>),
 }
 
 #[derive(Clone)]
