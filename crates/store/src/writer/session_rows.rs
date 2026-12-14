@@ -894,19 +894,29 @@ impl<'c> CompositionWork<'_, 'c> {
         // A conversation's own message for an ID its origin shows otherwise
         // can make a call whose result the copied prefix holds in the
         // origin's session: pair it there too.
+        // The sessions copying a session's messages are read once per
+        // session, not once per call: the read visits every message of it.
+        let mut copies = BTreeMap::<i64, Vec<i64>>::new();
         for (session_pk, call_id) in calls.clone() {
-            for copy in self
-                .tx()
-                .prepare_cached(
-                    "SELECT DISTINCT c.session_pk FROM message c INDEXED BY message_copy
-                     JOIN message o ON o.id=c.copy_of
-                     WHERE c.copy_of IS NOT NULL AND o.session_pk=?1 AND c.session_pk<>?1
-                       AND EXISTS(SELECT 1 FROM tool_call t
-                                  WHERE t.session_pk=c.session_pk AND t.call_id=?2)",
-                )?
-                .query_map(params![session_pk, call_id], |row| row.get::<_, i64>(0))?
-            {
-                calls.insert((copy?, call_id.clone()));
+            if !copies.contains_key(&session_pk) {
+                let found = self
+                    .tx()
+                    .prepare_cached(
+                        "SELECT DISTINCT c.session_pk FROM message c INDEXED BY message_copy
+                         JOIN message o ON o.id=c.copy_of
+                         WHERE c.copy_of IS NOT NULL AND o.session_pk=?1 AND c.session_pk<>?1",
+                    )?
+                    .query_map([session_pk], |row| row.get::<_, i64>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                copies.insert(session_pk, found);
+            }
+            for &copy in &copies[&session_pk] {
+                if self.tx().exists(
+                    "SELECT EXISTS(SELECT 1 FROM tool_call WHERE session_pk=?1 AND call_id=?2)",
+                    params![copy, call_id],
+                )? {
+                    calls.insert((copy, call_id.clone()));
+                }
             }
         }
         for (session_pk, call_id) in calls {
@@ -923,17 +933,22 @@ impl<'c> CompositionWork<'_, 'c> {
             let result: Option<(String, i64, crate::content::ContentPiece, Option<i64>)> = self
                 .tx()
                 .prepare_cached(
-                    "SELECT m.id,b.position,b.content_group,b.content_start,b.content_length,b.data_length,m.at
-                     FROM block b JOIN message m ON m.pk=b.message_pk
-                     WHERE b.call_id=?2 AND b.kind='tool_result' AND (b.session_pk=?1
-                        OR (NOT EXISTS(SELECT 1 FROM block own WHERE own.session_pk=?1
-                                         AND own.call_id=?2 AND own.kind='tool_result')
-                            AND b.session_pk IN (
-                              SELECT o.session_pk FROM tool_call t
-                              JOIN block cb ON cb.pk=t.call_block_pk
-                              JOIN message c ON c.pk=cb.message_pk
-                              JOIN message o ON o.id=c.copy_of
-                              WHERE t.session_pk=?1 AND t.call_id=?2)))
+                    // The call's own session first, then the sessions of
+                    // the origins its copied messages name. Each candidate
+                    // session is one seek of its call's blocks.
+                    "WITH candidate(session_pk) AS (
+                        SELECT ?1
+                        UNION
+                        SELECT o.session_pk FROM tool_call t
+                        JOIN block cb ON cb.pk=t.call_block_pk
+                        JOIN message c ON c.pk=cb.message_pk
+                        JOIN message o ON o.id=c.copy_of
+                        WHERE t.session_pk=?1 AND t.call_id=?2)
+                     SELECT m.id,b.position,b.content_group,b.content_start,b.content_length,b.data_length,m.at
+                     FROM candidate s
+                     CROSS JOIN block b INDEXED BY block_call ON b.session_pk=s.session_pk AND b.call_id=?2
+                     JOIN message m ON m.pk=b.message_pk
+                     WHERE b.kind='tool_result'
                      ORDER BY b.session_pk<>?1,m.session_order,m.id,b.position LIMIT 1",
                 )?
                 .query_row(params![session_pk, call_id], |r| {
