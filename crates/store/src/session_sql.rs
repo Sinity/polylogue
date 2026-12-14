@@ -163,10 +163,13 @@ pub fn display_title(s: &str) -> String {
 
 /// Whether the session summary `name` of the session `s` is current: the
 /// session has no pending mark and the summary was computed under its
-/// current rule version (docs/measures.md, Reads of pending sessions). The
-/// one place this rule is written; lineage alone differs, since its value
-/// waits only for marks with a lineage cause (`lineage::lineage_column_sql`).
+/// current rule version (docs/measures.md, Reads of pending sessions). An
+/// ordered summary is current under the stamp the ordered summaries share
+/// ([`crate::summary::publication`]). The one place this rule is written;
+/// lineage alone differs, since its value waits only for marks with a
+/// lineage cause (`lineage::lineage_column_sql`).
 pub fn current(s: &str, name: &str) -> String {
+    let name = crate::summary::publication(name);
     format!(
         "(NOT EXISTS(SELECT 1 FROM summary_pending dd WHERE dd.session_pk={s}.pk) AND EXISTS(SELECT 1 FROM summary_state ds WHERE ds.session_pk={s}.pk AND ds.name='{name}' AND pl_summary_current(ds.name,ds.version)))"
     )
@@ -191,60 +194,100 @@ pub fn count(s: &str, column: &str) -> String {
     )
 }
 
-/// SQL aggregates over the shown message population, in stored column order.
-pub const MESSAGE_COUNTS: &[(&str, &str)] = &[
-    ("message_count", "count(*)"),
+/// The row populations the stored session counts aggregate.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CountPopulation {
+    /// The shown messages ([`own_messages`]).
+    Messages,
+    /// Compaction events.
+    Events,
+    /// The shown messages' calls that count as actions ([`counts_as_action`]).
+    Calls,
+}
+
+impl CountPopulation {
+    /// The population's FROM and WHERE for the sessions whose row is
+    /// `session` (an SQL comparison suffix such as `=s.pk` or `=?1`).
+    pub fn source(self, session: &str) -> String {
+        match self {
+            Self::Messages => format!("FROM message m WHERE {}", own_messages("m", Some(session))),
+            Self::Events => {
+                format!("FROM event e WHERE e.session_pk{session} AND e.kind='compaction'")
+            }
+            Self::Calls => format!(
+                "FROM tool_call t JOIN block b ON b.pk=t.call_block_pk JOIN message m ON m.pk=b.message_pk WHERE {} AND {}",
+                own_messages("m", Some(session)),
+                counts_as_action("t")
+            ),
+        }
+    }
+
+    /// The aggregates of the count columns over this population, in stored
+    /// column order, as one select list.
+    pub fn aggregates(self) -> String {
+        COUNT_COLUMNS
+            .iter()
+            .filter(|(_, population, _)| *population == self)
+            .map(|(_, _, expr)| *expr)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+/// Every stored session count column, its population and its aggregate, in
+/// stored column order. Reads of a pending session and the summary's own
+/// recount both compute from these.
+pub const COUNT_COLUMNS: &[(&str, CountPopulation, &str)] = &[
+    ("message_count", CountPopulation::Messages, "count(*)"),
     (
         "human_prompt_count",
+        CountPopulation::Messages,
         "coalesce(sum(m.written_by='human' AND m.prompt_kind='prose'),0)",
     ),
     (
         "human_command_count",
+        CountPopulation::Messages,
         "coalesce(sum(m.written_by='human' AND m.prompt_kind='command'),0)",
     ),
     (
         "word_count",
+        CountPopulation::Messages,
         "coalesce(sum(CASE WHEN m.written_by IN ('human','model') THEN m.words ELSE 0 END),0)",
     ),
     (
         "human_word_count",
+        CountPopulation::Messages,
         "coalesce(sum(CASE WHEN m.written_by='human' THEN m.words ELSE 0 END),0)",
     ),
     (
         "model_word_count",
+        CountPopulation::Messages,
         "coalesce(sum(CASE WHEN m.written_by='model' THEN m.words ELSE 0 END),0)",
     ),
     (
         "thinking_count",
+        CountPopulation::Messages,
         "coalesce(sum(EXISTS(SELECT 1 FROM block b WHERE b.message_pk=m.pk AND b.kind='thinking')),0)",
+    ),
+    ("compaction_count", CountPopulation::Events, "count(*)"),
+    ("tool_call_count", CountPopulation::Calls, "count(*)"),
+    (
+        "error_count",
+        CountPopulation::Calls,
+        "coalesce(sum(t.outcome='error'),0)",
     ),
 ];
 
 pub use polylogue_model::derived::COUNT_FIELDS;
 
-/// The same aggregate as the stored column, computed for a behind session.
+/// The same aggregate as the stored count column, computed for a behind
+/// session. `column` is one of [`COUNT_COLUMNS`].
 pub fn compute_count(s: &str, column: &str) -> String {
-    if let Some((_, expr)) = MESSAGE_COUNTS.iter().find(|(name, _)| *name == column) {
-        return format!(
-            "(SELECT {expr} FROM message m WHERE {})",
-            own_messages("m", Some(&format!("={s}.pk")))
-        );
-    }
-    if column == "compaction_count" {
-        return format!(
-            "(SELECT count(*) FROM event e WHERE e.session_pk={s}.pk AND e.kind='compaction')"
-        );
-    }
-    let expr = if column == "error_count" {
-        "coalesce(sum(t.outcome='error'),0)"
-    } else {
-        "count(*)"
-    };
-    format!(
-        "(SELECT {expr} FROM tool_call t JOIN block b ON b.pk=t.call_block_pk JOIN message m ON m.pk=b.message_pk WHERE {} AND {})",
-        own_messages("m", Some(&format!("={s}.pk"))),
-        counts_as_action("t")
-    )
+    let (_, population, expr) = COUNT_COLUMNS
+        .iter()
+        .find(|(name, _, _)| *name == column)
+        .unwrap_or_else(|| panic!("{column} is not a stored count column"));
+    format!("(SELECT {expr} {})", population.source(&format!("={s}.pk")))
 }
 
 /// `column` (a reference) names the record `root` (an SQL expression giving

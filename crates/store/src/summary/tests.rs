@@ -6,6 +6,33 @@ fn one(w: &WriterArchive, sql: &str) -> Json {
     w.rows(sql).into_iter().next().unwrap_or(Json::Null)
 }
 
+/// Leaves `conn` as a build whose ordered summary `name` had rule `version`
+/// left it: every session's shared ordered stamp, and the meta record of
+/// that stamp and rule. Returns that stamp.
+pub(crate) fn age_ordered_rule(conn: &rusqlite::Connection, name: &str, version: i64) -> String {
+    let members: Vec<(&str, i64)> = super::ordered::DECLARED
+        .iter()
+        .map(|&(member, current)| (member, if member == name { version } else { current }))
+        .collect();
+    assert!(members.iter().any(|&(member, _)| member == name));
+    let stamp = super::ordered::version_of(&members, super::ordered::CODEC_VERSION);
+    assert_ne!(stamp, super::ordered::version());
+    conn.execute(
+        "UPDATE summary_state SET version=?1 WHERE name='ordered'",
+        [&stamp],
+    )
+    .unwrap();
+    conn.execute(
+        &format!(
+            "UPDATE meta SET value=json_set(value,'$.ordered',?1,'$.\"ordered/{name}\"',?2)
+             WHERE key='summary_versions'"
+        ),
+        rusqlite::params![stamp, version.to_string()],
+    )
+    .unwrap();
+    stamp
+}
+
 #[test]
 fn a_shell_call_s_command_is_normalized_by_the_derive_step() {
     let mut w = WriterArchive::new();
@@ -175,12 +202,9 @@ fn an_old_title_checkpoint_is_recomputed_without_a_new_message() {
         crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
     // A checkpoint from an older title rule that lost the untitled prompt.
     write_plain_checkpoints(&conn, |state| state["title"] = Json::Null);
-    conn.execute_batch(
-        "UPDATE summary_state SET version='7' WHERE name='title';
-         UPDATE meta SET value=json_set(value,'$.title','7') WHERE key='summary_versions';
-         UPDATE session SET prompt_title='A later prompt';",
-    )
-    .unwrap();
+    age_ordered_rule(&conn, "title", 7);
+    conn.execute("UPDATE session SET prompt_title='A later prompt'", [])
+        .unwrap();
     drop(conn);
 
     // The summary worker recomputes the moved title at start; `derive`
@@ -226,12 +250,9 @@ fn an_old_settled_message_count_uses_the_rows_until_it_is_recomputed() {
     // A count from before marks had to commit before a fold ran. It was
     // stored as current, so there is no pending mark for it.
     index
-        .execute_batch(
-            "UPDATE session SET message_count=2;
-             UPDATE summary_state SET version='1' WHERE name='counts';
-             UPDATE meta SET value=json_set(value,'$.counts','1') WHERE key='summary_versions';",
-        )
+        .execute("UPDATE session SET message_count=2", [])
         .unwrap();
+    age_ordered_rule(&index, "counts", 1);
     assert_eq!(
         one(&w, "SELECT count(*) AS n FROM summary_pending"),
         json!({"n": 0})
@@ -283,12 +304,10 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
     };
     let old_cursor = line_version(&index);
     write_plain_checkpoints(&index, |state| state["title"] = Json::Null);
+    let old_stamp = age_ordered_rule(&index, "title", 7);
     index
         .execute_batch(
-            "UPDATE summary_state SET version='7' WHERE name='title';
-             UPDATE meta SET value=json_set(value,'$.title','7')
-                 WHERE key='summary_versions';
-             UPDATE session SET prompt_title='Old title';
+            "UPDATE session SET prompt_title='Old title';
              INSERT INTO summary_pending (session_pk, from_order)
                  SELECT pk, X'' FROM session WHERE id='claude-code:a';",
         )
@@ -329,8 +348,13 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
 
     let versions = super::builtin_versions();
     let prefix = format!(
-        "summaries: rule changes (title 7 -> {}) made 2 sessions pending (1 newly queued) in ",
-        versions["title"],
+        "summaries: rule changes (ordered {old_stamp} -> {}, ordered/title 7 -> {}) made 2 sessions pending (1 newly queued) in ",
+        versions["ordered"],
+        super::ordered::DECLARED
+            .iter()
+            .find(|(name, _)| *name == "title")
+            .unwrap()
+            .1,
     );
     let records = crate::log::recent(crate::log::KEPT);
     let [elapsed]: [&str; 1] = records
@@ -351,11 +375,11 @@ fn changing_the_counts_rule_republishes_total_and_per_tool_errors() {
     assert_eq!(one(&w, query), expected);
     w.writer.stop();
     let mut index = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+    age_ordered_rule(&index, "counts", 2);
     index
-        .execute_batch(
-            "UPDATE meta SET value=json_set(value,'$.counts','2') WHERE key='summary_versions';
-         UPDATE summary_state SET version='2' WHERE name='counts';
-         UPDATE session SET error_count=0, tool_error_counts=NULL;",
+        .execute(
+            "UPDATE session SET error_count=0, tool_error_counts=NULL",
+            [],
         )
         .unwrap();
     assert_eq!(super::run(&mut index).unwrap(), 1);
@@ -1461,4 +1485,90 @@ fn the_reasons_of_calls_and_the_response_population_read_one_boundary_rule() {
         ),
         json!({"responses": 2})
     );
+}
+
+#[test]
+fn a_moved_ordered_rule_marks_each_behind_session_once_and_skips_a_current_one() {
+    let mut w = WriterArchive::new();
+    w.write("a", prose("a", 1, 1_000, "First prompt"));
+    w.write("b", prose("b", 1, 2_000, "Second prompt"));
+    w.write("c", prose("c", 1, 3_000, "Third prompt"));
+    w.writer.stop();
+    let mut index =
+        crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
+    let current = super::ordered::version();
+    let stamps = |index: &rusqlite::Connection| -> Vec<(String, String, String)> {
+        index
+            .prepare(
+                "SELECT s.id, d.name, d.version FROM summary_state d
+                 JOIN session s ON s.pk = d.session_pk
+                 WHERE d.name NOT IN ('lineage','session','repository','command_norm','cost')
+                 ORDER BY s.id, d.name",
+            )
+            .unwrap()
+            .query_map([], |r| <(String, String, String)>::try_from(r))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    // One shared ordered stamp per session, no stamp per ordered rule.
+    let settled: Vec<_> = ["a", "b", "c"]
+        .iter()
+        .map(|id| {
+            (
+                format!("claude-code:{id}"),
+                "ordered".to_owned(),
+                current.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(stamps(&index), settled);
+
+    // An earlier build with an older values rule derived every session;
+    // `c` was computed again under the current rules before the move was
+    // recorded.
+    let old = age_ordered_rule(&index, "values", 1);
+    let c = w.session_pk("claude-code:c");
+    index
+        .execute(
+            "UPDATE summary_state SET version=?1 WHERE name='ordered' AND session_pk=?2",
+            rusqlite::params![current, c],
+        )
+        .unwrap();
+    let commit_of_c = "SELECT summary_commit_number FROM session WHERE id='claude-code:c'";
+    let c_commit: Option<i64> = index.query_row(commit_of_c, [], |r| r.get(0)).unwrap();
+    assert_ne!(old, current);
+
+    let pending = |index: &rusqlite::Connection| -> Vec<(String, i64)> {
+        index
+            .prepare(
+                "SELECT s.id, d.marked FROM summary_pending d
+                 JOIN session s ON s.pk = d.session_pk ORDER BY s.id",
+            )
+            .unwrap()
+            .query_map([], |r| <(String, i64)>::try_from(r))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    super::mark_moved_versions(&mut index, &super::builtin_versions()).unwrap();
+    let marked = vec![
+        ("claude-code:a".to_owned(), 0),
+        ("claude-code:b".to_owned(), 0),
+    ];
+    assert_eq!(pending(&index), marked);
+    // Recording the move again marks nothing more.
+    super::mark_moved_versions(&mut index, &super::builtin_versions()).unwrap();
+    assert_eq!(pending(&index), marked);
+
+    assert_eq!(super::run(&mut index).unwrap(), 2);
+    assert_eq!(stamps(&index), settled);
+    assert_eq!(
+        index
+            .query_row(commit_of_c, [], |r| r.get::<_, Option<i64>>(0))
+            .unwrap(),
+        c_commit
+    );
+    assert!(pending(&index).is_empty());
+    assert_eq!(super::run(&mut index).unwrap(), 0);
 }

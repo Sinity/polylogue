@@ -316,9 +316,12 @@ pub(crate) enum ResumeCheck {
 /// A summary computed by folding a session's rows in order.
 pub(crate) trait OrderedSummary {
     type State: Serialize + DeserializeOwned + Default;
-    /// Its key in `summary_state`.
+    /// Its name in diagnostics and in [`DECLARED`]; readers asking whether
+    /// it is current resolve it to [`NAME`], the one stamp of every
+    /// ordered summary.
     const NAME: &'static str;
-    /// Bumped when its rules change; every session is folded again.
+    /// Bumped when its rules change; it moves [`version`], so every session
+    /// is folded again.
     const VERSION: i64;
     fn step(
         state: &mut Self::State,
@@ -341,8 +344,8 @@ trait Visit {
 
 /// Declares the ordered summaries once: from this list follow their states
 /// stored together ([`States`], one read serves them all), the pass over
-/// them ([`States::each`]) and their declarations in [`super::ALL`]
-/// ([`DECLARED`]).
+/// them ([`States::each`]) and their declarations ([`DECLARED`]), which
+/// [`version`] digests into their one stamp.
 macro_rules! ordered_summaries {
     ($($field:ident: $summary:ty),* $(,)?) => {
         /// Every ordered summary's state, stored together.
@@ -363,6 +366,29 @@ macro_rules! ordered_summaries {
             $((<$summary as OrderedSummary>::NAME, <$summary as OrderedSummary>::VERSION),)*
         ];
     };
+}
+
+/// The key in `summary_state` of every ordered summary together: they share
+/// one checkpoint, run together and publish together, so one stamp tracks
+/// them.
+pub(super) const NAME: &str = "ordered";
+
+/// Bumped when the encoding of stored checkpoints (`summary_resume.state`)
+/// changes; it moves [`version`].
+pub(super) const CODEC_VERSION: i64 = 1;
+
+/// The stamp of the ordered summaries declared as `members` (name and rule
+/// version, in order) with checkpoints encoded under `codec`: a digest of
+/// both, so any rule or codec change moves it.
+pub(super) fn version_of(members: &[(&str, i64)], codec: i64) -> String {
+    let canonical = serde_json::json!([NAME, codec, members]).to_string();
+    let digest = blake3::hash(canonical.as_bytes()).to_hex();
+    format!("{NAME}-{}", &digest[..16])
+}
+
+/// The stamp of the declared ordered summaries.
+pub(super) fn version() -> String {
+    version_of(DECLARED, CODEC_VERSION)
 }
 
 ordered_summaries! {

@@ -98,11 +98,13 @@ fn name_of(place: usize) -> &'static str {
 }
 
 /// Rule versions stay readable; catalog-derived rows also name the complete
-/// catalog content.
+/// catalog content; the ordered summaries share one digest of their
+/// declarations ([`ordered::version`]).
 #[derive(Clone, Copy)]
 enum Version {
     Rules(i64),
     Catalog(i64),
+    Ordered,
 }
 
 impl Version {
@@ -112,23 +114,51 @@ impl Version {
             Self::Catalog(n) => {
                 serde_json::json!(["catalog", n, catalog.version, hash]).to_string()
             }
+            Self::Ordered => ordered::version(),
         }
     }
 }
 
-/// Delayed summaries in application order.
-static ALL: std::sync::LazyLock<Vec<Summary>> = std::sync::LazyLock::new(|| {
-    let ordered = ordered::DECLARED.iter().map(|&(name, version)| Summary {
-        name,
-        version: Version::Rules(version),
+/// Delayed summaries in application order. The ordered summaries resume,
+/// run and publish together, so they are one entry with one stamp.
+const ALL: &[Summary] = &[
+    lineage::SUMMARY,
+    Summary {
+        name: ordered::NAME,
+        version: Version::Ordered,
         kind: Kind::Ordered,
-    });
-    [lineage::SUMMARY]
-        .into_iter()
-        .chain(ordered)
-        .chain([session::SUMMARY, repository::SUMMARY])
+    },
+    session::SUMMARY,
+    repository::SUMMARY,
+];
+
+/// The stamp in `summary_state` that says whether the session summary
+/// `name` is current: an ordered summary's is the one they share.
+pub(crate) fn publication(name: &str) -> &str {
+    if ordered::DECLARED.iter().any(|&(member, _)| member == name) {
+        ordered::NAME
+    } else {
+        name
+    }
+}
+
+/// What meta `summary_versions` records: every stamp, and for diagnostics
+/// each rule and the checkpoint codec the ordered stamp covers.
+fn recorded(current: &Versions) -> BTreeMap<String, String> {
+    current
+        .iter()
+        .map(|(name, version)| ((*name).to_owned(), version.clone()))
+        .chain(
+            ordered::DECLARED
+                .iter()
+                .map(|(name, version)| (format!("{}/{name}", ordered::NAME), version.to_string())),
+        )
+        .chain([(
+            format!("{}/codec", ordered::NAME),
+            ordered::CODEC_VERSION.to_string(),
+        )])
         .collect()
-});
+}
 
 /// What one session's summaries computed in one step: the rows the writer
 /// writes for them, and only those.
@@ -173,7 +203,7 @@ pub(crate) fn is_current(conn: &Connection, name: &str, pk: i64) -> Result<bool>
     Ok(conn
         .prepare_cached(&format!(
             "SELECT {} FROM session s WHERE s.pk = ?1",
-            crate::session_sql::current("s", name)
+            crate::session_sql::current("s", publication(name))
         ))?
         .query_row([pk], |row| row.get(0))
         .optional()?
@@ -403,16 +433,19 @@ pub(crate) struct Pass<'a> {
     work_kib: u64,
 }
 
-/// Marks every session pending when the owner's summary versions have moved.
+/// Marks every session not computed under every current stamp pending when
+/// the owner's summary versions have moved, in the transaction that records
+/// the new versions.
 pub(crate) fn mark_moved_versions(index: &mut Connection, current: &Versions) -> Result<()> {
     let stored: Option<String> = crate::meta_get(index, "summary_versions")?;
     let stored: BTreeMap<String, String> = match stored {
         Some(json) => serde_json::from_str(&json)?,
         None => BTreeMap::new(),
     };
-    let moved: Vec<_> = current
+    let recorded = recorded(current);
+    let moved: Vec<_> = recorded
         .iter()
-        .filter_map(|(&name, version)| {
+        .filter_map(|(name, version)| {
             let previous = stored.get(name).map(String::as_str);
             let version = version.as_str();
             (previous != Some(version)).then_some((name, previous, version))
@@ -421,16 +454,28 @@ pub(crate) fn mark_moved_versions(index: &mut Connection, current: &Versions) ->
     if !moved.is_empty() {
         let started = std::time::Instant::now();
         let tx = index.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // A session is behind when one of its stamps is not the current
+        // one; a session already computed under every current stamp stays
+        // as it is.
+        let behind = "EXISTS(SELECT 1 FROM json_each(?1) v WHERE NOT EXISTS(
+             SELECT 1 FROM summary_state d
+             WHERE d.session_pk = s.pk AND d.name = v.key AND d.version = v.value))";
+        let stamps = serde_json::to_string(current)?;
         let queued = tx.execute(
-            "INSERT INTO summary_pending(session_pk, from_order, observed_at)
-             SELECT pk, X'FF', last_active_at FROM session WHERE true
-             ON CONFLICT(session_pk) DO NOTHING",
-            [],
+            &format!(
+                "INSERT INTO summary_pending(session_pk, from_order, observed_at)
+                 SELECT s.pk, X'FF', s.last_active_at FROM session s WHERE {behind}
+                 ON CONFLICT(session_pk) DO NOTHING"
+            ),
+            [&stamps],
         )?;
-        // The insert reports only new marks. The whole population is pending
-        // under the new rules, including already marked sessions.
-        let sessions: u64 = tx.scalar("SELECT count(*) FROM session", [])?;
-        crate::meta_set(&tx, "summary_versions", serde_json::to_string(current)?)?;
+        // The insert reports only new marks. Every behind session is pending
+        // under the new rules, including already marked ones.
+        let sessions: u64 = tx.scalar(
+            &format!("SELECT count(*) FROM session s WHERE {behind}"),
+            [&stamps],
+        )?;
+        crate::meta_set(&tx, "summary_versions", serde_json::to_string(&recorded)?)?;
         tx.commit()?;
         if sessions > 0 {
             let seconds = started.elapsed().as_secs_f64();
