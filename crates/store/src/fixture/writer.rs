@@ -736,13 +736,14 @@ impl WriterArchive {
         self.flush_parses(derive);
     }
 
-    /// Ends the quiet interval of every pending summary, as if its input
-    /// had stopped growing long ago: the marks then count as missing work.
+    /// Ends the quiet interval of every pending summary, as if its session
+    /// had stopped changing long ago: the marks then count as missing work.
     pub fn end_summary_quiet_intervals(&self) {
         rusqlite::Connection::open(self.archive.paths.index_db())
             .unwrap()
             .execute(
-                "UPDATE summary_pending SET waiting_since = -1 WHERE waiting_since IS NOT NULL",
+                "UPDATE summary_pending SET observed_at = -1,
+                   waiting_since = CASE WHEN waiting_since IS NULL THEN NULL ELSE -1 END",
                 [],
             )
             .unwrap();

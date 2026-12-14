@@ -44,6 +44,11 @@ struct Snapshot {
     unpriced_read: std::time::Instant,
     /// What the index has not caught up on.
     missing: polylogue_store::Result<Vec<Missing>>,
+    /// When each pending summary not in `missing`, because its session was
+    /// still changing, becomes due (Unix ms): a reply composed later counts
+    /// those past due without a commit to read the snapshot again, so a
+    /// stuck summary worker shows.
+    summaries_due: Vec<i64>,
     /// Every stored file's state by origin.
     files: Result<polylogue_store::read::FileCounts, String>,
     /// Some of the chains whose parse failed, with the reasons their
@@ -68,7 +73,10 @@ impl Snapshot {
         let text = |error: polylogue_store::StoreError| error.to_string();
         let scope = reader.scope_token();
         // Measures the counts once; the file counts reuse it.
-        let missing = reader.missing(&contracts);
+        let (missing, summaries_due) = match reader.missing_and_summaries_due(&contracts) {
+            Ok(now) => (Ok(now.missing), now.summaries_due),
+            Err(error) => (Err(error), Vec::new()),
+        };
         let files = reader.file_counts(&contracts).map_err(text);
         let _ = reader.restart();
         let missing_context = crate::hook::missing_context(reader).ok();
@@ -117,6 +125,7 @@ impl Snapshot {
             missing_context,
             store,
             notices,
+            summaries_due,
             running,
             quota,
             unpriced_models,
@@ -237,9 +246,9 @@ impl StatusSnapshot {
                 snapshot.files.as_ref().ok(),
                 store.map(|store| store.messages),
                 polylogue_store::writer::record().messages,
-                store.map(|store| {
+                snapshot.missing.as_ref().ok().map(|missing| {
                     (
-                        store.summaries_pending,
+                        session_details(missing),
                         polylogue_store::writer::record().summaries_finished,
                     )
                 }),
@@ -420,6 +429,41 @@ fn with_stage_time_left(missing: &mut [Missing], stages: &[Stage]) {
     }
 }
 
+/// How long after a snapshot was read it still answers "caught up" while
+/// the writer commits after it. Live sessions commit continuously, so a
+/// snapshot that shows every commit is rarely read; one is read again at
+/// most [`REFRESH_GAP`] after the last ended, and this allows that and as
+/// long again for the read itself.
+const CAUGHT_UP_WITHIN_MS: i64 = 2 * REFRESH_GAP.as_millis() as i64;
+
+/// The sessions whose details `missing` counts as still being computed.
+fn session_details(missing: &[Missing]) -> u64 {
+    missing
+        .iter()
+        .find(|item| item.kind == polylogue_model::missing::MissingKind::SessionDetails)
+        .and_then(|item| item.count)
+        .unwrap_or(0)
+}
+
+/// `missing` with the pending summaries of `due` (Unix ms) that are due by
+/// `now` counted among the session details still being computed.
+fn with_summaries_due(mut missing: Vec<Missing>, due: &[i64], now: i64) -> Vec<Missing> {
+    use polylogue_model::missing::MissingKind;
+    let late = due.iter().filter(|at| **at <= now).count() as u64;
+    if late == 0 {
+        return missing;
+    }
+    match missing
+        .iter_mut()
+        .find(|item| item.kind == MissingKind::SessionDetails)
+    {
+        Some(item) if !item.at_least => item.count = Some(item.count.unwrap_or(0) + late),
+        Some(_) => {}
+        None => missing.push(Missing::counted(MissingKind::SessionDetails, late, false)),
+    }
+    missing
+}
+
 /// The problems status names from the file counts: files that could not be
 /// read, of an origin this version does not know, or of a kind an origin's
 /// reader does not read. Files of a tool with no reader yet are counted in
@@ -481,9 +525,12 @@ fn compose(
     let (vectors, vectors_error) = split(vectors);
     let work = shown_work(polylogue_store::activity::stages(), details);
     let mut problems = Vec::new();
-    let mut missing = match snapshot.map(|snapshot| &snapshot.missing) {
-        Some(Ok(missing)) => d.missing_at(missing.clone(), &loop_status),
-        Some(Err(problem)) => {
+    let mut missing = match snapshot.map(|snapshot| (&snapshot.missing, snapshot)) {
+        Some((Ok(missing), snapshot)) => d.missing_at(
+            with_summaries_due(missing.clone(), &snapshot.summaries_due, now),
+            &loop_status,
+        ),
+        Some((Err(problem), _)) => {
             problems.push(format!("what the index has not caught up on: {problem}"));
             Vec::new()
         }
@@ -621,7 +668,8 @@ fn compose(
                 .as_ref()
                 .is_some_and(|files| !files.from_previous_run)
             && !polylogue_model::missing::degrades(&missing)
-            && snapshot.commits_read >= d.writer().commits_made();
+            && (snapshot.commits_read >= d.writer().commits_made()
+                || now.saturating_sub(snapshot.read_at.unix_ms()) <= CAUGHT_UP_WITHIN_MS);
     }
     status.missing = missing;
     finish(status, whole_log, details, problems)

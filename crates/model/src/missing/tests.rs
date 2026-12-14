@@ -207,19 +207,3 @@ fn a_count_of_one_reads_in_the_singular() {
         "2 texts are not in the search index yet, so a search can miss matches in them; search fills newest first"
     );
 }
-
-#[test]
-fn leaving_out_one_unit_lowers_the_count_and_drops_an_emptied_item() {
-    use MissingKind::*;
-    let mut missing = vec![
-        Missing::counted(SessionDetails, 2, false),
-        Missing::counted(SearchText, 5, false),
-    ];
-    leave_out_one(&mut missing, SessionDetails);
-    assert_eq!(missing[0].count, Some(1));
-    leave_out_one(&mut missing, SessionDetails);
-    assert_eq!(missing, vec![Missing::counted(SearchText, 5, false)]);
-    let mut bounded = vec![Missing::counted(SessionDetails, 1_000, true)];
-    leave_out_one(&mut bounded, SessionDetails);
-    assert_eq!(bounded, vec![Missing::counted(SessionDetails, 1_000, true)]);
-}

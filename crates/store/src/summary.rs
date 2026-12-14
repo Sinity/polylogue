@@ -1144,10 +1144,14 @@ pub(crate) fn apply(index: &Connection, write: &Write, versions: &Versions) -> R
     let tx = crate::unit::Unit::begin(index)?;
     let applied = apply_in(&tx, write, versions)?;
     tx.commit()?;
-    if write.finish {
-        crate::writer::summaries_finished(applied.accepted.iter().filter(|ok| **ok).count() as u64);
-    }
     Ok(applied)
+}
+
+impl Write {
+    /// The round's last step: an applied session's pending mark is cleared.
+    pub(crate) fn finishes(&self) -> bool {
+        self.finish
+    }
 }
 
 /// End states become eligible only when the writer commits these outputs.

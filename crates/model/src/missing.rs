@@ -219,24 +219,6 @@ pub fn is_side_file_origin(origin: &str) -> bool {
     matches!(origin, "tool-context" | "tool-database")
 }
 
-/// `missing` without one unit of `kind`: the item's count is one less, and
-/// an item left with none is removed. A count at its bound stays as it is.
-pub fn leave_out_one(missing: &mut Vec<Missing>, kind: MissingKind) {
-    let Some(at) = missing.iter().position(|item| item.kind == kind) else {
-        return;
-    };
-    let item = &mut missing[at];
-    if item.at_least {
-        return;
-    }
-    match item.count {
-        Some(n) if n > 1 => item.count = Some(n - 1),
-        _ => {
-            missing.remove(at);
-        }
-    }
-}
-
 /// Whether a reply with these items is degraded: some item is not a note.
 pub fn degrades(missing: &[Missing]) -> bool {
     missing.iter().any(|item| !item.is_note())

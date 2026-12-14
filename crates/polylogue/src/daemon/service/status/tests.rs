@@ -1172,3 +1172,24 @@ fn a_running_stage_shows_each_ended_part_name_once() {
     );
     assert_eq!(shown_work(vec![running], true)[0].children.len(), 233);
 }
+
+/// A summary left out while its session was changing counts once it is
+/// due, with no commit to read the snapshot again: a stuck worker shows.
+#[test]
+fn a_summary_past_due_counts_without_a_new_snapshot() {
+    use polylogue_model::missing::MissingKind::SessionDetails;
+    let due = [1_000, 3_000];
+    assert!(with_summaries_due(Vec::new(), &due, 999).is_empty());
+    assert_eq!(
+        with_summaries_due(Vec::new(), &due, 1_000),
+        [Missing::counted(SessionDetails, 1, false)]
+    );
+    assert_eq!(
+        with_summaries_due(
+            vec![Missing::counted(SessionDetails, 4, false)],
+            &due,
+            5_000
+        ),
+        [Missing::counted(SessionDetails, 6, false)]
+    );
+}

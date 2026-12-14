@@ -104,7 +104,8 @@ fn unchanged_import_returns_while_unrelated_derivation_is_held_and_wakes_it() {
     rusqlite::Connection::open(home.index_db())
         .unwrap()
         .execute(
-            "UPDATE summary_pending SET waiting_since = -1 WHERE waiting_since IS NOT NULL",
+            "UPDATE summary_pending SET observed_at = -1,
+                   waiting_since = CASE WHEN waiting_since IS NULL THEN NULL ELSE -1 END",
             [],
         )
         .unwrap();

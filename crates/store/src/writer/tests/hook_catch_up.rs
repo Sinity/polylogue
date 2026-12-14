@@ -555,12 +555,38 @@ fn a_finished_foreground_summary_releases_its_priority_for_background_hooks() {
     pause.release();
 }
 
-/// A session whose summary waits for its live growth to settle is not
-/// missing work: an agent writing continuously would otherwise keep every
-/// reply degraded. Once it is due, it counts.
-#[test]
-fn a_summary_waiting_for_live_growth_is_not_missing() {
+fn details_missing(w: &TestArchive, leaving_out: Option<&str>) -> Option<u64> {
     use polylogue_model::missing::MissingKind;
+    let reads = ReadPool::open(&w.archive).unwrap();
+    let read = reads.reader().unwrap();
+    let missing = match leaving_out {
+        Some(session) => read
+            .missing_during_catch_up_leaving_out(&[], &sid(session))
+            .unwrap(),
+        None => read.missing(&[]).unwrap(),
+    };
+    missing
+        .into_iter()
+        .find(|item| item.kind == MissingKind::SessionDetails)
+        .and_then(|item| item.count)
+}
+
+/// Make every pending mark's session last change long ago.
+fn age_marks(w: &TestArchive) {
+    Connection::open(w.archive.index_db())
+        .unwrap()
+        .execute(
+            "UPDATE summary_pending SET observed_at = -1,
+               waiting_since = CASE WHEN waiting_since IS NULL THEN NULL ELSE -1 END",
+            [],
+        )
+        .unwrap();
+}
+
+/// A background write restarts the quiet interval: the mark is not missing
+/// work until the interval has passed.
+#[test]
+fn a_summary_waiting_for_background_growth_is_not_missing() {
     let w = test_archive();
     let pause = w.writer.pause_summary_for_test();
     opening(&w, 4);
@@ -568,23 +594,42 @@ fn a_summary_waiting_for_live_growth_is_not_missing() {
     assert_eq!(summaries(&w, true), 1);
     background(&w, hooks("growing-hook", [0]));
     assert!(waiting_since(&w).is_some());
-    let missing = |w: &TestArchive| {
-        let reads = ReadPool::open(&w.archive).unwrap();
-        let read = reads.reader().unwrap();
-        let details = read
-            .missing(&[])
-            .unwrap()
-            .into_iter()
-            .find(|item| item.kind == MissingKind::SessionDetails)
-            .and_then(|item| item.count);
-        (details, read.session_details_missing(&sid("s")).unwrap())
-    };
-    assert_eq!(missing(&w), (None, false));
+    assert_eq!(details_missing(&w, None), None);
+    age_marks(&w);
+    assert_eq!(details_missing(&w, None), Some(1));
+    pause.release();
+}
 
-    Connection::open(w.archive.index_db())
+/// A live agent's transcript is captured as the reader waits: its mark is
+/// settled at once (no `waiting_since`), and the agent marks it again with
+/// every write. It counts only once the session has not changed for the
+/// quiet interval, and never in a reply to the session itself.
+#[test]
+fn a_live_capture_counts_only_once_its_session_stops_changing() {
+    let w = test_archive();
+    let pause = w.writer.pause_summary_for_test();
+    let now = polylogue_model::Timestamp::from(jiff::Timestamp::now()).unix_ms();
+    let mut message = text_message("live-0", "s", Role::Assistant, "working", None);
+    message.at = Timestamp::from_unix_ms(now);
+    let mut live = batch("messages", Route::Live, 0, vec![row(0, message)], &["s"]);
+    live.observation.as_mut().unwrap().seen_at_ms = now;
+    w.store_reading(live, Some(&SOURCE_RECORD)).unwrap();
+    pause.wait().unwrap();
+    assert_eq!(waiting_since(&w), None, "a live capture settles its mark");
+    assert_eq!(details_missing(&w, None), None);
+    let reads = ReadPool::open(&w.archive).unwrap();
+    let due = reads
+        .reader()
         .unwrap()
-        .execute("UPDATE summary_pending SET waiting_since = NULL", [])
-        .unwrap();
-    assert_eq!(missing(&w), (Some(1), true));
+        .missing_and_summaries_due(&[])
+        .unwrap()
+        .summaries_due;
+    assert_eq!(due.len(), 1);
+    assert!(due[0] > now, "{due:?}");
+    drop(reads);
+
+    age_marks(&w);
+    assert_eq!(details_missing(&w, None), Some(1));
+    assert_eq!(details_missing(&w, Some("s")), None);
     pause.release();
 }

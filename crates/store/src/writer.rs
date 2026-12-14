@@ -98,7 +98,7 @@ pub use chain::Replacement;
 pub(crate) use recompute::queue_recompute;
 pub use recompute::{Again, RecomputeProgress};
 pub use record::{WriterRecord, record};
-pub(crate) use record::{content_decoded, folded, records_summary, summaries_finished};
+pub(crate) use record::{content_decoded, folded, records_summary};
 
 use crate::archive::writer::Position;
 use crate::archive::writer::captured::stored_parse_chain;
@@ -1752,16 +1752,24 @@ impl IndexWriterThread {
                     Err(error) => self.after_failed_unit(error, &[]),
                 }
                 let claims = std::mem::take(&mut write.claims);
+                // Counted once the outer transaction holding them commits.
+                let finished = match &result {
+                    Ok(applied) if write.finishes() => {
+                        applied.accepted.iter().filter(|ok| **ok).count() as u64
+                    }
+                    _ => 0,
+                };
                 let cache_update = result
                     .as_ref()
                     .ok()
                     .and_then(|applied| applied.end_states(*write));
                 let end_states = Arc::clone(&self.summaries.end_states);
                 let publish_cache = move |lost: Option<&StoreError>| {
-                    if lost.is_none()
-                        && let Some(update) = cache_update
-                    {
-                        update(&mut end_states.locked());
+                    if lost.is_none() {
+                        record::summaries_finished(finished);
+                        if let Some(update) = cache_update {
+                            update(&mut end_states.locked());
+                        }
                     }
                     drop(claims);
                 };
