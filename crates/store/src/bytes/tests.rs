@@ -333,18 +333,34 @@ fn standalone_history_is_published_after_sync_and_only_once() {
 
 /// Each commit records how far the segment was committed; a clean stop
 /// leaves that record replaced whole, naming the segment's last committed
-/// byte, with no staged copy beside it.
+/// byte, with no staged copy beside it. A commit only overwrites the record
+/// in place; the stop's synced replace gives it a new file.
 #[test]
 fn a_clean_stop_records_the_committed_length() {
+    use std::os::unix::fs::MetadataExt as _;
     let directory = tempfile::tempdir().unwrap();
     let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
-    {
-        let writer = Writer::start(&archive).unwrap();
-        writer
-            .store_blob(archive.prepare_bytes(&b"synthetic blob\n"[..]).unwrap())
-            .unwrap();
-    }
     let paths = crate::paths::HomePaths::of(directory.path());
+    let file = || {
+        std::fs::metadata(paths.segment_committed_length())
+            .unwrap()
+            .ino()
+    };
+    let store = |blob: &[u8], before_commit: &dyn Fn()| {
+        let writer = Writer::start(&archive).unwrap();
+        before_commit();
+        writer
+            .store_blob(archive.prepare_bytes(blob).unwrap())
+            .unwrap();
+    };
+    store(b"synthetic blob\n", &|| {});
+    let started = std::cell::Cell::new(None);
+    store(b"second synthetic blob\n", &|| started.set(Some(file())));
+    assert_ne!(
+        started.get().unwrap(),
+        file(),
+        "the stop replaced the record"
+    );
     let recorded = std::fs::read(paths.segment_committed_length()).unwrap();
     let committed: i64 = crate::archive::open_read(&paths.inputs_db())
         .unwrap()

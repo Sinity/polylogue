@@ -173,6 +173,9 @@ pub(super) struct Relation {
     pub counts_near: bool,
     pub measure: Option<Measure>,
     pub order: Vec<OrderKey>,
+    /// The order when it is one no row's values can change; it applies
+    /// while the relation keeps exactly that order.
+    pub fixed_order: Option<Vec<OrderKey>>,
     pub window: Option<RowWindow>,
 }
 
@@ -195,6 +198,7 @@ impl Relation {
             counts_near: false,
             measure: None,
             order: Vec::new(),
+            fixed_order: None,
             window: None,
         }
     }

@@ -331,7 +331,10 @@ fn a_bounded_failure_query_seeks_dates_and_retains_unpaired_failures() {
             false,
         ),
         ("ok", 7_000, Some(ToolOutcome::Ok), false),
-        ("unpaired", 300, None, false),
+        ("unpaired", 5_500, None, false),
+        // No result and begun before the bound: whether it reached the
+        // bound is unknown, so a bound neither keeps nor rejects it.
+        ("stale", 300, None, false),
     ] {
         let mut call = message_in(
             session,
@@ -370,7 +373,7 @@ fn a_bounded_failure_query_seeks_dates_and_retains_unpaired_failures() {
         (
             "tool_calls where since:1970-01-01T00:00:05Z",
             "INDEX tool_call_result_time",
-            &["unpaired", "coarse", "recent", "ok"][..],
+            &["coarse", "unpaired", "recent", "ok"][..],
         ),
         (
             "tool_calls where since:1970-01-01T00:00:05Z outcome:ok",
@@ -423,7 +426,7 @@ fn a_bounded_failure_query_seeks_dates_and_retains_unpaired_failures() {
     // keeps the time condition out of the optimizer's required conjuncts.
     let oracle =
         "tool_calls where outcome:error AND (since:1970-01-01T00:00:05Z OR outcome:pending)";
-    let expected = ["unpaired", "coarse", "recent"];
+    let expected = ["coarse", "unpaired", "recent"];
     assert_eq!(ids(&fixture, oracle, "command"), expected);
     assert_eq!(ids(&fixture, query, "command"), expected);
 }
