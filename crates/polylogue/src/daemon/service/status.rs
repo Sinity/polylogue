@@ -927,6 +927,8 @@ fn pending_writes(d: &Daemon) -> crate::protocol::status::PendingWrites {
             )
         })
         .count() as u64;
+    // A test waits here for a status reply about to wait on the spool.
+    let _ = polylogue_store::fault::check("status.live_spool", "");
     let spool = d.live_spool.locked().summary();
     let (live_event_lines, spool_error) = (spool.lines, spool.error);
     crate::protocol::status::PendingWrites {
