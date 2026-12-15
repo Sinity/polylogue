@@ -1063,6 +1063,7 @@ fn brief_of(
             context,
             ranking_identity: None,
             near: None,
+            checks: None,
         },
         &[],
         ask,

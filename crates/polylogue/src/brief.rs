@@ -277,6 +277,57 @@ fn worktrees_of(root: &Path) -> Vec<PathBuf> {
     trees
 }
 
+/// Names the sibling worktree each session worked in: the deepest of
+/// `dirs` beyond the caller's own `scope` that holds its directory.
+fn label_worktrees(sessions: &mut [ScopeSession], scope: &[String], dirs: &[String]) {
+    let under = |dir: &str, root: &str| Path::new(dir).starts_with(Path::new(root));
+    let own = scope.last();
+    for s in sessions {
+        let Some(cwd) = s.session.cwd.as_deref() else {
+            continue;
+        };
+        if own.is_some_and(|root| under(cwd, root)) {
+            continue;
+        }
+        s.worktree = dirs
+            .iter()
+            .filter(|tree| !scope.contains(tree) && under(cwd, tree))
+            .max_by_key(|tree| tree.len())
+            .and_then(|tree| Path::new(tree).file_name())
+            .map(|name| name.to_string_lossy().into_owned());
+    }
+}
+
+/// A last answer that is one JSON object, or ends in a fenced JSON block
+/// holding one: its top-level scalar fields as `key: value`, in order.
+fn structured_answer(text: &str) -> Option<Vec<String>> {
+    let trimmed = text.trim();
+    let json = if trimmed.starts_with('{') {
+        trimmed
+    } else {
+        let body = trimmed.strip_suffix("```")?;
+        let start = body.rfind("```json")?;
+        body[start + "```json".len()..].trim()
+    };
+    let serde_json::Value::Object(fields) = serde_json::from_str(json).ok()? else {
+        return None;
+    };
+    let lines: Vec<String> = fields
+        .iter()
+        .filter_map(|(key, value)| {
+            let value = match value {
+                serde_json::Value::String(text) => text.clone(),
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::Bool(b) => b.to_string(),
+                serde_json::Value::Null => "null".into(),
+                _ => return None,
+            };
+            Some(format!("{key}: {value}"))
+        })
+        .collect();
+    Some(lines)
+}
+
 /// Repository names known without looking up recorded sessions.
 fn repo_names(dirs: &[String]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
@@ -336,6 +387,8 @@ pub struct BriefContext<'a, 'reader> {
     pub context: &'a std::sync::Arc<polylogue_reading::operation::Context>,
     pub ranking_identity: Option<&'a str>,
     pub near: Option<&'a NearFn<'a>>,
+    /// Devkit's run history, read for failing checks in a directory brief.
+    pub checks: Option<&'a Path>,
 }
 
 /// Prepares the context `ask` wants. `delivery_id` goes in the text, so a
@@ -1259,6 +1312,20 @@ fn session_item(
             .as_deref()
             .map_or_else(|| "untitled".into(), |t| t.to_owned()),
     );
+    if let Some(tree) = &s.worktree {
+        let _ = write!(text, "  [worktree {tree}]");
+    }
+    if !s.members.is_empty() {
+        let members: Vec<String> = s
+            .members
+            .iter()
+            .map(|(kind, n)| match kind.as_str() {
+                "main" => format!("{n} continued, forked or resumed"),
+                kind => format!("{n} {kind}{}", if *n == 1 { "" } else { "s" }),
+            })
+            .collect();
+        let _ = write!(text, "\n    with: {}", members.join(", "));
+    }
     let mut did = Vec::new();
     let mut open = Vec::new();
     if let Some(work) = summary {
@@ -1315,7 +1382,18 @@ fn session_item(
         .and_then(|w| w.last_answer.as_ref())
         .map(|answer| answer.text.as_str())
     {
-        let _ = write!(text, "\n    last answer: \"{}\"", answer);
+        match structured_answer(answer) {
+            Some(fields) if !fields.is_empty() => {
+                let _ = write!(text, "\n    last answer fields:");
+                for field in fields {
+                    let _ = write!(text, "\n      {field}");
+                }
+                let _ = write!(text, "\n      rest: `polylogue session:{id} read --last 1`");
+            }
+            _ => {
+                let _ = write!(text, "\n    last answer: \"{}\"", answer);
+            }
+        }
     }
     BriefItem {
         expansion: Some(Expansion::Session(Box::new(s.clone()))),
@@ -1463,11 +1541,25 @@ fn session_start(
             .find(|item| !item.is_note())
             .map(polylogue_model::missing::Missing::sentence)
     });
-    if let Some(reason) = gap {
-        let _ = writeln!(
-            header,
-            "The archive has not caught up yet: {reason}. `polylogue status` shows the rest."
-        );
+    match (brief.coverage, gap) {
+        (_, Some(reason)) => {
+            let _ = writeln!(
+                header,
+                "The archive has not caught up yet: {reason}. `polylogue status` shows the rest."
+            );
+        }
+        (Some(_), None) => {
+            let _ = writeln!(
+                header,
+                "The archive had caught up with its inputs when this brief was made."
+            );
+        }
+        (None, None) => {
+            let _ = writeln!(
+                header,
+                "Whether the archive is behind was not read for this brief; `polylogue status` shows it."
+            );
+        }
     }
     if let Some(p) = &previous {
         let _ = writeln!(
@@ -1533,7 +1625,8 @@ fn session_start(
                     reader.recent_ids(&dirs, 1)
                 })
                 .is_some_and(|ids| ids.is_empty()));
-    let recent = recent.unwrap_or_default();
+    let mut recent = recent.unwrap_or_default();
+    label_worktrees(&mut recent, &scope_dirs(cwd), &dirs);
     if let Some(repos) = deadline.section(reader, "repository scope", || reader.repos_under(&dirs))
     {
         let extra: Vec<_> = repos
@@ -1677,6 +1770,48 @@ fn session_start(
                     annotations::quoted(&here)
                 )),
             ),
+        );
+    }
+    // Checks that failed in a checkout here with no later pass there.
+    if let Some(history) = brief.checks
+        && let Some(failing) = deadline.section(reader, "failing checks", || {
+            checks::failing(history, &dirs).map_err(StoreError::from)
+        })
+    {
+        let failing = failing
+            .into_iter()
+            .map(|c| {
+                let place = Path::new(&c.checkout)
+                    .file_name()
+                    .map_or(c.checkout.clone(), |n| n.to_string_lossy().into_owned());
+                let mut text = format!(
+                    "- {} {} in {place}: {} failed run{} since its last pass; latest {} (run {})",
+                    c.command,
+                    c.args,
+                    c.failures,
+                    if c.failures == 1 { "" } else { "s" },
+                    day(
+                        Timestamp::from_unix_ms(c.latest_at_ms),
+                        context.clock.day.zone()
+                    ),
+                    c.latest_run,
+                );
+                if let Some(failure) = &c.failure {
+                    let _ = write!(text, ": {failure}");
+                }
+                BriefItem {
+                    expansion: None,
+                    attribution: Some("devkit run history; not re-run".into()),
+                    text,
+                    refs: Vec::new(),
+                }
+            })
+            .collect();
+        fit.section(
+            "Checks that failed here with no later pass:",
+            failing,
+            "failing checks",
+            "cargo xtask history",
         );
     }
     let notices = deadline.section(reader, "notices", || {
@@ -2867,6 +3002,7 @@ fn search_brief(
     })
 }
 
+mod checks;
 mod recall;
 
 #[cfg(test)]

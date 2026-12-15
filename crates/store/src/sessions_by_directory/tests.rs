@@ -123,6 +123,44 @@ fn sessions_under_a_directory_match_whole_path_components_newest_first() {
 }
 
 #[test]
+fn work_here_is_listed_once_under_its_logical_session() {
+    use crate::fixture::writer::link;
+    use polylogue_model::LinkKind;
+    let mut f = WriterArchive::new();
+    // The lead worked elsewhere; its subagent and continuation worked here.
+    session(&mut f, "test:lead", "/elsewhere", None, NOW - 5_000);
+    f.links = vec![link(LinkKind::Spawn, "test:lead", "test:worker")];
+    session_of_kind(
+        &mut f,
+        "test:worker",
+        SessionKind::Subagent,
+        "/work/proj",
+        None,
+        NOW - 4_000,
+    );
+    f.links = vec![link(LinkKind::Continuation, "test:lead", "test:next")];
+    session(&mut f, "test:next", "/work/proj", None, NOW - 3_000);
+    f.links = Vec::new();
+    session(&mut f, "test:alone", "/work/proj", None, NOW - 4_500);
+    f.writer.summarize().unwrap();
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let here = vec!["/work/proj".to_owned()];
+    // One entry for the lead's logical session, ordered by its latest member.
+    assert_eq!(
+        ids(reader.sessions_under(&here, None, None).unwrap()),
+        ["test:lead", "test:alone"]
+    );
+    let members = reader
+        .logical_members(&[SessionId::parse("test:lead").unwrap()])
+        .unwrap();
+    assert_eq!(
+        members["test:lead"],
+        [("main".to_owned(), 1), ("subagent".to_owned(), 1)]
+    );
+}
+
+#[test]
 fn live_sessions_and_open_beads_come_from_the_held_facts() {
     let mut f = WriterArchive::new();
     for id in ["test:waiting", "test:idle", "test:ended", "test:stale"] {
