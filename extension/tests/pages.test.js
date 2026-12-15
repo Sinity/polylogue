@@ -752,7 +752,7 @@ it.each([["Standard", "Extended"], ["Extended", "Extended"]])("chooses the effor
   try {
     window.eval(`(${attachmentInPage.toString()})`)("a", "run", "begin");
     const execute = window.eval(`(${chatActionInPage.toString()})`);
-    const result = await execute({ id: "a", provider: "chatgpt", conversation: "c1", text: "Synthetic turn", model: "Model X", effort: wanted, submit: false }, "run");
+    const result = await execute({ id: "a", provider: "chatgpt", conversation: "c1", text: "Synthetic turn", model: "Model X", effort: wanted, submit: false }, "run", PROVIDERS.chatgpt.hosts);
     expect(result).toMatchObject({ ok: true, outcome: "drafted", observed_model: "Model X", observed_effort: wanted });
     expect(pill.textContent).toBe(wanted);
   } finally { window.close(); }
@@ -764,7 +764,7 @@ it("refuses an effort the pill's model submenu does not offer", async () => {
   try {
     window.eval(`(${attachmentInPage.toString()})`)("a", "run", "begin");
     const execute = window.eval(`(${chatActionInPage.toString()})`);
-    const result = await execute({ id: "a", provider: "chatgpt", conversation: "c1", text: "x", model: "Model X", effort: "Heavy", submit: false }, "run");
+    const result = await execute({ id: "a", provider: "chatgpt", conversation: "c1", text: "x", model: "Model X", effort: "Heavy", submit: false }, "run", PROVIDERS.chatgpt.hosts);
     expect(result.ok).toBe(false);
     expect(failureOutcome(result.detail).outcome).toBe("capability_mismatch");
   } finally { window.close(); }
@@ -883,7 +883,7 @@ describe("chat actions in ChatGPT's current composer", () => {
         begin("a", "run", "finish", item);
       }
       const execute = window.eval(`(${chatActionInPage.toString()})`);
-      const result = await execute({ id: "a", provider: "chatgpt", conversation: "c1", text: "Synthetic turn", attachments: items, submit: true }, "run");
+      const result = await execute({ id: "a", provider: "chatgpt", conversation: "c1", text: "Synthetic turn", attachments: items, submit: true }, "run", PROVIDERS.chatgpt.hosts);
       expect(result).toMatchObject({ ok: true, outcome: "prepared" });
       doc.getElementById("tile2").remove();
       const commit = window.eval(`(${submitInPage.toString()})`);
