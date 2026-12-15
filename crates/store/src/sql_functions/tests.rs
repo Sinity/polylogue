@@ -183,6 +183,24 @@ fn a_fractional_percentile_takes_its_nearest_rank() {
     }
 }
 
+/// A percentile outside 0 to 100 is refused, as the shared language's
+/// nearest rank refuses it; it is never clamped to the nearest end.
+#[test]
+fn a_percentile_outside_zero_to_one_hundred_is_refused() {
+    let conn = Connection::open_in_memory().unwrap();
+    register(&conn).unwrap();
+    conn.execute_batch("CREATE TABLE v(x INTEGER); INSERT INTO v VALUES (1), (2)")
+        .unwrap();
+    for p in ["101", "-1", "100.5", "-0.5"] {
+        for function in ["pl_percentile", "pl_integer_percentile"] {
+            let result = conn.query_row(&format!("SELECT {function}(x, {p}) FROM v"), [], |r| {
+                r.get::<_, Option<f64>>(0)
+            });
+            assert!(result.is_err(), "{function}(x, {p}) answered {result:?}");
+        }
+    }
+}
+
 mod calendar;
 
 mod numeric;
