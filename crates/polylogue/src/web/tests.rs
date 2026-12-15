@@ -853,6 +853,49 @@ fn shutdown_cancels_a_started_http_read_before_joining_its_transport() {
 }
 
 #[test]
+fn a_request_the_stop_cancels_still_gets_its_reply_over_http() {
+    use std::io::{Read, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = crate::test_daemon::engine_config(dir.path().to_owned());
+    config.tool_dirs.clear();
+    config.workers = 1;
+    let mut runtime =
+        crate::test_daemon::start_runtime(&dir.path().join("archive"), config).unwrap();
+    let mut server = start_on(Arc::clone(&runtime.daemon), 0).unwrap();
+    let mut peer = std::net::TcpStream::connect(("127.0.0.1", server.origin.port)).unwrap();
+    let sql = "WITH%20RECURSIVE%20n(x)%20AS%20(SELECT%201%20UNION%20ALL%20SELECT%20x%2B1%20FROM%20n%20WHERE%20x%3C2000000000)%20SELECT%20count(*)%20FROM%20n";
+    write!(peer, "GET /api/v1/dev/sql?statement={sql} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n", server.origin.port, server.token).unwrap();
+    assert!(
+        runtime
+            .daemon
+            .reads
+            .wait_for_checkouts(1.., std::time::Duration::from_secs(5)),
+        "the HTTP read never took a reader"
+    );
+    // The read the reader serves is the admitted HTTP request's.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while runtime.daemon.requests.running() == 0 {
+        assert!(
+            std::time::Instant::now() < until,
+            "the HTTP request was never admitted"
+        );
+        std::thread::yield_now();
+    }
+    runtime.stop_accepting();
+    server.request_stop();
+    server.shutdown().unwrap();
+    runtime.shutdown().unwrap();
+    peer.set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .unwrap();
+    let mut response = Vec::new();
+    let read = peer.read_to_end(&mut response);
+    let response = String::from_utf8_lossy(&response);
+    assert!(read.is_ok(), "{read:?} after {response:?}");
+    assert!(response.starts_with("HTTP/1.1 "), "{response}");
+    assert!(response.contains("shutting_down"), "{response}");
+}
+
+#[test]
 fn session_html_and_json_read_routes_preserve_stored_titles_and_message_content() {
     use std::io::Write;
     let r = reader();

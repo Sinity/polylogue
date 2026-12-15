@@ -11,7 +11,7 @@ pub(crate) fn record(
 ) -> io::Result<bool> {
     let line: Line = serde_json::from_str(data).map_err(io::Error::other)?;
     let kind = match &line {
-        Line::State { .. } => "state",
+        Line::State { .. } | Line::Replaced { .. } => "state",
         Line::Message { .. } => "text",
         Line::ToolCall { .. } => "tool",
         Line::Marks { .. } => "marks",

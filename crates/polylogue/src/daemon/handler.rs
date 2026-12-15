@@ -254,6 +254,10 @@ fn resolve_path(
 /// cancelled, expired or revoked stream stops at its next event.
 pub(crate) trait Events {
     fn write(&self, frames: &[u8]) -> std::io::Result<()>;
+    /// Sends what the client has not yet taken, waiting for it until
+    /// `until`; a producer calls it before waiting for more. A request's
+    /// own events wait until its deadline.
+    fn flush(&self, until: Option<std::time::Instant>) -> std::io::Result<()>;
 }
 
 /// [`Call::events`]: the request's events as `std::io::Write`.
@@ -264,6 +268,8 @@ impl Write for EventWriter<'_> {
         self.0.write(bytes)?;
         Ok(bytes.len())
     }
+    /// Events wait for the client only through [`Events::flush`], which a
+    /// producer calls when it holds no reader.
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
@@ -277,6 +283,9 @@ struct Transport<'o> {
 impl Events for Transport<'_> {
     fn write(&self, frames: &[u8]) -> std::io::Result<()> {
         self.output.borrow_mut().events(frames)
+    }
+    fn flush(&self, until: Option<std::time::Instant>) -> std::io::Result<()> {
+        self.output.borrow_mut().flush(until)
     }
 }
 
@@ -374,6 +383,8 @@ pub(crate) struct AcceptedRequest<'a> {
     request: &'a RunnableRequest,
     caller: &'a Caller,
     progress: &'a RefCell<super::verbs::read::Progress>,
+    /// The request's deadline, which also bounds sending its reply.
+    send_until: &'a std::cell::Cell<Option<std::time::Instant>>,
 }
 
 /// The request with an MCP call's derived ID made its author's
@@ -402,11 +413,12 @@ pub(crate) fn answer(
     output: &mut dyn Output,
 ) -> super::verbs::read::Progress {
     let progress = RefCell::default();
+    let send_until = std::cell::Cell::new(None);
     let request = &scoped(request, caller);
     let permit = match daemon.requests.enter() {
         Ok(permit) => permit,
         Err(failure) => {
-            if let Err(error) = output.answer(failure.answer()) {
+            if let Err(error) = output.answer(failure.answer(), None) {
                 log_unsent(request, &error);
             }
             return Default::default();
@@ -424,6 +436,7 @@ pub(crate) fn answer(
                 request,
                 caller,
                 progress: &progress,
+                send_until: &send_until,
             };
             operation.respond(&accepted, &events)
         }
@@ -431,7 +444,10 @@ pub(crate) fn answer(
     };
     // A deadline or a revoked scope can replace a prepared page with a refusal.
     let carries_value = answer.value().is_some();
-    if let Err(error) = output.answer(answer) {
+    // Sending holds no reader and no foreground turn: a client that stops
+    // reading never holds back idle-priority work.
+    permit.foreground(false);
+    if let Err(error) = output.answer(answer, send_until.get()) {
         log_unsent(request, &error);
         return Default::default();
     }
@@ -543,6 +559,7 @@ fn respond<O: Operation>(
         request,
         caller,
         progress,
+        send_until,
     } = *accepted;
     let policy = match O::policy(&arguments, caller.channel()) {
         Ok(policy) => policy,
@@ -554,6 +571,7 @@ fn respond<O: Operation>(
     let started = (policy.pages && policy.bound == ReadTimeLimit::Whole && !policy.changes_archive)
         .then(std::time::Instant::now);
     let limit = limit(request.deadline, &policy, policy.latency(row), caller);
+    send_until.set(limit.deadline());
     let scope = if policy.changes_archive || !policy.pin_scope {
         None
     } else {
@@ -712,6 +730,9 @@ impl Events for ScopedEvents<'_> {
             return Err(std::io::Error::other(error));
         }
         self.inner.write(frames)
+    }
+    fn flush(&self, _: Option<std::time::Instant>) -> std::io::Result<()> {
+        self.inner.flush(self.limit.deadline())
     }
 }
 

@@ -681,3 +681,22 @@ fn a_damaged_comparison_cache_is_replaced_by_a_replay() {
     assert_eq!((done.changed, done.gone), (1, 0));
     assert!(done.replayed > 0);
 }
+
+#[test]
+fn a_stop_ends_the_wait_for_a_tools_database_lock() {
+    let t = Test::new(
+        "PRAGMA journal_mode=DELETE; CREATE TABLE items(id INTEGER PRIMARY KEY,body TEXT); INSERT INTO items VALUES(1,'held');",
+    );
+    // The tool holds its database's exclusive lock for as long as the test.
+    let tool = Connection::open(&t.db).unwrap();
+    tool.execute_batch("BEGIN EXCLUSIVE; UPDATE items SET body='writing' WHERE id=1;")
+        .unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(true);
+    assert!(matches!(
+        open_read(&t.db, Some(&stop)),
+        Err(DatabaseError::Stopped)
+    ));
+    tool.execute_batch("COMMIT").unwrap();
+    let (_source, tables) = open_read(&t.db, Some(&stop)).unwrap();
+    assert_eq!(tables.len(), 1);
+}

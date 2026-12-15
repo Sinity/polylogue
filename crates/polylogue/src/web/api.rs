@@ -284,10 +284,23 @@ impl Sink for Channel {
             Err(mpsc::error::TrySendError::Closed(_)) => Err(gone()),
         }
     }
-    fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        self.0
-            .blocking_send(ReplyPiece::Bytes(bytes.to_vec()))
-            .map_err(|_| gone())
+    fn send(&mut self, bytes: &[u8], until: Option<std::time::Instant>) -> std::io::Result<()> {
+        let piece = match self.0.try_send(ReplyPiece::Bytes(bytes.to_vec())) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => return Err(gone()),
+            Err(mpsc::error::TrySendError::Full(piece)) => piece,
+        };
+        let Some(until) = until else {
+            return self.0.blocking_send(piece).map_err(|_| gone());
+        };
+        // Past the deadline the client gets only what it took at once.
+        let until = tokio::time::Instant::from_std(until);
+        match tokio::runtime::Handle::current()
+            .block_on(tokio::time::timeout_at(until, self.0.send(piece)))
+        {
+            Ok(sent) => sent.map_err(|_| gone()),
+            Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
+        }
     }
 }
 
@@ -307,13 +320,21 @@ impl Output for Reply {
         self.spill.as_mut().ok_or_else(gone)?.write(frames)
     }
 
-    fn answer(&mut self, answer: Answer<Value>) -> std::io::Result<()> {
+    fn flush(&mut self, until: Option<std::time::Instant>) -> std::io::Result<()> {
+        self.spill.as_mut().ok_or_else(gone)?.flush(until)
+    }
+
+    fn answer(
+        &mut self,
+        answer: Answer<Value>,
+        until: Option<std::time::Instant>,
+    ) -> std::io::Result<()> {
         let mut spill = self.spill.take().ok_or_else(gone)?;
         if self.streaming {
             spill.write(&answer_frame(&answer)?)?;
-            spill.finish().map(drop)
+            spill.finish(until).map(drop)
         } else {
-            let Channel(sender) = spill.finish()?;
+            let Channel(sender) = spill.finish(until)?;
             sender
                 .blocking_send(ReplyPiece::Answer(Box::new(answer)))
                 .map_err(|_| gone())

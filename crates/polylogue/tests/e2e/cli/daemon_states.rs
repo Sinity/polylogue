@@ -247,71 +247,6 @@ fn the_daemon_refuses_a_client_of_another_protocol_by_its_identity() {
     );
 }
 
-/// A daemon built before protocol identities decodes requests refusing
-/// fields it does not know, so it refuses `protocol` as a bad request; a
-/// client of this build reads that as the daemon being the older build.
-#[test]
-fn a_daemon_from_before_protocol_identities_is_named_the_older_build() {
-    use std::io::{BufRead as _, Write as _};
-    let dir = tempfile::tempdir().unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &dir.path().join("home"),
-        &dir.path().join("config"),
-    );
-    let socket = env.socket();
-    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
-    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    // As that daemon answers: the shared request is decoded once the
-    // caller details are taken off, and the first unknown field is named.
-    let earlier = std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut line = String::new();
-        std::io::BufReader::new(&stream)
-            .read_line(&mut line)
-            .unwrap();
-        let mut request: Value = serde_json::from_str(&line).unwrap();
-        let request = request.as_object_mut().unwrap();
-        request.remove("caller");
-        request.remove("parent_deadline_ms");
-        let unknown = request
-            .keys()
-            .find(|key| {
-                ![
-                    "operation",
-                    "arguments",
-                    "request_id",
-                    "deadline",
-                    "budget_tokens",
-                    "cursor",
-                    "fresh",
-                    "format",
-                ]
-                .contains(&key.as_str())
-            })
-            .unwrap()
-            .clone();
-        let answer = json!({"outcome":"error","error":{"kind":"bad_request","code":"bad_request",
-            "message": format!("unknown field `{unknown}`, expected one of `operation`, `arguments`, `request_id`, `deadline`, `budget_tokens`, `cursor`, `fresh`, `format`"),
-            "retryable":false},"notes":[],"next":[]});
-        let mut stream = stream;
-        write!(stream, "event: answer\ndata: {answer}\n\n").unwrap();
-    });
-    let out = cli(&env, &["--json", "status"]);
-    earlier.join().unwrap();
-    assert_eq!(out.status.code(), Some(6), "{out:?}");
-    let failure = cli_failure(&out);
-    assert_eq!(failure["code"], "daemon_protocol_mismatch", "{failure}");
-    assert_eq!(
-        failure["reason"],
-        json!({"name":"daemon_older_than_client","fields":{}})
-    );
-    assert_eq!(
-        failure["message"],
-        "the daemon is an older build than this client; it is replaced at the operator's next activation"
-    );
-}
-
 /// A stand-in for a daemon of another build than its clients: it passes
 /// each connection to the real daemon, dropping the protocol from the
 /// request lines it is told to, so the daemon takes them for an earlier
@@ -776,4 +711,35 @@ fn status_shows_how_the_previous_run_ended() {
     let out = cli(&env, &["status"]);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains(" · previous run clean · "), "{text}");
+}
+
+/// A harness that starts the MCP server while no daemon serves the archive
+/// (stopped, or not yet listening) still sees every tool: the server answers
+/// `initialize` and `tools/list` itself and stays open for the calls that
+/// will reach the daemon once it serves (agents.md, MCP server).
+#[test]
+fn mcp_tools_list_answers_with_daemon_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = crate::Fixture::new(
+        &dir.path().join("archive"),
+        &dir.path().join("home"),
+        &dir.path().join("config"),
+    );
+    assert!(!env.socket().exists(), "no daemon serves this archive");
+    let mut mcp = Mcp::start(&env);
+    let list = mcp.request("tools/list", json!({}));
+    let tools = list["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{list}"));
+    let names: Vec<_> = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(names.contains(&"polylogue_read"), "{list}");
+    // The server stays open: a call answers the daemon's state.
+    let status = mcp.request(
+        "tools/call",
+        json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{},"format":"json"}}),
+    );
+    assert!(status["result"].is_object(), "{status}");
 }

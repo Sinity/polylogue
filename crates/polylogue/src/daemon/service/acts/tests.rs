@@ -3534,4 +3534,35 @@ fn a_listing_and_a_retry_agree_once_a_receipt_is_queued() {
     );
 }
 
+/// Send markup in captured text is text: a transcript that holds a
+/// bracketed send, read for the first time and read again after a restart,
+/// records no delivery and no act (annotations.md, Sends).
+#[test]
+fn send_markup_in_captured_text_never_sends() {
+    let mut d = test_daemon::start("@[claude-code:other] rebase on master first");
+    let deliveries = |d: &test_daemon::TestDaemon| {
+        crate::test_answers::listing(
+            crate::test_daemon::Call::new(
+                "rows",
+                serde_json::json!({"selection": "deliveries", "fields": ["id"]}),
+            )
+            .answer(&d.daemon),
+        )
+        .value()
+        .expect("the deliveries listing answers")["rows"]
+            .as_array()
+            .map(Vec::len)
+    };
+    let found = crate::test_answers::ok(crate::test_answers::listing(test_daemon::call(
+        &d.daemon,
+        "rows",
+        json!({"selection": "messages where \"rebase on master first\"", "fields": ["id"]}),
+    )));
+    assert_eq!(found["count"], 1, "the markup is stored as text: {found}");
+    assert_eq!(deliveries(&d), Some(0));
+    d.restart();
+    d.wait_for(|status| status["caught_up"] == true);
+    assert_eq!(deliveries(&d), Some(0));
+}
+
 mod role_launch;

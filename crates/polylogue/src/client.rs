@@ -355,9 +355,6 @@ impl<'a> Exchange<'a> {
                     "the daemon did not answer before the deadline",
                 ))
             }
-            Ok(Some(answer)) if refuses_protocol_identities(&answer) => Ok(Some(Answer::error(
-                crate::protocol::refusal(&polylogue_model::Reason::DaemonOlderThanClient {}),
-            ))),
             reply => reply,
         }
     }
@@ -412,21 +409,6 @@ impl<'a> Exchange<'a> {
             answer => answer_with_deadline(answer_down(&daemon.socket, answer)),
         }
     }
-}
-
-/// Whether `answer` is a daemon built before socket protocol identities
-/// refusing the fields that name one: its request decoding rejects fields
-/// it does not know.
-///
-/// Transition: only daemons built before protocol identities answer so.
-/// Delete this once the first activation that carries protocol identities
-/// has replaced the daemon.
-fn refuses_protocol_identities(answer: &Answer<Value>) -> bool {
-    answer.failure().is_some_and(|failure| {
-        failure.code.as_deref() == Some("bad_request")
-            && (failure.message.starts_with("unknown field `protocol`")
-                || failure.message.starts_with("unknown field `revision`"))
-    })
 }
 
 /// A socket nothing listens on, answered with the reason the daemon's

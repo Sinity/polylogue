@@ -536,7 +536,19 @@ fn deployment_file(
     cwd: &Path,
 ) -> Result<(PathBuf, FileConfig), Error> {
     let path = overrides.config_path(paths, cwd);
-    let file = optional_file(&path)?
+    // A file the caller names must exist; only the conventional file is
+    // optional.
+    let text = if overrides.config_file.is_some() {
+        std::fs::read_to_string(&path)
+            .map(Some)
+            .map_err(|source| Error::File {
+                path: path.clone(),
+                source,
+            })?
+    } else {
+        optional_file(&path)?
+    };
+    let file = text
         .map(|text| {
             toml::from_str(&text)
                 .map_err(|error| Error::Invalid(format!("{}: {error}", path.display())))

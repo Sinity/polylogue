@@ -38,23 +38,28 @@ pub struct Web {
 /// The listener as `status` reports it, set while the web reader serves.
 pub type Listening = Arc<std::sync::Mutex<Option<crate::protocol::status::WebListener>>>;
 
-/// Owns the HTTP runtime. Dropping it aborts network input in progress and
-/// joins blocking application handlers before the application itself stops.
+/// Owns the HTTP runtime. Stopping it stops accepting connections and lets
+/// requests in progress send their replies until the daemon's one stop
+/// deadline; then it aborts network input still in progress and joins
+/// blocking application handlers before the application itself stops.
 pub struct Server {
     /// What a browser opens, without the token.
     pub origin: access::Origin,
     listening: Listening,
-    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    stop: tokio::sync::watch::Sender<bool>,
     thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
     directory: std::path::PathBuf,
     token: String,
 }
 
 impl Server {
+    /// Stops accepting connections without waiting for those in progress.
+    pub fn request_stop(&self) {
+        self.stop.send_replace(true);
+    }
+
     pub fn shutdown(&mut self) -> std::io::Result<()> {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
+        self.request_stop();
         let result = self.thread.take().map_or(Ok(()), |thread| {
             thread
                 .join()
@@ -107,6 +112,15 @@ pub struct Reader {
 }
 
 impl Reader {
+    /// Stops waiting for the address and stops the server accepting
+    /// connections, without waiting for requests in progress.
+    pub fn request_stop(&mut self) {
+        drop(self.stop.take());
+        if let Some(server) = self.serving.locked().as_ref() {
+            server.request_stop();
+        }
+    }
+
     pub fn shutdown(&mut self) -> std::io::Result<()> {
         drop(self.stop.take());
         if let Some(thread) = self.waiting.take() {
@@ -256,11 +270,11 @@ fn start_on(daemon: Arc<Daemon>, port: u16) -> std::io::Result<Server> {
         token: token.clone(),
         port,
     });
-    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
     let mut server = Server {
         origin: origin.clone(),
         listening: Arc::clone(&listening),
-        stop: Some(stop),
+        stop,
         thread: None,
         directory,
         token,
@@ -271,17 +285,51 @@ fn start_on(daemon: Arc<Daemon>, port: u16) -> std::io::Result<Server> {
         tls: origin.tls,
         certificate_problem: None,
     });
+    let requests = web.daemon.requests.clone();
     server.thread = Some(polylogue_model::spawn_named("polylogue-http", move || {
+        let stop_deadline = || {
+            requests
+                .stop_deadline()
+                .unwrap_or_else(|| std::time::Instant::now() + crate::daemon::service::STOP_WAIT)
+        };
+        let stop_signal = {
+            let mut stopped = stopped.clone();
+            async move {
+                let _ = stopped.wait_for(|stop| *stop).await;
+            }
+        };
         let result = runtime.block_on(async move {
+            let serve = axum::serve(
+                OwnerListener::start(
+                    listener,
+                    std::net::SocketAddr::new(bind, port),
+                    uid,
+                    stop_request,
+                    acceptor,
+                    certificates,
+                ),
+                router(web).into_make_service_with_connect_info::<connection::Peer>(),
+            )
+            .with_graceful_shutdown(stop_signal)
+            .into_future();
+            let mut stopped = stopped;
+            // After the stop, connections in progress send their replies
+            // (a request the stop cancelled answers `shutting_down`) until
+            // the deadline the socket drain and the wait for running
+            // requests share.
+            let past_deadline = async move {
+                let _ = stopped.wait_for(|stop| *stop).await;
+                tokio::time::sleep_until(tokio::time::Instant::from_std(stop_deadline())).await;
+            };
             tokio::select! {
-                result = axum::serve(OwnerListener::start(listener, std::net::SocketAddr::new(bind, port), uid, stop_request, acceptor, certificates), router(web).into_make_service_with_connect_info::<connection::Peer>()).into_future() => result,
-                _ = stopped => Ok(()),
+                result = serve => result,
+                () = past_deadline => Ok(()),
             }
         });
-        // Async network tasks are aborted; requests answering in blocking
-        // tasks have been cancelled by the daemon's stop and get the
-        // daemon's bound to end.
-        runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+        // Network tasks still running at the deadline are aborted; blocking
+        // handlers, cancelled by the daemon's stop, get what is left of it.
+        runtime
+            .shutdown_timeout(stop_deadline().saturating_duration_since(std::time::Instant::now()));
         result
     })?);
     Ok(server)
