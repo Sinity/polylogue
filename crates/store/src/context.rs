@@ -31,6 +31,13 @@ fn message_text_parts(
 }
 
 /// Only deliveries accepted here may inform live control or a brief.
+/// A recent notice: its delivery, its text and its outlets' receipts.
+pub type RecentNotice = (
+    DeliveryRow,
+    String,
+    Vec<polylogue_model::notice::EventRecord>,
+);
+
 const ACCEPTED_HERE: &str = "(SELECT * FROM authored.delivery WHERE execution = 'live')";
 
 /// `col` of the event that decides delivery `r`'s state
@@ -772,18 +779,7 @@ impl Reader<'_> {
     /// Signal notices recorded since `since` (Unix ms), newest first, with
     /// their text and what happened to each: the delivery's events and the
     /// receipts of the notice's own outlets, such as the desktop.
-    pub fn notices_since(
-        &self,
-        since: i64,
-        latest: usize,
-    ) -> Result<(
-        u64,
-        Vec<(
-            DeliveryRow,
-            String,
-            Vec<polylogue_model::notice::EventRecord>,
-        )>,
-    )> {
+    pub fn notices_since(&self, since: i64, latest: usize) -> Result<(u64, Vec<RecentNotice>)> {
         let conn = self.conn()?;
         let count = conn.scalar(
             "SELECT count(*) FROM authored.delivery WHERE sender='notice' AND at >= ?1",
@@ -799,7 +795,7 @@ impl Reader<'_> {
         let mut out = Vec::new();
         for id in ids {
             if let Some((row, text)) = self.delivery(&id)? {
-                let events = crate::notices::events(&conn, &id)?;
+                let events = crate::notices::events(conn, &id)?;
                 out.push((row, text, events));
             }
         }
