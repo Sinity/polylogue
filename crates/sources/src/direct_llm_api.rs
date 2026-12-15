@@ -36,7 +36,7 @@ use std::path::Path;
 pub const ORIGIN: &str = "direct-llm-api";
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("direct-llm-api", 4);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("direct-llm-api", 5);
 
 /// The client's capture directory: its own variable, which the client
 /// writes to and a deployment sets for both.
@@ -734,7 +734,7 @@ fn prompt(
                 Some(Json::String(text)) => messages.push((Role::User, vec![text_block(text)])),
                 Some(Json::Array(items)) => {
                     for item in items {
-                        messages.push(input_item(item)?);
+                        messages.push(input_item(item, blobs)?);
                     }
                 }
                 _ => {}
@@ -746,7 +746,7 @@ fn prompt(
                 Some(Json::String(text)) => blocks.push(text_block(text)),
                 Some(Json::Array(items)) => {
                     for item in items {
-                        blocks.extend(input_item(item)?.1);
+                        blocks.extend(input_item(item, blobs)?.1);
                     }
                 }
                 _ => {}
@@ -806,7 +806,10 @@ fn text_block(text: &str) -> Block {
 /// role of its own: an output sent back (`*_output`) is the caller's, any
 /// other (a call, reasoning) repeats the model's. A message with a role the
 /// API does not define, or with none, is an error: its reason.
-fn input_item(item: &Json) -> Result<(Role, Vec<Block>), String> {
+fn input_item(
+    item: &Json,
+    blobs: &mut Vec<crate::parse::ExtractedBlob>,
+) -> Result<(Role, Vec<Block>), String> {
     let typed = item.str("type").filter(|ty| *ty != "message");
     let role = match (item.str("role"), typed) {
         (Some("user"), _) => Role::User,
@@ -818,8 +821,8 @@ fn input_item(item: &Json) -> Result<(Role, Vec<Block>), String> {
         (None, None) => return Err("a message with no role".into()),
     };
     Ok(match typed {
-        None => (role, crate::openai_chat::blocks(item, role)),
-        Some(_) => (role, output_item(item)),
+        None => (role, crate::openai_chat::blocks(item, role, blobs)),
+        Some(_) => (role, output_item(item, blobs)),
     })
 }
 
@@ -851,7 +854,7 @@ fn fill_answer(
                 .array("output")
                 .into_iter()
                 .flatten()
-                .flat_map(output_item)
+                .flat_map(|item| output_item(item, blobs))
                 .collect();
             message.stop_reason = match body.str("status") {
                 Some("incomplete") => body
@@ -889,9 +892,9 @@ fn fill_answer(
 }
 
 /// One Responses output item as blocks.
-fn output_item(item: &Json) -> Vec<Block> {
+fn output_item(item: &Json, blobs: &mut Vec<crate::parse::ExtractedBlob>) -> Vec<Block> {
     match item.str("type") {
-        Some("message") => crate::openai_chat::blocks(item, Role::Assistant),
+        Some("message") => crate::openai_chat::blocks(item, Role::Assistant, blobs),
         Some("reasoning") => {
             let summary: Vec<&str> = item
                 .array("summary")

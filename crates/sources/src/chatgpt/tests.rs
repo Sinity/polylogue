@@ -960,3 +960,81 @@ fn a_thought_keeps_its_summary_apart_from_its_content() {
         ]
     );
 }
+
+fn result_blocks(step: &crate::parse::ParseStep) -> Vec<&Block> {
+    step.output
+        .messages
+        .iter()
+        .flat_map(|r| &r.message.blocks)
+        .filter(|b| matches!(b, Block::ToolResult { .. }))
+        .collect()
+}
+
+#[test]
+fn a_result_whose_call_is_missing_answers_no_message_that_made_no_call() {
+    // A user question, then an ordinary assistant notice: neither is a call.
+    let mut result = msg("r", "tool", 3.0, text(&["output"]));
+    result["author"]["name"] = json!("python");
+    for parent in ["n-q", "n-notice"] {
+        let c = conv(
+            "c-missing",
+            "n-r",
+            vec![
+                node("n-q", None, msg("q", "user", 1.0, text(&["question"]))),
+                node(
+                    "n-notice",
+                    Some("n-q"),
+                    msg("notice", "assistant", 2.0, text(&["working"])),
+                ),
+                node("n-r", Some(parent), result.clone()),
+            ],
+        );
+        let step = export(&[c]);
+        let [Block::ToolResult { call_id, .. }] = result_blocks(&step).as_slice() else {
+            panic!("one result")
+        };
+        assert_eq!(call_id.as_deref(), None, "result under {parent}");
+    }
+}
+
+#[test]
+fn a_tool_results_transcripts_and_unfamiliar_parts_are_kept() {
+    let mut call = msg("call", "assistant", 2.0, text(&["speak"]));
+    call["recipient"] = json!("voice");
+    let mut result = msg(
+        "r",
+        "tool",
+        3.0,
+        json!({"content_type": "multimodal_text", "parts": [
+            {"content_type": "audio_transcription", "text": "answer"},
+            {"content_type": "future_part", "value": 1}]}),
+    );
+    result["author"]["name"] = json!("voice");
+    let c = conv(
+        "c-parts",
+        "n-r",
+        vec![
+            node("n-call", None, call),
+            node("n-r", Some("n-call"), result),
+        ],
+    );
+    let step = export(&[c]);
+    let [
+        Block::ToolResult {
+            call_id,
+            output,
+            data,
+            ..
+        },
+    ] = result_blocks(&step).as_slice()
+    else {
+        panic!("one result")
+    };
+    assert_eq!(call_id.as_deref(), Some("call"));
+    assert_eq!(output.as_deref(), Some("answer"));
+    assert_eq!(
+        data.as_ref()
+            .and_then(|d| d.pointer("/parts/1/content_type")),
+        Some(&json!("future_part"))
+    );
+}

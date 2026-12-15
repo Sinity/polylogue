@@ -20,16 +20,16 @@
     "772aeaf490963ed1d9ba12440682a9730f823105dc2a36129b8433e3fe71cd64"
   ],
   "browser-capture": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,browser-capture=7,chatgpt=7,claude-ai=4,codex-cloud=1,gemini-app=2,grok=3,inline-bytes=1",
-    "761210c5e5ee7aca19c7d362513f455cb4d36ff5757ff957161b21347a570bca"
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,browser-capture=8,chatgpt=8,claude-ai=4,codex-cloud=1,gemini-app=2,grok=3,inline-bytes=1",
+    "640c717e5682a19dacfeeff7aef9495d0e77e44ecfa9ec8bef936a23c0c45d75"
   ],
   "browser-file": [
     "browser-file=1",
     "e47b000227884399248c1094d9f467bbd83c0d3c0d47cd7ba555901613892dce"
   ],
   "chatgpt": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,chatgpt=7,chatgpt-export=2",
-    "f9429769e79619a6e3f637f59960339e8963b62aa517e79038e29346bed20bb2"
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,chatgpt=8,chatgpt-export=2",
+    "5e127c548e7eadbfbc0bd5034b1484d23e8e50712dd2f1eb377eebf756116dcd"
   ],
   "chatgpt-space": [
     "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,chatgpt-space=1,inline-bytes=1",
@@ -68,7 +68,7 @@
     "216494f930aa51542df48f290173b83c01f6e19a6d99421a52acf80d98753629"
   ],
   "direct-llm-api": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,direct-llm-api=4,claude-code=5,inline-bytes=1,openai-chat=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,direct-llm-api=5,claude-code=5,inline-bytes=1,openai-chat=2",
     "7c34ffbb1a9096ff5ad2caeddff7469d7c5578c7236b3ada4b2215893d09ea0f"
   ],
   "gemini-app": [
@@ -104,7 +104,7 @@
     "5c07416ff02e245ebeb5fa63f0e5d7ed1b970c923a2d21f2c2e40e68471d6ccb"
   ],
   "openai-chat": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,openai-chat=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,openai-chat=2",
     "794871fcbd2f80313bfc34ccad3a674dd6cbcc65011c4476c1737a1d5ff4900f"
   ],
   "openrouter": [
