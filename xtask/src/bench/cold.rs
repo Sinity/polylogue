@@ -1460,6 +1460,7 @@ pub fn run(
     let gaps = capture_sample
         .map(|s| s.source_gaps(&last_status))
         .unwrap_or_default();
+    let settled = outcome == "completed";
     let outcome = match outcome {
         "completed" if incomplete_imports > 0 => "imports_incomplete",
         "completed" if !gaps.is_empty() => "sources_incomplete",
@@ -1608,6 +1609,7 @@ pub fn run(
         );
     }
     figures.time("wall_seconds", Some(converged.unwrap_or(end_seconds)));
+    figures.time("elapsed_seconds", Some(end_seconds));
     let mut conditions = run.conditions(json!({
         "poll_seconds": args.poll_seconds, "reads_per_minute": args.reads_per_minute,
         "index_root": args.index_root,
@@ -1634,6 +1636,7 @@ pub fn run(
             "input_basis": if from_sample { "sample files" } else { "stored originals" },
             "imports": imports,
             "chains_parsed_again": reparsed_chains,
+            "settled": settled,
             "imports_returned_seconds": imports_done,
             "incomplete_imports": incomplete_imports,
             "source_gaps": gaps,

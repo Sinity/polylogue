@@ -283,49 +283,95 @@ fn saved_rows<'a>(
         saved.matches = Some(matches.rows.clone());
         saved.output_metadata.matches = matches.schema.clone();
     }
-    let Some(paths) = &retained.current_fields else {
+    if retained.current_fields.is_none() {
         return Ok(Cow::Owned(saved));
-    };
+    }
     let references =
         references.ok_or_else(|| Failure::internal("native cells need accepted references"))?;
     if references.is_empty() {
         saved.identities = Some(Vec::new());
         return Ok(Cow::Owned(saved));
     }
-    let unit = polylogue_query::ast::Unit::from_name(&saved.unit)
-        .ok_or_else(|| Failure::internal("unknown accepted unit"))?;
-    if !saved.rows.is_empty() && references.len() != saved.rows.len() {
-        return Err(Failure::internal(
-            "accepted values and references have different lengths",
-        ));
-    }
-    let opts = hydration_options(retained, context)?;
-    let columns: Vec<polylogue_query::Column> =
-        Deserialize::deserialize(&saved.columns).map_err(Failure::internal)?;
     let mut identities = Vec::with_capacity(references.len());
     let mut rows = Vec::with_capacity(references.len());
-    reader.visit_current_rows(
-        unit,
-        paths,
-        &columns,
-        &opts,
-        references,
-        |ordinal, mut row, key| {
-            if let Some(Value::Object(evidence)) = saved.rows.get_mut(ordinal) {
-                row.as_object_mut()
-                    .expect("native projection produces an object")
-                    .append(evidence);
-            }
-            identities.push(key);
-            rows.push(row);
-            Ok::<_, Failure>(std::ops::ControlFlow::Continue(()))
-        },
-    )?;
+    visit_retained(reader, retained, context, references, |_, row, key| {
+        identities.push(key);
+        rows.push(row);
+        Ok(())
+    })?;
     saved.rows = rows;
     saved.identities = Some(identities);
     saved.query = text.to_owned();
     saved.read_position = json!(read_position(reader)?);
     Ok(Cow::Owned(saved))
+}
+
+/// Visit the current native cells of accepted occurrences in accepted order,
+/// each joined with the evidence captured beside it. Save, fixed reads and
+/// the picker read occurrences here by their addresses; none of them
+/// compiles the question again, so a repeated address stays a separate
+/// occurrence and a changed definition cannot change what was accepted.
+#[allow(clippy::too_many_arguments)]
+fn visit_occurrences(
+    reader: &Reader<'_>,
+    unit: polylogue_query::ast::Unit,
+    paths: &[String],
+    columns: &[polylogue_query::Column],
+    options: &Options,
+    references: &[polylogue_model::Reference],
+    evidence: &[Value],
+    mut visit: impl FnMut(usize, Value, Vec<Value>) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    if !evidence.is_empty() && evidence.len() != references.len() {
+        return Err(Failure::internal(
+            "accepted cells and references have different lengths",
+        ));
+    }
+    reader.visit_current_rows(
+        unit,
+        paths,
+        columns,
+        options,
+        references,
+        |ordinal, mut row, key| {
+            if let (Some(Value::Object(evidence)), Value::Object(cells)) =
+                (evidence.get(ordinal), &mut row)
+            {
+                cells.extend(evidence.clone());
+            }
+            visit(ordinal, row, key)?;
+            Ok::<_, Failure>(std::ops::ControlFlow::Continue(()))
+        },
+    )
+}
+
+/// [`visit_occurrences`] of a retained selection read by key, under the
+/// options it was accepted with.
+fn visit_retained(
+    reader: &Reader<'_>,
+    retained: &polylogue_model::user::LineSelection,
+    context: &polylogue_reading::operation::Context,
+    references: &[polylogue_model::Reference],
+    visit: impl FnMut(usize, Value, Vec<Value>) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    let (Some(relation), Some(paths)) = (&retained.relation, &retained.current_fields) else {
+        return Err(Failure::internal("accepted rows have no native projection"));
+    };
+    let unit = polylogue_query::ast::Unit::from_name(&relation.unit)
+        .ok_or_else(|| Failure::internal("unknown accepted unit"))?;
+    let columns: Vec<polylogue_query::Column> =
+        Deserialize::deserialize(&relation.columns).map_err(Failure::internal)?;
+    let options = hydration_options(retained, context)?;
+    visit_occurrences(
+        reader,
+        unit,
+        paths,
+        &columns,
+        &options,
+        references,
+        &relation.rows,
+        visit,
+    )
 }
 
 fn capture_matches(
@@ -445,12 +491,6 @@ pub(super) fn picked_rows(
         .relation
         .as_ref()
         .ok_or_else(|| Failure::internal("missing picker rows"))?;
-    let rows = &relation.rows;
-    if !rows.is_empty() && rows.len() != references.len() {
-        return Err(Failure::internal(
-            "picker cells do not cover the accepted references",
-        ));
-    }
     let mut present = |ordinal: usize, cells: &Value| {
         let fields = cells
             .as_object()
@@ -462,25 +502,17 @@ pub(super) fn picked_rows(
             fields,
         ))
     };
-    if let Some(paths) = &retained.current_fields {
-        let unit = polylogue_query::ast::Unit::from_name(&relation.unit)
-            .ok_or_else(|| Failure::internal("unknown accepted unit"))?;
-        let columns: Vec<polylogue_query::Column> =
-            Deserialize::deserialize(&relation.columns).map_err(Failure::internal)?;
-        let opts = hydration_options(retained, context)?;
-        reader.visit_current_rows(
-            unit,
-            paths,
-            &columns,
-            &opts,
-            references,
-            |ordinal, row, _| {
-                present(ordinal, &row)?;
-                Ok::<_, Failure>(std::ops::ControlFlow::Continue(()))
-            },
-        )?;
+    if retained.current_fields.is_some() {
+        visit_retained(reader, retained, context, references, |ordinal, row, _| {
+            present(ordinal, &row)
+        })?;
     } else {
-        for (ordinal, row) in rows.iter().enumerate() {
+        if relation.rows.len() != references.len() {
+            return Err(Failure::internal(
+                "picker cells do not cover the accepted references",
+            ));
+        }
+        for (ordinal, row) in relation.rows.iter().enumerate() {
             reader.check()?;
             present(ordinal, row)?;
         }
@@ -1410,15 +1442,17 @@ fn answer(
             .as_deref()
             .ok_or_else(|| Failure::bad_request("the selected unit has no native projection"))?;
         let mut rows = Vec::with_capacity(selected.len());
-        reader.visit_current_rows(
+        visit_occurrences(
+            reader,
             program.unit,
             paths,
             &program.columns,
             options,
             selected,
+            &[],
             |_, row, _| {
                 rows.push(row);
-                Ok::<_, Failure>(std::ops::ControlFlow::Continue(()))
+                Ok(())
             },
         )?;
         let previous = (start > 0)

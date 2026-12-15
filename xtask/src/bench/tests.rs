@@ -1860,11 +1860,12 @@ fn the_tail_counts_against_its_band_and_a_session_over_its_share_is_reported() {
 
 #[test]
 fn the_writer_s_record_becomes_named_figures() {
-    let log = "<6>polylogue: stopping: started\n<6>polylogue: writer: 810 transactions, 391467 messages (363204 composed on the writer), 6103288 rows, 15265239 statements (39.0 per message), 633232716 VM steps (1618 per message), 1758893 pages written (4.49 per message); parse rows 62.959 s, compose 152.364 s, commit 193.243 s; 7085 folds read 618502 session rows; 449 checkpoints copied 1804410 pages in 371.702 s\n";
+    let log = "<6>polylogue: stopping: started\n<6>polylogue: writer: 810 transactions, 391467 messages (28263 new, 363204 reconsidered), 6103288 rows, 15265239 statements (39.0 per message), 633232716 VM steps (1618 per message), 1758893 pages written (4.49 per message); parse rows 62.959 s, compose 152.364 s, commit 193.243 s; 7085 folds read 618502 session rows; 449 checkpoints copied 1804410 pages in 371.702 s\n";
     let record = daemon::writer_record(log);
     assert_eq!(record["transactions"], 810.0);
     assert_eq!(record["messages"], 391_467.0);
-    assert_eq!(record["composed_on_the_writer"], 363_204.0);
+    assert_eq!(record["new_messages"], 28_263.0);
+    assert_eq!(record["reconsidered_messages"], 363_204.0);
     assert_eq!(record["statements"], 15_265_239.0);
     assert_eq!(record["vm_steps"], 633_232_716.0);
     assert_eq!(record["pages_written"], 1_758_893.0);
@@ -1878,9 +1879,15 @@ fn the_writer_s_record_becomes_named_figures() {
     assert!(!record.contains_key("per_message"));
     assert!(daemon::writer_record("no record").is_empty());
     let newer = daemon::writer_record(
-        "<6>polylogue: writer: 3953 transactions, 5 batches, 7 groups of parsed rows, 383377 messages (353099 composed on the writer), 4729592 rows, 11312770 statements (29.5 per message, 4.7 writing parse rows), 597124120 VM steps (1558 per message, 745 writing parse rows), 1997627 pages written (5.21 per message), 12 sessions composed whole; parse rows 56.396 s; content groups decoded on the writer 897256 (2.34 per message), on the summary thread 898200; 6134 folds read 3463746 session rows; pages by transaction: 998 in 5 batches, 45 in 4 others\n",
+        "<6>polylogue: writer: 3953 transactions, 5 batches (1 lost to a unit's failure), 7 groups of parsed rows (2 refused), 383377 messages (30278 new, 353099 reconsidered), 4729592 rows, 11312770 statements (29.5 per message, 4.7 writing parse rows), 597124120 VM steps (1558 per message, 745 writing parse rows), 1997627 pages written (5.21 per message), 12 sessions composed whole; parse rows 56.396 s; content groups decoded on the writer 897256 (2.34 per message), on the summary thread 898200; 6134 folds read 3463746 session rows; pages by transaction: 998 in 5 batches, 45 in 4 others\n",
     );
     assert_eq!(newer["batches"], 5.0);
+    assert_eq!(newer["batches_lost"], 1.0);
+    assert_eq!(newer["groups_refused"], 2.0);
+    assert_eq!(
+        newer["new_messages"] + newer["reconsidered_messages"],
+        newer["messages"]
+    );
     assert_eq!(newer["sessions_composed_whole"], 12.0);
     assert_eq!(newer["rows"], 4_729_592.0);
     assert_eq!(newer["statements"], 11_312_770.0);
@@ -1990,6 +1997,20 @@ fn a_reparse_marks_the_chains_of_the_named_formats_or_every_chain() {
     assert_eq!(versions(), "1: 1: 2:v 3:");
     assert_eq!(cold::mark_parsed_by_another_parser(&index, &[]).unwrap(), 4);
     assert_eq!(versions(), "1: 1: 2: 3:");
+}
+
+#[test]
+fn the_writer_s_record_separates_new_from_reconsidered_messages() {
+    // The shutdown record of a full reindex run, as the writer prints it.
+    let record = daemon::writer_record(
+        "<6>polylogue: writer: 789 transactions, 283 batches (0 lost to a unit's failure), 7829 groups of parsed rows (0 refused), 5158030 messages (4207644 new, 950386 reconsidered), 78207020 rows, 139781798 statements (27.1 per message, 4.8 writing parse rows), 19989211367 VM steps (3875 per message, 789 writing parse rows), 20065544 pages written (3.89 per message), 2 sessions composed whole; parse rows 345.413 s, compose 871.680 s, commit 114.310 s; content groups decoded on the writer 5470369 (1.06 per message), for summaries 80241; message headers 1342729 decoded, 5101847 reused; 1223537 full message values read, 3936426 prepared projections reused, peak charge 203062221 bytes; 18845 folds read 5706813 session rows; 107 borrowed folds read 3466 rows; 289 checkpoints copied 40671983 pages in 401.229 s, 156 stopped short by a reader, 8 truncations refused by a reader, largest log 1338249216 bytes, work held 1.319 s for the log; pages by transaction: 19660982 in 283 batches, 2617 in 7 of summaries alone, 1159 in 84 of search settles alone, 183716 in 132 following the archive, 217070 in 283 others; batches ended by: 0 a reader, 10 a request, 0 a sender, 0 nothing coming, 0 no catch-up in them, 271 their size or age, 2 no group arriving\n",
+    );
+    assert_eq!(record["new_messages"], 4_207_644.0);
+    assert_eq!(record["reconsidered_messages"], 950_386.0);
+    assert_eq!(record["messages"], 5_158_030.0);
+    assert_eq!(record["batches"], 283.0);
+    assert_eq!(record["batches_lost"], 0.0);
+    assert_eq!(record["groups_refused"], 0.0);
 }
 
 #[test]

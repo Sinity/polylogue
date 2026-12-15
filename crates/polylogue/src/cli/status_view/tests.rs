@@ -283,7 +283,6 @@ fn caught_up_and_idle() {
     status.files = Some(files(&[
         ("claude-code", FileState::Read, 100_000),
         ("codex", FileState::Read, 12_592),
-        ("codex", FileState::Repeated, 3),
         ("codex", FileState::Growing, 1),
         ("tool-context", FileState::Side, 34_100),
         ("pi", FileState::NoReader, 600),
@@ -316,10 +315,9 @@ polylogue  ✓ up to date · checked 13:58, nothing new
 ARCHIVE    18,204 sessions · 1.92M messages · 412,330 tool calls · 3,110 documents
            search ready
 
-FILES      147,394 stored (41.2 GiB)
+FILES      147,391 stored (41.2 GiB)
            112,592 of 112,592 files parsed
            1 partly read, waiting for a trailing record
-           3 covered by a newer copy
            34,100 side files, kept beside their sessions (30,402 linked to one):
              claude-code 31,240: tool outputs 18,410 · file history 9,102 · todos and tasks 2,215
                · shell snapshots 1,020 · debug logs 493

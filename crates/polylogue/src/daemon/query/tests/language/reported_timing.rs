@@ -1,5 +1,5 @@
 //! Tool timing the source reports reaches the public registry through the real loop.
-use super::{QueryRequest, clock, run};
+use super::{QueryRequest, fixture_context, run};
 use polylogue_testkit::ClaudeHome;
 
 #[test]
@@ -21,7 +21,7 @@ fn reported_duration_and_result_time_keep_meaning() {
         &pool.reader().unwrap(),
         QueryRequest {
             page_size: Some(10),
-            clock: clock(0, "UTC", 240),
+            context: fixture_context(0, "UTC", 240),
             fields: &fields,
             ..super::ask("tool_calls where reported_duration >= 1s")
         },

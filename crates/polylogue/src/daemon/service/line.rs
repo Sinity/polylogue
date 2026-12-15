@@ -956,17 +956,18 @@ fn resolve(given: LineSubject, rows: &Rows, call: &Call<'_>) -> Result<Selection
             retained: None,
         });
     }
-    // A reusable definition of an explicit list is a disjunction. Its
-    // occurrences come from the list itself, never the disjunction's rows.
-    let text = match &given {
-        LineSubject::Query(text) => text.clone(),
-        LineSubject::Reference(reference) => reference.selection_text(),
-        LineSubject::References(references) => references
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(" OR "),
-        LineSubject::None => unreachable!(),
+    // An explicit list supplies its occurrences; its unit supplies only
+    // the projection, exactly as a listing of the same list reads it.
+    let text = match (&given, fixed) {
+        (LineSubject::Query(text), _) => text.clone(),
+        (LineSubject::References(_), Some(references)) => fixed_projection(references)?,
+        (LineSubject::Reference(reference), Some(references))
+            if polylogue_query::catalog::reference_unit(reference).is_some() =>
+        {
+            fixed_projection(references)?
+        }
+        (LineSubject::Reference(reference), _) => reference.selection_text(),
+        (LineSubject::References(_) | LineSubject::None, _) => unreachable!(),
     };
     use crate::daemon::query::{QueryRequest, SelectionUse, accept_selection, with_ranking};
     let reader = call.reader()?;
@@ -1423,25 +1424,31 @@ fn rows_page<'daemon>(
     )
 }
 
+/// The projection of an explicit list: the one unit its references share.
+/// Membership and order come from the list, never from running a query.
+fn fixed_projection(references: &[Reference]) -> Result<String, Failure> {
+    let unit = references
+        .first()
+        .and_then(polylogue_query::catalog::reference_unit)
+        .ok_or_else(|| Failure::bad_request("a fixed list needs references to native rows"))?;
+    if references
+        .iter()
+        .any(|reference| polylogue_query::catalog::reference_unit(reference) != Some(unit))
+    {
+        return Err(Failure::bad_request(
+            "a fixed list needs references of the same unit",
+        ));
+    }
+    Ok(unit.name().to_owned())
+}
+
 /// The selection alone: its rows, a page at a time.
 fn listing(rows: Rows, given: LineSubject, call: &Call<'_>) -> Result<Answer<LineAnswer>, Failure> {
     // An explicit population already supplies membership and order. The
     // unit only declares its projection, never a union to run as a query.
     let (query, fixed) = match &given {
         LineSubject::References(references) => {
-            let unit = references
-                .first()
-                .and_then(polylogue_query::catalog::reference_unit)
-                .ok_or_else(|| Failure::bad_request("listing needs references to native rows"))?;
-            if references
-                .iter()
-                .any(|reference| polylogue_query::catalog::reference_unit(reference) != Some(unit))
-            {
-                return Err(Failure::bad_request(
-                    "a listing needs references of the same unit",
-                ));
-            }
-            (unit.name().to_owned(), Some(references.as_slice()))
+            (fixed_projection(references)?, Some(references.as_slice()))
         }
         LineSubject::Query(text) => (text.clone(), None),
         LineSubject::Reference(reference) => (reference.selection_text(), None),

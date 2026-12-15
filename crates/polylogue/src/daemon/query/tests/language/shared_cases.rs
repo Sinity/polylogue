@@ -1,6 +1,6 @@
 //! Shared independent cases through the product compiler, fixture store and
 //! keyset pages.
-use super::{QueryRequest, clock, run};
+use super::{QueryRequest, clock, fixture_context, run};
 use polylogue_model::{Precision, SessionId, TimeAccuracy, TimeQuality, Timestamp, Usage};
 use polylogue_store::fixture::writer::{WriterArchive, message_in, result_block};
 use polylogue_store::query::{Options, Shape};
@@ -626,19 +626,12 @@ impl compiler_cases::Executor<Plan> for Execution {
             }
         };
         let loaded = &self.loaded[index];
-        // A cursor here is the order values of the page's last row.
-        let after = request
-            .cursor
-            .as_ref()
-            .map(|cursor| serde_json::from_str(cursor.as_str()))
-            .transpose()
-            .map_err(error)?;
         let answer = run(
             &loaded.reads.reader().map_err(error)?,
             QueryRequest {
                 page_size: Some(request.page_size.get() as u64),
-                after,
-                clock: clock(0, "UTC", 240),
+                cursor: request.cursor.as_ref().map(SealedCursor::as_str),
+                context: fixture_context(0, "UTC", 240),
                 fields: &plan.display,
                 ..super::ask(&plan.text)
             },
@@ -714,9 +707,7 @@ impl compiler_cases::Executor<Plan> for Execution {
                     .as_u64()
                     .ok_or_else(|| error("query omitted total"))? as usize,
             },
-            next: answer["next"]
-                .as_array()
-                .map(|after| SealedCursor::from_wire(Value::from(after.clone()).to_string())),
+            next: answer["next"].as_str().map(SealedCursor::from_wire),
         })
     }
 }
