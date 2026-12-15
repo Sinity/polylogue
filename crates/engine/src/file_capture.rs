@@ -306,7 +306,7 @@ impl FileCapture {
                 };
                 file.seek(SeekFrom::Start(from))?;
                 let prepared = time(TimedStage::Store, || {
-                    archive.prepare_bytes((&mut file).take(end - from))
+                    archive.prepare_expected((&mut file).take(end - from), end - from)
                 })?;
                 if self.frozen.is_none() {
                     read::check_source(&file, &self.path, self.facts)?;
