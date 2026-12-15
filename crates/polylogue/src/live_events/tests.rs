@@ -944,3 +944,67 @@ fn the_workstations_codex_app_server_answers() {
     let loaded = connection.call("thread/loaded/list", json!({})).unwrap();
     assert!(loaded["data"].is_array(), "{loaded}");
 }
+
+/// A commit that also touches a filename that is not UTF-8 still names the
+/// session's edited file, and a range Git cannot read yet is applied once
+/// it can be, rather than skipped.
+#[test]
+fn raw_byte_paths_and_failed_reads_keep_the_commit_range() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_in(&repo, &["init", "--initial-branch=main"]);
+    git_in(&repo, &["commit", "--allow-empty", "-m", "root"]);
+    let a = repo.join("a.rs");
+    let edited = polylogue_store::LiveEditedFiles {
+        session: "claude-code:edits".into(),
+        cwd: repo.display().to_string(),
+        files: vec![a.display().to_string()],
+    };
+    let mut watcher = CommitWatcher::default();
+    assert!(
+        watcher
+            .read(std::slice::from_ref(&edited), now())
+            .is_empty()
+    );
+
+    std::fs::write(&a, "a").unwrap();
+    std::fs::write(repo.join(std::ffi::OsStr::from_bytes(b"raw-\xff.rs")), "r").unwrap();
+    git_in(&repo, &["add", "-A"]);
+    git_in(&repo, &["commit", "-m", "a and a raw-byte name"]);
+    let lines = watcher.read(std::slice::from_ref(&edited), now());
+    assert_eq!(lines.len(), 1);
+    assert_eq!(
+        lines[0]["payload"]["files"],
+        json!([a.display().to_string()])
+    );
+
+    // The new commit's object is briefly unreadable: HEAD still names it,
+    // but listing the range fails.
+    std::fs::write(&a, "b").unwrap();
+    git_in(&repo, &["commit", "-am", "b"]);
+    let head = String::from_utf8(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let head = head.trim();
+    let object = repo.join(".git/objects").join(&head[..2]).join(&head[2..]);
+    let aside = dir.path().join("object");
+    std::fs::rename(&object, &aside).unwrap();
+    assert!(
+        watcher
+            .read(std::slice::from_ref(&edited), now())
+            .is_empty()
+    );
+    std::fs::rename(&aside, &object).unwrap();
+    let lines = watcher.read(std::slice::from_ref(&edited), now());
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["payload"]["commit"], head);
+}
