@@ -109,6 +109,9 @@ async fn command(f: &Fixture, operation: &str, id: &str, arguments: Value) -> Va
             crate::protocol::line::StepAnswer::WroteEach(reply) => {
                 serde_json::to_value(reply).unwrap()
             }
+            crate::protocol::line::StepAnswer::Revised(reply) => {
+                serde_json::to_value(reply).unwrap()
+            }
             crate::protocol::line::StepAnswer::Saved(reply) => serde_json::to_value(reply).unwrap(),
             other => panic!("expected an authored step: {other:?}"),
         },
@@ -235,6 +238,7 @@ fn agent_write(f: &Fixture, request: crate::test_daemon::Call) -> Value {
     match crate::test_answers::step(answer) {
         crate::protocol::line::StepAnswer::Wrote(reply) => serde_json::to_value(reply).unwrap(),
         crate::protocol::line::StepAnswer::WroteEach(reply) => serde_json::to_value(reply).unwrap(),
+        crate::protocol::line::StepAnswer::Revised(reply) => serde_json::to_value(reply).unwrap(),
         other => panic!("expected an authored step: {other:?}"),
     }
 }
@@ -249,6 +253,7 @@ fn operator_write(f: &Fixture, request: crate::test_daemon::Call) -> Value {
     match crate::test_answers::step(answer) {
         crate::protocol::line::StepAnswer::Wrote(reply) => serde_json::to_value(reply).unwrap(),
         crate::protocol::line::StepAnswer::WroteEach(reply) => serde_json::to_value(reply).unwrap(),
+        crate::protocol::line::StepAnswer::Revised(reply) => serde_json::to_value(reply).unwrap(),
         other => panic!("expected an authored step: {other:?}"),
     }
 }

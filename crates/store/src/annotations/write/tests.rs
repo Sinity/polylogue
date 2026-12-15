@@ -1269,3 +1269,54 @@ fn repeated_revisions_bind_the_last_text_and_leave_one_current_head() {
         Some(BlobHash(*blake3::hash(b"title 48").as_bytes()))
     );
 }
+
+#[test]
+fn a_stale_row_is_refused_alone_and_the_other_rows_commit() {
+    let conn = db();
+    let note = |text: &str| {
+        statement(
+            AnnotationKind::Note,
+            None,
+            json!(text),
+            Some("session:codex:subject"),
+        )
+    };
+    write_one(&conn, "a", note("first"), 1);
+    write_one(&conn, "b", note("second"), 2);
+    let base = |root: &str| RevisionReference::exact(root.into(), root.into());
+    let edit = |id: &str, bases: &[RevisionReference], seq| {
+        revise(
+            &conn,
+            &request(id),
+            bases,
+            &AnnotationPatch {
+                value: Change::Set(json!("edited")),
+                ..AnnotationPatch::default()
+            },
+            seq,
+            &|_| Ok(None),
+            SettingMode::Standalone,
+        )
+    };
+    edit("a-moved", &[base("a")], 3).unwrap();
+    // a@a is no longer current; b@b is.
+    let outcome = edit("both", &[base("a"), base("b")], 4).unwrap();
+    assert!(!outcome.repeat);
+    assert!(get(&conn, "both.1").unwrap().is_none());
+    let revised = get(&conn, "both.2").unwrap().unwrap().fact;
+    assert_eq!(revised.root, "b");
+    assert_eq!(revised.value, Some(json!("edited")));
+    // When every row is stale the request is refused, naming the current revision.
+    let refused = edit("none", &[base("a")], 5);
+    assert!(
+        matches!(refused, Err(StoreError::Stale { current, .. }) if current == vec!["annotation:a@a-moved"]),
+    );
+    assert_eq!(
+        StoreError::Stale {
+            reference: String::new(),
+            current: vec![]
+        }
+        .code(),
+        polylogue_model::Code::Conflict
+    );
+}

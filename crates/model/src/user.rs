@@ -513,6 +513,28 @@ impl AssertQueryOutcome {
     }
 }
 
+/// An `edit` over several rows: one revision per family. A row whose base
+/// was no longer current is refused alone, naming the current revisions;
+/// the other rows commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReviseOutcome {
+    pub id: String,
+    pub repeat: bool,
+    /// Revisions the request created.
+    pub written: usize,
+    /// Selected rows that were not revised because their base was stale.
+    pub refused: Vec<StaleBase>,
+}
+
+/// A selected revision that is no longer current, and what is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StaleBase {
+    pub reference: String,
+    pub current: Vec<String>,
+}
+
 /// One user write with the request that carries it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
