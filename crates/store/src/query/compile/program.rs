@@ -664,6 +664,8 @@ impl<'a> Compiler<'a> {
         relation.ranked = ranking.is_some();
         relation.order_uses_rank = relation.ranked && parts.explicit_order.is_none();
         relation.counts_near = similarity.is_some();
+        relation.near_last =
+            matches!(ranking, Some(Ranking::Similar(_))) && parts.explicit_order.is_none();
         // A message's recorded time, session order and identity never
         // change, so neither does its default order.
         if unit == Unit::Messages && ranking.is_none() && parts.explicit_order.is_none() {
@@ -894,15 +896,27 @@ impl<'a> Compiler<'a> {
         let (pk, _) = row_columns(scope.unit, &scope.a, self.opts.clock.now.as_millisecond());
         let rows = format!("f{}", self.ctes.len() + 1);
         let from = self.from(scope, Some(&Ranking::Similar(similarity.clone())));
+        // Each list ties as a ranked answer does: the more recent row,
+        // then natural identity, so the archive's insertion order never
+        // decides a rank. The physical key only joins.
+        let spec = units::spec(scope.unit);
+        let mut ties = vec!["o_time IS NULL".to_owned(), "o_time DESC".to_owned()];
+        let mut tie_columns = vec![format!("{} AS o_time", scope.a.expand(spec.time))];
+        for (index, term) in spec.identity.iter().enumerate() {
+            tie_columns.push(format!("{} AS o_id{index}", scope.a.expand(term)));
+            ties.push(format!("o_id{index} DESC"));
+        }
+        let ties = ties.join(", ");
         self.ctes.push(format!(
-            "{rows} AS MATERIALIZED (SELECT {pk} AS k, {text} AS t, {near} AS n FROM {from} WHERE {})",
+            "{rows} AS MATERIALIZED (SELECT {pk} AS k, {text} AS t, {near} AS n, {} FROM {from} WHERE {})",
+            tie_columns.join(", "),
             and_all(where_sql)
         ));
         let fused = format!("f{}", self.ctes.len() + 1);
         self.ctes.push(format!(
             "{fused} AS MATERIALIZED (SELECT k, CASE WHEN count(n) OVER () = 0 THEN t ELSE \
-             -(1.0 / ({FUSION_K} + row_number() OVER (ORDER BY t IS NULL, t, k))) \
-             - CASE WHEN n IS NULL THEN 0.0 ELSE 1.0 / ({FUSION_K} + row_number() OVER (ORDER BY n IS NULL, n, k)) END END AS r \
+             -(1.0 / ({FUSION_K} + row_number() OVER (ORDER BY t IS NULL, t, {ties}))) \
+             - CASE WHEN n IS NULL THEN 0.0 ELSE 1.0 / ({FUSION_K} + row_number() OVER (ORDER BY n IS NULL, n, {ties})) END END AS r \
              FROM {rows})"
         ));
         // The fused rows are the rows the conditions keep: the join

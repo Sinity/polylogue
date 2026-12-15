@@ -734,7 +734,8 @@ fn keys(unit: Unit, v: &Value) -> Vec<String> {
                 r["message"].as_str().unwrap_or_default(),
                 r["tool"].as_str().unwrap_or_default(),
                 r["command"].as_str(),
-                r["outcome"].as_str().unwrap_or_default(),
+                // A reply has no value for an unknown outcome.
+                r["outcome"].as_str().unwrap_or("unknown"),
                 r["exit_code"].as_i64(),
                 r["at"]
                     .as_str()

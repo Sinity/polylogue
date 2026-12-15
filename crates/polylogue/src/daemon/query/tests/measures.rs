@@ -809,3 +809,39 @@ fn measured_windows_include_hidden_roots_and_expand_descendants_once() {
     assert_eq!(replies["data"]["responses"].as_array().unwrap().len(), 5);
     assert!(run_q(&archive, ask("sessions | first 1 | measure quota")).is_err());
 }
+
+#[test]
+fn latest_keeps_the_measurement_window() {
+    // The newest session has a response before the window and one inside.
+    const S: &str = "claude-code:latest-window";
+    let archive = written(vec![(
+        session_with(S, SessionKind::Main, None, None, at(1, 9)),
+        vec![
+            priced(
+                msg(S, "claude-code:early", Role::Assistant, "early", at(1, 9)),
+                HAIKU,
+                100 * 250,
+            ),
+            priced(
+                msg(S, "claude-code:late", Role::Assistant, "late", at(1, 11)),
+                HAIKU,
+                10 * 250,
+            ),
+        ],
+    )]);
+    let window = "since:2026-10-01T10:00:00Z until:2026-10-01T23:00:00Z";
+    let plain = q(
+        &archive,
+        &format!("sessions where {window} | measure usage"),
+    );
+    let latest = q(
+        &archive,
+        &format!("sessions where latest {window} | measure usage"),
+    );
+    assert_eq!(plain["data"]["known_response_messages"], 1, "{plain}");
+    assert_eq!(
+        latest["data"]["known_response_messages"], plain["data"]["known_response_messages"],
+        "{latest}"
+    );
+    assert_eq!(latest["data"]["api_cost"], plain["data"]["api_cost"]);
+}

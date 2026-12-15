@@ -2058,6 +2058,24 @@ fn saved_occurrences_keep_repetitions_while_the_named_question_is_a_union() {
     let result = reports[0]["outcome"]["reply"]["reply"]["saved_rows"]["result"]
         .as_str()
         .unwrap();
+    // A cut and a sort of the kept rows keep each occurrence once.
+    for (text, expected) in [
+        (format!("{result} | limit 1"), vec!["claude-code:s2"]),
+        (
+            format!("{result} | limit 3"),
+            vec!["claude-code:s2", "claude-code:s1", "claude-code:s2"],
+        ),
+        (
+            format!("{result} | sort by id"),
+            vec!["claude-code:s1", "claude-code:s2", "claude-code:s2"],
+        ),
+        (
+            format!("{result} | sort by id | limit 2"),
+            vec!["claude-code:s1", "claude-code:s2"],
+        ),
+    ] {
+        assert_eq!(ids(&listing_value(&d, &text)), expected, "{text}");
+    }
     let refused = refusal(line(
         &d,
         "duplicates-need-all",

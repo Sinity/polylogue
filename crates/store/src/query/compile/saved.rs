@@ -154,6 +154,7 @@ impl Compiler<'_> {
         );
         let mut relation = Relation::new(RowSql::Derived(sql), unit, shape, row_kind);
         relation.columns = projected;
+        relation.occurrence = Some("_pk".into());
         relation.order = vec![OrderKey {
             not_null: true,
             ..OrderKey::ascending("_pk")

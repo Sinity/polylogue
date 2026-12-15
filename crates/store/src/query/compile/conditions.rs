@@ -228,6 +228,21 @@ impl<'a> Compiler<'a> {
                     .map(|(_, x)| (*x).clone())
                     .collect(),
             );
+            // The newest session is chosen among the others' rows, but its
+            // top-level time bounds still bound what a measure reads.
+            if cx.answer().is_some() {
+                for x in &conjuncts {
+                    if let Filter::Field(FieldTest {
+                        field,
+                        test: Test::Time(TimeTest::Within(at)),
+                        ..
+                    }) = x
+                    {
+                        let at = self.resolved(at);
+                        self.measure_bound(field.declaration().name, &at);
+                    }
+                }
+            }
             let inner = RowContext {
                 unit: Unit::Sessions,
                 a: self.fresh(),

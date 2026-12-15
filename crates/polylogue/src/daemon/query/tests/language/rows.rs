@@ -492,3 +492,146 @@ fn a_sorted_word_search_pages_every_match_in_the_sort_order() {
         assert_eq!(times, expected, "{text}");
     }
 }
+
+#[test]
+fn a_time_sort_picks_the_same_row_before_or_after_a_projection() {
+    // Two messages at one instant, in session order a then b.
+    const S: &str = "claude-code:same-instant";
+    let w = written(vec![(
+        session(S),
+        vec![
+            msg(S, "claude-code:a", Role::User, "first", at(1, 13)),
+            msg(S, "claude-code:b", Role::User, "second", at(1, 13)),
+        ],
+    )]);
+    for descending in [false, true] {
+        let direction = if descending { " desc" } else { "" };
+        let native = q(
+            &w,
+            &format!("messages | sort by at{direction} | first 1 | fields id"),
+        );
+        let projected = q(
+            &w,
+            &format!("messages | fields id, at | sort by at{direction} | first 1"),
+        );
+        assert_eq!(
+            native["rows"][0]["id"], projected["rows"][0]["id"],
+            "{direction}"
+        );
+        assert_eq!(
+            native["rows"][0]["id"],
+            if descending {
+                "claude-code:b"
+            } else {
+                "claude-code:a"
+            }
+        );
+    }
+}
+
+/// Similarities for `similar:` from a vector for each text `angle` gives
+/// one: the text's similarity to the query is the angle's cosine.
+fn vectors_by_text(
+    w: &WriterArchive,
+    texts: &[String],
+    angle: impl Fn(&str) -> Option<f32>,
+) -> std::sync::Arc<polylogue_store::vectors::Similarity> {
+    let pool = w.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let vectors: Vec<_> = texts
+        .iter()
+        .filter_map(|text| {
+            let angle = angle(text)?;
+            Some(polylogue_store::vectors::Vector {
+                text_hash: blake3::hash(text.as_bytes()).as_bytes().to_vec(),
+                chunk: 0,
+                values: vec![angle.cos(), angle.sin()],
+            })
+        })
+        .collect();
+    let key = "local/test/2/document/unit";
+    reader
+        .vectors_writer()
+        .unwrap()
+        .put(
+            key,
+            &vectors,
+            &polylogue_model::WallClock::new(jiff::Timestamp::now),
+        )
+        .unwrap();
+    let loaded = std::sync::Arc::new(reader.vectors().unwrap().load(key).unwrap());
+    std::sync::Arc::new(loaded.similarity(&[1.0, 0.0]).unwrap())
+}
+
+fn ranked(
+    w: &WriterArchive,
+    text: &str,
+    near: std::sync::Arc<polylogue_store::vectors::Similarity>,
+) -> Value {
+    let near = move |_: &str| Ok(std::sync::Arc::clone(&near));
+    let mut request = ask(text);
+    request.page_size = Some(100);
+    request.embeddings = true;
+    request.near = Some(&near);
+    run_q(w, request).unwrap_or_else(|f| panic!("{text}: {} {}", f.code(), f.message))
+}
+
+#[test]
+fn hybrid_ties_rank_by_recency_whatever_the_insertion_order() {
+    // Two messages with one text, so equal word and similarity scores.
+    const TEXT: &str = "orchid garden";
+    let older = ("claude-code:tie-older", at(1, 12));
+    let newer = ("claude-code:tie-newer", at(2, 12));
+    let written_in = |order: [(&str, Option<i64>); 2]| {
+        written(
+            order
+                .into_iter()
+                .map(|(id, at)| {
+                    (
+                        session(id),
+                        vec![msg(id, &format!("{id}-m"), Role::User, TEXT, at)],
+                    )
+                })
+                .collect(),
+        )
+    };
+    for w in [written_in([older, newer]), written_in([newer, older])] {
+        let near = vectors_by_text(&w, &[TEXT.to_owned()], |_| Some(0.0));
+        let v = ranked(
+            &w,
+            "messages where orchid similar:\"garden\" | limit 1",
+            near,
+        );
+        assert_eq!(v["rows"][0]["session"], newer.0, "{v}");
+    }
+}
+
+#[test]
+fn a_hybrid_count_counts_a_selected_row_without_a_vector() {
+    // 63 word matches: more repetitions rank better. The best has no
+    // vector; the rest rank alike by similarity, so the last of them
+    // fuses below the vectorless best and a cut of 62 keeps it.
+    const S: &str = "claude-code:hybrid-count";
+    let texts: Vec<String> = (1..=63)
+        .map(|i| format!("{}n{i}", "orchid ".repeat(i)))
+        .collect();
+    let w = written(vec![(
+        session(S),
+        texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| msg(S, &format!("claude-code:h{i}"), Role::User, text, at(1, 12)))
+            .collect(),
+    )]);
+    let near = vectors_by_text(&w, &texts, |text| {
+        let i = text.matches("orchid").count();
+        (i < 63).then(|| (63 - i) as f32 * 0.01)
+    });
+    let v = ranked(
+        &w,
+        "messages where orchid similar:\"garden\" | limit 62",
+        near,
+    );
+    assert_eq!(v["rows"].as_array().unwrap().len(), 62);
+    assert_eq!(v["unknown"]["similar"], 1, "{}", v["unknown"]);
+}

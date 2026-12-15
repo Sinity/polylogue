@@ -76,7 +76,8 @@ macro_rules! polylogue_unit_declarations {
                     ("id", Text, T("{m}.id")),
                     ("session", Text, T("{s}.id")),
                     ("role", Text, T("{m}.role")),
-                    ("written_by", Text, T("{m}.written_by")),
+                    // A stored `unknown` author is no value, as `written_by:unknown` reads it.
+                    ("written_by", Text, T("NULLIF({m}.written_by, 'unknown')")),
                     ("at", Time, T("{m}.at")),
                     ("model", Text, T("{m}.model")),
                 ],
@@ -157,7 +158,7 @@ macro_rules! polylogue_unit_declarations {
                     ("action", Text, T("{t}.action")),
                     ("command", Text, T("{t}.command")),
                     ("path", Text, T("{t}.path")),
-                    ("outcome", Text, T("{t}.outcome")),
+                    ("outcome", Text, T(CALL_OUTCOME_VALUE)),
                     ("exit_code", Number, T("{t}.exit_code")),
                     ("at", Time, T("{t}.at")),
                 ],
