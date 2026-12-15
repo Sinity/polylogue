@@ -108,7 +108,7 @@ fn span_and_parties_match_a_hand_computed_session() {
         (
             // A change to the stored span moves the fold's version with it
             // (versions restarted at 1 with the stored layout).
-            2,
+            3,
             serde_json::json!({
                 "first_at":0,"last_at":4500000,"time_source":"messages","wall_ms":4500000,"clustered_ms":3720000,"tool_sum_ms":3434000,"tool_union_ms":1704000,"tool_overlap_ms":1730000,
                 "tool_untimed":0,"tool_no_result":0,"tool_same_timestamp":0,"tool_reversed":0,"timed_messages":18,"untimed_messages":0,"unordered_gaps":0,"first_failure_at":2262000,"prompts_to_failure":1,"prompted":true,"ends_with":"model_text","ends_with_message":"m17","last_stop_reason":"end_turn"
@@ -728,7 +728,7 @@ fn a_stored_prefix_changes_shape_only_with_a_new_rule_version() {
             serde_json::to_value(&prefix).unwrap()
         ),
         (
-            2,
+            3,
             json!({
                 "end":[[[49,111,114,100,101,114],"m"],3],"first":4,"last":5,"timed":6,"untimed":7,
                 "unordered_gaps":8,"previous":[9,"model"],"tools":10,"intervals":11,"tool_untimed":12,
@@ -820,4 +820,51 @@ fn command_times_keep_a_compound_call_whole_and_an_unfinished_call_apart() {
         .unwrap();
     assert_eq!(span.tool_sum_ms, Some(12_000));
     assert_eq!(span.tool_no_result, 1);
+}
+
+#[test]
+fn a_background_call_ends_at_its_recorded_outcome() {
+    use crate::fixture::writer::sid;
+    use polylogue_model::{BackgroundUpdate, Output, Session, SessionKind, ToolOutcome};
+    let mut w = WriterArchive::new();
+    // The launch reply comes at once; the work finishes later.
+    let mut launch = bash("s", 1, 1_000, "cargo test", true, "started in background");
+    launch[1].at = Timestamp::from_unix_ms(1_500);
+    w.write("s", launch);
+    for (n, at) in [(1, 2_000), (2, 3_000), (3, 4_000)] {
+        w.write("s", vec![answer(n, at)]);
+    }
+    let (stored, computed) = stored_and_computed(&index(&w), "s");
+    assert_eq!(stored, computed);
+    assert_eq!(stored[0]["tool_sum_ms"], 500);
+    w.write_output(
+        "input-s",
+        "claude-code",
+        "/p/s",
+        Output {
+            sessions: vec![Session::new(sid("s"), SessionKind::Main)],
+            background: vec![BackgroundUpdate {
+                result_at: Timestamp::from_unix_ms(3_500),
+                result_at_evidence: Default::default(),
+                reported_duration_ms: None,
+                session: sid("s"),
+                task_id: "task".into(),
+                call_id: Some("t1".into()),
+                outcome: ToolOutcome::Ok,
+                output_file: None,
+            }],
+            ..Output::default()
+        },
+        1,
+    );
+    w.writer.summarize().unwrap();
+    // The stored fold equals a whole recomputation: no message the call's
+    // interval crosses was kept settled at the launch reply's end.
+    let (stored, computed) = stored_and_computed(&index(&w), "s");
+    assert_eq!(stored, computed);
+    assert_eq!(stored[0]["tool_sum_ms"], 2_500);
+    w.write("s", vec![answer(4, 5_000)]);
+    let (stored, computed) = stored_and_computed(&index(&w), "s");
+    assert_eq!(stored, computed);
+    assert_eq!(stored[0]["tool_sum_ms"], 2_500);
 }

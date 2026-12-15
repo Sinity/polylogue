@@ -255,7 +255,7 @@ fn read_rows(conn: &Connection, pk: i64) -> Result<(Vec<Message>, Vec<Tool>)> {
         .map(|(i, m)| (m.id.as_str(), i))
         .collect();
     let mut statement=conn.prepare_cached(&format!("SELECT t.tool,
-        coalesce(t.at,m.at),CASE WHEN {shown_result} THEN rm.at END,t.result_message_id IS NOT NULL,t.outcome='error',m.id,
+        coalesce(t.at,m.at),CASE WHEN {shown_result} THEN coalesce(t.result_at,rm.at) END,t.result_message_id IS NOT NULL,t.outcome='error',m.id,
         t.action,t.command,t.command_norm
         FROM message m CROSS JOIN block b ON b.message_pk=m.pk CROSS JOIN tool_call t ON t.call_block_pk=b.pk
         LEFT JOIN message rm ON rm.id=t.result_message_id LEFT JOIN block rb ON rb.message_pk=rm.pk AND rb.position=t.result_position

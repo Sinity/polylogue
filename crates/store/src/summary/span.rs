@@ -68,6 +68,10 @@ enum UnsettledRow {
 #[derive(Default, Serialize, Deserialize)]
 struct CallPlacement {
     furthest_result: Option<OrderKey>,
+    /// The latest end time of these calls: a background call can end after
+    /// later messages, so no message before that time is settled.
+    #[serde(default)]
+    latest_end: Option<i64>,
     /// An unpaired call in or after the latest model message of these rows.
     waiting: bool,
 }
@@ -75,6 +79,9 @@ struct CallPlacement {
 impl CallPlacement {
     fn add(&mut self, call: &CallRow) {
         self.waiting |= !call.paired;
+        if let Some(end) = call.result.as_ref().and_then(|r| r.own_at) {
+            self.latest_end = self.latest_end.max(Some(end));
+        }
         if let Some(result) = &call.result
             && self
                 .furthest_result
@@ -222,6 +229,7 @@ impl SpanCalculation {
         let mut found = None;
         let mut latest = self.prefix.last();
         let mut furthest = None;
+        let mut ends = None;
         for (i, (row, later)) in self
             .pending
             .iter()
@@ -234,6 +242,7 @@ impl SpanCalculation {
                 break;
             }
             furthest = furthest.max(placement.furthest_result.as_ref());
+            ends = ends.max(placement.latest_end);
             if let UnsettledRow::Clocked { key, message, .. } = row
                 && let Some(at) = message.at
             {
@@ -241,6 +250,7 @@ impl SpanCalculation {
                 if latest == Some(at)
                     && later.is_none_or(|start| start >= at)
                     && furthest.is_none_or(|result| result <= key)
+                    && ends.is_none_or(|end| end <= at)
                 {
                     found = Some(i);
                 }
@@ -279,7 +289,7 @@ impl SpanCalculation {
 impl OrderedSummary for SessionSpan {
     type State = State;
     const NAME: &'static str = "session_span";
-    const VERSION: i64 = 2;
+    const VERSION: i64 = 3;
 
     fn step(
         state: &mut State,

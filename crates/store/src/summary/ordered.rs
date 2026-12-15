@@ -269,8 +269,9 @@ pub(crate) struct CallRow {
 pub(crate) struct ResultRow {
     pub order: Vec<u8>,
     pub id: String,
-    /// The result message's time, when that message is in its session's own
-    /// population.
+    /// When the call ended, when its result message is in its session's own
+    /// population: a background call's recorded outcome time (`result_at`),
+    /// else the result message's time.
     pub own_at: Option<i64>,
 }
 
@@ -959,7 +960,7 @@ impl Rows {
                     "SELECT t.pk, t.call_block_pk, t.tool, t.action, t.command, t.command_norm,
                             t.run_by_script, coalesce(t.at, ?2), t.outcome,
                             rm.session_order, rm.id,
-                            CASE WHEN {} THEN rm.at END,
+                            CASE WHEN {} THEN coalesce(t.result_at, rm.at) END,
                             t.result_message_id IS NOT NULL
                      FROM block b CROSS JOIN tool_call t ON t.call_block_pk = b.pk
                      LEFT JOIN message rm ON rm.id = t.result_message_id
