@@ -32,6 +32,7 @@ pub use pages::StoredPage;
 mod read;
 pub(crate) mod seen;
 pub(crate) mod settings;
+pub(crate) mod standing_at;
 mod write;
 pub(crate) use write::{WriteContext, revise_preparing, write_parts_preparing, write_preparing};
 
@@ -61,9 +62,10 @@ row! {
         reference: String,
         seen_hash: Option<Vec<u8>>,
         quote: Option<String>,
+        reading_version: Option<String>,
     }
     statements {
-        const OF_ANNOTATION = "SELECT role,ref AS reference,seen_hash,quote
+        const OF_ANNOTATION = "SELECT role,ref AS reference,seen_hash,quote,reading_version
             FROM authored.annotation_link WHERE annotation=?1 ORDER BY role,ref";
     }
 }
@@ -158,6 +160,7 @@ fn links(conn: &Connection, id: &str) -> Result<Vec<AnnotationLink>> {
                 .quote
                 .map(|quote| serde_json::from_str::<Quote>(&quote))
                 .transpose()?,
+            reading_version: row.reading_version,
         });
         Ok(ControlFlow::Continue(()))
     })?;
@@ -531,13 +534,14 @@ fn insert(
     ])?;
     for link in &annotation.links {
         conn.execute(
-            "INSERT INTO authored.annotation_link(annotation,role,ref,seen_hash,quote) VALUES(?1,?2,?3,?4,?5)",
+            "INSERT INTO authored.annotation_link(annotation,role,ref,seen_hash,quote,reading_version) VALUES(?1,?2,?3,?4,?5,?6)",
             params![
                 annotation.id,
                 link.role.as_str(),
                 link.reference.to_string(),
                 link.seen_hash.map(|hash| hash.0.to_vec()),
                 link.quote.as_ref().map(serde_json::to_string).transpose()?,
+                link.reading_version,
             ],
         )?;
     }

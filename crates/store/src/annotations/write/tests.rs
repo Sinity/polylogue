@@ -23,6 +23,7 @@ pub(crate) fn write(
             counter,
             hash,
             quote: &|_| Ok(None),
+            reading: &|_| Ok(None),
             facts: &mut Vec::new(),
             reused_page: None,
             mode,
@@ -49,6 +50,7 @@ pub(crate) fn revise(
             counter,
             hash,
             quote: &|_| Ok(None),
+            reading: &|_| Ok(None),
             facts: &mut Vec::new(),
             reused_page: None,
             mode,
@@ -469,6 +471,7 @@ fn withdrawal_of_conflicted_or_already_withdrawn_root_needs_no_text_winner() {
             reference: reference("annotation:first@first"),
             seen_hash: Some(BlobHash([4; 32])),
             quote: None,
+            reading_version: None,
         });
         apply(&conn, &[fork], 2).unwrap();
     }
@@ -616,6 +619,7 @@ fn accepting_withdrawal_refuses_a_cycle_closed_by_an_imported_forward_link() {
             reference: reference("annotation:local"),
             seen_hash: None,
             quote: None,
+            reading_version: None,
         }],
         &request("imported"),
     );
@@ -1124,6 +1128,7 @@ fn a_slot_is_stored_only_on_a_page_root() {
                 reference: reference(target),
                 seen_hash: None,
                 quote: None,
+                reading_version: None,
             })
             .collect(),
     };

@@ -152,6 +152,7 @@ fn alternate_application_keeps_forks_and_restores_base() {
                     reference: Reference::parse(reference).unwrap(),
                     seen_hash: None,
                     quote: None,
+                    reading_version: None,
                 })
                 .collect(),
         };
@@ -499,6 +500,7 @@ fn withdrawal(conn: &Connection, id: &str, target: &str) {
                 reference: Reference::parse(target).unwrap(),
                 seen_hash: None,
                 quote: None,
+                reading_version: None,
             }],
         }],
         2,
@@ -649,6 +651,7 @@ fn family_seeks_and_an_unrelated_note_ignore_the_size_of_the_alternate_graph() {
                     reference: polylogue_model::Reference::parse("session:codex:other").unwrap(),
                     seen_hash: None,
                     quote: None,
+                    reading_version: None,
                 }],
             }],
             3,
@@ -781,6 +784,7 @@ fn a_withdrawal_finds_its_target_among_revisions_of_the_named_kind() {
                 reference: Reference::parse("session:codex:subject").unwrap(),
                 seen_hash: None,
                 quote: None,
+                reading_version: None,
             }],
         }],
         1,

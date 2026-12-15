@@ -145,6 +145,10 @@ CREATE INDEX revision_standing_root ON revision_standing(kind,root,state,id);
 INSERT INTO revision_standing(kind,id,root,state)
   SELECT 'annotation',id,root,state FROM annotation_current;
 DROP TABLE annotation_current;",
+        // A citation records the parser version of the cited message's text
+        // when written (`reading_version`), so a reader can tell a re-parse
+        // from a changed source. Earlier links have none: unknown.
+        "ALTER TABLE annotation_link ADD COLUMN reading_version TEXT;",
     ],
     conversions: &[
         Conversion {

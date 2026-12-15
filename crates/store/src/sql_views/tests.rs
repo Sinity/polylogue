@@ -284,6 +284,7 @@ fn the_annotation_view_keeps_each_reference_whole_and_in_order() {
                         reference: Reference::parse(target).unwrap(),
                         seen_hash: None,
                         quote: None,
+                        reading_version: None,
                     })
                     .collect(),
             },

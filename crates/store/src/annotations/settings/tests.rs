@@ -42,6 +42,7 @@ fn setting(
                 reference: reference(base),
                 seen_hash: None,
                 quote: None,
+                reading_version: None,
             })
             .collect(),
     }
@@ -66,6 +67,7 @@ fn withdraw(id: &str, target: &str, at: Option<i64>) -> AnnotationFact {
             reference: reference(target),
             seen_hash: None,
             quote: None,
+            reading_version: None,
         }],
     }
 }
@@ -170,6 +172,7 @@ fn history_reports_conflict_interval_as_unknown() {
         reference: reference("annotation:desktop@desktop"),
         seen_hash: None,
         quote: None,
+        reading_version: None,
     });
     let facts = [
         setting("laptop", "laptop", "browser.actions", true, Some(1), None),

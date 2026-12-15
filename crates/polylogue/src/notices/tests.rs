@@ -130,6 +130,7 @@ fn signal_definition_uses_typed_fact_and_deployment_validation() {
             reference: polylogue_model::Reference::parse("session:claude-code:s1").unwrap(),
             seen_hash: None,
             quote: None,
+            reading_version: None,
         });
     candidate.fact.validate().unwrap();
     assert_eq!(

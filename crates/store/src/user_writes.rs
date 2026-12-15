@@ -467,26 +467,24 @@ pub(crate) fn apply_resolving(
     }
     let at = r.at.unix_ms();
     let mode = polylogue_model::settings::SettingMode::Standalone;
-    let hash = |reference: &polylogue_model::Reference| match reference {
-        polylogue_model::Reference::Session(_)
-        | polylogue_model::Reference::Message(_)
-        | polylogue_model::Reference::Block { .. }
-        | polylogue_model::Reference::Document(_)
-        | polylogue_model::Reference::MessageRange { .. }
-        | polylogue_model::Reference::Span { .. }
-        | polylogue_model::Reference::Annotation(_)
-        | polylogue_model::Reference::Alternate { .. } => Ok(
+    let hash = |reference: &polylogue_model::Reference| {
+        if !reference.holds_text() {
+            return Ok(None);
+        }
+        Ok(
             match crate::reference::link_hash(original, tx, reference)? {
                 crate::reference::LinkHash::Text(hash) => Some(hash),
                 crate::reference::LinkHash::Missing | crate::reference::LinkHash::NotApplicable => {
                     None
                 }
             },
-        ),
-        _ => Ok(None),
+        )
     };
     let quote = |reference: &polylogue_model::Reference| {
         crate::reference::link_quote(original, tx, reference)
+    };
+    let reading = |reference: &polylogue_model::Reference| {
+        crate::reference::reading_version(original, reference)
     };
     let reused_page = preparation.reused_page;
     let mut effect = AuthoredEffect::default();
@@ -505,6 +503,7 @@ pub(crate) fn apply_resolving(
         counter: seq,
         hash: &hash,
         quote: &quote,
+        reading: &reading,
         mode,
         facts: &mut effect.annotations,
         reused_page,

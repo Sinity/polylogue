@@ -354,6 +354,9 @@ pub enum SlotContent {
         annotation_kind: String,
         author: Author,
         text: String,
+        /// Each place the text cites, with how its source stands now.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        citations: Vec<Citation>,
     },
     /// Captured text quoted exactly from its source.
     Excerpt {
@@ -383,6 +386,30 @@ pub enum SlotContent {
     },
     /// Stored claims about the slot's body conflict.
     Unsupported { reason: String },
+}
+
+/// One cited place and how it stands at this read, computed from the text
+/// read now against the hash and parser version stored with the citation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Citation {
+    pub reference: String,
+    pub state: crate::annotation::TargetState,
+    /// The words cited, as they read when the citation was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    /// The text the reference names now, when it differs from what was cited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now: Option<String>,
+    /// The parser version the cited text was read under when cited, and the
+    /// one it is read under now when that differs: the source was re-parsed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cited_under: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_under: Option<String>,
+    /// Why a missing source could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// A live preview uses the reader's scope. A saved result refers to already

@@ -508,6 +508,7 @@ fn substring_units_read_prefixes_and_phrases_by_words() {
                         reference: polylogue_model::Reference::parse("session:test:a").unwrap(),
                         seen_hash: None,
                         quote: None,
+                        reading_version: None,
                     }],
                 },
                 None,

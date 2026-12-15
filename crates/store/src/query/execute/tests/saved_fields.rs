@@ -899,6 +899,7 @@ fn alternate_true_admits_alternate_text() {
             reference: Reference::parse("alternate:translated@translated-last").unwrap(),
             seen_hash: None,
             quote: None,
+            reading_version: None,
         }],
         &operator_request(
             "translated-harness".into(),
