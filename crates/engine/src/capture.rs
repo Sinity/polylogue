@@ -1361,7 +1361,11 @@ impl Capture {
         }
         let observation = self.config.observation(path, Some(now));
         let grown = matches!(change, Change::Appended { .. });
-        if unchanged && let Some(chain) = self.shorter_prefix(path, now, times)? {
+        // Growth that still ends before the stored head (a truncated file
+        // written again) can hold only bytes the archive has.
+        if (unchanged || grown)
+            && let Some(chain) = self.shorter_prefix(path, now, times)?
+        {
             return self
                 .observe(path, now, Change::Shorter { chain }, now.size)
                 .map(decided);
