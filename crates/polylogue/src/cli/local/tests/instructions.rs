@@ -393,3 +393,45 @@ fn settings_and_instruction_targets_cannot_overwrite_each_other_or_their_backups
         assert!(!settings.exists());
     }
 }
+
+/// `install HARNESS --dry-run` prints the settings file the install would
+/// leave, as text or with `--json` as a report, and writes nothing.
+#[test]
+fn dry_run_honours_json() {
+    for harness in ["claude-code", "codex", "gemini-cli"] {
+        let (_dir, startup) = setup(false);
+        let (settings, _) = paths(&startup, harness);
+        let run = |json: bool, extra: &[&str]| {
+            let mut words = vec!["polylogue", "install", harness, "--dry-run"];
+            words.extend(extra);
+            let (_, parsed) = crate::cli::parse(&words).unwrap();
+            let mut output = Vec::new();
+            let code = super::super::install_with_output(
+                &parsed,
+                &startup,
+                json,
+                &mut output,
+                &crate::auth::Drive::default(),
+            );
+            assert_eq!(code, ExitCode::SUCCESS, "{harness} json={json}");
+            output
+        };
+        let report: serde_json::Value = serde_json::from_slice(&run(true, &[])).unwrap();
+        assert_eq!(report["dry_run"], true);
+        assert_eq!(report["removed"], false);
+        assert_eq!(report["files"][0], settings.to_str().unwrap());
+        let content = report["content"].as_str().unwrap().to_owned();
+        assert!(content.contains("polylogue"), "{content}");
+        assert!(!settings.exists());
+        // The text form is the same file, and the install writes it.
+        assert_eq!(String::from_utf8(run(false, &[])).unwrap(), content);
+        assert!(!settings.exists());
+        assert_eq!(install(&startup, harness, &[]).0, ExitCode::SUCCESS);
+        assert_eq!(fs::read_to_string(&settings).unwrap(), content);
+        // A removal preview of the file the install made: it would not exist.
+        let removal: serde_json::Value = serde_json::from_slice(&run(true, &["--remove"])).unwrap();
+        assert_eq!(removal["removed"], true);
+        assert_eq!(removal["content"], serde_json::Value::Null);
+        assert_eq!(fs::read_to_string(&settings).unwrap(), content);
+    }
+}

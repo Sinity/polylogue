@@ -31,7 +31,10 @@ use std::sync::Arc;
 pub struct Web {
     pub daemon: Arc<Daemon>,
     pub key: String,
-    pub token: String,
+    /// The access token every route but sign-in and the assets asks for.
+    /// Only a listener off loopback has one: on loopback the listener
+    /// admits only the operator's own processes, which is the same guard.
+    pub token: Option<String>,
     pub port: u16,
 }
 
@@ -49,7 +52,7 @@ pub struct Server {
     stop: tokio::sync::watch::Sender<bool>,
     thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
     directory: std::path::PathBuf,
-    token: String,
+    token: Option<String>,
 }
 
 impl Server {
@@ -78,11 +81,11 @@ impl Server {
                 );
             }
         }
-        if std::fs::read_to_string(self.directory.join("token"))
-            .ok()
-            .as_deref()
-            == Some(&self.token)
-        {
+        // Another daemon may have written the files since; leave its own.
+        let ours = std::fs::read_to_string(self.directory.join("origin"))
+            .is_ok_and(|origin| origin == self.origin.to_string())
+            && std::fs::read_to_string(self.directory.join("token")).ok() == self.token;
+        if ours {
             let _ = std::fs::remove_file(self.directory.join("token"));
             let _ = std::fs::remove_file(self.directory.join("port"));
             let _ = std::fs::remove_file(self.directory.join("origin"));
@@ -237,9 +240,18 @@ fn start_on(daemon: Arc<Daemon>, port: u16) -> std::io::Result<Server> {
         let _entered = runtime.enter();
         tokio::net::TcpListener::from_std(listener)?
     };
-    let token = match &daemon.config.http.token {
-        Some(token) => token.expose().to_owned(),
-        None => access::new_token()?,
+    // Off loopback the configuration requires a token file
+    // (`config::OFF_LOOPBACK`); on loopback the peer check guards instead.
+    let token = if bind.is_loopback() {
+        None
+    } else {
+        let token = daemon
+            .config
+            .http
+            .token
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other(crate::config::OFF_LOOPBACK))?;
+        Some(token.expose().to_owned())
     };
     let directory = daemon.config.paths.runtime_dir(&daemon.archive.root);
     let uid = access::my_uid().ok_or_else(|| std::io::Error::other("cannot read this uid"))?;
@@ -279,7 +291,7 @@ fn start_on(daemon: Arc<Daemon>, port: u16) -> std::io::Result<Server> {
         directory,
         token,
     };
-    access::write_access_files(&server.directory, &server.token, &origin)?;
+    access::write_access_files(&server.directory, server.token.as_deref(), &origin)?;
     *listening.locked() = Some(crate::protocol::status::WebListener {
         origin: origin.to_string(),
         tls: origin.tls,
@@ -476,7 +488,7 @@ pub fn router(web: Arc<Web>) -> Router {
 }
 
 /// The sign-in page and the static assets are open; everything else needs
-/// the token.
+/// the token where the listener has one.
 fn open_route(path: &str) -> bool {
     path == "/auth" || path.starts_with("/assets/")
 }
@@ -505,6 +517,9 @@ fn opens_a_page(headers: &HeaderMap) -> bool {
 }
 
 fn has_token(web: &Web, headers: &HeaderMap) -> bool {
+    let Some(token) = &web.token else {
+        return true;
+    };
     let bearer = bearer_token(headers);
     let cookie = access::cookie_token(
         headers.get(header::COOKIE).and_then(|v| v.to_str().ok()),
@@ -512,7 +527,7 @@ fn has_token(web: &Web, headers: &HeaderMap) -> bool {
     );
     bearer
         .or(cookie)
-        .is_some_and(|t| access::same_secret(t, &web.token))
+        .is_some_and(|t| access::same_secret(t, token))
 }
 
 /// Host check, credentials, POST origin check, and the headers every
@@ -580,7 +595,11 @@ async fn guarded(web: Arc<Web>, req: HttpRequest, next: Next) -> HttpResponse {
                 access::host_allowed(Some(o), listen, tls)
                     && (listen.ip().is_loopback() || access::same_authority(o, host, tls))
             });
-        let bearer_only = origin.is_none() && bearer_token(headers).is_some();
+        // A browser always sends the origin of a POST; a client that is
+        // not a browser sends none and is admitted by the peer check on
+        // loopback, or by its bearer header.
+        let bearer_only =
+            origin.is_none() && (web.token.is_none() || bearer_token(headers).is_some());
         if !ok && !bearer_only {
             return http_refusal(
                 &web,
@@ -1073,8 +1092,11 @@ async fn day(
 }
 
 /// Sign-in is answered before any credential: its frame says nothing of
-/// the daemon.
-async fn auth_page() -> HttpResponse {
+/// the daemon. A listener without a token has nothing to sign in to.
+async fn auth_page(State(web): State<Arc<Web>>) -> HttpResponse {
+    if web.token.is_none() {
+        return Redirect::to("/").into_response();
+    }
     Html(pages::auth().render(&maud::html! {})).into_response()
 }
 
@@ -1109,7 +1131,10 @@ async fn auth_exchange(
             .into_response();
     }
     let token = form.map(|Form(form)| form.token).unwrap_or_default();
-    if !access::same_secret(&token, &web.token) {
+    let Some(expected) = &web.token else {
+        return (StatusCode::NOT_FOUND, "this reader needs no sign-in").into_response();
+    };
+    if !access::same_secret(&token, expected) {
         return (
             StatusCode::UNAUTHORIZED,
             "the access token is missing or stale",
@@ -1119,7 +1144,7 @@ async fn auth_exchange(
     let cookie = format!(
         "{}={}; Path=/; HttpOnly; SameSite=Strict{}",
         access::cookie_name(&web.key),
-        web.token,
+        expected,
         secure(&web)
     );
     let mut r = StatusCode::NO_CONTENT.into_response();

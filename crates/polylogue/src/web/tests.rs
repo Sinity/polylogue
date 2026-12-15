@@ -20,7 +20,7 @@ fn reader() -> Reader {
     let web = Arc::new(Web {
         daemon: Arc::clone(&w.daemon),
         key: "abc123def456".into(),
-        token: TOKEN.into(),
+        token: Some(TOKEN.into()),
         port: PORT,
     });
     Reader { w, web }
@@ -282,7 +282,9 @@ fn clean_http_stop_removes_its_access_files() {
         .runtime_dir(&daemon.daemon.archive.root);
     let runtime = directory.parent().unwrap();
     let mut server = start_on(Arc::clone(&daemon.daemon), 0).unwrap();
-    for name in ["token", "port", "origin"] {
+    // A loopback listener has no token to hand out.
+    assert!(!directory.join("token").exists());
+    for name in ["port", "origin"] {
         assert_eq!(
             std::fs::symlink_metadata(directory.join(name))
                 .map(|metadata| metadata.is_file())
@@ -293,7 +295,7 @@ fn clean_http_stop_removes_its_access_files() {
     }
     server.shutdown().unwrap();
     assert!(runtime.is_dir());
-    for name in ["token", "port", "origin"] {
+    for name in ["port", "origin"] {
         assert_eq!(
             std::fs::symlink_metadata(directory.join(name))
                 .map(|metadata| metadata.is_file())
@@ -812,8 +814,8 @@ fn application_shutdown_joins_http_handlers_while_all_reader_slots_remain_held()
     let mut peer = std::net::TcpStream::connect(("127.0.0.1", server.origin.port)).unwrap();
     write!(
         peer,
-        "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n\r\n",
-        server.origin.port, server.token
+        "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+        server.origin.port
     )
     .unwrap();
     runtime.stop_accepting();
@@ -838,7 +840,12 @@ fn shutdown_cancels_a_started_http_read_before_joining_its_transport() {
     let mut server = start_on(Arc::clone(&runtime.daemon), 0).unwrap();
     let mut peer = std::net::TcpStream::connect(("127.0.0.1", server.origin.port)).unwrap();
     let sql = "WITH%20RECURSIVE%20n(x)%20AS%20(SELECT%201%20UNION%20ALL%20SELECT%20x%2B1%20FROM%20n%20WHERE%20x%3C2000000000)%20SELECT%20count(*)%20FROM%20n";
-    write!(peer, "GET /api/v1/dev/sql?statement={sql} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n\r\n", server.origin.port, server.token).unwrap();
+    write!(
+        peer,
+        "GET /api/v1/dev/sql?statement={sql} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+        server.origin.port
+    )
+    .unwrap();
     assert!(
         runtime
             .daemon
@@ -1155,10 +1162,34 @@ fn cost_is_served_through_the_owned_loopback_http_listener() {
     use std::io::{Read, Write};
     let r = reader();
     let mut server = start_on(Arc::clone(&r.web.daemon), 0).unwrap();
-    let mut peer = std::net::TcpStream::connect(("127.0.0.1", server.origin.port)).unwrap();
-    write!(peer, "GET /cost?q=id%3Aclaude-code%3As1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n", server.origin.port, server.token).unwrap();
-    let mut response = String::new();
-    peer.read_to_string(&mut response).unwrap();
+    let exchange = |request: &str| {
+        let mut peer = std::net::TcpStream::connect(("127.0.0.1", server.origin.port)).unwrap();
+        write!(peer, "{request}").unwrap();
+        let mut response = String::new();
+        peer.read_to_string(&mut response).unwrap();
+        response
+    };
+    // The peer check is the guard on loopback: no sign-in, no credential.
+    let port = server.origin.port;
+    let signin = exchange(&format!(
+        "GET /auth HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    ));
+    assert!(signin.starts_with("HTTP/1.1 303"), "{signin}");
+    assert!(
+        signin.to_ascii_lowercase().contains("\r\nlocation: /\r\n"),
+        "{signin}"
+    );
+    let rebound = exchange(&format!(
+        "GET /cost HTTP/1.1\r\nHost: evil.example:{port}\r\nConnection: close\r\n\r\n"
+    ));
+    assert!(rebound.starts_with("HTTP/1.1 421"), "{rebound}");
+    let foreign = exchange(&format!(
+        "POST /api/v1/set HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+    ));
+    assert!(foreign.starts_with("HTTP/1.1 403"), "{foreign}");
+    let response = exchange(&format!(
+        "GET /cost?q=id%3Aclaude-code%3As1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    ));
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     assert!(response.contains("0 known response records"), "{response}");
     assert!(response.contains("API-equivalent unknown"), "{response}");
@@ -1382,13 +1413,13 @@ fn reader_address_operation_requires_a_running_web_listener() {
         .config
         .paths
         .runtime_dir(&daemon.daemon.archive.root);
-    let token = std::fs::read_to_string(directory.join("token")).unwrap();
+    assert!(!directory.join("token").exists());
     let answer = ask();
     assert_eq!(answer["outcome"], "ok");
     assert_eq!(
         answer["value"],
         serde_json::json!({
-            "url": format!("http://127.0.0.1:{}/auth#{}", server.origin.port, token)
+            "url": format!("http://127.0.0.1:{}/", server.origin.port)
         })
     );
     server.shutdown().unwrap();

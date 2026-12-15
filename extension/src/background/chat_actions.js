@@ -8,7 +8,7 @@ import { attachmentInPage, chatActionInPage, failureOutcome, observeInPage, subm
 import { decode, encode } from "./base64.js";
 import { chatTurnDigest, submissionObservation } from "./capture.js";
 import { ProviderScheduler } from "./provider.js";
-import { askPage, loaded, providerOf } from "./tabs.js";
+import { PROVIDERS, askPage, loaded, providerOf } from "./tabs.js";
 
 const CHUNK_BYTES = 256 * 1024;
 const RENEW_MS = 60_000;
@@ -25,14 +25,18 @@ const CONFIRM_WINDOW_MS = 24 * 60 * 60 * 1000;
 const REPLY_WAIT_MS = 30 * 60 * 1000;
 const REPLY_POLL_MS = 5_000;
 
+const CHATGPT = PROVIDERS.chatgpt;
+
 /** Where an action's turn is written. */
 export function actionUrl(action) {
-  if (action.conversation) return `https://chatgpt.com/c/${encodeURIComponent(action.conversation)}`;
+  const { origin } = new URL(CHATGPT.home);
+  if (action.conversation) return `${origin}/${CHATGPT.path}/${encodeURIComponent(action.conversation)}`;
   if (action.project) {
-    const project = String(action.project).replace(/^https:\/\/chatgpt\.com\/g\//, "").replace(/^\/+|\/+$/g, "");
-    return `https://chatgpt.com/g/${project}/project`;
+    let project = String(action.project);
+    if (project.startsWith(`${origin}/g/`)) project = project.slice(`${origin}/g/`.length);
+    return `${origin}/g/${project.replace(/^\/+|\/+$/g, "")}/project`;
   }
-  return "https://chatgpt.com/";
+  return `${origin}/`;
 }
 
 export class ChatActions {
@@ -184,7 +188,7 @@ export class ChatActions {
       await this.passFiles(action, claim, target);
       await renew();
       if (lost) throw new Error("chat claim lost");
-      const { result } = await this.inPage(target, chatActionInPage, [action, runId]);
+      const { result } = await this.inPage(target, chatActionInPage, [action, runId, CHATGPT.hosts]);
       if (!result?.ok) throw new Error(result?.detail || "the page gave no answer");
       if (!action.submit && result.outcome === "drafted") {
         await report({ outcome: "drafted",

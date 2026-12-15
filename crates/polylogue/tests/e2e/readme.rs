@@ -256,22 +256,14 @@ fn check_reader(env: &crate::Fixture, origin: &str) {
     );
     writeln!(socket, "{}", super::cli::request_line(env, &call)).unwrap();
     let answer = super::cli::socket_answer(socket);
+    // On loopback the peer check is the guard: the reader opens directly.
     let url = answer.value().unwrap()["url"].as_str().unwrap();
-    let token = url
-        .strip_prefix(origin)
-        .unwrap()
-        .strip_prefix("/auth#")
-        .unwrap();
+    assert_eq!(url, format!("{origin}/"));
     let host = origin.strip_prefix("http://").unwrap();
-    let get = |authorization: &str| {
-        let mut peer = std::net::TcpStream::connect(host).unwrap();
-        write!(peer, "GET /api/v1/rows?selection=repo%3Amorrow%20since%3A2026-10-05 HTTP/1.1\r\nHost: {host}\r\n{authorization}Connection: close\r\n\r\n").unwrap();
-        let mut response = String::new();
-        peer.read_to_string(&mut response).unwrap();
-        response
-    };
-    assert!(get("").starts_with("HTTP/1.1 401 "));
-    let response = get(&format!("Authorization: Bearer {token}\r\n"));
+    let mut peer = std::net::TcpStream::connect(host).unwrap();
+    write!(peer, "GET /api/v1/rows?selection=repo%3Amorrow%20since%3A2026-10-05 HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").unwrap();
+    let mut response = String::new();
+    peer.read_to_string(&mut response).unwrap();
     let (head, body) = response.split_once("\r\n\r\n").unwrap();
     assert!(head.starts_with("HTTP/1.1 200 "));
     assert!(head.contains("content-type: application/json"));
