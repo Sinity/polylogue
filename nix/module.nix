@@ -71,12 +71,15 @@ in
         wantedBy = lib.optional cfg.autoStart "multi-user.target";
         after = [ "network.target" ];
         restartTriggers = [ cfg.package ];
+        startLimitIntervalSec = deployment.unitConfig.StartLimitIntervalSec;
         serviceConfig = deployment.serviceConfig cfg // {
           User = cfg.user;
           WorkingDirectory = builtins.toJSON (lib.replaceStrings [ "%" ] [ "%%" ] cfg.home);
           RuntimeDirectory = archive.command;
           RuntimeDirectoryMode = "0700";
-          ExecStart = "/run/current-system/sw/bin/${archive.command} daemon";
+          ExecStart = lib.concatStringsSep " " (
+            [ "/run/current-system/sw/bin/${archive.command}" ] ++ deployment.daemonArguments archive
+          );
         };
       }
     ) cfg.archives;

@@ -141,6 +141,19 @@ impl File {
         )
     }
 
+    /// Writes `bytes` without keeping the current ones: a removal that leaves
+    /// a file Polylogue created holding only what others added since.
+    pub(crate) fn replace(&self, bytes: &[u8]) -> io::Result<()> {
+        if self.current() == Some(bytes) {
+            return Ok(());
+        }
+        polylogue_engine::atomic_write::write_atomic(
+            &self.path,
+            bytes,
+            Some(self.permissions.clone()),
+        )
+    }
+
     /// The caller checks whether the current file still belongs to its install.
     pub(crate) fn restore(&self) -> io::Result<()> {
         if let Some(original) = self.backup() {

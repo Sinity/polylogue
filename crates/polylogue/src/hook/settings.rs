@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub mod mcp;
 mod parse;
 mod spans;
 
@@ -26,12 +27,16 @@ pub fn settings_path(
         Harness::ClaudeCode => Ok(config
             .root(polylogue_sources::claude_code::ROOT)
             .join("settings.json")),
-        Harness::Codex => Ok(config.root(polylogue_sources::codex::ROOT).join("hooks.json")),
-        Harness::GeminiCli => Ok(config.root(polylogue_sources::origin::Root::HOME).join(".gemini/settings.json")),
-        Harness::Hermes => Err(
-            "Hermes reads its hooks from config.yaml: add `hooks: {pre_llm_call: [{command: \"polylogue internal hook pre_llm_call --harness hermes\"}]}`"
-                .into(),
-        ),
+        Harness::Codex => Ok(config
+            .root(polylogue_sources::codex::ROOT)
+            .join("hooks.json")),
+        Harness::GeminiCli => Ok(config
+            .root(polylogue_sources::origin::Root::HOME)
+            .join(".gemini/settings.json")),
+        Harness::Hermes => Err(format!(
+            "Hermes reads its hooks and MCP servers from {}: merge what `polylogue install hermes --dry-run` prints into it",
+            hermes_config_path(config).display()
+        )),
     }
 }
 
@@ -389,4 +394,49 @@ fn installed_from(saved: &str, harness: Harness, current: &str) -> bool {
         .any(|version| {
             edit(saved, harness, version.as_ref(), true).is_ok_and(|installed| installed == current)
         })
+}
+
+/// Hermes's configuration file, where its hooks and MCP servers are declared.
+pub fn hermes_config_path(config: &polylogue_engine::Config) -> PathBuf {
+    config
+        .root(polylogue_sources::locations::HERMES_ROOT)
+        .join("config.yaml")
+}
+
+/// The settings file `text` (a missing file is `{}`) with Polylogue's hooks
+/// installed for `version`: the bytes an install would write.
+pub fn installed(
+    text: Option<&str>,
+    harness: Harness,
+    version: Option<&HarnessVersion>,
+) -> io::Result<String> {
+    let text = text.unwrap_or("{}\n");
+    validate(&parse::settings(text)?)?;
+    edit(text, harness, version, true)
+}
+
+/// The settings `text` with Polylogue's hooks taken out.
+pub fn removed(text: &str, harness: Harness) -> io::Result<String> {
+    validate(&parse::settings(text)?)?;
+    edit(text, harness, None, false)
+}
+
+/// The part of Hermes's `config.yaml` that Polylogue declares: its hook
+/// entries and its MCP server, to merge into the file's own keys.
+pub fn hermes_config(mcp: &Value) -> String {
+    let mut text = String::from("hooks:\n");
+    for event in harness_events(Harness::Hermes, None) {
+        let hook = &entry(Harness::Hermes, event)["hooks"][0];
+        text.push_str(&format!(
+            "  {event}:\n    - command: {}\n      timeout: {}\n",
+            hook["command"], hook["timeout"]
+        ));
+    }
+    text.push_str(&format!(
+        "mcp_servers:\n  {}:\n    command: {}\n    args: {}\n",
+        mcp::NAME,
+        mcp["command"],
+        mcp["args"]
+    ));
+    text
 }
