@@ -14,7 +14,7 @@ pub(crate) fn set_events_per_page(events: usize) {
     EVENTS_PER_PAGE.store(events, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn page_size() -> usize {
+pub(super) fn page_size() -> usize {
     EVENTS_PER_PAGE
         .load(std::sync::atomic::Ordering::Relaxed)
         .max(1)
@@ -107,7 +107,8 @@ const PROJECTIONS: &str = "SELECT pk,id,statement_pk,session_pk,position,
     WHERE pk IN (SELECT value FROM json_each(?1))";
 
 // Neither provenance JSON nor the source format participates in selection.
-const CANDIDATES_BY_PK: &str = "SELECT p.pk,p.event_id,p.input_pk,p.chain,i.id,p.route,p.hash,
+pub(super) const CANDIDATES_BY_PK: &str =
+    "SELECT p.pk,p.event_id,p.input_pk,p.chain,i.id,p.route,p.hash,
     p.session_id,p.after_message_id,p.position,p.source_start,p.kind,p.at,
     p.content_group,p.content_start,p.content_length,p.data_length,p.shown_as
     FROM event_parse p JOIN input_key i ON i.pk=p.input_pk
@@ -229,24 +230,24 @@ struct ShownEvent {
 /// A statement and the coordinates needed to project it if it is chosen.
 #[derive(Clone)]
 pub(super) struct Candidate {
-    pk: i64,
-    id: String,
+    pub(super) pk: i64,
+    pub(super) id: String,
     input_pk: i64,
     chain: i64,
     input: String,
     route: Route,
     hash: Vec<u8>,
-    session: Option<String>,
-    after: Option<String>,
+    pub(super) session: Option<String>,
+    pub(super) after: Option<String>,
     position: i64,
     start: Option<i64>,
-    kind: String,
+    pub(super) kind: String,
     at: Option<i64>,
-    piece: ContentPiece,
+    pub(super) piece: ContentPiece,
 }
 
 /// A candidate from a row of [`CANDIDATES`] or [`CANDIDATES_BY_PK`].
-fn candidate(r: &rusqlite::Row<'_>) -> Result<Candidate> {
+pub(super) fn candidate(r: &rusqlite::Row<'_>) -> Result<Candidate> {
     Ok(Candidate {
         pk: r.get(0)?,
         id: r.get(1)?,
@@ -265,6 +266,14 @@ fn candidate(r: &rusqlite::Row<'_>) -> Result<Candidate> {
     })
 }
 
+/// Where a statement's event is shown, by its shown session's name.
+pub(super) struct ShownPlacement {
+    pub(super) session: Option<String>,
+    pub(super) after: Option<String>,
+    pub(super) position: i64,
+    pub(super) order: Option<Vec<u8>>,
+}
+
 /// Where a statement's event is shown.
 #[derive(PartialEq)]
 struct Placement {
@@ -276,22 +285,9 @@ struct Placement {
 
 impl CompositionWork<'_, '_> {
     fn event_placement(&mut self, statement: &Candidate) -> Result<Placement> {
-        let session = match &statement.session {
-            Some(stated) => {
-                let shown = self.ids.session(stated)?;
-                let pk = self.session_row(&shown)?;
-                Some((shown, pk))
-            }
-            None => None,
-        };
-        let after = match (&session, statement.after.as_deref()) {
-            (Some((shown, _)), Some(after)) => Some(self.ids.named_in(shown, after)?),
-            (None, after) => after.map(str::to_owned),
-            (_, None) => None,
-        };
-        let (after_position, after_order) = match &after {
-            Some(after) if statement.position < 0 || statement.at.is_none() => self
-                .tx()
+        let tx = self.tx();
+        let shown = self.shown_placement(statement, |after| {
+            Ok(tx
                 .prepare_cached(
                     "SELECT p.position,m.session_order FROM message m
                      JOIN message_parse p ON p.pk=m.statement_pk WHERE m.id=?1",
@@ -300,7 +296,40 @@ impl CompositionWork<'_, '_> {
                     Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<Vec<u8>>>(1)?))
                 })
                 .optional()?
-                .unwrap_or_default(),
+                .unwrap_or_default())
+        })?;
+        let session_pk = match &shown.session {
+            Some(session) => Some(self.session_row(session)?),
+            None => None,
+        };
+        Ok(Placement {
+            session_pk,
+            after: shown.after,
+            position: shown.position,
+            order: shown.order,
+        })
+    }
+
+    /// Where a statement's event is shown: its session and the message it
+    /// follows as shown, its place in its input, and its order key.
+    /// `message` gives the position of the statement a shown message
+    /// selects and its order key.
+    pub(super) fn shown_placement(
+        &mut self,
+        statement: &Candidate,
+        message: impl FnOnce(&str) -> Result<(Option<i64>, Option<Vec<u8>>)>,
+    ) -> Result<ShownPlacement> {
+        let session = match &statement.session {
+            Some(stated) => Some(self.ids.session(stated)?),
+            None => None,
+        };
+        let after = match (&session, statement.after.as_deref()) {
+            (Some(shown), Some(after)) => Some(self.ids.named_in(shown, after)?),
+            (None, after) => after.map(str::to_owned),
+            (_, None) => None,
+        };
+        let (after_position, after_order) = match &after {
+            Some(after) if statement.position < 0 || statement.at.is_none() => message(after)?,
             _ => (None, None),
         };
         let position = if statement.position >= 0 {
@@ -322,8 +351,8 @@ impl CompositionWork<'_, '_> {
                 statement.start.unwrap_or(0),
             )
         });
-        Ok(Placement {
-            session_pk: session.map(|(_, pk)| pk),
+        Ok(ShownPlacement {
+            session,
             after,
             position,
             order,
@@ -474,7 +503,7 @@ fn event_statement(
 
 /// A source's name remains its replacement key. Only a content-derived
 /// name follows a copied session or message to its displayed identity.
-fn displayed_alias(
+pub(super) fn displayed_alias(
     tx: &Connection,
     reader: &mut crate::content::Reader,
     ids: &mut Identities<'_>,
@@ -1006,15 +1035,35 @@ impl CompositionWork<'_, '_> {
     fn compose_event(
         &mut self,
         id: &str,
-        mut candidates: Vec<Candidate>,
+        candidates: Vec<Candidate>,
         row: Option<&ShownEvent>,
     ) -> Result<()> {
+        let selected = self.select_event(candidates)?;
+        let time = match row {
+            _ if selected.at.is_none() => (None, None, None),
+            Some(row)
+                if row.statement_pk == selected.pk
+                    && !self.context.changes.event_touched(row.pk) =>
+            {
+                (row.at, row.until, row.precision.clone())
+            }
+            _ => self.event_time(&selected)?,
+        };
+        self.show_event(row, id, &selected, (time.0, time.1, time.2.as_deref()))
+    }
+
+    /// The statement shown of an event's statements: from the newest chain
+    /// stating it for each input, the first by value order, then chain,
+    /// then stated ID, which orders equal statements of one input on the
+    /// same chain.
+    pub(super) fn select_event(&mut self, mut candidates: Vec<Candidate>) -> Result<Candidate> {
         let tx = self.tx();
         self.facts
             .keep_newest_chains(tx, &mut candidates, |r| (r.input_pk, r.chain))?;
-        let selected = candidates
+        let (selected, _) = candidates
             .iter()
-            .min_by_key(|r| {
+            .enumerate()
+            .min_by_key(|(_, r)| {
                 (
                     compose::value_order(r.route, &r.hash, &r.input),
                     r.chain,
@@ -1022,21 +1071,24 @@ impl CompositionWork<'_, '_> {
                 )
             })
             .expect("at least one retained statement");
-        let time = match row {
-            _ if selected.at.is_none() => (None, None, None),
-            Some(row)
-                if row.statement_pk == selected.pk
-                    && !self.context.changes.event_touched(row.pk) =>
-            {
-                (row.at, row.until, row.precision.as_deref())
-            }
-            _ => {
-                let event: Event = self.reader.json(tx, selected.piece.body())?;
-                let time = crate::encoding::TimeColumns::of(event.at, event.time_accuracy());
-                (time.at, time.until, time.precision_name())
-            }
-        };
-        self.show_event(row, id, selected, time)
+        Ok(candidates.swap_remove(selected))
+    }
+
+    /// The time columns of a selected statement's event.
+    pub(super) fn event_time(
+        &mut self,
+        selected: &Candidate,
+    ) -> Result<(Option<i64>, Option<i64>, Option<String>)> {
+        if selected.at.is_none() {
+            return Ok((None, None, None));
+        }
+        let event: Event = self.reader.json(self.tx(), selected.piece.body())?;
+        let time = crate::encoding::TimeColumns::of(event.at, event.time_accuracy());
+        Ok((
+            time.at,
+            time.until,
+            time.precision_name().map(str::to_owned),
+        ))
     }
 }
 

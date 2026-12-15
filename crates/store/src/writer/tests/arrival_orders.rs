@@ -1997,6 +1997,86 @@ fn same_rows_with_composition_deferred(
     Ok(())
 }
 
+/// What differs between the rows the writer's composition stored for each
+/// component of `w` and the rows that component's statements compose to
+/// apart from the writer, on a read connection
+/// ([`crate::writer::session_rows::component`]), as text; empty when
+/// nothing does.
+pub(super) fn composed_apart_differences(w: &TestArchive) -> String {
+    use crate::writer::session_rows::component::{ComposeInput, compose_component, stored};
+    let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    let names: Vec<String> = conn
+        .prepare(
+            "SELECT session_id FROM message_parse UNION SELECT session_id FROM session_parse
+             UNION SELECT session_id FROM event_parse WHERE session_id IS NOT NULL
+             UNION SELECT parent_id FROM link_parse UNION SELECT child_id FROM link_parse
+             UNION SELECT id FROM session",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let mut covered = BTreeSet::new();
+    let mut found = String::new();
+    for name in names {
+        if covered.contains(&name) {
+            continue;
+        }
+        let input = ComposeInput::of(&conn, [name]).unwrap();
+        covered.extend(input.names().iter().cloned());
+        let composed = compose_component(&input).unwrap();
+        let held = stored(&conn, &composed).unwrap().rows;
+        fn differ<K: Ord + std::fmt::Debug, V: PartialEq + std::fmt::Debug>(
+            what: &str,
+            composed: &BTreeMap<K, V>,
+            held: &BTreeMap<K, V>,
+            found: &mut String,
+        ) {
+            for key in composed.keys().chain(held.keys()).collect::<BTreeSet<_>>() {
+                let (a, b) = (composed.get(key), held.get(key));
+                if a != b {
+                    found.push_str(&format!(
+                        "{what} {key:?}:\n  composed {a:?}\n  stored   {b:?}\n"
+                    ));
+                }
+            }
+        }
+        differ("session", &composed.sessions, &held.sessions, &mut found);
+        differ("message", &composed.messages, &held.messages, &mut found);
+        differ("member", &composed.members, &held.members, &mut found);
+        differ("event", &composed.events, &held.events, &mut found);
+        differ(
+            "event name",
+            &composed.event_names,
+            &held.event_names,
+            &mut found,
+        );
+        differ("relation", &composed.relations, &held.relations, &mut found);
+    }
+    found
+}
+
+/// The world stored in the generated order, under the generated schedule,
+/// holds for each component the rows its statements compose to apart from
+/// the writer.
+fn composition_apart_gives_the_stored_rows(
+    (world, priorities, flush, derive, _): Case,
+) -> std::result::Result<(), TestCaseError> {
+    prop_assume!(!world.ops().is_empty());
+    let order = world.ops_by(&priorities);
+    let schedule = Schedule {
+        flush,
+        derive,
+        recompute: None,
+        deferred: vec![false],
+    };
+    let w = stored(&world, &order, &schedule);
+    let found = composed_apart_differences(&w);
+    prop_assert!(found.is_empty(), "{:?}, {:?}\n{}", order, schedule, found);
+    Ok(())
+}
+
 /// The minimal cases proptest saved in
 /// `proptest-regressions/writer/tests/arrival_orders.txt`, kept as named
 /// examples so they run whatever seed the property draws from.
@@ -3308,6 +3388,10 @@ proptest! {
         crate::writer::session_rows::set_events_per_page(events);
         same_rows_in_any_order(case)?;
     }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
 
     /// The same, with the composition of some transactions left pending
     /// and composed later.
@@ -3317,6 +3401,13 @@ proptest! {
         deferred in prop::collection::vec(any::<bool>(), 8),
     ) {
         same_rows_with_composition_deferred(case, deferred)?;
+    }
+
+    /// Composing each component apart from the writer, from its statements
+    /// alone, gives the rows the writer's composition stored.
+    #[test]
+    fn composition_apart_from_the_writer_gives_the_stored_rows(case in case()) {
+        composition_apart_gives_the_stored_rows(case)?;
     }
 }
 

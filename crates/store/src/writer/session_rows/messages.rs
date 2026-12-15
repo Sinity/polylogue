@@ -1799,14 +1799,54 @@ struct ProjectedBlocks {
     text_ids: Vec<Option<i64>>,
 }
 
-struct ReducedMessage<'a> {
-    content: &'a MessageStatement,
-    groups: Vec<(FieldGroup, &'a MessageStatement)>,
+pub(super) struct ReducedMessage<'a> {
+    pub(super) content: &'a MessageStatement,
+    pub(super) groups: Vec<(FieldGroup, &'a MessageStatement)>,
     header: Message,
     value: ProjectedBlocks,
-    session: String,
+    pub(super) session: String,
     order: Vec<u8>,
     in_progress: bool,
+}
+
+/// The statements of one shown message ID at the commit position.
+pub(super) struct Selected {
+    pub(super) standing: Vec<MessageStatement>,
+    /// The statements that compete for its rows, in source order: each
+    /// input's newest chain's, without retracted ones.
+    pub(super) candidates: Vec<usize>,
+    /// Content-named statements a newer complete chain of their input no
+    /// longer holds: they belong to no row.
+    pub(super) retracted: Vec<bool>,
+    /// The origin's place: the least order key of the candidates.
+    place: Option<Vec<u8>>,
+}
+
+/// One conversation's row of a shown message ID: the origin's (`None`)
+/// or another conversation's own copy.
+pub(super) struct ConversationRow<'s> {
+    pub(super) conversation: Option<String>,
+    /// Its statements, as indexes into [`Selected::standing`].
+    pub(super) members: Vec<usize>,
+    pub(super) id: String,
+    pub(super) reduced: ReducedMessage<'s>,
+}
+
+/// The row a statement belongs to among the rows `produced` for its ID: the
+/// one its conversation shows, or the origin's; none when retracted.
+pub(super) fn membership<T: Clone>(
+    produced: &[(Vec<usize>, T)],
+    i: usize,
+    retracted: bool,
+) -> Option<T> {
+    // A statement an input's newer chain supersedes still belongs to the
+    // origin's row; a retracted one belongs to none.
+    produced
+        .iter()
+        .find(|(members, _)| members.contains(&i))
+        .or(produced.first())
+        .map(|(_, row)| row.clone())
+        .filter(|_| !retracted)
 }
 
 impl<'c> CompositionWork<'_, 'c> {
@@ -1980,76 +2020,39 @@ impl<'c> CompositionWork<'_, 'c> {
             .prepare_cached("SELECT pk,id,session_pk FROM message WHERE copy_of=?1")?
             .query_map([shown], |row| <(i64, String, i64)>::try_from(row))?
             .collect::<rusqlite::Result<_>>()?;
-        let mut standing = Vec::new();
-        for stated_id in self.ids.stated_messages(shown)? {
-            for existing in statements_of(tx, &stated_id)? {
-                if self.shown_message(&existing)? == shown {
-                    standing.push(existing);
-                }
-            }
-        }
+        let selected = self.select_statements(shown)?;
+        let Selected {
+            standing,
+            candidates,
+            retracted,
+            ..
+        } = &selected;
         if standing.is_empty() && row.is_none() && copies.is_empty() {
             return Ok(Vec::new());
         }
-        // Each input counts once, with its newest chain stating this message.
-        // Superseded content names remain available as source facts.
-        let mut candidates: Vec<usize> = (0..standing.len()).collect();
-        self.facts.keep_newest_chains(tx, &mut candidates, |&i| {
-            (standing[i].input_pk, standing[i].chain)
-        })?;
-        let mut retracted = vec![false; standing.len()];
-        for (i, existing) in standing.iter().enumerate() {
-            retracted[i] = existing.content_named()
-                && self
-                    .facts
-                    .newer_complete(tx, existing.input_pk, existing.chain)?;
-        }
-        candidates.retain(|&i| !retracted[i]);
-        candidates.sort_unstable_by_key(|&i| standing[i].source_order());
         if row.is_none() && !candidates.is_empty() {
             self.counts.inserted_messages += 1;
         } else {
             self.counts.composed_messages += 1;
         }
-        // The origin keeps the place every statement of the ID gives it, so
-        // a conversation's own message never moves the origin's among its
-        // neighbours, which those statements also place.
-        let place = candidates
-            .iter()
-            .map(|&i| standing[i].display_order())
-            .min_by(|a, b| order_rank(a).cmp(&order_rank(b)));
-        let groups = if candidates.is_empty() {
-            Vec::new()
-        } else {
-            self.conversations(&standing, candidates)?
-        };
         let mut sessions = Vec::new();
         let mut produced: Vec<(Vec<usize>, i64)> = Vec::new();
-        for (conversation, members) in groups {
-            let mut reduced = self.reduce_message(shown, &standing, &members)?;
-            let (id, existing) = match &conversation {
-                None => {
-                    if let Some(place) = &place {
-                        reduced.order = place.clone();
-                    }
-                    (shown.to_owned(), row)
-                }
-                Some(conversation) => {
-                    let versions = sparse_versions(&standing);
-                    let body = self.body(reduced.content, &versions)?;
-                    let id = own_copy_name(shown, conversation, &body.message.blocks)?;
-                    reduced.header.id = MessageId::parse(&id).map_err(StoreError::invalid)?;
-                    reduced.header.session =
-                        SessionId::parse(conversation).map_err(StoreError::invalid)?;
-                    reduced.session = conversation.clone();
-                    let existing = copies
-                        .iter()
-                        .find(|(_, copy, _)| *copy == id)
-                        .map(|(pk, _, session_pk)| (*pk, *session_pk));
-                    (id, existing)
-                }
+        for shown_row in self.conversation_rows(shown, &selected)? {
+            let ConversationRow {
+                conversation,
+                members,
+                id,
+                mut reduced,
+            } = shown_row;
+            let existing = match &conversation {
+                None => row,
+                Some(_) => copies
+                    .iter()
+                    .find(|(_, copy, _)| *copy == id)
+                    .map(|(pk, _, session_pk)| (*pk, *session_pk)),
             };
-            let bound = self.bind_message(&id, &mut reduced)?;
+            let session_pk = self.session_row(&reduced.session)?;
+            let bound = self.bind_message(&id, &mut reduced, session_pk)?;
             sessions.push(reduced.session.clone());
             if conversation.is_none()
                 && existing.is_none()
@@ -2101,14 +2104,7 @@ impl<'c> CompositionWork<'_, 'c> {
             }
         }
         for (i, existing) in standing.iter().enumerate() {
-            // A statement an input's newer chain supersedes still belongs to
-            // the origin's row; a retracted one belongs to none.
-            let membership = produced
-                .iter()
-                .find(|(members, _)| members.contains(&i))
-                .or(produced.first())
-                .map(|(_, pk)| *pk)
-                .filter(|_| !retracted[i]);
+            let membership = membership(&produced, i, retracted[i]);
             if let Some(old) = existing.message_pk
                 && Some(old) != membership
                 && !ours.iter().any(|(pk, ..)| *pk == old)
@@ -2125,6 +2121,98 @@ impl<'c> CompositionWork<'_, 'c> {
             }
         }
         Ok(sessions)
+    }
+
+    /// The statements of shown ID `shown` at the commit position, which of
+    /// them compete for its rows, and where the origin is placed.
+    pub(super) fn select_statements(&mut self, shown: &str) -> Result<Selected> {
+        let tx = self.context.tx;
+        let mut standing = Vec::new();
+        for stated_id in self.ids.stated_messages(shown)? {
+            for existing in statements_of(tx, &stated_id)? {
+                if self.shown_message(&existing)? == shown {
+                    standing.push(existing);
+                }
+            }
+        }
+        // Each input counts once, with its newest chain stating this message.
+        // Superseded content names remain available as source facts.
+        let mut candidates: Vec<usize> = (0..standing.len()).collect();
+        self.facts.keep_newest_chains(tx, &mut candidates, |&i| {
+            (standing[i].input_pk, standing[i].chain)
+        })?;
+        let mut retracted = vec![false; standing.len()];
+        for (i, existing) in standing.iter().enumerate() {
+            retracted[i] = existing.content_named()
+                && self
+                    .facts
+                    .newer_complete(tx, existing.input_pk, existing.chain)?;
+        }
+        candidates.retain(|&i| !retracted[i]);
+        candidates.sort_unstable_by_key(|&i| standing[i].source_order());
+        // The origin keeps the place every statement of the ID gives it, so
+        // a conversation's own message never moves the origin's among its
+        // neighbours, which those statements also place.
+        let place = candidates
+            .iter()
+            .map(|&i| standing[i].display_order())
+            .min_by(|a, b| order_rank(a).cmp(&order_rank(b)));
+        Ok(Selected {
+            standing,
+            candidates,
+            retracted,
+            place,
+        })
+    }
+
+    /// The row each conversation that recorded `shown` shows of it: the
+    /// origin's under `shown`, and each other's under its own copy's name
+    /// ([`own_copy_name`]).
+    pub(super) fn conversation_rows<'s>(
+        &mut self,
+        shown: &str,
+        selected: &'s Selected,
+    ) -> Result<Vec<ConversationRow<'s>>> {
+        let Selected {
+            standing,
+            candidates,
+            place,
+            ..
+        } = selected;
+        let groups = if candidates.is_empty() {
+            Vec::new()
+        } else {
+            self.conversations(standing, candidates.clone())?
+        };
+        let mut rows = Vec::with_capacity(groups.len());
+        for (conversation, members) in groups {
+            let mut reduced = self.reduce_message(shown, standing, &members)?;
+            let id = match &conversation {
+                None => {
+                    if let Some(place) = place {
+                        reduced.order = place.clone();
+                    }
+                    shown.to_owned()
+                }
+                Some(conversation) => {
+                    let versions = sparse_versions(standing);
+                    let body = self.body(reduced.content, &versions)?;
+                    let id = own_copy_name(shown, conversation, &body.message.blocks)?;
+                    reduced.header.id = MessageId::parse(&id).map_err(StoreError::invalid)?;
+                    reduced.header.session =
+                        SessionId::parse(conversation).map_err(StoreError::invalid)?;
+                    reduced.session = conversation.clone();
+                    id
+                }
+            };
+            rows.push(ConversationRow {
+                conversation,
+                members,
+                id,
+                reduced,
+            });
+        }
+        Ok(rows)
     }
 
     /// The statements of one shown ID by the conversation that recorded
@@ -2526,7 +2614,12 @@ impl<'c> CompositionWork<'_, 'c> {
 
     /// Resolve value, price, placement and block columns together for
     /// new and existing destinations under the same final identities.
-    fn bind_message(&mut self, id: &str, reduced: &mut ReducedMessage<'_>) -> Result<NewMessage> {
+    pub(super) fn bind_message(
+        &mut self,
+        id: &str,
+        reduced: &mut ReducedMessage<'_>,
+        session_pk: i64,
+    ) -> Result<NewMessage> {
         let ReducedMessage {
             content,
             header: message,
@@ -2536,7 +2629,6 @@ impl<'c> CompositionWork<'_, 'c> {
             in_progress,
             ..
         } = reduced;
-        let session_pk = self.session_row(session)?;
         let place = RowPlace {
             session_pk,
             order,

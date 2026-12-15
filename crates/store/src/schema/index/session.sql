@@ -159,9 +159,12 @@ END;
 -- deferred change can reach through aliases, shared message IDs, links,
 -- copied prefixes and call outcomes, and composing a marked session
 -- composes it whole. Reads of a marked session report it pending.
+-- marked counts the commits that marked it: a composition read at a
+-- snapshot applies only while the marks it read are unchanged.
 CREATE TABLE compose_pending (
   session_id        TEXT PRIMARY KEY,
-  from_counter      INTEGER NOT NULL
+  from_counter      INTEGER NOT NULL,
+  marked            INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;
 
 -- Content groups a withdrawn or replaced statement named while composition

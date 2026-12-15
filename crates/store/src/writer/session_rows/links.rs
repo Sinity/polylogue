@@ -8,7 +8,7 @@
 use super::*;
 
 /// A relation's parent, child, kind and reason, as shown.
-type RelationKey = (String, String, String, Option<String>);
+pub(super) type RelationKey = (String, String, String, Option<String>);
 
 impl CompositionWork<'_, '_> {
     /// Composes the relations the stated link statements name, and every
@@ -95,86 +95,9 @@ impl CompositionWork<'_, '_> {
     /// Writes the relations between `parent` and `child` of one kind and
     /// reason from every statement of them, so a reader reads the relations
     /// as rows.
-    fn compose_relation(&mut self, (parent, child, kind, reason): RelationKey) -> Result<()> {
-        struct Stated {
-            input: String,
-            input_pk: i64,
-            chain: i64,
-            route: Route,
-            hash: Vec<u8>,
-            link: Link,
-        }
-        // The statements by their shown coordinates.
-        let mut by_coordinates = BTreeMap::<Vec<u8>, Vec<Stated>>::new();
-        for stated_child in self.ids.stated(&child)? {
-            let rows = self
-                .tx()
-                .prepare_cached(
-                    "SELECT i.id,r.input_pk,r.chain,r.route,r.hash,r.link_json FROM link_parse r
-                     JOIN input_key i ON i.pk=r.input_pk
-                     WHERE r.child_id=?1 AND r.kind=?2 AND r.reason IS ?3",
-                )?
-                .query_map(params![stated_child, kind, reason], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
-                        r.name::<Route>(3)?,
-                        r.get::<_, Vec<u8>>(4)?,
-                        r.get::<_, Vec<u8>>(5)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for (input, input_pk, chain, route, hash, body) in rows {
-                let link = self.shown_link(serde_json::from_slice(&body)?)?;
-                if link.parent.to_string() != parent {
-                    continue;
-                }
-                by_coordinates
-                    .entry(parses::link_statement(&link)?)
-                    .or_default()
-                    .push(Stated {
-                        input,
-                        input_pk,
-                        chain,
-                        route,
-                        hash,
-                        link,
-                    });
-            }
-        }
-        // One statement for each coordinates: the preferred chain's, with
-        // the evidence and copied-prefix observation of them all.
-        let mut statements = Vec::new();
-        for mut found in by_coordinates.into_values() {
-            self.facts
-                .keep_newest_chains(self.context.tx, &mut found, |r| (r.input_pk, r.chain))?;
-            let Some((selected, _)) = found
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, r)| (compose::value_order(r.route, &r.hash, &r.input), r.chain))
-            else {
-                continue;
-            };
-            let source = found.swap_remove(selected);
-            let link = found.into_iter().fold(source.link, |link, other| {
-                parses::merge_link(link, other.link)
-            });
-            statements.push((
-                (source.input, source.chain),
-                crate::lineage::LinkStatement {
-                    branch_point: link.branch_point.as_ref().map(ToString::to_string),
-                    spawning_call: link.call_id.clone(),
-                    copies_prefix: link.copies_prefix,
-                    evidence: link.evidence.clone(),
-                    source_chain: source.chain,
-                    input_pk: source.input_pk,
-                },
-            ));
-        }
-        statements.sort_by(|a, b| a.0.cmp(&b.0));
-        let statements: Vec<_> = statements.into_iter().map(|(_, stated)| stated).collect();
-        let resolved = crate::lineage::relations(&statements);
+    fn compose_relation(&mut self, key: RelationKey) -> Result<()> {
+        let resolved = self.relation_rows(&key)?;
+        let (parent, child, kind, reason) = key;
         let stored: Vec<crate::lineage::Relation> = self
             .tx()
             .prepare_cached(
@@ -234,5 +157,92 @@ impl CompositionWork<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// The relations between `parent` and `child` of one kind and reason
+    /// that every statement of them gives, as shown.
+    pub(super) fn relation_rows(
+        &mut self,
+        (parent, child, kind, reason): &RelationKey,
+    ) -> Result<Vec<crate::lineage::Relation>> {
+        struct Stated {
+            input: String,
+            input_pk: i64,
+            chain: i64,
+            route: Route,
+            hash: Vec<u8>,
+            link: Link,
+        }
+        // The statements by their shown coordinates.
+        let mut by_coordinates = BTreeMap::<Vec<u8>, Vec<Stated>>::new();
+        for stated_child in self.ids.stated(child)? {
+            let rows = self
+                .tx()
+                .prepare_cached(
+                    "SELECT i.id,r.input_pk,r.chain,r.route,r.hash,r.link_json FROM link_parse r
+                     JOIN input_key i ON i.pk=r.input_pk
+                     WHERE r.child_id=?1 AND r.kind=?2 AND r.reason IS ?3",
+                )?
+                .query_map(params![stated_child, kind, reason], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.name::<Route>(3)?,
+                        r.get::<_, Vec<u8>>(4)?,
+                        r.get::<_, Vec<u8>>(5)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (input, input_pk, chain, route, hash, body) in rows {
+                let link = self.shown_link(serde_json::from_slice(&body)?)?;
+                if link.parent.to_string() != *parent {
+                    continue;
+                }
+                by_coordinates
+                    .entry(parses::link_statement(&link)?)
+                    .or_default()
+                    .push(Stated {
+                        input,
+                        input_pk,
+                        chain,
+                        route,
+                        hash,
+                        link,
+                    });
+            }
+        }
+        // One statement for each coordinates: the preferred chain's, with
+        // the evidence and copied-prefix observation of them all.
+        let mut statements = Vec::new();
+        for mut found in by_coordinates.into_values() {
+            self.facts
+                .keep_newest_chains(self.context.tx, &mut found, |r| (r.input_pk, r.chain))?;
+            let Some((selected, _)) = found
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, r)| (compose::value_order(r.route, &r.hash, &r.input), r.chain))
+            else {
+                continue;
+            };
+            let source = found.swap_remove(selected);
+            let link = found.into_iter().fold(source.link, |link, other| {
+                parses::merge_link(link, other.link)
+            });
+            statements.push((
+                (source.input, source.chain),
+                crate::lineage::LinkStatement {
+                    branch_point: link.branch_point.as_ref().map(ToString::to_string),
+                    spawning_call: link.call_id.clone(),
+                    copies_prefix: link.copies_prefix,
+                    evidence: link.evidence.clone(),
+                    source_chain: source.chain,
+                    input_pk: source.input_pk,
+                },
+            ));
+        }
+        statements.sort_by(|a, b| a.0.cmp(&b.0));
+        let statements: Vec<_> = statements.into_iter().map(|(_, stated)| stated).collect();
+        Ok(crate::lineage::relations(&statements))
     }
 }

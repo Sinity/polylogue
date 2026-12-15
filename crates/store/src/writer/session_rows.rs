@@ -24,6 +24,8 @@ use polylogue_model::{FieldGroup, FinishState, MessageId, Route, SessionKind};
 use rusqlite::types::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+#[cfg(test)]
+pub(crate) mod component;
 mod events;
 mod insert;
 mod links;
@@ -747,15 +749,7 @@ impl<'c> CompositionWork<'_, 'c> {
     /// are computed from its parses' facts by its session summary
     /// (`summary/session.rs`).
     fn settle_session(&mut self, session: &str) -> Result<()> {
-        let stated = self.ids.stated(session)?;
-        // A session is a stub while only events name it: no parse states
-        // its facts or a message of it.
-        let mut own = false;
-        let mut stated_at_all = false;
-        for id in &stated {
-            own |= self.tx().exists(SESSION_STATED_WITH_A_TRANSCRIPT, [id])?;
-            stated_at_all |= own || self.tx().exists(SESSION_STATED_BY_AN_EVENT, [id])?;
-        }
+        let (mut own, mut stated_at_all) = self.session_statements(session)?;
         let held = self.session_pk(session)?;
         // A copy run in another session's file states this conversation's
         // own message for an ID its origin shows otherwise.
@@ -800,6 +794,19 @@ impl<'c> CompositionWork<'_, 'c> {
                 self.set_has_transcript(pk, session, own)
             }
         }
+    }
+
+    /// Whether a parse states session `session`'s facts or a message of it
+    /// (it has a transcript), and whether any parse names it at all: a
+    /// session is a stub while only events name it.
+    fn session_statements(&mut self, session: &str) -> Result<(bool, bool)> {
+        let mut own = false;
+        let mut stated_at_all = false;
+        for id in &self.ids.stated(session)? {
+            own |= self.tx().exists(SESSION_STATED_WITH_A_TRANSCRIPT, [id])?;
+            stated_at_all |= own || self.tx().exists(SESSION_STATED_BY_AN_EVENT, [id])?;
+        }
+        Ok((own, stated_at_all))
     }
 
     /// Records whether session `pk` has a transcript (it is a stub while only

@@ -158,8 +158,8 @@ pub(in crate::writer) fn defer(
         let shown = work.ids.session(&session)?;
         for name in [session, shown] {
             tx.prepare_cached(
-                "INSERT INTO compose_pending(session_id,from_counter) VALUES (?1,?2)
-                 ON CONFLICT DO NOTHING",
+                "INSERT INTO compose_pending(session_id,from_counter,marked) VALUES (?1,?2,1)
+                 ON CONFLICT DO UPDATE SET marked=marked+1",
             )?
             .execute(params![name, context.counter])?;
         }
