@@ -9,7 +9,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("openai-chat", 2);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("openai-chat", 3);
 
 use crate::document::first_byte;
 use crate::document::{Sink, first_key, message_id, session_id};

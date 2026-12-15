@@ -60,8 +60,8 @@ pub struct OpenRouter {
     /// The room's message parts by item ID, in exports that keep a message's
     /// text and reasoning as items it lists (`items`) rather than inline.
     items: Json,
-    /// The room order and ID of the earliest message with an ID: the
-    /// session's name. A first message without one cannot name it.
+    /// The room order and ID of the earliest message with an ID, which names
+    /// the session when the first message has none.
     naming: Option<(Vec<u8>, String)>,
 }
 
@@ -191,16 +191,16 @@ impl ExportParser for OpenRouter {
         item: &mut dyn ItemSink,
     ) -> Result<ScanStats, ScanError> {
         *self = Self::default();
-        // A repeated key's later value replaces the earlier one, so only each
-        // key's last message can name the room.
-        let mut named: std::collections::HashMap<String, Option<(Vec<u8>, String)>> =
-            std::collections::HashMap::new();
+        let naming = &mut self.naming;
         let (metadata, stats) = crate::export::scan_map(reader, "messages", |range, key, raw| {
             let (order, id) = message_header(raw, key);
-            named.insert(key.to_owned(), id.map(|id| (order.sort.clone(), id)));
+            if let Some(id) = id
+                && naming.as_ref().is_none_or(|(sort, _)| order.sort < *sort)
+            {
+                *naming = Some((order.sort.clone(), id));
+            }
             item.push(range, order, raw.get().as_bytes())
         })?;
-        self.naming = named.into_values().flatten().min();
         self.metadata = Some(metadata);
         Ok(stats)
     }
@@ -261,7 +261,14 @@ impl ExportParser for OpenRouter {
 impl OpenRouter {
     fn start(&mut self, doc: &Json, first: Option<&Json>, sink: &mut Sink<'_>) {
         sink.records.fields("room", doc, &DOCUMENT_FIELDS);
-        let Some((_, first_id)) = self.naming.take() else {
+        // The first message after keyed replacements names the room. Only
+        // when it has no ID does the earliest message with one name it; that
+        // fallback is chosen during the scan, before replacements apply.
+        let first_id = first
+            .and_then(|m| m.str("id").filter(|id| !id.is_empty()))
+            .map(str::to_owned);
+        let fallback = self.naming.take().map(|(_, id)| id);
+        let Some(first_id) = first_id.or(fallback) else {
             let reason = if first.is_some() {
                 "a room with no message ID"
             } else {
