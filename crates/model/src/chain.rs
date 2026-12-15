@@ -212,7 +212,6 @@ stored_names! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub enum ChainStatusName {
         Parsing => "parsing",
-        Repeated => "repeated",
         NoParser => "no_parser",
         Done => "done",
         Waiting => "waiting",

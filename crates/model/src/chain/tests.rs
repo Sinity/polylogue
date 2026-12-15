@@ -210,7 +210,6 @@ fn status_shows_due_as_parsing_and_otherwise_the_state_at_the_stored_length() {
         names,
         [
             "parsing",
-            "repeated",
             "no_parser",
             "done",
             "waiting",
