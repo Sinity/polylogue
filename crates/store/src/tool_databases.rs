@@ -185,7 +185,7 @@ impl DatabaseReader {
         // Without a current comparison cache the header is compared at the
         // next read: a start never replays stored dumps.
         if let Some(header) = catalog::current_header(archive, &input.id)? {
-            let (_source, tables) = open_read(db)?;
+            let (_source, tables) = open_read(db, self.stop.as_deref())?;
             if header.as_ref() != Some(&signature(&tables)) {
                 return Ok(());
             }
@@ -475,19 +475,42 @@ fn signature(tables: &[Table]) -> Value {
     json!({"schema":schema,"table_metadata":table_metadata})
 }
 
+/// How long a read waits for a tool that holds its database's lock.
+const BUSY_WAIT: Duration = Duration::from_secs(10);
+/// One wait for the lock inside SQLite, between checks of the stop request.
+const BUSY_STEP: Duration = Duration::from_millis(50);
+
 /// Opens a tool database read-only in one read transaction, with its tables.
-fn open_read(db: &Path) -> Result<(Connection, Vec<Table>), DatabaseError> {
+/// While the tool holds the database's lock the read waits up to
+/// [`BUSY_WAIT`], and a stop request ends that wait.
+fn open_read(
+    db: &Path,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(Connection, Vec<Table>), DatabaseError> {
     let sql_err = |e| DatabaseError::Sqlite(db.to_owned(), e);
     let source = Connection::open_with_flags(
         db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(sql_err)?;
-    source
-        .busy_timeout(Duration::from_secs(10))
-        .map_err(sql_err)?;
+    source.busy_timeout(BUSY_STEP).map_err(sql_err)?;
     source.execute_batch("BEGIN").map_err(sql_err)?;
-    let tables = tables(&source).map_err(sql_err)?;
+    let started = Instant::now();
+    // The first read takes the read lock; the transaction keeps it, so
+    // later reads of this snapshot do not wait for the tool again.
+    let tables = loop {
+        match tables(&source) {
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == rusqlite::ErrorCode::DatabaseBusy
+                    && started.elapsed() < BUSY_WAIT =>
+            {
+                if stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
+                    return Err(DatabaseError::Stopped);
+                }
+            }
+            tables => break tables.map_err(sql_err)?,
+        }
+    };
     Ok((source, tables))
 }
 
@@ -516,7 +539,7 @@ fn read_rows(
     stopped()?;
     let _busy = crate::timing::start_stage(crate::timing::TimedStage::Database);
     let sql_err = |e| DatabaseError::Sqlite(db.to_owned(), e);
-    let (source, tables) = open_read(db)?;
+    let (source, tables) = open_read(db, stop)?;
     let mut catalog = catalog::Catalog::open(archive, input)?;
     let mut appended = 0_u64;
     let send = &mut |bytes: Vec<u8>| {
