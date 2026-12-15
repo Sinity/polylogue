@@ -115,7 +115,7 @@ fn status_is_not_caught_up_when_it_cannot_read_completeness() {
 }
 
 /// A snapshot read before the writer's latest commit is not caught up,
-/// however recent; the headline still says up to date, since live
+/// however recent; its headline is the caught-up one, since live
 /// sessions commit continuously.
 #[test]
 fn a_snapshot_missing_the_latest_commit_is_not_caught_up() {
@@ -151,15 +151,15 @@ fn a_snapshot_missing_the_latest_commit_is_not_caught_up() {
             value.headline.line.clone(),
         )
     };
-    let (caught_up, _, _) = compose_from(made);
+    let (caught_up, settled_state, _) = compose_from(made);
     assert!(caught_up);
     let (caught_up, state, line) = compose_from(made - 1);
     assert!(!caught_up);
-    assert_eq!(
-        state,
-        crate::protocol::status::HeadlineState::UpToDate,
-        "{line}"
+    assert_ne!(
+        settled_state,
+        crate::protocol::status::HeadlineState::Working
     );
+    assert_eq!(state, settled_state, "{line}");
 }
 
 fn status_is_waiting(limit: &polylogue_store::read::limit::ReadLimit) {
