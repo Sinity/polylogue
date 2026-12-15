@@ -290,6 +290,18 @@ fn install_with_output(
             ),
         );
     };
+    if arguments.dry_run {
+        let not_built = crate::protocol::not_built(
+            &format!("install {target} --dry-run"),
+            "installing.md#installing",
+        );
+        return fail(
+            startup.client.output,
+            json,
+            polylogue_model::Code::NotBuilt,
+            &not_built.message,
+        );
+    }
     let path = match arguments.settings {
         Some(path) => std::path::PathBuf::from(path),
         None => match crate::hook::settings_path(harness, &startup.engine) {
@@ -304,43 +316,6 @@ fn install_with_output(
             }
         },
     };
-    // A preview is the settings file as the install or removal would leave
-    // it; with `--json`, that text and where it is.
-    if arguments.dry_run {
-        let previewed = crate::hook::preview(
-            &path,
-            harness,
-            || crate::hook::probe_version(harness, &startup.config.programs),
-            !arguments.remove,
-        );
-        let written = previewed.and_then(|content| {
-            if json {
-                writeln!(
-                    output,
-                    "{}",
-                    serde_json::json!({"dry_run": true, "removed": arguments.remove, "files": [path], "content": content})
-                )
-            } else {
-                match content {
-                    Some(content) => output.write_all(content.as_bytes()),
-                    None => writeln!(output, "{} would not exist", path.display()),
-                }
-            }
-        });
-        return match written {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => fail(
-                startup.client.output,
-                json,
-                if error.kind() == std::io::ErrorKind::InvalidData {
-                    polylogue_model::Code::BadRequest
-                } else {
-                    polylogue_model::Code::Io
-                },
-                &error.to_string(),
-            ),
-        };
-    }
     match crate::hook::install(
         &path,
         harness,
