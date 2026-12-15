@@ -831,6 +831,13 @@ impl Drive {
             self.save_state(&state)?;
         }
         if !retired.is_empty() {
+            polylogue_store::fault::check("drive.before_retire", "")
+                .map_err(std::io::Error::other)?;
+            // Each body here is either one the archive's acceptance confirmed
+            // (a commit the writer published after its sync, read back from
+            // the archive with this body's BLAKE3 hash and length) or one the
+            // saved cursor already records as so confirmed. That stored copy
+            // is now the only copy, so a removal never precedes it.
             for body in retired {
                 std::fs::remove_file(body)?;
             }
