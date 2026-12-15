@@ -777,3 +777,5 @@ fn status_shows_how_the_previous_run_ended() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains(" · previous run clean · "), "{text}");
 }
+
+mod completion_relaunch;
