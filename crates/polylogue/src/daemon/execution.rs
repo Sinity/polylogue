@@ -62,7 +62,7 @@ pub(crate) fn describe_stop(
         failure = failure.with_suggestion(command_surface::Suggestion::Query(query));
         "restrict the query to a shorter time range or one session"
     } else if crate::daemon::handler::may_lift_deadline(limit, text.is_some()) {
-        "rerun with `--deadline none`, or narrow to one session"
+        "rerun without a deadline (`deadline: null`; `--deadline none` on the command line), or narrow to one session"
     } else {
         RANKED_HINT
     };

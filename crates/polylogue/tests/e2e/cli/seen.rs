@@ -292,6 +292,10 @@ fn actual_mcp_returned_page_marks_and_from_seen_reads_the_remainder() {
         )
     };
     let mut read = |call: command_surface::RunnableRequest| {
+        let call = command_surface::RunnableRequest {
+            format: command_surface::Format::Json,
+            ..call
+        };
         let reply = mcp.request(
             "tools/call",
             json!({"name":"polylogue_read", "arguments":call}),
@@ -421,6 +425,10 @@ fn logical_read_reuses_physical_progress_through_cli_and_actual_mcp() {
             json!({"selection":selection,"steps":[{"verb":"read","from":"seen","budget":100000}]}),
             uuid::Uuid::now_v7().to_string(),
         );
+        let request = command_surface::RunnableRequest {
+            format: command_surface::Format::Json,
+            ..request
+        };
         let reply = mcp.request(
             "tools/call",
             json!({"name":"polylogue_read","arguments":request}),

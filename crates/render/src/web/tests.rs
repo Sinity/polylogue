@@ -224,7 +224,7 @@ fn typed_lineage_issues_keep_unknowns_and_evidence_in_html_and_terminal() {
     let text = String::from_utf8(text).unwrap();
     for line in [
         "· missing_branch_point · parent codex:p · child codex:c · native.<field> · <unknown>",
-        "↳ session:codex:p · unknown (not stored) · parents  · 0 own + unknown (missing branch point) inherited · cost not recorded own / unknown tree",
+        "↳ session:codex:p · unknown (not stored) · no parents · 0 own + unknown (missing branch point) inherited · cost not recorded own / unknown tree",
         "root pending · parent codex:<missing> of codex:p is not available",
     ] {
         assert!(text.lines().any(|actual| actual == line), "{line}: {text}");

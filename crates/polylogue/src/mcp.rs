@@ -72,32 +72,25 @@ fn bad_request(message: &str) -> String {
     polylogue_render::terminal::escape(&format!("error (bad_request): {message}"))
 }
 
-/// The text content beside the structured answer: the value's rendering,
-/// then the shared failure and footer lines. In JSON mode the value travels
-/// only as structured data, with diagnostics still available as text.
+/// The text of an answer: the value as its operation's own text view (a
+/// listing's table, a read's Markdown, `status`'s view, `help`'s manual),
+/// then the shared failure and footer lines. With `format: json` the value
+/// travels as data and the text is the lines alone; the tool result then
+/// carries the whole answer ([`tool_result`]).
 fn format_answer(
     command: &Command,
+    arguments: &Value,
     answer: &Answer<Value>,
     format: command_surface::Format,
 ) -> String {
-    let mut text = String::new();
-    if format != command_surface::Format::Json
-        && let Some(value) = answer.value()
-    {
-        let rendered = if command.name == "rows" {
-            match LineAnswer::deserialize(value) {
-                Ok(line) => crate::cli::print::line_for(
-                    &line,
-                    command_surface::TextStyle::Plain,
-                    command_surface::Via::Mcp,
-                ),
-                Err(error) => bad_request(&error.to_string()),
-            }
-        } else {
-            polylogue_render::terminal::json(value, command.name != "status")
-        };
-        text = rendered;
-    }
+    let mut text = if format == command_surface::Format::Json {
+        String::new()
+    } else {
+        answer
+            .value()
+            .map(|value| value_text(command, arguments, value))
+            .unwrap_or_default()
+    };
     let diagnostics = agent_diagnostics(answer);
     if !diagnostics.is_empty() {
         if !text.is_empty() && !text.ends_with('\n') {
@@ -106,6 +99,28 @@ fn format_answer(
         text.push_str(&diagnostics);
     }
     text
+}
+
+/// A value as its operation's text view for a model.
+fn value_text(command: &Command, arguments: &Value, value: &Value) -> String {
+    match command.name {
+        "rows" => match LineAnswer::deserialize(value) {
+            Ok(line) => crate::cli::print::line_for(
+                &line,
+                command_surface::TextStyle::Plain,
+                command_surface::Via::Mcp,
+            ),
+            Err(error) => bad_request(&error.to_string()),
+        },
+        "status" => crate::cli::status_text(value, arguments),
+        name => crate::commands::declarations()
+            .render_text(
+                name,
+                &Answer::ok(value.clone()),
+                command_surface::TextStyle::Plain,
+            )
+            .unwrap_or_else(|_| polylogue_render::terminal::json(value, true)),
+    }
 }
 
 fn refusal(
@@ -121,28 +136,19 @@ fn refusal(
     )
 }
 
-/// A refusal that carries the corrected call, in the text and as the one
-/// `next` request, labelled with the call itself as a model writes it.
+/// A refusal that carries the corrected call once: as its `next` request,
+/// which the text prints as the call a model writes.
 fn refusal_with_call(
     failure: command_surface::Failure,
     request: command_surface::RunnableRequest,
 ) -> (String, Value, bool) {
-    let correction = crate::commands::declarations()
-        .follow_up(command_surface::Via::Mcp, &request)
-        .expect("tool request");
-    let (mut text, _, _) = refusal(failure.clone(), None);
-    text.push_str(&format!(
-        "\nnext: {}",
-        polylogue_render::terminal::escape(&correction)
-    ));
-    let (_, structured, failed) = refusal(
+    refusal(
         failure,
         Some(command_surface::Next {
-            label: correction,
+            label: "corrected call".into(),
             request,
         }),
-    );
-    (text, structured, failed)
+    )
 }
 
 /// A `tools/call`: the tool's operation named by the call, run with its
@@ -174,7 +180,7 @@ async fn answer_call(
                     let next = next.clone();
                     Ok(refusal_with_call(failure, next))
                 }
-                _ => Err(error_text(&failure)),
+                _ => Ok(refusal(failure, None)),
             };
         }
     };
@@ -267,7 +273,7 @@ async fn run(
             format!("the exchange with the daemon failed: {error}"),
         ))
     });
-    let text = format_answer(command, &answer, request.format);
+    let text = format_answer(command, &request.arguments, &answer, request.format);
     Ok((
         text,
         serde_json::to_value(&answer).expect("answer serializes"),
@@ -275,10 +281,13 @@ async fn run(
     ))
 }
 
-/// A tool answer as the MCP result: the text, the structured answer, and
-/// whether it failed. A call refused before it reached an operation is a
-/// `bad_request` answer carrying the same text.
-fn tool_result(answer: Result<(String, Value, bool), String>) -> CallToolResult {
+/// A tool answer as the MCP result. With `format: text` (the default) the
+/// result is the text alone: hosts that see a structured part hand the model
+/// that instead of the text, so sending both would show the model raw JSON
+/// or send every value twice. With `format: json` the answer is the
+/// structured part and its compact JSON is the text. A call refused before
+/// it reached an operation is a `bad_request` answer carrying the same text.
+fn tool_result(answer: Result<(String, Value, bool), String>, json: bool) -> CallToolResult {
     let (text, structured, failed) = answer.unwrap_or_else(|text| {
         let answer = Answer::<Value>::error(crate::protocol::failure(
             polylogue_model::Code::BadRequest,
@@ -290,17 +299,20 @@ fn tool_result(answer: Result<(String, Value, bool), String>) -> CallToolResult 
             true,
         )
     });
-    let content = if text.is_empty() {
-        Vec::new()
+    let text = if json {
+        serde_json::to_string(&structured).expect("answer serializes")
     } else {
-        vec![ContentBlock::text(text)]
+        text
     };
+    let content = vec![ContentBlock::text(text)];
     let mut result = if failed {
         CallToolResult::error(content)
     } else {
         CallToolResult::success(content)
     };
-    result.structured_content = Some(structured);
+    if json {
+        result.structured_content = Some(structured);
+    }
     result
 }
 
@@ -362,10 +374,12 @@ impl ServerHandler for Server {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let connection = Arc::default();
+        let arguments = request.arguments.unwrap_or_default();
+        let json = arguments.get("format").and_then(Value::as_str) == Some("json");
         let answer = answer_call(
             &self.target,
             &request.name,
-            request.arguments.unwrap_or_default(),
+            arguments,
             deadline_ms(&context),
             &context.ct,
             tool_call_id,
@@ -395,12 +409,11 @@ impl ServerHandler for Server {
             }
             answer => answer,
         };
-        let mut result = tool_result(answer);
-        if result
-            .structured_content
+        let steps = answer
             .as_ref()
-            .is_some_and(|body| body["value"]["kind"] == "steps")
-        {
+            .is_ok_and(|(_, body, _)| body["value"]["kind"] == "steps");
+        let mut result = tool_result(answer, json);
+        if steps {
             let mut displays = self.displays.locked();
             if !context.ct.is_cancelled()
                 && let Some(tag) = connection.reply_id()

@@ -10,7 +10,37 @@ use std::io::{self, Write};
 /// The numbered terminal table. The caller decides `color` (a terminal and
 /// no `NO_COLOR`); with it, snippet matches are wrapped in bold ANSI.
 pub fn terminal_with_color(data: &Value, color: bool, out: &mut dyn Write) -> io::Result<()> {
-    render_table(data, Format::Terminal, out, false, color)
+    render_table(
+        data,
+        Format::Terminal,
+        out,
+        false,
+        color,
+        RowLabels::Numbers,
+    )
+}
+
+/// The table for a reader without row numbers (a model over MCP): a row
+/// whose cells do not already show its reference starts with it, as it is
+/// written in a later call.
+pub fn referenced(data: &Value, out: &mut dyn Write) -> io::Result<()> {
+    render_table(
+        data,
+        Format::Terminal,
+        out,
+        false,
+        false,
+        RowLabels::References,
+    )
+}
+
+/// What starts each row of a terminal table.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowLabels {
+    /// `@N`, which names row N of this list in this terminal's next command.
+    Numbers,
+    /// The row's reference, where its cells do not already show it.
+    References,
 }
 
 /// The rows as HTML, then the count, the notes and the `--why` breakdown.
@@ -19,7 +49,7 @@ pub fn terminal_with_color(data: &Value, color: bool, out: &mut dyn Write) -> io
 /// to the web reader's page for it. `counted` leaves the count line out,
 /// for a page whose heading gives [`summary`].
 pub fn linked_html(data: &Value, out: &mut dyn Write, counted: bool) -> io::Result<()> {
-    render_table(data, Format::Html, out, counted, false)
+    render_table(data, Format::Html, out, counted, false, RowLabels::Numbers)
 }
 
 /// What a listing shows of what matched, in its unit's name: `4 sessions`,
@@ -70,6 +100,7 @@ fn render_table(
     out: &mut dyn Write,
     counted: bool,
     color: bool,
+    labels: RowLabels,
 ) -> io::Result<()> {
     let described: Vec<(String, &str)> = data["columns"]
         .as_array()
@@ -137,10 +168,34 @@ fn render_table(
     if format == Format::Html {
         html(data, &columns, &cells, &rows, out)?;
     } else {
-        let numbered = references.is_some_and(|refs| refs.iter().all(Value::is_string));
-        terminal(&columns, &cells, &rows, out, color, numbered)?;
+        let labels = match labels {
+            RowLabels::Numbers => references
+                .is_some_and(|refs| refs.iter().all(Value::is_string))
+                .then(|| (1..=cells.len()).map(|n| format!("@{n}")).collect()),
+            RowLabels::References => row_references(data, &cells),
+        };
+        terminal(&columns, &cells, &rows, out, color, labels.as_deref())?;
     }
     footer(data, format, out, counted)
+}
+
+/// Each row's reference as a later call writes it (a session's short
+/// reference, any other row's whole reference), or none when every row's
+/// cells already show it or the rows have no references.
+fn row_references(data: &Value, cells: &[Vec<String>]) -> Option<Vec<String>> {
+    let shown = data["short_references"]
+        .as_array()
+        .or_else(|| data["references"].as_array())
+        .filter(|refs| refs.len() == cells.len())?;
+    let labels: Vec<String> = shown
+        .iter()
+        .map(|label| label.as_str().map(str::to_owned))
+        .collect::<Option<_>>()?;
+    let missing = labels
+        .iter()
+        .zip(cells)
+        .any(|(label, row)| !row.iter().any(|cell| cell == label));
+    missing.then_some(labels)
 }
 
 /// The unit a duration column's numbers are in, by its kind.
@@ -226,7 +281,7 @@ fn terminal(
     rows: &[&Value],
     out: &mut dyn Write,
     color: bool,
-    numbered: bool,
+    labels: Option<&[String]>,
 ) -> io::Result<()> {
     let columns: Vec<String> = columns.iter().map(|s| crate::terminal::escape(s)).collect();
     if cells.is_empty() {
@@ -253,9 +308,14 @@ fn terminal(
             .trim_end()
             .to_owned()
     };
-    // Rows are numbered: `@N` names row N of this list in a later command.
-    let num = cells.len().to_string().len() + 1;
-    if numbered {
+    let num = labels.map_or(0, |labels| {
+        labels
+            .iter()
+            .map(|label| label.chars().count())
+            .max()
+            .unwrap_or(0)
+    });
+    if labels.is_some() {
         write!(out, "{:num$}  ", "")?;
     }
     writeln!(out, "{}", line(&columns))?;
@@ -265,8 +325,8 @@ fn terminal(
         ("", "")
     };
     for (n, (r, row)) in cells.iter().zip(rows).enumerate() {
-        if numbered {
-            write!(out, "{:<num$}  ", format!("@{}", n + 1))?;
+        if let Some(label) = labels.and_then(|labels| labels.get(n)) {
+            write!(out, "{:<num$}  ", crate::terminal::escape(label))?;
         }
         writeln!(out, "{}", line(r))?;
         if let Some(s) = marked(&row["snippet"], open, close, crate::terminal::escape) {

@@ -110,7 +110,7 @@ fn the_operator_accepts_or_rejects_an_agents_note() {
             reader: &reader,
             pending_deliveries: &[],
             coverage: None,
-            delivery_id: "d1",
+            delivery_id: Some("d1"),
             context: &operation,
             ranking_identity: None,
             near: None,

@@ -48,7 +48,7 @@ fn agree(env: &crate::Fixture, mcp: &mut Mcp, reason: Value, sentence: &str) {
 
     let reply = mcp.request(
         "tools/call",
-        json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{}}}),
+        json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{},"format":"json"}}),
     );
     let structured = &reply["result"]["structuredContent"]["error"];
     assert_eq!(structured["code"], "not_running", "{reply}");
@@ -169,7 +169,7 @@ fn a_managed_mcp_server_reads_the_phase_beside_the_socket_its_link_names() {
     let mut mcp = Mcp::start_command(command);
     let reply = mcp.request(
         "tools/call",
-        json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{}}}),
+        json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{},"format":"json"}}),
     );
     assert_eq!(
         reply["result"]["structuredContent"]["error"]["reason"],
@@ -397,7 +397,7 @@ fn status_call(id: u64) -> String {
     call(
         id,
         "tools/call",
-        json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{}}}),
+        json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{},"format":"json"}}),
     )
 }
 
@@ -526,7 +526,7 @@ fn a_custom_mcp_launcher_keeps_the_explicit_archive() {
     let mut mcp = Mcp::start_command(command);
     let reply = mcp.request(
         "tools/call",
-        json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{}}}),
+        json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{},"format":"json"}}),
     );
     assert_eq!(
         reply["result"]["structuredContent"]["value"]["archive"],
@@ -591,7 +591,7 @@ fn an_inline_mcp_call_survives_a_daemon_upgrade() {
         "tools/call",
         json!({
             "_meta":meta, "name":"polylogue_read",
-            "arguments":{"operation":"status","arguments":{}}
+            "arguments":{"operation":"status","arguments":{},"format":"json"}
         }),
     );
     assert_eq!(reply["result"]["isError"], false, "{reply}");
@@ -641,7 +641,7 @@ fn an_older_mcp_server_that_cannot_relaunch_writes_the_refusal() {
     let mut older = Mcp::start_command(managed_command(&env, &downgrading, None));
     let reply = older.request(
         "tools/call",
-        json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{}}}),
+        json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{},"format":"json"}}),
     );
     let structured = &reply["result"]["structuredContent"]["error"];
     assert_eq!(structured["code"], "daemon_protocol_mismatch", "{reply}");
@@ -672,7 +672,7 @@ fn an_mcp_server_relaunches_at_most_once() {
     for _ in 0..2 {
         let reply = older.request(
             "tools/call",
-            json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{}}}),
+            json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{},"format":"json"}}),
         );
         let error = &reply["result"]["structuredContent"]["error"];
         assert_eq!(

@@ -280,9 +280,7 @@ fn failing_step_stops_line_and_prints_undo() {
     assert_eq!(statuses, ["done", "failed", "not_run"]);
     assert_eq!(
         steps[0]["outcome"]["undo"],
-        json!([
-            r"printf '%s\n' 'annotation:line-1@line-1' | polylogue --request-id line-1-undo - withdraw"
-        ])
+        json!(["polylogue --request-id line-1-undo -- 'annotation:line-1@line-1' withdraw"])
     );
     assert_eq!(steps[1]["outcome"]["error"]["kind"], "bad_request");
     assert_eq!(steps[1]["request_id"], "line-2");
@@ -296,7 +294,7 @@ fn query_selection_write_needs_all() {
     assert_eq!(refused.code.as_deref(), Some("needs_all"));
     assert_eq!(
         refused.message,
-        "2 sessions of \"sessions\" match; a write or act on all of them needs --all"
+        "2 sessions of \"sessions\" match; a write or act on all of them needs all (`all: true`, `--all` on the command line)"
     );
     assert_eq!(refused.candidates().len(), 2);
     // The refusal carries the same line with `all` set, ready to run.
@@ -360,7 +358,7 @@ fn three_named_sessions_brief_as_one_index() {
         .as_str()
         .unwrap();
     assert!(
-        text.starts_with("[polylogue session index delivery:"),
+        text.starts_with("[polylogue session index: refs in entry map]"),
         "{text}"
     );
     assert!(
@@ -892,7 +890,7 @@ fn stream_prefix_failure_keeps_undo_and_does_not_start_a_read() {
         assert_eq!(
             reports[0]["outcome"]["undo"],
             json!([
-                r"printf '%s\n' 'annotation:prefix-1@prefix-1' | polylogue --request-id prefix-1-undo - withdraw"
+                "polylogue --request-id prefix-1-undo -- 'annotation:prefix-1@prefix-1' withdraw"
             ])
         );
         assert_eq!(reports[0]["outcome"]["reply"]["reply"]["repeat"], retry);

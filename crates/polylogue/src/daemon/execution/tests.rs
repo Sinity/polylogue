@@ -362,7 +362,9 @@ fn deadline_hint_not_repeating_existing_bound() {
         assert_eq!(error.suggestion(), None, "{query}");
         assert_eq!(
             error.hint.as_deref(),
-            Some("rerun with `--deadline none`, or narrow to one session"),
+            Some(
+                "rerun without a deadline (`deadline: null`; `--deadline none` on the command line), or narrow to one session"
+            ),
             "{query}"
         );
     }
@@ -402,7 +404,7 @@ fn deadline_hint_uses_stopped_stage() {
         } else {
             (
                 None,
-                "rerun with `--deadline none`, or narrow to one session",
+                "rerun without a deadline (`deadline: null`; `--deadline none` on the command line), or narrow to one session",
             )
         };
         assert_eq!(error.suggestion(), suggestion.as_ref(), "{stage}");
@@ -433,7 +435,9 @@ fn context_deadline_hint_names_the_context_form() {
         assert_eq!(error.suggestion(), None, "{stage:?}");
         assert_eq!(
             error.hint.as_deref(),
-            Some("rerun with `--deadline none`, or narrow to one session"),
+            Some(
+                "rerun without a deadline (`deadline: null`; `--deadline none` on the command line), or narrow to one session"
+            ),
             "{stage:?}"
         );
     }
@@ -582,7 +586,9 @@ fn a_query_that_expires_waiting_for_a_reader_is_not_offered_without_a_deadline()
     assert!(!offers(&ranked), "{ranked:?}");
     assert_ne!(
         ranked.failure().and_then(|failure| failure.hint.as_deref()),
-        Some("rerun with `--deadline none`, or narrow to one session"),
+        Some(
+            "rerun without a deadline (`deadline: null`; `--deadline none` on the command line), or narrow to one session"
+        ),
         "{ranked:?}"
     );
     assert!(offers(&statement), "{statement:?}");

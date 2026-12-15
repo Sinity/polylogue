@@ -119,9 +119,9 @@ async function mcpClient(child) {
     send({ jsonrpc: '2.0', method: 'notifications/initialized' });
     return async args => {
         const response = await connection.request('tools/call', {
-            name: 'polylogue_read', arguments: { operation: 'rows', arguments: args },
+            name: 'polylogue_read', arguments: { operation: 'rows', arguments: args, format: 'json' },
         });
-        return response.structuredContent ?? JSON.parse(response.content[0].text);
+        return response.structuredContent;
     };
 }
 
