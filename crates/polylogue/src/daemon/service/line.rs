@@ -1162,11 +1162,7 @@ fn execute_steps(
     for (index, step) in steps.into_iter().enumerate() {
         let verb = step.verb();
         if matches!(outcome, Outcome::ErrorAfter { .. }) {
-            reports.push(StepReport {
-                verb: verb.into(),
-                request_id: None,
-                outcome: StepOutcome::NotRun,
-            });
+            reports.push(StepReport::not_run(verb));
             continue;
         }
         let request_id = step_request(call.request_id, index);

@@ -692,7 +692,7 @@ fn setting_write_returns_its_result_and_value() {
     );
 }
 
-/// An MCP call's derived request ID is qualified with the author the daemon
+/// An MCP call's derived request ID is scoped by the author the daemon
 /// computed: two subagents of one session asking the same thing are two
 /// requests, one asking it twice is a repeat; an ID the caller chose, and
 /// any other channel, are left as they are.
@@ -705,20 +705,23 @@ fn a_derived_mcp_request_id_belongs_to_its_author() {
         ));
         caller
     };
-    let derived = request("rows", json!({}), &format!("{DERIVED_REQUEST}same-call"));
+    let derived = request(
+        "rows",
+        json!({}),
+        &format!("{}same-call", command_surface::DERIVED_REQUEST),
+    );
     let one = caller(command_surface::Via::Mcp, "claude-code:agent-a1");
     let other = caller(command_surface::Via::Mcp, "claude-code:agent-a2");
-    let first = qualified(&derived, &one).unwrap().request_id;
-    assert_eq!(qualified(&derived, &one).unwrap().request_id, first);
-    assert_ne!(qualified(&derived, &other).unwrap().request_id, first);
-    assert!(qualified(&request("rows", json!({}), "chosen"), &one).is_none());
-    assert!(
-        qualified(
-            &derived,
-            &caller(command_surface::Via::Cli, "claude-code:s1")
-        )
-        .is_none()
+    let first = scoped(&derived, &one).request_id;
+    assert_ne!(first, derived.request_id);
+    assert_eq!(scoped(&derived, &one).request_id, first);
+    assert_ne!(scoped(&derived, &other).request_id, first);
+    assert_eq!(
+        scoped(&request("rows", json!({}), "chosen"), &one).request_id,
+        "chosen"
     );
+    let cli = caller(command_surface::Via::Cli, "claude-code:s1");
+    assert_eq!(scoped(&derived, &cli).request_id, derived.request_id);
 }
 
 #[test]

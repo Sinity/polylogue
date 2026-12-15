@@ -156,18 +156,15 @@ async fn answer_call(
     tool_call_id: Option<String>,
     connection: &Arc<Connection>,
 ) -> Result<(String, Value, bool), String> {
-    // A call without its own request ID gets one derived from what it asks;
-    // the daemon qualifies it with the author it computes for the call
-    // ([`crate::daemon::handler::qualified`]), which this process, shared
-    // by a session and its subagents, cannot tell apart.
-    let derived = arguments.get("request_id").is_none_or(Value::is_null);
     // The shared declarations check the call against its tool: the row, its
-    // steps and its arguments within the tool's access.
-    let mut request = match crate::commands::declarations().parse_mcp_call_as(
-        name,
-        Value::Object(arguments),
-        &command_surface::Author::UnidentifiedAgent,
-    ) {
+    // steps and its arguments within the tool's access. A call without its
+    // own request ID gets one derived from what it asks; the daemon scopes it
+    // by the author it computes for the call
+    // ([`crate::daemon::handler::scoped`]), which this process, shared by a
+    // session and its subagents, cannot tell apart.
+    let request = match crate::commands::declarations()
+        .parse_mcp_proxy_call(name, Value::Object(arguments))
+    {
         Ok(request) => request,
         Err(failure) => {
             return match failure.suggestion() {
@@ -181,13 +178,6 @@ async fn answer_call(
             };
         }
     };
-    if derived {
-        request.request_id = format!(
-            "{}{}",
-            crate::daemon::handler::DERIVED_REQUEST,
-            request.request_id
-        );
-    }
     if request.request_id.is_empty() {
         return Err(bad_request("request_id must not be empty"));
     }

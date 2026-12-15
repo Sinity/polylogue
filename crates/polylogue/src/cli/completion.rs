@@ -234,7 +234,7 @@ pub(crate) fn step_words(before: &[String], current: &str) -> Vec<(String, Strin
                 .verbs()
                 .iter()
                 .filter(|verb| verb.verb().starts_with(current))
-                .map(|verb| (verb.verb().to_owned(), crate::commands::verb_sentence(verb)))
+                .map(|verb| (verb.verb().to_owned(), verb.sentence()))
                 .collect();
         }
     };

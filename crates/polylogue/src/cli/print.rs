@@ -121,7 +121,10 @@ pub(crate) fn line_for(
             out.push('\n');
         }
         match &step.outcome {
-            StepOutcome::Done { reply, undo: lines } => {
+            StepOutcome::Done { reply, undo: lines }
+            | StepOutcome::StoppedEarly {
+                reply, undo: lines, ..
+            } => {
                 out.push_str(&step_reply(reply, &step.verb, style, via));
                 undo.extend(lines);
             }
@@ -575,10 +578,10 @@ fn import_jobs_text(jobs: &[crate::browser::import_job::JobSummary]) -> String {
 
 /// An answer's failure line and the shared footer (position, hint,
 /// correction, candidates, missing coverage, left out, notes and next calls)
-/// for `via`. The failure line names the product code, so an agent can
-/// branch on it; the rest is the shared renderer's, which escapes control
-/// and bidirectional characters in the fields it prints. Lines written here
-/// are escaped here.
+/// for `via`. An agent's failure line is the shared `failure_line`, which
+/// names the kind and the product code, so an agent can branch on it; the
+/// rest is the shared renderer's, which escapes control and bidirectional
+/// characters in the fields it prints. Lines written here are escaped here.
 ///
 /// On the command line a request is shown as the line a person types
 /// ([`crate::protocol::person_line`]), and a candidate with several lines
@@ -597,12 +600,15 @@ pub(crate) fn answer_diagnostics(
     let mut text = String::new();
     let mut candidate_lines = String::new();
     if let Some(failure) = answer.failure() {
-        let code = escape(failure.code.as_deref().unwrap_or(failure.kind.name()));
-        let message = escape(&failure.message);
-        let _ = match style {
-            DiagnosticStyle::Agent => writeln!(text, "error ({code}): {message}"),
-            DiagnosticStyle::Cli => writeln!(text, "{code}: {message}"),
-        };
+        match style {
+            DiagnosticStyle::Agent => {
+                text.push_str(&command_surface::failure_line("error", failure))
+            }
+            DiagnosticStyle::Cli => {
+                let code = escape(failure.code.as_deref().unwrap_or(failure.kind.name()));
+                let _ = writeln!(text, "{code}: {}", escape(&failure.message));
+            }
+        }
         let mut failure = failure.clone();
         if cli && failure.candidates().iter().any(|c| c.contains('\n')) {
             for candidate in failure.candidates() {

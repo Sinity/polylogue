@@ -935,7 +935,10 @@ pub(crate) fn output(
                             super::fail_with(client.output, false, error, &[]);
                         }
                     }
-                    StepOutcome::Done { reply, undo: lines } => {
+                    StepOutcome::Done { reply, undo: lines }
+                    | StepOutcome::StoppedEarly {
+                        reply, undo: lines, ..
+                    } => {
                         state.undo.extend(lines.iter().cloned());
                         let to = delivery.destination(index);
                         let result = match reply {

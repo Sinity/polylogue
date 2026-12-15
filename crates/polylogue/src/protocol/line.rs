@@ -162,36 +162,9 @@ pub struct ResolvedRows {
     pub first: Vec<String>,
 }
 
-/// One step's request and what came of it.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct StepReport {
-    pub verb: String,
-    /// The step's own request ID, which a retried line repeats
-    pub request_id: Option<String>,
-    pub outcome: StepOutcome,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum StepOutcome {
-    Done {
-        reply: StepAnswer,
-        /// The lines that take the step's writes back, one per request
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        undo: Vec<String>,
-    },
-    Failed {
-        error: command_surface::Failure,
-    },
-    /// An earlier step failed.
-    NotRun,
-    /// A dry run: what the step would do, and the refusal it would meet.
-    WouldDo {
-        would: String,
-        refusal: Option<command_surface::Failure>,
-    },
-}
+/// One step's request and what came of it, in the shared step vocabulary.
+pub type StepReport = command_surface::StepReport<StepAnswer>;
+pub type StepOutcome = command_surface::StepOutcome<StepAnswer>;
 
 /// A finished step's reply.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
