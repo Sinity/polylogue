@@ -411,7 +411,6 @@ fn stale(answer: &crate::Result<impl std::fmt::Debug>) -> bool {
 /// A unit refused after it wrote rows takes the units already in its batch
 /// with it. They are answered as stale, so catch-up reads them again at
 /// once; the loss is counted, not reported as the writer's failure.
-#[cfg(feature = "faults")]
 #[test]
 fn a_unit_refused_mid_batch_answers_the_units_before_it_as_stale() {
     let w = test_archive();
@@ -444,7 +443,6 @@ fn a_unit_refused_mid_batch_answers_the_units_before_it_as_stale() {
 
 /// A unit refused before it changed a row (the input moved after its parse
 /// was planned) leaves the units already in its batch to commit.
-#[cfg(feature = "faults")]
 #[test]
 fn a_unit_refused_before_writing_leaves_its_batch_to_commit() {
     let w = test_archive();
@@ -468,7 +466,6 @@ fn a_unit_refused_before_writing_leaves_its_batch_to_commit() {
 /// A unit that is refused every time it writes takes one batch down, once:
 /// its input's next unit begins a batch of its own, which the units after
 /// it join.
-#[cfg(feature = "faults")]
 #[test]
 fn a_poison_unit_takes_down_one_batch_at_most() {
     let w = test_archive();
