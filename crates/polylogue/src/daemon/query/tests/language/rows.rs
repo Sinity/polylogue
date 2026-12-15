@@ -328,7 +328,7 @@ fn a_column_named_like_an_attached_list_is_refused() {
     )
     .unwrap_err();
     assert_eq!(error.code(), query_language::ErrorKind::InvalidQuery.code());
-    assert_eq!(error.position, Some(0));
+    assert_eq!(error.position.map(|span| span.offset), Some(0));
     assert!(
         error.message.lines().next().unwrap().contains("attached"),
         "{error:?}"

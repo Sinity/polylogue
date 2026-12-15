@@ -10,7 +10,7 @@ fn counting_ranked_rows_does_not_sort_the_answer() {
     let pool = w.reads().unwrap();
     let reader = pool.reader().unwrap();
     let request = ask("messages where parser");
-    let opts = options(&request);
+    let opts = crate::daemon::query::options(&reader, &request, 0).unwrap();
     let program = polylogue_store::query::compile(request.text, &opts).unwrap();
     let params = values(&program.params);
     let count_sql = program.statements.count(program.counts_near);
@@ -32,7 +32,7 @@ fn counting_fused_rows_does_not_sort_the_answer() {
     let reader = pool.reader().unwrap();
     let text = "messages where parser | union (messages where done) | fuse (messages where cwd:/home/op/morrow) | fields id | sort by id";
     let request = ask(text);
-    let opts = options(&request);
+    let opts = crate::daemon::query::options(&reader, &request, 0).unwrap();
     let program = polylogue_store::query::compile(request.text, &opts).unwrap();
     let params = values(&program.params);
     let count_sql = program.statements.count(program.counts_near);
@@ -72,7 +72,7 @@ fn counts_preserve_selected_rows_across_limits_offsets_and_shapes() {
         "messages where parser | union (messages where done) | fuse (messages where cwd:/home/op/morrow) | limit 2",
     ] {
         let request = ask(query);
-        let opts = options(&request);
+        let opts = crate::daemon::query::options(&reader, &request, 0).unwrap();
         let program = polylogue_store::query::compile(query, &opts).unwrap();
         let params = values(&program.params);
         let rows = reader.query_rows(&program).unwrap();
