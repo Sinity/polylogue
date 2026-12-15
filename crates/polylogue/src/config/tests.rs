@@ -818,3 +818,26 @@ fn the_explicit_runtime_overrides_the_login_temporary_directory() {
         Path::new("/example/runtime")
     );
 }
+
+#[test]
+fn a_named_configuration_that_does_not_exist_is_refused_by_its_path() {
+    let root = tempfile::tempdir().unwrap();
+    let process = process(root.path());
+    let refused = loaded(
+        &process,
+        Overrides {
+            config_file: Some("absent/polylogue.toml".into()),
+            ..Overrides::default()
+        },
+    )
+    .err()
+    .expect("a named configuration that does not exist is refused");
+    assert!(
+        matches!(&refused, Error::File { path, source }
+            if *path == root.path().join("absent/polylogue.toml")
+                && source.kind() == std::io::ErrorKind::NotFound),
+        "{refused}"
+    );
+    // The conventional file stays optional.
+    assert!(loaded(&process, Overrides::default()).is_ok());
+}
