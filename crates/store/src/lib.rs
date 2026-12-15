@@ -31,6 +31,7 @@ mod container_members;
 mod content;
 pub mod context;
 pub(crate) mod cost;
+pub mod devkit_checks;
 pub(crate) mod documents;
 mod encoding;
 mod events;

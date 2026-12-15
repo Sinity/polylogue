@@ -1775,7 +1775,7 @@ fn session_start(
     // Checks that failed in a checkout here with no later pass there.
     if let Some(history) = brief.checks
         && let Some(failing) = deadline.section(reader, "failing checks", || {
-            checks::failing(history, &dirs).map_err(StoreError::from)
+            polylogue_store::devkit_checks::failing(history, &dirs).map_err(StoreError::from)
         })
     {
         let failing = failing
@@ -3002,7 +3002,6 @@ fn search_brief(
     })
 }
 
-mod checks;
 mod recall;
 
 #[cfg(test)]

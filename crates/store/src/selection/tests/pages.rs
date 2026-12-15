@@ -205,17 +205,14 @@ fn pages_concatenate_to_the_unpaged_answer() {
     }
 }
 
-/// A row the query does not select, written between pages, moves no page:
-/// no selected row is skipped or repeated.
+/// A row the query does not select, written between pages, makes no
+/// page skip or repeat a selected row. A child folded into a root moves
+/// that root to its logical session's newer activity, so the pages give
+/// the answer as it reads after the write.
 #[test]
 fn a_row_written_between_pages_skips_and_repeats_nothing() {
     for text in PAGED {
         let mut f = archive();
-        let whole = {
-            let pool = f.reads().unwrap();
-            let reader = pool.reader().unwrap();
-            keys(&reader.query_rows(&program(text, 1)).unwrap())
-        };
         let paged = keys(&pages_after(&mut f, &program(text, 2), |f| {
             // A session and a message the defaults leave out, at times
             // after the first page's last row in both orders.
@@ -247,6 +244,11 @@ fn a_row_written_between_pages_skips_and_repeats_nothing() {
                 )],
             );
         }));
+        let whole = {
+            let pool = f.reads().unwrap();
+            let reader = pool.reader().unwrap();
+            keys(&reader.query_rows(&program(text, 1)).unwrap())
+        };
         assert_eq!(paged, whole, "{text}");
     }
 }

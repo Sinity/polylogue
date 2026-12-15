@@ -8,7 +8,7 @@ use std::path::Path;
 /// One command and its arguments that failed in a checkout since its last
 /// pass there (or ever).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FailingCheck {
+pub struct FailingCheck {
     pub checkout: String,
     pub command: String,
     pub args: String,
@@ -21,7 +21,7 @@ pub(crate) struct FailingCheck {
 
 /// The failing checks of `checkouts`, latest failure first. A missing
 /// history file has none; an unreadable one is an error the brief reports.
-pub(crate) fn failing(history: &Path, checkouts: &[String]) -> rusqlite::Result<Vec<FailingCheck>> {
+pub fn failing(history: &Path, checkouts: &[String]) -> rusqlite::Result<Vec<FailingCheck>> {
     if !history.exists() {
         return Ok(Vec::new());
     }
