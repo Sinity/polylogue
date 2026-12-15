@@ -678,6 +678,8 @@ fn span_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Span> {
         ends_with: r.get(18)?,
         ends_with_message: r.get(19)?,
         last_stop_reason: r.get(20)?,
+        // Read from `session_active` where needed, not with every span.
+        active: Vec::new(),
     })
 }
 fn stored(conn: &Connection, pk: i64) -> Result<Option<Span>> {
