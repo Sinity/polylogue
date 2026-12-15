@@ -53,6 +53,7 @@ axum.workspace = true
 tokio-rustls.workspace = true
 rustls-webpki.workspace = true
 rmcp.workspace = true
+mcp-relaunch.workspace = true
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 uuid.workspace = true
 ureq.workspace = true

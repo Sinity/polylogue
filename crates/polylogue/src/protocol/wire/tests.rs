@@ -1,16 +1,15 @@
-use super::identity::{accepted_options, fingerprint, native_events, shape};
+use super::identity::{fingerprint_of, native_events};
 use super::*;
-use serde_json::{Value, json};
+use serde_json::json;
 
 /// The identity is computed from the declarations this build serves, so
 /// it changes with any of them and with nothing else.
 #[test]
 fn the_identity_is_the_fingerprint_of_this_build_s_declarations() {
-    let expected = fingerprint(
+    let expected = fingerprint_of(
         crate::commands::declarations().descriptions(),
         schemars::schema_for!(OutgoingRequest<'static>).to_value(),
         native_events(),
-        accepted_options(),
     );
     assert_eq!(identity(), expected);
 }
@@ -134,93 +133,13 @@ fn this_program_sends_its_protocol_identity() {
 /// The identity follows the shape of a schema, and not its descriptions,
 /// titles or examples.
 #[test]
-fn the_identity_follows_the_shapes_not_their_descriptions() {
-    let hash = |schema: Value| canonical_json::canonical_json(&shape(schema)).unwrap();
-    let reply = serde_json::json!({
-        "type": "object",
-        "properties": {"count": {"type": "integer", "description": "How many"}},
-        "required": ["count"],
-    });
-    let described = serde_json::json!({
-        "type": "object",
-        "title": "Reply",
-        "properties": {"count": {"type": "integer", "description": "The count", "examples": [3]}},
-        "required": ["count"],
-    });
-    let renamed = serde_json::json!({
-        "type": "object",
-        "properties": {"total": {"type": "integer", "description": "How many"}},
-        "required": ["total"],
-    });
-    let added = serde_json::json!({
-        "type": "object",
-        "properties": {"count": {"type": "integer"}, "more": {"type": "boolean"}},
-        "required": ["count"],
-    });
-    assert_eq!(hash(reply.clone()), hash(described));
-    assert_ne!(hash(reply.clone()), hash(renamed));
-    assert_ne!(hash(reply), hash(added));
-}
-
-#[test]
-fn property_and_definition_names_are_part_of_the_socket_shape() {
-    // All three names are also annotation keywords in a schema object.
-    let schema = json!({
-        "properties": {
-            "title": {"$ref": "#/$defs/description", "description": "A title"},
-            "examples": {"type": "array"},
-        },
-        "$defs": {
-            "description": {"type": "string", "title": "Description"},
-        },
-    });
-    let mut changed = schema.clone();
-    changed["$defs"]["description"]["type"] = "integer".into();
-    assert_ne!(shape(schema.clone()), shape(changed));
-    let mut changed = schema.clone();
-    changed["properties"]["title"] = json!({"type": "integer"});
-    assert_ne!(shape(schema.clone()), shape(changed));
-    let mut edited = schema.clone();
-    edited["properties"]["title"]["description"] = "Help for the title".into();
-    edited["$defs"]["description"]["title"] = "Edited help".into();
-    assert_eq!(shape(schema), shape(edited));
-}
-
-#[test]
-fn literal_defaults_and_branch_shapes_are_part_of_the_socket_shape() {
-    let schema = json!({
-        "oneOf": [
-            {"properties": {"direction": {"default": {"title": "input"}}}},
-            {"properties": {"direction": {"enum": [{"examples": ["output"]}]}}},
-        ],
-        "items": {"const": {"description": "request"}},
-    });
-    for (pointer, replacement) in [
-        (
-            "/oneOf/0/properties/direction/default/title",
-            json!("answer"),
-        ),
-        (
-            "/oneOf/1/properties/direction/enum/0/examples/0",
-            json!("reply"),
-        ),
-        ("/items/const/description", json!("changed")),
-    ] {
-        let mut changed = schema.clone();
-        *changed.pointer_mut(pointer).unwrap() = replacement;
-        assert_ne!(shape(schema.clone()), shape(changed), "{pointer}");
-    }
-}
-
-#[test]
 fn only_daemon_operations_contribute_their_shapes() {
     let descriptions = crate::commands::declarations().descriptions();
     let fingerprint = |descriptions: &[command_surface::OperationDescription]| {
-        fingerprint(
+        fingerprint_of(
             descriptions,
             schemars::schema_for!(OutgoingRequest<'static>).to_value(),
             native_events(),
-            accepted_options(),
         )
     };
     let expected = fingerprint(descriptions);
@@ -258,11 +177,10 @@ fn the_envelope_and_native_event_frames_are_fingerprinted() {
         assert!(request["properties"].get(field).is_some(), "{field}");
     }
     let fingerprint = |request, events| {
-        fingerprint(
+        fingerprint_of(
             crate::commands::declarations().descriptions(),
             request,
             events,
-            accepted_options(),
         )
     };
     let expected = fingerprint(request.clone(), event_frames.clone());
@@ -280,11 +198,10 @@ fn the_envelope_and_native_event_frames_are_fingerprinted() {
 #[test]
 fn changing_a_feed_shape_or_event_label_changes_compatibility() {
     let fingerprint = |events| {
-        fingerprint(
+        fingerprint_of(
             crate::commands::declarations().descriptions(),
             schemars::schema_for!(OutgoingRequest<'static>).to_value(),
             events,
-            accepted_options(),
         )
     };
     let events = native_events();

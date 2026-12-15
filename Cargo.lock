@@ -1765,6 +1765,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "mcp-relaunch"
+version = "0.1.0"
+source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#3662581def09646a5e94a36894cd5f9133cfdee4"
+dependencies = [
+ "rmcp",
+ "rustix",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2051,6 +2063,7 @@ dependencies = [
  "jiff",
  "libc",
  "maud",
+ "mcp-relaunch",
  "mimalloc",
  "percent-encoding",
  "polylogue-engine",
