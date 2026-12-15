@@ -883,11 +883,25 @@ fn concurrent_members_count_their_shared_time_once() {
         )],
     );
     w.writer.summarize().unwrap();
-    let together = &q(&w, "sessions | measure time")["data"]["together"];
+    let time = q(&w, "sessions | measure time");
+    let together = time["data"]["together"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["session"] == "codex:busy-root")
+        .unwrap();
     // Root 10:00-10:04 and child 10:01-10:05: five minutes, not eight.
     assert_eq!(together["active_ms"], 5 * minute, "{together}");
     assert_eq!(together["summed_ms"], 8 * minute);
     assert_eq!(together["overlap_ms"], 3 * minute);
-    assert_eq!(together["sessions_timed"], 2);
-    assert_eq!(together["sessions_untimed"], 1);
+    assert_eq!(together["members_timed"], 2);
+    let once = &time["data"]["together"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["session"] == "codex:once")
+        .unwrap()
+        .clone();
+    assert_eq!(once["members_untimed"], 1);
+    assert_eq!(once["active_ms"], 0);
 }

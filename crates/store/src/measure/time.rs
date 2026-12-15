@@ -677,17 +677,31 @@ fn span_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Span> {
         ends_with: r.get(18)?,
         ends_with_message: r.get(19)?,
         last_stop_reason: r.get(20)?,
-        // Read from `session_active` where needed, not with every span.
+        // A single session's read adds its `session_active` rows.
         active: Vec::new(),
     })
 }
 fn stored(conn: &Connection, pk: i64) -> Result<Option<Span>> {
+    conn.prepare_cached(&format!(
+        "SELECT {SPAN_COLUMNS} FROM session_timing WHERE session_pk=?1"
+    ))?
+    .query_row([pk], span_row)
+    .optional()?
+    .map(|mut span| -> Result<Span> {
+        span.active = active(conn, pk)?;
+        Ok(span)
+    })
+    .transpose()
+}
+
+/// One session's stored active intervals, in order.
+fn active(conn: &Connection, pk: i64) -> Result<Vec<(i64, i64)>> {
     Ok(conn
-        .prepare_cached(&format!(
-            "SELECT {SPAN_COLUMNS} FROM session_timing WHERE session_pk=?1"
-        ))?
-        .query_row([pk], span_row)
-        .optional()?)
+        .prepare_cached(
+            "SELECT start_at,end_at FROM session_active WHERE session_pk=?1 ORDER BY start_at",
+        )?
+        .query_map([pk], |r| <(i64, i64)>::try_from(r))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 /// Survival reads all current spans in one statement, without loading party rows.
@@ -777,53 +791,70 @@ pub fn times(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<SessionTi
     .collect()
 }
 
-/// The selection's time taken together: each moment any selected session
-/// was active counted once, beside the per-session sum it differs from by
-/// the overlap. Sessions whose span is behind or has no clustered time are
-/// counted, never taken as zero.
+/// One logical session's time taken together: each moment any of its
+/// sessions was active counted once, beside the per-session sum it differs
+/// from by their overlap. Members whose span is behind or has no clustered
+/// time are counted, never taken as zero.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Together {
+    pub session: String,
     pub active_ms: i64,
     pub summed_ms: i64,
     pub overlap_ms: i64,
-    pub sessions_timed: u64,
-    pub sessions_untimed: u64,
-    pub sessions_pending: u64,
+    pub members_timed: u64,
+    pub members_untimed: u64,
+    pub members_pending: u64,
 }
 
-pub fn together(reader: &Reader<'_>, selection: &Selection) -> Result<Together> {
-    let (condition, params) = selection.session_condition("s.pk")?;
+/// [`Together`] for each logical session of the page, over its members by
+/// stored root: the membership listings and `Reader::logical_sessions` use.
+pub fn together(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<Together>> {
+    let (page, params) = selection.session_page()?;
     let conn = reader.conn()?;
-    let current = session_sql::current("s", "session_span");
-    let (timed, untimed, pending): (i64, i64, i64) = conn.query_row(
-        &format!(
-            "SELECT coalesce(sum(c AND f.clustered_ms IS NOT NULL),0),
-                    coalesce(sum(c AND f.clustered_ms IS NULL),0), coalesce(sum(NOT c),0)
-             FROM (SELECT s.pk, ({current}) AS c FROM session s WHERE {condition}) s
-             LEFT JOIN session_timing f ON f.session_pk=s.pk"
-        ),
-        rusqlite::params_from_iter(params.iter()),
-        |r| <(_, _, _)>::try_from(r),
-    )?;
-    let intervals = conn
-        .prepare(&format!(
-            "SELECT a.start_at,a.end_at FROM session s JOIN session_active a ON a.session_pk=s.pk
-             WHERE {condition} AND {current}"
-        ))?
-        .query_map(rusqlite::params_from_iter(params.iter()), |r| {
-            <(i64, i64)>::try_from(r)
+    let roots = conn
+        .prepare(&format!("SELECT s.pk,s.id {page}"))?
+        .query_map(rusqlite::params_from_iter(params), |r| {
+            <(i64, String)>::try_from(r)
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let summed_ms = intervals.iter().map(|(a, b)| b - a).sum();
-    let active_ms = merge(intervals).iter().map(|(a, b)| b - a).sum();
-    Ok(Together {
-        active_ms,
-        summed_ms,
-        overlap_ms: summed_ms - active_ms,
-        sessions_timed: timed as u64,
-        sessions_untimed: untimed as u64,
-        sessions_pending: pending as u64,
-    })
+    let current = session_sql::current("s", "session_span");
+    let mut members = conn.prepare_cached(&format!(
+        "SELECT s.pk, {current}, f.clustered_ms IS NOT NULL FROM session s
+         LEFT JOIN session_timing f ON f.session_pk=s.pk
+         WHERE s.pk=?1 OR s.pk IN (SELECT session_pk FROM session_lineage WHERE root=?2)"
+    ))?;
+    roots
+        .into_iter()
+        .map(|(pk, session)| {
+            let mut together = Together {
+                session: session.clone(),
+                active_ms: 0,
+                summed_ms: 0,
+                overlap_ms: 0,
+                members_timed: 0,
+                members_untimed: 0,
+                members_pending: 0,
+            };
+            let mut intervals = Vec::new();
+            for member in
+                members.query_map(params![pk, session], |r| <(i64, bool, bool)>::try_from(r))?
+            {
+                let (member, current, timed) = member?;
+                match (current, timed) {
+                    (false, _) => together.members_pending += 1,
+                    (true, false) => together.members_untimed += 1,
+                    (true, true) => {
+                        together.members_timed += 1;
+                        intervals.extend(active(conn, member)?);
+                    }
+                }
+            }
+            together.summed_ms = intervals.iter().map(|(a, b)| b - a).sum();
+            together.active_ms = merge(intervals).iter().map(|(a, b)| b - a).sum();
+            together.overlap_ms = together.summed_ms - together.active_ms;
+            Ok(together)
+        })
+        .collect()
 }
 
 pub fn pending(reader: &Reader<'_>, selection: &Selection) -> Result<u64> {
