@@ -1209,7 +1209,7 @@ pub(crate) fn usage(u: &Json) -> Usage {
         cache_write: n("cache_creation_input_tokens"),
         output,
         reasoning: thinking,
-        cache_write_1h: u
+        cache_write_long: u
             .get("cache_creation")
             .and_then(|c| c.u64("ephemeral_1h_input_tokens")),
         service_tier: u

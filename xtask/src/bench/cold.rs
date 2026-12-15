@@ -374,14 +374,19 @@ impl Judged<'_> {
             && !missing_any(self.status, self.unread())
     }
 
+    /// Every parsed session's rows composed: search and summaries follow.
+    pub fn composed(&self) -> bool {
+        self.parsed() && self.status["store"]["composition_pending"] == 0
+    }
+
     pub fn searched(&self) -> bool {
-        self.parsed()
+        self.composed()
             && !missing_any(self.status, &["search_text"])
             && self.status["store"]["search_pending"] == 0
     }
 
     pub fn summarized(&self) -> bool {
-        self.parsed() && !missing_any(self.status, &["session_details"]) && !self.summaries_left()
+        self.composed() && !missing_any(self.status, &["session_details"]) && !self.summaries_left()
     }
 
     /// Everything read, searchable and summarized, with nothing else
@@ -432,6 +437,7 @@ impl Observation {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Milestones {
     pub parsed: Option<f64>,
+    pub composition_complete: Option<f64>,
     pub search_complete: Option<f64>,
     pub summaries_complete: Option<f64>,
     /// The first of two polls in a row that showed everything complete.
@@ -491,6 +497,7 @@ pub fn milestones(observations: &[Observation], imports_done: Option<f64>) -> Mi
         );
         let judged = Judged { status, walked };
         first(&mut found.parsed, judged.parsed());
+        first(&mut found.composition_complete, judged.composed());
         first(&mut found.search_complete, judged.searched());
         first(&mut found.summaries_complete, judged.summarized());
         let next_converged = observations
@@ -1692,6 +1699,10 @@ pub fn run(
     }
     figures.time("first_status_seconds", Some(first_status_seconds));
     figures.time("parsed_seconds", found.parsed.filter(|_| covered));
+    figures.time(
+        "composition_complete_seconds",
+        found.composition_complete.filter(|_| covered),
+    );
     figures.time(
         "search_complete_seconds",
         found.search_complete.filter(|_| covered),

@@ -292,6 +292,7 @@ fn parent_frame(
             });
             continue;
         }
+        crate::read::require_composed(conn, &parent.to_string())?;
         let parent_pk: Option<SessionPk> = conn.value(
             "SELECT pk FROM session WHERE id=?1 AND has_transcript=1",
             [parent.to_string()],
@@ -422,6 +423,7 @@ pub(crate) fn compare_session_messages(
     left: &MessageId,
     right: &MessageId,
 ) -> Result<std::cmp::Ordering> {
+    crate::read::require_composed(conn, &target.to_string())?;
     let target_pk: SessionPk = conn
         .scalar_optional(
             "SELECT pk FROM session WHERE id=?1 AND has_transcript=1",

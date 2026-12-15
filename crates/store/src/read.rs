@@ -239,7 +239,7 @@ macro_rules! message_columns {
         "SELECT m.pk, m.id, m.role, m.prompt_kind, m.model, m.at_time, m.parent_id,
             m.input_tokens, m.cache_read_tokens, m.cache_write_tokens, m.output_tokens,
             m.reasoning_tokens, m.service_tier, m.stop_reason, m.duration_ms, m.attrs_json,
-            m.cache_write_1h_tokens, m.speed, p.hash AS version_hash, m.original_blocks,
+            m.cache_write_long_tokens, m.speed, p.hash AS version_hash, m.original_blocks,
             source_input.id AS source_input, p.chain AS source_chain,
             m.on_active_path, p.content_group, p.content_start, p.content_length,
             "
@@ -265,7 +265,7 @@ row! {
         stop_reason: Option<String>,
         duration_ms: Option<u64>,
         attrs_json: Option<String>,
-        cache_write_1h_tokens: Option<u64>,
+        cache_write_long_tokens: Option<u64>,
         speed: Option<String>,
         version_hash: Vec<u8>,
         original_blocks: Option<String>,
@@ -599,6 +599,9 @@ pub struct Status {
     /// Sessions whose summaries are pending: until they are folded, their
     /// messages and tool calls are missing from the totals.
     pub summaries_pending: u64,
+    /// Session names whose rows trail their statements: until they are
+    /// composed, reads of them answer that they are being composed.
+    pub composition_pending: u64,
     /// Why this index started empty, as its creation recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_start: Option<crate::index::file::IndexStart>,
@@ -1491,8 +1494,9 @@ impl Reader<'_> {
     }
 
     pub fn session(&self, id: &SessionId) -> Result<Option<Session>> {
-        Ok(self
-            .conn()?
+        let conn = self.conn()?;
+        require_composed(conn, &id.to_string())?;
+        Ok(conn
             .prepare_cached(&format!(
                 "SELECT {}, instructions FROM session WHERE id = ?1",
                 crate::session_row::HEADER_COLUMNS
@@ -1505,8 +1509,9 @@ impl Reader<'_> {
 
     /// The session facts and display title of a reading, without source instructions.
     pub fn session_header(&self, id: &SessionId) -> Result<Option<(Session, Option<String>)>> {
-        Ok(self
-            .conn()?
+        let conn = self.conn()?;
+        require_composed(conn, &id.to_string())?;
+        Ok(conn
             .prepare_cached(&format!(
                 "SELECT {}, {} AS display_title FROM session WHERE id = ?1",
                 crate::session_row::HEADER_COLUMNS,
@@ -1524,8 +1529,9 @@ impl Reader<'_> {
     /// The title the session is shown with ([`crate::session_sql::display_title`]).
     /// A recorded empty string stays present; a missing title stays unknown.
     pub fn display_title(&self, id: &SessionId) -> Result<Option<String>> {
-        Ok(self
-            .conn()?
+        let conn = self.conn()?;
+        require_composed(conn, &id.to_string())?;
+        Ok(conn
             .scalar_optional(
                 &format!(
                     "SELECT {} FROM session WHERE id = ?1",
@@ -1658,9 +1664,7 @@ impl Reader<'_> {
     pub(crate) fn session_pk(&self, id: &SessionId) -> Result<Option<SessionPk>> {
         let id = id.to_string();
         let conn = self.conn()?;
-        if conn.exists(crate::writer::session_rows::SESSION_COMPOSING, [&id])? {
-            return Err(StoreError::Composing(id));
-        }
+        require_composed(conn, &id)?;
         conn.value("SELECT pk FROM session WHERE id = ?1", [id])
     }
 
@@ -1827,7 +1831,7 @@ impl Reader<'_> {
                     cache_write: row.cache_write_tokens,
                     output: row.output_tokens,
                     reasoning: row.reasoning_tokens,
-                    cache_write_1h: row.cache_write_1h_tokens,
+                    cache_write_long: row.cache_write_long_tokens,
                     service_tier: row.service_tier,
                     speed: row.speed,
                 },
@@ -1938,6 +1942,7 @@ impl Reader<'_> {
             search_pending,
             search_pending_is_minimum,
             summaries_pending: count("SELECT count(*) FROM main.summary_pending")?,
+            composition_pending: count("SELECT count(*) FROM main.compose_pending")?,
             index_start: crate::index::file::IndexStart::recorded(c)?,
         })
     }
@@ -2252,4 +2257,14 @@ impl Reader<'_> {
     pub fn with_clock<T>(&self, clock: &query_language::time::Clock, f: impl FnOnce() -> T) -> T {
         self.calendar.with_clock(clock, f)
     }
+}
+
+/// Refuses a read of session `id` while its composition is pending
+/// (docs/architecture.md, composition): its rows may trail its parses, so
+/// the read answers that it is being composed, never empty or missing.
+pub(crate) fn require_composed(conn: &Connection, id: &str) -> Result<()> {
+    if conn.exists(crate::writer::session_rows::SESSION_COMPOSING, [id])? {
+        return Err(StoreError::Composing(id.to_owned()));
+    }
+    Ok(())
 }

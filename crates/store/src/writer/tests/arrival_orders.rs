@@ -871,9 +871,10 @@ fn stored(world: &World, ops: &[Op], schedule: &Schedule) -> TestArchive {
         {
             build = build.recompute(group);
         }
-        crate::writer::session_rows::set_composition_deferred(
-            schedule.deferred[n % schedule.deferred.len()],
-        );
+        build
+            .w
+            .writer
+            .defer_composition_for_test(schedule.deferred[n % schedule.deferred.len()]);
         build.arrive(*op);
         if schedule.flush[n % schedule.flush.len()] {
             flushed(&build.w);
@@ -883,7 +884,7 @@ fn stored(world: &World, ops: &[Op], schedule: &Schedule) -> TestArchive {
             }
         }
     }
-    crate::writer::session_rows::set_composition_deferred(false);
+    build.w.writer.defer_composition_for_test(false);
     if schedule.deferred.contains(&true) {
         flushed(&build.w);
         assert_storage(&build.w, &format!("deferred after {ops:?}"));
@@ -892,6 +893,7 @@ fn stored(world: &World, ops: &[Op], schedule: &Schedule) -> TestArchive {
         let stale = composed_apart_differences(&build.w, true, false);
         assert!(stale.is_empty(), "unmarked after {ops:?}\n{stale}");
         build.w = build.w.reopen_after(|_| {});
+        build.w.writer.wait_for_composition().unwrap();
         let found = composed_apart_differences(&build.w, false, false);
         assert!(
             found.is_empty(),

@@ -45,7 +45,7 @@ pub fn rows() -> Result<Vec<Vec<u8>>, serde_json::Error> {
                     cache_write: Some(n * 3),
                     output: Some(n + 1),
                     reasoning: Some(n / 2),
-                    cache_write_1h: Some(n),
+                    cache_write_long: Some(n),
                     service_tier: Some("standard".into()),
                     speed: Some("standard".into()),
                 };

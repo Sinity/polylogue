@@ -45,9 +45,7 @@ pub(in crate::writer) use messages::{
     withdraw_unrestated as withdraw_unrestated_messages, write as write_messages_of_step,
 };
 pub(crate) use pending::SESSION_COMPOSING;
-#[cfg(test)]
-pub(crate) use pending::set_composition_deferred;
-pub(in crate::writer) use pending::{composition_deferred, defer};
+pub(in crate::writer) use pending::defer;
 #[cfg(test)]
 pub(crate) use {
     events::statement_reads as event_statement_reads,
@@ -224,7 +222,7 @@ pub(super) fn compose(
     context: &Context<'_>,
     touched: ChangedNames,
 ) -> Result<super::record::MessageWork> {
-    component::compose_marks(context)?;
+    pending::compose_reached_marks(context, &touched)?;
     compose_now(context, touched)
 }
 
@@ -1363,7 +1361,7 @@ pub(super) const VALUE_COLUMNS: &[&str] = &[
     "cache_read_tokens",
     "cache_write_tokens",
     "cache_write_5m_tokens",
-    "cache_write_1h_tokens",
+    "cache_write_long_tokens",
     "reasoning_tokens",
     "speed",
     "service_tier",
@@ -1436,10 +1434,10 @@ pub(super) fn value_columns(m: &Message, time: Vec<u8>, words: i64) -> Vec<Value
         int(n(u.cache_write)),
         // The five-minute part is known only when the one-hour part is.
         int(u
-            .cache_write_1h
+            .cache_write_long
             .and(u.cache_write)
-            .and_then(|w| i64::try_from(w.saturating_sub(u.cache_write_1h.unwrap_or(0))).ok())),
-        int(n(u.cache_write_1h)),
+            .and_then(|w| i64::try_from(w.saturating_sub(u.cache_write_long.unwrap_or(0))).ok())),
+        int(n(u.cache_write_long)),
         int(n(u.reasoning)),
         text(u.speed.clone()),
         text(u.service_tier.clone()),

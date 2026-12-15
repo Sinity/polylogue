@@ -480,6 +480,12 @@ fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
                 view.time(latest.unix_ms())
             ));
         }
+        if store.composition_pending > 0 {
+            lines.push(format!(
+                "rows being composed for {} sessions",
+                count_words(store.composition_pending)
+            ));
+        }
         if store.summaries_pending > 0 {
             lines.push(format!(
                 "titles and counts pending for {} sessions",

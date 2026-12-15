@@ -259,7 +259,7 @@ the normal start continues from each:
 | a segment tail past the last recorded blob | cuts it when the segment opens; a segment holding more than that tail past the length `inputs.db` names means `inputs.db` is older than its segment (put back from a copy), and the open stops, naming both lengths, without cutting anything ([operations](operations.md#restoring-one-archive-file)) |
 | a blob recorded that no extent cites yet | keeps it: the resumed store finds the blob and does not store it again |
 | the archive ahead of the index: a chain stored further than its parse, or archive rows the index has not taken in | catch-up parses on from where each parse ends; a parse is a function of the bytes, so the rows are those an uninterrupted run would have written |
-| sessions waiting for their composition, their session summary, or texts for their search entries | the writer composes the marked sessions at its start or with its next batch; the summary worker and the search writer continue, newest first |
+| sessions waiting for their composition, their session summary, or texts for their search entries | the composition thread composes the marked sessions from the start; the summary worker and the search writer continue, newest first |
 | a source cursor behind its committed bytes | re-reads and finds the bytes already stored |
 | one step of a multi-file action done, the next not (a bundle's records partly restored, a query object no request cites yet) | the next start repeats the action; each step finds what it already wrote and writes nothing twice |
 | an export's parse between deliveries | the scan is repeated and deliveries continue after the last committed one |
@@ -484,18 +484,28 @@ store's module documentation, not of this page.
   `message_route` and `event` to their statements still hold at commit, and
   it keeps the content groups withdrawn or replaced statements named in
   `compose_released` until composition applies: a stale block never names
-  freed content, and a block row keeps its text. Reads of a marked session
-  report it pending (`Composing`), not empty or missing. A marked session
+  freed content, and a block row keeps its text. A read of one marked
+  session, its header, title, parents or reference text reports it pending
+  (`Composing`), not empty or missing; other replies list the sessions
+  being composed among what they are missing (`composition`), and status
+  counts them. A marked session
   is composed with its component, every session its rows can read or move,
   from the statements present at a read snapshot, without reading any
   composed row; the writer then writes the difference from the stored
   rows in one transaction with the session summaries, unless a mark of the
   component moved since the snapshot (`marked_at`), in which case the
   result is discarded and the marks stay. This gives the rows composing
-  each transaction in turn would have given. The writer composes what
-  earlier runs left marked when it starts and with its next transaction
-  that composes at once; ordinary transactions still compose at once, and
-  documents and events no session states are always composed at once.
+  each transaction in turn would have given. A composition thread beside
+  the writer does this: woken after each commit that leaves a mark, it
+  finds the marked components on one snapshot and composes them in the
+  parse workers lent to the writer, each on its own snapshot, and sends
+  the rows to the writer, which applies them between its batches. A
+  writer lent workers (an index being built) commits every batch with its
+  composition pending; other writers compose at once, incrementally, and
+  documents and events no session states are always composed at once. An
+  index being built is selected only once nothing is marked. At start the
+  thread composes what an earlier run left marked; a component whose
+  composition fails stays marked and is tried again once its marks move.
 - **A session and its transcript commit together.** Once the writer has
   composed a session's rows it resolves duplicates and active paths,
   including any paths through changed messages in other sessions. It writes

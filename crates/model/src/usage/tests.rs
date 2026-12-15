@@ -22,7 +22,7 @@ fn unknown_token_kinds_stay_unknown() {
     );
     assert!(
         !Usage {
-            cache_write_1h: Some(1),
+            cache_write_long: Some(1),
             ..Usage::default()
         }
         .is_empty()

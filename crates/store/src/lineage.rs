@@ -383,7 +383,9 @@ impl crate::read::Reader<'_> {
              )
              SELECT id FROM ancestors WHERE id != ?1 ORDER BY id"
         );
-        let ids: Vec<String> = self.conn()?.values(&query, [session.to_string()])?;
+        let conn = self.conn()?;
+        crate::read::require_composed(conn, &session.to_string())?;
+        let ids: Vec<String> = conn.values(&query, [session.to_string()])?;
         ids.into_iter()
             .map(|id| {
                 SessionId::parse(&id)
@@ -394,7 +396,9 @@ impl crate::read::Reader<'_> {
 
     /// The recorded session and the resumptions of that same work, in either direction.
     pub fn logical_sessions(&self, session: &SessionId) -> Result<Vec<SessionId>> {
-        let ids: Vec<String> = self.conn()?.values(
+        let conn = self.conn()?;
+        crate::read::require_composed(conn, &session.to_string())?;
+        let ids: Vec<String> = conn.values(
             "WITH RECURSIVE logical(id) AS (
                 SELECT ?1
                 UNION
@@ -417,7 +421,9 @@ impl crate::read::Reader<'_> {
     /// The newest recorded continuation, following only resume and continuation links.
     pub fn latest_continuation(&self, id: &SessionId) -> Result<Option<SessionId>> {
         let id = id.to_string();
-        let successor: Option<String> = self.conn()?.value(
+        let conn = self.conn()?;
+        crate::read::require_composed(conn, &id)?;
+        let successor: Option<String> = conn.value(
             "WITH RECURSIVE continued(id) AS (
                SELECT ?1
                UNION
@@ -455,12 +461,16 @@ impl crate::read::Reader<'_> {
 
     /// Links from `id` to its children, ordered by their coordinates.
     pub fn child_links(&self, id: &SessionId) -> Result<Vec<SessionLink>> {
-        links_where(self.conn()?, End::Parent, &id.to_string())
+        let conn = self.conn()?;
+        crate::read::require_composed(conn, &id.to_string())?;
+        links_where(conn, End::Parent, &id.to_string())
     }
 
     /// Links from `id`'s parents to it, ordered by their coordinates.
     pub fn parent_links(&self, id: &SessionId) -> Result<Vec<SessionLink>> {
-        links_where(self.conn()?, End::Child, &id.to_string())
+        let conn = self.conn()?;
+        crate::read::require_composed(conn, &id.to_string())?;
+        links_where(conn, End::Child, &id.to_string())
     }
 
     /// Current structural root and depth in this pinned read. Missing sessions

@@ -370,6 +370,7 @@ impl Reader<'_> {
     /// slash commands left out).
     pub fn prompts(&self, session: &str) -> Result<Vec<Prompt>> {
         let conn = self.conn()?;
+        crate::read::require_composed(conn, session)?;
         let mut stmt = conn.prepare_cached(
             "SELECT m.id, m.at, pl_group_body(g.body,g.at,g.length), t.start, t.length
                FROM session s

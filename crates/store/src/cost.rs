@@ -15,7 +15,7 @@ use std::sync::Arc;
 /// The `message m` columns a response's cost is computed from, in the
 /// order [`usage_at`] reads them.
 pub(crate) const USAGE_COLUMNS: &str = "m.input_tokens, m.output_tokens, m.cache_read_tokens, \
-     m.cache_write_tokens, m.reasoning_tokens, m.cache_write_1h_tokens, m.service_tier, m.speed";
+     m.cache_write_tokens, m.reasoning_tokens, m.cache_write_long_tokens, m.service_tier, m.speed";
 
 /// The usage in [`USAGE_COLUMNS`], read from `row` starting at column `first`.
 pub(crate) fn usage_at(row: &Row<'_>, first: usize) -> rusqlite::Result<Usage> {
@@ -30,7 +30,7 @@ pub(crate) fn usage_at(row: &Row<'_>, first: usize) -> rusqlite::Result<Usage> {
         cached_input: n(2)?,
         cache_write: n(3)?,
         reasoning: n(4)?,
-        cache_write_1h: n(5)?,
+        cache_write_long: n(5)?,
         service_tier: row.get(first + 6)?,
         speed: row.get(first + 7)?,
     })
@@ -40,7 +40,7 @@ pub(crate) fn usage_at(row: &Row<'_>, first: usize) -> rusqlite::Result<Usage> {
 macro_rules! cost_sql {
     () => {
         "pl_cost(m.model,m.at,m.input_tokens,m.output_tokens,m.cache_read_tokens,\
-         m.cache_write_tokens,m.reasoning_tokens,m.cache_write_1h_tokens,m.service_tier,m.speed)"
+         m.cache_write_tokens,m.reasoning_tokens,m.cache_write_long_tokens,m.service_tier,m.speed)"
     };
 }
 pub(crate) use cost_sql;
@@ -64,7 +64,7 @@ pub(crate) fn register(conn: &Connection, catalog: Arc<Catalog>) -> rusqlite::Re
             cached_input: n(4)?,
             cache_write: n(5)?,
             reasoning: n(6)?,
-            cache_write_1h: n(7)?,
+            cache_write_long: n(7)?,
             service_tier: ctx.get(8)?,
             speed: ctx.get(9)?,
         };

@@ -19,7 +19,7 @@ use super::links::RelationKey;
 use super::messages::{ConversationRow, membership, set_membership};
 use super::*;
 use crate::content::ContentPiece;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// A mark's place in its session's pending composition: the first
 /// commit it waits since, and the last commit that marked it. A mark that
@@ -61,40 +61,34 @@ fn marks_among(conn: &Connection, names: &BTreeSet<String>) -> Result<BTreeMap<S
     Ok(marks)
 }
 
+impl Mark {
+    /// The last commit that marked it.
+    pub(in crate::writer) fn marked_at(&self) -> i64 {
+        self.marked_at
+    }
+}
+
 impl<'c> ComposeInput<'c> {
     /// The components of every marked session, disjoint.
+    #[cfg(test)]
     pub(in crate::writer) fn marked(conn: &'c Connection) -> Result<Vec<Self>> {
-        let marked: Vec<String> = conn
-            .prepare_cached("SELECT session_id FROM compose_pending ORDER BY session_id")?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        let mut ids = Identities::new(conn);
-        let mut components: Vec<BTreeSet<String>> = Vec::new();
-        let mut reached = BTreeSet::new();
-        for seed in marked {
-            if reached.contains(&seed) {
-                continue;
-            }
-            let mut names = closure(conn, &mut ids, [seed])?;
-            // A component can reach an earlier one that did not reach it
-            // (an event follows a message of another session): they are
-            // composed together.
-            let mut kept = Vec::with_capacity(components.len());
-            for earlier in components {
-                if earlier.is_disjoint(&names) {
-                    kept.push(earlier);
-                } else {
-                    names.extend(earlier);
-                }
-            }
-            reached.extend(names.iter().cloned());
-            kept.push(names);
-            components = kept;
-        }
-        components
+        marked_components(conn)?
             .into_iter()
             .map(|names| Self::of_names(conn, names))
             .collect()
+    }
+
+    /// The component `names`, as [`marked_components`] found it, with its
+    /// marks read on `conn`: a worker composes it on its own snapshot.
+    pub(in crate::writer) fn of_names(
+        conn: &'c Connection,
+        names: BTreeSet<String>,
+    ) -> Result<Self> {
+        Ok(Self {
+            conn,
+            marks: marks_among(conn, &names)?,
+            names,
+        })
     }
 
     /// The component of the sessions `seeds`, as stated or shown.
@@ -107,18 +101,14 @@ impl<'c> ComposeInput<'c> {
         Self::of_names(conn, names)
     }
 
-    fn of_names(conn: &'c Connection, names: BTreeSet<String>) -> Result<Self> {
-        Ok(Self {
-            conn,
-            marks: marks_among(conn, &names)?,
-            names,
-        })
-    }
-
     /// Every session ID of the component.
-    #[cfg(test)]
     pub(in crate::writer) fn names(&self) -> &BTreeSet<String> {
         &self.names
+    }
+
+    /// The marks among the component's sessions at its snapshot.
+    pub(in crate::writer) fn marks(&self) -> &BTreeMap<String, Mark> {
+        &self.marks
     }
 
     /// Whether a session of the component is marked.
@@ -126,6 +116,50 @@ impl<'c> ComposeInput<'c> {
     pub(in crate::writer) fn is_marked(&self) -> bool {
         !self.marks.is_empty()
     }
+}
+
+/// The session IDs of each component with a marked session, disjoint.
+/// A closure can reach an earlier component that did not reach it (an
+/// event follows a message of another session); they are one component.
+pub(in crate::writer) fn marked_components(conn: &Connection) -> Result<Vec<BTreeSet<String>>> {
+    let marked: Vec<String> = conn
+        .prepare_cached("SELECT session_id FROM compose_pending ORDER BY session_id")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut ids = Identities::new(conn);
+    // Each name's component, and each component's representative after
+    // merges (a union-find over component indexes).
+    let mut owner = HashMap::<String, usize>::new();
+    let mut parent: Vec<usize> = Vec::new();
+    fn find(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    for seed in marked {
+        if owner.contains_key(&seed) {
+            continue;
+        }
+        let names = closure(conn, &mut ids, [seed])?;
+        let index = parent.len();
+        parent.push(index);
+        for name in names {
+            if let Some(&earlier) = owner.get(&name) {
+                let earlier = find(&mut parent, earlier);
+                parent[earlier] = index;
+            } else {
+                owner.insert(name, index);
+            }
+        }
+    }
+    let mut components = BTreeMap::<usize, BTreeSet<String>>::new();
+    for (name, index) in owner {
+        let root = find(&mut parent, index);
+        components.entry(root).or_default().insert(name);
+    }
+    Ok(components.into_values().collect())
 }
 
 /// Every session ID the composition of `seeds` reads or writes rows of.
@@ -847,6 +881,21 @@ pub(in crate::writer) fn stored(conn: &Connection, composed: &RowSet) -> Result<
             }
         }
     }
+    // A shown message the component decides wherever it is shown: one it
+    // composes, and one whose selected statement or member statement is
+    // the component's (its membership moves with the composition).
+    message_ids.extend(composed.messages.keys().cloned());
+    for &statement in composed.members.keys() {
+        for id in conn
+            .prepare_cached(
+                "SELECT m.id FROM message_parse p JOIN message m ON m.pk=p.message_pk WHERE p.pk=?1
+                 UNION SELECT id FROM message WHERE statement_pk=?1",
+            )?
+            .query_map([statement], |r| r.get::<_, String>(0))?
+        {
+            message_ids.insert(id?);
+        }
+    }
     let message_sql = format!(
         "SELECT m.pk,s.id,m.copy_of,{} FROM message m JOIN session s ON s.pk=m.session_pk
          WHERE m.id=?1",
@@ -1351,11 +1400,27 @@ fn remove_message_row(tx: &Connection, pk: i64, released: &mut BTreeSet<i64>) ->
     Ok(())
 }
 
-/// Composes the marked components on `context`'s own transaction, which
-/// reads its own statements, and applies them.
-pub(in crate::writer) fn compose_marks(context: &Context<'_>) -> Result<()> {
-    for input in ComposeInput::marked(context.tx)? {
-        let rows = compose_component(&input)?;
+/// Composes, on `context`'s own transaction, which reads its own
+/// statements, the components of the marked sessions among `reached`, and
+/// applies them.
+pub(in crate::writer) fn compose_marks_among(
+    context: &Context<'_>,
+    reached: &BTreeSet<String>,
+) -> Result<()> {
+    let tx = context.tx;
+    let seeds: Vec<String> = marks_among(tx, reached)?.into_keys().collect();
+    if seeds.is_empty() {
+        return Ok(());
+    }
+    let mut ids = Identities::new(tx);
+    let mut composed = BTreeSet::new();
+    for seed in seeds {
+        if composed.contains(&seed) {
+            continue;
+        }
+        let names = closure(tx, &mut ids, [seed])?;
+        composed.extend(names.iter().cloned());
+        let rows = compose_component(&ComposeInput::of_names(tx, names)?)?;
         if !apply(context, rows)? {
             return Err(StoreError::internal(
                 "a composition mark moved inside its own transaction",

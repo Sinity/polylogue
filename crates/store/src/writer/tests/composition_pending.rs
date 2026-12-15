@@ -5,7 +5,6 @@
 //! its sessions report them pending, and a later composition gives the rows
 //! of composing each transaction in turn.
 use super::*;
-use crate::writer::session_rows::set_composition_deferred;
 
 const EXPORT_RECORD: [u8; 100] = [b'e'; 100];
 
@@ -100,7 +99,7 @@ fn stored(deferred: bool) -> TestArchive {
     flushed(&w);
     w.writer.summarize().unwrap();
 
-    set_composition_deferred(deferred);
+    w.writer.defer_composition_for_test(deferred);
     // The same record sent longer restates the message in place, in
     // another content group, beside a session only it states.
     let longer = text_message("m", "s", Role::Assistant, "shown longer", None);
@@ -124,6 +123,21 @@ fn stored(deferred: bool) -> TestArchive {
         is_composing(reader.item_index(&sid("s")), "s");
         is_composing(reader.item_state(&sid("t")), "t");
         is_composing(reader.messages(&sid("s"), false), "s");
+        is_composing(reader.session(&sid("s")), "s");
+        is_composing(reader.session_header(&sid("s")), "s");
+        is_composing(reader.display_title(&sid("t")), "t");
+        is_composing(reader.child_links(&sid("s")), "s");
+        is_composing(reader.parent_links(&sid("t")), "t");
+        is_composing(reader.own_message_count(&sid("s")), "s");
+        // A reply over many sessions says which are being composed.
+        let missing = reader.missing(&[]).unwrap();
+        assert!(
+            missing.iter().any(
+                |m| m.kind == polylogue_model::missing::MissingKind::Composition
+                    && m.count.is_some_and(|n| n >= 2)
+            ),
+            "{missing:?}"
+        );
     }
     // The live file's statements, which belong to the shown message, are
     // withdrawn.
@@ -131,13 +145,14 @@ fn stored(deferred: bool) -> TestArchive {
     flushed(&w);
     w.writer.summarize().unwrap();
     assert_rows_name_stored_statements(&w);
-    set_composition_deferred(false);
+    w.writer.defer_composition_for_test(false);
     if deferred {
         let pool = ReadPool::open(&w.archive).unwrap();
         is_composing(pool.reader().unwrap().messages(&sid("s"), false), "s");
         drop(pool);
         // The next open composes what was left pending.
         let w = w.reopen_after(|_| {});
+        w.writer.wait_for_composition().unwrap();
         super::recompute::settled(&w);
         assert_rows_name_stored_statements(&w);
         return w;
@@ -155,10 +170,12 @@ fn a_pending_session_reads_as_pending_and_a_later_composition_gives_the_rows_com
     assert!(found.is_empty(), "{found}");
 }
 
+/// A transaction composed at once composes only the marked components it
+/// reaches; an unrelated one stays pending for the composition thread.
 #[test]
-fn a_transaction_composed_at_once_composes_what_earlier_ones_left_pending() {
+fn marks_an_unrelated_transaction_does_not_reach_wait_for_the_composition_thread() {
     let w = test_archive();
-    set_composition_deferred(true);
+    w.writer.defer_composition_for_test(true);
     w.store_reading(
         batch(
             "a",
@@ -171,7 +188,7 @@ fn a_transaction_composed_at_once_composes_what_earlier_ones_left_pending() {
     )
     .unwrap();
     flushed(&w);
-    set_composition_deferred(false);
+    w.writer.defer_composition_for_test(false);
     w.store_reading(
         batch(
             "b",
@@ -184,8 +201,17 @@ fn a_transaction_composed_at_once_composes_what_earlier_ones_left_pending() {
     )
     .unwrap();
     flushed(&w);
-    assert_eq!(texts(&w, "s"), ["first"]);
     assert_eq!(texts(&w, "u"), ["second"]);
+    is_composing(
+        ReadPool::open(&w.archive)
+            .unwrap()
+            .reader()
+            .unwrap()
+            .messages(&sid("s"), false),
+        "s",
+    );
+    w.writer.wait_for_composition().unwrap();
+    assert_eq!(texts(&w, "s"), ["first"]);
 }
 
 /// The marks pending now: (session, from_counter, marked_at).
@@ -219,7 +245,7 @@ fn a_composition_read_before_a_withdrawal_is_discarded_and_its_marks_stay() {
     w.store_reading(export_batch(exported), Some(&EXPORT_RECORD))
         .unwrap();
     flushed(&w);
-    set_composition_deferred(true);
+    w.writer.defer_composition_for_test(true);
     let longer = text_message("m", "s", Role::Assistant, "shown longer", None);
     w.store_reading(
         batch("a", Route::Live, 100, vec![row(0, longer)], &["s"]),
@@ -264,10 +290,68 @@ fn a_composition_read_before_a_withdrawal_is_discarded_and_its_marks_stay() {
     }
     assert_eq!(marks(&w), pending);
     assert_rows_name_stored_statements(&w);
-    set_composition_deferred(false);
+    w.writer.defer_composition_for_test(false);
     let w = w.reopen_after(|_| {});
+    w.writer.wait_for_composition().unwrap();
     super::recompute::settled(&w);
     assert!(marks(&w).is_empty());
     assert_eq!(texts(&w, "s"), ["exported"]);
     assert_rows_name_stored_statements(&w);
+}
+
+/// A writer lent parse workers commits every batch with its composition
+/// pending; the composition thread composes the components on those
+/// workers, the writer applies them, and the rows are the rows of composing
+/// each transaction at once.
+#[test]
+fn a_writer_lent_workers_composes_on_them_and_gives_the_rows_composed_at_once() {
+    let at_once = stored(false);
+    let w = test_archive();
+    let lent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&lent);
+    w.writer.lend_summary_workers(2, move |job| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::thread::spawn(job);
+        true
+    });
+    // Every batch here is waited for; commit it as catch-up would.
+    w.writer.defer_composition_for_test(true);
+    let before = crate::writer::record();
+    let shown = text_message("m", "s", Role::Assistant, "shown", None);
+    let exported = text_message("m", "s", Role::Assistant, "exported", Some("end_turn"));
+    w.store_reading(
+        batch("a", Route::Live, 0, vec![row(0, shown)], &["s"]),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    w.store_reading(export_batch(exported), Some(&EXPORT_RECORD))
+        .unwrap();
+    flushed(&w);
+    let longer = text_message("m", "s", Role::Assistant, "shown longer", None);
+    let other = text_message("n", "t", Role::User, "only here", None);
+    w.store_reading(
+        batch(
+            "a",
+            Route::Live,
+            100,
+            vec![row(0, longer), row(50, other)],
+            &["s", "t"],
+        ),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    flushed(&w);
+    assert_rows_name_stored_statements(&w);
+    withdraw_a(&w);
+    flushed(&w);
+    w.writer.wait_for_composition().unwrap();
+    assert!(marks(&w).is_empty());
+    assert_rows_name_stored_statements(&w);
+    let after = crate::writer::record();
+    assert!(after.components_applied > before.components_applied);
+    assert!(lent.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    super::recompute::settled(&w);
+    assert_eq!(texts(&w, "s"), ["exported"]);
+    let found = super::arrival_orders::differences(&at_once, &w);
+    assert!(found.is_empty(), "{found}");
 }

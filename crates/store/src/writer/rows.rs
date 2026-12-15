@@ -309,6 +309,7 @@ impl Pending {
         tx: &Connection,
         work: &mut record::MessageWork,
         foreground: &HashSet<i64>,
+        defer: bool,
     ) -> Result<std::collections::BTreeSet<i64>> {
         let counter = self.names.counter;
         let context = super::session_rows::Context {
@@ -316,7 +317,7 @@ impl Pending {
             counter,
             changes: &self.changes,
         };
-        *work = if super::session_rows::composition_deferred() {
+        *work = if defer {
             super::session_rows::defer(&context, self.names)?
         } else {
             super::session_rows::compose(&context, self.names)?
@@ -333,27 +334,22 @@ impl Pending {
     }
 }
 
-/// Composes the sessions whose composition an earlier transaction left
-/// pending: each component on a read snapshot of `index_db`, applied in a
-/// transaction of the writer `index`. A component whose marks moved since
-/// the snapshot is discarded and its marks stay; whatever remains is then
-/// composed on the writer's own transaction. Does nothing when none is
-/// marked.
-pub(super) fn compose_marked(index: &mut Connection, index_db: &std::path::Path) -> Result<()> {
-    use super::session_rows::component::{ComposeInput, apply, compose_component};
-    if !index.exists("SELECT EXISTS(SELECT 1 FROM compose_pending)", [])? {
-        let tx = index.transaction()?;
-        super::session_rows::component::release_unless_pending(&tx)?;
-        return Ok(tx.commit()?);
-    }
-    let composed = {
-        let read = crate::archive::open_read(index_db)?;
-        let snapshot = read.unchecked_transaction()?;
-        ComposeInput::marked(&snapshot)?
-            .iter()
-            .map(compose_component)
-            .collect::<Result<Vec<_>>>()?
-    };
+/// Frees the content groups deferred withdrawals released, when no
+/// composition is pending.
+pub(super) fn release_composed(index: &mut Connection) -> Result<()> {
+    let tx = index.transaction()?;
+    super::session_rows::component::release_unless_pending(&tx)?;
+    super::record::composition_pending(&tx)?;
+    Ok(tx.commit()?)
+}
+
+/// Applies components composed on read snapshots in one transaction of
+/// the writer `index`: whether each was applied, or discarded because a
+/// mark of it moved since its snapshot (its marks stay).
+pub(super) fn apply_composed(
+    index: &mut Connection,
+    composed: Vec<super::session_rows::component::RowSet>,
+) -> Result<Vec<bool>> {
     let tx = index.transaction()?;
     let counter = crate::archive::bump_counter(&tx)?;
     let changes = ChangeSummary::default();
@@ -362,14 +358,29 @@ pub(super) fn compose_marked(index: &mut Connection, index_db: &std::path::Path)
         counter,
         changes: &changes,
     };
-    for rows in composed {
-        apply(&context, rows)?;
-    }
-    super::session_rows::component::compose_marks(&context)?;
+    let applied = composed
+        .into_iter()
+        .map(|rows| super::session_rows::component::apply(&context, rows))
+        .collect::<Result<Vec<_>>>()?;
     finish_summaries(&tx, &changes, counter)?;
     super::record::composition_pending(&tx)?;
+    let violations: Vec<(String, i64, String)> = tx
+        .prepare("SELECT \"table\", rowid, parent FROM pragma_foreign_key_check")?
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get::<_, Option<i64>>(1)?.unwrap_or(-1),
+                r.get(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    if !violations.is_empty() {
+        return Err(StoreError::internal(format_args!(
+            "composed rows name rows that are gone: {violations:?}"
+        )));
+    }
     tx.commit()?;
-    Ok(())
+    Ok(applied)
 }
 
 /// Publish transcripts once after composition and leave the remaining

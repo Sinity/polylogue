@@ -137,6 +137,7 @@ impl Reader<'_> {
     /// recorded no directory.
     pub fn resume_directory(&self, id: &SessionId) -> Result<Option<String>> {
         let conn = self.conn()?;
+        crate::read::require_composed(conn, &id.to_string())?;
         let Some(SessionDirectory { pk, cwd_json }) =
             conn.maybe(&SessionDirectory::OF_ID, [id.to_string()])?
         else {

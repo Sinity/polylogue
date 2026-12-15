@@ -343,6 +343,7 @@ fn catching_up_after_a_start() {
     status.loop_status.busy = true;
     status.store = Some(crate::protocol::status::Store {
         summaries_pending: 9_400,
+        composition_pending: 0,
         search_pending: 210_000,
         ..store(11_980, 1_240_000, 270_114, 2_040)
     });

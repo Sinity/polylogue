@@ -8,7 +8,7 @@ fn catalog(input: u32) -> Arc<Catalog> {
         serde_json::from_value(json!({
             "version": "synthetic",
             "models": {"meter": {"input": input, "output": 3,
-                "cached_input": 1, "cache_write": 4, "cache_write_1h": 8,
+                "cached_input": 1, "cache_write": 4, "cache_write_long": 8,
                 "tiers": {"priority": 2, "fast": 3}}}
         }))
         .unwrap(),
@@ -22,7 +22,7 @@ fn priced(catalog: Arc<Catalog>, model: Option<&str>, usage: &Usage) -> Option<i
     conn.execute_batch(
         "CREATE TABLE message(model TEXT, at INTEGER, input_tokens INTEGER, output_tokens INTEGER,
            cache_read_tokens INTEGER, cache_write_tokens INTEGER, reasoning_tokens INTEGER,
-           cache_write_1h_tokens INTEGER, service_tier TEXT, speed TEXT)",
+           cache_write_long_tokens INTEGER, service_tier TEXT, speed TEXT)",
     )
     .unwrap();
     let n = |v: Option<u64>| v.map(|v| v as i64);
@@ -35,7 +35,7 @@ fn priced(catalog: Arc<Catalog>, model: Option<&str>, usage: &Usage) -> Option<i
             n(usage.cached_input),
             n(usage.cache_write),
             n(usage.reasoning),
-            n(usage.cache_write_1h),
+            n(usage.cache_write_long),
             usage.service_tier,
             usage.speed,
         ],
@@ -78,7 +78,7 @@ fn sql_cost_follows_the_catalog_and_keeps_unknown_apart_from_zero() {
         output: Some(1_000_000),
         reasoning: Some(500_000),
         cache_write: Some(1_000_000),
-        cache_write_1h: Some(500_000),
+        cache_write_long: Some(500_000),
         service_tier: Some("priority".into()),
         speed: Some("fast".into()),
         ..Usage::default()

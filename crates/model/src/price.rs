@@ -162,7 +162,7 @@ pub struct Price {
     /// OpenAI's twelve hours), where the vendor prices them apart from the
     /// default writes.
     #[serde(default)]
-    pub cache_write_1h: Option<Rate>,
+    pub cache_write_long: Option<Rate>,
     pub output: Rate,
     /// Rates for a response whose prompt is longer than `above` tokens.
     #[serde(default)]
@@ -186,7 +186,7 @@ struct LongContext {
     #[serde(default)]
     pub cache_write: Option<Rate>,
     #[serde(default)]
-    pub cache_write_1h: Option<Rate>,
+    pub cache_write_long: Option<Rate>,
     pub output: Rate,
 }
 
@@ -385,19 +385,19 @@ impl Catalog {
         // With `input` reported, an unknown total is one too large to count.
         let total_input = usage.total_input().ok_or(Unpriced::Unmeasured)?;
         let long = price.long.as_ref().filter(|l| total_input > l.above);
-        let (in_rate, cached_rate, write_rate, write_1h_rate, out_rate) = match long {
+        let (in_rate, cached_rate, write_rate, write_long_rate, out_rate) = match long {
             Some(l) => (
                 l.input,
                 l.cached_input,
                 l.cache_write,
-                l.cache_write_1h,
+                l.cache_write_long,
                 l.output,
             ),
             None => (
                 price.input,
                 price.cached_input,
                 price.cache_write,
-                price.cache_write_1h,
+                price.cache_write_long,
                 price.output,
             ),
         };
@@ -405,8 +405,8 @@ impl Catalog {
         // written with the default lifetime. More longer-lived writes than
         // writes, or longer-lived writes without the total they are part of,
         // is an inconsistent record, priced as unknown.
-        let write_1h = usage.cache_write_1h;
-        let write_short = match (usage.cache_write, write_1h) {
+        let write_long = usage.cache_write_long;
+        let write_short = match (usage.cache_write, write_long) {
             (None, None | Some(0)) => None,
             (None, Some(_)) => return Err(Unpriced::Unmeasured),
             (Some(w), h) => Some(w.checked_sub(h.unwrap_or(0)).ok_or(Unpriced::Unmeasured)?),
@@ -424,7 +424,7 @@ impl Catalog {
         for (kind, tokens, rate) in [
             (TokenKind::CachedInput, usage.cached_input, cached_rate),
             (TokenKind::CacheWrite, write_short, write_rate),
-            (TokenKind::CacheWrite1h, write_1h, write_1h_rate),
+            (TokenKind::CacheWriteLong, write_long, write_long_rate),
         ] {
             match (tokens, rate) {
                 (None | Some(0), _) => {}
@@ -465,7 +465,7 @@ pub enum TokenKind {
     /// Input written to a cache with the default lifetime.
     CacheWrite,
     /// Input written to a cache with the vendor's longer lifetime.
-    CacheWrite1h,
+    CacheWriteLong,
 }
 
 /// Why a response has no cost.
@@ -510,7 +510,7 @@ impl Unpriced {
                 match tokens {
                     TokenKind::CachedInput => "cache reads",
                     TokenKind::CacheWrite => "cache writes",
-                    TokenKind::CacheWrite1h => "longer-lived cache writes",
+                    TokenKind::CacheWriteLong => "longer-lived cache writes",
                 }
             ),
             Self::Unmeasured => "token counts not reported".into(),

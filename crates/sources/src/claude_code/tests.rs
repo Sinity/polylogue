@@ -449,7 +449,7 @@ fn usage_keeps_one_hour_cache_writes_and_the_speed() {
     let step = run(&main_file("s1"), &mut Default::default(), &jsonl(&[rec]), 0).unwrap();
     let u = &final_messages(&[step])[0].usage;
     assert_eq!(u.cache_write, Some(900));
-    assert_eq!(u.cache_write_1h, Some(600));
+    assert_eq!(u.cache_write_long, Some(600));
     assert_eq!(u.service_tier.as_deref(), Some("standard"));
     assert_eq!(u.speed.as_deref(), Some("fast"));
 }

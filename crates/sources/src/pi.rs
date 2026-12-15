@@ -376,7 +376,7 @@ fn parse_message(
             input: tokens["input"].as_u64(),
             cached_input: tokens["cacheRead"].as_u64(),
             cache_write: tokens["cacheWrite"].as_u64(),
-            cache_write_1h: tokens["cacheWrite1h"].as_u64(),
+            cache_write_long: tokens["cacheWriteLong"].as_u64(),
             output: tokens["output"]
                 .as_u64()
                 .and_then(|count| count.checked_sub(reasoning.unwrap_or(0))),

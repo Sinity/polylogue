@@ -550,6 +550,8 @@ pub struct Store {
     pub search_pending_is_minimum: bool,
     /// Sessions whose titles and counts are not computed yet.
     pub summaries_pending: u64,
+    /// Session names whose rows are not composed from their parses yet.
+    pub composition_pending: u64,
     /// Why this index started empty, as its creation recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_start: Option<polylogue_store::index::file::IndexStart>,
@@ -613,6 +615,7 @@ impl Store {
             search_pending: store.search_pending,
             search_pending_is_minimum: store.search_pending_is_minimum,
             summaries_pending: store.summaries_pending,
+            composition_pending: store.composition_pending,
             index_log: IndexLog::of(&polylogue_store::writer::record()),
             index_start: store.index_start,
         }

@@ -90,6 +90,7 @@ impl Settles {
         let (sender, requests) = sync_channel(64);
         let queue = Arc::new(WriterQueue {
             summary_workers: Mutex::default(),
+            composition_deferred: Default::default(),
             bulk: Mutex::new(Some(sender)),
             wake: Arc::new(Mutex::new(None)),
             location: w.archive.clone(),

@@ -859,6 +859,10 @@ impl Reader<'_> {
             missing.push(Missing::new(MissingKind::CountFromPreviousRun));
         }
         // Bounded counts: this runs for every reply.
+        let (composing, more) = bounded(conn, "SELECT 1 FROM main.compose_pending")?;
+        if composing > 0 {
+            missing.push(Missing::counted(MissingKind::Composition, composing, more));
+        }
         let (sessions, more) = bounded(conn, "SELECT 1 FROM main.summary_pending")?;
         if sessions > 0 {
             missing.push(Missing::counted(

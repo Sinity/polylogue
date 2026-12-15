@@ -937,7 +937,7 @@ fn status(caught_up: bool, parsing: &str, search: &str, derivation: &str, pendin
         "pid": 9, "caught_up": caught_up, "changes": 3, "full_scans": 1,
         "index": {"installed": {"position": {"inputs": 5, "authored": 0, "queries": 0}}},
         "missing": missing,
-        "store": {"search_pending": pending, "summaries_pending": 0, "stored_bytes": 600, "messages": 40},
+        "store": {"search_pending": pending, "summaries_pending": 0, "composition_pending": 0, "stored_bytes": 600, "messages": 40},
         "threads": [{"doing": [{"what": "answering a request"}]}],
     })
 }
@@ -1450,7 +1450,7 @@ fn stored_replay_reports_search_before_the_last_summary_without_a_folder_walk() 
             seconds,
             json!({
                 "sources":{"watching":false}, "full_scans":0, "caught_up":missing == json!([]),
-                "store":{"search_pending":0}, "missing":missing,
+                "store":{"search_pending":0,"composition_pending":0}, "missing":missing,
             }),
             &[],
             &[],
@@ -1931,6 +1931,21 @@ fn pending_summaries_keep_a_run_from_counting_as_summarized() {
         }
         .summarized()
     );
+}
+
+#[test]
+fn pending_composition_keeps_a_run_from_counting_as_composed_searched_or_summarized() {
+    let mut current = status(true, "complete", "complete", "complete", 0);
+    current["store"]["composition_pending"] = json!(4);
+    let judged = cold::Judged {
+        status: &current,
+        walked: true,
+    };
+    assert!(judged.parsed());
+    assert!(!judged.composed());
+    assert!(!judged.searched());
+    assert!(!judged.summarized());
+    assert!(!judged.converged());
 }
 
 #[test]

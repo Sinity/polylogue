@@ -954,7 +954,7 @@ fn openai_usage(u: &Json, service_tier: Option<&str>) -> Usage {
         cache_write: written,
         output,
         reasoning,
-        cache_write_1h: written_long,
+        cache_write_long: written_long,
         service_tier: service_tier
             .filter(|tier| !tier.is_empty())
             .map(str::to_owned),

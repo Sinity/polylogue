@@ -7,7 +7,7 @@ fn counts_beyond_the_sql_integer_range_are_unknown_not_wrapped() {
     message.usage.input = Some(u64::MAX);
     message.usage.output = Some(7);
     message.usage.cache_write = Some(u64::MAX);
-    message.usage.cache_write_1h = Some(1);
+    message.usage.cache_write_long = Some(1);
     archive
         .store_reading(
             batch("usage", Route::Live, 0, vec![row(0, message)], &["s"]),

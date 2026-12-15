@@ -8,54 +8,33 @@
 //! the rows composing each transaction in turn would have given.
 use super::*;
 
-static DEFERRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Commit statements without composing their session rows, so that tests
-/// read a transaction's statements while its composition is pending.
-#[cfg(test)]
-pub(crate) fn set_composition_deferred(deferred: bool) {
-    DEFERRED.store(deferred, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Whether the writer commits statements without composing them.
-pub(in crate::writer) fn composition_deferred() -> bool {
-    DEFERRED.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 /// Whether a read of session `id` must report its rows pending.
 pub(crate) const SESSION_COMPOSING: &str =
     "SELECT EXISTS(SELECT 1 FROM compose_pending WHERE session_id=?1)";
 
-/// Commits `touched`'s statements with their session rows pending. Shown
-/// documents and events no session states are composed now: no session
-/// mark can name them.
-pub(in crate::writer) fn defer(
-    context: &Context<'_>,
-    mut touched: ChangedNames,
-) -> Result<super::super::record::MessageWork> {
-    let tx = context.tx;
-    let mut work = CompositionWork::new(context, Identities::new(tx));
+/// The sessions `touched` names or reaches directly: those it states, the
+/// sessions stating or showing its messages and events, and the ends of
+/// its links. `sessionless` gets the events no session states.
+fn touched_sessions(
+    tx: &Connection,
+    ids: &mut Identities<'_>,
+    touched: &ChangedNames,
+    sessionless: &mut BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
     let mut stated = BTreeSet::new();
-    stated.append(&mut touched.sessions);
-    stated.append(&mut touched.whole);
-    stated.append(&mut touched.newly_stated);
-    stated.append(&mut touched.named_sessions);
-    stated.extend(std::mem::take(&mut touched.message_facts).into_keys());
-    stated.extend(
-        std::mem::take(&mut touched.event_rows)
-            .into_keys()
-            .flatten(),
-    );
-    stated.extend(
-        std::mem::take(&mut touched.calls)
-            .into_iter()
-            .map(|(session, _)| session),
-    );
-    let mut messages: BTreeSet<String> =
-        std::mem::take(&mut touched.messages).into_keys().collect();
-    messages.extend(std::mem::take(&mut touched.message_additions).into_keys());
+    stated.extend(touched.sessions.iter().cloned());
+    stated.extend(touched.whole.iter().cloned());
+    stated.extend(touched.newly_stated.iter().cloned());
+    stated.extend(touched.named_sessions.iter().cloned());
+    stated.extend(touched.message_facts.keys().cloned());
+    stated.extend(touched.event_rows.keys().flatten().cloned());
+    stated.extend(touched.calls.iter().map(|(session, _)| session.clone()));
+    let messages = touched
+        .messages
+        .keys()
+        .chain(touched.message_additions.keys());
     for id in messages {
-        for name in [work.ids.message(&id)?, id] {
+        for name in [ids.message(id)?, id.clone()] {
             stated.extend(
                 tx.prepare_cached(
                     "SELECT DISTINCT session_id FROM message_parse
@@ -67,10 +46,7 @@ pub(in crate::writer) fn defer(
             );
         }
     }
-    let mut events: BTreeSet<String> = std::mem::take(&mut touched.events);
-    events.extend(std::mem::take(&mut touched.event_additions).into_keys());
-    let mut sessionless = BTreeSet::new();
-    for id in events {
+    for id in touched.events.iter().chain(touched.event_additions.keys()) {
         let sessions = tx
             .prepare_cached(
                 "SELECT p.session_id FROM event_parse p WHERE pl_id_key(coalesce(p.shown_as,p.event_id))=pl_id_key(?1)
@@ -80,18 +56,14 @@ pub(in crate::writer) fn defer(
                  WHERE pl_id_key(coalesce(p.shown_as,p.event_id))=pl_id_key(?1)
                    AND coalesce(p.shown_as,p.event_id)=?1",
             )?
-            .query_map([&id], |row| row.get::<_, String>(0))?
+            .query_map([id], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if sessions.is_empty() {
-            sessionless.insert(id);
+            sessionless.insert(id.clone());
         }
         stated.extend(sessions);
     }
-    let links = std::mem::take(&mut touched.links);
-    for statement in links
-        .iter()
-        .chain(&std::mem::take(&mut touched.origin_links))
-    {
+    for statement in touched.links.iter().chain(&touched.origin_links) {
         let (parent, child, ..): (
             String,
             String,
@@ -103,6 +75,56 @@ pub(in crate::writer) fn defer(
         stated.insert(parent);
         stated.insert(child);
     }
+    for &pk in &touched.withdrawn_members {
+        stated.extend(
+            tx.prepare_cached(
+                "SELECT s.id FROM message m JOIN session s ON s.pk=m.session_pk WHERE m.pk=?1",
+            )?
+            .query_row([pk], |row| row.get::<_, String>(0))
+            .optional()?,
+        );
+    }
+    for &statement in &touched.withdrawn_events {
+        stated.extend(
+            tx.prepare_cached(
+                "SELECT s.id FROM event e JOIN session s ON s.pk=e.session_pk WHERE e.statement_pk=?1",
+            )?
+            .query_row([statement], |row| row.get::<_, String>(0))
+            .optional()?,
+        );
+    }
+    Ok(stated)
+}
+
+/// Before `touched` composes at once: composes the marked components its
+/// change reaches, whose stored rows its incremental composition would
+/// read. Marked components it does not reach stay for the composition
+/// thread.
+pub(in crate::writer) fn compose_reached_marks(
+    context: &Context<'_>,
+    touched: &ChangedNames,
+) -> Result<()> {
+    let tx = context.tx;
+    if !tx.exists("SELECT EXISTS(SELECT 1 FROM compose_pending)", [])? {
+        return Ok(());
+    }
+    let mut ids = Identities::new(tx);
+    let seeds = touched_sessions(tx, &mut ids, touched, &mut BTreeSet::new())?;
+    let reached = super::component::closure(tx, &mut ids, seeds)?;
+    super::component::compose_marks_among(context, &reached)
+}
+
+/// Commits `touched`'s statements with their session rows pending. Shown
+/// documents and events no session states are composed now: no session
+/// mark can name them.
+pub(in crate::writer) fn defer(
+    context: &Context<'_>,
+    mut touched: ChangedNames,
+) -> Result<super::super::record::MessageWork> {
+    let tx = context.tx;
+    let mut work = CompositionWork::new(context, Identities::new(tx));
+    let mut sessionless = BTreeSet::new();
+    let mut stated = touched_sessions(tx, &mut work.ids, &touched, &mut sessionless)?;
     // Rows that select a withdrawn statement leave now; the rows they
     // displace are composed with their sessions.
     for pk in std::mem::take(&mut touched.withdrawn_members) {
