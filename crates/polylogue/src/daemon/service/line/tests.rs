@@ -2122,3 +2122,84 @@ fn a_line_is_held_to_the_class_of_its_steps_and_selection() {
         Some(LatencyClass::Search)
     );
 }
+
+/// A listing waiting when the installed index is replaced wakes on a commit
+/// made after the replacement, long before its wait ends.
+#[test]
+fn a_waiting_listing_across_an_index_replacement_returns_on_a_later_commit() {
+    let d = test_daemon::start("first prompt");
+    std::thread::scope(|scope| {
+        let started = std::time::Instant::now();
+        let waiting = scope.spawn(|| {
+            Call::new(
+                "rows",
+                json!({"selection": "sessions where id:claude-code:s2", "wait": "1m"}),
+            )
+            .id("wait-across-replacement")
+            .answer(&d.daemon)
+        });
+        while d.daemon.requests.running() == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let mut rebuild = Call::new("rebuild-index", json!({}));
+        rebuild.request.deadline = command_surface::Deadline::None;
+        crate::test_answers::ok(rebuild.answer(&d.daemon));
+        std::fs::write(
+            d.home.join(".claude/projects/-p/s2.jsonl"),
+            polylogue_testkit::claude_user("u2", "s2", "second prompt"),
+        )
+        .unwrap();
+        let answer = waiting.join().unwrap();
+        let listing = answer
+            .value()
+            .unwrap_or_else(|| panic!("{answer:?}"))
+            .clone();
+        assert_eq!(
+            listing["reply"]["rows"][0]["id"], "claude-code:s2",
+            "{listing}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "the listing waited out its wait"
+        );
+    });
+}
+
+/// A listing waiting across an index replacement still stops at once when
+/// its request is cancelled.
+#[test]
+fn cancelling_a_listing_waiting_across_an_index_replacement_wakes_it() {
+    use polylogue_store::{cancellation::CancelOnDrop, read::limit::ReadLimit};
+    let d = test_daemon::start("first prompt");
+    let limit = ReadLimit::without_deadline(Default::default());
+    let request = Call::new(
+        "rows",
+        json!({"selection": "sessions where id:claude-code:never", "wait": "1m"}),
+    )
+    .within(&limit);
+    std::thread::scope(|scope| {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let _stop = CancelOnDrop::new(limit.cancellation.clone());
+        let daemon = &d.daemon;
+        scope.spawn(move || {
+            let _ = send.send(request.answer(daemon));
+        });
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while limit.stage() != Some("listing wait") {
+            assert!(
+                std::time::Instant::now() < until,
+                "the listing did not wait"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let mut rebuild = Call::new("rebuild-index", json!({}));
+        rebuild.request.deadline = command_surface::Deadline::None;
+        crate::test_answers::ok(rebuild.answer(&d.daemon));
+        limit.cancellation.cancel();
+        let reply = receive
+            .recv_timeout(std::time::Duration::from_secs(4))
+            .expect("cancellation did not wake the listing");
+        assert_eq!(refusal(reply).code.as_deref(), Some("cancelled"));
+    });
+}

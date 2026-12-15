@@ -1193,3 +1193,54 @@ fn a_summary_past_due_counts_without_a_new_snapshot() {
         [Missing::counted(SessionDetails, 6, false)]
     );
 }
+
+/// `status --wait` for a change made only after an index replacement
+/// answers on that change, not at its wait's end.
+#[test]
+fn a_status_wait_across_an_index_replacement_answers_on_a_later_commit() {
+    use crate::test_daemon::Call;
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+
+    let daemon = crate::test_daemon::start("synthetic source");
+    let d = &daemon.daemon;
+    let mut first = Call::new("status", json!({"wait":"60s"}));
+    first.request.deadline = command_surface::Deadline::None;
+    let before = crate::protocol::into_value(first.answer(d)).unwrap();
+    let mut rebuild = Call::new("rebuild-index", json!({}));
+    rebuild.request.deadline = command_surface::Deadline::None;
+    crate::test_answers::ok(rebuild.answer(d));
+    let mut settled = Call::new("status", json!({"wait":"60s"}));
+    settled.request.deadline = command_surface::Deadline::None;
+    let settled = crate::protocol::into_value(settled.answer(d)).unwrap();
+    assert!(
+        settled["changes"].as_u64() >= before["changes"].as_u64(),
+        "{settled}"
+    );
+    std::thread::scope(|scope| {
+        let started = Instant::now();
+        let waiting = scope.spawn(|| {
+            let mut wait = Call::new(
+                "status",
+                json!({"wait":"60s", "after_changes":settled["changes"]}),
+            );
+            wait.request.deadline = command_surface::Deadline::None;
+            crate::protocol::into_value(wait.answer(d)).unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        std::fs::write(
+            daemon.home.join(".claude/projects/-p/s2.jsonl"),
+            polylogue_testkit::claude_user("u2", "s2", "after the replacement"),
+        )
+        .unwrap();
+        let answer = waiting.join().unwrap();
+        assert!(
+            answer["changes"].as_u64() > settled["changes"].as_u64(),
+            "{answer}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "status waited out its wait: {answer}"
+        );
+    });
+}
