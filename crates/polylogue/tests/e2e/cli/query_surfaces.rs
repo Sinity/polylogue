@@ -152,7 +152,7 @@ fn surface_answer(
             let reply = mcp.request(
                 "tools/call",
                 json!({"name":"polylogue_read", "arguments":{
-                    "operation":"rows", "arguments":{"selection":text}, "request_id":uuid::Uuid::now_v7().to_string()
+                    "operation":"rows", "arguments":{"selection":text}, "format":"json", "request_id":uuid::Uuid::now_v7().to_string()
                 }}),
             );
             assert!(reply["error"].is_null(), "{reply}");
@@ -212,7 +212,7 @@ fn running_managed_mcp_reads_each_daemon_after_an_archive_cutover() {
         let reply = mcp.request(
             "tools/call",
             json!({"name":"polylogue_read", "arguments":{
-                "operation":"status", "arguments":{}, "request_id":uuid::Uuid::now_v7().to_string()
+                "operation":"status", "arguments":{}, "format":"json", "request_id":uuid::Uuid::now_v7().to_string()
             }}),
         );
         let answer: command_surface::Answer<Value> =
@@ -266,7 +266,9 @@ fn mcp_and_socket_briefs_are_the_same_and_record_no_delivery() {
     let reads = polylogue_store::ReadPool::observe(&archive).unwrap();
     let mut mcp = Mcp::start(&env);
     for (source, request_id, empty) in [
-        ("startup", "native-context-startup", false),
+        // A brief asked for over a tool carries no manual (the tool's
+        // instructions do), so an empty directory's brief is empty.
+        ("startup", "native-context-startup", true),
         ("resume", "native-context-resume", true),
     ] {
         let position = reads.reader().unwrap().read_position().unwrap();
@@ -319,7 +321,7 @@ fn mcp_and_socket_briefs_are_the_same_and_record_no_delivery() {
         );
         assert_eq!(expected["prepared"]["empty"], empty);
         assert!(
-            expected["prepared"]["text"]
+            !expected["prepared"]["text"]
                 .as_str()
                 .unwrap()
                 .contains(request_id),
@@ -331,6 +333,7 @@ fn mcp_and_socket_briefs_are_the_same_and_record_no_delivery() {
                 "operation":"rows",
                 "arguments":{"steps":[{"verb":"brief", "cwd":"/synthetic", "source":source}]},
                 "request_id":request_id,
+                "format":"json",
             }}),
         );
         assert!(reply["error"].is_null(), "{reply}");

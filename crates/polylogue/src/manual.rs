@@ -19,7 +19,7 @@ pub fn text() -> String {
     );
     let verbs = crate::daemon::verbs::declarations();
     for tool in crate::commands::Tool::ALL {
-        let _ = writeln!(text, "\n## `{}`\n", tool.name());
+        let _ = writeln!(text, "\n### `{}`\n", tool.name());
         for verb in verbs.verbs() {
             if verb.offered_to_agents() && verb.access() == tool.access().surface() {
                 let _ = writeln!(text, "- step `{}`: {}", verb.signature(), verb.sentence());
@@ -34,11 +34,17 @@ pub fn text() -> String {
                 .filter(|arg| !arg.calling_process && arg.name != "request_id")
                 .map(|arg| arg.name.as_str())
                 .collect();
+            // The line has no command word: its CLI form is the selection
+            // and its verbs.
+            let cli = if command.cli == crate::commands::Cli::Line {
+                "polylogue 'SELECTION' [VERB …]".to_owned()
+            } else {
+                format!("polylogue {}", command.cli_words().join(" "))
+            };
             let _ = writeln!(
                 text,
-                "- `{}` (CLI `{}`): {}; arguments: {}",
+                "- `{}` (CLI `{cli}`): {}; arguments: {}",
                 command.name,
-                command.cli_words().join(" "),
                 command.help,
                 if arguments.is_empty() {
                     "none".to_owned()

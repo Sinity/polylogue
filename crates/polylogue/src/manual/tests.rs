@@ -7,22 +7,23 @@ fn the_manual_lists_each_tool_with_its_operations_and_arguments() {
     // Each operation is listed under its own tool's heading, which is the
     // last occurrence of the heading (the guide comes first).
     let section = |tool: crate::commands::Tool| {
-        let heading = format!("\n## `{}`\n", tool.name());
+        let heading = format!("\n### `{}`\n", tool.name());
         let start = manual
             .rfind(&heading)
             .unwrap_or_else(|| panic!("{} has no section", tool.name()))
             + heading.len();
         let rest = &manual[start..];
-        &rest[..rest.find("\n## `").unwrap_or(rest.len())]
+        &rest[..rest.find("\n### `").unwrap_or(rest.len())]
     };
     for tool in crate::commands::Tool::ALL {
         let body = section(tool);
         for command in crate::mcp::operations(tool) {
-            let prefix = format!(
-                "- `{}` (CLI `{}`): ",
-                command.name,
-                command.cli_words().join(" ")
-            );
+            let cli = if command.cli == crate::commands::Cli::Line {
+                "polylogue 'SELECTION' [VERB …]".to_owned()
+            } else {
+                format!("polylogue {}", command.cli_words().join(" "))
+            };
+            let prefix = format!("- `{}` (CLI `{cli}`): ", command.name);
             let line = body
                 .lines()
                 .find(|line| line.starts_with(&prefix))

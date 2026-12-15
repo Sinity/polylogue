@@ -28,7 +28,7 @@ pub(super) fn collect(
             "page {pages} made no progress"
         );
         if bounded {
-            // The MCP frame contains both the rendered and structured replies.
+            // A JSON frame carries the answer as data and as its text.
             assert!(
                 wire_bytes < 44_000,
                 "page {pages} took {wire_bytes} wire bytes"
@@ -93,7 +93,12 @@ pub(super) fn structured_read_without_deadline(
 }
 
 fn read_on_peer(peer: &mut Peer, request: &RunnableRequest) -> Result<(ReadPage, usize), String> {
-    let projected = crate::commands::declarations().mcp_call(request).unwrap();
+    // The typed page travels as structured data with `format: json`.
+    let request = RunnableRequest {
+        format: command_surface::Format::Json,
+        ..request.clone()
+    };
+    let projected = crate::commands::declarations().mcp_call(&request).unwrap();
     assert_eq!(projected["arguments"].get("deadline"), Some(&Value::Null));
     let (reply, wire_bytes) = peer.request_with_wire_bytes(json!({
         "jsonrpc":"2.0", "id":uuid::Uuid::now_v7().to_string(), "method":"tools/call", "params":projected
@@ -137,9 +142,11 @@ pub(crate) fn execute_ready(
     archive: &HomePaths,
     ready: &ReadyCall,
 ) -> Result<ReadPage, command_surface::Failure> {
-    let projected = crate::commands::declarations()
-        .mcp_call(&ready.request)
-        .unwrap();
+    let request = RunnableRequest {
+        format: command_surface::Format::Json,
+        ..ready.request.clone()
+    };
+    let projected = crate::commands::declarations().mcp_call(&request).unwrap();
     let name = projected["name"].as_str().expect("generated MCP tool name");
     let arguments = projected["arguments"]
         .as_object()
@@ -273,4 +280,43 @@ fn an_omitted_read_deadline_stays_default_in_the_next_call() {
     assert!(read.cursor.is_some());
     let continued = execute_ready(&archive, &next).unwrap();
     assert_eq!(continued.snapshot.selection, page.snapshot.selection);
+}
+
+/// In text mode a model reads the page and, after it, the call that reads
+/// the next one, which runs unchanged.
+#[test]
+fn a_text_page_ends_with_its_runnable_continuation() {
+    let source = "synthetic continued prompt ".repeat(1000);
+    let daemon = test_daemon::start(&source);
+    let archive = polylogue_store::paths::HomePaths::of(&daemon.daemon.archive.root);
+    let mut peer = Peer::initialized(&archive);
+    let request = RunnableRequest {
+        deadline: command_surface::Deadline::None,
+        ..RunnableRequest::new(
+            "rows",
+            json!({"selection":"session:claude-code:s1", "steps":[{"verb":"read", "budget":256}]}),
+            "text-continuation",
+        )
+    };
+    let projected = crate::commands::declarations().mcp_call(&request).unwrap();
+    let reply = peer.request(json!({
+        "jsonrpc":"2.0", "id":1, "method":"tools/call", "params":projected
+    }));
+    let result = &reply["result"];
+    assert_eq!(result["isError"], false, "{reply}");
+    assert!(result["structuredContent"].is_null(), "{reply}");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    let call = text
+        .lines()
+        .find_map(|line| line.strip_prefix("next: next page: polylogue_read "))
+        .unwrap_or_else(|| panic!("no continuation: {text}"));
+    let arguments: Value = serde_json::from_str(call).unwrap();
+    let reply = peer.request(json!({
+        "jsonrpc":"2.0", "id":2, "method":"tools/call",
+        "params": {"name": "polylogue_read", "arguments": arguments}
+    }));
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let second = reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert_ne!(second, text);
+    assert!(second.contains("synthetic continued prompt"), "{second}");
 }

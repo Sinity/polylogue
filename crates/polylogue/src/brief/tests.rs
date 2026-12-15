@@ -1012,7 +1012,7 @@ fn brief_of(
             reader,
             pending_deliveries: &[],
             coverage: None,
-            delivery_id,
+            delivery_id: Some(delivery_id),
             context,
             ranking_identity: None,
             near: None,
@@ -1267,7 +1267,7 @@ fn takeover_keeps_prompts_without_inventing_a_count_or_an_absent_goal() {
             &SessionId::parse(id).unwrap(),
             false,
             10_000,
-            "takeover",
+            Some("takeover"),
             &fixture_context(Timestamp::from_unix_ms(T0).unwrap()),
         )
         .unwrap()

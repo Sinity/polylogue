@@ -24,6 +24,8 @@ pub fn help(arguments: &Value, cursor: Option<&str>) -> Result<Value, Failure> {
     let subject = match topic {
         "units" | "fields" | "transforms" | "capabilities" | "views" => topic,
         "query" => "syntax",
+        // Help and completion name the brief's forms by what they do.
+        "takeover" | "recall" => return help(&json!({"topic": "brief"}), cursor),
         "kinds" | "keys" | "saved" => {
             return Err(
                 crate::protocol::not_built(&format!("help {topic}"), "terminal.md#help").into(),
@@ -40,8 +42,10 @@ pub fn help(arguments: &Value, cursor: Option<&str>) -> Result<Value, Failure> {
                     "examples": crate::daemon::verbs::examples(topic),
                 }));
             }
-            if commands::is_cli_command(topic) {
-                return Ok(command_help(topic));
+            if commands::is_cli_command(topic.split(' ').next().unwrap_or(topic))
+                && let Some(help) = command_help(topic)
+            {
+                return Ok(help);
             }
             return Err(Failure::bad_value(format!(
                 "help {topic}: no such topic, verb or command; topics: query, units, fields, transforms, views, capabilities"
@@ -58,12 +62,12 @@ pub fn help(arguments: &Value, cursor: Option<&str>) -> Result<Value, Failure> {
 
 /// `help COMMAND`: each row of the command (`dev` has several) with its
 /// sentence, why it is a command, its options and its examples.
-fn command_help(command: &str) -> Value {
+fn command_help(command: &str) -> Option<Value> {
     let rows: Vec<Value> = COMMANDS
         .iter()
         .filter(|row| {
             matches!(row.cli, commands::Cli::Subcommand | commands::Cli::Hidden)
-                && row.name.split(' ').next() == Some(command)
+                && (row.name == command || row.name.starts_with(&format!("{command} ")))
         })
         .map(|row| {
             let arguments: Vec<_> = crate::cli::arguments_of(row)
@@ -79,7 +83,7 @@ fn command_help(command: &str) -> Value {
             })
         })
         .collect();
-    json!({"command": command, "rows": rows})
+    (!rows.is_empty()).then(|| json!({"command": command, "rows": rows}))
 }
 
 /// What each view of `read` shows and what it reads, as docs/reading.md
@@ -194,7 +198,7 @@ fn summary() -> String {
         "any line  --explain (how it is read, runs nothing) · --dry-run (what it would do) · --all (every matched row)".to_owned(),
         "words     a word that is also a command runs the command; inner quotes search for it: polylogue '\"status\"'".to_owned(),
         "try       polylogue 'repo:polylogue since:7d'  ·  polylogue @1 note 'jittered backoff' --as decision".to_owned(),
-        "more      polylogue help VERB · help query · help fields · help units · help transforms · help capabilities · help --all".to_owned(),
+        "more      polylogue help VERB · help query · help fields · help units · help transforms · help views · help capabilities · help --all".to_owned(),
     ]
     .join("\n")
         + "\n"

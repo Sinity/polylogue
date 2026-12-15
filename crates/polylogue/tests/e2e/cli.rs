@@ -2330,7 +2330,9 @@ fn streamed_read_deadline_prints_its_hint_and_next_command() {
     assert_eq!(
         text.lines()
             .find(|line| line.starts_with("polylogue: hint:")),
-        Some("polylogue: hint: rerun with `--deadline none`, or narrow to one session")
+        Some(
+            "polylogue: hint: rerun without a deadline (`deadline: null`; `--deadline none` on the command line), or narrow to one session"
+        )
     );
     let next = text
         .lines()

@@ -26,6 +26,7 @@ pub struct ReadStep {
     #[serde(flatten)]
     pub options: ReadOptions,
     /// Keep printing what the rows' sessions do; the last step of its line
+    /// (the command line only: a model reads again to continue)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub follow: bool,
     /// The document encoding

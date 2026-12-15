@@ -177,9 +177,13 @@ fn read_tool_refuses_write_step() {
     let next = &answer.envelope.next[0];
     assert_eq!(next.request.arguments, call["arguments"]);
     assert_eq!(next.request.deadline, command_surface::Deadline::None);
-    // The label is the corrected call, whole: the tool name, then the call.
-    let corrected: Value =
-        serde_json::from_str(next.label.strip_prefix("polylogue_write ").unwrap()).unwrap();
+    // The corrected call as a model writes it: the tool name, then the call.
+    let corrected: Value = serde_json::from_str(
+        corrected_call(next)
+            .strip_prefix("polylogue_write ")
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(corrected["arguments"], call["arguments"], "{}", next.label);
 }
 
@@ -250,7 +254,7 @@ fn mcp_step_failure_keeps_undo_and_skipped_steps() {
         answer.value().unwrap()["reply"]["steps"][2]["outcome"]["status"],
         "not_run"
     );
-    let undo = r"printf '%s\n' 'annotation:step-failure-1@step-failure-1' | polylogue --request-id step-failure-1-undo - withdraw";
+    let undo = r"polylogue --request-id step-failure-1-undo -- 'annotation:step-failure-1@step-failure-1' withdraw";
     let reports = &answer.value().unwrap()["reply"]["steps"];
     assert_eq!(reports[0]["outcome"]["undo"], json!([undo]));
     assert_eq!(reports[1]["outcome"]["error"]["kind"], "bad_request");
@@ -350,8 +354,12 @@ fn set_listing_is_read_access() {
     let next = &refused.envelope.next[0];
     assert_eq!(next.request.operation, "set");
     assert_eq!(next.request.arguments, call["arguments"]);
-    let corrected: Value =
-        serde_json::from_str(next.label.strip_prefix("polylogue_write ").unwrap()).unwrap();
+    let corrected: Value = serde_json::from_str(
+        corrected_call(next)
+            .strip_prefix("polylogue_write ")
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(corrected["operation"], "set", "{}", next.label);
     assert_eq!(corrected["arguments"], call["arguments"], "{}", next.label);
     let (_, unchanged, failed) = invoke(daemon.daemon.archive.paths(), Tool::Read, show);
@@ -376,7 +384,8 @@ fn import_provider_is_act_access() {
         assert_eq!(next.request.operation, "import");
         assert_eq!(next.request.arguments, call["arguments"]);
         let corrected: Value =
-            serde_json::from_str(next.label.strip_prefix("polylogue_act ").unwrap()).unwrap();
+            serde_json::from_str(corrected_call(next).strip_prefix("polylogue_act ").unwrap())
+                .unwrap();
         assert_eq!(corrected["operation"], "import");
         assert_eq!(corrected["arguments"], call["arguments"]);
         let (_, accepted, failed) = invoke(&archive, Tool::Act, corrected);
@@ -486,6 +495,7 @@ fn mcp_and_cli_print_the_same_step_text() {
     assert_eq!(
         format_answer(
             crate::commands::command("rows").unwrap(),
+            &serde_json::Value::Null,
             &answer,
             command_surface::Format::Text
         ),
@@ -553,4 +563,12 @@ fn preview_refusal_is_advice_without_an_execution_error() {
     assert_eq!(outcome["status"], "would_do");
     assert_eq!(outcome["refusal"]["kind"], "bad_request");
     assert_eq!(text.matches("unknown-kind").count(), 1, "{text}");
+}
+
+/// The refusal's next request as the call a model writes.
+fn corrected_call(next: &command_surface::Next) -> String {
+    assert_eq!(next.label, "corrected call");
+    crate::commands::declarations()
+        .follow_up(command_surface::Via::Mcp, &next.request)
+        .unwrap()
 }

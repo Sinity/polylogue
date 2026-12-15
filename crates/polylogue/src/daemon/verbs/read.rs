@@ -21,9 +21,25 @@ pub(crate) struct Read;
 impl Verb for Read {
     type Step = ReadStep;
     const NAME: &'static str = "read";
+    const EXAMPLES: &'static [&'static str] = &[
+        "polylogue latest read --view dialogue",
+        "polylogue 'tool_calls where outcome:error since:1d' read --around 2",
+    ];
     const ROWS: RowRule = RowRule::Any;
     const ACCESS: ToolAccess = ToolAccess::Read;
-    fn run(step: ReadStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
+    fn run(
+        mut step: ReadStep,
+        selection: &Selection,
+        call: &Call<'_>,
+    ) -> Result<StepDone, Failure> {
+        // A step without its own budget reads within the call's.
+        if step.budget.is_default() {
+            step.budget = match call.budget {
+                command_surface::TokenBudget::Tokens(tokens) => ReadBudget::Tokens(tokens.into()),
+                command_surface::TokenBudget::Unlimited => ReadBudget::Unlimited,
+                command_surface::TokenBudget::Default => ReadBudget::Default,
+            };
+        }
         if step.follow {
             return Err(Reason::FollowStreams {}.into());
         }

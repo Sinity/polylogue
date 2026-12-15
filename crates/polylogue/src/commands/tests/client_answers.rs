@@ -85,16 +85,38 @@ fn cli_answer(w: &test_daemon::TestDaemon, request: &RunnableRequest) -> (Answer
     (shown, Some(exit))
 }
 
-/// The MCP answer for the same request through its declared operation.
+/// The MCP answer for the same request through its declared operation. The
+/// structured answer travels with `format: json`, which the calls it offers
+/// keep; without it they are the other clients' calls.
 fn mcp_answer(w: &test_daemon::TestDaemon, request: &RunnableRequest) -> Answer {
+    fn without_json_format(value: &mut Value) {
+        match value {
+            Value::Object(object) => {
+                if object.contains_key("request_id")
+                    && object.contains_key("operation")
+                    && object.get("format") == Some(&Value::from("json"))
+                {
+                    object.remove("format");
+                }
+                object.values_mut().for_each(without_json_format);
+            }
+            Value::Array(items) => items.iter_mut().for_each(without_json_format),
+            _ => {}
+        }
+    }
     let answer = crate::mcp::tests::structured_request(w.daemon.archive.paths(), request);
-    crate::protocol::into_value(answer).map_err(|error| {
-        format!(
-            "{}: {}",
-            error.code.as_deref().unwrap_or_default(),
-            error.message
-        )
-    })
+    crate::protocol::into_value(answer)
+        .map(|mut value| {
+            without_json_format(&mut value);
+            value
+        })
+        .map_err(|error| {
+            format!(
+                "{}: {}",
+                error.code.as_deref().unwrap_or_default(),
+                error.message
+            )
+        })
 }
 
 fn http_answer(web: &Arc<crate::web::Web>, c: &Command, call: &RunnableRequest) -> (Answer, Exit) {

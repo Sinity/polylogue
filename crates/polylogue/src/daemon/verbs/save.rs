@@ -105,7 +105,7 @@ fn reply(
     >,
     call: &Call<'_>,
 ) -> Result<StepDone, Failure> {
-    super::committed_step(answer, call.request_id, |result| {
+    super::committed_step(answer, call, |result| {
         let mut report = result
             .save
             .expect("Save transaction returns its resolved outcomes");
