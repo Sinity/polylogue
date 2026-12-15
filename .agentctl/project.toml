@@ -66,6 +66,8 @@ pool = "service"
 result = "exit"
 timeout_seconds = 0
 cache = "none"
+# Two queues would test and land the same pull requests twice.
+singleton = true
 
 [operations.package]
 description = "Full locked Nix checks: package, source, modules and services"
