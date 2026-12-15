@@ -10,7 +10,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("otel-genai", 2);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("otel-genai", 3);
 
 mod spans;
 mod stream;
