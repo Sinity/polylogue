@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ProviderScheduler } from "../src/background/provider.js";
 import { start } from "../src/background/main.js";
-import { attachmentInPage, chatActionInPage, observeInPage, submitInPage } from "../src/actions/chatgpt.js";
+import { attachmentInPage, chatActionInPage, failureOutcome, observeInPage, submitInPage } from "../src/actions/chatgpt.js";
 import { PROVIDERS } from "../src/background/tabs.js";
 import { JSDOM } from "jsdom";
 import { event, fakeChrome, json, portPair, until } from "./support/fake_chrome.js";
@@ -86,6 +86,24 @@ describe("the ChatGPT page script", () => {
       resources: ["https://chatgpt.com/backend-api/conversation/tmp-1", "https://chatgpt.com/backend-api/me"],
     });
     expect(await window.polylogueProvider.currentConversation()).toEqual({ id: "tmp-1", temporary: true });
+  });
+
+  it("finds a temporary chat's ID in the page's paged conversation read", async () => {
+    const { window } = page("https://chatgpt.com/?temporary-chat=true", ["content/chatgpt.js"], {
+      resources: ["https://chatgpt.com/backend-api/conversations/tmp-2?num_turns=10&include_has_versions=true",
+        "https://chatgpt.com/backend-api/conversations?offset=0&limit=28"],
+    });
+    expect(await window.polylogueProvider.currentConversation()).toEqual({ id: "tmp-2", temporary: true });
+  });
+
+  it("sees an answer being written from the composer's stop button", () => {
+    const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js"], {
+      html: '<form data-composer-placement="thread"><button aria-label="Start Voice"></button></form>',
+    });
+    expect(window.polylogueProvider.generating()).toBe(false);
+    window.document.querySelector("form").insertAdjacentHTML("beforeend", '<button aria-label="Stop answering"></button>');
+    expect(window.polylogueProvider.generating()).toBe(true);
+    window.close();
   });
 
   it("observes a fresh workspace even on consecutive empty lists", async () => {
@@ -577,6 +595,18 @@ describe("the in-page panel", () => {
     rail.stop();
     window.close();
   });
+
+  it("anchors the chip to the laid-out Usage button outside the navigation", () => {
+    const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js"], {
+      html: `<aside><nav><button aria-label="Open profile menu"></button></nav><div><button aria-label="Usage"></button></div></aside><main></main>`,
+    });
+    const doc = window.document;
+    Object.defineProperty(window, "innerHeight", { value: 800, configurable: true });
+    doc.querySelector('button[aria-label="Open profile menu"]').getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 0 });
+    doc.querySelector('button[aria-label="Usage"]').getBoundingClientRect = () => ({ left: 12, top: 740, width: 36, height: 36 });
+    expect(window.polylogueProvider.chipPlace(doc)).toEqual({ left: 12, bottom: 68 });
+    window.close();
+  });
 });
 
 it.each(["message IDs", "search wrappers", "ambiguous IDs"])("reads one post-click ChatGPT turn from %s", async (layout) => {
@@ -682,6 +712,112 @@ it("refuses a requested effort on an account whose model switcher has no effort 
   expect(result.ok).toBe(false);
   expect(result.detail).toContain("unsupported effort");
   window.close();
+});
+
+/** ChatGPT's current composer: a rich-text textbox, a mode menu and a model picker. */
+function currentComposer({ mode = "ChatGPT", effort = "high", checked = "Default" } = {}) {
+  const item = (name) => `<div role="menuitemradio" aria-checked="${name === checked}">${name}</div>`;
+  return `<main><div id="messages"></div></main>
+    <button aria-label="Switch mode, current mode: ${mode}">${mode}</button>
+    <form data-composer-placement="thread">
+      <input type="file" accept="image/*,video/*" multiple aria-label="Attach photos or videos">
+      <input type="file" multiple aria-label="Attach files">
+      <div contenteditable="true" role="textbox" class="ProseMirror"></div>
+      <button type="button" aria-label="Select ChatGPT model" data-selected-reasoning-effort="${effort}">Model</button>
+      <button type="button" aria-label="Send prompt">Send</button>
+    </form>
+    <div role="menu" hidden>${item("Default")}${item("Model A")}
+      <div role="menuitem" aria-haspopup="menu" aria-expanded="false">Older models</div></div>`;
+}
+
+/** Radio items choose themselves; "Older models" opens a submenu with Model B. */
+function wireModelMenu(window) {
+  const doc = window.document;
+  doc.addEventListener("click", (event) => {
+    const radio = event.target.closest?.('[role="menuitemradio"]');
+    if (radio) {
+      for (const other of doc.querySelectorAll('[role="menuitemradio"]')) other.setAttribute("aria-checked", "false");
+      radio.setAttribute("aria-checked", "true");
+    }
+    const older = event.target.closest?.('[aria-haspopup="menu"]');
+    if (older && older.getAttribute("aria-expanded") === "false") {
+      older.setAttribute("aria-expanded", "true");
+      doc.body.insertAdjacentHTML("beforeend", '<div role="menu"><div role="menuitemradio" aria-checked="false">Model B</div></div>');
+    }
+  });
+}
+
+describe("chat actions in ChatGPT's current composer", () => {
+  const prepare = async (html, action) => {
+    const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js"], { routes: Object.fromEntries([chatgptSession]), html });
+    const composer = window.document.querySelector('[role="textbox"]');
+    window.document.execCommand = (_method, _show, value) => { composer.textContent = value; return true; };
+    wireModelMenu(window);
+    window.eval(`(${attachmentInPage.toString()})`)("a", "run", "begin");
+    const execute = window.eval(`(${chatActionInPage.toString()})`);
+    const result = await execute({ id: "a", provider: "chatgpt", conversation: "c1", text: "Synthetic turn", submit: false, ...action }, "run");
+    return { window, composer, result };
+  };
+
+  it("drafts into the rich-text composer with a model from the older-models submenu", async () => {
+    const { window, composer, result } = await prepare(currentComposer(), { model: "Model B", effort: "High" });
+    try {
+      expect(result).toMatchObject({ ok: true, outcome: "drafted", observed_model: "Model B" });
+      expect(composer.textContent).toBe("Synthetic turn");
+    } finally { window.close(); }
+  });
+
+  it("prepares a send through the composer's send button", async () => {
+    const { window, result } = await prepare(currentComposer(), { submit: true });
+    try {
+      expect(result).toMatchObject({ ok: true, outcome: "prepared" });
+    } finally { window.close(); }
+  });
+
+  it("gives attachments to the general file input, not the photo input", async () => {
+    const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js"], { routes: Object.fromEntries([chatgptSession]), html: currentComposer() });
+    const composer = window.document.querySelector('[role="textbox"]');
+    window.document.execCommand = (_method, _show, value) => { composer.textContent = value; return true; };
+    const changed = [];
+    for (const input of window.document.querySelectorAll('input[type="file"]')) {
+      input.addEventListener("change", () => changed.push(input.getAttribute("aria-label")));
+      // jsdom refuses a FileList it did not make; the page's input takes any.
+      Object.defineProperty(input, "files", { set() {}, configurable: true });
+    }
+    window.File = File;
+    window.DataTransfer = class { constructor() { this.items = { add() {} }; this.files = []; } };
+    window.document.body.insertAdjacentHTML("beforeend", "<span>notes.md</span>");
+    Object.defineProperty(window.document.body, "innerText", { get() { return this.textContent; } });
+    try {
+      const begin = window.eval(`(${attachmentInPage.toString()})`);
+      const item = { id: "f", name: "notes.md", size: 2, media_type: "text/markdown" };
+      begin("a", "run", "begin");
+      begin("a", "run", "start", item);
+      begin("a", "run", "append", item, 0, Buffer.from("hi").toString("base64"));
+      begin("a", "run", "finish", item);
+      const execute = window.eval(`(${chatActionInPage.toString()})`);
+      const result = await execute({ id: "a", provider: "chatgpt", conversation: "c1", text: "Synthetic turn", attachments: [item], submit: false }, "run");
+      expect(result).toMatchObject({ ok: true, outcome: "drafted" });
+      expect(changed).toEqual(["Attach files"]);
+    } finally { window.close(); }
+  });
+
+  it("refuses a mode other than ChatGPT without switching it", async () => {
+    const { window, result } = await prepare(currentComposer({ mode: "Codex" }), {});
+    try {
+      expect(result.ok).toBe(false);
+      expect(result.detail).toBe("unsupported chat_surface: Switch mode, current mode: Codex");
+      expect(failureOutcome(result.detail).outcome).toBe("capability_mismatch");
+    } finally { window.close(); }
+  });
+
+  it("refuses an effort the picker does not have selected", async () => {
+    const { window, result } = await prepare(currentComposer({ effort: "medium" }), { model: "Model A", effort: "High" });
+    try {
+      expect(result.ok).toBe(false);
+      expect(result.detail).toContain("unsupported effort");
+    } finally { window.close(); }
+  });
 });
 
 it("charges each background HTTP request before fetch, including hidden authentication", async () => {

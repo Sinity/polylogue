@@ -140,6 +140,14 @@ export async function chatActionInPage(action, runId) {
     node.dispatchEvent(new MouseEvent("mouseup", init));
     node.click();
   };
+  // The composer is either the older `#prompt-textarea` or the rich-text
+  // textbox inside the composer form.
+  const COMPOSER = '#prompt-textarea, form[data-composer-placement] [contenteditable="true"][role="textbox"]';
+  const composerInput = () => document.querySelector(COMPOSER);
+  // Newer pages replace the Chat/Work toggle with one menu button whose
+  // label names the current mode. Only the ChatGPT mode is a chat surface;
+  // the extension never switches it.
+  const modeSwitch = () => document.querySelector('button[aria-label^="Switch mode, current mode:"]');
   const modeButtons = () => {
     const buttons = [...document.querySelectorAll("button")];
     const chat = buttons.find((button) => textOf(button) === "Chat");
@@ -151,6 +159,11 @@ export async function chatActionInPage(action, runId) {
     return { chat, work, chatSelected: selected(chat), workSelected: selected(work) };
   };
   const selectedMode = () => {
+    const switcher = modeSwitch();
+    if (switcher) {
+      const chat = /current mode:\s*ChatGPT$/i.test(switcher.getAttribute("aria-label").trim());
+      return { chat, work: !chat };
+    }
     const mode = modeButtons();
     // Work mode is a paid/team feature; accounts without it never render a
     // Chat/Work toggle at all -- there is only ever the one implicit chat
@@ -167,21 +180,52 @@ export async function chatActionInPage(action, runId) {
   // the two by which control exists rather than by presentation
   // fields, so a plan upgrade/downgrade is handled by whichever DOM shows up.
   // Without an effort to pick, any composer pill opens the model menu.
+  // The send button appears in the composer's trailing controls once it
+  // holds text; older pages mark it with a class.
+  const SEND = 'button.composer-submit-button-color, form[data-composer-placement] :is(button[data-testid="send-button"], button[aria-label^="Send"])';
   const composerPill = () => [...document.querySelectorAll("button")]
     .find((button) => button.classList.contains("__composer-pill") && (!expectedEffort || textOf(button) === expectedEffort));
   const hasComposerPill = () => Boolean(composerPill());
   const effortChecked = (checked) => !expectedEffort || checked.includes(expectedEffort);
-  const flatSwitcherButton = () => document.querySelector('[data-testid="model-switcher-dropdown-button"]');
-  // Flat switcher menu items pair a model-name span with a muted description
-  // line as adjacent DOM nodes under the same menuitemradio; textOf() would
-  // concatenate both, so read only the leading label span.
-  const primaryLabel = (node) => {
-    const span = node?.querySelector("span");
-    return normalizedText(span ? textOf(span) : textOf(node));
-  };
-  const flatCheckedModel = () => primaryLabel(
-    document.querySelector('[role="menuitemradio"][aria-checked="true"]'),
+  // A flat model menu: the older switcher, or the composer's model picker,
+  // whose menu lists models as radio items (older ones in a submenu) above
+  // a reasoning-effort slider. The picker shows the effort it has selected.
+  const flatSwitcherButton = () => document.querySelector(
+    '[data-testid="model-switcher-dropdown-button"], form[data-composer-placement] button[aria-label="Select ChatGPT model"]',
   );
+  const pickerEffort = () => flatSwitcherButton()?.getAttribute("data-selected-reasoning-effort") ?? null;
+  // The slider is not driven; a requested effort must already be selected.
+  const checkFlatEffort = () => {
+    if (!expectedEffort) return;
+    const effort = pickerEffort();
+    if (effort === null) throw new Error("unsupported effort: this account has no effort menu");
+    if (effort.toLowerCase() !== expectedEffort.toLowerCase()) {
+      throw new Error(`unsupported effort: the model picker has ${effort} selected`);
+    }
+  };
+  // Older switcher items pair a model-name span with a muted description
+  // line under the same menuitemradio; textOf() would concatenate both. The
+  // picker's items are the name alone.
+  const labels = (node) => {
+    const span = node?.querySelector("span");
+    return [normalizedText(textOf(node)), ...(span ? [normalizedText(textOf(span))] : [])];
+  };
+  const isModel = (node) => labels(node).includes(expectedModel);
+  const flatCheckedModel = () => {
+    const checked = document.querySelector('[role="menuitemradio"][aria-checked="true"]');
+    return checked && isModel(checked) ? expectedModel : null;
+  };
+  // A model missing from the open menu may be in its "older models" submenu.
+  const flatModelItem = () => {
+    const item = [...document.querySelectorAll('[role="menuitemradio"]')].find(isModel);
+    if (item) return item;
+    const more = document.querySelector('[role="menu"] [role="menuitem"][aria-haspopup="menu"][aria-expanded="false"]');
+    if (more) {
+      pointerClick(more);
+      more.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", code: "ArrowRight", bubbles: true }));
+    }
+    return null;
+  };
   const conversationIdFromLocation = () => {
     const parts = location.pathname.split("/").filter(Boolean);
     const marker = parts.indexOf("c");
@@ -218,12 +262,16 @@ export async function chatActionInPage(action, runId) {
       throw new Error("project mismatch before compose");
     }
 
-    await waitFor(() => document.querySelector("#prompt-textarea"), 30_000, "composer");
+    await waitFor(composerInput, 30_000, "composer");
     const initialMode = await waitFor(() => {
       const mode = modeButtons();
       // Accounts without Work have no toggle at all; one without the other is a page still rendering.
       return Boolean(mode.chat) === Boolean(mode.work) ? mode : null;
     }, 10_000, "surface_controls");
+    const switcher = modeSwitch();
+    if (switcher && !selectedMode().chat) {
+      throw new Error(`unsupported chat_surface: ${switcher.getAttribute("aria-label")}`);
+    }
     if (initialMode.chat && (!initialMode.chatSelected || initialMode.workSelected)) {
       pointerClick(initialMode.chat);
     }
@@ -252,23 +300,20 @@ export async function chatActionInPage(action, runId) {
       }
       pointerClick(pill);
     } else if (flatSwitcherButton()) {
-      // The flat switcher has no effort menu, so a requested effort cannot be applied.
-      if (expectedEffort) throw new Error("unsupported effort: this account has no effort menu");
+      checkFlatEffort();
       pointerClick(flatSwitcherButton());
-      const modelItem = await waitFor(
-        () => [...document.querySelectorAll('[role="menuitemradio"]')]
-          .find((node) => primaryLabel(node) === expectedModel),
-        5_000,
-        "flat_model_menu",
-      );
+      const modelItem = await waitFor(flatModelItem, 5_000, "flat_model_menu");
       if (modelItem.getAttribute("aria-checked") !== "true") pointerClick(modelItem);
       await waitFor(() => flatCheckedModel() === expectedModel, 5_000, "flat_model_selection");
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+      checkFlatEffort();
     } else {
       throw new Error("protocol_model_selector_missing");
     }
 
-    const fileInput = document.querySelector('input[type="file"]:not([accept="image/*"])');
+    // The composer has separate photo and video inputs; files go to the general one.
+    const fileInput = document.querySelector('input[type="file"][aria-label="Attach files"]')
+      || document.querySelector('input[type="file"]:not([accept^="image/"])');
     if (attachments.length && !fileInput) throw new Error("protocol_file_input_missing");
     if (attachments.length) {
       const transfer = new DataTransfer();
@@ -289,7 +334,7 @@ export async function chatActionInPage(action, runId) {
       }
     }
 
-    const composer = document.querySelector("#prompt-textarea");
+    const composer = composerInput();
     composer.focus();
     const selection = window.getSelection();
     const range = document.createRange();
@@ -331,14 +376,10 @@ export async function chatActionInPage(action, runId) {
       finalSelectionVerified = Boolean(finalPill) && finalChecked.includes(expectedModel);
     } else if (flatSwitcherButton()) {
       pointerClick(flatSwitcherButton());
-      await waitFor(
-        () => [...document.querySelectorAll('[role="menuitemradio"]')]
-          .some((node) => primaryLabel(node) === expectedModel),
-        5_000,
-        "final_flat_model_menu",
-      );
+      await waitFor(flatModelItem, 5_000, "final_flat_model_menu");
       await waitFor(() => flatCheckedModel() === expectedModel, 5_000, "final_flat_model_selection");
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+      checkFlatEffort();
       finalSelectionVerified = true;
     }
     if (!finalMode.chat || finalMode.work || !finalSelectionVerified) {
@@ -361,8 +402,7 @@ export async function chatActionInPage(action, runId) {
     }
 
     const send = await waitFor(
-      () => [...document.querySelectorAll("button")]
-        .find((button) => button.classList.contains("composer-submit-button-color") && !button.disabled),
+      () => [...document.querySelectorAll(SEND)].find((button) => !button.disabled),
       30_000,
       "send_button",
     );
@@ -375,7 +415,7 @@ export async function chatActionInPage(action, runId) {
     attachmentState.verify = () => {
       const mode = selectedMode();
       if (location.href !== preparedUrl || !mode.chat || mode.work || !send.isConnected || send.disabled
-        || !composer.isConnected || document.querySelector("#prompt-textarea") !== composer
+        || !composer.isConnected || composerInput() !== composer
         || normalizedText(textOf(composer)) !== expectedText || composer.querySelector("[data-inline-selection-pill]")
         || selected !== (composerPill() || flatSwitcherButton()) || textOf(selected) !== label
         || attachments.some((item) => !document.body.innerText.includes(item.name))) {
