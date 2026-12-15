@@ -343,13 +343,19 @@ impl CompositionWork<'_, '_> {
                 .as_deref()
                 .and_then(crate::encoding::order_time_of)
         });
-        let order = session.as_ref().map(|_| {
-            crate::encoding::message_order_key(
+        let order = session.as_ref().map(|_| match (order_time, &after) {
+            // Neither a time nor a message to follow: after every placed row.
+            (None, None) => crate::encoding::unplaced_event_order_key(
+                &statement.input,
+                position,
+                statement.start.unwrap_or(0),
+            ),
+            _ => crate::encoding::message_order_key(
                 order_time,
                 &statement.input,
                 position,
                 statement.start.unwrap_or(0),
-            )
+            ),
         });
         Ok(ShownPlacement {
             session,

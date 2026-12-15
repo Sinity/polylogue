@@ -219,9 +219,16 @@ pub(crate) fn mark(
            observed_at = CASE WHEN excluded.observed_at IS NULL THEN observed_at
                               WHEN observed_at IS NULL THEN excluded.observed_at
                               ELSE max(observed_at, excluded.observed_at) END,
-           marked = marked + 1",
+           marked = marked + 1
+         RETURNING marked",
     )?
-    .execute(params![session_pk, from.0, observed_at])?;
+    .query_row(params![session_pk, from.0, observed_at], |r| r.get::<_, i64>(0))
+    .and_then(|marked| {
+        conn.prepare_cached(
+            "INSERT OR REPLACE INTO summary_mark(session_pk, marked, from_order) VALUES (?1, ?2, ?3)",
+        )?
+        .execute(params![session_pk, marked, from.0])
+    })?;
     Ok(())
 }
 
@@ -1208,9 +1215,11 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
     )?;
     for session in &write.sessions {
         if Token::read(tx, session.pk)?.map(|(token, _)| token) != Some(session.token) {
+            keep_before_recent(tx, session)?;
             applied.push(false);
             continue;
         }
+        forget_marks(tx, session)?;
         let counter = match commit {
             Some(counter) => counter,
             None => *commit.insert(crate::archive::bump_counter(tx)?),
@@ -1242,6 +1251,8 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
         if write.finish {
             tx.prepare_cached("DELETE FROM summary_pending WHERE session_pk = ?1")?
                 .execute([session.pk])?;
+            tx.prepare_cached("DELETE FROM summary_mark WHERE session_pk = ?1")?
+                .execute([session.pk])?;
         }
         applied.push(true);
     }
@@ -1249,6 +1260,57 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
         commit,
         accepted: applied,
     })
+}
+
+/// A fold its session's rows outran: its outputs are stale, but the states
+/// it kept before every row changed since it was taken still hold. Keeping
+/// them, and leaving the session pending from the earliest such change, lets
+/// the next fold resume there; without them a session appended to faster
+/// than it folds from its first row would fold from its first row for ever.
+/// A fold that a version change sent back to the first row keeps nothing.
+fn keep_before_recent(tx: &Connection, session: &SessionWrite) -> Result<()> {
+    let Some(folded) = session
+        .folded
+        .as_ref()
+        .filter(|_| session.restart.is_none())
+    else {
+        return Ok(());
+    };
+    // The earliest key marked after the fold was taken.
+    let recent: Option<Vec<u8>> = tx
+        .prepare_cached(
+            "SELECT min(from_order) FROM summary_mark WHERE session_pk = ?1 AND marked > ?2",
+        )?
+        .query_row(params![session.pk, session.token.marked], |r| r.get(0))?;
+    forget_marks(tx, session)?;
+    let Some(recent) = recent.map(Key) else {
+        return Ok(());
+    };
+    if recent <= folded.after {
+        return Ok(());
+    }
+    let valid: Vec<_> = folded
+        .kept
+        .iter()
+        .filter(|state| state.after < recent)
+        .cloned()
+        .collect();
+    if valid.is_empty() {
+        return Ok(());
+    }
+    ordered::keep(tx, session.pk, &folded.after, &valid)?;
+    tx.prepare_cached(
+        "UPDATE summary_pending SET from_order = max(from_order, ?2) WHERE session_pk = ?1",
+    )?
+    .execute(params![session.pk, recent.0])?;
+    Ok(())
+}
+
+/// Drops the marks a summary write took: later writes compare only newer ones.
+fn forget_marks(tx: &Connection, session: &SessionWrite) -> Result<()> {
+    tx.prepare_cached("DELETE FROM summary_mark WHERE session_pk = ?1 AND marked <= ?2")?
+        .execute(params![session.pk, session.token.marked])?;
+    Ok(())
 }
 
 /// Writes one session's outputs.
