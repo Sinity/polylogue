@@ -247,8 +247,11 @@ impl DocumentParser for Antigravity {
         let mut body = String::new();
         let mut sections = Vec::new();
         let mut saw_heading = false;
+        let mut fence = Fence::default();
         for line in markdown.lines() {
+            // A heading inside a fenced example is literal text of the speaker.
             let next_role = match line.trim_end() {
+                _ if fence.literal(line) => None,
                 "### User Input" => Some(Role::User),
                 "### Planner Response" => Some(Role::Assistant),
                 _ => None,
@@ -329,11 +332,49 @@ impl DocumentParser for Antigravity {
     }
 }
 
+/// Whether lines sit inside a fenced code block, which holds literal text:
+/// transcript headings and activity markers there are examples, not turns.
+#[derive(Default)]
+struct Fence {
+    open: Option<(u8, usize)>,
+}
+
+impl Fence {
+    /// Whether this line is part of a fence (its delimiters included).
+    fn literal(&mut self, line: &str) -> bool {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let rest = &line[indent..];
+        let marker = rest.bytes().next().filter(|b| matches!(b, b'`' | b'~'));
+        let run = marker.map_or(0, |m| rest.bytes().take_while(|&b| b == m).count());
+        let delimiter = indent <= 3 && run >= 3;
+        match (self.open, marker) {
+            (Some((open, length)), Some(m))
+                if delimiter && m == open && run >= length && rest[run..].trim().is_empty() =>
+            {
+                self.open = None;
+                true
+            }
+            (Some(_), _) => true,
+            (None, Some(m)) if delimiter && !(m == b'`' && rest[run..].contains('`')) => {
+                self.open = Some((m, run));
+                true
+            }
+            (None, _) => false,
+        }
+    }
+}
+
 fn runs(body: &str) -> Vec<(bool, Vec<Block>)> {
     let mut runs = Vec::new();
     let mut prose = String::new();
     let mut lines = body.lines().peekable();
+    let mut fence = Fence::default();
     while let Some(line) = lines.next() {
+        if fence.literal(line) {
+            prose.push_str(line);
+            prose.push('\n');
+            continue;
+        }
         let mut candidate = line.to_owned();
         // Only accepted commands may span lines in the vendor format.
         if candidate.starts_with("*User accepted the command `") && !candidate.ends_with("`*") {

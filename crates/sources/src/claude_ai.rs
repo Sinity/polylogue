@@ -634,6 +634,11 @@ fn conversation_blocks(
     media: &InlineMedia,
 ) -> Vec<Block> {
     let mut blocks = Vec::new();
+    if let Some(text) = m.str("content").filter(|s| !s.is_empty()) {
+        blocks.push(Block::Text {
+            text: text.to_owned(),
+        });
+    }
     for (position, b) in m.array("content").into_iter().flatten().enumerate() {
         if let Some(block) = content_block(b, direction, media) {
             blocks.push(block);

@@ -185,7 +185,11 @@ impl ExportParser for OtelGenAi {
         sink: &mut Sink<'_>,
         first_sessions: &mut dyn ExportState,
     ) -> Result<(), String> {
-        let value: Json = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let Ok(value) = serde_json::from_slice::<Json>(bytes) else {
+            sink.records
+                .record("span", &RecordOutcome::unreadable("span cannot be decoded"));
+            return Ok(());
+        };
         let value = &value;
         let span = span(value);
         let op = span

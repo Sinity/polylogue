@@ -274,3 +274,33 @@ fn a_missing_cache_count_leaves_uncached_input_unknown() {
     assert_eq!(usage.output, Some(7));
     assert_eq!(usage.reasoning, Some(20));
 }
+
+#[test]
+fn an_unresolved_rewind_or_invalid_checkpoint_keeps_the_readable_history() {
+    let bytes = concat!(
+        r#"{"sessionId":"rewind","projectHash":"p"}"#,
+        "\n",
+        r#"{"id":"a","type":"user","content":"kept prompt"}"#,
+        "\n",
+        "{\"id\":\"b\",broken}\n",
+        r#"{"$rewindTo":"b"}"#,
+        "\n",
+        r#"{"$set":{"messages":"not a list"}}"#,
+        "\n",
+        r#"{"id":"c","type":"gemini","content":"kept answer"}"#,
+        "\n",
+    )
+    .as_bytes();
+    let path = Path::new(".gemini/tmp/project/chats/session-rewind.jsonl");
+    let step = crate::export::fixture::parse(&mut open(path).unwrap(), bytes).unwrap();
+    let texts: Vec<_> = step
+        .output
+        .messages
+        .iter()
+        .map(|row| row.message.text())
+        .collect();
+    assert_eq!(texts, ["kept prompt", "kept answer"]);
+    assert_eq!(step.counts.skipped.values().sum::<u64>(), 0);
+    // The malformed line, the unresolved rewind and the invalid messages value.
+    assert_eq!(step.counts.unreadable.values().sum::<u64>(), 3);
+}

@@ -797,8 +797,18 @@ fn plain(
 }
 
 /// Coalesce consecutive text while keeping each distinct thought signature.
+/// A part carrying only a signature keeps it in place as reasoning whose
+/// text was not given, without inventing thought text.
 fn push_text(blocks: &mut Vec<Block>, item: &Json, thought: bool, signature: Option<&str>) {
     let Some(text) = item.str("text").filter(|s| !s.is_empty()) else {
+        if let Some(signature) = signature {
+            blocks.push(Block::Thinking {
+                summary: None,
+                text: None,
+                signature: Some(signature.to_owned()),
+                redacted: false,
+            });
+        }
         return;
     };
     match (blocks.last_mut(), thought) {
