@@ -537,6 +537,20 @@ pub fn completed(item: &Json) -> Option<ItemCompletion> {
     })
 }
 
+/// How an `item_completed` record's item ended. Without a duration on the
+/// item, the record's own start and end (`started_at_ms`,
+/// `completed_at_ms`) give it.
+pub fn completed_record(record: &Json) -> Option<ItemCompletion> {
+    let mut done = completed(record.get("item")?)?;
+    if done.duration_ms.is_none()
+        && let (Some(start), Some(end)) =
+            (record.u64("started_at_ms"), record.u64("completed_at_ms"))
+    {
+        done.duration_ms = end.checked_sub(start);
+    }
+    Some(done)
+}
+
 /// `{"secs": 1, "nanos": 500000000}` or a number of milliseconds.
 fn duration_ms(v: &Json) -> Option<u64> {
     if let Some(ms) = v.as_u64() {

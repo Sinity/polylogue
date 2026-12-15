@@ -1,0 +1,3 @@
+{"type":"user","uuid":"u1","parentUuid":null,"sessionId":"s1","timestamp":"2026-03-02T09:00:00Z","promptId":"p-1","promptSource":"typed","entrypoint":"cli","origin":{"kind":"human"},"message":{"role":"user","content":"List the files."}}
+{"type":"assistant","uuid":"a1","parentUuid":"u1","sessionId":"s1","timestamp":"2026-03-02T09:00:02Z","entrypoint":"cli","message":{"id":"msg_1","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"There are two files."}],"usage":{"input_tokens":4,"output_tokens":6}}}
+{"type":"user","uuid":"u2","parentUuid":"a1","sessionId":"s1","timestamp":"2026-03-02T09:01:00Z","promptId":"p-2","promptSource":"queued","entrypoint":"cli","origin":{"kind":"human"},"message":{"role":"user","content":"Thanks."}}

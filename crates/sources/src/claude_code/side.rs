@@ -9,7 +9,7 @@ use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
 pub const PART: crate::origin::ParserPart =
-    crate::origin::ParserPart::new("claude-code-side-files", 2);
+    crate::origin::ParserPart::new("claude-code-side-files", 3);
 
 use super::session_id;
 use crate::lines::Record;
@@ -247,12 +247,17 @@ impl DocumentParser for SideFile {
             }
             SideFileKind::ToolResult { session, name } => {
                 // The file is named by the tool call (`toolu_…`, `call_…`)
-                // or the background task (`b…`) whose output it holds.
+                // or the background task (`b…`) whose output it holds. A
+                // result names it by path (`persistedOutputPath`).
                 let reference = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s);
-                let data = serde_json::json!({ "file": name, "ref": reference, "size": len });
+                let call = (reference.starts_with("toolu_") || reference.starts_with("call_"))
+                    .then_some(reference);
+                let data = serde_json::json!({
+                    "file": name, "ref": reference, "call_id": call, "size": len,
+                });
                 (
-                    "tool_result_file",
-                    file_event(session, "tool_result_file", data, len, out),
+                    "tool_output_file",
+                    file_event(session, "tool_output_file", data, len, out),
                 )
             }
             SideFileKind::Plan => (

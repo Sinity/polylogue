@@ -1,0 +1,2 @@
+{"type":"user","uuid":"g1","parentUuid":null,"sessionId":"s1","agentId":"aprompt_suggestion-5fb526","isSidechain":true,"timestamp":"2026-03-04T10:00:00Z","message":{"role":"user","content":"[SUGGESTION MODE: Suggest what the user might naturally type next.]"}}
+{"type":"assistant","uuid":"g2","parentUuid":"g1","sessionId":"s1","agentId":"aprompt_suggestion-5fb526","isSidechain":true,"timestamp":"2026-03-04T10:00:02Z","message":{"id":"msg_g","role":"assistant","content":[{"type":"text","text":"run the tests"}]}}

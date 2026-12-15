@@ -49,7 +49,26 @@ fn parser_outputs_match_the_hand_written_facts() {
                 continue;
             }
         };
-        let mut parsed = projection(&step.output, &origin, facts.get("events").is_some());
+        // Message attributes are compared only for the names the facts list.
+        let attributes: Vec<String> = facts
+            .get("message_attributes")
+            .and_then(Value::as_array)
+            .map(|names| {
+                names
+                    .iter()
+                    .filter_map(|n| n.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut parsed = projection(
+            &step.output,
+            &origin,
+            facts.get("events").is_some(),
+            &attributes,
+        );
+        if let Some(names) = facts.get("message_attributes") {
+            parsed["message_attributes"] = names.clone();
+        }
         if facts.get("attachments").is_some() {
             parsed["attachments"] = attachments(&step.output);
         }
@@ -77,7 +96,7 @@ fn parser_outputs_match_the_hand_written_facts() {
 
 /// The parse in the shape of `facts.json`. Events are part of it only when
 /// the facts list them.
-fn projection(output: &Output, origin: &str, with_events: bool) -> Value {
+fn projection(output: &Output, origin: &str, with_events: bool, attributes: &[String]) -> Value {
     let mut sessions: BTreeMap<String, Session> = BTreeMap::new();
     for session in &output.sessions {
         sessions
@@ -133,7 +152,7 @@ fn projection(output: &Output, origin: &str, with_events: bool) -> Value {
             .collect();
         value.insert(
             "messages".into(),
-            Value::Array(session_messages(rows, &ended)),
+            Value::Array(session_messages(rows, &ended, attributes)),
         );
         session_values.push(Value::Object(value));
     }
@@ -230,6 +249,7 @@ fn attachments(output: &Output) -> Value {
 fn session_messages(
     rows: &[(&polylogue_model::MessageRow, bool)],
     ended: &BTreeMap<&str, &polylogue_model::ToolOutcome>,
+    attributes: &[String],
 ) -> Vec<Value> {
     let mut results: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
     let mut call_ids = Vec::new();
@@ -285,6 +305,13 @@ fn session_messages(
                 },
             );
             value.insert("text".into(), json!(joined_text(&message.blocks)));
+            if !attributes.is_empty() {
+                let listed: Map<String, Value> = attributes
+                    .iter()
+                    .filter_map(|name| Some((name.clone(), message.attrs.get(name)?.clone())))
+                    .collect();
+                value.insert("attributes".into(), Value::Object(listed));
+            }
             let thinking: Vec<&str> = message
                 .blocks
                 .iter()

@@ -19,7 +19,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex", 7);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex", 8);
 /// Rollout record interpretation, independent of the SQLite dump reader.
 pub const ROLLOUT_PART: crate::origin::ParserPart =
     crate::origin::ParserPart::new("codex-rollout", 2);
@@ -1078,7 +1078,7 @@ impl Rollout {
                 };
                 let id = item.str("id").filter(|s| !s.is_empty()).unwrap_or("");
                 if let Some(call) = parser_state.calls.get_mut(id) {
-                    let Some(done) = items::completed(item) else {
+                    let Some(done) = items::completed_record(p) else {
                         return RecordOutcome::skipped("call item without a status");
                     };
                     if call.answered {
@@ -1095,7 +1095,7 @@ impl Rollout {
                 let Some(mid) = message_id(id) else {
                     return RecordOutcome::unreadable("item ID is empty");
                 };
-                let duration = items::completed(item).and_then(|c| c.duration_ms);
+                let duration = items::completed_record(p).and_then(|c| c.duration_ms);
                 out.messages.push(MessageRow {
                     response: None,
                     page_text: false,

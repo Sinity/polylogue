@@ -1,0 +1,30 @@
+{
+  "sessions": [
+    {
+      "id": "claude-code:agent-aprompt_suggestion-5fb526",
+      "kind": "suggestion",
+      "messages": [
+        {
+          "id": "claude-code:g1",
+          "role": "user",
+          "at": "2026-03-04T10:00:00Z",
+          "parent": null,
+          "text": "[SUGGESTION MODE: Suggest what the user might naturally type next.]"
+        },
+        {
+          "id": "claude-code:g2",
+          "role": "assistant",
+          "at": "2026-03-04T10:00:02Z",
+          "parent": "claude-code:g1",
+          "text": "run the tests"
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "records": 2,
+    "used": {"assistant": 1, "user": 1},
+    "skipped": {},
+    "unreadable": {}
+  }
+}

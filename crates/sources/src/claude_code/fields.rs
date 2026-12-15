@@ -31,19 +31,17 @@ pub(crate) static MESSAGE_FIELDS: Fields = Fields::new(
         ("durationMs", Read(T::Number)),
         ("origin", Read(T::Object)),
         ("origin.kind", Read(T::String)),
-        (
-            "promptId",
-            Excluded("groups the records of one prompt; the uuid chain already does"),
-        ),
+        // The prompt the record belongs to; kept as the message attribute
+        // `prompt_id`, which records without one take from the prompt before.
+        ("promptId", Read(T::String)),
         (
             "logicalParentUuid",
             Excluded("parent across a compaction; the compaction event keeps it"),
         ),
         ("userType", Excluded("always \"external\" in observed data")),
-        (
-            "entrypoint",
-            Excluded("launch surface (cli, sdk); not used by any view yet"),
-        ),
+        // The launch surface (`cli`, `sdk-cli`, …); kept as the message
+        // attribute `entrypoint` and read for prompt authorship.
+        ("entrypoint", Read(T::String)),
         ("slug", Read(T::String)),
         (
             "isVisibleInTranscriptOnly",
@@ -177,10 +175,9 @@ pub(crate) static MESSAGE_FIELDS: Fields = Fields::new(
             "session_id",
             Excluded("SDK copy of sessionId; equal in all but 1 of 18,210 sampled records"),
         ),
-        (
-            "sourceToolAssistantUUID",
-            Excluded("names the message holding the tool call; results pair to calls by call ID"),
-        ),
+        // The record holding the call a result answers: pairs a result
+        // without a call ID, and an agent no result metadata claims.
+        ("sourceToolAssistantUUID", Read(T::String)),
         (
             "apiBlockIndex",
             Excluded("position of the block in the API response; record order gives it"),

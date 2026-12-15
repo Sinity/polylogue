@@ -143,7 +143,13 @@ fn tool_results_and_file_snapshots_cite_their_bytes() {
         "/h/.claude/projects/p/s1/tool-results/toolu_9.txt",
         b"big output",
     );
+    assert_eq!(out.events[0].event.kind, "tool_output_file");
     assert_eq!(out.events[0].event.data["ref"], "toolu_9");
+    assert_eq!(out.events[0].event.data["call_id"], "toolu_9");
+    assert_eq!(out.events[0].event.data["file"], "toolu_9.txt");
+    // A background task's output names no call.
+    let out = doc("/h/.claude/projects/p/s1/tool-results/b6pq.txt", b"log");
+    assert_eq!(out.events[0].event.data["call_id"], serde_json::Value::Null);
     let out = doc("/h/.claude/file-history/s1/ab12@v3", b"old text");
     assert_eq!(out.events[0].event.data["path_hash"], "ab12");
     assert_eq!(out.events[0].event.data["version"], "3");

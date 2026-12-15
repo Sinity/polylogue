@@ -291,3 +291,18 @@ fn a_duration_too_long_for_milliseconds_is_unknown() {
         json!({"status": "completed", "duration": {"secs": u64::MAX / 1000 + 1, "nanos": 0}});
     assert_eq!(completed(&huge).unwrap().duration_ms, None);
 }
+
+#[test]
+fn an_item_record_without_a_duration_takes_it_from_its_recorded_endpoints() {
+    let record = json!({"type": "item_completed", "started_at_ms": 1_000, "completed_at_ms": 3_500,
+        "item": {"type": "CommandExecution", "id": "call_1", "status": "completed", "exit_code": 0}});
+    assert_eq!(completed_record(&record).unwrap().duration_ms, Some(2_500));
+    // A duration the item states wins over the endpoints.
+    let mut stated = record.clone();
+    stated["item"]["durationMs"] = json!(40);
+    assert_eq!(completed_record(&stated).unwrap().duration_ms, Some(40));
+    // An end before the start gives no duration.
+    let mut backwards = record;
+    backwards["completed_at_ms"] = json!(500);
+    assert_eq!(completed_record(&backwards).unwrap().duration_ms, None);
+}
