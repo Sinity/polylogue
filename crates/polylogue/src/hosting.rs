@@ -29,6 +29,8 @@ use wire::{Call, Event, Join, Reply};
 pub(crate) use wire::{HostedStdio, Question};
 
 #[cfg(test)]
+pub(crate) mod fixture;
+#[cfg(test)]
 mod tests;
 
 /// The protocols `polylogue internal host` speaks over the agent's

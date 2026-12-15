@@ -460,3 +460,34 @@ fn shown_for(hosted: &HostedCodex, at: usize) -> ShownRequest {
         params: params.clone(),
     })
 }
+
+/// A persistent mailbox or delivery-write failure is counted every time it
+/// happens and named in the log once per distinct cause.
+#[test]
+fn a_persistent_failure_is_counted_each_time_and_warned_once() {
+    let (reports, _received) = std::sync::mpsc::channel();
+    let acts = LiveActs::new(
+        PathBuf::from("/nonexistent"),
+        PathBuf::from("/nonexistent"),
+        PathBuf::new(),
+        PathBuf::new(),
+        PathBuf::new(),
+        reports,
+    );
+    for _ in 0..3 {
+        acts.mailbox_failed("claim mail", "read-only file system");
+        acts.delivery_write_failed("d1", "the writer stopped");
+    }
+    acts.mailbox_failed("claim mail", "disk full");
+    assert_eq!(acts.mailbox_failures.load(Ordering::Relaxed), 4);
+    assert_eq!(acts.delivery_write_failures.load(Ordering::Relaxed), 3);
+    let warned = acts.warned.locked().clone();
+    assert_eq!(
+        warned.into_iter().collect::<Vec<_>>(),
+        [
+            ("claim mail".to_owned(), "disk full".to_owned()),
+            ("claim mail".to_owned(), "read-only file system".to_owned()),
+            ("delivery write".to_owned(), "the writer stopped".to_owned()),
+        ]
+    );
+}

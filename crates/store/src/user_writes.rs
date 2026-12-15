@@ -686,15 +686,7 @@ pub(crate) fn apply_resolving(
             detail,
         } => {
             let action = crate::chat_actions::held_turn(tx, session, provider, at)?;
-            crate::chat_actions::record_decision(
-                tx,
-                &action.id,
-                *approve,
-                by,
-                detail.as_deref(),
-                seq,
-                r,
-            )?;
+            crate::chat_actions::decide(tx, &action.id, *approve, by, detail.as_deref(), seq, r)?;
             Ok(UserOutcome {
                 id: action.id,
                 repeat: false,

@@ -13,7 +13,7 @@ const ACTION = {
 
 afterEach(() => { delete globalThis.__polylogueChatAttachments; });
 
-function setup({ submit = true, begin, prepare, click, scope, capture } = {}) {
+function setup({ submit = true, begin, renew, prepare, click, scope, capture } = {}) {
   const reports = [];
   const claim = { by: "ext-1", generation: "run" };
   const action = { ...ACTION, submit, status: "claimed", claimed_by: claim.by };
@@ -31,6 +31,7 @@ function setup({ submit = true, begin, prepare, click, scope, capture } = {}) {
     "internal chat report": (body) => {
       expect(body.claim).toEqual(claim);
       reports.push(body.update);
+      if (body.update.outcome === "renew" && renew) return renew(action);
       if (body.update.outcome === "begin_submit") {
         const grant = { kind: "submit", claim, binding: body.update.binding };
         return begin ? begin(action, grant) : { json: { action, grant } };
@@ -134,6 +135,30 @@ describe("a chat action queued with `polylogue start --in chatgpt`", () => {
     expect(ran.filter((name) => name === "submitInPage")).toHaveLength(1);
     expect(reports.map((r) => r.outcome)).toEqual(["renew", "begin_submit", ...(reported ? [] : ["outcome_unknown"])]);
     expect(chrome.tabs.list).toHaveLength(reported ? 0 : 1);
+  });
+
+  it("keeps preparing through a renewal the host dropped while the claim stands", async () => {
+    const { actions, reports, ran } = setup({ renew: () => "drop" });
+    await actions.step();
+    // No capture confirms the click here, so it stays unknown.
+    expect(reports.map((r) => r.outcome)).toEqual(["renew", "begin_submit", "outcome_unknown"]);
+    expect(ran.filter((name) => name === "submitInPage")).toHaveLength(1);
+  });
+
+  it("stops at a renewal the writer refused", async () => {
+    const { actions, reports, ran } = setup({ renew: () => ({ status: 409, json: { error: "not_the_claimant" } }) });
+    await actions.step();
+    expect(reports.map((r) => r.outcome)).toEqual(["renew", "failed_before_transfer"]);
+    expect(ran).not.toContain("submitInPage");
+  });
+
+  it("records a tab closed before execution as known never submitted", async () => {
+    const { actions, reports, ran, chrome } = setup();
+    chrome.scripting.executeScript = async () => { throw new Error("No tab with id: 12"); };
+    await actions.step();
+    expect(reports.at(-1)).toMatchObject({ outcome: "failed_before_transfer" });
+    expect(reports.map((r) => r.outcome)).not.toContain("begin_submit");
+    expect(ran).not.toContain("submitInPage");
   });
 
   it("keeps the grant unspent in the document when recovery storage fails", async () => {

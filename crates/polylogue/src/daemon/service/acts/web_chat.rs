@@ -241,8 +241,8 @@ fn check_answer(call: &Call<'_>, value: &str) -> Result<bool, Failure> {
 /// The operator's answer to one held chat action, from `answer` or the
 /// popup. Over MCP it is refused: the hold exists so that the operator sees
 /// what is posted under the operator's account. The first answer wins; a
-/// later one is refused with what won. On an action a provider blocked
-/// before submission, `allow` queues it again and `deny` cancels it.
+/// later one is refused with what won. On an action refused before
+/// submission, `allow` queues it again; `deny` cancels a blocked one.
 pub(crate) fn answer_action(
     call: &Call<'_>,
     id: &str,
@@ -258,7 +258,7 @@ pub(crate) fn answer_action(
     };
     if !matches!(
         action.status(now).0,
-        ChatStatus::AwaitingApproval | ChatStatus::Blocked
+        ChatStatus::AwaitingApproval | ChatStatus::Blocked | ChatStatus::Failed
     ) {
         return Err(Failure::conflict(action.answer_conflict()));
     }

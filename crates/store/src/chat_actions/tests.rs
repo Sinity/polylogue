@@ -677,3 +677,58 @@ fn a_blocked_action_can_be_cancelled_instead() {
         .unwrap();
     assert_eq!(action.status(3).0, ChatStatus::Cancelled);
 }
+
+#[test]
+fn a_final_refusal_is_retried_only_by_the_operators_answer_on_its_conversation() {
+    let (_dir, _archive, _lock, writer, reads) = setup();
+    let mut action = new("turn", "key", true);
+    action.request["conversation"] = json!("conversation");
+    write(&writer, UserWrite::ChatEnqueue(action)).unwrap();
+    let session = polylogue_model::SessionId::parse("chatgpt:conversation").unwrap();
+    let answer = |approve| {
+        write(
+            &writer,
+            UserWrite::ChatDecideConversation {
+                session: session.clone(),
+                provider: "chatgpt".into(),
+                approve,
+                by: "operator".into(),
+                detail: None,
+            },
+        )
+    };
+    answer(true).unwrap();
+    take(&writer, "first", 1).unwrap();
+    write_at(
+        &writer,
+        2,
+        report(
+            "turn",
+            claim("first"),
+            ChatUpdate::FailedBeforeTransfer {
+                reason: ChatFailure::ProviderDrift,
+                detail: "composer not found".into(),
+            },
+        ),
+    )
+    .unwrap();
+    let status = || {
+        reads
+            .reader()
+            .unwrap()
+            .chat_action("turn")
+            .unwrap()
+            .unwrap()
+            .status(3)
+            .0
+    };
+    assert_eq!(status(), ChatStatus::Failed);
+    // Nothing takes a final refusal on its own.
+    assert!(matches!(
+        take(&writer, "again", 3),
+        Err(StoreError::NotFound(_))
+    ));
+    answer(true).unwrap();
+    assert_eq!(status(), ChatStatus::Queued);
+    assert_eq!(take(&writer, "retry", 4).unwrap().id, "turn");
+}

@@ -240,22 +240,22 @@ pub fn view(a: &ChatAction, now: i64) -> Result<ActionSummary, serde_json::Error
         .iter()
         .rev()
         .find(|e| {
-            matches!(
-                e.kind.as_str(),
-                "claimed" | "progress" | "renew" | "begin_submit"
-            )
+            polylogue_model::user::ChatEventKind::from_name(&e.kind)
+                .is_some_and(polylogue_model::user::ChatEventKind::holds_claim)
         })
         .filter(|_| holder.is_some());
-    let failure = a
-        .events
-        .iter()
-        .rev()
-        .find(|e| {
-            matches!(
-                polylogue_model::user::chat_outcome(&e.kind),
-                Some(ChatStatus::Failed | ChatStatus::Blocked)
-            )
+    // The refusal that explains where it stands now: none once the operator
+    // released a blocked action.
+    let failure = matches!(status, ChatStatus::Failed | ChatStatus::Blocked)
+        .then(|| {
+            a.events.iter().rev().find(|e| {
+                matches!(
+                    polylogue_model::user::chat_outcome(&e.kind),
+                    Some(ChatStatus::Failed | ChatStatus::Blocked)
+                )
+            })
         })
+        .flatten()
         .map(|e| e.detail.clone().unwrap_or_else(|| e.kind.clone()));
     Ok(ActionSummary {
         request: serde_json::from_value(a.request.clone())?,
