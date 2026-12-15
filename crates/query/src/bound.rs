@@ -235,13 +235,12 @@ impl<'t> TypingAt<'t> {
     }
 
     pub(crate) fn subtree_prefix(&self, op: Op, left: &NodePath) -> bool {
+        // A literal left side names no operand and is never a subtree.
         op == Op::Prefix
-            && self
-                .typing
-                .operand(&self.at(left).base)
-                .is_some_and(|operand| {
-                    operand.result.field.natural_match() == NaturalMatch::Subtree
-                })
+            && matches!(
+                self.typing.operand(&self.at(left).base),
+                Ok(Some(operand)) if operand.result.field.natural_match() == NaturalMatch::Subtree
+            )
     }
 }
 

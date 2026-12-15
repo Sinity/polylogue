@@ -177,7 +177,12 @@ fn comparison_value(
     normalize: Option<&[String]>,
 ) -> Result<(), QueryError> {
     query_language::depth::deeper(|| {
-        let Some(typed) = typing.operand(operand) else {
+        // A field whose type stays unknown carries no declared kind to check;
+        // a path that names no operand is a mistake in this walk.
+        let Some(typed) = typing
+            .operand(operand)
+            .map_err(|missing| QueryError::invalid(missing.to_string()))?
+        else {
             return Ok(());
         };
         if let Some(origins) = normalize {
