@@ -15,7 +15,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("browser-capture", 7);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("browser-capture", 8);
 
 mod files;
 
@@ -457,6 +457,11 @@ impl DocumentParser for Capture {
         let first_message = sink.out.messages.len();
         let first_session = sink.out.sessions.len();
         let mut elsewhere = false;
+        // What the counts and rows were before the provider's conversation
+        // was read, to take it back when it is another conversation.
+        let counted = native
+            .is_some()
+            .then(|| (sink.records.clone(), lengths(sink.out)));
         sink.records
             .set_wire_origin(native.map(NativeShape::origin));
         // An observation names the conversation its receipt acknowledges;
@@ -544,6 +549,28 @@ impl DocumentParser for Capture {
             }
         }
         sink.records.set_wire_origin(None);
+        // The provider's JSON is of another conversation than the capture
+        // names (a stale response): none of it, nor the capture's own facts
+        // about the conversation it names, is this conversation's.
+        if let (Some(shape), Some((records, lengths))) = (native, counted)
+            && let Some(declared) = capture
+                .pointer("/session/provider_session_id")
+                .and_then(Json::as_str)
+                .and_then(|id| session_id(shape.origin(), id))
+            && let Some(found) = sink.out.sessions[first_session..]
+                .iter()
+                .find(|s| s.id != declared)
+        {
+            let reason = format!(
+                "the provider's conversation {} is not the captured {declared}",
+                found.id
+            );
+            *sink.records = records;
+            truncate(sink.out, lengths);
+            return sink
+                .records
+                .record("conversation", &RecordOutcome::unreadable(reason));
+        }
         let session = sink.out.sessions.last().map(|s| s.id.clone()).or_else(|| {
             let native = capture.pointer("/session/provider_session_id")?.as_str()?;
             session_id(origin, native)
@@ -952,27 +979,40 @@ fn attach_files(capture: &Json, origin: &str, first_message: usize, sink: &mut S
         else {
             continue;
         };
-        let mut matched = false;
-        for block in &mut row.message.blocks {
-            for x in block.attachments_mut() {
-                let same = match (x.source_id.as_deref(), file_id) {
-                    (Some(s), Some(f)) => s == f || f.ends_with(s) || s.ends_with(f),
-                    _ => name.is_some() && x.name.as_deref() == name,
-                };
-                if same {
-                    matched = true;
-                    if x.blob.is_none() {
-                        match stored {
-                            Ok(Some((hash, size))) => {
-                                x.blob = Some(hash);
-                                x.size = size.or(x.size);
-                                x.failure = None;
-                            }
-                            Err(failure) => x.failure = Some(failure),
-                            Ok(None) => {}
-                        }
-                    }
+        // The receipt names an attachment by its file ID, compared after
+        // the provider's pointer scheme; without one, by its name. Bytes go
+        // only to the one attachment it names.
+        let file_id = file_id.map(provider_file_id);
+        let mut named: Vec<&mut Attachment> = row
+            .message
+            .blocks
+            .iter_mut()
+            .flat_map(|block| block.attachments_mut())
+            .filter(|x| match (x.source_id.as_deref(), file_id) {
+                (Some(s), Some(f)) => provider_file_id(s) == f,
+                _ => name.is_some() && x.name.as_deref() == name,
+            })
+            .collect();
+        let matched = !named.is_empty();
+        if named.len() > 1 {
+            sink.records.record(
+                "attachment",
+                &RecordOutcome::unreadable(format!(
+                    "the receipt names {} attachments of its message",
+                    named.len()
+                )),
+            );
+            continue;
+        }
+        if let Some(x) = named.pop().filter(|x| x.blob.is_none()) {
+            match stored {
+                Ok(Some((hash, size))) => {
+                    x.blob = Some(hash);
+                    x.size = size.or(x.size);
+                    x.failure = None;
                 }
+                Err(failure) => x.failure = Some(failure),
+                Ok(None) => {}
             }
         }
         if !matched {
@@ -984,6 +1024,74 @@ fn attach_files(capture: &Json, origin: &str, first_message: usize, sink: &mut S
             row.message.blocks.extend(attachment(a, direction, stored));
         }
     }
+}
+
+/// The number of each kind of row in `out`.
+fn lengths(out: &Output) -> [usize; 11] {
+    let Output {
+        sessions,
+        messages,
+        documents,
+        fragments,
+        events,
+        links,
+        aliases,
+        copies,
+        background,
+        blobs,
+        repo_lookups,
+    } = out;
+    [
+        sessions.len(),
+        messages.len(),
+        documents.len(),
+        fragments.len(),
+        events.len(),
+        links.len(),
+        aliases.len(),
+        copies.len(),
+        background.len(),
+        blobs.len(),
+        repo_lookups.len(),
+    ]
+}
+
+/// Drops the rows added to `out` since it had `lengths` rows of each kind.
+fn truncate(out: &mut Output, lengths: [usize; 11]) {
+    let Output {
+        sessions,
+        messages,
+        documents,
+        fragments,
+        events,
+        links,
+        aliases,
+        copies,
+        background,
+        blobs,
+        repo_lookups,
+    } = out;
+    let [s, m, d, f, e, l, a, c, b, x, r] = lengths;
+    sessions.truncate(s);
+    messages.truncate(m);
+    documents.truncate(d);
+    fragments.truncate(f);
+    events.truncate(e);
+    links.truncate(l);
+    aliases.truncate(a);
+    copies.truncate(c);
+    background.truncate(b);
+    blobs.truncate(x);
+    repo_lookups.truncate(r);
+}
+
+/// A provider file ID without the pointer scheme a receipt or export may
+/// give it (`file-service://file-1`, `sediment://file-1`).
+fn provider_file_id(id: &str) -> &str {
+    ["file-service://", "sediment://"]
+        .iter()
+        .find_map(|scheme| id.strip_prefix(scheme))
+        .unwrap_or(id)
 }
 
 #[cfg(test)]
