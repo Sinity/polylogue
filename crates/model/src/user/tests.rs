@@ -53,6 +53,7 @@ fn revision_bases_are_pinned_annotation_references() {
             "revision".into(),
         )],
         patch: Default::default(),
+        patches: Vec::new(),
     };
     let encoded = serde_json::to_value(&write).unwrap();
     assert_eq!(

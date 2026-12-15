@@ -102,6 +102,7 @@ fn note(kind: AnnotationKind, target: &str, revises: Option<String>) -> UserWrit
                 value: Change::Set(value),
                 ..Default::default()
             },
+            patches: Vec::new(),
         };
     }
     UserWrite::Assert {

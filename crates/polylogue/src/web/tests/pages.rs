@@ -317,6 +317,7 @@ fn exact_reference_routes_do_not_substitute_prefixes_or_current_note_revisions()
                 value: Change::Set(serde_json::json!("newer exact note")),
                 ..Default::default()
             },
+            patches: Vec::new(),
         },
     ));
     let exact = Reference::Annotation(polylogue_model::RevisionReference::exact(

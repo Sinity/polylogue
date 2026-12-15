@@ -26,6 +26,8 @@ pub enum TextError {
     NotBuilt { what: &'static str },
     #[error("the quote opened at byte {position} of the text is never closed")]
     UnclosedQuote { position: usize },
+    #[error("line {line} of the working copy: {problem}")]
+    WorkingCopy { line: usize, problem: String },
 }
 
 #[derive(Default)]
@@ -226,6 +228,280 @@ fn embed_form(written: &str) -> Result<Option<String>, TextError> {
             written: written.into(),
         })
     }
+}
+
+/// A page as one Markdown file: the header names the page and the exact
+/// record revision it was read at, and each slot is a comment naming its
+/// exact revision followed by what it shows. The same printer writes it and
+/// the same parser reads it back, so a file read out and checked in
+/// unchanged writes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkingCopy {
+    pub page: String,
+    pub title: String,
+    /// The exact page record the file was read at, `page:ROOT@REV`.
+    pub record: String,
+    pub blocks: Vec<Block>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    /// The exact slot revision, `ROOT@REV`; none for text written without
+    /// a slot comment.
+    pub slot: Option<String>,
+    pub body: BlockBody,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockBody {
+    Heading {
+        level: u8,
+        text: String,
+    },
+    /// Authored text shown by the slot: the exact annotation revision it
+    /// was read at, words written for the reader, and the text.
+    Text {
+        annotation: String,
+        label: String,
+        text: String,
+    },
+    /// What the slot shows for reading only (an excerpt, a card, query
+    /// rows); edits to it are not checked in.
+    Generated {
+        label: String,
+        text: String,
+    },
+    /// Text with no slot comment.
+    New {
+        text: String,
+    },
+}
+
+const GENERATED: &str = "<!-- generated: not checked in -->";
+const GENERATED_END: &str = "<!-- /generated -->";
+
+fn one_line(text: &str) -> String {
+    text.replace(['\n', '\r'], " ")
+}
+
+/// Prints a working copy.
+pub fn print_working_copy(copy: &WorkingCopy) -> String {
+    let mut out = format!(
+        "---\npage: {}\ntitle: {}\nrecord: {}\n---\n",
+        one_line(&copy.page),
+        one_line(&copy.title),
+        one_line(&copy.record)
+    );
+    for block in &copy.blocks {
+        out.push('\n');
+        out.push_str(&print_block(block));
+    }
+    out
+}
+
+/// One block of a working copy, as [`print_working_copy`] prints it after
+/// a blank line.
+pub fn print_block(block: &Block) -> String {
+    let mut out = String::new();
+    {
+        let slot = block.slot.as_deref().map(one_line);
+        match &block.body {
+            BlockBody::Heading { level, text } => {
+                if let Some(slot) = &slot {
+                    out.push_str(&format!("<!-- slot {slot} heading -->\n"));
+                }
+                out.push_str(&format!(
+                    "{} {}\n",
+                    "#".repeat(usize::from((*level).clamp(1, 6))),
+                    one_line(text)
+                ));
+            }
+            BlockBody::Text {
+                annotation,
+                label,
+                text,
+            } => {
+                if let Some(slot) = &slot {
+                    out.push_str(&format!(
+                        "<!-- slot {slot} text {} {} -->\n",
+                        one_line(annotation),
+                        one_line(label).replace("--", "- -")
+                    ));
+                }
+                out.push_str(text.trim_end());
+                out.push('\n');
+            }
+            BlockBody::Generated { label, text } => {
+                if let Some(slot) = &slot {
+                    out.push_str(&format!(
+                        "<!-- slot {slot} generated {} -->\n",
+                        one_line(label).replace("--", "- -")
+                    ));
+                }
+                out.push_str(GENERATED);
+                out.push('\n');
+                if !text.trim_end().is_empty() {
+                    out.push_str(text.trim_end());
+                    out.push('\n');
+                }
+                out.push_str(GENERATED_END);
+                out.push('\n');
+            }
+            BlockBody::New { text } => {
+                out.push_str(text.trim_end());
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+/// Reads a working copy. A slot comment counts only at the start of a line
+/// outside a fenced block; everything up to the next slot comment belongs
+/// to its slot, so a paragraph added under a note is part of that note.
+pub fn parse_working_copy(source: &str) -> Result<WorkingCopy, TextError> {
+    let error = |line: usize, problem: &str| TextError::WorkingCopy {
+        line,
+        problem: problem.into(),
+    };
+    let lines: Vec<&str> = source.lines().collect();
+    if lines.first().map(|line| line.trim_end()) != Some("---") {
+        return Err(error(1, "a working copy starts with a `---` header"));
+    }
+    let mut header = HashMap::new();
+    let mut at = 1;
+    loop {
+        let Some(line) = lines.get(at) else {
+            return Err(error(at + 1, "the header is never closed with `---`"));
+        };
+        at += 1;
+        if line.trim_end() == "---" {
+            break;
+        }
+        let (key, value) = line
+            .split_once(':')
+            .ok_or_else(|| error(at, "a header line is `key: value`"))?;
+        let key = key.trim();
+        if !["page", "title", "record"].contains(&key) {
+            return Err(error(
+                at,
+                &format!("unknown header key {key:?}; the keys are page, title and record"),
+            ));
+        }
+        header.insert(key.to_owned(), value.trim().to_owned());
+    }
+    let take = |key: &str| {
+        header
+            .get(key)
+            .cloned()
+            .ok_or_else(|| error(1, &format!("the header has no {key}")))
+    };
+    let mut copy = WorkingCopy {
+        page: take("page")?,
+        title: take("title")?,
+        record: take("record")?,
+        blocks: Vec::new(),
+    };
+    // Each part: the comment's words (none before the first comment) and
+    // the lines under it.
+    let mut parts: Vec<(Option<(usize, Vec<String>)>, Vec<&str>)> = vec![(None, Vec::new())];
+    let mut fence: Option<&str> = None;
+    for (index, line) in lines.iter().enumerate().skip(at) {
+        let trimmed = line.trim_start();
+        if let Some(open) = fence {
+            if trimmed.starts_with(open) {
+                fence = None;
+            }
+        } else if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fence = Some(&trimmed[..3]);
+        } else if let Some(words) = line
+            .strip_prefix("<!-- slot ")
+            .and_then(|rest| rest.trim_end().strip_suffix("-->"))
+        {
+            parts.push((
+                Some((
+                    index + 1,
+                    words.split_whitespace().map(str::to_owned).collect(),
+                )),
+                Vec::new(),
+            ));
+            continue;
+        }
+        parts.last_mut().expect("one part").1.push(line);
+    }
+    for (comment, body) in parts {
+        let text = body.join("\n").trim_matches('\n').trim_end().to_owned();
+        let Some((line, words)) = comment else {
+            if !text.is_empty() {
+                copy.blocks.push(Block {
+                    slot: None,
+                    body: BlockBody::New { text },
+                });
+            }
+            continue;
+        };
+        let slot = words
+            .first()
+            .cloned()
+            .ok_or_else(|| error(line, "a slot comment names its slot"))?;
+        let form = words.get(1).map(String::as_str);
+        let rest = |from: usize| words.get(from..).unwrap_or_default().join(" ");
+        let body = match form {
+            Some("heading") => {
+                let mut lines = text.lines();
+                let heading = lines.next().unwrap_or_default();
+                let level = heading.chars().take_while(|c| *c == '#').count();
+                if level == 0 || level > 6 {
+                    return Err(error(line, "a heading slot holds one `#` line"));
+                }
+                let after = lines.collect::<Vec<_>>().join("\n");
+                copy.blocks.push(Block {
+                    slot: Some(slot),
+                    body: BlockBody::Heading {
+                        level: level as u8,
+                        text: heading[level..].trim().to_owned(),
+                    },
+                });
+                let after = after.trim_matches('\n').trim_end();
+                if !after.is_empty() {
+                    copy.blocks.push(Block {
+                        slot: None,
+                        body: BlockBody::New {
+                            text: after.to_owned(),
+                        },
+                    });
+                }
+                continue;
+            }
+            Some("text") => BlockBody::Text {
+                annotation: words
+                    .get(2)
+                    .cloned()
+                    .ok_or_else(|| error(line, "a text slot names its annotation revision"))?,
+                label: rest(3),
+                text,
+            },
+            Some("generated") => BlockBody::Generated {
+                label: rest(2),
+                text: text
+                    .strip_prefix(GENERATED)
+                    .and_then(|inner| inner.trim_end().strip_suffix(GENERATED_END))
+                    .map(|inner| inner.trim_matches('\n').to_owned())
+                    .ok_or_else(|| error(line, "a generated slot keeps its generated region"))?,
+            },
+            _ => {
+                return Err(error(
+                    line,
+                    "a slot comment says heading, text or generated after the slot",
+                ));
+            }
+        };
+        copy.blocks.push(Block {
+            slot: Some(slot),
+            body,
+        });
+    }
+    Ok(copy)
 }
 
 #[cfg(test)]

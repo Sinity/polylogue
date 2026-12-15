@@ -276,6 +276,12 @@ pub enum UserWrite {
         #[schemars(with = "Vec<crate::Reference>")]
         bases: Vec<crate::RevisionReference>,
         patch: crate::annotation::AnnotationPatch,
+        /// One patch per base, in the order of `bases`, in place of `patch`:
+        /// a working copy's check-in revises each block with its own text.
+        /// Each family still gets one revision, and a stale base is refused
+        /// alone.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        patches: Vec<crate::annotation::AnnotationPatch>,
     },
     WithdrawAnnotations {
         targets: Vec<crate::Reference>,

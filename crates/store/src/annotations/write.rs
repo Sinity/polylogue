@@ -587,22 +587,75 @@ pub(crate) fn revise_preparing(
     conn: &Connection,
     bases: &[RevisionReference],
     patch: &AnnotationPatch,
+    patches: &[AnnotationPatch],
     context: WriteContext<'_>,
     saved: &mut SavedResolver<'_>,
 ) -> Result<UserOutcome> {
-    let statements = revision_groups(conn, bases)?
-        .iter()
-        .map(|group| revision_statement(conn, group, patch))
-        .collect::<Result<Vec<_>>>()?;
+    let statements = if patches.is_empty() {
+        revision_groups(conn, bases)?
+            .iter()
+            .map(|group| revision_statement(conn, group, patch))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        each_family(bases, patches)?
+            .iter()
+            .map(|(group, patch)| revision_statement(conn, group, patch))
+            .collect::<Result<Vec<_>>>()?
+    };
+    let live_value = if patches.is_empty() {
+        !matches!(patch.value, Change::Keep)
+    } else {
+        patches
+            .iter()
+            .any(|patch| !matches!(patch.value, Change::Keep))
+    };
     accept(
         conn,
         &statements,
-        !matches!(patch.value, Change::Keep),
+        live_value,
         Stale::SkipRow,
         context,
         saved,
     )
     .map(|(outcome, _)| outcome)
+}
+
+/// Bases with their own patches, one revision per family: bases of one
+/// family must carry the same patch.
+fn each_family<'a>(
+    bases: &[RevisionReference],
+    patches: &'a [AnnotationPatch],
+) -> Result<Vec<(Vec<RevisionReference>, &'a AnnotationPatch)>> {
+    if patches.len() != bases.len() {
+        return Err(Reason::BadAnnotation {
+            problem: format!(
+                "{} patches were given for {} bases; give one per base",
+                patches.len(),
+                bases.len()
+            ),
+        }
+        .into());
+    }
+    let mut groups: Vec<(Vec<RevisionReference>, &AnnotationPatch)> = Vec::new();
+    for (base, patch) in bases.iter().zip(patches) {
+        match groups
+            .iter_mut()
+            .find(|(group, _)| group[0].root == base.root)
+        {
+            Some((group, same)) if *same == patch => group.push(base.clone()),
+            Some(_) => {
+                return Err(Reason::BadAnnotation {
+                    problem: format!(
+                        "two different patches were given for annotation:{}",
+                        base.root
+                    ),
+                }
+                .into());
+            }
+            None => groups.push((vec![base.clone()], patch)),
+        }
+    }
+    Ok(groups)
 }
 
 /// The revisions one revise request writes: one per family, so a stale

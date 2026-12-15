@@ -65,6 +65,7 @@ fn annotations_are_written_once_per_request_and_revised_in_families() {
                     value: Change::Set(Json::String("run cargo nextest".into())),
                     ..Default::default()
                 },
+                patches: Vec::new(),
             },
         ))
         .unwrap();
@@ -194,6 +195,7 @@ fn an_annotation_needs_a_target_and_a_revision_needs_its_family() {
                         value: Change::Set(Json::String("x".into())),
                         ..Default::default()
                     },
+                    patches: Vec::new(),
                 },
             )),
         Err(StoreError::NotFound(_))
@@ -433,6 +435,7 @@ fn resolved_saved_revisions_repeat_but_explicit_revisions_conflict() {
                 ),
                 ..Default::default()
             },
+            patches: Vec::new(),
         },
     );
     writer
@@ -651,6 +654,7 @@ fn tagged_reads_only_the_current_revision_of_a_tag() {
                     value: Change::Set(serde_json::json!({"value":"done"})),
                     ..Default::default()
                 },
+                patches: Vec::new(),
             },
         ))
         .unwrap();

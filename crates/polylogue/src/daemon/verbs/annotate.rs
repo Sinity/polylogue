@@ -338,6 +338,14 @@ impl Verb for Edit {
                 Some(_) => return Err(unproved_receipt(call)),
                 None => None,
             };
+            if let Some(page) = super::page::selected(selection)?
+                && let Some(copy) = step
+                    .text
+                    .as_deref()
+                    .filter(|text| text.starts_with("---\n"))
+            {
+                return super::page::check_in(copy, page, reader);
+            }
             if let Some(page) = super::page::selected(selection)? {
                 if let Some(([base], written)) = recorded
                     && !reader.historical_annotation_base_is_unique(base, written)?
@@ -427,6 +435,7 @@ fn edit_write(
             value: Change::Set(edited.expect("the selection has at least one base")),
             ..AnnotationPatch::default()
         },
+        patches: Vec::new(),
     })
 }
 
@@ -493,7 +502,7 @@ pub(super) fn write_once<W: Into<StepWrite>>(
     }
 }
 
-fn edited_value(fact: &AnnotationFact, text: &str) -> Result<Value, Failure> {
+pub(super) fn edited_value(fact: &AnnotationFact, text: &str) -> Result<Value, Failure> {
     let text = Value::String(text.to_owned());
     let unsupported = || {
         Failure::bad_value(format!(
