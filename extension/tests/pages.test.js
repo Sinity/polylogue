@@ -714,6 +714,62 @@ it("refuses a requested effort on an account whose model switcher has no effort 
   window.close();
 });
 
+/** A paid composer: an effort pill opens models, each with a submenu of the model and its efforts. */
+function pillComposer(window, effort = "Standard") {
+  const doc = window.document;
+  doc.body.innerHTML = `<main><div id="messages"></div></main>
+    <form data-composer-placement="thread">
+      <div contenteditable="true" role="textbox"></div>
+      <button type="button" class="__composer-pill" aria-haspopup="menu">${effort}</button>
+      <button type="button" aria-label="Send prompt">Send</button>
+    </form>`;
+  const pill = doc.querySelector(".__composer-pill");
+  pill.addEventListener("click", () => {
+    const open = doc.getElementById("menu");
+    if (open) { open.remove(); return; }
+    doc.body.insertAdjacentHTML("beforeend", '<div id="menu" role="menu"><div role="menuitem" data-has-submenu>Model X</div></div>');
+    doc.querySelector("[data-has-submenu]").addEventListener("click", () => {
+      const radio = (name, group) => `<div role="menuitemradio" data-group="${group}" aria-checked="${name === "Model X" || name === pill.textContent}">${name}</div>`;
+      doc.getElementById("menu").insertAdjacentHTML("beforeend",
+        radio("Model X", "model") + ["Standard", "Extended"].map((name) => radio(name, "effort")).join(""));
+      for (const node of doc.querySelectorAll('[data-group="effort"]')) {
+        node.addEventListener("click", () => {
+          for (const other of doc.querySelectorAll('[data-group="effort"]')) other.setAttribute("aria-checked", "false");
+          node.setAttribute("aria-checked", "true");
+          pill.textContent = node.textContent;
+        });
+      }
+    });
+  });
+  return pill;
+}
+
+it.each([["Standard", "Extended"], ["Extended", "Extended"]])("chooses the effort %s→%s from the pill's model submenu", async (shown, wanted) => {
+  const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js"], { routes: Object.fromEntries([chatgptSession]) });
+  const pill = pillComposer(window, shown);
+  const composer = window.document.querySelector('[role="textbox"]');
+  window.document.execCommand = (_method, _show, value) => { composer.textContent = value; return true; };
+  try {
+    window.eval(`(${attachmentInPage.toString()})`)("a", "run", "begin");
+    const execute = window.eval(`(${chatActionInPage.toString()})`);
+    const result = await execute({ id: "a", provider: "chatgpt", conversation: "c1", text: "Synthetic turn", model: "Model X", effort: wanted, submit: false }, "run");
+    expect(result).toMatchObject({ ok: true, outcome: "drafted", observed_model: "Model X", observed_effort: wanted });
+    expect(pill.textContent).toBe(wanted);
+  } finally { window.close(); }
+});
+
+it("refuses an effort the pill's model submenu does not offer", async () => {
+  const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js"], { routes: Object.fromEntries([chatgptSession]) });
+  pillComposer(window);
+  try {
+    window.eval(`(${attachmentInPage.toString()})`)("a", "run", "begin");
+    const execute = window.eval(`(${chatActionInPage.toString()})`);
+    const result = await execute({ id: "a", provider: "chatgpt", conversation: "c1", text: "x", model: "Model X", effort: "Heavy", submit: false }, "run");
+    expect(result.ok).toBe(false);
+    expect(failureOutcome(result.detail).outcome).toBe("capability_mismatch");
+  } finally { window.close(); }
+});
+
 /** ChatGPT's current composer: a rich-text textbox, a mode menu and a model picker. */
 function currentComposer({ mode = "ChatGPT", effort = "high", checked = "Default" } = {}) {
   const item = (name) => `<div role="menuitemradio" aria-checked="${name === checked}">${name}</div>`;
@@ -786,8 +842,10 @@ describe("chat actions in ChatGPT's current composer", () => {
     }
     window.File = File;
     window.DataTransfer = class { constructor() { this.items = { add() {} }; this.files = []; } };
-    window.document.body.insertAdjacentHTML("beforeend", "<span>notes.md</span>");
-    Object.defineProperty(window.document.body, "innerText", { get() { return this.textContent; } });
+    // An earlier message names the file too; only the composer's tile counts.
+    window.document.getElementById("messages").insertAdjacentHTML("beforeend", "<span>notes.md</span>");
+    const general = window.document.querySelector('input[aria-label="Attach files"]');
+    general.addEventListener("change", () => general.insertAdjacentHTML("afterend", "<span>notes.md</span>"));
     try {
       const begin = window.eval(`(${attachmentInPage.toString()})`);
       const item = { id: "f", name: "notes.md", size: 2, media_type: "text/markdown" };
@@ -799,6 +857,38 @@ describe("chat actions in ChatGPT's current composer", () => {
       const result = await execute({ id: "a", provider: "chatgpt", conversation: "c1", text: "Synthetic turn", attachments: [item], submit: false }, "run");
       expect(result).toMatchObject({ ok: true, outcome: "drafted" });
       expect(changed).toEqual(["Attach files"]);
+    } finally { window.close(); }
+  });
+
+  it("does not click when the composer loses an upload that the page still names elsewhere", async () => {
+    const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js"], { routes: Object.fromEntries([chatgptSession]), html: currentComposer() });
+    const doc = window.document;
+    const composer = doc.querySelector('[role="textbox"]');
+    doc.execCommand = (_method, _show, value) => { composer.textContent = value; return true; };
+    const general = doc.querySelector('input[aria-label="Attach files"]');
+    Object.defineProperty(general, "files", { set() {}, configurable: true });
+    window.File = File;
+    window.DataTransfer = class { constructor() { this.items = { add() {} }; this.files = []; } };
+    doc.getElementById("messages").insertAdjacentHTML("beforeend", "<span>notes.md</span><span>notes.md</span>");
+    general.addEventListener("change", () => general.insertAdjacentHTML("afterend", '<span id="tile">notes.md</span><span id="tile2">notes.md</span>'));
+    let sends = 0;
+    doc.querySelector('button[aria-label="Send prompt"]').addEventListener("click", () => sends++);
+    try {
+      const begin = window.eval(`(${attachmentInPage.toString()})`);
+      const items = ["f1", "f2"].map((id) => ({ id, name: "notes.md", size: 2, media_type: "text/markdown" }));
+      begin("a", "run", "begin");
+      for (const item of items) {
+        begin("a", "run", "start", item);
+        begin("a", "run", "append", item, 0, Buffer.from("hi").toString("base64"));
+        begin("a", "run", "finish", item);
+      }
+      const execute = window.eval(`(${chatActionInPage.toString()})`);
+      const result = await execute({ id: "a", provider: "chatgpt", conversation: "c1", text: "Synthetic turn", attachments: items, submit: true }, "run");
+      expect(result).toMatchObject({ ok: true, outcome: "prepared" });
+      doc.getElementById("tile2").remove();
+      const commit = window.eval(`(${submitInPage.toString()})`);
+      expect(await commit("a", "run", null, "acct")).toMatchObject({ status: 409, error: "prepared_composer_changed" });
+      expect(sends).toBe(0);
     } finally { window.close(); }
   });
 

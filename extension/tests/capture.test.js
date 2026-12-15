@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { IDBFactory } from "fake-indexeddb";
-import { chatTurnDigest } from "../src/background/capture.js";
+import { chatTurnDigest, replySettled } from "../src/background/capture.js";
 import { start } from "../src/background/main.js";
 import { fakeChrome, json, until } from "./support/fake_chrome.js";
 import "../src/wording.js";
@@ -246,6 +246,56 @@ describe("a capture", () => {
     const waiting = await extension.outbox.oldest();
     expect(JSON.parse(new TextDecoder().decode(waiting.bytes)).raw_provider_payload).toEqual(CONVERSATION);
     expect(await new (extension.outbox.constructor)(indexedDB).count()).toBe(1);
+  });
+
+  it("keeps a return to an archived version while a changed version waits in the outbox", async () => {
+    const host = storingHost();
+    const store = host.operations["capture"];
+    let offline = false;
+    host.operations["capture"] = (body) => (offline ? { status: 503, json: { error: "offline" } } : store(body));
+    let parts = ["A"];
+    const original = chatgptPage();
+    const answer = async (request) => {
+      const reply = await original.answer(request);
+      if (request.type === "conversation") reply.body = new Blob([JSON.stringify({ ...CONVERSATION, parts })]);
+      return reply;
+    };
+    const chrome = fakeChrome({ operations: host.operations, pages: { 1: answer }, tabs: [{ id: 1, url: "https://chatgpt.com/c/c1" }] });
+    const extension = start(chrome, { indexedDB: new IDBFactory() });
+    expect((await extension.captureTab(1, "changed")).outcome).toBe("stored");
+    offline = true;
+    parts = ["B"];
+    expect((await extension.captureTab(1, "changed")).outcome).toBe("waiting");
+    // The same waiting version is not queued a second time.
+    expect((await extension.captureTab(1, "changed")).outcome).toBe("waiting");
+    expect(await extension.outbox.count()).toBe(1);
+    parts = ["A"];
+    expect((await extension.captureTab(1, "changed")).outcome).toBe("waiting");
+    offline = false;
+    expect((await extension.captureTab(1, "changed")).outcome).toBe("unchanged");
+    expect(host.stored.map((text) => JSON.parse(text).raw_provider_payload.parts)).toEqual([["A"], ["B"], ["A"]]);
+  });
+
+  it("finishes file discovery for a capture delivered after its page closed", async () => {
+    const host = storingHost();
+    const store = host.operations["capture"];
+    let offline = true;
+    let inspected = 0;
+    host.operations["capture"] = (body) => (offline ? { status: 503, json: { error: "offline" } } : store(body));
+    host.operations["inspect"] = ({ receipt }) => {
+      inspected++;
+      return { json: { conversation: { provider: receipt.provider, id: receipt.conversation }, scope: null, files: [] } };
+    };
+    const page = chatgptPage();
+    const chrome = fakeChrome({ operations: host.operations, pages: { 1: page.answer }, tabs: [{ id: 1, url: "https://chatgpt.com/c/c1" }] });
+    const extension = start(chrome, { indexedDB: new IDBFactory() });
+    expect((await extension.captureTab(1, "changed")).outcome).toBe("waiting");
+    await chrome.tabs.remove(1);
+    offline = false;
+    await extension.tick();
+    expect(host.stored).toHaveLength(1);
+    expect(inspected).toBe(1);
+    expect(await extension.outbox.unfinished()).toEqual([]);
   });
 
   it("captures reordered text parts as changed content", async () => {
@@ -845,4 +895,15 @@ it.each([3, 4])("upgrades version %s without retiring queued bytes or unfinished
   expect(await outbox.confirmations()).toEqual([]);
   expect(await outbox.submissions()).toEqual([]);
   expect(await outbox.refused()).toEqual([]);
+});
+
+it("sees a chat action's reply as settled only when the active branch ends in its finished answer", () => {
+  const conversation = (status, current = "a1") => ({ current_node: current, mapping: {
+    u1: { parent: null, message: { id: "u1", author: { role: "user" } } },
+    a1: { parent: "u1", message: { id: "a1", author: { role: "assistant" }, status } },
+  } });
+  expect(replySettled(conversation("finished_successfully"), "u1")).toBe(true);
+  expect(replySettled(conversation("in_progress"), "u1")).toBe(false);
+  expect(replySettled(conversation("finished_successfully", "u1"), "u1")).toBe(false);
+  expect(replySettled(conversation("finished_successfully"), "other")).toBe(false);
 });
