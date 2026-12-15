@@ -99,7 +99,16 @@ fn unchanged_import_returns_while_unrelated_derivation_is_held_and_wakes_it() {
     let blobs = home.count("SELECT COUNT(*) AS n FROM inputs.blob");
 
     let repeat = import(&mut engine, &path);
-    // The step remains held while the caller sees the durable pending state.
+    // The step remains held while the caller sees the durable pending state,
+    // once past the quiet interval that keeps a growing input from counting.
+    rusqlite::Connection::open(home.index_db())
+        .unwrap()
+        .execute(
+            "UPDATE summary_pending SET observed_at = -1,
+                   waiting_since = CASE WHEN waiting_since IS NULL THEN NULL ELSE -1 END",
+            [],
+        )
+        .unwrap();
     let pending = details_pending(&home);
     let _ = returned.send(());
     assert!(

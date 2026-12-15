@@ -129,17 +129,19 @@ impl Missing {
         let n = self.count.unwrap_or(0);
         let files = || files_of(self.origin.as_deref(), n);
         let left = self.left();
-        let many = |unit: &str| {
+        let many = |one: &str, more: &str| {
             if self.at_least {
-                format!("more than {} {unit}", thousands(n))
+                format!("more than {} {more}", thousands(n))
+            } else if n == 1 {
+                format!("1 {one}")
             } else {
-                format!("{} {unit}", thousands(n))
+                format!("{} {more}", thousands(n))
             }
         };
-        let (is, has, they, show) = if n == 1 {
-            ("is", "has", "it is", "it shows")
+        let (is, has, they, show, them) = if n == 1 && !self.at_least {
+            ("is", "has", "it is", "it shows", "it")
         } else {
-            ("are", "have", "they are", "they show")
+            ("are", "have", "they are", "they show", "them")
         };
         match self.kind {
             FoldersBeingChecked => format!(
@@ -166,11 +168,11 @@ impl Missing {
             CountFromPreviousRun => "the file counts are from before the restart; this run's count is still being made".to_owned(),
             SessionDetails => format!(
                 "titles and message counts of {} are still being computed{left}",
-                many("sessions")
+                many("session", "sessions")
             ),
             SearchText => format!(
-                "{} are not in the search index yet, so a search can miss matches in them; search fills newest first{left}",
-                many("texts")
+                "{} {is} not in the search index yet, so a search can miss matches in {them}; search fills newest first{left}",
+                many("text", "texts")
             ),
             LiveStates => "live session states are being replayed after the upgrade; a running session can show as finished for a few seconds".to_owned(),
             IndexBuilding => {

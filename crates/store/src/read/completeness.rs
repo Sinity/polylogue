@@ -807,14 +807,34 @@ impl Reader<'_> {
     /// What a reply is missing, from a count of this read's snapshot,
     /// measured now when no reader has measured it yet.
     pub fn missing(&self, contracts: &[ParserContract]) -> Result<Vec<Missing>> {
-        self.read_missing(contracts, true)
+        Ok(self.read_missing(contracts, true, None)?.missing)
+    }
+
+    /// [`Self::missing`] with when each pending summary not counted yet,
+    /// because its session is still being written, becomes due: what a
+    /// later reply over the same snapshot counts as missing once that time
+    /// has passed.
+    pub fn missing_and_summaries_due(&self, contracts: &[ParserContract]) -> Result<MissingNow> {
+        self.read_missing(contracts, true, None)
     }
 
     /// [`Self::missing`] without measuring: when no counts of this snapshot
     /// is measured yet, the counts stored by the last count (before a
     /// restart too) stand in, with a note saying so.
     pub fn missing_during_catch_up(&self, contracts: &[ParserContract]) -> Result<Vec<Missing>> {
-        self.read_missing(contracts, false)
+        Ok(self.read_missing(contracts, false, None)?.missing)
+    }
+
+    /// [`Self::missing_during_catch_up`] for a reply to `session` itself,
+    /// which is being written as it asks: its own pending summary is not
+    /// work it waits on.
+    pub fn missing_during_catch_up_leaving_out(
+        &self,
+        contracts: &[ParserContract],
+        session: &polylogue_model::SessionId,
+    ) -> Result<Vec<Missing>> {
+        let own = self.session_pk(session)?;
+        Ok(self.read_missing(contracts, false, own)?.missing)
     }
 
     /// Whether this index is still being filled from empty: it records why
@@ -831,7 +851,12 @@ impl Reader<'_> {
         Ok(judge(&counts, contracts))
     }
 
-    fn read_missing(&self, contracts: &[ParserContract], count: bool) -> Result<Vec<Missing>> {
+    fn read_missing(
+        &self,
+        contracts: &[ParserContract],
+        count: bool,
+        own: Option<SessionPk>,
+    ) -> Result<MissingNow> {
         check_contracts(contracts)?;
         let token = self.scope_token();
         let conn = self.conn()?;
@@ -858,8 +883,19 @@ impl Reader<'_> {
         if files.from_previous_run {
             missing.push(Missing::new(MissingKind::CountFromPreviousRun));
         }
-        // Bounded counts: this runs for every reply.
-        let (sessions, more) = bounded(conn, "SELECT 1 FROM main.summary_pending")?;
+        // Bounded counts: this runs for every reply. A pending summary
+        // counts once its session has had no new activity for the quiet
+        // interval: an agent writing continuously keeps re-marking its
+        // session, and that session is current as far as it is written.
+        let due_before = polylogue_model::Timestamp::from(jiff::Timestamp::now()).unix_ms()
+            - crate::summary::QUIET_FOR.as_millis() as i64;
+        let (sessions, more) = bounded_with(
+            conn,
+            &format!(
+                "SELECT 1 FROM main.summary_pending WHERE {MARKED_AT} <= ?1 AND session_pk IS NOT ?2"
+            ),
+            rusqlite::params![due_before, own],
+        )?;
         if sessions > 0 {
             missing.push(Missing::counted(
                 MissingKind::SessionDetails,
@@ -867,12 +903,24 @@ impl Reader<'_> {
                 more,
             ));
         }
+        let quiet = crate::summary::QUIET_FOR.as_millis() as i64;
+        let summaries_due = conn
+            .prepare_cached(&format!(
+                "SELECT {MARKED_AT} + ?2 AS due FROM main.summary_pending
+                 WHERE {MARKED_AT} > ?1 AND session_pk IS NOT ?3
+                 ORDER BY due LIMIT {COUNT_BOUND}"
+            ))?
+            .query_map(rusqlite::params![due_before, quiet, own], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
         let (texts, more) = bounded(conn, "SELECT 1 FROM main.search_pending")?;
         if texts > 0 {
             missing.push(Missing::counted(MissingKind::SearchText, texts, more));
         }
         token.check()?;
-        Ok(missing)
+        Ok(MissingNow {
+            missing,
+            summaries_due,
+        })
     }
 
     /// The file counts the last run stored ([`crate::run_state`]), marked as
@@ -882,11 +930,33 @@ impl Reader<'_> {
     }
 }
 
+/// When a pending summary's session last changed: the newest activity time
+/// of the chains that marked it, or the last background write that started
+/// its quiet interval again, whichever is later.
+const MARKED_AT: &str = "max(coalesce(waiting_since, 0), coalesce(observed_at, 0))";
+
+/// What a reply is missing, and when each pending summary not counted yet
+/// because its session is still changing becomes due (Unix ms, soonest
+/// first, at most [`COUNT_BOUND`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingNow {
+    pub missing: Vec<Missing>,
+    pub summaries_due: Vec<i64>,
+}
+
 /// The rows of `sql` counted up to [`COUNT_BOUND`], and whether it stopped there.
 fn bounded(conn: &Connection, sql: &str) -> Result<(u64, bool)> {
+    bounded_with(conn, sql, [])
+}
+
+fn bounded_with(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<(u64, bool)> {
     let n: i64 = conn.scalar(
         &format!("SELECT count(*) FROM ({sql} LIMIT {})", COUNT_BOUND + 1),
-        [],
+        params,
     )?;
     let n = u64::try_from(n).unwrap_or(0);
     Ok((n.min(COUNT_BOUND), n > COUNT_BOUND))

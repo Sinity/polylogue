@@ -1147,6 +1147,13 @@ pub(crate) fn apply(index: &Connection, write: &Write, versions: &Versions) -> R
     Ok(applied)
 }
 
+impl Write {
+    /// The round's last step: an applied session's pending mark is cleared.
+    pub(crate) fn finishes(&self) -> bool {
+        self.finish
+    }
+}
+
 /// End states become eligible only when the writer commits these outputs.
 impl Applied {
     pub(crate) fn end_states(
