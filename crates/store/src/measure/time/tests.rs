@@ -777,3 +777,47 @@ fn compound_shell_calls_are_keyed_by_their_stages_command_names() {
         ]
     );
 }
+
+#[test]
+fn command_times_keep_a_compound_call_whole_and_an_unfinished_call_apart() {
+    let mut archive = WriterArchive::new();
+    // The build fails before the test stage: one interval, never split.
+    let mut compound = bash("s", 1, 1_000, "cargo build && cargo test", false, "failed");
+    compound[1].at = Timestamp::from_unix_ms(5_000);
+    archive.write("s", compound);
+    for (n, at, end) in [(2, 6_000, 8_000), (3, 9_000, 15_000)] {
+        let mut run = bash("s", n, at, "cargo test --lib", true, "ok");
+        run[1].at = Timestamp::from_unix_ms(end);
+        archive.write("s", run);
+    }
+    // Started, never answered: unfinished, not a duration.
+    let mut open = bash("s", 4, 16_000, "cargo test -p store", true, "ok");
+    open.truncate(1);
+    archive.write("s", open);
+
+    let pool = crate::ReadPool::open(&archive.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let ids: Vec<String> = times(&reader, &Selection::default())
+        .unwrap()
+        .into_iter()
+        .map(|t| t.session)
+        .collect();
+    let commands = command_times(&reader, &ids).unwrap();
+    assert_eq!(
+        serde_json::to_value(&commands).unwrap(),
+        json!([
+            {"key": "cargo test", "timed": 2, "total_ms": 8_000, "longest_ms": 6_000,
+             "no_result": 1, "untimed": 0},
+            {"key": "cargo build && cargo test", "timed": 1, "total_ms": 4_000,
+             "longest_ms": 4_000, "no_result": 0, "untimed": 0},
+        ])
+    );
+    // The same calls are what the session's tool time attributes.
+    let span = times(&reader, &Selection::default())
+        .unwrap()
+        .remove(0)
+        .span
+        .unwrap();
+    assert_eq!(span.tool_sum_ms, Some(12_000));
+    assert_eq!(span.tool_no_result, 1);
+}

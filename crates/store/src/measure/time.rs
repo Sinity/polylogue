@@ -130,6 +130,33 @@ pub(crate) struct Tool {
     pub failed: bool,
 }
 
+/// What a call's recorded clocks say about how long it ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallTime {
+    /// Its result is recorded strictly after its start.
+    Ran(i64, i64),
+    /// No result is recorded: unfinished as last observed, never ended.
+    NoResult,
+    SameTimestamp,
+    Reversed,
+    /// A clock is missing at either end.
+    Untimed,
+}
+
+impl Tool {
+    pub(crate) fn time(&self) -> CallTime {
+        if !self.paired {
+            return CallTime::NoResult;
+        }
+        match self.start.zip(self.end) {
+            Some((a, b)) if b > a => CallTime::Ran(a, b),
+            Some((a, b)) if a == b => CallTime::SameTimestamp,
+            Some(_) => CallTime::Reversed,
+            None => CallTime::Untimed,
+        }
+    }
+}
+
 /// Consecutive messages where neither a message nor any of its counted
 /// calls has a start clock. They contribute counts and break the gap between
 /// their timed neighbors, but contribute no intervals or timed failures.
@@ -392,21 +419,16 @@ impl Prefix {
                 {
                     self.failure = Some((start, self.prompts));
                 }
-                if !tool.paired {
-                    self.tool_no_result += 1;
-                    self.tool_untimed += 1;
-                } else {
-                    match tool.start.zip(tool.end) {
-                        Some((a, b)) if b > a => intervals.push((a, b, tool.key.clone())),
-                        Some((a, b)) if a == b => {
-                            self.tool_same_timestamp += 1;
-                            self.tool_untimed += 1;
+                match tool.time() {
+                    CallTime::Ran(a, b) => intervals.push((a, b, tool.key.clone())),
+                    untimed => {
+                        self.tool_untimed += 1;
+                        match untimed {
+                            CallTime::NoResult => self.tool_no_result += 1,
+                            CallTime::SameTimestamp => self.tool_same_timestamp += 1,
+                            CallTime::Reversed => self.tool_reversed += 1,
+                            _ => {}
                         }
-                        Some(_) => {
-                            self.tool_reversed += 1;
-                            self.tool_untimed += 1;
-                        }
-                        None => self.tool_untimed += 1,
                     }
                 }
             }
@@ -789,6 +811,85 @@ pub fn times(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<SessionTi
         })
     })
     .collect()
+}
+
+/// One session's stored time as `| measure time` reports it, for a header
+/// that must cost the same at any session length: None when the session is
+/// unknown or its span is behind, never a figure computed for the occasion.
+pub fn stored_time(
+    reader: &Reader<'_>,
+    session: &polylogue_model::SessionId,
+) -> Result<Option<SessionTime>> {
+    let conn = reader.conn()?;
+    let Some(pk) = conn
+        .prepare_cached("SELECT pk FROM session WHERE id=?1")?
+        .query_row([session.to_string()], |r| r.get::<_, i64>(0))
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let (span, parties, _) = read(conn, pk, false)?;
+    Ok(span.map(|span| SessionTime {
+        session: session.to_string(),
+        span: Some(span),
+        parties,
+        computed_at_read: false,
+        parameters: polylogue_model::derived::TIME_PARAMETERS,
+    }))
+}
+
+/// The recorded run time of the calls under one time key across some
+/// sessions: what each call took from its start to its recorded result,
+/// the same interval a session's time attributes. A compound shell call is
+/// one interval under its stages' names, never split among them; a call
+/// with no result is unfinished, not a duration.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CommandTime {
+    pub key: String,
+    pub timed: u64,
+    pub total_ms: i64,
+    pub longest_ms: i64,
+    pub no_result: u64,
+    /// Ended, but with clocks that give no positive duration.
+    pub untimed: u64,
+}
+
+/// [`CommandTime`] per key over the given sessions' own calls, longest
+/// total first. Sessions not in the archive add nothing.
+pub fn command_times(reader: &Reader<'_>, sessions: &[String]) -> Result<Vec<CommandTime>> {
+    let conn = reader.conn()?;
+    let mut keys = BTreeMap::<String, CommandTime>::new();
+    for session in sessions {
+        let Some(pk) = conn
+            .prepare_cached("SELECT pk FROM session WHERE id=?1")?
+            .query_row([session], |r| r.get::<_, i64>(0))
+            .optional()?
+        else {
+            continue;
+        };
+        for tool in read_rows(conn, pk)?.1 {
+            let entry = keys.entry(tool.key.clone()).or_insert_with(|| CommandTime {
+                key: tool.key.clone(),
+                timed: 0,
+                total_ms: 0,
+                longest_ms: 0,
+                no_result: 0,
+                untimed: 0,
+            });
+            match tool.time() {
+                CallTime::Ran(a, b) => {
+                    entry.timed += 1;
+                    entry.total_ms += b - a;
+                    entry.longest_ms = entry.longest_ms.max(b - a);
+                }
+                CallTime::NoResult => entry.no_result += 1,
+                _ => entry.untimed += 1,
+            }
+        }
+    }
+    let mut keys: Vec<_> = keys.into_values().collect();
+    keys.sort_by(|a, b| b.total_ms.cmp(&a.total_ms).then_with(|| a.key.cmp(&b.key)));
+    Ok(keys)
 }
 
 /// One logical session's time taken together: each moment any of its
