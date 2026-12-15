@@ -373,31 +373,36 @@ impl Reader<'_> {
         Ok(out)
     }
 
-    /// Prompts people typed in a session, oldest first (harness text and
-    /// slash commands left out).
+    /// Prompts people typed in a session, oldest first: the messages
+    /// [`Self::latest_prompt`] chooses from (own active path, no duplicate
+    /// copies, harness text and slash commands left out), a user message of
+    /// unknown authorship kept and said so.
     pub fn prompts(&self, session: &str) -> Result<Vec<Prompt>> {
         let conn = self.conn()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT m.id, m.at, pl_group_body(g.body,g.at,g.length), t.start, t.length
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT m.id, m.at, pl_group_body(g.body,g.at,g.length), t.start, t.length, m.written_by
                FROM session s
                JOIN message m ON m.session_pk = s.pk
                JOIN block b ON b.message_pk = m.pk AND b.kind = 'text'
                JOIN text t ON t.id = b.text_id
                JOIN content_group g ON g.id = t.group_id
-              WHERE s.id = ?1 AND m.written_by = 'human'
+              WHERE s.id = ?1 AND {}
+                AND (m.written_by = 'human' OR (m.role = 'user' AND m.written_by = 'unknown'))
                 AND coalesce(m.prompt_kind, 'prose') = 'prose'
               ORDER BY m.session_order, m.id, b.position",
-        )?;
+            crate::session_sql::own_messages("m", None)
+        ))?;
         let rows = stmt.query_and_then([session], |r| {
             Ok::<_, crate::StoreError>((
                 r.get::<_, String>(0)?,
                 r.optional_time_ms(1)?,
                 crate::text_rows::joined(r, 2)?,
+                r.get::<_, String>(5)?,
             ))
         })?;
         let mut out: Vec<Prompt> = Vec::new();
         for row in rows {
-            let (message_id, at, text) = row?;
+            let (message_id, at, text, written_by) = row?;
             match out.last_mut() {
                 // Several text blocks of one message are one prompt.
                 Some(last) if last.message_id == message_id => {
@@ -405,7 +410,7 @@ impl Reader<'_> {
                     last.text.push_str(&text);
                 }
                 _ => out.push(Prompt {
-                    written_by: "human".into(),
+                    written_by,
                     message_id,
                     at,
                     text,
