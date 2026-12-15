@@ -34,7 +34,8 @@ fn project_sidecar_declares_only_its_own_member() {
         )
         .unwrap();
     assert!(report.work.errors.is_empty(), "{report:?}");
-    assert!(report.imported.is_empty());
+    // A dry run lists what the import would store: the sidecar alone.
+    assert_eq!(report.imported, [sidecar.clone()]);
     let declared = report
         .members
         .iter()

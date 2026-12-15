@@ -113,6 +113,11 @@ impl crate::Archive {
         })
     }
 
+    /// The latest revision of `input`, if the archive holds one.
+    pub fn latest_revision(&self, input: &str) -> Result<Option<crate::read::ArchivedChain>> {
+        self.chain_snapshot(|conn, _| crate::read::ArchivedChain::latest(&conn, input))
+    }
+
     fn chain_snapshot<T>(&self, read: impl FnOnce(Connection, &Path) -> Result<T>) -> Result<T> {
         let scope = self.scope_token()?;
         self.stop().check()?;

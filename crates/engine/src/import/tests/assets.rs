@@ -654,3 +654,60 @@ fn claude_design_recovers_only_matching_current_attachment_bodies() {
     assert_eq!(ambiguous.state, AttachmentState::Ambiguous);
     assert_eq!(ambiguous.inline_blob(), None);
 }
+
+#[test]
+fn a_dry_run_of_an_export_zip_lists_what_the_import_then_does() {
+    use std::io::Write;
+    let w = ClaudeHome::new();
+    let path = w.dir.path().join("export.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    for (name, body) in [
+        ("conversations.json", conversation()),
+        ("file-Native.png", b"synthetic image bytes".to_vec()),
+        ("notes.bin", b"\x00\x01 not any declared structure".to_vec()),
+    ] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&body).unwrap();
+    }
+    zip.finish().unwrap();
+    let (mut engine, _lock) = engine(&w, 1024);
+    let dry = ImportOptions {
+        dry_run: true,
+        ..Default::default()
+    };
+    let outcome = |report: &ImportReport| {
+        let classes: Vec<_> = report
+            .members
+            .iter()
+            .map(|m| (m.path.clone(), m.class.clone(), m.origin.clone()))
+            .collect();
+        let mut imported = report.imported.clone();
+        imported.sort();
+        let mut already = report.already_stored.clone();
+        already.sort();
+        let refused: Vec<_> = report.refused.iter().map(|r| r.path.clone()).collect();
+        (classes, imported, already, refused)
+    };
+    let planned = engine
+        .import_with_options(std::slice::from_ref(&path), &dry)
+        .unwrap();
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.input"), 0);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.blob"), 0);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.observation"), 0);
+    assert!(!planned.imported.is_empty(), "{planned:?}");
+    let done = engine
+        .import_with_options(std::slice::from_ref(&path), &ImportOptions::default())
+        .unwrap();
+    assert_eq!(outcome(&planned), outcome(&done));
+    // A dry run after the import says every member is already stored, as
+    // the repeated import does.
+    let planned_again = engine
+        .import_with_options(std::slice::from_ref(&path), &dry)
+        .unwrap();
+    let repeated = engine
+        .import_with_options(std::slice::from_ref(&path), &ImportOptions::default())
+        .unwrap();
+    assert!(planned_again.imported.is_empty(), "{planned_again:?}");
+    assert_eq!(outcome(&planned_again), outcome(&repeated));
+}

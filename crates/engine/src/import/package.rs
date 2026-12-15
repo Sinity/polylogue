@@ -144,6 +144,7 @@ impl PendingMember {
             &self.path,
             &mut bytes.reader().map_err(std::io::Error::other)?,
             named,
+            &mut Vec::new(),
         )?;
         if self.origin.is_none()
             && let Some(name) = named
