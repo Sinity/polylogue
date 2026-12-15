@@ -35,7 +35,7 @@ fn completion_route_uses_full_query_cursor_and_preserves_the_suffix() {
             )
         );
     }
-    let (_, direct, failed) = runtime()
+    let (_, direct) = runtime()
         .unwrap()
         .block_on(run(
             &Target::Daemon(crate::client::Address::for_test(archive)),
@@ -50,10 +50,10 @@ fn completion_route_uses_full_query_cursor_and_preserves_the_suffix() {
             &Default::default(),
         ))
         .unwrap();
-    assert!(!failed, "{direct}");
+    assert!(!direct.is_error(), "{direct:?}");
     assert_eq!(
         reply["result"]["_meta"]["polylogue/completions"],
-        direct["value"]
+        *direct.value().unwrap()
     );
 }
 

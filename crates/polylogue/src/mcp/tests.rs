@@ -107,15 +107,25 @@ pub(crate) fn call_with_limit(
     cancelled: &CancellationToken,
     tool_call_id: Option<String>,
 ) -> Result<(String, Value, bool), String> {
-    super::runtime().unwrap().block_on(answer_call(
-        &Target::Daemon(crate::client::Address::for_test(archive)),
-        name,
-        arguments,
-        deadline_ms,
-        cancelled,
-        tool_call_id,
-        &Default::default(),
-    ))
+    super::runtime()
+        .unwrap()
+        .block_on(answer_call(
+            &Target::Daemon(crate::client::Address::for_test(archive)),
+            name,
+            arguments,
+            deadline_ms,
+            cancelled,
+            tool_call_id,
+            &Default::default(),
+        ))
+        .map(|(text, answer)| {
+            let failed = answer.is_error();
+            (
+                text,
+                serde_json::to_value(answer).expect("answer serializes"),
+                failed,
+            )
+        })
 }
 
 /// Serves MCP on one end of a socket pair, as `polylogue mcp` serves stdio.

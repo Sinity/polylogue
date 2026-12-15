@@ -401,6 +401,15 @@ fn status_call(id: u64) -> String {
     )
 }
 
+/// `status_call` in the default text format, as agents call it.
+fn text_status_call(id: u64) -> String {
+    call(
+        id,
+        "tools/call",
+        json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{}}}),
+    )
+}
+
 fn relaunched(pid: u32) -> bool {
     std::fs::read(format!("/proc/{pid}/environ"))
         .unwrap()
@@ -414,7 +423,8 @@ fn relaunched(pid: u32) -> bool {
 /// answered itself while the refused call was in flight, whose replies were
 /// still being written when the refusal came, the refused call, and a
 /// request the client was half-way through writing. The client is told the
-/// tool list may have changed.
+/// tool list may have changed. The refused call is in text format, whose
+/// reply carries no structured part to recognize the refusal by.
 #[test]
 fn an_mcp_server_older_than_the_daemon_relaunches_and_answers_each_request_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -438,7 +448,7 @@ fn an_mcp_server_older_than_the_daemon_relaunches_and_answers_each_request_once(
         .iter()
         .map(|id| call(*id, "tools/list", json!({})))
         .collect();
-    input.push_str(&status_call(102));
+    input.push_str(&text_status_call(102));
     input.push_str(head);
     mcp.write_raw(input.as_bytes());
     // The refusal comes while the tool lists wait to be written.
@@ -472,14 +482,21 @@ fn an_mcp_server_older_than_the_daemon_relaunches_and_answers_each_request_once(
         assert_eq!(replies(*id), 1, "{id}: {messages:#?}");
     }
     assert_eq!(downgrading.downgraded(), 1);
-    for id in [102, 103] {
-        let reply = messages.iter().find(|message| message["id"] == id).unwrap();
-        assert_eq!(
-            reply["result"]["structuredContent"]["value"]["archive"],
-            env.archive().to_str().unwrap(),
-            "{reply}"
-        );
-    }
+    let text = messages
+        .iter()
+        .find(|message| message["id"] == 102)
+        .unwrap();
+    assert_eq!(text["result"]["isError"], false, "{text}");
+    assert!(text["result"].get("structuredContent").is_none(), "{text}");
+    let reply = messages
+        .iter()
+        .find(|message| message["id"] == 103)
+        .unwrap();
+    assert_eq!(
+        reply["result"]["structuredContent"]["value"]["archive"],
+        env.archive().to_str().unwrap(),
+        "{reply}"
+    );
     let tools = messages.iter().find(|message| message["id"] == 1).unwrap();
     assert!(tools["result"]["tools"].as_array().is_some(), "{tools}");
     assert!(
