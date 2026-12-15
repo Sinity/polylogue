@@ -60,18 +60,26 @@ pub(crate) struct ChangedNames {
     /// rows and stored places. A statement that states what the shown
     /// statement states joins the shown message without composing it
     /// again; any other is composed ([`super::session_rows`]).
-    pub message_additions: BTreeMap<String, Vec<(i64, (i64, i64))>>,
+    pub message_additions: BTreeMap<String, Vec<(i64, super::session_rows::ContentPlace)>>,
     /// Calls whose background outcomes changed: (stated session, call ID).
     pub calls: BTreeSet<(String, String)>,
     /// Source coordinates changed inside the current unit.
     pub order: super::session_rows::OrderChanges,
     /// Text rows a withdrawn statement listed; those nothing holds any
-    /// more leave before the commit.
+    /// more leave when composition applies. A block row holds its text, so
+    /// a stale composed row keeps the text it names.
     pub released_texts: BTreeSet<i64>,
     /// Content groups a withdrawn or replaced statement named; those
-    /// nothing names any more leave before the commit, once the session
-    /// rows name the statements present.
+    /// nothing names any more leave when composition applies, once the
+    /// session rows name the statements present
+    /// ([`super::session_rows::defer`] keeps them until then).
     pub released_groups: BTreeSet<i64>,
+    /// Shown messages a withdrawn statement belonged to. Rows that select
+    /// a withdrawn statement cannot outlive the transaction: composition
+    /// replaces them, and deferring composition removes them.
+    pub withdrawn_members: BTreeSet<i64>,
+    /// Withdrawn event statements, which an event row may select.
+    pub withdrawn_events: BTreeSet<i64>,
 }
 
 impl ChangedNames {
@@ -109,6 +117,8 @@ impl ChangedNames {
         debug_assert!(unit.order.is_empty());
         self.released_texts.extend(unit.released_texts);
         self.released_groups.extend(unit.released_groups);
+        self.withdrawn_members.extend(unit.withdrawn_members);
+        self.withdrawn_events.extend(unit.withdrawn_events);
     }
 
     /// Names for whole composition the session statements call `stated`:

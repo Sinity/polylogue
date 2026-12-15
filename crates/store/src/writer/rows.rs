@@ -311,14 +311,16 @@ impl Pending {
         foreground: &HashSet<i64>,
     ) -> Result<std::collections::BTreeSet<i64>> {
         let counter = self.names.counter;
-        *work = super::session_rows::compose(
-            &super::session_rows::Context {
-                tx,
-                counter,
-                changes: &self.changes,
-            },
-            self.names,
-        )?;
+        let context = super::session_rows::Context {
+            tx,
+            counter,
+            changes: &self.changes,
+        };
+        *work = if super::session_rows::composition_deferred() {
+            super::session_rows::defer(&context, self.names)?
+        } else {
+            super::session_rows::compose(&context, self.names)?
+        };
         finish_summaries(tx, &self.changes, counter)?;
         crate::summary::settle(
             tx,
@@ -328,6 +330,31 @@ impl Pending {
             foreground,
         )
     }
+}
+
+/// Composes the sessions whose composition an earlier transaction left
+/// pending, in a transaction of its own; does nothing when none is marked.
+pub(super) fn compose_marked(index: &mut Connection) -> Result<()> {
+    if !index.exists("SELECT EXISTS(SELECT 1 FROM compose_pending)", [])? {
+        return Ok(());
+    }
+    let tx = index.transaction()?;
+    let counter = crate::archive::bump_counter(&tx)?;
+    let changes = ChangeSummary::default();
+    super::session_rows::compose(
+        &super::session_rows::Context {
+            tx: &tx,
+            counter,
+            changes: &changes,
+        },
+        ChangedNames {
+            counter,
+            ..ChangedNames::default()
+        },
+    )?;
+    finish_summaries(&tx, &changes, counter)?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Publish transcripts once after composition and leave the remaining

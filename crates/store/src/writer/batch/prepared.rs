@@ -129,7 +129,7 @@ impl PreparedRows {
 }
 
 impl ParsePart {
-    #[cfg(any(test, feature = "fixture"))]
+    #[cfg(test)]
     pub(crate) fn prepare(
         self,
         available: impl FnMut(BlobHash) -> Result<Option<u64>>,

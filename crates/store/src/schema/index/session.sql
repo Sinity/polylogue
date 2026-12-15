@@ -152,6 +152,25 @@ CREATE TRIGGER session_directory_removed AFTER DELETE ON session BEGIN
   DELETE FROM session_directory WHERE session_pk = OLD.pk;
 END;
 
+-- A stated session whose composed rows (session, message, message_route,
+-- block, tool_call, event, session_link and its transcript) may trail its
+-- statements since commit from_counter. The component is keyed by session:
+-- the writer marks every session, by its stated and shown IDs, that a
+-- deferred change can reach through aliases, shared message IDs, links,
+-- copied prefixes and call outcomes, and composing a marked session
+-- composes it whole. Reads of a marked session report it pending.
+CREATE TABLE compose_pending (
+  session_id        TEXT PRIMARY KEY,
+  from_counter      INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+
+-- Content groups a withdrawn or replaced statement named while composition
+-- was deferred: stale block rows can still name them, so they are freed
+-- when composition applies, once nothing names them.
+CREATE TABLE compose_released (
+  content_group     INTEGER PRIMARY KEY
+) STRICT;
+
 -- A chain's statement keeps its own names, coordinates and body even
 -- when it stops supplying the displayed message. message_pk links every
 -- associated statement, including the selected one, to the displayed row.

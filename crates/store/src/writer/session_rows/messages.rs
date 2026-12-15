@@ -734,6 +734,7 @@ fn withdraw(
     touch(existing, touched);
     touch_member(tx, existing, touched)?;
     touched.released_groups.insert(existing.stored.group);
+    touched.withdrawn_members.extend(existing.message_pk);
     parses::release_text_keys(touched, &existing.text_keys)?;
     tx.prepare_cached("DELETE FROM message_parse WHERE pk=?1")?
         .execute([existing.pk])?;

@@ -28,6 +28,7 @@ mod events;
 mod insert;
 mod links;
 mod messages;
+mod pending;
 pub(crate) use events::event_parses;
 #[cfg(test)]
 pub(crate) use events::set_events_per_page;
@@ -42,6 +43,10 @@ pub(in crate::writer) use messages::{
     OrderChanges, PreparedValues, fold_order, validate_sparse,
     withdraw_unrestated as withdraw_unrestated_messages, write as write_messages_of_step,
 };
+pub(crate) use pending::SESSION_COMPOSING;
+#[cfg(test)]
+pub(crate) use pending::set_composition_deferred;
+pub(in crate::writer) use pending::{composition_deferred, defer};
 #[cfg(test)]
 pub(crate) use {
     events::statement_reads as event_statement_reads,
@@ -212,11 +217,17 @@ impl MeasuredBlocks {
     }
 }
 
-/// Reduce the affected destinations once at the snapshot lock.
+/// Reduce the affected destinations once at the snapshot lock, with the
+/// sessions whose composition earlier transactions left pending.
 pub(super) fn compose(
     context: &Context<'_>,
-    touched: ChangedNames,
+    mut touched: ChangedNames,
 ) -> Result<super::record::MessageWork> {
+    pending::take_marks(context.tx, &mut touched)?;
+    compose_now(context, touched)
+}
+
+fn compose_now(context: &Context<'_>, touched: ChangedNames) -> Result<super::record::MessageWork> {
     let mut work = CompositionWork::new(context, Identities::new(context.tx));
     work.counts.sessions_composed_whole = touched.whole.len() as u64;
     let result = work.run(touched);
@@ -244,7 +255,7 @@ fn insert_session(tx: &Connection, session: &str, counter: i64) -> Result<i64> {
 }
 
 /// A parse's content group and its start within the decoded group.
-type ContentPlace = (i64, i64);
+pub(crate) type ContentPlace = (i64, i64);
 
 /// Visit nearby pieces together for any reads still needed. Rows without
 /// a location (such as retractions) follow in ID order.
@@ -527,6 +538,8 @@ impl<'c> CompositionWork<'_, 'c> {
             order: _,
             released_texts,
             released_groups,
+            withdrawn_members: _,
+            withdrawn_events: _,
             replaced: _,
             counter: _,
         } = touched;
@@ -930,7 +943,7 @@ impl<'c> CompositionWork<'_, 'c> {
         // session, not once per call: the read visits every message of it.
         let mut copies = BTreeMap::<i64, Vec<i64>>::new();
         for (session_pk, call_id) in calls.clone() {
-            if !copies.contains_key(&session_pk) {
+            if let std::collections::btree_map::Entry::Vacant(entry) = copies.entry(session_pk) {
                 let found = self
                     .tx()
                     .prepare_cached(
@@ -940,7 +953,7 @@ impl<'c> CompositionWork<'_, 'c> {
                     )?
                     .query_map([session_pk], |row| row.get::<_, i64>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                copies.insert(session_pk, found);
+                entry.insert(found);
             }
             for &copy in &copies[&session_pk] {
                 if self.tx().exists(

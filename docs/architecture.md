@@ -246,8 +246,10 @@ Writes reach disk in one order:
 Three invariants hold at every commit. No row of the archive names bytes that
 are not yet synced to disk, and no store returns before `inputs.db` knows its blob. Every
 parse in the index is the parse of its chain's bytes up to the length its
-state names. A session's rows equal the composition of the parses present
-([composition](#composition)).
+state names. A session's rows equal the composition of the parses present,
+or the session is marked pending in `compose_pending` and reads say so;
+either way every composed row names a statement present and content still
+stored ([composition](#composition)).
 
 A stop at any instant, a crash or a kill, leaves at most these states, and
 the normal start continues from each:
@@ -257,7 +259,7 @@ the normal start continues from each:
 | a segment tail past the last recorded blob | cuts it when the segment opens; a segment holding more than that tail past the length `inputs.db` names means `inputs.db` is older than its segment (put back from a copy), and the open stops, naming both lengths, without cutting anything ([operations](operations.md#restoring-one-archive-file)) |
 | a blob recorded that no extent cites yet | keeps it: the resumed store finds the blob and does not store it again |
 | the archive ahead of the index: a chain stored further than its parse, or archive rows the index has not taken in | catch-up parses on from where each parse ends; a parse is a function of the bytes, so the rows are those an uninterrupted run would have written |
-| sessions waiting for their session summary, texts waiting for their search entries | the summary worker and the search writer continue, newest first |
+| sessions waiting for their composition, their session summary, or texts for their search entries | the writer composes the marked sessions at its start or with its next batch; the summary worker and the search writer continue, newest first |
 | a source cursor behind its committed bytes | re-reads and finds the bytes already stored |
 | one step of a multi-file action done, the next not (a bundle's records partly restored, a query object no request cites yet) | the next start repeats the action; each step finds what it already wrote and writes nothing twice |
 | an export's parse between deliveries | the scan is repeated and deliveries continue after the last committed one |
@@ -472,11 +474,28 @@ store's module documentation, not of this page.
   whatever order they arrived: with every message composed from its
   statements, the same inputs give the same index, row for row
   ([testing](testing.md#properties)).
+- **Composed rows may trail the statements.** A transaction can commit its
+  statements without composing the session rows they change, a pending
+  contract like summaries and search. It then marks the sessions those rows
+  belong to in `compose_pending`, by stated and shown ID, including every
+  session reached through aliases, shared message IDs, links, copied
+  prefixes and call outcomes. It deletes only the composed rows that select
+  a statement it withdrew, so the deferred foreign keys from `message`,
+  `message_route` and `event` to their statements still hold at commit, and
+  it keeps the content groups withdrawn or replaced statements named in
+  `compose_released` until composition applies: a stale block never names
+  freed content, and a block row keeps its text. Reads of a marked session
+  report it pending (`Composing`), not empty or missing. A later composition
+  takes every mark and composes each marked session whole from the
+  statements present then, which gives the rows composing each transaction
+  in turn would have given. Today the writer composes in the same
+  transaction, so nothing is left marked; documents and events no session
+  states are always composed at once.
 - **A session and its transcript commit together.** Once the writer has
-  composed the transaction's rows it resolves duplicates and active paths,
+  composed a session's rows it resolves duplicates and active paths,
   including any paths through changed messages in other sessions. It writes
   the affected [lines](transcripts.md#transcript-lines), counts and cursor
-  versions before commit. A reader can page through that snapshot while
+  versions in the same commit. A reader can page through that snapshot while
   delayed figures are pending. The schema maintains search membership and
   the tool-call trigram index ([search](search.md#index-maintenance)).
 - **Session summaries use declared dependencies.** Each has one versioned
@@ -576,9 +595,10 @@ boundaries; a growing file is committed in steps, and each record lies whole
 inside one transaction.
 
 - **What a reader sees.** Nothing of an open batch until it commits, then
-  all of it at once: never part of a group, never rows without the session
-  rows composed from them. Summaries and search entries are computed from
-  committed rows, so they follow a batch by one commit.
+  all of it at once: never part of a group. A batch's session rows commit
+  with it or its sessions read as pending until a later commit composes
+  them ([composition](#composition)). Summaries and search entries are
+  computed from committed rows, so they follow a batch by one commit.
 - **When a batch commits.** At once when someone waits for it: a live
   capture, an import finishing or failing, a flush, a waiting reader, a
   stop. A live change arriving during catch-up joins the open batch and

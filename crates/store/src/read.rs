@@ -1653,9 +1653,15 @@ impl Reader<'_> {
         selected.keys()
     }
 
+    /// The row of session `id`. A session whose composition is pending
+    /// has no rows to read yet, whether or not it has a row.
     pub(crate) fn session_pk(&self, id: &SessionId) -> Result<Option<SessionPk>> {
-        self.conn()?
-            .value("SELECT pk FROM session WHERE id = ?1", [id.to_string()])
+        let id = id.to_string();
+        let conn = self.conn()?;
+        if conn.exists(crate::writer::session_rows::SESSION_COMPOSING, [&id])? {
+            return Err(StoreError::Composing(id));
+        }
+        conn.value("SELECT pk FROM session WHERE id = ?1", [id])
     }
 
     /// A session's own message keys and IDs in reading order.

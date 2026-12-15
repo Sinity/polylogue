@@ -239,6 +239,10 @@ pub enum StoreError {
     IncompleteParents(Box<read::ParentIssue>),
     #[error("{0} not found")]
     NotFound(String),
+    /// The session's statements are stored but its rows are not composed
+    /// from them yet: its transcript and counts are pending, not empty.
+    #[error("{0} is pending: its rows are being composed from its stored statements")]
+    Composing(String),
     #[error("chat action refused: {0}")]
     ChatAction(&'static str),
     #[error("import job refused: {0}")]
@@ -412,6 +416,7 @@ impl StoreError {
             Self::Ambiguous { .. } => Code::Ambiguous,
             Self::IncompleteParents(_) => Code::IncompleteParents,
             Self::NotFound(_) => Code::NotFound,
+            Self::Composing(_) => Code::IndexBuilding,
             Self::ChatAction(_) => Code::Conflict,
             Self::ImportJob(_) => Code::Conflict,
             Self::Invalid(_) => Code::BadRequest,
@@ -468,6 +473,7 @@ impl polylogue_model::HasCause for StoreError {
             Self::Ambiguous { .. } => Cause::Request,
             Self::IncompleteParents(_) => Cause::Request,
             Self::NotFound(_) => Cause::Request,
+            Self::Composing(_) => Cause::Transient,
             Self::ChatAction(_) => Cause::Request,
             Self::ImportJob(_) => Cause::Request,
             Self::Invalid(_) => Cause::Request,

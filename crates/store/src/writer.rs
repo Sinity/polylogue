@@ -578,6 +578,9 @@ impl IndexWriter {
         let page_bytes: u64 = index.query_row("PRAGMA main.page_size", [], |row| row.get(0))?;
         // A changed summary version marks every session before the worker's first pass.
         crate::summary::mark_moved_versions(&mut index, &crate::summary::VERSIONS)?;
+        // Sessions an earlier run left pending are composed before any
+        // other write.
+        rows::compose_marked(&mut index)?;
         let archive_reads = open_archive_reads(archive)?;
         let (tx, rx) = sync_channel::<IndexWriterMessage>(QUEUE);
         let stop = archive.stop().clone();

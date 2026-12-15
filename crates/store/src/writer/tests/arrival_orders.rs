@@ -200,6 +200,10 @@ struct Schedule {
     flush: Vec<bool>,
     derive: Vec<bool>,
     recompute: Option<(usize, &'static str)>,
+    /// Whether the transactions committed after each arrival leave their
+    /// composition pending. What is pending at the end is composed when the
+    /// writer next opens.
+    deferred: Vec<bool>,
 }
 
 impl Schedule {
@@ -209,6 +213,7 @@ impl Schedule {
             flush: vec![true],
             derive: vec![false],
             recompute: None,
+            deferred: vec![false],
         }
     }
 }
@@ -866,6 +871,9 @@ fn stored(world: &World, ops: &[Op], schedule: &Schedule) -> TestArchive {
         {
             build = build.recompute(group);
         }
+        crate::writer::session_rows::set_composition_deferred(
+            schedule.deferred[n % schedule.deferred.len()],
+        );
         build.arrive(*op);
         if schedule.flush[n % schedule.flush.len()] {
             flushed(&build.w);
@@ -874,6 +882,12 @@ fn stored(world: &World, ops: &[Op], schedule: &Schedule) -> TestArchive {
                 build.w.writer.summarize().unwrap();
             }
         }
+    }
+    crate::writer::session_rows::set_composition_deferred(false);
+    if schedule.deferred.contains(&true) {
+        flushed(&build.w);
+        assert_storage(&build.w, &format!("deferred after {ops:?}"));
+        build.w = build.w.reopen_after(|_| {});
     }
     super::recompute::settled(&build.w);
     assert_storage(&build.w, &format!("after {ops:?}"));
@@ -911,6 +925,7 @@ fn assert_orders_agree(world: &World, orders: &[Vec<Op>]) -> TestArchive {
                     flush: vec![flush],
                     derive: vec![flush],
                     recompute: None,
+                    deferred: vec![false],
                 },
             );
             let found = differences(&reference, &other);
@@ -1928,6 +1943,7 @@ fn same_rows_in_any_order(
                 flush,
                 derive,
                 recompute,
+                deferred: vec![false],
             },
         ),
         // The same order with the summaries derived after every arrival:
@@ -1938,6 +1954,7 @@ fn same_rows_in_any_order(
                 flush: vec![true],
                 derive: vec![true],
                 recompute: None,
+                deferred: vec![false],
             },
         ),
         (
@@ -1946,6 +1963,7 @@ fn same_rows_in_any_order(
                 flush: vec![false],
                 derive: vec![false],
                 recompute: None,
+                deferred: vec![false],
             },
         ),
     ] {
@@ -1953,6 +1971,29 @@ fn same_rows_in_any_order(
         let found = differences(&reference, &other);
         prop_assert!(found.is_empty(), "{:?}, {:?}\n{}", order, schedule, found);
     }
+    Ok(())
+}
+
+/// The world stored in the generated order, with the composition of the
+/// transactions after the generated arrivals left pending and composed by a
+/// later transaction or the writer's next open, holds the rows of one build
+/// of its final parses.
+fn same_rows_with_composition_deferred(
+    (world, priorities, flush, derive, _): Case,
+    deferred: Vec<bool>,
+) -> std::result::Result<(), TestCaseError> {
+    prop_assume!(!world.ops().is_empty());
+    let reference = built_once(&world);
+    let order = world.ops_by(&priorities);
+    let schedule = Schedule {
+        flush,
+        derive,
+        recompute: None,
+        deferred,
+    };
+    let other = stored(&world, &order, &schedule);
+    let found = differences(&reference, &other);
+    prop_assert!(found.is_empty(), "{:?}, {:?}\n{}", order, schedule, found);
     Ok(())
 }
 
@@ -3266,6 +3307,16 @@ proptest! {
     ) {
         crate::writer::session_rows::set_events_per_page(events);
         same_rows_in_any_order(case)?;
+    }
+
+    /// The same, with the composition of some transactions left pending
+    /// and composed later.
+    #[test]
+    fn any_arrival_order_with_composition_deferred_gives_the_same_rows(
+        case in case(),
+        deferred in prop::collection::vec(any::<bool>(), 8),
+    ) {
+        same_rows_with_composition_deferred(case, deferred)?;
     }
 }
 

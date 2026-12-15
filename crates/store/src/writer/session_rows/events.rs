@@ -401,7 +401,7 @@ impl CompositionWork<'_, '_> {
         Ok(())
     }
 
-    fn remove_event(&self, pk: i64) -> Result<()> {
+    pub(super) fn remove_event(&self, pk: i64) -> Result<()> {
         self.context.changes.event(self.tx(), pk)?;
         self.tx()
             .prepare_cached("DELETE FROM event WHERE pk=?1")?
@@ -691,6 +691,7 @@ pub(in crate::writer) fn withdraw_unrestated(
             |event| {
                 touch(&event.source, event.shown_as.as_deref(), touched);
                 touched.released_groups.insert(event.source.piece.group);
+                touched.withdrawn_events.insert(event.pk);
                 withdrawn.push(event.pk);
                 Ok(())
             },
