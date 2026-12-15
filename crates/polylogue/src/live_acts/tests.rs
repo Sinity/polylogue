@@ -92,6 +92,7 @@ fn resumed_runs_of_one_session_queue_in_order() {
         PathBuf::new(),
         PathBuf::new(),
         PathBuf::new(),
+        Vec::new(),
         reports,
     );
     let session = SessionId::parse("codex:0199a1b2-3c4d-7e8f-9012-345678901234").unwrap();
@@ -134,6 +135,7 @@ fn a_resume_nobody_can_run_leaves_the_session_free() {
         PathBuf::new(),
         PathBuf::new(),
         PathBuf::new(),
+        Vec::new(),
         reports,
     );
     drop(received);
@@ -240,6 +242,7 @@ fn one_session_adapter_block_does_not_delay_another() {
         fixture.path().join("spool"),
         socket.clone(),
         PathBuf::new(),
+        Vec::new(),
         reports,
     ));
     let start = |text: &str| {
@@ -472,6 +475,7 @@ fn a_persistent_failure_is_counted_each_time_and_warned_once() {
         PathBuf::new(),
         PathBuf::new(),
         PathBuf::new(),
+        Vec::new(),
         reports,
     );
     for _ in 0..3 {

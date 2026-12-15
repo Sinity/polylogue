@@ -51,10 +51,16 @@ impl HarnessVersion {
     }
 }
 
-/// Asks the installed harness for its version; `None` when it is not
-/// installed or prints none.
-pub fn probe_version(harness: Harness) -> Option<HarnessVersion> {
-    let program = polylogue_model::live::channel::harness(harness.origin())?.program;
+/// Asks the harness installed in `programs` (directories searched in order,
+/// `crate::config::Config::programs`) for its version; `None` when it is
+/// not there or prints none.
+pub fn probe_version(harness: Harness, programs: &[PathBuf]) -> Option<HarnessVersion> {
+    use std::os::unix::fs::PermissionsExt;
+    let name = polylogue_model::live::channel::harness(harness.origin())?.program;
+    let program = programs.iter().map(|dir| dir.join(name)).find(|path| {
+        std::fs::metadata(path)
+            .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
+    })?;
     let output = std::process::Command::new(program)
         .arg("--version")
         .stdin(std::process::Stdio::null())
