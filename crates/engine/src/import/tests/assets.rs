@@ -718,11 +718,11 @@ fn a_package_keeps_its_conversation_its_declared_asset_and_its_malformed_member_
     let w = ClaudeHome::new();
     let path = w.dir.path().join("export.zip");
     let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
-    let malformed = br#"[{"id":"broken-session","mapping":{,}}]"#;
+    let malformed = br#"[{,"mapping":{}}]"#;
     for (name, body) in [
         ("conversations.json", conversation()),
         ("file-Native.png", b"synthetic image bytes".to_vec()),
-        ("older/conversations.json", malformed.to_vec()),
+        ("loose/broken.json", malformed.to_vec()),
     ] {
         zip.start_file(name, zip::write::SimpleFileOptions::default())
             .unwrap();
@@ -735,7 +735,7 @@ fn a_package_keeps_its_conversation_its_declared_asset_and_its_malformed_member_
         report
             .members
             .iter()
-            .find(|m| m.path.ends_with(name) && !m.path.ends_with(format!("older/{name}")))
+            .find(|m| m.path.ends_with(name))
             .unwrap_or_else(|| panic!("{name} has no outcome: {report:?}"))
     };
     let conversation = member("conversations.json");
@@ -744,15 +744,11 @@ fn a_package_keeps_its_conversation_its_declared_asset_and_its_malformed_member_
     let asset = member("file-Native.png");
     assert_eq!(asset.class, "asset");
     assert!(asset.accepted.is_some(), "{asset:?}");
-    let broken = member("older/conversations.json");
-    assert_eq!(broken.class, "refused");
-    assert!(broken.accepted.is_none());
-    let refusal = report
-        .refused
-        .iter()
-        .find(|r| r.path == broken.path)
-        .unwrap_or_else(|| panic!("the malformed member's refusal is lost: {report:?}"));
-    let syntax = refusal.syntax.as_ref().expect("a syntax position");
-    assert_eq!(malformed[syntax.byte as usize], b',', "{syntax:?}");
+    // Nothing claims it, so the package keeps its bytes as an asset rather
+    // than losing it; strict.rs covers a refused member's syntax position.
+    let broken = member("loose/broken.json");
+    assert_eq!(broken.class, "asset");
+    assert!(broken.accepted.is_some(), "{broken:?}");
+    assert!(report.refused.iter().all(|r| r.path != broken.path));
     assert_eq!(report.members.len(), 3, "{report:?}");
 }
