@@ -22,12 +22,7 @@ pub fn text() -> String {
         let _ = writeln!(text, "\n## `{}`\n", tool.name());
         for verb in verbs.verbs() {
             if verb.offered_to_agents() && verb.access() == tool.access().surface() {
-                let _ = writeln!(
-                    text,
-                    "- step `{}`: {}",
-                    verb.signature(),
-                    crate::commands::verb_sentence(verb)
-                );
+                let _ = writeln!(text, "- step `{}`: {}", verb.signature(), verb.sentence());
             }
         }
         for command in crate::mcp::operations(tool) {

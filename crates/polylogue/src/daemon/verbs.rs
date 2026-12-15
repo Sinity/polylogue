@@ -117,12 +117,8 @@ macro_rules! verbs {
                 access: ToolAccess,
                 needs_a_person: bool,
             ) {
-                steps
-                    .declare::<A>(
-                        verb,
-                        access.surface(),
-                        crate::commands::arguments::from_schema(&schemars::schema_for!(A), false),
-                    )
+                command_surface::arguments_from_schema(schemars::schema_for!(A).as_value(), false)
+                    .and_then(|arguments| steps.declare::<A>(verb, access.surface(), arguments))
                     .and_then(|()| if needs_a_person { steps.person_only(verb) } else { Ok(()) })
                     .unwrap_or_else(|failure| panic!("{verb}: {}", failure.message));
             }
@@ -133,7 +129,9 @@ macro_rules! verbs {
                 <$verb as Verb>::ACCESS,
                 <$verb as Verb>::NEEDS_A_PERSON,
             );)+
-            steps.cli_selection("selection", "references")
+            steps
+                .cli_selection("selection", "references")
+                .line_options(&[command_surface::LineOption::All, command_surface::LineOption::DryRun])
         }
     };
     (@type $step:ty, boxed) => { Box<$step> };
