@@ -1,16 +1,41 @@
 use super::{Column, Observer, TableMetadata, Tree};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, Read};
+use struson::reader::{
+    JsonReader, JsonStreamReader, ReaderError, ReaderErrorKind, ReaderSettings, ValueType,
+};
 
 fn invalid() -> serde_json::Error {
     <serde_json::Error as serde::de::Error>::custom("invalid JSON record")
 }
 
+/// A record failure: unreadable JSON, or JSON whose structure the record rules refuse.
+/// Input errors keep their own kind; everything else is one unreadable record.
+enum Fail {
+    Input(io::Error),
+    Invalid,
+}
+
+impl From<ReaderError> for Fail {
+    fn from(error: ReaderError) -> Self {
+        match error.into_inner().0 {
+            ReaderErrorKind::IoError(error) => Self::Input(error),
+            _ => Self::Invalid,
+        }
+    }
+}
+
+impl From<Fail> for serde_json::Error {
+    fn from(fail: Fail) -> Self {
+        match fail {
+            Fail::Input(error) => serde_json::Error::io(error),
+            Fail::Invalid => invalid(),
+        }
+    }
+}
+
 pub(super) fn read(reader: impl Read, names: &BTreeSet<String>) -> Result<Tree, serde_json::Error> {
-    let mut parser = Parser {
-        reader: BufReader::new(reader),
-        parents: 0,
-    };
+    let mut parser = Parser::new(reader);
     let tree = parser.value(names)?;
     parser.end()?;
     Ok(tree)
@@ -20,27 +45,15 @@ pub(super) fn array(
     reader: impl BufRead,
     names: &BTreeSet<String>,
 ) -> Result<Observer, serde_json::Error> {
-    let mut parser = Parser { reader, parents: 0 };
-    if parser.next_non_whitespace()? != Some(b'[') {
-        return Err(invalid());
-    }
-    parser.byte()?;
+    let mut parser = Parser::new(reader);
     let mut whole = Observer::new(names.clone());
-    if parser.next_non_whitespace()? != Some(b']') {
-        loop {
-            let tree = parser.value(names)?;
-            whole.root.merge(tree, names);
-            whole.records += 1;
-            match parser.next_non_whitespace()? {
-                Some(b',') => {
-                    parser.byte()?;
-                }
-                Some(b']') => break,
-                _ => return Err(invalid()),
-            }
-        }
+    parser.json.begin_array().map_err(Fail::from)?;
+    while parser.json.has_next().map_err(Fail::from)? {
+        let tree = parser.value(names)?;
+        whole.root.merge(tree, names);
+        whole.records += 1;
     }
-    parser.byte()?;
+    parser.json.end_array().map_err(Fail::from)?;
     parser.end()?;
     Ok(whole)
 }
@@ -58,10 +71,7 @@ pub(super) fn row_dump(
     reader: impl Read,
     names: &BTreeSet<String>,
 ) -> Result<RowDump, serde_json::Error> {
-    let mut parser = Parser {
-        reader: BufReader::new(reader),
-        parents: 0,
-    };
+    let mut parser = Parser::new(reader);
     let mut record = RowDump {
         table: None,
         row: None,
@@ -73,20 +83,20 @@ pub(super) fn row_dump(
     let mut seen = BTreeSet::new();
     parser.object(|parser, key| {
         if !seen.insert(key.clone()) {
-            return Err(invalid());
+            return Err(Fail::Invalid);
         }
         match key.as_str() {
-            "t" => record.table = Some(parser.string(true)?),
+            "t" => record.table = Some(parser.json.next_str()?.to_owned()),
             "r" => {
-                if parser.next_non_whitespace()? != Some(b'{') {
-                    return Err(invalid());
+                if parser.json.peek()? != ValueType::Object {
+                    return Err(Fail::Invalid);
                 }
-                record.row = Some(parser.value_with_columns(names, true)?);
+                record.row = Some(parser.tree(names, true)?);
             }
             "gone" => {
-                record.gone = parser.boolean()?;
+                record.gone = parser.json.next_bool()?;
                 if !record.gone {
-                    return Err(invalid());
+                    return Err(Fail::Invalid);
                 }
             }
             "schema" => {
@@ -94,10 +104,10 @@ pub(super) fn row_dump(
                 parser.object(|parser, table| {
                     // Historical SQL-only headers establish table presence, never column types.
                     if record.tables.contains_key(&table) {
-                        return Err(invalid());
+                        return Err(Fail::Invalid);
                     }
                     record.tables.insert(table, None);
-                    parser.string(false)?;
+                    parser.json.next_str()?;
                     Ok(())
                 })?;
             }
@@ -106,12 +116,12 @@ pub(super) fn row_dump(
                     .insert(table, parser.table_metadata(names)?)
                     .is_some()
                 {
-                    return Err(invalid());
+                    return Err(Fail::Invalid);
                 }
                 Ok(())
             })?,
             _ => {
-                parser.value(names)?;
+                parser.json.skip_value()?;
             }
         }
         Ok(())
@@ -131,8 +141,8 @@ pub(super) fn row_dump(
     Ok(record)
 }
 
-struct Parser<R> {
-    reader: R,
+struct Parser<R: Read> {
+    json: JsonStreamReader<R>,
     parents: u64,
 }
 
@@ -140,203 +150,108 @@ struct Frame {
     node: usize,
     parent: u64,
     array: bool,
-    first: bool,
 }
 
-impl<R: BufRead> Parser<R> {
+impl<R: Read> Parser<R> {
+    fn new(reader: R) -> Self {
+        let settings = ReaderSettings {
+            // Exports nest arbitrarily deep; struson keeps its nesting on the heap.
+            max_nesting_depth: None,
+            // Every RFC 8259 number is a readable value, whatever its length or exponent.
+            restrict_number_values: false,
+            track_path: false,
+            ..ReaderSettings::default()
+        };
+        Self {
+            json: JsonStreamReader::new_custom(reader, settings),
+            parents: 0,
+        }
+    }
+
+    /// Fails when anything but whitespace follows the value just read.
+    fn end(self) -> Result<(), Fail> {
+        Ok(self.json.consume_trailing_whitespace()?)
+    }
+
     fn object(
         &mut self,
-        mut member: impl FnMut(&mut Self, String) -> Result<(), serde_json::Error>,
-    ) -> Result<(), serde_json::Error> {
-        self.next_non_whitespace()?;
-        self.expect(b'{')?;
-        if self.next_non_whitespace()? != Some(b'}') {
-            loop {
-                let key = self.string(true)?;
-                self.next_non_whitespace()?;
-                self.expect(b':')?;
-                self.next_non_whitespace()?;
-                member(self, key)?;
-                match self.next_non_whitespace()? {
-                    Some(b',') => {
-                        self.byte()?;
-                        self.next_non_whitespace()?;
-                    }
-                    Some(b'}') => break,
-                    _ => return Err(invalid()),
-                }
-            }
+        mut member: impl FnMut(&mut Self, String) -> Result<(), Fail>,
+    ) -> Result<(), Fail> {
+        self.json.begin_object()?;
+        while self.json.has_next()? {
+            let key = self.json.next_name()?.to_owned();
+            member(self, key)?;
         }
-        self.expect(b'}')
+        Ok(self.json.end_object()?)
     }
 
-    fn integer(&mut self) -> Result<i64, serde_json::Error> {
-        let negative = self.peek()? == Some(b'-');
-        if negative {
-            self.byte()?;
-        }
-        let first = self.byte()?;
-        if !first.is_ascii_digit() {
-            return Err(invalid());
-        }
-        let mut value = -i64::from(first - b'0');
-        while self.peek()?.is_some_and(|b| b.is_ascii_digit()) {
-            if first == b'0' {
-                return Err(invalid());
-            }
-            let digit = i64::from(self.byte()? - b'0');
-            value = value
-                .checked_mul(10)
-                .and_then(|n| n.checked_sub(digit))
-                .ok_or_else(invalid)?;
-        }
-        if negative {
-            Ok(value)
-        } else {
-            value.checked_neg().ok_or_else(invalid)
-        }
+    fn integer(&mut self) -> Result<i64, Fail> {
+        self.json
+            .next_number_as_str()?
+            .parse()
+            .map_err(|_| Fail::Invalid)
     }
 
-    fn boolean(&mut self) -> Result<bool, serde_json::Error> {
-        match self.peek()? {
-            Some(b't') => {
-                self.literal(b"true")?;
-                Ok(true)
-            }
-            Some(b'f') => {
-                self.literal(b"false")?;
-                Ok(false)
-            }
-            _ => Err(invalid()),
-        }
-    }
-
-    fn table_metadata(
-        &mut self,
-        names: &BTreeSet<String>,
-    ) -> Result<TableMetadata, serde_json::Error> {
+    fn table_metadata(&mut self, names: &BTreeSet<String>) -> Result<TableMetadata, Fail> {
         let mut columns = None;
         let mut without_rowid = None;
         let mut seen = BTreeSet::new();
         self.object(|parser, key| {
             if !seen.insert(key.clone()) {
-                return Err(invalid());
+                return Err(Fail::Invalid);
             }
             match key.as_str() {
                 "columns" => {
-                    parser.expect(b'[')?;
+                    parser.json.begin_array()?;
                     let mut values = Vec::new();
-                    if parser.next_non_whitespace()? != Some(b']') {
-                        loop {
-                            let mut fields = serde_json::Map::new();
-                            parser.object(|parser, key| {
-                                let value = match key.as_str() {
-                                    "cid" | "primary_key" | "hidden" => {
-                                        Some(parser.integer()?.into())
-                                    }
-                                    "name" | "declared_type" => Some(parser.string(true)?.into()),
-                                    "not_null" => Some(parser.boolean()?.into()),
-                                    _ => {
-                                        parser.value(names)?;
-                                        None
-                                    }
-                                };
-                                if let Some(value) = value
-                                    && fields.insert(key, value).is_some()
-                                {
-                                    return Err(invalid());
+                    while parser.json.has_next()? {
+                        let mut fields = serde_json::Map::new();
+                        parser.object(|parser, key| {
+                            let value = match key.as_str() {
+                                "cid" | "primary_key" | "hidden" => Some(parser.integer()?.into()),
+                                "name" | "declared_type" => {
+                                    Some(parser.json.next_str()?.to_owned().into())
                                 }
-                                Ok(())
-                            })?;
-                            values.push(serde_json::from_value::<Column>(fields.into())?);
-                            match parser.next_non_whitespace()? {
-                                Some(b',') => {
-                                    parser.byte()?;
-                                    parser.next_non_whitespace()?;
+                                "not_null" => Some(parser.json.next_bool()?.into()),
+                                _ => {
+                                    parser.tree(names, false)?;
+                                    None
                                 }
-                                Some(b']') => break,
-                                _ => return Err(invalid()),
+                            };
+                            if let Some(value) = value
+                                && fields.insert(key, value).is_some()
+                            {
+                                return Err(Fail::Invalid);
                             }
-                        }
+                            Ok(())
+                        })?;
+                        values.push(
+                            serde_json::from_value::<Column>(fields.into())
+                                .map_err(|_| Fail::Invalid)?,
+                        );
                     }
-                    parser.expect(b']')?;
+                    parser.json.end_array()?;
                     columns = Some(values);
                 }
-                "without_rowid" => without_rowid = Some(parser.boolean()?),
+                "without_rowid" => without_rowid = Some(parser.json.next_bool()?),
                 _ => {
-                    parser.value(names)?;
+                    parser.json.skip_value()?;
                 }
             }
             Ok(())
         })?;
         Ok(TableMetadata {
-            columns: columns.ok_or_else(invalid)?,
-            without_rowid: without_rowid.ok_or_else(invalid)?,
+            columns: columns.ok_or(Fail::Invalid)?,
+            without_rowid: without_rowid.ok_or(Fail::Invalid)?,
         })
     }
 
-    fn peek(&mut self) -> Result<Option<u8>, serde_json::Error> {
-        Ok(self
-            .reader
-            .fill_buf()
-            .map_err(serde_json::Error::io)?
-            .first()
-            .copied())
+    fn value(&mut self, names: &BTreeSet<String>) -> Result<Tree, Fail> {
+        self.tree(names, false)
     }
 
-    fn byte(&mut self) -> Result<u8, serde_json::Error> {
-        let byte = self.peek()?.ok_or_else(invalid)?;
-        self.reader.consume(1);
-        Ok(byte)
-    }
-
-    fn skip_while(&mut self, accepts: fn(u8) -> bool) -> Result<bool, serde_json::Error> {
-        let mut any = false;
-        loop {
-            let bytes = self.reader.fill_buf().map_err(serde_json::Error::io)?;
-            let count = bytes.iter().take_while(|byte| accepts(**byte)).count();
-            if count == 0 {
-                return Ok(any);
-            }
-            any = true;
-            let ended = count < bytes.len();
-            self.reader.consume(count);
-            if ended {
-                return Ok(any);
-            }
-        }
-    }
-
-    /// Fails when anything but whitespace follows the value just read.
-    fn end(&mut self) -> Result<(), serde_json::Error> {
-        if self.next_non_whitespace()?.is_some() {
-            return Err(invalid());
-        }
-        Ok(())
-    }
-
-    fn next_non_whitespace(&mut self) -> Result<Option<u8>, serde_json::Error> {
-        self.skip_while(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))?;
-        self.peek()
-    }
-
-    fn expect(&mut self, expected: u8) -> Result<(), serde_json::Error> {
-        if self.byte()? == expected {
-            Ok(())
-        } else {
-            Err(invalid())
-        }
-    }
-
-    fn value(&mut self, names: &BTreeSet<String>) -> Result<Tree, serde_json::Error> {
-        self.value_with_columns(names, false)
-    }
-
-    fn value_with_columns(
-        &mut self,
-        names: &BTreeSet<String>,
-        columns: bool,
-    ) -> Result<Tree, serde_json::Error> {
+    /// Records the shape of one value without building it; scalars are validated and discarded.
+    fn tree(&mut self, names: &BTreeSet<String>, columns: bool) -> Result<Tree, Fail> {
         let mut tree = Tree::default();
         let root = tree.root();
         tree.nodes[root].present = 1;
@@ -344,68 +259,66 @@ impl<R: BufRead> Parser<R> {
         let mut next = Some(root);
         loop {
             if let Some(node) = next.take() {
-                let byte = self.next_non_whitespace()?.ok_or_else(invalid)?;
-                let kind = match byte {
-                    b'{' | b'[' => {
-                        self.byte()?;
+                let kind = match self.json.peek()? {
+                    ValueType::Array | ValueType::Object => {
+                        let array = self.json.peek()? == ValueType::Array;
+                        if array {
+                            self.json.begin_array()?;
+                        } else {
+                            self.json.begin_object()?;
+                        }
                         self.parents += 1;
                         frames.push(Frame {
                             node,
                             parent: self.parents,
-                            array: byte == b'[',
-                            first: true,
+                            array,
                         });
-                        if byte == b'[' { "array" } else { "object" }
+                        if array { "array" } else { "object" }
                     }
-                    b'"' => {
-                        self.string(false)?;
+                    ValueType::String => {
+                        self.json.skip_value()?;
                         "string"
                     }
-                    b't' => {
-                        self.literal(b"true")?;
+                    ValueType::Number => {
+                        let number = self.json.next_number_as_str()?;
+                        if number.contains(['.', 'e', 'E']) {
+                            "number"
+                        } else {
+                            "integer"
+                        }
+                    }
+                    ValueType::Boolean => {
+                        self.json.next_bool()?;
                         "boolean"
                     }
-                    b'f' => {
-                        self.literal(b"false")?;
-                        "boolean"
-                    }
-                    b'n' => {
-                        self.literal(b"null")?;
+                    ValueType::Null => {
+                        self.json.next_null()?;
                         "null"
                     }
-                    b'-' | b'0'..=b'9' => self.number()?,
-                    _ => return Err(invalid()),
                 };
                 tree.kind(node, kind);
             }
-            let Some(frame) = frames.last_mut() else {
+            let Some(frame) = frames.last() else {
                 break;
             };
-            let close = if frame.array { b']' } else { b'}' };
-            let byte = self.next_non_whitespace()?.ok_or_else(invalid)?;
-            if byte == close {
-                self.byte()?;
+            if !self.json.has_next()? {
+                if frame.array {
+                    self.json.end_array()?;
+                } else {
+                    self.json.end_object()?;
+                }
                 frames.pop();
                 continue;
             }
-            if !frame.first {
-                self.expect(b',')?;
-                if self.next_non_whitespace()? == Some(close) {
-                    return Err(invalid());
-                }
-            }
-            frame.first = false;
             let child = if frame.array {
                 let index = tree.child(frame.node, "[]".into());
                 tree.count_in_parent(index, frame.parent);
                 index
             } else {
-                let name = self.string(true)?;
-                self.next_non_whitespace()?;
-                self.expect(b':')?;
+                let name = self.json.next_name()?;
                 tree.member(
                     frame.node,
-                    &name,
+                    name,
                     frame.parent,
                     names,
                     columns && frame.node == root,
@@ -414,138 +327,6 @@ impl<R: BufRead> Parser<R> {
             next = Some(child);
         }
         Ok(tree)
-    }
-
-    fn literal(&mut self, text: &[u8]) -> Result<(), serde_json::Error> {
-        for byte in text {
-            self.expect(*byte)?;
-        }
-        Ok(())
-    }
-
-    fn digits(&mut self) -> Result<(), serde_json::Error> {
-        if self.skip_while(|byte| byte.is_ascii_digit())? {
-            Ok(())
-        } else {
-            Err(invalid())
-        }
-    }
-
-    fn number(&mut self) -> Result<&'static str, serde_json::Error> {
-        if self.peek()? == Some(b'-') {
-            self.byte()?;
-        }
-        if self.peek()? == Some(b'0') {
-            self.byte()?;
-        } else {
-            self.digits()?;
-        }
-        let mut kind = "integer";
-        if self.peek()? == Some(b'.') {
-            self.byte()?;
-            self.digits()?;
-            kind = "number";
-        }
-        if self.peek()?.is_some_and(|c| matches!(c, b'e' | b'E')) {
-            self.byte()?;
-            if self.peek()?.is_some_and(|c| matches!(c, b'+' | b'-')) {
-                self.byte()?;
-            }
-            self.digits()?;
-            kind = "number";
-        }
-        Ok(kind)
-    }
-
-    fn hex_escape(&mut self) -> Result<u16, serde_json::Error> {
-        let mut number = 0;
-        for _ in 0..4 {
-            let digit = (self.byte()? as char).to_digit(16).ok_or_else(invalid)?;
-            number = number * 16 + digit as u16;
-        }
-        Ok(number)
-    }
-
-    // Values are validated and discarded. Only field names need decoded storage.
-    fn string(&mut self, keep: bool) -> Result<String, serde_json::Error> {
-        self.expect(b'"')?;
-        let mut text = String::new();
-        loop {
-            // Validate whole UTF-8 runs; only a split character needs byte reads.
-            let bytes = self.reader.fill_buf().map_err(serde_json::Error::io)?;
-            let count = bytes
-                .iter()
-                .take_while(|c| **c >= 0x20 && **c != b'"' && **c != b'\\')
-                .count();
-            if count > 0 {
-                let valid = match std::str::from_utf8(&bytes[..count]) {
-                    Ok(text) => text,
-                    Err(error) if error.error_len().is_none() => {
-                        std::str::from_utf8(&bytes[..error.valid_up_to()]).expect("valid prefix")
-                    }
-                    Err(_) => return Err(invalid()),
-                };
-                if !valid.is_empty() {
-                    if keep {
-                        text.push_str(valid);
-                    }
-                    let length = valid.len();
-                    self.reader.consume(length);
-                    continue;
-                }
-            }
-            let byte = self.byte()?;
-            let character = match byte {
-                b'"' => return Ok(text),
-                b'\\' => match self.byte()? {
-                    b'"' => '"',
-                    b'\\' => '\\',
-                    b'/' => '/',
-                    b'b' => '\u{8}',
-                    b'f' => '\u{c}',
-                    b'n' => '\n',
-                    b'r' => '\r',
-                    b't' => '\t',
-                    b'u' => {
-                        let first = self.hex_escape()?;
-                        let code = if (0xd800..=0xdbff).contains(&first) {
-                            self.expect(b'\\')?;
-                            self.expect(b'u')?;
-                            let second = self.hex_escape()?;
-                            if !(0xdc00..=0xdfff).contains(&second) {
-                                return Err(invalid());
-                            }
-                            0x10000 + ((first as u32 - 0xd800) << 10) + second as u32 - 0xdc00
-                        } else {
-                            first as u32
-                        };
-                        char::from_u32(code).ok_or_else(invalid)?
-                    }
-                    _ => return Err(invalid()),
-                },
-                0..=0x1f => return Err(invalid()),
-                _ => {
-                    let length = match byte {
-                        0xc2..=0xdf => 2,
-                        0xe0..=0xef => 3,
-                        0xf0..=0xf4 => 4,
-                        _ => return Err(invalid()),
-                    };
-                    let mut bytes = [byte, 0, 0, 0];
-                    for item in bytes.iter_mut().take(length).skip(1) {
-                        *item = self.byte()?;
-                    }
-                    std::str::from_utf8(&bytes[..length])
-                        .map_err(|_| invalid())?
-                        .chars()
-                        .next()
-                        .expect("character")
-                }
-            };
-            if keep {
-                text.push(character);
-            }
-        }
     }
 }
 
