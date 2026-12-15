@@ -389,6 +389,7 @@ fn an_unidentified_event_from_before_the_process_started_is_not_its() {
             .as_str(),
         "agent-new-agent"
     );
+}
 
 /// A command line run from a Claude Code subagent's shell carries no
 /// tool-call ID and the parent session's variables. Its command, read from
