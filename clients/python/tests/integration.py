@@ -2,6 +2,7 @@
 
 import base64
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -76,6 +77,19 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(json.loads(self.arguments.read_text())[2:],
                          ["--json", "--request", "-", "--read-only"])
         return answer
+
+    def test_relative_paths_are_fixed_when_the_client_is_made(self):
+        here = Path.cwd()
+        with tempfile.TemporaryDirectory() as directory:
+            try:
+                os.chdir(directory)
+                client = Client("archive", executable="./bin/polylogue", socket="s.sock")
+            finally:
+                os.chdir(here)
+            self.assertEqual(client.socket, str(Path(directory).absolute() / "s.sock"))
+            self.assertEqual(client.executable, str(Path(directory).absolute() / "bin" / "polylogue"))
+            self.assertEqual(client.archive, str(Path(directory).absolute() / "archive"))
+        self.assertEqual(Client(executable="polylogue").executable, "polylogue")
 
     def test_ready_envelopes_reach_the_explicit_socket_without_rewriting_options(self):
         protocol = self.direct.status().json()["value"]["version"]["protocol"]

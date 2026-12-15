@@ -528,7 +528,8 @@ async fn guarded(web: Arc<Web>, req: HttpRequest, next: Next) -> HttpResponse {
         |listen| listen.ip(),
     );
     let listen = std::net::SocketAddr::new(bind, web.port);
-    if !access::host_allowed(host, listen, web.daemon.config.http.tls.is_some()) {
+    let tls = web.daemon.config.http.tls.is_some();
+    if !access::host_allowed(host, listen, tls) {
         return http_refusal(
             &web,
             StatusCode::MISDIRECTED_REQUEST,
@@ -572,16 +573,12 @@ async fn guarded(web: Arc<Web>, req: HttpRequest, next: Next) -> HttpResponse {
     if req.method() == Method::POST {
         // Off loopback the reader's origin is the name the request reached;
         // under TLS its scheme is https.
-        let scheme = if web.daemon.config.http.tls.is_some() {
-            "https://"
-        } else {
-            "http://"
-        };
+        let scheme = if tls { "https://" } else { "http://" };
         let ok = origin
             .and_then(|o| o.strip_prefix(scheme))
             .is_some_and(|o| {
-                access::host_allowed(Some(o), listen, web.daemon.config.http.tls.is_some())
-                    && (listen.ip().is_loopback() || Some(o) == host)
+                access::host_allowed(Some(o), listen, tls)
+                    && (listen.ip().is_loopback() || access::same_authority(o, host, tls))
             });
         let bearer_only = origin.is_none() && bearer_token(headers).is_some();
         if !ok && !bearer_only {

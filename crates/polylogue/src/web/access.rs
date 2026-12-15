@@ -121,33 +121,56 @@ pub(crate) fn reader_url_in(dir: &Path) -> io::Result<String> {
     Ok(format!("{}/auth#{}", origin.trim(), token.trim()))
 }
 
-/// Whether a `Host` header names this listener. A client leaves out the
-/// scheme's default port (443 under TLS, else 80), so a name without a
-/// port names that port.
+/// Whether a `Host` header (or an origin's authority) names this
+/// listener. An authority without a port names the scheme's default port:
+/// 443 under TLS, 80 without.
 pub fn host_allowed(host: Option<&str>, listen: SocketAddr, tls: bool) -> bool {
-    let Some(host) = host else {
+    let Some((name, port)) = host.and_then(|host| authority(host, tls)) else {
         return false;
     };
-    let port = listen.port();
-    let named_port = match host.rsplit_once(':') {
-        Some((name, named)) if !name.is_empty() && !named.ends_with(']') => {
-            if named != port.to_string() {
-                return false;
-            }
-            name
-        }
-        _ if port == if tls { 443 } else { 80 } => host,
-        _ => return false,
-    };
+    if port != listen.port() {
+        return false;
+    }
     // Off loopback the listener answers whatever name reaches it; every
     // route but sign-in and assets needs the token there, which a rebound
     // page does not have.
-    if !listen.ip().is_loopback() {
-        return true;
+    !listen.ip().is_loopback()
+        || ["127.0.0.1", "localhost", "[::1]"]
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(name))
+}
+
+/// Whether an origin's authority and the `Host` header name the same
+/// place, a default port written or not.
+pub fn same_authority(origin: &str, host: Option<&str>, tls: bool) -> bool {
+    host.and_then(|host| authority(host, tls))
+        .zip(authority(origin, tls))
+        .is_some_and(|((a, p), (b, q))| a.eq_ignore_ascii_case(b) && p == q)
+}
+
+/// The name and port of `host[:port]`, with the scheme's default port.
+fn authority(host: &str, tls: bool) -> Option<(&str, u16)> {
+    let (name, port) = if host.starts_with('[') {
+        let end = host.find(']')? + 1;
+        (&host[..end], &host[end..])
+    } else {
+        host.find(':')
+            .map_or((host, ""), |at| (&host[..at], &host[at..]))
+    };
+    if name.is_empty() {
+        return None;
     }
-    ["127.0.0.1", "localhost", "[::1]"]
-        .iter()
-        .any(|h| h.eq_ignore_ascii_case(named_port))
+    let port = match port {
+        "" => {
+            if tls {
+                443
+            } else {
+                80
+            }
+        }
+        port => port.strip_prefix(':')?.parse().ok()?,
+    };
+    Some((name, port))
 }
 
 /// Whether an accepted connection is admitted. On a loopback bind only

@@ -1040,6 +1040,9 @@ fn cost_uses_public_accounting_and_session_scope() {
             assert!(html.contains(&report), "{html}");
             assert!(html.contains("API-equivalent unknown"), "{html}");
             assert!(html.contains("Browse selected sessions"));
+            // The full listing keeps the preview's columns, cost among them.
+            let all = html.split("\">All sessions by cost").next().unwrap().rsplit("href=\"").next().unwrap();
+            assert!(all.ends_with("&amp;fields=id&amp;fields=title&amp;fields=last_active&amp;fields=cost&amp;fields=tree_cost"), "{all}");
             assert_copy_command(
                 &html,
                 &format!(

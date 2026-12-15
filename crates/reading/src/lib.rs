@@ -1259,9 +1259,12 @@ pub fn page(
     require_page_delivery(&reading)?;
     let page = match route {
         Route::Session(scope) => {
-            let (page, seen, addressed) =
+            let (mut page, seen, addressed) =
                 session::page(reader, services, request, operation, scope)?;
             record_addressed_page(reader, services, operation, addressed, history)?;
+            // The options as executed, with a relative `at` resolved, so a
+            // page's own links stay within this reading.
+            page.document.header.options = Some(Box::new(request.options.clone()));
             (page, seen)
         }
         Route::Links(scope) => {

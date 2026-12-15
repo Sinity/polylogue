@@ -343,3 +343,41 @@ fn an_undecided_subagent_call_is_the_harnesss_agent_and_not_its_parents() {
         }
     }
 }
+
+/// A hook that could not identify its process writes to the PID's fallback
+/// spool. Such an event joins an identified process only when it was
+/// recorded after that process started.
+#[test]
+fn an_unidentified_event_from_before_the_process_started_is_not_its() {
+    let directory = tempfile::tempdir().unwrap();
+    let key = spool::ProcessKey::Identified {
+        boot: "boot-fallback".into(),
+        pid: 17,
+        start: 200,
+    };
+    let fallback = spool::path(directory.path(), &spool::ProcessKey::Fallback(17));
+    let caller = caller_details(Some("call"));
+    let mut earlier = event("PreToolUse", "old-sess", Some("call"), Some("old-agent"));
+    earlier["at_ns"] = json!("100");
+    append(&fallback, earlier);
+    assert!(
+        OpenCalls::new(directory.path().into())
+            .identity_for_key(&key, &caller)
+            .is_none()
+    );
+
+    let started = crate::live_events::started_ns(200).expect("this host reports its boot time");
+    let mut later = event("PreToolUse", "new-sess", Some("later"), Some("new-agent"));
+    later["at_ns"] = json!((started + 1).to_string());
+    append(&fallback, later);
+    let caller = caller_details(Some("later"));
+    assert_eq!(
+        OpenCalls::new(directory.path().into())
+            .identity_for_key(&key, &caller)
+            .unwrap()
+            .session
+            .native
+            .as_str(),
+        "agent-new-agent"
+    );
+}
