@@ -9,6 +9,11 @@ publish.workspace = true
 [features]
 fixture = []
 
+# Documentation outside the package that named tests read: a change to one
+# of these files selects those tests in a changed-file test run.
+[package.metadata.devkit.read-by-tests]
+"../../docs/query.md" = ["built_units_match_the_query_page"]
+
 [dependencies]
 blake3.workspace = true
 schemars.workspace = true

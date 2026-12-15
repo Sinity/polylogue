@@ -506,47 +506,63 @@ fn random_event(random: &mut Seeded, arrivals: usize) -> Event {
     }
 }
 
-/// Every sequence of `depth` events over `specs`, for `workers`.
+/// Every sequence of `depth` events in which the tasks arriving are of
+/// exactly the kinds in `specs`, each at least once, for `workers`.
+/// Enumerating each set of kinds exactly once visits each sequence once:
+/// a sequence over a pair that uses only one of its kinds belongs to that
+/// kind alone.
 fn every_schedule(workers: usize, specs: &[Spec], depth: usize) {
     // A hand-over before a part's end is left to the random schedules: one
     // more event here makes the enumeration two and a half times longer.
     let mut events = vec![
-        Event::Ask,
-        Event::PartEnds(0),
-        Event::PartEnds(1),
-        Event::Commit,
+        (Event::Ask, 0u32),
+        (Event::PartEnds(0), 0),
+        (Event::PartEnds(1), 0),
+        (Event::Commit, 0),
     ];
-    events.extend(specs.iter().map(|spec| Event::Arrive(*spec)));
+    events.extend(
+        specs
+            .iter()
+            .enumerate()
+            .map(|(at, spec)| (Event::Arrive(*spec), 1 << at)),
+    );
+    let all = (1u32 << specs.len()) - 1;
     // Depth first: the sequences that share a prefix share the model it
     // left, so each prefix is applied once.
-    fn extend(model: &Model, events: &[Event], depth: usize) {
-        for event in events {
+    fn extend(model: &Model, events: &[(Event, u32)], all: u32, seen: u32, depth: usize) {
+        for (event, kind) in events {
+            let seen = seen | kind;
+            // The kinds not yet arrived must still fit in what is left.
+            if ((all & !seen).count_ones() as usize) > depth - 1 {
+                continue;
+            }
             let mut next = model.clone();
             next.apply(*event);
             if depth == 1 {
                 next.drain();
             } else {
-                extend(&next, events, depth - 1);
+                extend(&next, events, all, seen, depth - 1);
             }
         }
     }
-    let mut model = Model::new(workers);
-    if depth == 0 {
-        model.drain();
-    } else {
-        extend(&model, &events, depth);
-    }
+    extend(&Model::new(workers), &events, all, 0, depth);
 }
 
 /// The reservation, the bound on waiting and the changed file's place
-/// hold on every sequence of six events over each pair of task kinds,
-/// and every task let in is run, for one to four workers.
+/// hold on every sequence of six events with tasks of at most two kinds,
+/// and every task let in is run, for one to four workers. Each set of
+/// kinds (none, one, or a pair) is enumerated once; `half` splits them by
+/// the first kind's position.
 fn every_short_schedule_keeps_the_rules(workers: usize, half: usize) {
+    if half == 0 {
+        every_schedule(workers, &[], 6);
+    }
     for (at, first) in SPECS.iter().enumerate() {
         if at % 2 != half {
             continue;
         }
-        for second in &SPECS[at..] {
+        every_schedule(workers, &[*first], 6);
+        for second in &SPECS[at + 1..] {
             every_schedule(workers, &[*first, *second], 6);
         }
     }

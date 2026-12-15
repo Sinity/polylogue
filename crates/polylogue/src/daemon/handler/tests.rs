@@ -68,32 +68,21 @@ fn a_page_whose_count_runs_past_the_deadline_answers_rows_and_count_deferred() {
     assert_eq!(control["count"], 1);
     assert_eq!(control["rows"].as_array().unwrap().len(), 1);
 
-    // This statement counts the population. Neither page key selection
-    // nor hydration starts with it. It is held until the time left for the
-    // count (the deadline less the reply's fifth) has passed.
+    // The count of the population is held until the time left for it (the
+    // deadline less the reply's fifth) has passed.
     let mut listing = request(
         "rows",
         json!({"selection":"sessions", "page_size":1}),
         "count-past-its-time",
     );
     listing.deadline = command_surface::Deadline::Milliseconds(1_000);
-    fault::arm(
-        "read.query",
-        "SELECT count(*), 0 FROM session s WHERE",
-        Action::Hold,
-        0,
-        1,
-    );
+    fault::arm("query.count", "", Action::Hold, 0, 1);
     let answer = std::thread::scope(|scope| {
         let call = scope.spawn(|| crate::client::call(&socket, &listing));
-        let start = std::time::Instant::now();
-        while !fault::held() {
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "the count never ran"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        assert!(
+            fault::wait_held_within(Duration::from_secs(60)),
+            "the count never ran"
+        );
         std::thread::sleep(Duration::from_millis(850));
         fault::release();
         call.join().unwrap()
@@ -132,23 +121,13 @@ fn a_ready_page_under_the_default_deadline_is_not_held_for_its_count() {
         "count-past-its-class",
     );
     listing.deadline = command_surface::Deadline::Default;
-    fault::arm(
-        "read.query",
-        "SELECT count(*), 0 FROM session s WHERE",
-        Action::Hold,
-        0,
-        1,
-    );
+    fault::arm("query.count", "", Action::Hold, 0, 1);
     let answer = std::thread::scope(|scope| {
         let call = scope.spawn(|| crate::client::call(&socket, &listing));
-        let start = std::time::Instant::now();
-        while !fault::held() {
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "the count never ran"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        assert!(
+            fault::wait_held_within(Duration::from_secs(60)),
+            "the count never ran"
+        );
         // Past the listing's 250 ms page budget, well inside the two
         // seconds of its default deadline.
         std::thread::sleep(Duration::from_millis(400));

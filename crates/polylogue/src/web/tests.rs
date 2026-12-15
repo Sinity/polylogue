@@ -487,6 +487,9 @@ fn the_session_page_escapes_archive_text_and_matches_the_socket() {
         // A first page records its run after answering. Finish the previous
         // reading before comparing the next reading's exact snapshot position.
         wait_for_runs(1);
+        // A summary or search commit after the parse moves the index
+        // position; take it once the loop is at rest.
+        crate::test_daemon::wait_until_idle(&r.w.daemon);
         let api_read_position = {
             r.w.daemon
                 .reads
@@ -498,6 +501,7 @@ fn the_session_page_escapes_archive_text_and_matches_the_socket() {
         let api = read_page(&r, "session:claude-code:s1", &[]).await;
         assert_eq!(api.snapshot.read_position, api_read_position);
         wait_for_runs(2);
+        crate::test_daemon::wait_until_idle(&r.w.daemon);
         let socket_read_position = {
             r.w.daemon
                 .reads

@@ -78,7 +78,7 @@ One end-to-end harness: the real `polylogue` binary runs as a daemon over a temp
 
 ## Fuzzing
 
-Fuzzing runs as tests. Each fuzz target's corpus is replayed, bounded, by the default test run; longer runs are a test profile over the same harness, and a host may queue them through its own job runner.
+Mutation replay runs as an ordinary test: every golden case's input, changed by a fixed seeded set of byte edits (structural bytes replaced or inserted, cuts, deleted and repeated ranges), must parse to an outcome or a typed refusal without a panic and without claiming more bytes than it was given (`crates/sources/tests/formats/mutations.rs`). A failure names the case and the edit's seed. There is no coverage-guided fuzz target or stored corpus.
 
 ## Benchmarks
 
