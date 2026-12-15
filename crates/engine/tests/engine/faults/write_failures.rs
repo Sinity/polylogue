@@ -295,19 +295,57 @@ fn storage_point(point: &str) -> bool {
 
 #[test]
 fn restart_after_kill_at_storage_points() {
-    check_restarts(storage_point, &["write.index_commit", "segment.after_sync"]);
+    check_restarts(
+        storage_point,
+        &[
+            "capture.after_commit",
+            "capture.between_put_and_commit",
+            "capture.writer_taken",
+            "segment.after_append",
+            "segment.after_sync",
+            "write.archive_commit",
+            "write.archive_sync",
+            "write.batch_commit",
+            "write.catch_up_rows",
+            "write.coverage",
+            "write.enqueued",
+            "write.index_commit",
+            "write.input",
+            "write.unit_rows",
+        ],
+    );
 }
 
 #[test]
 fn restart_after_kill_at_other_points() {
-    check_restarts(|point| !storage_point(point), &["parse", "export.delivery"]);
+    check_restarts(
+        |point| !storage_point(point),
+        &[
+            "bytes.rows",
+            "export.delivery",
+            "import.rows",
+            "parse",
+            "parser.checkpoint",
+            "read.source_range",
+            "read.watched_inputs",
+            "repo_lookup.refresh",
+            "search.before_apply",
+            "search.before_pin",
+            "search.before_queue",
+            "search.read_queue",
+            "search.wait_settle",
+            "source.walk",
+            "watch.event",
+            "watch.roots",
+        ],
+    );
 }
 
 /// A process killed at any declared point the loop reaches leaves an
 /// archive and index the next start continues from: running the scenario
 /// again gives what an uninterrupted run gives.
 #[allow(unsafe_code)]
-fn check_restarts(include: fn(&str) -> bool, required: &[&str]) {
+fn check_restarts(include: fn(&str) -> bool, expected: &[&str]) {
     let clean = ClaudeHome::new();
     let export = kill_scenario(&clean);
     // The uninterrupted run records which points the scenario reaches. A
@@ -329,8 +367,8 @@ fn check_restarts(include: fn(&str) -> bool, required: &[&str]) {
         .filter(|point| !fault::recorded(point).is_empty())
         .collect();
     fault::clear();
-    let expected = kill_scenario_view(&clean);
-    assert!(expected.iter().all(|records| !records.is_empty()));
+    let view = kill_scenario_view(&clean);
+    assert!(view.iter().all(|records| !records.is_empty()));
     let mut reached = Vec::new();
     for point in reachable {
         let w = ClaudeHome::in_directory(
@@ -367,9 +405,10 @@ fn check_restarts(include: fn(&str) -> bool, required: &[&str]) {
         reached.push(point);
         let (mut engine, _lock) = w.engine(512);
         run_kill_scenario(&mut engine, &export);
-        assert_eq!(kill_scenario_view(&w), expected, "{point}: after restart");
+        assert_eq!(kill_scenario_view(&w), view, "{point}: after restart");
     }
-    for &point in required {
-        assert!(reached.contains(&point), "{point} not reached: {reached:?}");
-    }
+    // Every point the scenario is known to reach is killed at: a point that
+    // stops being reached, or a new one, changes what this test covers.
+    reached.sort_unstable();
+    assert_eq!(reached, expected, "the points a kill stops the scenario at");
 }

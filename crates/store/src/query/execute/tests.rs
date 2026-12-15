@@ -795,8 +795,7 @@ fn a_cached_count_is_reused_by_the_next_reader_and_page() {
         .map(|key| first.rows[0][&key.column].clone())
         .collect::<Vec<_>>();
     drop(first_reader);
-    let count_sql = program.statements.count(false);
-    crate::fault::arm("read.query", &count_sql, crate::fault::Action::Panic, 0, 1);
+    crate::fault::arm("query.count", "", crate::fault::Action::Panic, 0, 1);
     let next_reader = pool.reader().unwrap();
     let next = next_reader.query_page(&program, Some(&after)).unwrap();
     assert_eq!(next_reader.query_count(&program).unwrap(), Some((2, 0)));

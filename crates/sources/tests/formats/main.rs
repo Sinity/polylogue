@@ -14,6 +14,7 @@ mod facts;
 mod gemini_cli_tool_output;
 mod golden;
 mod hermes_exports;
+mod mutations;
 mod optional_numeric;
 mod streaming_memory;
 mod support;

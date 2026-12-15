@@ -446,6 +446,7 @@ impl Reader<'_> {
             return Ok(*count);
         }
         crate::read::limit::ReadLimit::set_stage("count");
+        crate::fault::check("query.count", &sql)?;
         let counted = self.with_clock(&program.clock, || {
             self.query_counts(&sql, &values(&program.params))
         })?;

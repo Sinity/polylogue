@@ -27,6 +27,7 @@ pub const DECLARED_POINTS: &[&str] = &[
     "parse",
     "parser.checkpoint",
     "pool.give_way",
+    "query.count",
     "read.annotation_validity",
     "read.query",
     "read.source_range",
