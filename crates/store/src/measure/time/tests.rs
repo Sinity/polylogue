@@ -720,6 +720,7 @@ fn a_stored_prefix_changes_shape_only_with_a_new_rule_version() {
             key: "bash".into(),
             ms: 22,
         }],
+        active: vec![(23, 24)],
     };
     assert_eq!(
         (
@@ -727,14 +728,14 @@ fn a_stored_prefix_changes_shape_only_with_a_new_rule_version() {
             serde_json::to_value(&prefix).unwrap()
         ),
         (
-            1,
+            2,
             json!({
                 "end":[[[49,111,114,100,101,114],"m"],3],"first":4,"last":5,"timed":6,"untimed":7,
                 "unordered_gaps":8,"previous":[9,"model"],"tools":10,"intervals":11,"tool_untimed":12,
                 "tool_no_result":13,"tool_same_timestamp":14,"tool_reversed":15,"tool_sum_ms":16,
                 "tool_union_ms":17,"clustered_ms":18,"prompts":19,"failure":[20,21],"stop_reported":true,
                 "last_model_stop":"end_turn","ends":["model_text","m"],
-                "parties":[{"party":"tool","key":"bash","ms":22}]
+                "parties":[{"party":"tool","key":"bash","ms":22}],"active":[[23,24]]
             })
         )
     );

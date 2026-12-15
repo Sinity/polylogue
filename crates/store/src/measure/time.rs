@@ -327,7 +327,6 @@ pub(crate) struct Prefix {
     ends: Option<(String, String)>,
     parties: Vec<PartyTime>,
     /// The clustered intervals so far, sorted and disjoint.
-    #[serde(default)]
     active: Vec<(i64, i64)>,
 }
 
