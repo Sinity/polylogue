@@ -459,6 +459,13 @@ impl DocumentParser for Capture {
         let mut elsewhere = false;
         sink.records
             .set_wire_origin(native.map(NativeShape::origin));
+        let declared = capture
+            .pointer("/session/provider_session_id")
+            .and_then(Json::as_str)
+            .and_then(|native| session_id(origin, native));
+        // Provider JSON is decoded apart from what this document already
+        // holds, so a payload for another conversation publishes nothing.
+        let held = native.map(|_| std::mem::take(&mut *sink.out));
         match (native, raw) {
             (Some(NativeShape::CodexCloud), Some(raw)) => {
                 let result = serde_json::to_vec(raw)
@@ -512,6 +519,23 @@ impl DocumentParser for Capture {
                     &RecordOutcome::unreadable("neither provider JSON nor turns"),
                 ),
             },
+        }
+        if let Some(held) = held {
+            let parsed = std::mem::replace(&mut *sink.out, held);
+            if declared
+                .as_ref()
+                .is_some_and(|declared| parsed.sessions.iter().any(|s| &s.id != declared))
+            {
+                elsewhere = true;
+                sink.records.record(
+                    "session",
+                    &RecordOutcome::skipped(
+                        "the provider payload is not the captured conversation",
+                    ),
+                );
+            } else {
+                append(sink.out, parsed);
+            }
         }
         sink.records.set_wire_origin(None);
         let session = sink.out.sessions.last().map(|s| s.id.clone()).or_else(|| {
@@ -574,6 +598,34 @@ impl DocumentParser for Capture {
             attach_files(&capture, origin, first_message, &mut sink);
         }
     }
+}
+
+/// Adds a decoded payload's rows after those the document already holds.
+fn append(out: &mut Output, parsed: Output) {
+    let Output {
+        sessions,
+        messages,
+        documents,
+        fragments,
+        events,
+        links,
+        aliases,
+        copies,
+        background,
+        blobs,
+        repo_lookups,
+    } = parsed;
+    out.sessions.extend(sessions);
+    out.messages.extend(messages);
+    out.documents.extend(documents);
+    out.fragments.extend(fragments);
+    out.events.extend(events);
+    out.links.extend(links);
+    out.aliases.extend(aliases);
+    out.copies.extend(copies);
+    out.background.extend(background);
+    out.blobs.extend(blobs);
+    out.repo_lookups.extend(repo_lookups);
 }
 
 /// Why a capture's normalized turns are not this conversation's: its page
