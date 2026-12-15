@@ -50,6 +50,9 @@ fn parser_outputs_match_the_hand_written_facts() {
             }
         };
         let mut parsed = projection(&step.output, &origin, facts.get("events").is_some());
+        if facts.get("attachments").is_some() {
+            parsed["attachments"] = attachments(&step.output);
+        }
         if facts.get("counts").is_some() {
             parsed["counts"] = json!({
                 "records": step.counts.records,
@@ -199,6 +202,26 @@ fn projection(output: &Output, origin: &str, with_events: bool) -> Value {
         facts.insert("repo_lookups".into(), Value::Array(lookups));
     }
     Value::Object(facts)
+}
+
+/// Every message attachment in source order: its name, media type, the size
+/// of the stored bytes and why a recorded byte claim could not be read.
+/// Part of the parse only when the facts list attachments.
+fn attachments(output: &Output) -> Value {
+    output
+        .messages
+        .iter()
+        .flat_map(|row| &row.message.blocks)
+        .flat_map(Block::attachments)
+        .map(|attachment| {
+            json!({
+                "name": attachment.name,
+                "media_type": attachment.media_type,
+                "stored_size": attachment.blob.and(attachment.size),
+                "failure": attachment.failure.map(|failure| failure.as_str()),
+            })
+        })
+        .collect()
 }
 
 /// One session's messages, with each call's result found by its call ID

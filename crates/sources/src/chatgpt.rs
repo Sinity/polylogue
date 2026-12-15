@@ -19,7 +19,7 @@ use crate::document::first_byte;
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("chatgpt", 8);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("chatgpt", 9);
 pub const EXPORT_PART: crate::origin::ParserPart =
     crate::origin::ParserPart::new("chatgpt-export", 2);
 
@@ -246,6 +246,16 @@ static MESSAGE_FIELDS: Fields = Fields::new(
         ("metadata.async_task_id", Rule::Read(T::String)),
         ("metadata.async_task_title", Rule::Read(T::String)),
         ("metadata.async_task_type", Rule::Read(T::String)),
+        (
+            "metadata.async_task_original_message_id",
+            Rule::Read(T::String),
+        ),
+        ("metadata.async_task_conversation_id", Rule::Read(T::String)),
+        ("metadata.async_task_created_at", Rule::Read(T::String)),
+        (
+            "metadata.is_async_task_result_message",
+            Rule::Read(T::Boolean),
+        ),
         ("recipient", Rule::Read(T::String)),
         ("channel", Rule::Kept("message attrs channel")),
     ],
@@ -829,7 +839,7 @@ fn message(
         }
     }
 
-    if let Some(task) = research_task(meta) {
+    if let Some(task) = async_task(meta) {
         blocks.push(task);
     }
 
@@ -909,7 +919,11 @@ fn conversation_facts(conv: &Json, native: &str) -> Json {
     Json::Object(facts)
 }
 
-fn research_task(meta: &Json) -> Option<Block> {
+/// An asynchronous task's facts on the message that started it or carries
+/// its result. The kind is only what the source states, so an untyped
+/// result stays untyped; the originating request is named by its message ID
+/// even when that message is not in this input.
+fn async_task(meta: &Json) -> Option<Block> {
     let mut data = serde_json::Map::new();
     for (name, key) in [
         ("id", "async_task_id"),
@@ -920,11 +934,32 @@ fn research_task(meta: &Json) -> Option<Block> {
             data.insert(name.into(), Json::String(value.into()));
         }
     }
+    if let Some(request) = meta
+        .str("async_task_original_message_id")
+        .and_then(|native| message_id(ORIGIN, native))
+    {
+        data.insert("request".into(), Json::String(request.to_string()));
+    }
+    for (name, key) in [
+        ("conversation", "async_task_conversation_id"),
+        ("created_at", "async_task_created_at"),
+    ] {
+        if let Some(value) = meta.str(key).filter(|value| !value.is_empty()) {
+            data.insert(name.into(), Json::String(value.into()));
+        }
+    }
+    if meta
+        .get("is_async_task_result_message")
+        .and_then(Json::as_bool)
+        == Some(true)
+    {
+        data.insert("result".into(), Json::Bool(true));
+    }
     if data.is_empty() {
         return None;
     }
     Some(Block::Other {
-        type_name: "research_task".into(),
+        type_name: "async_task".into(),
         data: Json::Object(data),
     })
 }
