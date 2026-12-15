@@ -19,9 +19,8 @@ use polylogue_model::LockExt as _;
 use polylogue_store::paths::HomePaths;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ClientRequest, CompleteRequestParams,
-    CompleteResult, ContentBlock, CustomRequest, CustomResult, ErrorCode, Implementation,
-    JsonRpcMessage, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
-    ServerResult,
+    CompleteResult, CustomRequest, CustomResult, ErrorCode, Implementation, JsonRpcMessage,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, ServerResult,
 };
 use rmcp::service::{RequestContext, ServerInitializeError};
 use rmcp::transport::Transport;
@@ -76,7 +75,7 @@ fn bad_request(message: &str) -> String {
 /// listing's table, a read's Markdown, `status`'s view, `help`'s manual),
 /// then the shared failure and footer lines. With `format: json` the value
 /// travels as data and the text is the lines alone; the tool result then
-/// carries the whole answer ([`tool_result`]).
+/// carries the whole answer ([`command_surface::mcp_tool_result`]).
 fn format_answer(
     command: &Command,
     arguments: &Value,
@@ -123,17 +122,13 @@ fn value_text(command: &Command, arguments: &Value, value: &Value) -> String {
     }
 }
 
-fn refusal(
-    failure: command_surface::Failure,
-    next: Option<command_surface::Next>,
-) -> (String, Value, bool) {
+/// A text and the answer it renders.
+type Reply = (String, Answer<Value>);
+
+fn refusal(failure: command_surface::Failure, next: Option<command_surface::Next>) -> Reply {
     let mut answer = Answer::<Value>::error(failure);
     answer.envelope.next.extend(next);
-    (
-        agent_diagnostics(&answer),
-        serde_json::to_value(answer).expect("failure serializes"),
-        true,
-    )
+    (agent_diagnostics(&answer), answer)
 }
 
 /// A refusal that carries the corrected call once: as its `next` request,
@@ -141,7 +136,7 @@ fn refusal(
 fn refusal_with_call(
     failure: command_surface::Failure,
     request: command_surface::RunnableRequest,
-) -> (String, Value, bool) {
+) -> Reply {
     refusal(
         failure,
         Some(command_surface::Next {
@@ -161,7 +156,7 @@ async fn answer_call(
     cancelled: &CancellationToken,
     tool_call_id: Option<String>,
     connection: &Arc<Connection>,
-) -> Result<(String, Value, bool), String> {
+) -> Result<Reply, String> {
     // The shared declarations check the call against its tool: the row, its
     // steps and its arguments within the tool's access. A call without its
     // own request ID gets one derived from what it asks; the daemon scopes it
@@ -226,7 +221,7 @@ async fn run(
     cancelled: &CancellationToken,
     tool_call_id: Option<String>,
     connection: &Arc<Connection>,
-) -> Result<(String, Value, bool), String> {
+) -> Result<Reply, String> {
     let command = crate::commands::command(&request.operation)
         .ok_or_else(|| bad_request(&format!("unknown operation {}", request.operation)))?;
     // A tool call's arguments were checked against the row's policy in
@@ -274,46 +269,31 @@ async fn run(
         ))
     });
     let text = format_answer(command, &request.arguments, &answer, request.format);
-    Ok((
-        text,
-        serde_json::to_value(&answer).expect("answer serializes"),
-        answer.is_error(),
-    ))
+    Ok((text, answer))
 }
 
-/// A tool answer as the MCP result. With `format: text` (the default) the
-/// result is the text alone: hosts that see a structured part hand the model
-/// that instead of the text, so sending both would show the model raw JSON
-/// or send every value twice. With `format: json` the answer is the
-/// structured part and its compact JSON is the text. A call refused before
-/// it reached an operation is a `bad_request` answer carrying the same text.
-fn tool_result(answer: Result<(String, Value, bool), String>, json: bool) -> CallToolResult {
-    let (text, structured, failed) = answer.unwrap_or_else(|text| {
+/// A tool answer as the MCP result ([`command_surface::mcp_tool_result`]).
+/// A call refused before it reached an operation is a `bad_request` answer
+/// carrying the same text.
+fn tool_result(answer: Result<Reply, String>, format: command_surface::Format) -> CallToolResult {
+    let (text, answer) = answer.unwrap_or_else(|text| {
         let answer = Answer::<Value>::error(crate::protocol::failure(
             polylogue_model::Code::BadRequest,
             text.clone(),
         ));
-        (
-            text,
-            serde_json::to_value(answer).expect("failure serializes"),
-            true,
-        )
+        (text, answer)
     });
-    let text = if json {
-        serde_json::to_string(&structured).expect("answer serializes")
-    } else {
-        text
-    };
-    let content = vec![ContentBlock::text(text)];
-    let mut result = if failed {
+    let result = command_surface::mcp_tool_result(format, text, &answer);
+    let content = serde_json::from_value(result["content"].clone())
+        .expect("the shared MCP result's content matches the transport schema");
+    // The constructors mark the result complete for peers of newer protocols.
+    let mut reply = if result["isError"] == true {
         CallToolResult::error(content)
     } else {
         CallToolResult::success(content)
     };
-    if json {
-        result.structured_content = Some(structured);
-    }
-    result
+    reply.structured_content = result.get("structuredContent").cloned();
+    reply
 }
 
 /// The absolute parent deadline a client put in the request's `_meta`.
@@ -326,6 +306,9 @@ fn deadline_ms(context: &RequestContext<RoleServer>) -> Option<i64> {
 /// The transport removes the private tag before serialization.
 type Displays = Arc<Mutex<std::collections::HashMap<rmcp::model::RequestId, Arc<Connection>>>>;
 const DISPLAY_TAG: &str = "polylogue/display";
+/// A reply the daemon refused as another protocol: the transport relaunches
+/// this server as the installed program and hands the request over.
+const RELAUNCH_TAG: &str = "polylogue/relaunch";
 
 struct Server {
     displays: Displays,
@@ -375,7 +358,10 @@ impl ServerHandler for Server {
             .map(str::to_owned);
         let connection = Arc::default();
         let arguments = request.arguments.unwrap_or_default();
-        let json = arguments.get("format").and_then(Value::as_str) == Some("json");
+        let format = match arguments.get("format").and_then(Value::as_str) {
+            Some("json") => command_surface::Format::Json,
+            _ => command_surface::Format::Text,
+        };
         let answer = answer_call(
             &self.target,
             &request.name,
@@ -386,13 +372,19 @@ impl ServerHandler for Server {
             &connection,
         )
         .await;
-        let answer = match answer {
-            Ok((_, structured, _))
-                if self.relaunched
-                    && structured["error"]["code"]
-                        == polylogue_model::Code::DaemonProtocolMismatch.as_str() =>
-            {
-                let daemon = structured["error"]["reason"]["fields"]["daemon"]
+        let mismatch = answer.as_ref().ok().and_then(|(_, answer)| {
+            answer
+                .failure()
+                .filter(|failure| {
+                    failure.code.as_deref()
+                        == Some(polylogue_model::Code::DaemonProtocolMismatch.as_str())
+                })
+                .cloned()
+        });
+        let answer = match &mismatch {
+            Some(failure) if self.relaunched => {
+                let failure = serde_json::to_value(failure).expect("failure serializes");
+                let daemon = failure["reason"]["fields"]["daemon"]
                     .as_str()
                     .unwrap_or("not recorded")
                     .to_owned();
@@ -400,19 +392,22 @@ impl ServerHandler for Server {
                     crate::protocol::refusal(&polylogue_model::Reason::DaemonNotInstalled {
                         daemon,
                     });
-                Ok((
-                    error_text(&failure),
-                    serde_json::to_value(Answer::<Value>::error(failure))
-                        .expect("failure serializes"),
-                    true,
-                ))
+                Ok((error_text(&failure), Answer::error(failure)))
             }
-            answer => answer,
+            _ => answer,
         };
         let steps = answer
             .as_ref()
-            .is_ok_and(|(_, body, _)| body["value"]["kind"] == "steps");
-        let mut result = tool_result(answer, json);
+            .is_ok_and(|(_, answer)| answer.value().is_some_and(|value| value["kind"] == "steps"));
+        let mut result = tool_result(answer, format);
+        // The transport relaunches on this tag, whichever format the reply
+        // is written in.
+        if mismatch.is_some() && !self.relaunched {
+            result
+                .meta
+                .get_or_insert_default()
+                .insert(RELAUNCH_TAG.into(), json!(true));
+        }
         if steps {
             let mut displays = self.displays.locked();
             if !context.ct.is_cancelled()
@@ -505,23 +500,24 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for EndsWithInput<T> {
         mut item: rmcp::service::TxJsonRpcMessage<RoleServer>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
         let relaunching = self.relaunch.clone();
-        let display = if let JsonRpcMessage::Response(reply) = &mut item
+        let mut mismatch = false;
+        let mut display = None;
+        if let JsonRpcMessage::Response(reply) = &mut item
             && let ServerResult::CallToolResult(call) = &mut reply.result
             && let Some(meta) = &mut call.meta
-            && let Some(tag) = meta.remove(DISPLAY_TAG)
         {
+            mismatch = meta.remove(RELAUNCH_TAG).is_some();
+            let tag = meta.remove(DISPLAY_TAG);
             if meta.is_empty() {
                 call.meta = None;
             }
-            let mut displays = self.displays.locked();
-            if displays.get(&reply.id).and_then(|c| c.reply_id()) == tag.as_str() {
-                displays.remove(&reply.id)
-            } else {
-                None
+            if let Some(tag) = tag {
+                let mut displays = self.displays.locked();
+                if displays.get(&reply.id).and_then(|c| c.reply_id()) == tag.as_str() {
+                    display = displays.remove(&reply.id);
+                }
             }
-        } else {
-            None
-        };
+        }
         // Inspect the typed reply without constructing a second copy of its
         // text, structured readings and embedded data. Client ids are opaque.
         let (id, result) = match &item {
@@ -530,9 +526,7 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for EndsWithInput<T> {
             _ => (None, None),
         };
         let id = id.and_then(|id| serde_json::to_value(id).ok());
-        let refused = matches!(result, Some(ServerResult::CallToolResult(call))
-            if call.structured_content.as_ref().is_some_and(|body|
-                body["error"]["code"] == polylogue_model::Code::DaemonProtocolMismatch.as_str()))
+        let refused = mismatch
             && relaunching
                 .as_ref()
                 .is_some_and(|r| r.relaunch.previous.is_none());

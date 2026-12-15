@@ -50,7 +50,7 @@ pub(super) async fn answer(
     )
     .await
     {
-        Ok((_, answer, _)) => answer,
+        Ok((_, answer)) => serde_json::to_value(answer).expect("answer serializes"),
         Err(message) => return Err(McpError::internal_error(message, None)),
     };
     let answer: command_surface::Answer<crate::protocol::complete::Answer> =
