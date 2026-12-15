@@ -1039,6 +1039,57 @@ fn an_event_stated_before_the_message_it_follows_takes_that_messages_position() 
     );
 }
 
+/// Many stored versions of one session restate the same messages and
+/// events, as recovered copies of one file do. Selection among a version
+/// that only adds statements and the statement already shown gives the
+/// rows building every statement at once gives, in any order and however
+/// the arrivals are flushed, including when a later version also states
+/// more than the earlier ones.
+#[test]
+fn many_versions_restating_one_session_show_the_rows_of_one_build() {
+    let stated = || Part {
+        events: vec![
+            event_after(Some("t0"), false, Some(1_200), 0),
+            event_after(Some("t1"), true, Some(2_500), 1),
+            event_after(None, false, Some(3_000), 2),
+        ],
+        ..stating(vec![
+            turn("t0", Some(1_000), Body::Text(0)),
+            turn("t1", Some(2_000), Body::Text(1)),
+        ])
+    };
+    let longer = || {
+        let mut part = stated();
+        part.turns.push(turn("t2", Some(4_000), Body::Text(0)));
+        part.events
+            .push(event_after(Some("t2"), false, Some(4_500), 3));
+        part
+    };
+    let world = World {
+        inputs: vec![
+            input("a", Route::Live, vec![stated()]),
+            input("b", Route::Capture, vec![stated()]),
+            input("b2", Route::Capture, vec![stated()]),
+            input("b3", Route::Capture, vec![longer()]),
+            input("x", Route::Export, vec![stated()]),
+        ],
+        ..World::default()
+    };
+    let w = assert_orders_agree(
+        &world,
+        &[
+            (0..5).map(|i| part(i, 0)).collect(),
+            (0..5).rev().map(|i| part(i, 0)).collect(),
+            vec![part(2, 0), part(4, 0), part(0, 0), part(3, 0), part(1, 0)],
+            vec![part(3, 0), part(1, 0), part(4, 0), part(2, 0), part(0, 0)],
+        ],
+    );
+    assert_eq!(
+        query(&w, "SELECT count(*) AS events FROM event"),
+        [json!({"events": 4})]
+    );
+}
+
 /// A message's time taken from another source is not that source's
 /// statement about the messages after it: a file's later untimed messages
 /// are ordered by the file's own times whenever the other source arrived,

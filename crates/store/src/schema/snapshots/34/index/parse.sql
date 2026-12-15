@@ -347,7 +347,7 @@ CREATE TABLE import_asset_sidecar (
   PRIMARY KEY (input, revision, sidecar)
 ) STRICT, WITHOUT ROWID;
 
--- index/index.db, group `field_shape`: what each chain's parse saw of its
+-- index/index.db, group `parse`, after parse.sql: what each chain's parse saw of its
 -- records' fields (format drift). Written with the parse rows it describes;
 -- recomputed by re-parsing (it has no other source). Was `wire_*`.
 

@@ -50,6 +50,12 @@ pub(crate) struct ChangedNames {
     /// both state; restating a stored link leaves every origin as it was.
     pub origin_links: BTreeSet<Vec<u8>>,
     pub documents: BTreeSet<String>,
+    /// Event IDs whose only change is statements from inputs that stated
+    /// nothing for them before, with those statements' rows. Their
+    /// selection compares the newcomers with the statement shown instead of
+    /// reading every statement of the ID; any other change to the ID takes
+    /// it through full selection.
+    pub event_additions: BTreeMap<String, Vec<i64>>,
     /// Calls whose background outcomes changed: (stated session, call ID).
     pub calls: BTreeSet<(String, String)>,
     /// Source coordinates changed inside the current unit.
@@ -88,6 +94,9 @@ impl ChangedNames {
         self.links.extend(unit.links);
         self.origin_links.extend(unit.origin_links);
         self.documents.extend(unit.documents);
+        for (id, added) in unit.event_additions {
+            self.event_additions.entry(id).or_default().extend(added);
+        }
         self.calls.extend(unit.calls);
         debug_assert!(unit.order.is_empty());
         self.released_texts.extend(unit.released_texts);

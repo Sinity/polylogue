@@ -336,6 +336,12 @@ struct CompositionWork<'a, 'c> {
     calls: BTreeSet<(i64, String)>,
     /// Displayed IDs of events to recompose when the message they follow moves.
     events: BTreeSet<String>,
+    /// Event IDs that only gained statements from new inputs, with the
+    /// statement shown and the newcomers: their selection is decided among
+    /// these alone ([`Self::screen_event_additions`]).
+    event_additions: BTreeMap<String, (i64, Vec<events::Candidate>)>,
+    /// The chains of each input, for [`Self::screen_event_additions`].
+    input_chains: HashMap<i64, Vec<i64>>,
     /// Texts a cleared block named; those nothing names any more leave.
     released_texts: BTreeSet<i64>,
     /// Shown IDs whose statement membership moved during composition.
@@ -450,6 +456,8 @@ impl<'a, 'c> CompositionWork<'a, 'c> {
             sessions: BTreeMap::new(),
             calls: BTreeSet::new(),
             events: BTreeSet::new(),
+            event_additions: BTreeMap::new(),
+            input_chains: HashMap::new(),
             released_texts: BTreeSet::new(),
             displaced: Vec::new(),
             stated_parents: HashMap::new(),
@@ -478,6 +486,7 @@ impl<'c> CompositionWork<'_, 'c> {
                 touched.whole.insert(shown);
             }
         }
+        self.screen_event_additions(&mut touched)?;
         self.affected_event_sessions(&mut touched)?;
         let ChangedNames {
             sessions,
@@ -492,6 +501,7 @@ impl<'c> CompositionWork<'_, 'c> {
             links,
             origin_links,
             documents,
+            event_additions: _,
             calls,
             order: _,
             released_texts,
