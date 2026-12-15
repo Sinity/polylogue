@@ -61,3 +61,37 @@ fn a_tool_call_reference_selects_its_call() {
     // A tool's name still matches by name.
     assert_eq!(rows(&fixture, "tool_calls where tool:Bash").len(), 4);
 }
+
+/// A call ID holding the reference's own separators, as AI Studio writes
+/// them (`5:abcde#code:1:x`), is found again by the reference Polylogue
+/// prints for it, and the printed text names no other call.
+#[test]
+fn a_printed_reference_to_a_call_with_separators_selects_that_call() {
+    let session = "claude-code:s";
+    let message = format!("{session}#id:5:abcde");
+    let fixture = written(vec![(
+        session_of(session),
+        shell_turn(session, &message, &["first", "second"]),
+    )]);
+    let call = format!("{message}-1");
+    let printed = polylogue_model::Reference::ToolCall(
+        polylogue_model::SessionId::parse(session).unwrap(),
+        call.clone(),
+    )
+    .to_string();
+    assert_eq!(
+        printed
+            .parse::<polylogue_model::Reference>()
+            .unwrap()
+            .to_string(),
+        printed
+    );
+    let body = printed.strip_prefix("tool:").unwrap();
+    assert_eq!(
+        rows(
+            &fixture,
+            &format!("tool_calls where tool:{body} | fields command")
+        ),
+        [json!({"command": "second"})]
+    );
+}

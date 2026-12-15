@@ -51,33 +51,14 @@ pub(super) fn same_operation(
     Ok(())
 }
 
-/// Seals whether a semantic ranking was available for a listing's first
-/// page. A continuation goes on only in the same state: rows scored after a
-/// degraded page could otherwise move before its cursor and never be shown.
-pub(super) fn ranking_state(
+/// Pins a semantic ranking to the vectors its first page ranked. A first
+/// page whose query vector could not be had ranks no vector, so its pin
+/// names none: later pages keep that unranked order even after the provider
+/// recovers, instead of moving newly scored rows before the cursor.
+pub(super) fn pin_ranking(
     context: &mut CursorContext,
-    ranks: bool,
     similarity: Option<std::sync::Arc<Similarity>>,
 ) -> Result<Option<std::sync::Arc<Similarity>>, Failure> {
-    if !ranks {
-        return Ok(similarity);
-    }
-    let now = if similarity.is_some() {
-        "ranked"
-    } else {
-        "unranked"
-    };
-    match context.versions.get("ranking_state") {
-        Some(sealed) if sealed != now => {
-            return Err(Failure::stale_cursor(
-                "the semantic ranking became available or unavailable since the first page",
-            ));
-        }
-        Some(_) => {}
-        None => {
-            context.versions.insert("ranking_state".into(), now.into());
-        }
-    }
     let Some(similarity) = similarity else {
         return Ok(None);
     };

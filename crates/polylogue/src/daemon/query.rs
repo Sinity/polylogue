@@ -1278,12 +1278,8 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         .map_err(Failure::internal)?;
     let execute = || {
         let mut context = context;
-        let similarity = page::ranking_state(
-            &mut context,
-            program.near.is_some(),
-            program.ranking(reader, ask.near)?,
-        )
-        .map_err(cursor_failure)?;
+        let similarity = page::pin_ranking(&mut context, program.ranking(reader, ask.near)?)
+            .map_err(cursor_failure)?;
         let paging = page::Paging {
             seal: &seal,
             context,

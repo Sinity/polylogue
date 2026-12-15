@@ -834,3 +834,50 @@ fn ranked_pages_continue_over_the_vectors_the_first_page_ranked() {
     }
     assert_eq!(&rows, expected["rows"].as_array().unwrap());
 }
+
+/// Every page of a `similar:` listing of `size` rows ranked through `near`,
+/// with each later page ranked through `later`.
+fn ranked_listing(
+    w: &WriterArchive,
+    size: u64,
+    near: &NearFn<'_>,
+    later: &NearFn<'_>,
+) -> Vec<Value> {
+    let text = "kind:* similar:\"synthetic ranking\"";
+    let mut rows = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut request = ask(text);
+        request.page_size = Some(size);
+        request.embeddings = true;
+        request.near = Some(if cursor.is_some() { later } else { near });
+        request.cursor = cursor.as_deref();
+        let page = run_q(w, request).unwrap_or_else(|f| panic!("{} {}", f.code(), f.message));
+        rows.extend(page["rows"].as_array().unwrap().iter().cloned());
+        match page["next"].as_str() {
+            Some(next) => cursor = Some(next.to_owned()),
+            None => return rows,
+        }
+    }
+}
+
+/// A first page listed while the query vector could not be had continues in
+/// that unranked order after the provider recovers, so no newly ranked row
+/// moves before the cursor; a new listing uses the recovered ranking.
+#[test]
+fn a_degraded_first_page_keeps_its_order_after_the_provider_recovers() {
+    let w = morrow();
+    let s = similarity(&w, "%0003-4000%");
+    let failing = |_: &str| {
+        Err(polylogue_store::StoreError::Refused(
+            polylogue_model::Reason::EmbeddingCallsOff {},
+        ))
+    };
+    let working = |_: &str| Ok(std::sync::Arc::clone(&s));
+    let degraded = ranked_listing(&w, 100, &failing, &failing);
+    let ranked = ranked_listing(&w, 100, &working, &working);
+    assert_eq!(degraded.len(), ranked.len());
+    assert_ne!(degraded, ranked, "the ranking must reorder the listing");
+    assert_eq!(ranked_listing(&w, 3, &failing, &working), degraded);
+    assert_eq!(ranked_listing(&w, 3, &working, &working), ranked);
+}
