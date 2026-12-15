@@ -101,19 +101,21 @@ impl PendingMember {
         archive: &HomePaths,
         mut source: impl Read,
         in_container: Option<InContainer>,
+        expected: u64,
     ) -> std::io::Result<Self> {
-        let (bytes, format) = polylogue_store::staging::prepare_write(archive, |output| {
-            // The longest container signature is four bytes. Feed them
-            // back into the encoder so these are exactly the staged bytes.
-            let mut magic = Vec::with_capacity(4);
-            source.by_ref().take(4).read_to_end(&mut magic)?;
-            std::io::copy(&mut magic.as_slice().chain(source), output)?;
-            Ok(Container::of(&path, &magic))
-        })
-        .map_err(|error| match error {
-            polylogue_store::StoreError::Io(error) => error,
-            error => std::io::Error::other(error),
-        })?;
+        let (bytes, format) =
+            polylogue_store::staging::prepare_write(archive, expected, |output| {
+                // The longest container signature is four bytes. Feed them
+                // back into the encoder so these are exactly the staged bytes.
+                let mut magic = Vec::with_capacity(4);
+                source.by_ref().take(4).read_to_end(&mut magic)?;
+                std::io::copy(&mut magic.as_slice().chain(source), output)?;
+                Ok(Container::of(&path, &magic))
+            })
+            .map_err(|error| match error {
+                polylogue_store::StoreError::Io(error) => error,
+                error => std::io::Error::other(error),
+            })?;
         Ok(Self {
             path,
             body: Received::Prepared(bytes),
@@ -170,10 +172,11 @@ impl PendingMember {
             Received::File(hash, facts) => {
                 // A package kept a top-level container as an opaque file.
                 let mut file = SourceFile::open(&self.path)?;
-                let (bytes, length) = polylogue_store::staging::prepare_write(archive, |output| {
-                    Ok(std::io::copy(&mut file, output)?)
-                })
-                .map_err(std::io::Error::other)?;
+                let (bytes, length) =
+                    polylogue_store::staging::prepare_write(archive, facts.size, |output| {
+                        Ok(std::io::copy(&mut file, output)?)
+                    })
+                    .map_err(std::io::Error::other)?;
                 unchanged(&file.0, facts, length)?;
                 if bytes.hash() != hash {
                     return Err(std::io::Error::other(
@@ -324,7 +327,7 @@ fn prepare_source(path: PathBuf, archive: &HomePaths) -> std::io::Result<Pending
         });
     }
     source.rewind()?;
-    let pending = PendingMember::prepare(path, archive, &mut source, None)?;
+    let pending = PendingMember::prepare(path, archive, &mut source, None, before.size)?;
     unchanged(&source.0, before, pending.identity().1)?;
     Ok(pending)
 }
@@ -595,9 +598,14 @@ fn expand(
                 ));
                 continue;
             }
-            let child =
-                PendingMember::prepare(child_path, archive, magic.as_slice().chain(limited), None)
-                    .map_err(read_failed)?;
+            let child = PendingMember::prepare(
+                child_path,
+                archive,
+                magic.as_slice().chain(limited),
+                None,
+                expected,
+            )
+            .map_err(read_failed)?;
             if child.identity().1 != expected {
                 return Err(wrong_length());
             }
@@ -643,6 +651,7 @@ fn expand(
                 archive,
                 &mut entry,
                 None,
+                length,
             )?;
             children.push((
                 ListedMember {
@@ -732,6 +741,7 @@ fn hand_on_zip(
             archive,
             member.take(place.length.saturating_add(1)),
             stub.in_container,
+            place.length,
         )?;
         if child.identity() != (place.hash, place.length) {
             return Err(std::io::Error::other(

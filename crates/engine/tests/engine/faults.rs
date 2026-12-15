@@ -36,6 +36,7 @@ fn checking_an_undeclared_point_names_it() {
     );
 }
 
+mod large_originals;
 mod write_failures;
 
 /// a failing parser loses only its input. #2's parser panics: every

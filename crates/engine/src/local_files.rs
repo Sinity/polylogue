@@ -336,7 +336,7 @@ impl<'a> Collector<'a> {
             );
         }
         let facts = FileFacts::of(&before);
-        let prepared = self.archive.prepare_bytes(&mut file)?;
+        let prepared = self.archive.prepare_expected(&mut file, facts.size)?;
         crate::read::check_source(&file, path, facts)?;
         if facts.size != prepared.len() {
             return Err(polylogue_store::StoreError::SourceChanged(
