@@ -453,3 +453,18 @@ fn an_unpriced_response_names_its_reason() {
     assert!(!Unpriced::Unmeasured.is_catalog_gap());
     assert_eq!(c.price_response(Some("plain"), None, &measured), Ok(30_000));
 }
+
+#[test]
+fn an_effort_suffix_names_the_base_model() {
+    let c = Catalog::builtin();
+    for model in ["claude-sonnet-5-5-medium", "claude-sonnet-5-5-xhigh"] {
+        assert_eq!(
+            c.price(model, None).map(|p| p.input.pico_usd_per_token()),
+            Some(2_000_000),
+            "{model}"
+        );
+    }
+    // Only a known effort is removed, and only to a priced base.
+    assert!(c.price("claude-sonnet-5-5-turbo", None).is_none());
+    assert!(c.price("gemini-4-neon-medium", None).is_none());
+}
