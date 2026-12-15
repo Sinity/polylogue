@@ -249,6 +249,23 @@ fn restart_recovers_confirmed_deliveries_and_unknown_attempts() {
         })
         .unwrap();
     assert_eq!(receipts.len(), 1);
+    // Status shows the committed desktop outcome of each recent notice,
+    // so a failed delivery reads apart from one never attempted.
+    let reader = fixture.daemon.reads.reader().unwrap();
+    let (row, _) = reader.delivery(&ready_id).unwrap().unwrap();
+    let status = recent(&reader, row.at.unix_ms());
+    let shown = status["latest"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|notice| notice["id"] == ready_id.as_str())
+        .unwrap_or_else(|| panic!("{status}"));
+    assert!(
+        shown["outlets"]
+            .to_string()
+            .contains("no_notification_server"),
+        "{status}"
+    );
 }
 
 /// The notices worker on its own thread, stopped and joined on drop.

@@ -1040,6 +1040,7 @@ fn two_requests_making_one_page_place_on_the_page_that_exists() {
         UserWrite::ResolveLine {
             request: json!({"operation":"rows", "arguments":{"selection":MESSAGE,
                 "steps":[{"verb":"save","name":"page:foo"}]}}),
+            session: None,
             resolved: Some(vec![target.clone()]),
             retained: None,
         },

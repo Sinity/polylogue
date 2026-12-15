@@ -51,8 +51,15 @@ impl Verb for Send {
                 let session = if let Some(name) = target.strip_prefix("role:") {
                     acts::role(d, call.invocation, name)?;
                     match acts::role_instance(d, name, now)? {
-                        Some(session) => session,
-                        None => {
+                        acts::RoleInstance::Running(session) => session,
+                        acts::RoleInstance::Starting(session) => {
+                            return Ok(format!(
+                                "would send {:?} to {target}: refused: {}",
+                                step.text,
+                                acts::instance_starting(name, &session).error.message
+                            ));
+                        }
+                        acts::RoleInstance::None => {
                             let delivery = if let Err(why) = acts::may_wake(call.invocation) {
                                 format!("refused: unsupported: {why}")
                             } else if acts::role_cwd(d, name)?.is_some() {

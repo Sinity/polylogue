@@ -1,23 +1,44 @@
 use super::*;
 use std::net::TcpListener;
 
+fn host_allowed_plain(host: Option<&str>, listen: SocketAddr) -> bool {
+    host_allowed(host, listen, false)
+}
+
+/// A client omits the scheme's default port from `Host`: on port 80
+/// without TLS and on 443 with it, a bare name names the listener; on any
+/// other port, or the other scheme's default, it does not.
+#[test]
+fn a_host_without_a_port_names_the_schemes_default_port() {
+    let http: SocketAddr = "127.0.0.1:80".parse().unwrap();
+    assert!(host_allowed(Some("localhost"), http, false));
+    assert!(host_allowed(Some("[::1]"), http, false));
+    assert!(host_allowed(Some("127.0.0.1:80"), http, false));
+    assert!(!host_allowed(Some("localhost"), http, true));
+    assert!(!host_allowed(Some("evil.example"), http, false));
+    let https: SocketAddr = "192.0.2.7:443".parse().unwrap();
+    assert!(host_allowed(Some("reader.example"), https, true));
+    assert!(!host_allowed(Some("reader.example"), https, false));
+    assert!(!host_allowed(Some("reader.example:8443"), https, true));
+}
+
 #[test]
 fn host_must_name_this_listener() {
     let loopback: SocketAddr = "127.0.0.1:8765".parse().unwrap();
-    assert!(host_allowed(Some("127.0.0.1:8765"), loopback));
-    assert!(host_allowed(Some("localhost:8765"), loopback));
-    assert!(host_allowed(Some("[::1]:8765"), loopback));
-    assert!(!host_allowed(Some("evil.example:8765"), loopback));
-    assert!(!host_allowed(Some("127.0.0.1:8766"), loopback));
-    assert!(!host_allowed(Some("127.0.0.1"), loopback));
-    assert!(!host_allowed(None, loopback));
+    assert!(host_allowed_plain(Some("127.0.0.1:8765"), loopback));
+    assert!(host_allowed_plain(Some("localhost:8765"), loopback));
+    assert!(host_allowed_plain(Some("[::1]:8765"), loopback));
+    assert!(!host_allowed_plain(Some("evil.example:8765"), loopback));
+    assert!(!host_allowed_plain(Some("127.0.0.1:8766"), loopback));
+    assert!(!host_allowed_plain(Some("127.0.0.1"), loopback));
+    assert!(!host_allowed_plain(None, loopback));
     // Off loopback any name at the listener's port reaches it; the token
     // guards it there.
     let remote: SocketAddr = "192.0.2.7:8765".parse().unwrap();
-    assert!(host_allowed(Some("reader.example:8765"), remote));
-    assert!(host_allowed(Some("192.0.2.7:8765"), remote));
-    assert!(!host_allowed(Some("reader.example:8766"), remote));
-    assert!(!host_allowed(None, remote));
+    assert!(host_allowed_plain(Some("reader.example:8765"), remote));
+    assert!(host_allowed_plain(Some("192.0.2.7:8765"), remote));
+    assert!(!host_allowed_plain(Some("reader.example:8766"), remote));
+    assert!(!host_allowed_plain(None, remote));
 }
 
 /// On a loopback bind only this user's processes are admitted; off

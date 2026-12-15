@@ -2146,7 +2146,7 @@ fn a_live_recompute_starts_no_second_instance_of_a_running_role() {
     d.daemon.acts.release_host(&t1);
     assert_eq!(
         super::role_instance(&d.daemon, "reviewer", now).unwrap(),
-        Some(t1.clone())
+        super::RoleInstance::Running(t1.clone())
     );
 
     let pause = recompute_live(&d);
@@ -2158,7 +2158,7 @@ fn a_live_recompute_starts_no_second_instance_of_a_running_role() {
     );
     assert_eq!(
         super::role_instance(&d.daemon, "reviewer", now).unwrap(),
-        Some(t1)
+        super::RoleInstance::Running(t1)
     );
     pause.release();
 }
@@ -2762,14 +2762,14 @@ fn a_live_record_keeps_a_session_from_being_resumed_or_replaced() {
     .unwrap();
     assert_eq!(
         super::role_instance(&d.daemon, "reviewer", now).unwrap(),
-        None
+        super::RoleInstance::None
     );
 
     // The operator resumes `s1` by hand: its harness records it running.
     let (_fixture, _received) = inbox_fixture(&d);
     assert_eq!(
         super::role_instance(&d.daemon, "reviewer", now).unwrap(),
-        Some(s1())
+        super::RoleInstance::Running(s1())
     );
     assert_eq!(
         queued(&d.daemon, &s1(), state().as_ref(), now),
@@ -3533,3 +3533,5 @@ fn a_listing_and_a_retry_agree_once_a_receipt_is_queued() {
         (json!("delivered"), json!("delivered"))
     );
 }
+
+mod role_launch;

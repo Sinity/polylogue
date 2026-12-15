@@ -139,6 +139,17 @@ fn render(
     }
     let mut notes = Vec::new();
     match &page.current {
+        None if !page.competing.is_empty() => figures.push(figure(
+            "state",
+            format!(
+                "one of competing current revisions of the page record: {}",
+                page.competing
+                    .iter()
+                    .map(|id| printed(&RevisionReference::exact(page.root.clone(), id.clone())))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )),
         None => figures.push(figure("state", "withdrawn")),
         Some(current) if current.fact.id != page.record.fact.id => {
             figures.push(figure(
@@ -499,7 +510,7 @@ fn shows(
                     figure("page", format!("page:{}", found.name())),
                     figure("slots", reader.page_slots(&found.root)?.len()),
                 ];
-                if found.current.is_none() {
+                if found.current.is_none() && found.competing.is_empty() {
                     figures.push(figure("state", "withdrawn"));
                 }
                 SlotContent::Card {

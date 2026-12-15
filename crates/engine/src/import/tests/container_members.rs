@@ -566,3 +566,62 @@ fn malformed_sidecar_after_a_valid_entry_never_publishes_the_prefix() {
     );
     assert!(engine.run_until_idle().unwrap().errors.is_empty());
 }
+
+/// A container's directory entries are recorded even when the member
+/// handed on first is refused: they travel to the next accepted member,
+/// each at its own position.
+#[test]
+fn directories_survive_a_refused_first_member() {
+    let w = ClaudeHome::new();
+    let path = w.dir.path().join("takeout.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    let at = |year| {
+        zip::write::SimpleFileOptions::default()
+            .last_modified_time(zip::DateTime::from_date_and_time(year, 1, 1, 0, 0, 0).unwrap())
+    };
+    zip.add_directory("Takeout/", at(2025)).unwrap();
+    zip.add_directory("Takeout/Mail/", at(2025)).unwrap();
+    zip.start_file("Takeout/Mail/message.json", at(2026))
+        .unwrap();
+    zip.write_all(b"{\"synthetic\":true}").unwrap();
+    zip.add_directory("Takeout/NotebookLM/", at(2025)).unwrap();
+    zip.start_file("Takeout/NotebookLM/data.bin", at(2020))
+        .unwrap();
+    zip.write_all(b"synthetic notebook bytes").unwrap();
+    zip.finish().unwrap();
+    let (mut engine, _lock) = engine(&w, 1024);
+    let report = engine.import(std::slice::from_ref(&path)).unwrap();
+    assert_eq!(
+        report
+            .members
+            .iter()
+            .map(|member| member.class.as_str())
+            .filter(|class| *class == "refused")
+            .count(),
+        1
+    );
+    let reader = engine.reads.reader().unwrap();
+    let directories: Vec<(i64, String)> = reader
+        .query(
+            "SELECT position, CAST(path_bytes AS TEXT) AS path FROM inputs.container_member
+             WHERE kind = 'directory' ORDER BY position",
+            &[],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            (
+                row["position"].as_i64().unwrap(),
+                row["path"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        directories,
+        [
+            (0, "Takeout/".to_owned()),
+            (1, "Takeout/Mail/".to_owned()),
+            (3, "Takeout/NotebookLM/".to_owned()),
+        ]
+    );
+}

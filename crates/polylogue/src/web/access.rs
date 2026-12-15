@@ -121,27 +121,33 @@ pub(crate) fn reader_url_in(dir: &Path) -> io::Result<String> {
     Ok(format!("{}/auth#{}", origin.trim(), token.trim()))
 }
 
-/// Whether a `Host` header names this listener.
-pub fn host_allowed(host: Option<&str>, listen: SocketAddr) -> bool {
+/// Whether a `Host` header names this listener. A client leaves out the
+/// scheme's default port (443 under TLS, else 80), so a name without a
+/// port names that port.
+pub fn host_allowed(host: Option<&str>, listen: SocketAddr, tls: bool) -> bool {
     let Some(host) = host else {
         return false;
     };
     let port = listen.port();
+    let named_port = match host.rsplit_once(':') {
+        Some((name, named)) if !name.is_empty() && !named.ends_with(']') => {
+            if named != port.to_string() {
+                return false;
+            }
+            name
+        }
+        _ if port == if tls { 443 } else { 80 } => host,
+        _ => return false,
+    };
     // Off loopback the listener answers whatever name reaches it; every
     // route but sign-in and assets needs the token there, which a rebound
     // page does not have.
     if !listen.ip().is_loopback() {
-        return host
-            .rsplit_once(':')
-            .is_some_and(|(_, named)| named == port.to_string());
+        return true;
     }
-    [
-        format!("127.0.0.1:{port}"),
-        format!("localhost:{port}"),
-        format!("[::1]:{port}"),
-    ]
-    .iter()
-    .any(|h| h.eq_ignore_ascii_case(host))
+    ["127.0.0.1", "localhost", "[::1]"]
+        .iter()
+        .any(|h| h.eq_ignore_ascii_case(named_port))
 }
 
 /// Whether an accepted connection is admitted. On a loopback bind only

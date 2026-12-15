@@ -164,6 +164,45 @@ fn a_withdrawn_page_still_resolves_and_two_pages_of_one_name_are_ambiguous() {
     assert_eq!(named(&conn, "page:q1").unwrap().unwrap().root, "q1");
 }
 
+/// Two edits from one base fork the page record: the page itself names
+/// neither, and each exact revision the refusal offers reads that revision.
+#[test]
+fn a_forked_page_refuses_its_name_and_reads_each_exact_revision() {
+    let conn = archive(&[
+        page("p1", "p1", "flaky-ci", "Flaky CI", &[]),
+        page(
+            "p1",
+            "p2",
+            "flaky-ci",
+            "Here",
+            &[(LinkRole::Revises, "annotation:p1@p1")],
+        ),
+        page(
+            "p1",
+            "p3",
+            "flaky-ci",
+            "There",
+            &[(LinkRole::Revises, "annotation:p1@p1")],
+        ),
+    ]);
+    let offered = ["page:p1@p2", "page:p1@p3"];
+    for name in ["page:flaky-ci", "page:p1"] {
+        assert!(matches!(
+            named(&conn, name),
+            Err(StoreError::Ambiguous { candidates, .. }) if candidates == offered
+        ));
+    }
+    for (exact, id) in offered.into_iter().zip(["p2", "p3"]) {
+        let found = named(&conn, exact).unwrap().unwrap();
+        assert_eq!(found.record.fact.id, id);
+        assert_eq!(found.current, None);
+        assert_eq!(found.competing, ["p2", "p3"]);
+    }
+    let base = named(&conn, "page:p1@p1").unwrap().unwrap();
+    assert_eq!(base.record.fact.id, "p1");
+    assert_eq!(base.competing, ["p2", "p3"]);
+}
+
 #[test]
 fn a_page_places_its_current_slots_and_a_withdrawn_slot_leaves_it() {
     let conn = archive(&[

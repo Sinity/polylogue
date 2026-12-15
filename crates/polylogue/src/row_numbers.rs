@@ -26,6 +26,26 @@ fn terminal() -> Option<String> {
     None
 }
 
+/// The terminal session this process belongs to: its session leader and
+/// that process's start time, which together name one login on a device
+/// even after the device name is given to another.
+fn terminal_session() -> Option<String> {
+    let leader = rustix::process::getsid(None).ok()?.as_raw_nonzero().get();
+    let stat = fs::read_to_string(format!("/proc/{leader}/stat")).ok()?;
+    // Fields after the parenthesised command; the start time is field 22.
+    let started = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?;
+    Some(format!("{leader}:{started}"))
+}
+
+/// A list as kept on disk, with the terminal session that printed it.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Kept {
+    #[serde(default)]
+    terminal_session: Option<String>,
+    #[serde(flatten)]
+    shown: ShownRows,
+}
+
 fn rows_file(paths: &crate::config::Paths, root: &Path) -> Option<PathBuf> {
     let tty = terminal()?;
     Some(paths.runtime_dir(root).join(format!("rows-{tty}")))
@@ -173,7 +193,7 @@ pub(crate) fn remember_listing(paths: &crate::config::Paths, root: &Path, shown:
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    replace_listing(&path, shown, |path, bytes| {
+    replace_listing(&path, terminal_session(), shown, |path, bytes| {
         polylogue_engine::atomic_write::write_atomic(path, bytes, None)
     });
 }
@@ -182,10 +202,15 @@ pub(crate) fn remember_listing(paths: &crate::config::Paths, root: &Path, shown:
 /// never names a row of an older list.
 fn replace_listing(
     path: &Path,
+    terminal_session: Option<String>,
     shown: &ShownRows,
     write: impl FnOnce(&Path, &[u8]) -> std::io::Result<()>,
 ) {
-    let written = serde_json::to_vec(shown)
+    let kept = Kept {
+        terminal_session,
+        shown: shown.clone(),
+    };
+    let written = serde_json::to_vec(&kept)
         .map_err(std::io::Error::other)
         .and_then(|bytes| write(path, &bytes));
     if written.is_err() {
@@ -195,11 +220,23 @@ fn replace_listing(
 pub(crate) fn last_listing(paths: &crate::config::Paths, root: &Path) -> Result<ShownRows, String> {
     let path = rows_file(paths, root)
         .ok_or("row numbers work on a terminal; use the references printed above")?;
+    read_listing(&path, terminal_session())
+}
+
+/// The list kept at `path` when the terminal session `current` printed it.
+/// A device name is reused by later logins, and a list an earlier one
+/// printed names none of this session's rows.
+fn read_listing(path: &Path, current: Option<String>) -> Result<ShownRows, String> {
+    const NONE_YET: &str = "no list has been printed in this terminal yet";
     let file = fs::File::open(path).map_err(|error| match error.kind() {
-        std::io::ErrorKind::NotFound => "no list has been printed in this terminal yet".to_owned(),
+        std::io::ErrorKind::NotFound => NONE_YET.to_owned(),
         _ => format!("the last list cannot be read: {error}"),
     })?;
-    serde_json::from_reader(file).map_err(|error| error.to_string())
+    let kept: Kept = serde_json::from_reader(file).map_err(|error| error.to_string())?;
+    if current.is_none() || kept.terminal_session != current {
+        return Err(NONE_YET.to_owned());
+    }
+    Ok(kept.shown)
 }
 
 #[cfg(test)]

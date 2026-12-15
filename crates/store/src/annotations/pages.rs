@@ -14,8 +14,12 @@ pub struct StoredPage {
     /// The record revision the reference names: the one it states, else
     /// the current one, else the newest of a withdrawn page.
     pub record: Annotation,
-    /// The current record; none while the page is withdrawn.
+    /// The current record; none while the page is withdrawn or while
+    /// several revisions compete.
     pub current: Option<Annotation>,
+    /// The competing current revisions of a forked record, which only an
+    /// exact revision reads; empty otherwise.
+    pub competing: Vec<String>,
     /// The name the reference used, when the page carried it before a
     /// rename.
     pub earlier_name: Option<String>,
@@ -93,8 +97,9 @@ pub(crate) fn lookup(
          WHERE a.root=?1 ORDER BY a.id",
         &root,
     )?;
-    // Two current revisions of the record are a conflict; neither is chosen.
-    if heads.len() > 1 {
+    // Two current revisions of the record are a conflict; neither is
+    // chosen, though each remains readable by its exact revision.
+    if heads.len() > 1 && reference.revision.is_none() {
         return Err(StoreError::Ambiguous {
             reference: Reference::Page(reference.clone()).to_string(),
             candidates: heads
@@ -114,7 +119,11 @@ pub(crate) fn lookup(
                 )
             })
     };
-    let current = heads.first().map(|id| stored(id)).transpose()?;
+    let (current, competing) = match heads.len() {
+        1 => (Some(stored(&heads[0])?), Vec::new()),
+        0 => (None, Vec::new()),
+        _ => (None, heads),
+    };
     let record = match (&reference.revision, &current) {
         (Some(revision), _) => stored(revision)?,
         (None, Some(current)) => current.clone(),
@@ -136,6 +145,7 @@ pub(crate) fn lookup(
         root,
         record,
         current,
+        competing,
         earlier_name,
     }))
 }

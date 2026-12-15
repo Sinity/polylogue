@@ -103,15 +103,19 @@ fn failed_row_write_leaves_no_stale_listing() {
             title: Some("Back off on 429".into()),
         })],
     };
-    replace_listing(&path, &listing("session:codex:older"), |path, bytes| {
-        polylogue_engine::atomic_write::write_atomic(path, bytes, None)
-    });
-    let stored: ShownRows = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let session = Some("4242:100".to_owned());
+    replace_listing(
+        &path,
+        session.clone(),
+        &listing("session:codex:older"),
+        |path, bytes| polylogue_engine::atomic_write::write_atomic(path, bytes, None),
+    );
+    let stored = read_listing(&path, session.clone()).unwrap();
     assert_eq!(
         select("@1", &stored).unwrap(),
         ["session:codex:older".to_owned()]
     );
-    replace_listing(&path, &listing("session:codex:newer"), |_, _| {
+    replace_listing(&path, session, &listing("session:codex:newer"), |_, _| {
         Err(std::io::Error::from_raw_os_error(28))
     });
     assert_eq!(
@@ -193,4 +197,30 @@ fn unaddressable_rows_keep_their_place_and_refuse_whole_ranges() {
             .collect::<Vec<_>>(),
         ["@1", "@3"]
     );
+}
+
+/// A terminal device is given to later logins: a list an earlier login's
+/// session printed on it is not this session's last list.
+#[test]
+fn a_list_from_an_earlier_session_on_the_same_terminal_is_not_read() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("rows-pts-3");
+    let shown = ShownRows {
+        selection: "clock".into(),
+        shown_at: 0,
+        rows: vec![Some(Row {
+            reference: "session:codex:earlier".into(),
+            hits: vec![],
+            title: None,
+        })],
+    };
+    replace_listing(&path, Some("4242:100".into()), &shown, |path, bytes| {
+        polylogue_engine::atomic_write::write_atomic(path, bytes, None)
+    });
+    assert!(read_listing(&path, Some("4242:100".into())).is_ok());
+    assert_eq!(
+        read_listing(&path, Some("5151:900".into())).unwrap_err(),
+        "no list has been printed in this terminal yet"
+    );
+    assert!(read_listing(&path, None).is_err());
 }

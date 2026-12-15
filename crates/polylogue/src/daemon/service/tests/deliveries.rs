@@ -800,3 +800,5 @@ fn a_receipt_sent_while_the_writer_is_busy_is_committed_by_the_stop_and_read_by_
     );
     assert_eq!(status["pending_writes"]["delivery_outcomes"], 0);
 }
+
+mod restored;

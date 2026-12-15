@@ -121,9 +121,22 @@ fn body_request(
         object = call;
     }
     object.entry("operation").or_insert_with(|| json!(c.name));
-    let request = crate::commands::declarations()
+    let derived = !object.contains_key("request_id");
+    let mut request = crate::commands::declarations()
         .parse_http_call(Value::Object(object), author)
         .map_err(|failure| failure.message)?;
+    // The calling session binds `self`, so a request without its own ID is
+    // a different request in each session: the same body sent to another
+    // session must not repeat the first session's write.
+    if derived && let Some(session) = &caller.session {
+        request.request_id = canonical_json::canonical_hash(
+            "polylogue-http-session-request",
+            &(&request.request_id, session.to_string()),
+        )
+        .map_err(|error| error.to_string())?
+        .to_hex()
+        .to_string();
+    }
     if request.operation != c.name {
         return Err("route does not match operation".into());
     }

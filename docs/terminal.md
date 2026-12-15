@@ -91,7 +91,7 @@ These keys are not bound yet. Accept and defer are the web's `a` and `d` with Ct
 
 ## Row numbers
 
-Row numbers name rows of the last list printed on this terminal. The other reference forms are [references.md](references.md#forms)'s.
+Row numbers name rows of the last list printed on this terminal in its current login session (the session leader and its start time), so a terminal device given to a later login does not inherit an earlier login's list. The other reference forms are [references.md](references.md#forms)'s.
 
 | Form | Means |
 |---|---|

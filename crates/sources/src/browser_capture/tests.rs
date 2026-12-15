@@ -308,6 +308,41 @@ fn a_capture_whose_provider_conversation_has_another_identity_is_refused() {
     );
 }
 
+/// A capture of one conversation carrying the provider's JSON for another
+/// publishes neither conversation: no session, message or observation.
+#[test]
+fn a_provider_payload_for_another_conversation_makes_no_session() {
+    let mut value: Json = serde_json::from_slice(&capture(
+        chatgpt_payload(),
+        json!({"provider":"chatgpt", "provider_session_id":"another"}),
+    ))
+    .unwrap();
+    value["schema_version"] = json!(2);
+    value["capture_id"] = json!(
+        "extension-01800000-0000-7000-8000-000000000000:01800000-0000-7000-8000-000000000001"
+    );
+    let step = run_document(&Capture, &serde_json::to_vec(&value).unwrap()).unwrap();
+    assert!(step.output.sessions.is_empty());
+    assert!(step.output.messages.is_empty());
+    assert!(step.output.events.is_empty());
+    assert_eq!(
+        step.counts.skipped.keys().collect::<Vec<_>>(),
+        ["session: the provider payload is not the captured conversation"]
+    );
+    // The same payload under its own conversation is read and observed.
+    value["session"]["provider_session_id"] = json!("c1");
+    value["provenance"]["source_url"] = json!(page_of(&value["session"]));
+    let step = run_document(&Capture, &serde_json::to_vec(&value).unwrap()).unwrap();
+    assert_eq!(step.output.sessions[0].id.to_string(), "chatgpt:c1");
+    assert!(
+        step.output
+            .events
+            .iter()
+            .any(|e| e.event.kind == "browser_capture")
+    );
+    assert!(step.counts.skipped.is_empty());
+}
+
 #[test]
 fn claude_inline_media_is_linked_to_stored_bytes_and_reported_as_inline() {
     let bytes = capture(

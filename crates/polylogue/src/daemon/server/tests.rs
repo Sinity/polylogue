@@ -1363,3 +1363,5 @@ fn writer_start_failure_holds_the_next_start_before_any_opening_step() {
     );
     assert_eq!(std::fs::read(path).unwrap(), report);
 }
+
+mod accept_failures;
