@@ -92,11 +92,12 @@ impl MemoryBudget {
     pub fn total(self) -> u64 {
         self.total
     }
-    /// The index writer's page cache: a quarter, so the pages of the indexes
+    /// The index writer's page cache: half, so the pages of the indexes
     /// keyed at random (message and text IDs) stay resident while the index
-    /// grows.
+    /// grows. Past the cache, every random insert and lookup reads a page
+    /// back, and a full reindex slows as the index grows.
     pub fn writer_cache_mib(self) -> i64 {
-        ((self.total / 4) >> 20).max(1) as i64
+        ((self.total / 2) >> 20).max(1) as i64
     }
     /// The page cache of each archive file's writer.
     pub fn archive_cache_mib(self) -> i64 {
