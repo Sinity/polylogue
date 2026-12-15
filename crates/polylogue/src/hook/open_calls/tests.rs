@@ -22,7 +22,16 @@ fn append(path: &std::path::Path, event: serde_json::Value) {
     output.write_all(b"\n").unwrap();
 }
 fn event(kind: &str, session: &str, tool: Option<&str>, agent: Option<&str>) -> serde_json::Value {
-    json!({"harness_pid":17,"provider":"claude-code","event":kind,"session_id":session,"payload":{"tool_use_id":tool,"agent_id":agent,"tool_name":"Bash","tool_input":{"command":"polylogue status"}}})
+    json!({"harness_pid":17,"at_ns":now_ns(),"provider":"claude-code","event":kind,"session_id":session,"payload":{"tool_use_id":tool,"agent_id":agent,"tool_name":"Bash","tool_input":{"command":"polylogue status"}}})
+}
+/// Now, as a hook records it: on a host where PID 17 runs, a line without
+/// its start time must be later than that process's start to be its.
+fn now_ns() -> String {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+        .to_string()
 }
 
 #[test]
@@ -274,7 +283,7 @@ fn a_codex_subagent_call_is_the_subagent_threads() {
     let registry = OpenCalls::new(directory.path().into());
     append(
         &path,
-        json!({"harness_pid":17,"provider":"codex","event":"PreToolUse","session_id":"parent-thread",
+        json!({"harness_pid":17,"at_ns":now_ns(),"provider":"codex","event":"PreToolUse","session_id":"parent-thread",
             "payload":{"tool_use_id":"call-one","agent_id":"child-thread"}}),
     );
     let caller = CallerEvidence {
@@ -308,7 +317,7 @@ fn an_undecided_subagent_call_is_the_harnesss_agent_and_not_its_parents() {
     ] {
         append(
             &path,
-            json!({"harness_pid":17,"provider":provider,"event":"PreToolUse","session_id":"p1",
+            json!({"harness_pid":17,"at_ns":now_ns(),"provider":provider,"event":"PreToolUse","session_id":"p1",
                 "payload":{"tool_use_id":"t9","agent_id":"sub1"}}),
         );
         for (via, terminal) in [(Via::Mcp, false), (Via::Cli, true), (Via::Web, false)] {
