@@ -126,3 +126,18 @@ fn an_annotation_reference_names_the_current_revision_or_one_revision() {
         );
     }
 }
+
+#[test]
+fn reference_fields_take_the_origin_short_form() {
+    let w = morrow();
+    const ID: &str = "claude-code:7f3a2c10-0003-4000-8000-000000000003";
+    w.note("note", None, Some("see"), &format!("session:{ID}"));
+    let long = q(&w, &format!("links where target:session:{ID}"));
+    assert_eq!(long["count"], 1, "{long}");
+    for text in [
+        format!("links where target:{ID}"),
+        format!("links where target:({ID}|session:claude-code:none)"),
+    ] {
+        assert_eq!(q(&w, &text)["count"], 1, "{text}");
+    }
+}

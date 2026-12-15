@@ -359,3 +359,46 @@ fn saved_relation_errors_reach_the_query_error_path() {
         assert!(failure.message.contains(message), "{}", failure.message);
     }
 }
+
+#[test]
+fn a_saved_source_is_its_rows_whether_narrowed_inline_or_piped() {
+    let w = morrow();
+    w.note(
+        "hidden",
+        None,
+        None,
+        "session:claude-code:7f3a2c10-0002-4000-8000-000000000002",
+    );
+    save(&w, "answers", "messages where role:assistant");
+    save(&w, "mine", "sessions where origin:claude-code");
+    // The saved relation excludes abandoned and hidden rows; no caller
+    // condition brings them back, written inline or in a `where` stage.
+    assert!(q(&w, "messages where active:false")["count"].as_u64() > Some(0));
+    for query in [
+        "query:answers active:false",
+        "query:answers | where active:false",
+        "query:answers | where active:false | sort by at",
+    ] {
+        assert_eq!(q(&w, query)["outcome"], "empty", "{query}");
+    }
+    let saved = row_ids(&q(&w, "query:mine"));
+    assert!(!saved.is_empty());
+    for query in [
+        "query:mine hidden:*",
+        "query:mine | where hidden:*",
+        "query:mine | where hidden:* | sort by id",
+    ] {
+        assert_eq!(row_ids(&q(&w, query)), saved, "{query}");
+    }
+    // Narrowing inline or piped is the same narrowing.
+    for (inline, piped) in [
+        ("query:mine repo:morrow", "query:mine | where repo:morrow"),
+        ("query:answers model:*", "query:answers | where model:*"),
+    ] {
+        assert_eq!(
+            q(&w, inline)["count"],
+            q(&w, piped)["count"],
+            "{inline} / {piped}"
+        );
+    }
+}

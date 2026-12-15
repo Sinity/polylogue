@@ -32,11 +32,11 @@ pub(crate) fn shows(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
 pub(crate) fn link_page(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
     let mut clauses = Vec::new();
     for value in x.values() {
-        let p = c.text_param(value.strip_prefix("page:").unwrap_or(&value));
+        let p = c.text_param(&value.strip_prefix("page:").unwrap_or(&value).to_lowercase());
         let named = format!(
             "(SELECT pl_reference('page',pg.root) FROM authored.annotation pg \
              JOIN authored.revision_standing pgc ON pgc.kind='annotation' AND pgc.id=pg.id AND pgc.state='current' \
-             WHERE pg.kind='page' AND pg.key={p})"
+             WHERE pg.kind='page' AND pl_lower(pg.key)={p})"
         );
         let row = x.row();
         clauses.push(format!(

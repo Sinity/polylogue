@@ -287,3 +287,74 @@ fn explicit_unknown_is_not_a_quoted_command_value() {
         1
     );
 }
+
+#[test]
+fn known_on_a_special_field_is_the_complement_of_unknown() {
+    const S: &str = "claude-code:known-special";
+    const M: &str = "claude-code:known-model";
+    let mut messages = call_turn(
+        S,
+        "claude-code:shell",
+        at(1, 13),
+        ("Bash", Some("echo hello"), None),
+        Some(0),
+        "hello",
+    );
+    messages.extend(call_turn(
+        S,
+        "claude-code:edit",
+        at(1, 14),
+        ("Edit", None, Some("src/lib.rs")),
+        Some(0),
+        "",
+    ));
+    let mut answer = msg(M, "claude-code:a1", Role::Assistant, "an answer", at(2, 13));
+    answer.model = Some("alpha".into());
+    let w = written(vec![
+        (session(S), messages),
+        (
+            session(M),
+            vec![
+                msg(M, "claude-code:p1", Role::User, "a prompt", at(2, 12)),
+                answer,
+            ],
+        ),
+    ]);
+    let commands = |text: &str| -> Vec<Value> {
+        q(&w, text)["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["command"].clone())
+            .collect()
+    };
+    assert_eq!(
+        commands("tool_calls where command:known"),
+        [json!("echo hello")]
+    );
+    assert_eq!(
+        commands("tool_calls where NOT command:known"),
+        [Value::Null]
+    );
+    assert_eq!(commands("tool_calls where command:unknown"), [Value::Null]);
+    // A quoted "known" is text to find.
+    assert_eq!(
+        q(&w, "tool_calls where command:\"known\"")["outcome"],
+        "empty"
+    );
+    let sessions = |text: &str| -> Vec<String> {
+        q(&w, text)["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    // Every session records a model: S's calls are priced.
+    assert_eq!(
+        sessions("sessions where physical:true model:known | sort by id"),
+        sessions("sessions where physical:true | sort by id")
+    );
+    assert!(sessions("sessions where physical:true model:unknown").is_empty());
+    assert!(sessions("sessions where physical:true NOT model:known").is_empty());
+}

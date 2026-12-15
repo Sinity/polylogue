@@ -524,10 +524,13 @@ impl<'a> Compiler<'a> {
                 key.partition = false;
             }
         }
-        // Only the answer's own rows are read by search plans.
+        // Only the answer's own rows are read by search plans. The index
+        // plan proves a page complete in rank order only, so a sort by
+        // anything else needs the scope plans, which read in its order.
         let search = ranking
             .and_then(Ranking::leg)
             .filter(|_| parts.purpose.answer && parts.measure.is_none())
+            .filter(|_| parts.explicit_order.is_none() || parts.search_scope.is_some())
             .map(|leg| {
                 self.search_plans(
                     scope,

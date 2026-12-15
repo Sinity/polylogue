@@ -279,3 +279,102 @@ fn tool_time_aggregates_report_unmeasured_calls() {
         );
     }
 }
+
+#[test]
+fn text_matches_fold_case_in_every_script() {
+    const S: &str = "claude-code:unicode-model";
+    let mut answer = msg(S, "claude-code:a1", Role::Assistant, "an answer", at(1, 13));
+    answer.model = Some("Écho".into());
+    let w = written(vec![(
+        session(S),
+        vec![
+            msg(S, "claude-code:p1", Role::User, "a prompt", at(1, 12)),
+            answer,
+        ],
+    )]);
+    for spelling in ["\"Écho\"", "écho", "ÉCHO"] {
+        assert_eq!(
+            q(&w, &format!("messages where model:{spelling}"))["count"],
+            1,
+            "{spelling}"
+        );
+        assert_eq!(
+            q(
+                &w,
+                &format!("messages where role:assistant NOT model:{spelling}")
+            )["outcome"],
+            "empty",
+            "{spelling}"
+        );
+        assert_eq!(
+            q(
+                &w,
+                &format!("sessions where physical:true model:{spelling}")
+            )["count"],
+            1,
+            "{spelling}"
+        );
+    }
+}
+
+#[test]
+fn a_set_on_a_number_time_or_bool_field_matches_any_member() {
+    const A: &str = "claude-code:set-a";
+    const B: &str = "claude-code:set-b";
+    const C: &str = "claude-code:set-c";
+    let w = written(vec![
+        (
+            session(A),
+            vec![msg(A, "claude-code:a1", Role::User, "one", at(1, 13))],
+        ),
+        (
+            session(B),
+            vec![
+                msg(B, "claude-code:b1", Role::User, "one", at(2, 13)),
+                msg(B, "claude-code:b2", Role::User, "two", at(2, 14)),
+            ],
+        ),
+        (
+            session(C),
+            (1..=3)
+                .map(|i| {
+                    msg(
+                        C,
+                        &format!("claude-code:c{i}"),
+                        Role::User,
+                        "many",
+                        at(3, 12 + i),
+                    )
+                })
+                .collect(),
+        ),
+    ]);
+    let ids = |text: &str| -> Vec<String> {
+        q(&w, text)["rows"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{text}"))
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    for (set, either) in [
+        (
+            "sessions where messages:(1|3) | sort by id",
+            "sessions where (messages:1 OR messages:3) | sort by id",
+        ),
+        (
+            "messages where at:(2026-10-01|2026-10-03) | sort by id",
+            "messages where (at:2026-10-01 OR at:2026-10-03) | sort by id",
+        ),
+        (
+            "messages where active:(true|false) | sort by id",
+            "messages where (active:true OR active:false) | sort by id",
+        ),
+    ] {
+        // `active` is unknown on a session without branches: both are empty.
+        let expected = ids(either);
+        assert!(!expected.is_empty() || set.contains("active"), "{either}");
+        assert_eq!(ids(set), expected, "{set}");
+    }
+    assert_eq!(ids("sessions where messages:(1|3) | sort by id"), [A, C]);
+}

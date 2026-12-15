@@ -68,8 +68,14 @@ impl Call<'_, '_, '_> {
             .unwrap_or_default()
     }
 
-    fn unknown(&self) -> bool {
-        matches!(self.special(), Some(SpecialCondition::Unknown))
+    /// `F:unknown` is the field's `missing` test and `F:known` its
+    /// complement; `None` for any other value.
+    fn presence(&self, missing: impl FnOnce() -> String) -> Option<String> {
+        match self.special() {
+            Some(SpecialCondition::Unknown) => Some(missing()),
+            Some(SpecialCondition::Known) => Some(format!("NOT ({})", missing())),
+            _ => None,
+        }
     }
 
     fn bad(&self, value: String, message: String) -> QueryError {
@@ -405,8 +411,8 @@ pub(crate) fn changes_after(
 
 pub(crate) fn repo(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
     let s = x.s();
-    if x.unknown() {
-        return Ok(format!("({s}.repo IS NULL AND {s}.repo_root IS NULL)"));
+    if let Some(presence) = x.presence(|| format!("({s}.repo IS NULL AND {s}.repo_root IS NULL)")) {
+        return Ok(presence);
     }
     let mut parts = vec![];
     for v in x.values() {
@@ -420,8 +426,8 @@ pub(crate) fn repo(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String,
         let tail_git = c.text_param(&format!("%/{}.git", like_escape(&v)));
         parts.push(format!(
             "CASE WHEN {s}.repo IS NOT NULL OR {s}.repo_root IS NOT NULL THEN \
-             (COALESCE(lower(rtrim({s}.repo, '/')) = {p} OR lower(rtrim({s}.repo, '/')) LIKE {tail} ESCAPE '\\' \
-             OR lower({s}.repo) LIKE {tail_git} ESCAPE '\\', 0) OR COALESCE({s}.repo_root = {p}, 0)) END"
+             (COALESCE(pl_lower(rtrim({s}.repo, '/')) = {p} OR pl_lower(rtrim({s}.repo, '/')) LIKE {tail} ESCAPE '\\' \
+             OR pl_lower({s}.repo) LIKE {tail_git} ESCAPE '\\', 0) OR COALESCE({s}.repo_root = {p}, 0)) END"
         ));
     }
     // Ordinary repository names remain unknown without repository metadata.
@@ -534,7 +540,7 @@ pub(crate) fn pr(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, Q
         Some(repo) => {
             let p = c.text_param(&repo.to_lowercase());
             format!(
-                "EXISTS (SELECT 1 FROM pull_request_link pl WHERE pl.session_pk = {s}.pk AND pl.number = {n} AND lower(pl.repo) = {p})"
+                "EXISTS (SELECT 1 FROM pull_request_link pl WHERE pl.session_pk = {s}.pk AND pl.number = {n} AND pl_lower(pl.repo) = {p})"
             )
         }
         None => format!(
@@ -563,10 +569,12 @@ pub(crate) fn cwd(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, 
 
 pub(crate) fn model(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
     let s = x.s();
-    if x.unknown() {
-        return Ok(format!(
+    if let Some(presence) = x.presence(|| {
+        format!(
             "NOT EXISTS (SELECT 1 FROM message x WHERE x.session_pk = {s}.pk AND x.model IS NOT NULL)"
-        ));
+        )
+    }) {
+        return Ok(presence);
     }
     let vs: Vec<String> = x
         .values()
@@ -580,7 +588,7 @@ pub(crate) fn model(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
     // nor its NOT matches (three-valued).
     Ok(format!(
         "CASE WHEN EXISTS (SELECT 1 FROM message x WHERE x.session_pk = {s}.pk AND x.model IS NOT NULL) \
-         THEN EXISTS (SELECT 1 FROM message x WHERE x.session_pk = {s}.pk AND lower(x.model) IN ({})) END",
+         THEN EXISTS (SELECT 1 FROM message x WHERE x.session_pk = {s}.pk AND pl_lower(x.model) IN ({})) END",
         vs.join(", ")
     ))
 }
@@ -653,9 +661,9 @@ pub(crate) fn tag(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, 
         parts.push(format!(
             "EXISTS (SELECT 1 FROM authored.annotation tn JOIN authored.annotation_link tt ON tt.annotation = tn.id AND tt.role = 'about' \
              WHERE tn.kind = 'tag' AND tt.ref = 'session:' || {s}.id AND {} \
-             AND ((tn.key IS NULL AND lower(json_extract(tn.value,'$.value')) = {p}) \
-               OR lower(tn.key) || ':' || lower(json_extract(tn.value,'$.value')) = {p} \
-               OR (json_extract(tn.value,'$.value') IS NULL AND lower(tn.key) = {p})))",
+             AND ((tn.key IS NULL AND pl_lower(json_extract(tn.value,'$.value')) = {p}) \
+               OR pl_lower(tn.key) || ':' || pl_lower(json_extract(tn.value,'$.value')) = {p} \
+               OR (json_extract(tn.value,'$.value') IS NULL AND pl_lower(tn.key) = {p})))",
             fields::current_annotation("tn")
         ));
     }
@@ -700,11 +708,8 @@ pub(crate) fn parent(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<Strin
 
 pub(crate) fn root(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
     let root = crate::lineage::lineage_column_sql(&format!("{}.pk", x.s()), "root");
-    if x.unknown() {
-        return Ok(format!("{root} IS NULL"));
-    }
-    if matches!(x.special(), Some(SpecialCondition::Known)) {
-        return Ok(format!("{root} IS NOT NULL"));
+    if let Some(presence) = x.presence(|| format!("{root} IS NULL")) {
+        return Ok(presence);
     }
     Ok(c.session_reference(&root, "id", &x.value()?, false))
 }
@@ -823,8 +828,8 @@ pub(crate) fn tool_call_text(
 ) -> Result<String, QueryError> {
     let t = &x.scope.a.t;
     let name = x.name;
-    if x.unknown() {
-        return Ok(format!("{t}.{name} IS NULL"));
+    if let Some(presence) = x.presence(|| format!("{t}.{name} IS NULL")) {
+        return Ok(presence);
     }
     let mut parts = vec![];
     for v in x.values() {
@@ -864,7 +869,7 @@ pub(crate) fn mcp_server(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<S
         return Err(x.need_value());
     }
     Ok(format!(
-        "({t}.tool LIKE 'mcp\\_\\_%' ESCAPE '\\' AND instr(substr({t}.tool, 6), '__') > 0 AND lower(substr({t}.tool, 6, instr(substr({t}.tool, 6), '__') - 1)) IN ({}))",
+        "({t}.tool LIKE 'mcp\\_\\_%' ESCAPE '\\' AND instr(substr({t}.tool, 6), '__') > 0 AND pl_lower(substr({t}.tool, 6, instr(substr({t}.tool, 6), '__') - 1)) IN ({}))",
         vs.join(", "),
         t = x.scope.a.t
     ))

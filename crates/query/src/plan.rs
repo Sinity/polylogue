@@ -260,7 +260,7 @@ fn prepare_inner(
         let bound =
             crate::reads::bind(&query, &catalog).map_err(|e| QueryError::language(e, text))?;
         let (mut query, typing) = bound.into_parts();
-        values::normalize(&mut query, &typing)?;
+        values::normalize(&mut query, &typing, &options.origins)?;
         walk(&mut query, &mut |_| Ok(()), &mut |condition, _| {
             resolve(&mut condition.kind)
         })?;

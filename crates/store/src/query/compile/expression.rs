@@ -94,7 +94,7 @@ impl Expressions<'_> {
             };
             let expr = match def.stored_unknown {
                 Some(word) => format!(
-                    "CASE WHEN lower({expr}) = '{}' THEN NULL ELSE ({expr}) END",
+                    "CASE WHEN pl_lower({expr}) = '{}' THEN NULL ELSE ({expr}) END",
                     word.replace('\'', "''")
                 ),
                 None => expr,
@@ -468,7 +468,42 @@ impl Compiler<'_> {
                 comparison
             });
         }
-        let (left, _, right, _) = self.expression_pair(left, right, None, at, field)?;
+        let literal = match (left, right) {
+            (_, Expression::Value { value }) => Some((value, op)),
+            // `V op E` is `E op' V`, the comparison seen from the other side.
+            (Expression::Value { value }, _) => Some((
+                value,
+                match op {
+                    Op::Lt => Op::Gt,
+                    Op::Le => Op::Ge,
+                    Op::Gt => Op::Lt,
+                    Op::Ge => Op::Le,
+                    op => op,
+                },
+            )),
+            _ => None,
+        };
+        let (left_sql, left_kind, right_sql, right_kind) =
+            self.expression_pair(left, right, None, at, field)?;
+        // A time is compared with a written period as a time field is: the
+        // whole period, through the one time predicate.
+        if let Some((Value::Scalar { text, .. }, op)) = literal
+            && left_kind == ColKind::Time
+            && right_kind == ColKind::Time
+            && matches!(op, Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge)
+        {
+            // The literal was bound last, as the period's start alone.
+            self.params.borrow_mut().pop();
+            let time = self.time(text, Span { start: at, end: at })?;
+            let expr = if matches!(left, Expression::Value { .. }) {
+                right_sql
+            } else {
+                left_sql
+            };
+            let predicate = Self::time_comparison(time, op)?;
+            return Ok(self.time_test(&fields::StoredTime::instant(expr), predicate, false));
+        }
+        let (left, right) = (left_sql, right_sql);
         Ok(match op {
             Op::Contains => format!("instr(pl_lower({left}), pl_lower({right})) > 0"),
             Op::Prefix => format!("instr(({left}), ({right})) = 1"),
