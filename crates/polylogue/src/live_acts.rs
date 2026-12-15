@@ -585,6 +585,8 @@ pub(crate) struct LiveActs {
     acting: Mutex<std::collections::BTreeSet<String>>,
     acted: std::sync::Condvar,
     permission_hook: OnceLock<()>,
+    /// Where the harness programs are looked up (`Config::programs`).
+    programs: Vec<PathBuf>,
     /// Codex's app-server control socket.
     codex: PathBuf,
     /// Whether it answers, as the status reader last found it.
@@ -617,6 +619,7 @@ impl LiveActs {
         spool: PathBuf,
         codex_socket: PathBuf,
         claude_sessions: PathBuf,
+        programs: Vec<PathBuf>,
         reports: std::sync::mpsc::Sender<Report>,
     ) -> Self {
         Self {
@@ -630,6 +633,7 @@ impl LiveActs {
             acting: Mutex::new(std::collections::BTreeSet::new()),
             acted: std::sync::Condvar::new(),
             permission_hook: OnceLock::new(),
+            programs,
             codex: codex_socket,
             codex_reach: crate::live_events::CodexReach::default(),
             reports: Reports::new(reports),
@@ -755,7 +759,7 @@ impl LiveActs {
                             .find(|(known, _)| *known == event)
                             .and_then(|(_, from)| crate::hook::HarnessVersion::parse(from))
                     });
-            crate::hook::probe_version(crate::hook::Harness::ClaudeCode)
+            crate::hook::probe_version(crate::hook::Harness::ClaudeCode, &self.programs)
                 .zip(confirmed)
                 .is_some_and(|(installed, from)| installed >= from)
         };
