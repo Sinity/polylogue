@@ -402,9 +402,10 @@ pub fn parse_working_copy(source: &str) -> Result<WorkingCopy, TextError> {
         record: take("record")?,
         blocks: Vec::new(),
     };
-    // Each part: the comment's words (none before the first comment) and
-    // the lines under it.
-    let mut parts: Vec<(Option<(usize, Vec<String>)>, Vec<&str>)> = vec![(None, Vec::new())];
+    // Each part: the slot comment's line and words (none before the first
+    // comment) and the lines under it.
+    type SlotComment = Option<(usize, Vec<String>)>;
+    let mut parts: Vec<(SlotComment, Vec<&str>)> = vec![(None, Vec::new())];
     let mut fence: Option<&str> = None;
     for (index, line) in lines.iter().enumerate().skip(at) {
         let trimmed = line.trim_start();
