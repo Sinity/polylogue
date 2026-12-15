@@ -11,12 +11,14 @@ use std::collections::BTreeMap;
 #[cfg(test)]
 mod tests;
 
-/// How far a follower has seen each session.
+/// How far a follower has seen each session, in the index instance whose
+/// row keys the marks name.
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, command_surface::JsonSchema,
 )]
 #[serde(deny_unknown_fields)]
 pub struct Marks {
+    pub index_instance: String,
     pub sessions: BTreeMap<String, SessionMark>,
 }
 
@@ -68,6 +70,11 @@ pub enum Line {
         call_id: Option<String>,
         tool: String,
     },
+    /// The installed index was replaced: the marks before this line name
+    /// rows of the previous index, so following goes on from the new
+    /// index's present state, and what arrived between the two is not
+    /// shown.
+    Replaced { at: i64, index_instance: String },
     /// A complete observed batch; the last snapshot also continues a request.
     Marks { marks: Marks },
 }
@@ -174,6 +181,10 @@ impl Line {
                     .as_ref()
                     .map(|id| format!(" ({id})"))
                     .unwrap_or_default()
+            ),
+            Self::Replaced { at, .. } => format!(
+                "{} index replaced; following from its present state",
+                clock(Some(*at))
             ),
             Self::Marks { .. } => return None,
         })
