@@ -346,7 +346,7 @@ pub(crate) fn seen_by(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<Stri
                 c.annotation_cutoffs.push(end);
             }
             format!(
-                "EXISTS(SELECT 1 FROM temp.annotation_history ah WHERE ah.cutoff={end} AND ah.id={r}.id AND ah.root={r}.root AND ah.current=1)",
+                "EXISTS(SELECT 1 FROM temp.annotation_history ah WHERE ah.cutoff={end} AND ah.id={r}.id AND ah.root={r}.root AND ah.state='current')",
                 r = x.row()
             )
         }
