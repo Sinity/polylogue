@@ -1215,7 +1215,24 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
             Some(counter) => counter,
             None => *commit.insert(crate::archive::bump_counter(tx)?),
         };
+        // Activity or a stored root changing moves the logical activity of
+        // the session and of its roots before and after.
+        let moves_activity = session.output.lineage.is_some() || session.output.session.is_some();
+        let root_before = if moves_activity {
+            crate::lineage::stored_root(tx, session.pk)?
+        } else {
+            None
+        };
         apply_output(tx, session.pk, &session.output)?;
+        if moves_activity {
+            let root_after = crate::lineage::stored_root(tx, session.pk)?;
+            let mut refreshed = BTreeSet::from([session.pk]);
+            refreshed.extend(root_before);
+            refreshed.extend(root_after);
+            for pk in refreshed {
+                crate::lineage::refresh_logical_activity(tx, pk)?;
+            }
+        }
         if let Some(restart) = &session.restart {
             // A retry still has to reach these rows once their new values are stored.
             tx.prepare_cached(

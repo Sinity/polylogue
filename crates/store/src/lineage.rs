@@ -5,7 +5,7 @@ use polylogue_model::{
     SessionId,
     read::{LineageIssue, SessionLineage},
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _};
 
 /// Marks the lineage summary due for session `id` and every session below it
 /// through lineage links: what a link written, removed or retyped, or a
@@ -332,6 +332,43 @@ row! {
             lineage_current!()
         );
     }
+}
+
+/// The row key of the logical root `session`'s stored lineage names, when it
+/// names one other than the session itself.
+pub(crate) fn stored_root(conn: &Connection, session: i64) -> Result<Option<i64>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT r.pk FROM session_lineage v JOIN session s ON s.pk=v.session_pk
+             JOIN session r ON r.id=v.root WHERE v.session_pk=?1 AND r.pk<>s.pk",
+        )?
+        .query_row([session], |row| row.get(0))
+        .optional()?)
+}
+
+/// Writes `session`'s logical activity from the stored lineage and activity:
+/// on a logical root, the `last_active` of the latest session whose stored
+/// root it is, itself included; on any other session, its own. Called in the
+/// transaction that changes a session's activity or stored root, for that
+/// session and for its stored roots before and after, so the value does not
+/// depend on the order those changes arrive in.
+pub(crate) fn refresh_logical_activity(conn: &Connection, session: i64) -> Result<()> {
+    conn.prepare_cached(
+        "UPDATE session AS s SET
+           (logical_active_at, logical_active_until, logical_active_precision) = (
+             SELECT m.last_active_at, m.last_active_until, m.last_active_precision
+             FROM session m
+             WHERE m.pk=s.pk OR (
+               NOT EXISTS(SELECT 1 FROM session_lineage o
+                          WHERE o.session_pk=s.pk AND o.root IS NOT s.id AND o.root IS NOT NULL)
+               AND m.pk IN (SELECT v.session_pk FROM session_lineage v WHERE v.root=s.id))
+             ORDER BY m.last_active_at IS NULL, m.last_active_at DESC,
+                      m.last_active_until IS NULL, m.last_active_until DESC, m.pk
+             LIMIT 1)
+         WHERE s.pk=?1",
+    )?
+    .execute([session])?;
+    Ok(())
 }
 
 pub(crate) fn compute_lineage(

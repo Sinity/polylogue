@@ -185,3 +185,82 @@ fn hidden_logical_root_hides_its_listing() {
     );
     assert!(ids(&q(&w, "sessions where cwd:/w/c")).is_empty());
 }
+
+/// The fork of the logical session rooted at `codex:work-root` continues
+/// on day 7, after the unrelated `codex:work-reference` (day 6).
+fn fork_continues_later(w: &mut WriterArchive) {
+    w.write_session(
+        session_with(
+            "codex:work-fork",
+            SessionKind::Subagent,
+            Some("/w/e"),
+            None,
+            at(5, 9),
+        ),
+        vec![msg(
+            "codex:work-fork",
+            "codex:work-fork:late",
+            Role::Assistant,
+            "late fork work",
+            at(7, 10),
+        )],
+    );
+}
+
+#[test]
+fn logical_listing_orders_shows_and_cuts_by_the_whole_logical_session() {
+    let mut w = logical_work();
+    fork_continues_later(&mut w);
+    w.writer.summarize().unwrap();
+    let physical = q(&w, "sessions where physical:true");
+    let own = |id: &str| {
+        physical["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap()["last_active"]
+            .clone()
+    };
+    let listing = q(&w, "sessions");
+    // The root's own activity is day 1, the reference's day 6; its fork's day 7.
+    assert_eq!(ids(&listing), ["codex:work-root", "codex:work-reference"]);
+    assert_eq!(listing["rows"][0]["last_active"], own("codex:work-fork"));
+    assert_ne!(own("codex:work-root"), own("codex:work-fork"));
+    // A physical listing keeps each session's own activity and order.
+    assert_eq!(
+        ids(&physical)[..2],
+        ["codex:work-fork", "codex:work-reference"]
+    );
+    // An explicit sort by last_active agrees with the default order.
+    assert_eq!(
+        ids(&q(&w, "sessions | sort by last_active desc")),
+        ["codex:work-root", "codex:work-reference"]
+    );
+    assert_eq!(
+        ids(&q(&w, "sessions | sort by last_active")),
+        ["codex:work-reference", "codex:work-root"]
+    );
+    // A cutoff after the reference's activity keeps the logical session
+    // whose fork continued, and one before the root's start keeps neither.
+    assert_eq!(
+        ids(&q(&w, "sessions where since:2026-10-07")),
+        ["codex:work-root"]
+    );
+    assert!(ids(&q(&w, "sessions where until:2026-10-01")).is_empty());
+}
+
+#[test]
+fn logical_activity_is_independent_of_summary_order() {
+    // Summarizing before and after the late fork write gives the same
+    // stored logical activity as summarizing once at the end.
+    let mut stepwise = logical_work();
+    stepwise.writer.summarize().unwrap();
+    fork_continues_later(&mut stepwise);
+    stepwise.writer.summarize().unwrap();
+    let mut once = logical_work();
+    fork_continues_later(&mut once);
+    once.writer.summarize().unwrap();
+    let rows = |w: &WriterArchive| q(w, "sessions")["rows"].clone();
+    assert_eq!(rows(&stepwise), rows(&once));
+}

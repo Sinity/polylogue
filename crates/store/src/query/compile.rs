@@ -519,6 +519,9 @@ pub(crate) struct Compiler<'a> {
     /// The last relation slot or step number given out, shared by every
     /// compiler of one query, so no two slots or steps share a name.
     slots: std::rc::Rc<std::cell::Cell<usize>>,
+    /// Session aliases whose rows are logical sessions: their time is the
+    /// activity of the whole logical session (docs/sessions.md).
+    logical_sessions: std::cell::RefCell<Vec<String>>,
 }
 
 impl<'a> Compiler<'a> {
@@ -528,6 +531,7 @@ impl<'a> Compiler<'a> {
             opts,
             params: Default::default(),
             ctes: vec![],
+            logical_sessions: Default::default(),
             notes: vec![],
             incomplete: vec![],
             snippet_terms: vec![],
