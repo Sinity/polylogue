@@ -27,12 +27,17 @@ pub struct NotificationSettings {
     /// Receives each notice the route function sends away, as JSON on
     /// standard input.
     pub away_command: Option<ActionCommand>,
+    /// Opens a reference the operator opened from a notification: the
+    /// reference is its last argument and the server's activation token is in
+    /// `XDG_ACTIVATION_TOKEN`.
+    pub open_command: Option<ActionCommand>,
     pub deadline_ms: u64,
 }
 impl Default for NotificationSettings {
     fn default() -> Self {
         Self {
             away_command: None,
+            open_command: None,
             deadline_ms: 5_000,
         }
     }
@@ -70,7 +75,13 @@ impl NoticeDeployment {
             valid_name(name)?;
             command.resolve(base)?;
         }
-        if let Some(command) = &mut config.notifications.away_command {
+        for command in [
+            &mut config.notifications.away_command,
+            &mut config.notifications.open_command,
+        ]
+        .into_iter()
+        .flatten()
+        {
             command.resolve(base)?;
         }
         if config.notifications.deadline_ms == 0 {
@@ -93,15 +104,13 @@ impl NoticeDeployment {
         }
     }
     pub fn notification_config(&self) -> NotificationConfig {
+        let route = |command: &ActionCommand| RouteCommand {
+            program: command.program.clone(),
+            arguments: command.arguments.clone(),
+        };
         NotificationConfig {
-            away_command: self
-                .notifications
-                .away_command
-                .as_ref()
-                .map(|command| RouteCommand {
-                    program: command.program.clone(),
-                    arguments: command.arguments.clone(),
-                }),
+            away_command: self.notifications.away_command.as_ref().map(route),
+            open_command: self.notifications.open_command.as_ref().map(route),
             deadline: Duration::from_millis(self.notifications.deadline_ms),
         }
     }
