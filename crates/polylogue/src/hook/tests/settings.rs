@@ -319,3 +319,35 @@ fn appended_events_keep_the_declared_order() {
         assert!(position(pair[0]) < position(pair[1]), "{text}");
     }
 }
+
+/// The probe runs the harness program found in the configured directories,
+/// the first that has it, and nothing when none does.
+#[test]
+fn the_version_probe_runs_the_program_in_the_configured_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let (empty, first, second) = (
+        dir.path().join("empty"),
+        dir.path().join("first"),
+        dir.path().join("second"),
+    );
+    for (directory, version) in [(&first, "2.1.316"), (&second, "1.0.0")] {
+        std::fs::create_dir_all(directory).unwrap();
+        let program = directory.join("claude");
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\necho '{version} (Claude Code)'\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::create_dir_all(&empty).unwrap();
+    let probe =
+        |programs: &[std::path::PathBuf]| crate::hook::probe_version(Harness::ClaudeCode, programs);
+    assert_eq!(probe(&[]), None);
+    assert_eq!(probe(std::slice::from_ref(&empty)), None);
+    assert_eq!(
+        probe(&[empty, second.clone(), first.clone()]),
+        HarnessVersion::parse("1.0.0")
+    );
+    assert_eq!(probe(&[first, second]), HarnessVersion::parse("2.1.316"));
+}

@@ -19,7 +19,7 @@ fn a_sandbox_replaces_every_inherited_variable() {
     assert!(output.status.success(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
     let values: BTreeMap<&str, &str> = text.lines().filter_map(|l| l.split_once('=')).collect();
-    let path = std::env::var("PATH").unwrap();
+    let path = format!("/run/sandbox/harnesses:{}", std::env::var("PATH").unwrap());
     let listen = sandbox.listen().to_string();
     assert_eq!(
         values,
@@ -61,4 +61,26 @@ fn a_sandbox_names_a_loopback_port_and_writes_one_deployment() {
         std::fs::read_to_string(sandbox.deployment()).unwrap(),
         "archive = \"/elsewhere\"\n"
     );
+}
+
+#[test]
+fn a_harness_program_in_the_sandbox_is_its_stand_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let sandbox = Sandbox::new(dir.path()).unwrap();
+    sandbox.create_directories().unwrap();
+    for program in HARNESS_PROGRAMS {
+        let mut command = Command::new("sh");
+        command.args(["-c", &format!("{program} --version")]);
+        let output = sandbox.apply(&mut command).output().unwrap();
+        assert_eq!(output.status.code(), Some(127), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            error.starts_with(&format!(
+                "{}/{program}: a stand-in",
+                sandbox.harnesses().display()
+            )),
+            "{error}"
+        );
+    }
 }

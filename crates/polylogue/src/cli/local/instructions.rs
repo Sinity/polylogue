@@ -120,7 +120,7 @@ pub(super) fn install(
         crate::hook::install(
             &settings,
             harness,
-            || crate::hook::probe_version(harness),
+            || crate::hook::probe_version(harness, &startup.config.programs),
             !arguments.remove,
         )?;
         if restore {

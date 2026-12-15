@@ -316,6 +316,10 @@ pub struct Config {
     /// Whether the daemon runs the background embedding fill. A fixture
     /// daemon takes its turns from the test instead.
     pub embeds_in_background: bool,
+    /// The directories a harness program is looked up in, in order: the
+    /// `PATH` the process was started with. A fixture names none, so no
+    /// installed harness is run.
+    pub programs: Vec<PathBuf>,
     standalone_day: Option<DaySetting>,
 }
 impl Config {
@@ -859,6 +863,11 @@ impl Startup {
                     .map(str::to_string),
             ),
             embeds_in_background: true,
+            programs: process
+                .environment
+                .get_os("PATH")
+                .map(|path| std::env::split_paths(path).collect())
+                .unwrap_or_default(),
             standalone_day: standalone
                 .then(|| client.day.clone().map_err(Error::Invalid))
                 .transpose()?,
@@ -937,6 +946,7 @@ impl Config {
             notification_bus_address: None,
             embedding_credentials: crate::embeddings::Credentials::new(None),
             embeds_in_background: false,
+            programs: Vec::new(),
             standalone_day: Some(
                 DaySetting::new(
                     jiff::tz::TimeZone::UTC,

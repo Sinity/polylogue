@@ -319,7 +319,7 @@ fn install_with_output(
     match crate::hook::install(
         &path,
         harness,
-        || crate::hook::probe_version(harness),
+        || crate::hook::probe_version(harness, &startup.config.programs),
         !arguments.remove,
     ) {
         Ok(()) => {
