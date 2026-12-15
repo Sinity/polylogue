@@ -564,6 +564,42 @@ fn an_inline_mcp_call_survives_a_daemon_upgrade() {
     assert!(list["result"]["tools"].is_array());
 }
 
+/// A completion is refused by an upgraded daemon as a JSON-RPC error, not
+/// a tool result; the server still relaunches once and the installed
+/// program answers the same request.
+#[test]
+fn a_first_completion_after_a_daemon_upgrade_relaunches() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = crate::Fixture::new(
+        &dir.path().join("archive"),
+        &dir.path().join("home"),
+        &dir.path().join("config"),
+    );
+    let _daemon = start_daemon(&env);
+    let downgrading = Downgrading::start(&env, dir.path(), 1);
+    let installed = std::fs::canonicalize(crate::BIN).unwrap();
+    let mut mcp = Mcp::spawn(managed_command(&env, &downgrading, Some(&installed)));
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    let reply = mcp.request(
+        "completion/complete",
+        json!({
+            "_meta":meta,
+            "ref":{"type":"ref/prompt","name":"query"},
+            "argument":{"name":"query","value":"sess"}
+        }),
+    );
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert!(
+        reply["result"]["completion"]["values"].is_array(),
+        "{reply}"
+    );
+    assert!(relaunched(mcp.pid()));
+    assert_eq!(downgrading.downgraded(), 1);
+}
+
 #[test]
 fn mcp_request_ids_belong_to_the_client() {
     let dir = tempfile::tempdir().unwrap();
