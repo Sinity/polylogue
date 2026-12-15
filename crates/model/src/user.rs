@@ -829,6 +829,9 @@ impl<S: Clone + Eq> ChatState<S> {
         let expires = at.saturating_add(CHAT_CLAIM_MS);
         match kind {
             "approved" => self.status = ChatStatus::Queued,
+            // The operator releases an action a provider refused before
+            // submission. Approval stays in its history.
+            "resumed" if self.status == ChatStatus::Blocked => self.status = ChatStatus::Queued,
             "declined" => self.status = ChatStatus::Cancelled,
             "claimed"
                 if self.sending_by.is_none()

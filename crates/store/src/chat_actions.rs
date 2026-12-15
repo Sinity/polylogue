@@ -642,10 +642,27 @@ pub(crate) fn decide(
 ) -> Result<()> {
     let at = request.at.unix_ms();
     let action = read(tx, id)?.ok_or_else(|| refused("unknown_chat_action"))?;
-    if action.execution != RunsHere::Live || action.status(at).0 != ChatStatus::AwaitingApproval {
+    if action.execution != RunsHere::Live {
         return Err(refused("not_awaiting_approval"));
     }
-    record_decision(tx, id, approve, by, detail, seq, request)
+    match action.status(at).0 {
+        ChatStatus::AwaitingApproval => record_decision(tx, id, approve, by, detail, seq, request),
+        // Blocked is only reachable before submission began, so releasing
+        // it can never repeat a possible send.
+        ChatStatus::Blocked if approve => {
+            if request.authorship.author != polylogue_model::Author::Operator || by != "operator" {
+                return Err(refused("operator_required"));
+            }
+            insert_event(
+                tx,
+                id,
+                &event(&request.id, at, "resumed", "queued", detail, Some(by), None),
+                seq,
+            )
+        }
+        ChatStatus::Blocked => record_decision(tx, id, false, by, detail, seq, request),
+        _ => Err(refused("not_awaiting_approval")),
+    }
 }
 
 pub(crate) fn record_decision(

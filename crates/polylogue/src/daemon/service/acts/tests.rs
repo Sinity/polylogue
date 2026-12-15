@@ -159,6 +159,39 @@ fn a_claimed_message_survives_a_restart_unresolved_and_is_not_offered_again() {
     assert_eq!(row.outcome, Some(DeliveryOutcome::Delivered));
 }
 
+/// The hook's claim reply is lost and it asks again with the same request
+/// ID: the repeat is refused without the text, the taken message stays
+/// `unknown`, and only a message prepared later reaches a fresh claim.
+#[test]
+fn a_lost_claim_reply_is_never_answered_with_the_text_again() {
+    let d = test_daemon::start_with_clock("mailbox", at("2026-03-01T10:05:00Z"));
+    prepared(&d, "message-a", "first");
+    crate::mailbox::raise(d.daemon.acts.mail(), &s1()).unwrap();
+    let claim = |request: &str| {
+        crate::test_daemon::Call::new("internal mail-claim", serde_json::json!({"session": s1()}))
+            .id(request)
+            .authorship(invocation(&d).authorship)
+            .channel(command_surface::Via::Hook)
+            .answer(&d.daemon)
+    };
+    let first = crate::test_answers::json(claim("hook-claim"));
+    assert_eq!(first["deliveries"][0]["id"], "message-a");
+    let repeat = claim("hook-claim");
+    assert!(
+        !serde_json::to_string(&repeat).unwrap().contains("first"),
+        "a repeated claim reveals no message text"
+    );
+    assert_eq!(outcome(&d, "message-a"), "unknown");
+    assert!(
+        claim_ids(&d).is_empty(),
+        "the taken message is not offered again"
+    );
+    prepared(&d, "message-b", "second");
+    crate::mailbox::raise(d.daemon.acts.mail(), &s1()).unwrap();
+    assert_eq!(claim_ids(&d), ["message-b"]);
+    assert_eq!(outcome(&d, "message-a"), "unknown");
+}
+
 /// A message is refused, and the refusal recorded, when no channel reaches
 /// the session: a live message to a session that ended, or a session whose
 /// harness shows no hook.
