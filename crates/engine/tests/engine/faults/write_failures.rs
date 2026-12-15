@@ -310,17 +310,29 @@ fn restart_after_kill_at_other_points() {
 fn check_restarts(include: fn(&str) -> bool, required: &[&str]) {
     let clean = ClaudeHome::new();
     let export = kill_scenario(&clean);
+    // The uninterrupted run records which points the scenario reaches. A
+    // child stopped at any other point would only repeat that run.
+    let included: Vec<&str> = fault::DECLARED_POINTS
+        .iter()
+        .copied()
+        .filter(|point| include(point))
+        .collect();
+    for &point in &included {
+        fault::arm(point, "", Action::Record, 0, 1);
+    }
     {
         let (mut engine, _lock) = clean.engine(512);
         run_kill_scenario(&mut engine, &export);
     }
+    let reachable: Vec<&str> = included
+        .into_iter()
+        .filter(|point| !fault::recorded(point).is_empty())
+        .collect();
+    fault::clear();
     let expected = kill_scenario_view(&clean);
     assert!(expected.iter().all(|records| !records.is_empty()));
     let mut reached = Vec::new();
-    for &point in fault::DECLARED_POINTS {
-        if !include(point) {
-            continue;
-        }
+    for point in reachable {
         let w = ClaudeHome::in_directory(
             tempfile::tempdir_in(polylogue_sandbox::disk_scratch()).unwrap(),
         );
