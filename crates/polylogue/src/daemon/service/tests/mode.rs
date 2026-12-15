@@ -121,7 +121,11 @@ fn a_sinex_toml_that_cannot_be_read_refuses_the_start() {
 fn a_sinex_toml_asking_for_primary_mode_refuses_the_start() {
     let w = ClaudeHome::new();
     let startup = loaded(&w, "mode = 'primary'\n");
-    refused(&w, &startup, "primary mode");
+    refused(
+        &w,
+        &startup,
+        "mode = \"primary\", which this version cannot run",
+    );
     let w = seeded();
     let startup = loaded(&w, "mode = 'other'\n");
     refused(&w, &startup, "unknown archive mode");
