@@ -39,7 +39,7 @@ fn a_late_reader_page_keeps_the_deadline_hint_and_next_command() {
             "{body}"
         );
         assert!(
-            body.contains("<p>rerun with `--deadline none`, or narrow to one session</p>"),
+            body.contains("<p>rerun without a deadline (`deadline: null`; `--deadline none` on the command line), or narrow to one session</p>"),
             "{body}"
         );
         let link = body.split_once("\">complete without a deadline</a>").unwrap().0

@@ -627,3 +627,26 @@ fn a_deadline_written_as_a_duration_is_refused_with_its_milliseconds() {
         Some("40000")
     );
 }
+
+#[test]
+fn every_verb_example_parses() {
+    for verb in crate::daemon::verbs::declarations().verbs() {
+        for line in crate::daemon::verbs::examples(verb.verb()) {
+            let (words, bytes) = shell_arguments(line);
+            let mut parsed =
+                parse(&words, true).unwrap_or_else(|error| panic!("{line}: {}", error.message));
+            if parsed.first == FirstWord::Command {
+                continue;
+            }
+            super::super::run_line::read_stdin(&mut parsed, &mut std::io::Cursor::new(bytes))
+                .unwrap();
+            super::super::run_line::request(&parsed)
+                .unwrap_or_else(|error| panic!("{line}: {}", error.message));
+            assert!(
+                parsed.steps.iter().any(|step| step.verb == verb.verb()),
+                "{line} does not run {}",
+                verb.verb()
+            );
+        }
+    }
+}

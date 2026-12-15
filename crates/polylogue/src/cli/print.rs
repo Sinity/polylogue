@@ -27,7 +27,25 @@ pub fn json<T: Serialize>(answer: &T, _style: TextStyle) -> String {
 /// A query's rows as a table, or a measurement in its
 /// own text view.
 pub fn query(answer: &protocol::query::Answer, style: TextStyle) -> String {
+    query_for(answer, style, command_surface::Via::Cli)
+}
+
+/// A query's answer for `via`: off the command line rows start with their
+/// references, not the terminal's `@N` row numbers.
+fn query_for(
+    answer: &protocol::query::Answer,
+    style: TextStyle,
+    via: command_surface::Via,
+) -> String {
     use protocol::query::Answer;
+    if via != command_surface::Via::Cli
+        && let Answer::Rows(found) = answer
+    {
+        let data = serde_json::to_value(found).expect("query rows serialize");
+        let mut out = Vec::new();
+        let _ = polylogue_render::results::referenced(&data, &mut out);
+        return String::from_utf8_lossy(&out).into_owned();
+    }
     match answer {
         Answer::PagedMeasure(measure) => measurement(
             &measure.measure,
@@ -79,7 +97,27 @@ fn measurement(what: &str, data: &Value, zone: &str) -> String {
     }
 }
 
-/// Use model-facing Markdown only for the MCP channel.
+/// Ready calls in the shared footer form of `via` (`next: LABEL: CALL`).
+fn next_lines(via: command_surface::Via, next: Vec<command_surface::Next>) -> String {
+    if next.is_empty() {
+        return String::new();
+    }
+    let shown = command_surface::Answer::<Value> {
+        outcome: command_surface::Outcome::Empty(Value::Null),
+        envelope: command_surface::Envelope {
+            next,
+            ..Default::default()
+        },
+    };
+    crate::commands::declarations()
+        .render_footer(via, &shown)
+        .trim_start_matches('\n')
+        .to_owned()
+}
+
+/// Use model-facing Markdown only for the MCP channel. Over MCP the page
+/// ends with the call that reads the next page; the command line prints
+/// its `continue:` line apart from the page.
 fn read(page: &polylogue_model::read::ReadPage, via: command_surface::Via) -> String {
     let mut bytes = Vec::new();
     polylogue_render::encode_document(
@@ -94,7 +132,22 @@ fn read(page: &polylogue_model::read::ReadPage, via: command_surface::Via) -> St
         &mut bytes,
     )
     .expect("typed read document writes to a byte vector");
-    String::from_utf8(bytes).expect("read encoder writes UTF-8")
+    let mut text = String::from_utf8(bytes).expect("read encoder writes UTF-8");
+    if via == command_surface::Via::Mcp
+        && let Some(next) = &page.document.footer.next
+    {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&next_lines(
+            via,
+            vec![command_surface::Next {
+                label: protocol::query::paging::NEXT.into(),
+                request: next.request.clone(),
+            }],
+        ));
+    }
+    text
 }
 
 /// A line: its listing, or each step's reply in order with the failed and
@@ -110,7 +163,7 @@ pub(crate) fn line_for(
 ) -> String {
     use protocol::line::{LineAnswer, StepOutcome};
     let steps = match answer {
-        LineAnswer::Listing(found) => return query(found, style),
+        LineAnswer::Listing(found) => return query_for(found, style, via),
         LineAnswer::Explained(explanation) => return json(explanation, style),
         LineAnswer::Steps(steps) => &steps.steps,
     };
@@ -171,12 +224,23 @@ pub(crate) fn step_reply(
         StepAnswer::Read(page) => read(page, via),
         StepAnswer::Streamed(_) | StepAnswer::Followed(_) => String::new(),
         StepAnswer::Brief(prepared) => brief(prepared, style),
-        StepAnswer::Resume(found) => resume(found, style),
+        StepAnswer::Resume(found) => resume_for(found, via),
         StepAnswer::Saved(report) => saved(report, style),
         StepAnswer::Sent(report) => sent(report, style),
         StepAnswer::Acted(acted) => acted.iter().map(|one| act(one, style)).collect(),
         StepAnswer::WroteEach(report) => wrote_each(report, verb),
-        other => json(other, style),
+        StepAnswer::Wrote(outcome) => wrote(outcome, verb),
+        StepAnswer::Attachment(page) => json(page, style),
+    }
+}
+
+/// One annotation write: what it wrote, or that it repeated an earlier one.
+fn wrote(outcome: &polylogue_model::user::UserOutcome, verb: &str) -> String {
+    let id = polylogue_render::terminal::escape(&outcome.id);
+    if outcome.repeat {
+        format!("{verb}: repeat of {id}; no new writes\n")
+    } else {
+        format!("{verb}: wrote {id}\n")
     }
 }
 
@@ -460,13 +524,17 @@ pub fn decided(decided: &protocol::acts::PermissionDecision, _style: TextStyle) 
 
 /// `continue`: the sessions worth resuming here, or one session's plan.
 pub fn resume(answer: &protocol::resume::Answer, _style: TextStyle) -> String {
+    resume_for(answer, command_surface::Via::Cli)
+}
+
+fn resume_for(answer: &protocol::resume::Answer, via: command_surface::Via) -> String {
     polylogue_render::terminal::escape(&match answer {
-        protocol::resume::Answer::Sessions(sessions) => resumable(sessions),
+        protocol::resume::Answer::Sessions(sessions) => resumable(sessions, via),
         protocol::resume::Answer::Plan(found) => plan(found),
     })
 }
 
-fn resumable(page: &crate::resume::CandidatePage) -> String {
+fn resumable(page: &crate::resume::CandidatePage, via: command_surface::Via) -> String {
     let mut out = String::new();
     for entry in &page.sessions {
         let _ = writeln!(
@@ -483,7 +551,17 @@ fn resumable(page: &crate::resume::CandidatePage) -> String {
         );
     }
     if let Some(next) = &page.next {
-        let _ = writeln!(out, "next: {}", crate::protocol::person_line(&next.request));
+        if via == command_surface::Via::Cli {
+            let _ = writeln!(out, "next: {}", crate::protocol::person_line(&next.request));
+        } else {
+            out.push_str(&next_lines(
+                via,
+                vec![command_surface::Next {
+                    label: protocol::query::paging::NEXT.into(),
+                    request: next.request.clone(),
+                }],
+            ));
+        }
     }
     out
 }

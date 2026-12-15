@@ -987,9 +987,14 @@ pub(crate) fn output(
                                 Ok(())
                             }
                             other => {
-                                eprintln!(
+                                eprint!(
                                     "{}",
-                                    super::print::json(other, super::style(client.output))
+                                    super::print::step_reply(
+                                        other,
+                                        &report.verb,
+                                        super::style(client.output),
+                                        command_surface::Via::Cli,
+                                    )
                                 );
                                 Ok(())
                             }

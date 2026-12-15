@@ -20,6 +20,10 @@ pub(crate) struct Note;
 impl Verb for Note {
     type Step = NoteStep;
     const NAME: &'static str = "note";
+    const EXAMPLES: &'static [&'static str] = &[
+        "polylogue self note 'Catalog stays SQLite' --as decision",
+        "polylogue session:codex:019d0f2a note 'flaky because the clock is real' --as finding --evidence tool:codex:019d0f2a#call_7",
+    ];
     const ROWS: RowRule = RowRule::Things;
     const ACCESS: ToolAccess = ToolAccess::Write;
     fn run(step: NoteStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
@@ -189,6 +193,8 @@ pub(crate) struct Tag;
 impl Verb for Tag {
     type Step = TagStep;
     const NAME: &'static str = "tag";
+    const EXAMPLES: &'static [&'static str] =
+        &["polylogue 'sessions where repo:morrow since:7d' tag reviewed --all"];
     const ROWS: RowRule = RowRule::Things;
     const ACCESS: ToolAccess = ToolAccess::Write;
     fn run(step: TagStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
@@ -287,7 +293,7 @@ fn query_annotation_reply(
     targets: usize,
     tag: bool,
 ) -> Result<StepDone, Failure> {
-    let done = committed_step(answer, call.request_id, |result| {
+    let done = committed_step(answer, call, |result| {
         use polylogue_model::user::AssertQueryOutcome;
         if tag && result.written.is_empty() && result.already.len() == targets {
             let mut reply = AssertQueryOutcome::all_tagged(result.already);
@@ -318,6 +324,8 @@ pub(crate) struct Edit;
 impl Verb for Edit {
     type Step = EditStep;
     const NAME: &'static str = "edit";
+    const EXAMPLES: &'static [&'static str] =
+        &["polylogue annotation:ID edit 'the corrected text'"];
     const ROWS: RowRule = RowRule::Things;
     const ACCESS: ToolAccess = ToolAccess::Write;
     fn run(step: EditStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
@@ -468,11 +476,9 @@ pub(super) fn write_once<W: Into<StepWrite>>(
         Ok(Some(receipt.committed))
     };
     let reply = |receipt| {
-        committed_step(
-            command_surface::Answer::ok(receipt),
-            call.request_id,
-            |result| StepAnswer::Wrote(result.outcome),
-        )
+        committed_step(command_surface::Answer::ok(receipt), call, |result| {
+            StepAnswer::Wrote(result.outcome)
+        })
     };
     if let Some(receipt) = committed(&reader)? {
         return reply(receipt);
@@ -569,7 +575,7 @@ fn wrote(
 ) -> Result<StepDone, Failure> {
     committed_step(
         crate::daemon::service::submit_step_result(call, write, scope),
-        call.request_id,
+        call,
         |result| StepAnswer::Wrote(result.outcome),
     )
 }
@@ -578,6 +584,8 @@ pub(crate) struct Withdraw;
 impl Verb for Withdraw {
     type Step = WithdrawStep;
     const NAME: &'static str = "withdraw";
+    const EXAMPLES: &'static [&'static str] =
+        &["polylogue annotation:ID withdraw --reason superseded"];
     const ROWS: RowRule = RowRule::Things;
     const ACCESS: ToolAccess = ToolAccess::Write;
     fn run(
@@ -648,6 +656,7 @@ pub(crate) struct Judge;
 impl Verb for Judge {
     type Step = JudgeStep;
     const NAME: &'static str = "judge";
+    const EXAMPLES: &'static [&'static str] = &["polylogue annotation:ID judge accept"];
     const ROWS: RowRule = RowRule::Things;
     const ACCESS: ToolAccess = ToolAccess::Write;
     fn run(step: JudgeStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {

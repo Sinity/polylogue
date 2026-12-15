@@ -20,11 +20,14 @@ pub struct Arguments {
     pub vectors: bool,
     /// Check the stored bytes against their hashes (CLI only)
     #[serde(default)]
+    #[schemars(extend("unlisted" = true))]
     pub verify: bool,
     /// With --verify, check only the index and its full-text files
     #[serde(default)]
+    #[schemars(extend("unlisted" = true))]
     pub index: bool,
     /// Write the checked revisions to this manifest
+    #[schemars(extend("unlisted" = true))]
     pub manifest: Option<PathBuf>,
     /// Every log record the daemon keeps (200), not only the last 20
     #[serde(default)]
@@ -34,6 +37,7 @@ pub struct Arguments {
     pub details: bool,
     /// Redraw the view every 2 seconds until interrupted (CLI on a color terminal only)
     #[serde(default)]
+    #[schemars(extend("unlisted" = true))]
     pub watch: bool,
     /// Answer once the daemon has caught up, or when this much time has passed (30s, 10m)
     pub wait: Option<String>,

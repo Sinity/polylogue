@@ -234,8 +234,8 @@ fn help_capabilities_lists_unlisted_arguments() {
     assert!(rows["arguments"]["properties"]["steps"].is_object());
     assert!(rows["answer"].is_object());
     assert_eq!(
-        entry("command", "help")["unlisted"],
-        json!(["unit", "page_size"])
+        entry("command", "status")["unlisted"],
+        json!(["verify", "index", "manifest", "watch"])
     );
     assert_eq!(entry("command", "status")["tool"], "polylogue_read");
     assert_eq!(entry("verb", "read")["unlisted"], json!(["delivery"]));

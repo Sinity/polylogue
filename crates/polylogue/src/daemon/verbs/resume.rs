@@ -23,6 +23,8 @@ pub(crate) struct Resume;
 impl Verb for Resume {
     type Step = ResumeStep;
     const NAME: &'static str = "resume";
+    const EXAMPLES: &'static [&'static str] =
+        &["polylogue resume", "polylogue self resume --in codex"];
     const ROWS: RowRule = RowRule::One;
     const ACCESS: ToolAccess = ToolAccess::Act;
     fn run(step: ResumeStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {

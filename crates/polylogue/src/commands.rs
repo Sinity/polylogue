@@ -77,11 +77,12 @@ impl Tool {
         }
     }
 
-    /// A call may delete or overwrite what is there. The act tool's acts
-    /// add (a message, a started session) even where they cannot be taken
-    /// back.
+    /// A call may have effects that cannot be taken back. Annotation writes
+    /// add revisions and every one has its undo; the act tool's acts (a sent
+    /// message, an interrupted turn, an answered permission, a paid embedding)
+    /// cannot be undone.
     pub fn destructive(self) -> bool {
-        !matches!(self, Tool::Act)
+        matches!(self, Tool::Act)
     }
 
     /// Writes with the same request ID are applied once.

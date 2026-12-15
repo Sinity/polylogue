@@ -3453,7 +3453,7 @@ pub(crate) fn briefing(
             reader: &reader,
             pending_deliveries: &[],
             coverage: None,
-            delivery_id: c.request_id,
+            delivery_id: Some(c.request_id),
             context: &operation,
             ranking_identity: None,
             near: None,

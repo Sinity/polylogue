@@ -222,7 +222,7 @@ fn deadline_failure(
     lifted.deadline = command_surface::Deadline::None;
     command_surface::Answer::error(
         crate::protocol::store_failure(&polylogue_store::StoreError::ReadDeadlineExceeded)
-            .with_hint("rerun with `--deadline none`, or narrow to one session"),
+            .with_hint("rerun without a deadline (`deadline: null`; `--deadline none` on the command line), or narrow to one session"),
     )
     .with_note("stopped during reading")
     .with_next("complete without a deadline", lifted)
@@ -235,7 +235,7 @@ fn deadline_failure_prints_the_hint_the_line_to_type_and_notes() {
         failure(&answer, false),
         concat!(
             "polylogue: deadline_exceeded: the read deadline was exceeded\n",
-            "polylogue: hint: rerun with `--deadline none`, or narrow to one session\n",
+            "polylogue: hint: rerun without a deadline (`deadline: null`; `--deadline none` on the command line), or narrow to one session\n",
             "polylogue: note: stopped during reading\n",
             "polylogue: next: complete without a deadline: polylogue --request-id 01971abc-dabc-7000-8000-000000000001 --deadline none -- session:claude-code:ID read\n"
         )

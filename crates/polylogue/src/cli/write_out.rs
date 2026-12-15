@@ -815,7 +815,7 @@ fn write_read_stream(
                 let mut lifted = delivery.request.clone();
                 lifted.deadline = command_surface::Deadline::None;
                 command_surface::Answer::error(
-                    failure.with_hint("rerun with `--deadline none`, or narrow to one session"),
+                    failure.with_hint("rerun without a deadline (`deadline: null`; `--deadline none` on the command line), or narrow to one session"),
                 )
                 .with_next("complete without a deadline", lifted)
             };

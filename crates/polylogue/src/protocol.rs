@@ -56,11 +56,9 @@ pub mod help {
         /// Print the full reference
         #[serde(default)]
         pub all: bool,
-        /// List fields for this unit
-        #[schemars(extend("unlisted" = true))]
+        /// With `fields`: list the fields of this unit only
         pub unit: Option<String>,
         /// Declarations per page (default 20)
-        #[schemars(extend("unlisted" = true))]
         pub page_size: Option<u64>,
     }
 }

@@ -564,6 +564,13 @@ fn repeated(rows: &Rows, call: &Call<'_>) -> Result<command_surface::RunnableReq
 
 /// Refusals that offer a finite read of the requested rows.
 fn refused_surface(rows: &Rows, call: &Call<'_>) -> Result<Option<Failure>, Failure> {
+    // The call's cursor pages a listing; a step continues from the cursor
+    // in its own fields, so one beside steps would be dropped unread.
+    if call.cursor.is_some() && !rows.steps.is_empty() {
+        return Ok(Some(Failure::bad_request(
+            "cursor pages a listing; a step continues from its own cursor: put it in the step (steps[N].cursor), as the step's next call does",
+        )));
+    }
     if let Some(id) = rows
         .selection
         .as_deref()
@@ -766,8 +773,14 @@ fn prepare<'a>(
         ));
     }
     let intended = if !rows.dry_run && rows.access() > ToolAccess::Read {
+        // The reply's format is how the caller reads the answer, not what
+        // the line does: a retry asking for JSON is the same line.
+        let request = command_surface::RunnableRequest {
+            format: Default::default(),
+            ..repeated(rows, call)?
+        };
         Some(UserWrite::ResolveLine {
-            request: serde_json::to_value(repeated(rows, call)?).map_err(Failure::internal)?,
+            request: serde_json::to_value(request).map_err(Failure::internal)?,
             resolved: None,
             retained: None,
         })
@@ -818,7 +831,7 @@ fn prepare<'a>(
         return Err(crate::protocol::failure(
             Code::NeedsAll,
             format!(
-                "{} {} of {query:?} match; a write or act on all of them needs --all",
+                "{} {} of {query:?} match; a write or act on all of them needs all (`all: true`, `--all` on the command line)",
                 resolved.len(),
                 plural_kind(resolved)
             ),
@@ -1376,11 +1389,13 @@ fn rows_page<'daemon>(
                             reaches_start = page.offset <= page.rows.len() as u64;
                             links.push(link(paging::PREVIOUS, ready(Some(previous), false)?));
                         }
-                        if !reaches_start {
+                        if !reaches_start && call.caller.channel() != Channel::Mcp {
                             links.push(link(paging::FIRST, ready(None, false)?));
                         }
                     }
-                    if !wait_again {
+                    // A model asks for `why` itself; the toggle is the
+                    // terminal's and the web reader's.
+                    if !wait_again && call.caller.channel() != Channel::Mcp {
                         let label = match (rows.why, continued) {
                             (true, _) => paging::UNEXPLAIN,
                             (false, false) => paging::EXPLAIN,

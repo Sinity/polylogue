@@ -590,7 +590,9 @@ fn named_context_budget_and_identity_survive_the_socket() {
         panic!("expected a brief")
     };
     assert!(prepared.prepared.text.len() <= 800);
-    assert!(prepared.prepared.text.contains("context-budget-example"));
+    // A brief the caller asks for records no delivery, so it names none.
+    assert!(prepared.delivery.is_none());
+    assert!(!prepared.prepared.text.contains("context-budget-example"));
     let mut unsupported = envelope;
     unsupported.operation = "status".into();
     unsupported.arguments = json!({});
