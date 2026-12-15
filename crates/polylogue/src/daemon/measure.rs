@@ -365,6 +365,7 @@ fn time_page(
     Ok(json!({
         "sessions": measure::time::times(reader, input.selection)?,
         "pending": measure::time::pending(reader, input.selection)?,
+        "together": measure::time::together(reader, input.selection)?,
     }))
 }
 
