@@ -753,6 +753,15 @@ pub static COMMANDS: &[Command] = &[
         ..CLI
     },
     Command {
+        name: "internal import check",
+        reason: "The extension confirms it still holds an import job before each provider request",
+        help: "Check a held import job's claim without writing",
+        run: CommandRunner::Daemon(daemon::<browser::ImportJobCheck>()),
+        cli: Cli::Hidden,
+        tool: None,
+        ..CLI
+    },
+    Command {
         name: "internal import report",
         reason: "The extension reports an import job's progress",
         help: "Report a held import job's progress or outcome",

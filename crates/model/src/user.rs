@@ -1048,6 +1048,15 @@ impl ImportJob {
         import_job_status(&self.events, now)
     }
 
+    /// When the latest claim or renewal lapses.
+    pub fn claim_expires(&self) -> Option<i64> {
+        self.events
+            .iter()
+            .rev()
+            .find(|event| matches!(event.kind.as_str(), "claimed" | "verified" | "progress"))
+            .map(|event| event.at.saturating_add(IMPORT_JOB_CLAIM_MS))
+    }
+
     /// The totals in the latest event.
     pub fn progress(&self) -> ImportJobCounts {
         self.events

@@ -535,6 +535,24 @@ browser!(
 );
 
 browser!(
+    /// A read-only check before each provider request, so cancellation or a
+    /// successor's claim stops the import without appending an event.
+    ImportJobCheck,
+    protocol::ImportJobCheck,
+    protocol::ImportJobHeld,
+    print::json,
+    Policy::READ,
+    |a, call| {
+        let reader = call.reader()?;
+        let at = call.invocation.at.unix_ms();
+        match reader.import_claim_held(&a.id, &a.by, &a.generation, at) {
+            Ok(expires) => Answer::ok(protocol::ImportJobHeld { expires_in_ms: expires - at }),
+            Err(e) => refused(&e).answer(),
+        }
+    }
+);
+
+browser!(
     ImportJobReport,
     protocol::ImportJobReport,
     protocol::ImportJobAnswer,

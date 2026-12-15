@@ -11,6 +11,8 @@ const PAUSE_MS = 2000;
 const CHECK_EVERY = 10;
 const LIST_PASSES = 3;
 const BATCH_SIZE = 28;
+// Renew a claim (180 s) once less than this remains of it.
+const RENEW_BELOW_MS = 60_000;
 
 class ClaimLost extends Error {}
 class ImportPaused extends Error {}
@@ -59,23 +61,40 @@ export class ImportJob {
     const { listed, captured, unchanged, failed } = job;
     const accepted = { listed, captured, unchanged, failed };
     let verified = false;
+    let reported = null;
     const save = (listingChanged = false) => this.checkpoints.save(job.provider, state, listingChanged);
+    const reportBody = (kind, detail) => {
+      const reportingListing = verified || kind === "verified";
+      return {
+        generation, kind, detail,
+        scope: reportingListing ? state.scope : null,
+        counts: reportingListing ? { ...state.counts } : accepted,
+      };
+    };
     const report = async (kind, detail = null) => {
       try {
-        const reportingListing = verified || kind === "verified";
-        const answer = await this.host.call("internal import report", {
-          id: job.id, by, report: {
-            generation, kind, detail,
-            scope: reportingListing ? state.scope : null,
-            counts: reportingListing ? { ...state.counts } : accepted,
-          },
-        });
+        const body = reportBody(kind, detail);
+        const answer = await this.host.call("internal import report", { id: job.id, by, report: body });
         if (answer.job?.id !== job.id) throw new Error("the import report has no accepted job");
+        reported = JSON.stringify([body.scope, body.counts]);
       } catch (error) {
         throw new ClaimLost(error.message);
       }
     };
-    const before = () => report("progress");
+    // Before each provider request: a read-only claim check, so cancellation
+    // or a successor's claim stops the import without appending an event.
+    // Progress is reported only when it changed or the claim needs renewal.
+    const before = async () => {
+      const { scope, counts } = reportBody("progress", null);
+      if (JSON.stringify([scope, counts]) !== reported) return report("progress");
+      let held;
+      try {
+        held = await this.host.call("internal import check", { id: job.id, by, generation });
+      } catch (error) {
+        throw new ClaimLost(error.message);
+      }
+      if (!(held.expires_in_ms >= RENEW_BELOW_MS)) await report("progress");
+    };
     const signIn = `Sign in to ${job.provider} in this browser, then run \`polylogue import ${job.provider}\` to resume.`;
     const wrongScope = "Select the account or workspace this import began in and start the import again.";
     const { tab, opened } = await workTab(this.chrome, job.provider);
