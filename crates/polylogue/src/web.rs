@@ -480,7 +480,7 @@ async fn guarded(web: Arc<Web>, req: HttpRequest, next: Next) -> HttpResponse {
         |listen| listen.ip(),
     );
     let listen = std::net::SocketAddr::new(bind, web.port);
-    if !access::host_allowed(host, listen) {
+    if !access::host_allowed(host, listen, web.daemon.config.http.tls.is_some()) {
         return http_refusal(
             &web,
             StatusCode::MISDIRECTED_REQUEST,
@@ -532,7 +532,7 @@ async fn guarded(web: Arc<Web>, req: HttpRequest, next: Next) -> HttpResponse {
         let ok = origin
             .and_then(|o| o.strip_prefix(scheme))
             .is_some_and(|o| {
-                access::host_allowed(Some(o), listen)
+                access::host_allowed(Some(o), listen, web.daemon.config.http.tls.is_some())
                     && (listen.ip().is_loopback() || Some(o) == host)
             });
         let bearer_only = origin.is_none() && bearer_token(headers).is_some();
