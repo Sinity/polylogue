@@ -1361,10 +1361,10 @@ pub fn run(
                 daemon::signal(pid, libc::SIGKILL);
             }
             unit.wait_exited(Duration::from_secs(60));
-            memory_ended = memory_ended.add(memory_now);
+            memory_ended = memory_ended + memory_now;
             memory_now = MemoryEvents::default();
-            unit_pressure = unit_pressure.add(unit.pressure().unwrap_or_default());
-            accounting = accounting.add(unit.finish(None, Duration::from_secs(5)));
+            unit_pressure = unit_pressure + unit.pressure().unwrap_or_default();
+            accounting = accounting + unit.finish(None, Duration::from_secs(5));
             let launched = started.elapsed().as_secs_f64();
             unit = run.launch(daemon_args)?;
             let (after, ready) = run.wait_ready(&unit, started, Duration::from_secs(600))?;
@@ -1408,10 +1408,10 @@ pub fn run(
     let timings = reader.map(thread::JoinHandle::join).transpose();
     let last_launch = unit.log_start;
     let log_mark = daemon::log_length(&run.log);
-    unit_pressure = unit_pressure.add(unit.pressure().unwrap_or_default());
+    unit_pressure = unit_pressure + unit.pressure().unwrap_or_default();
     memory_now = unit.memory_events().unwrap_or(memory_now);
-    accounting = accounting.add(unit.finish(pid, Duration::from_secs(600)));
-    let memory_events = memory_ended.add(memory_now);
+    accounting = accounting + unit.finish(pid, Duration::from_secs(600));
+    let memory_events = memory_ended + memory_now;
     // What else ran over the run, from the host's totals less the unit's.
     let (host_after, host_pressure_after) = (daemon::Host::now(), daemon::Pressure::host());
     let accounted_seconds = started.elapsed().as_secs_f64();

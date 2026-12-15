@@ -456,23 +456,6 @@ pub struct Accounting {
 }
 
 impl Accounting {
-    /// Several units' accounting as one: costs add, peaks take the largest.
-    pub fn add(self, other: Accounting) -> Accounting {
-        let sum = |a: Option<u64>, b: Option<u64>| match (a, b) {
-            (Some(a), Some(b)) => Some(a + b),
-            (a, b) => a.or(b),
-        };
-        Accounting {
-            cpu_seconds: match (self.cpu_seconds, other.cpu_seconds) {
-                (Some(a), Some(b)) => Some(a + b),
-                (a, b) => a.or(b),
-            },
-            memory_peak: self.memory_peak.max(other.memory_peak),
-            read_bytes: sum(self.read_bytes, other.read_bytes),
-            written_bytes: sum(self.written_bytes, other.written_bytes),
-        }
-    }
-
     /// What was spent between `earlier` and this reading of one unit.
     pub fn since(self, earlier: Accounting) -> Accounting {
         let less = |a: Option<u64>, b: Option<u64>| Some(a?.saturating_sub(b.unwrap_or(0)));
@@ -750,14 +733,6 @@ impl MemoryEvents {
             oom_kill: count("oom_kill"),
         }
     }
-
-    pub fn add(self, other: MemoryEvents) -> MemoryEvents {
-        MemoryEvents {
-            high: self.high + other.high,
-            max: self.max + other.max,
-            oom_kill: self.oom_kill + other.oom_kill,
-        }
-    }
 }
 
 /// Pressure stall totals in microseconds: the time some task (or every
@@ -818,16 +793,6 @@ impl Pressure {
 
     pub fn host() -> Pressure {
         Pressure::read(Path::new("/proc/pressure"))
-    }
-
-    pub fn add(self, other: Pressure) -> Pressure {
-        Pressure {
-            cpu_some: self.cpu_some + other.cpu_some,
-            io_some: self.io_some + other.io_some,
-            io_full: self.io_full + other.io_full,
-            memory_some: self.memory_some + other.memory_some,
-            memory_full: self.memory_full + other.memory_full,
-        }
     }
 
     /// Each stall as a share of `seconds` of wall time, from `earlier`.
@@ -1167,4 +1132,51 @@ pub fn log_after(log: &Path, from: u64) -> String {
         return String::new();
     }
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+impl std::ops::Add for Accounting {
+    type Output = Accounting;
+
+    /// Several units' accounting as one: costs add, peaks take the largest.
+    fn add(self, other: Accounting) -> Accounting {
+        let sum = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(a), Some(b)) => Some(a + b),
+            (a, b) => a.or(b),
+        };
+        Accounting {
+            cpu_seconds: match (self.cpu_seconds, other.cpu_seconds) {
+                (Some(a), Some(b)) => Some(a + b),
+                (a, b) => a.or(b),
+            },
+            memory_peak: self.memory_peak.max(other.memory_peak),
+            read_bytes: sum(self.read_bytes, other.read_bytes),
+            written_bytes: sum(self.written_bytes, other.written_bytes),
+        }
+    }
+}
+
+impl std::ops::Add for MemoryEvents {
+    type Output = MemoryEvents;
+
+    fn add(self, other: MemoryEvents) -> MemoryEvents {
+        MemoryEvents {
+            high: self.high + other.high,
+            max: self.max + other.max,
+            oom_kill: self.oom_kill + other.oom_kill,
+        }
+    }
+}
+
+impl std::ops::Add for Pressure {
+    type Output = Pressure;
+
+    fn add(self, other: Pressure) -> Pressure {
+        Pressure {
+            cpu_some: self.cpu_some + other.cpu_some,
+            io_some: self.io_some + other.io_some,
+            io_full: self.io_full + other.io_full,
+            memory_some: self.memory_some + other.memory_some,
+            memory_full: self.memory_full + other.memory_full,
+        }
+    }
 }

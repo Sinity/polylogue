@@ -303,7 +303,7 @@ fn memory_limit_events_are_read_from_the_cgroup_counts() {
         }
     );
     assert_eq!(
-        events.add(events),
+        events + events,
         daemon::MemoryEvents {
             high: 24,
             max: 6,
@@ -1125,7 +1125,7 @@ fn accounting_adds_costs_and_keeps_the_highest_peak() {
         written_bytes: Some(4),
     };
     assert_eq!(
-        a.add(b),
+        a + b,
         daemon::Accounting {
             cpu_seconds: Some(3.0),
             memory_peak: Some(5),
@@ -1133,7 +1133,7 @@ fn accounting_adds_costs_and_keeps_the_highest_peak() {
             written_bytes: Some(4)
         }
     );
-    assert_eq!(a.add(b).since(a).read_bytes, Some(1));
+    assert_eq!((a + b).since(a).read_bytes, Some(1));
 }
 
 #[test]
