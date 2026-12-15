@@ -31,6 +31,8 @@ pub(super) struct Recording {
     pub(super) records: Records,
     pub(super) project_range: Option<(u64, u64)>,
     pub(super) kind_range: Option<(u64, u64)>,
+    /// The ID of the first message that survives replay.
+    pub(super) first_message: Option<String>,
 }
 
 struct MessageAt {
@@ -249,6 +251,7 @@ pub(super) fn scan(
         return Ok((replay.recording, stats));
     }
     replay.recording.metadata = Some(metadata);
+    replay.recording.first_message = replay.messages.first().map(|row| row.id.clone());
 
     // Keep only IDs and offsets during replay. Reopen the immutable bytes
     // and stage each surviving record, in a single forward pass. The export

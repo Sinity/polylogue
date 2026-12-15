@@ -252,7 +252,51 @@ fn an_unknown_session_kind_reads_as_main_and_is_reported() {
                 .all(|row| row.event.kind != "session_kind_unknown")
         );
     }
-    assert_eq!(parse("subagent").sessions[0].kind, SessionKind::Subagent);
+    // A subagent chat with no message yet has no session to name.
+    assert!(parse("subagent").sessions.is_empty());
+}
+
+#[test]
+fn a_subagent_chat_is_its_own_session_spawned_by_its_parent() {
+    let doc = |kind: &str, first: &str| {
+        serde_json::to_vec(&json!({"sessionId": "s1", "kind": kind, "messages": [
+            {"id": first, "type": "user", "content": "task"},
+            {"id": format!("{first}-r"), "type": "gemini", "content": "done"},
+        ]}))
+        .unwrap()
+    };
+    let read = |bytes: &[u8]| {
+        crate::export::fixture::parse(&mut Parse::Export(Box::new(GeminiCli::default())), bytes)
+            .unwrap()
+            .output
+    };
+    let main = read(&doc("main", "m1"));
+    assert_eq!(main.sessions[0].id.to_string(), "gemini-cli:s1");
+    assert!(main.links.is_empty());
+    let sub = read(&doc("subagent", "x1"));
+    assert_eq!(sub.sessions[0].id.to_string(), "gemini-cli:s1/x1");
+    assert_eq!(sub.sessions[0].kind, SessionKind::Subagent);
+    assert!(
+        sub.messages
+            .iter()
+            .all(|row| row.message.session == sub.sessions[0].id)
+    );
+    assert_eq!(sub.links.len(), 1);
+    assert_eq!(sub.links[0].kind, polylogue_model::LinkKind::Spawn);
+    assert_eq!(sub.links[0].parent, main.sessions[0].id);
+    assert_eq!(sub.links[0].child, sub.sessions[0].id);
+    let jsonl = concat!(
+        r#"{"sessionId":"s1","projectHash":"p","kind":"subagent"}"#,
+        "\n",
+        r#"{"id":"y1","type":"user","content":"task"}"#,
+        "\n",
+        r#"{"id":"y2","type":"gemini","content":"done"}"#,
+        "\n",
+    );
+    let path = Path::new(".gemini/tmp/project/chats/s1/agent.jsonl");
+    let step = crate::export::fixture::parse(&mut open(path).unwrap(), jsonl.as_bytes()).unwrap();
+    assert_eq!(step.output.sessions[0].id.to_string(), "gemini-cli:s1/y1");
+    assert_eq!(step.output.links[0].parent.to_string(), "gemini-cli:s1");
 }
 
 #[test]
