@@ -6,9 +6,10 @@
 //! the daemon on a fresh archive in a transient unit with the requested limits,
 //! offers the exports in order, and polls every `--poll-seconds`:
 //! `status --details`, the session count per origin, and each origin's most
-//! recently active session. The run ends when status shows the archive
-//! caught up with parsing, search and session summaries complete twice in a
-//! row after the imports returned, or at `--timeout-seconds`.
+//! recently active session. Once the imports have returned, each poll is a
+//! `status --wait` that answers early when the daemon has caught up (its
+//! index has taken in the archive's latest commit and nothing is pending).
+//! The run ends at the first status that says so, or at `--timeout-seconds`.
 //!
 //! `bench restart --at CONDITION` kills the daemon (SIGKILL) when a
 //! condition is first met and starts it again on the same archive, then
@@ -366,20 +367,11 @@ impl Judged<'_> {
     pub fn summarized(&self) -> bool {
         self.parsed() && !missing_any(self.status, &["session_details"]) && !self.summaries_left()
     }
+}
 
-    /// Everything read, searchable and summarized, with nothing else
-    /// missing but notes that never degrade a reply.
-    pub fn converged(&self) -> bool {
-        self.searched()
-            && self.summarized()
-            && (self.status["caught_up"] == true || (self.walked && checking(self.status)))
-            && self.status["missing"].as_array().is_none_or(|missing| {
-                missing.iter().all(|m| {
-                    m["kind"] == "count_from_previous_run"
-                        || (self.walked && m["kind"] == "folders_being_checked")
-                })
-            })
-    }
+/// Whether the daemon has taken in everything: status's own `caught_up`.
+pub fn caught_up(status: &Value) -> bool {
+    status["caught_up"] == true
 }
 
 /// Whether a run of polls has seen the first check of the folders end.
@@ -417,7 +409,7 @@ pub struct Milestones {
     pub parsed: Option<f64>,
     pub search_complete: Option<f64>,
     pub summaries_complete: Option<f64>,
-    /// The first of two polls in a row that showed everything complete.
+    /// The first poll that showed the daemon caught up.
     pub converged: Option<f64>,
     /// When an origin first had a readable session.
     pub first_session: BTreeMap<String, f64>,
@@ -476,17 +468,7 @@ pub fn milestones(observations: &[Observation], imports_done: Option<f64>) -> Mi
         first(&mut found.parsed, judged.parsed());
         first(&mut found.search_complete, judged.searched());
         first(&mut found.summaries_complete, judged.summarized());
-        let next_converged = observations
-            .get(index + 1)
-            .and_then(|next| next.status.as_ref())
-            .is_some_and(|status| {
-                Judged {
-                    status,
-                    walked: true,
-                }
-                .converged()
-            });
-        first(&mut found.converged, judged.converged() && next_converged);
+        first(&mut found.converged, caught_up(status));
     }
     found
 }
@@ -811,15 +793,6 @@ impl Run {
             base.extend(extra.clone());
         }
         conditions
-    }
-}
-
-pub fn signal(pid: Option<u32>, signal: i32) {
-    if let Some(pid) = pid {
-        // SAFETY: kill sends a signal to the daemon's own process.
-        unsafe {
-            libc::kill(pid as libc::pid_t, signal);
-        }
     }
 }
 
@@ -1346,10 +1319,22 @@ pub fn run(
     let mut probes = 0u64;
     // Memory limit events of the daemons that ended, and of the running one.
     let (mut memory_ended, mut memory_now) = (MemoryEvents::default(), MemoryEvents::default());
+    let poll = Duration::from_secs(args.poll_seconds);
     let outcome = loop {
-        thread::sleep(Duration::from_secs(args.poll_seconds));
+        let imported = imports_done.lock().expect("import end").is_some();
+        let status = if imported && pending.is_empty() {
+            // Answers as soon as the daemon has caught up after the last
+            // poll's changes, so the end is not rounded up to a poll.
+            let after = observations
+                .last()
+                .and_then(|o| o.status.as_ref())
+                .and_then(|status| status["changes"].as_u64());
+            run.client.wait_status(poll, after).ok()
+        } else {
+            thread::sleep(poll);
+            run.client.status()
+        };
         let seconds = started.elapsed().as_secs_f64();
-        let status = run.client.status();
         let activity = run.client.origin_activity().unwrap_or_default();
         probes += 2;
         let observation = Observation {
@@ -1372,7 +1357,9 @@ pub fn run(
         }
         if let Some(at) = pending.pop_front_if(|at| at.reached(seconds, &status, sample.bytes)) {
             memory_now = unit.memory_events().unwrap_or(memory_now);
-            signal(pid, libc::SIGKILL);
+            if let Some(pid) = pid {
+                daemon::signal(pid, libc::SIGKILL);
+            }
             unit.wait_exited(Duration::from_secs(60));
             memory_ended = memory_ended.add(memory_now);
             memory_now = MemoryEvents::default();
@@ -1403,15 +1390,7 @@ pub fn run(
             restarts.push(restart);
             continue;
         }
-        let imported = imports_done.lock().expect("import end").is_some();
-        let walked = walked(observations.iter().filter_map(|o| o.status.as_ref()));
-        let settled = observations.len() >= 2
-            && observations[observations.len() - 2..].iter().all(|o| {
-                o.status
-                    .as_ref()
-                    .is_some_and(|status| Judged { status, walked }.converged())
-            });
-        if imported && settled && pending.is_empty() {
+        if imported && pending.is_empty() && caught_up(&status) {
             break "completed";
         }
         if seconds > args.timeout_seconds as f64 {

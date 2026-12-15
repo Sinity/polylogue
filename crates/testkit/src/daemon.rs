@@ -1,7 +1,11 @@
-//! The shipped `polylogue` binary driven as a black box: the daemon runs in
-//! a transient systemd unit under the run's memory limit and CPU set, so
-//! the unit's own accounting gives its CPU time, block I/O and peak memory;
-//! status, queries and imports go through its command line.
+//! The shipped `polylogue` binary driven as a black box, by the end-to-end
+//! tests and the benchmark harness alike. Status, queries and imports go
+//! through its command line, and a caller that needs the daemon to have
+//! taken in everything waits on status's `caught_up` ([`caught_up`]). A
+//! daemon runs as a child process ([`Served`]) or, to be measured, in a
+//! transient systemd unit under the run's memory limit and CPU set
+//! ([`Unit`]), whose own accounting gives its CPU time, block I/O and peak
+//! memory.
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -11,6 +15,13 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
+
+/// The first `name` on PATH.
+pub fn which(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
+}
 
 /// The longest Unix socket path the kernel takes, with its terminator.
 const SOCKET_PATH_MAX: usize = 107;
@@ -147,6 +158,15 @@ impl Client {
         reply.value.and_then(|v| v.get("value").cloned())
     }
 
+    /// The daemon's detailed status once it has caught up after `after`
+    /// changes (any, without it), or when `wait` has passed; see
+    /// [`caught_up`].
+    pub fn wait_status(&self, wait: Duration, after: Option<u64>) -> Result<Value, String> {
+        let mut command = self.command();
+        command.arg("--details");
+        caught_up(command, wait, after)
+    }
+
     /// The number of visible sessions and their latest activity at one query snapshot.
     pub fn origin_activity(&self) -> Option<OriginActivity> {
         let reply = self.request(&[
@@ -159,6 +179,59 @@ impl Client {
         }
         OriginActivity::from_reply(reply.value.as_ref()?)
     }
+}
+
+/// One `status --wait`: `command` is the client with its archive and
+/// environment, and any status arguments; the answer comes once the
+/// daemon has caught up after the change numbered `after` (any change,
+/// without it), or when `wait` has passed. Caught up means the index has
+/// taken in the archive's latest commit and nothing is pending, so a
+/// caller reads `caught_up` and no other field to know it. Each answer
+/// follows something the daemon did; nothing is polled. The status is
+/// returned either way; a reply that is not a status, or one whose exit
+/// code disagrees with its outcome, is an error.
+pub fn caught_up(
+    mut command: Command,
+    wait: Duration,
+    after: Option<u64>,
+) -> Result<Value, String> {
+    let wait = format!("{}s", wait.as_secs().max(1));
+    // The wait sets its own bound, so a loaded host delays the answer
+    // instead of turning it into a timeout.
+    command.args(["--deadline", "none", "--json", "status", "--wait", &wait]);
+    if let Some(after) = after {
+        command.arg("--after-changes").arg(after.to_string());
+    }
+    let out = command
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("status --wait: {e}"))?;
+    let answer: command_surface::Answer<Value> =
+        serde_json::from_slice(&out.stdout).map_err(|error| {
+            format!(
+                "status --wait answered no reply ({error}); exit {:?}: {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )
+        })?;
+    if out.status.code() != Some(i32::from(answer.exit_code())) {
+        return Err(format!(
+            "status --wait exited {:?} for a reply that exits {}: {}",
+            out.status.code(),
+            answer.exit_code(),
+            String::from_utf8_lossy(&out.stdout)
+        ));
+    }
+    answer
+        .value()
+        .filter(|status| status.is_object())
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "status --wait failed: {}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        })
 }
 
 /// The rows of a listing reply.
@@ -188,6 +261,109 @@ impl OriginActivity {
             }
         }
         Some(activity)
+    }
+}
+
+/// A daemon run as a child of this process (it dies with it), its output
+/// appended to a log. Dropping it kills the daemon; [`Served::stop`] asks
+/// it to stop and reports an exit that was not a success.
+pub struct Served {
+    child: Option<std::process::Child>,
+    log: PathBuf,
+}
+
+impl Served {
+    /// Starts `client`'s daemon with `args` and waits, up to `limit`, until
+    /// it answers status. A daemon that exits first is an error naming its
+    /// exit status and log.
+    pub fn start(
+        client: &Client,
+        args: &[&str],
+        log: &Path,
+        limit: Duration,
+    ) -> Result<Served, String> {
+        let output = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+            .map_err(|e| format!("{}: {e}", log.display()))?;
+        let mut command = client.command();
+        command
+            .arg("daemon")
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(output);
+        let child = polylogue_sandbox::spawn_daemon(&mut command)
+            .map_err(|e| format!("{}: {e}", client.binary.display()))?;
+        let mut served = Served {
+            child: Some(child),
+            log: log.to_owned(),
+        };
+        let started = Instant::now();
+        loop {
+            served.check_running()?;
+            if client.status().is_some() {
+                return Ok(served);
+            }
+            if started.elapsed() > limit {
+                return Err(format!(
+                    "the daemon did not answer status within {limit:?}; see {}",
+                    log.display()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// An error once the daemon has exited, naming how and where it logged.
+    pub fn check_running(&mut self) -> Result<(), String> {
+        let child = self.child.as_mut().ok_or("the daemon was stopped")?;
+        match child.try_wait().map_err(|e| e.to_string())? {
+            None => Ok(()),
+            Some(status) => Err(format!(
+                "the daemon exited ({status}); see {}",
+                self.log.display()
+            )),
+        }
+    }
+
+    /// Asks the daemon to stop as a service manager would and waits for it;
+    /// an exit other than success, or a daemon already gone, is an error.
+    pub fn stop(mut self) -> Result<(), String> {
+        let mut child = self.child.take().ok_or("the daemon was stopped")?;
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!(
+                "the daemon had already exited ({status}); see {}",
+                self.log.display()
+            ));
+        }
+        signal(child.id(), libc::SIGTERM);
+        let status = child.wait().map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(format!(
+                "the daemon exited with {status} when asked to stop; see {}",
+                self.log.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Sends `signal` to process `pid`.
+#[allow(unsafe_code)]
+pub fn signal(pid: u32, signal: i32) {
+    // SAFETY: kill sends a signal and touches no memory of this process.
+    unsafe {
+        libc::kill(pid as libc::pid_t, signal);
     }
 }
 
@@ -512,11 +688,8 @@ impl Unit {
     /// the unit's final accounting.
     pub fn finish(mut self, pid: Option<u32>, limit: Duration) -> Accounting {
         match pid {
-            // SAFETY: kill sends a signal; the PID is the daemon's own,
-            // which the unit still holds.
-            Some(pid) => unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGTERM);
-            },
+            // The PID is the daemon's own, which the unit still holds.
+            Some(pid) => signal(pid, libc::SIGTERM),
             None => self.kill("SIGTERM"),
         }
         if !self.wait_exited(limit) {
@@ -766,7 +939,7 @@ pub enum Wrapper {
 impl Wrapper {
     /// `perf stat` when perf is installed, else nothing.
     pub fn default_for_measuring() -> Wrapper {
-        if super::which("perf").is_some() {
+        if which("perf").is_some() {
             Wrapper::CountInstructions
         } else {
             Wrapper::Plain

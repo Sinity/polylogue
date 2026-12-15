@@ -6,11 +6,14 @@
 //! - [`ClaudeHome`]: an empty home with one Claude Code project directory,
 //!   for tests that write their own session lines
 //!   ([`claude_user`], [`claude_assistant`]).
+//! - [`daemon`]: the shipped `polylogue` binary driven as a black box, for
+//!   the end-to-end tests and the benchmark harness alike.
 
 pub mod activity;
 mod bundle;
 mod claude_home;
 pub mod codex;
+pub mod daemon;
 mod morrow;
 pub mod read;
 pub mod view;

@@ -1,103 +1,64 @@
-//! The last pages of real sessions: a sample run's archive served by the
-//! daemon, read through the CLI in pages. Each session is walked
-//! to its end in large pages to find the cursors of its last two small
-//! pages; the daemon restarts, then those pages are timed on the first
-//! request (cold) and three times more (warm).
+//! The last pages of real sessions: a private copy of a sample run's
+//! archive served by the daemon, read through the CLI in pages. Each
+//! session is walked to its end in large pages to find the cursors of its
+//! last two small pages; the daemon restarts, then those pages are timed on
+//! the first request (cold) and three times more (warm).
 
 use super::*;
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Tokens in a timed page: eight times the 4,000-token page a model reads.
 const PAGE: &str = "32768";
 /// Tokens per page while walking to the end.
 const WALK: &str = "4000000";
+/// How long a daemon may take to answer, and then to catch up.
+const START: Duration = Duration::from_secs(600);
 
-struct Daemon(Child);
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// The sample's archive served in a sandbox: the daemon reads no files
-/// outside the sample.
+/// The archive copy served without sources, in a cleared environment: the
+/// daemon reads and writes nothing outside the run.
 struct Reader {
-    binary: PathBuf,
-    archive: PathBuf,
-    sandbox: polylogue_sandbox::Sandbox,
+    client: daemon::Client,
+    log: PathBuf,
 }
 
 impl Reader {
-    fn command(&self) -> Command {
-        let mut command = Command::new(&self.binary);
-        self.sandbox
-            .apply(&mut command)
-            .arg("--archive")
-            .arg(&self.archive);
-        command
-    }
-
-    fn start(&self) -> Result<Daemon, String> {
-        let mut daemon = Daemon(
-            polylogue_sandbox::spawn_daemon(self.command().arg("daemon").stderr(Stdio::piped()))
-                .map_err(|e| e.to_string())?,
-        );
-        let mut line = String::new();
-        let mut stderr = BufReader::new(daemon.0.stderr.take().ok_or("no daemon stderr")?);
-        stderr.read_line(&mut line).map_err(|e| e.to_string())?;
-        if !line.contains("serving") {
-            return Err(format!("the daemon did not start: {line}"));
-        }
-        // Keep draining the pipe: a daemon that logs into a full pipe would
-        // block and stall the timed requests.
-        std::thread::spawn(move || {
-            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
-        });
-        Ok(daemon)
-    }
-
-    fn stop(&self, mut daemon: Daemon) -> Result<(), String> {
-        let stopped = Command::new("kill")
-            .arg("-TERM")
-            .arg(daemon.0.id().to_string())
-            .status()
-            .map_err(|e| e.to_string())?;
-        if !stopped.success() {
-            return Err(format!("stopping the benchmark daemon failed: {stopped}"));
-        }
-        let status = daemon.0.wait().map_err(|e| e.to_string())?;
-        if !status.success() {
-            return Err(format!("the benchmark daemon exited with {status}"));
-        }
-        Ok(())
-    }
-
-    /// One CLI request's JSON answer and how long it took.
-    fn request(&self, args: &[&str]) -> Result<(Value, f64), String> {
+    /// Starts the daemon and waits until it has caught up; the seconds
+    /// until it first answered status.
+    fn start(&self) -> Result<(daemon::Served, f64), String> {
         let began = Instant::now();
-        let out = self
-            .command()
-            .arg("--json")
-            .args(args)
-            .output()
-            .map_err(|e| e.to_string())?;
-        let took = began.elapsed().as_secs_f64();
-        if !out.status.success() {
-            return Err(format!(
-                "{args:?}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            ));
+        let mut served = daemon::Served::start(&self.client, &["--no-sources"], &self.log, START)?;
+        let answered = began.elapsed().as_secs_f64();
+        let mut after = None;
+        loop {
+            served.check_running()?;
+            if began.elapsed() > START {
+                return Err(format!(
+                    "the daemon did not catch up within {START:?}; see {}",
+                    self.log.display()
+                ));
+            }
+            let status = self.client.wait_status(Duration::from_secs(60), after)?;
+            if super::cold::caught_up(&status) {
+                return Ok((served, answered));
+            }
+            after = status["changes"].as_u64();
         }
-        let envelope: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
-        let answer = envelope
-            .get("value")
+    }
+
+    /// One CLI request's answer and how long it took. A request that is
+    /// not answered (any exit but success, empty or degraded) is an error.
+    fn request(&self, args: &[&str]) -> Result<(Value, f64), String> {
+        let reply = self.client.request(args);
+        if !reply.answered() {
+            return Err(format!("{args:?} exited {:?}: {}", reply.code, reply.error));
+        }
+        let answer = reply
+            .value
+            .as_ref()
+            .and_then(|envelope| envelope.get("value"))
             .cloned()
-            .ok_or_else(|| format!("CLI returned no value: {envelope}"))?;
-        Ok((answer, took))
+            .ok_or_else(|| format!("{args:?} returned no value"))?;
+        Ok((answer, reply.seconds))
     }
 
     fn page(
@@ -116,16 +77,6 @@ impl Reader {
             .cloned()
             .ok_or_else(|| format!("read returned no page: {answer}"))?;
         Ok((page, took))
-    }
-
-    fn idle(&self) -> Result<f64, String> {
-        loop {
-            let (status, took) = self.request(&["status"])?;
-            if status["busy"] != true {
-                return Ok(took);
-            }
-            std::thread::sleep(std::time::Duration::from_secs(2));
-        }
     }
 }
 
@@ -152,9 +103,27 @@ fn next_cursor(page: &Value) -> Result<Option<String>, String> {
         .ok_or_else(|| format!("read continuation has no cursor: {footer}"))
 }
 
+/// The cursor after `page`; a cursor already seen is an error, so a read
+/// whose continuation does not advance cannot loop.
+fn advance(
+    page: &Value,
+    seen: &mut std::collections::BTreeSet<String>,
+) -> Result<Option<String>, String> {
+    let next = next_cursor(page)?;
+    if let Some(cursor) = &next
+        && !seen.insert(cursor.clone())
+    {
+        return Err(format!(
+            "read continued from a cursor it gave before: {cursor}"
+        ));
+    }
+    Ok(next)
+}
+
 /// The cursors of a session's last two small pages: from the start of its
 /// last large page, read on in small pages to the end.
 fn tail_cursors(reader: &Reader, session: &str) -> Result<(Vec<Option<String>>, usize), String> {
+    let mut seen = std::collections::BTreeSet::new();
     let mut cursor: Option<String> = None;
     let mut last_large;
     let mut pages = 0;
@@ -162,17 +131,18 @@ fn tail_cursors(reader: &Reader, session: &str) -> Result<(Vec<Option<String>>, 
         let (page, _) = reader.page(session, WALK, cursor.as_deref())?;
         pages += 1;
         last_large = cursor.clone();
-        cursor = next_cursor(&page)?;
+        cursor = advance(&page, &mut seen)?;
         if cursor.is_none() {
             break;
         }
     }
+    let mut seen = std::collections::BTreeSet::new();
     let mut cursor = last_large;
     let mut small = Vec::new();
     loop {
         let (page, _) = reader.page(session, PAGE, cursor.as_deref())?;
         small.push(cursor.clone());
-        cursor = next_cursor(&page)?;
+        cursor = advance(&page, &mut seen)?;
         if cursor.is_none() {
             break;
         }
@@ -193,20 +163,28 @@ pub(super) fn run(
         return Err(format!("{} holds no archive", archive.display()));
     }
     let archive = std::path::absolute(archive).map_err(|e| e.to_string())?;
-    let scratch = root.join("tails");
-    if scratch.exists() {
-        fs::remove_dir_all(&scratch).map_err(|e| e.to_string())?;
-    }
-    let sandbox = polylogue_sandbox::Sandbox::new(&scratch).map_err(|e| e.to_string())?;
-    sandbox.create_directories().map_err(|e| e.to_string())?;
+    // The daemon may write to what it serves; it serves a copy beside the
+    // original, on its filesystem so the copy shares its blocks.
+    let scratch = tempfile::Builder::new()
+        .prefix(".polylogue-bench-tails-")
+        .tempdir_in(archive.parent().unwrap_or(Path::new("/")))
+        .map_err(|e| format!("a copy beside {}: {e}", archive.display()))?;
+    let copy = scratch.path().join("archive");
+    super::cold::copy_archive(&archive, &copy, None)?;
+    let home = scratch.path().join("home");
+    fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+    let mut environment = daemon::environment(scratch.path(), &home)?;
+    let _runtime = daemon::short_runtime(&mut environment)?;
     let reader = Reader {
-        binary,
-        archive,
-        sandbox,
+        client: daemon::Client {
+            binary: std::path::absolute(binary).map_err(|e| e.to_string())?,
+            archive: copy,
+            environment,
+        },
+        log: scratch.path().join("daemon.log"),
     };
     let load = bench::LoadMonitor::start()?;
-    let daemon = reader.start()?;
-    let status_seconds = reader.idle()?;
+    let (daemon, status_seconds) = reader.start()?;
     let (answer, _) = reader.request(&[&format!(
         "sessions | sort by messages desc | limit {largest}"
     )])?;
@@ -221,11 +199,11 @@ pub(super) fn run(
         let (tail, pages) = tail_cursors(&reader, session)?;
         tails.push((session.clone(), tail, pages, began.elapsed().as_secs_f64()));
     }
-    reader.stop(daemon)?;
+    daemon.stop()?;
     let mut measured = Vec::new();
     let mut slowest: f64 = 0.0;
     for (session, tail, pages, walk_seconds) in tails {
-        let daemon = reader.start()?;
+        let (daemon, _) = reader.start()?;
         let timed = || -> Result<Vec<f64>, String> {
             tail.iter()
                 .map(|cursor| Ok(reader.page(&session, PAGE, cursor.as_deref())?.1))
@@ -236,7 +214,7 @@ pub(super) fn run(
         for _ in 0..3 {
             warm.extend(timed()?);
         }
-        reader.stop(daemon)?;
+        daemon.stop()?;
         slowest = cold.iter().chain(&warm).fold(slowest, |a, b| a.max(*b));
         measured.push(json!({
             "session": session, "walk_pages": pages, "walk_seconds": walk_seconds,
@@ -256,12 +234,11 @@ pub(super) fn run(
         &checkout,
         "polylogue",
         "tails",
-        &reader.archive.display().to_string(),
-        &reader.archive,
+        &archive.display().to_string(),
+        &archive,
         &json!({"result": metrics, "load": load.to_json()}),
     )
     .map_err(|e| e.to_string())?;
-    let _ = fs::remove_dir_all(&scratch);
     println!(
         "{}",
         serde_json::to_string_pretty(

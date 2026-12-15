@@ -349,26 +349,14 @@ pub fn run(
     let unit = run.launch(&[])?;
     let (first, _) = run.wait_ready(&unit, started, Duration::from_secs(600))?;
     let pid = first["pid"].as_u64().map(|p| p as u32);
-    let mut settled = 0;
-    let mut walked = false;
+    let mut after = None;
     let (converged_seconds, before_append) = loop {
-        thread::sleep(Duration::from_secs(2));
-        let status = run.client.status();
-        if let Some(status) = &status {
-            walked |= cold::walked([status]);
-        }
-        settled = if status
-            .as_ref()
-            .is_some_and(|status| cold::Judged { status, walked }.converged())
-        {
-            settled + 1
-        } else {
-            0
-        };
-        if settled >= 2
-            && let Some(status) = status
-        {
-            break (started.elapsed().as_secs_f64(), status);
+        let status = run.client.wait_status(Duration::from_secs(10), after);
+        if let Ok(status) = status {
+            if cold::caught_up(&status) {
+                break (started.elapsed().as_secs_f64(), status);
+            }
+            after = status["changes"].as_u64();
         }
         if !unit.running() || started.elapsed().as_secs() > args.timeout_seconds {
             unit.finish(pid, Duration::from_secs(60));
@@ -426,12 +414,14 @@ pub fn run(
     let replay_seconds = replay_started.elapsed().as_secs_f64();
     let waited = Instant::now();
     while waited.elapsed() < Duration::from_secs(120)
+        && unit.running()
         && readable_after(&writes, &polls.lock().expect("polls"))
             .iter()
             .any(Option::is_none)
     {
         thread::sleep(Duration::from_millis(args.poll_milliseconds));
     }
+    let exited = !unit.running();
     // What the replay dirtied is written back too, so it is counted here.
     written_back();
     let during = unit.accounting().since(before);
@@ -483,7 +473,9 @@ pub fn run(
             "speed": args.speed, "poll_milliseconds": args.poll_milliseconds,
             "index_root": args.index_root,
         })),
-        outcome: if seen.len() == delays.len() {
+        outcome: if exited {
+            "daemon_exited"
+        } else if seen.len() == delays.len() {
             "completed"
         } else {
             "timeout"

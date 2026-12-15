@@ -266,36 +266,19 @@ pub(super) fn wait_status(
     }
 }
 
-/// One `status --wait`: the status once the daemon has caught up, after
-/// the change numbered `after` when one is given.
+/// One `status --wait` through the shared driver
+/// ([`polylogue_testkit::daemon::caught_up`]): the status once the daemon
+/// has caught up, after the change numbered `after` when one is given.
 fn caught_up_status(env: &crate::Fixture, after: Option<u64>) -> serde_json::Value {
-    let wait = format!("{}s", READY_DEADLINE.as_secs());
-    let after = after.map(|after| after.to_string());
-    // The wait sets its own bound, so a loaded host delays the answer
-    // instead of turning it into a timeout.
-    let mut args = vec!["--deadline", "none", "--json", "status", "--wait", &wait];
-    if let Some(after) = &after {
-        args.extend(["--after-changes", after]);
-    }
-    let out = cli(env, &args);
-    let answer: command_surface::Answer<serde_json::Value> = serde_json::from_slice(&out.stdout)
-        .unwrap_or_else(|error| panic!("invalid status: {error}: {out:?}"));
-    assert_eq!(
-        out.status.code(),
-        Some(i32::from(answer.exit_code())),
-        "{out:?}"
-    );
-    let status = answer
-        .value()
-        .unwrap_or_else(|| panic!("status failed: {out:?}"))
-        .clone();
+    let status = polylogue_testkit::daemon::caught_up(command(env), READY_DEADLINE, after)
+        .unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(
         status["caught_up"], true,
         "the daemon did not catch up within {READY_DEADLINE:?}: {status}"
     );
     let changes = status["changes"].as_u64().unwrap();
     assert!(
-        after.is_none_or(|after| changes > after.parse().unwrap()),
+        after.is_none_or(|after| changes > after),
         "the awaited status did not come within {READY_DEADLINE:?}: {status}"
     );
     status

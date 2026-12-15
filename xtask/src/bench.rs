@@ -8,13 +8,14 @@
 //! writes one results file
 //! (`results.rs`), `pair` runs a workload alternately for two builds, and
 //! `compare` reports the median per-pair ratio of every figure with an
-//! interval. `profile` runs a workload under a profiler. `tails` and
+//! interval. `profile` runs a workload under a profiler and, under perf,
+//! folds its stacks by kind of thread (`profile.rs`). `tails` and
 //! `reads` time interactive reads of finished archives.
 mod appends;
 mod cold;
 mod compare;
-mod daemon;
 mod inventory;
+mod profile;
 mod readers;
 mod reads;
 mod results;
@@ -25,6 +26,7 @@ mod workload;
 
 use devkit::bench;
 use devkit::history::Store;
+use polylogue_testkit::daemon;
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -66,13 +68,6 @@ pub(crate) fn run_id(workload: &str) -> String {
         std::process::id(),
         RUNS.fetch_add(1, Ordering::Relaxed)
     )
-}
-
-/// The first `name` on PATH.
-pub(crate) fn which(name: &str) -> Option<PathBuf> {
-    env::split_paths(&env::var_os("PATH")?)
-        .map(|dir| dir.join(name))
-        .find(|path| path.is_file())
 }
 
 /// A workload that `pair` and `profile` can run.
@@ -165,7 +160,8 @@ impl Workload {
 pub enum ProfileTool {
     /// samply: a Firefox Profiler file per daemon (`profile.json.gz-N`).
     Samply,
-    /// `perf record --call-graph fp`: a `perf.data-N` per daemon.
+    /// `perf record --call-graph fp`: a `perf.data-N` per daemon, folded
+    /// after the run into `perf.folded-N` and `perf-hot.json`.
     Perf,
 }
 
@@ -258,8 +254,10 @@ pub enum BenchCommand {
         b: PathBuf,
     },
     /// Run a workload once under a profiler; the profile is written in the
-    /// run directory beside its results. Use a build with symbols and frame
-    /// pointers (docs/development.md#profiling).
+    /// run directory beside its results, and perf's stacks are folded there
+    /// by kind of thread. A profiler that cannot record here is refused
+    /// before the run. Use a build with symbols and frame pointers
+    /// (docs/development.md#profiling).
     Profile {
         #[arg(long, value_enum)]
         tool: ProfileTool,
@@ -506,15 +504,14 @@ pub fn execute(options: Bench) -> ExitCode {
             .and_then(|a| Ok((a, compare::load_set(&b)?)))
             .and_then(|(a, b)| compare::compare(&a, &b))
             .map(|comparison| print(&comparison)),
-        BenchCommand::Profile { tool, workload } => {
-            let wrapper = match tool {
-                ProfileTool::Samply => daemon::Wrapper::Samply,
-                ProfileTool::Perf => daemon::Wrapper::PerfRecord,
-            };
-            workload
-                .run(None, Some(wrapper), None)
-                .and_then(|p| report(&p))
-        }
+        BenchCommand::Profile { tool, workload } => profile::run(
+            tool,
+            &workload,
+            daemon::which,
+            fs::read_to_string("/proc/sys/kernel/perf_event_paranoid")
+                .ok()
+                .as_deref(),
+        ),
         BenchCommand::Readers {
             sides,
             out,

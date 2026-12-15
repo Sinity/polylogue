@@ -114,6 +114,54 @@ fn status_is_not_caught_up_when_it_cannot_read_completeness() {
     assert!(!value.caught_up);
 }
 
+/// A snapshot read before the writer's latest commit is not caught up,
+/// however recent; the headline still says up to date, since live
+/// sessions commit continuously.
+#[test]
+fn a_snapshot_missing_the_latest_commit_is_not_caught_up() {
+    let daemon = crate::test_daemon::start("synthetic source");
+    // The summary worker commits on its own after the pass; settled first
+    // so the commit count below stays the latest.
+    daemon.wait_for(|status| {
+        status["caught_up"] == true && status["store"]["summaries_pending"] == 0
+    });
+    let d = &daemon.daemon;
+    let made = d.writer().commits_made();
+    assert!(made > 0);
+    let compose_from = |commits_read| {
+        let snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), commits_read);
+        let mut reply = compose(
+            d,
+            crate::protocol::status::FiguresFrom::Snapshot {
+                read_at: snapshot.read_at,
+            },
+            Some(&snapshot),
+            StatusParts {
+                vectors: None,
+                whole_log: false,
+                details: false,
+                changes: 0,
+            },
+        );
+        headline::set(&mut reply, d.clock.now_ms());
+        let value = reply.value().unwrap();
+        (
+            value.caught_up,
+            value.headline.state,
+            value.headline.line.clone(),
+        )
+    };
+    let (caught_up, _, _) = compose_from(made);
+    assert!(caught_up);
+    let (caught_up, state, line) = compose_from(made - 1);
+    assert!(!caught_up);
+    assert_eq!(
+        state,
+        crate::protocol::status::HeadlineState::UpToDate,
+        "{line}"
+    );
+}
+
 fn status_is_waiting(limit: &polylogue_store::read::limit::ReadLimit) {
     use std::time::{Duration, Instant};
     let until = Instant::now() + Duration::from_secs(10);

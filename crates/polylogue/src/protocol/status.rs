@@ -145,9 +145,17 @@ pub struct Answer {
     pub changes: u64,
     /// Actionable work has converged for everything found so far. The
     /// watched folders have been checked, no import or pass is running,
-    /// and a complete current snapshot confirms no parsing, session
-    /// details or search work is pending.
+    /// and a complete snapshot read after the writer's latest commit
+    /// confirms no parsing, session details or search work is pending: the
+    /// index has taken in the archive's latest commit and nothing is
+    /// pending. A caller waiting for the daemon reads this and no other
+    /// field.
     pub caught_up: bool,
+    /// Caught up but for commits made since a snapshot read moments ago.
+    /// Live sessions commit continuously, so the headline counts this as
+    /// up to date; `caught_up` does not.
+    #[serde(skip)]
+    pub(crate) caught_up_recently: bool,
     /// Evidence about the sources themselves, separate from stored archive totals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sources: Option<SourceCoverage>,
