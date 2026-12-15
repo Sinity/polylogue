@@ -3565,4 +3565,64 @@ fn send_markup_in_captured_text_never_sends() {
     assert_eq!(deliveries(&d), Some(0));
 }
 
+/// The exact receiver across host replacement: the daemon shows a request
+/// of one host, that host is replaced by another of the same session whose
+/// agent asks with the same wire ID, and the answer naming the first
+/// host's request reaches nothing. The replacement's own request stays
+/// pending and is then answered exactly once.
+#[test]
+fn an_answer_shown_by_a_replaced_host_reaches_nothing_on_its_replacement() {
+    let mut d = test_daemon::start("replaced host");
+    let first = crate::hosting::fixture::SurvivingHost::start(&d.daemon.acts.hosts, None);
+    d.restart();
+    let session = first.session.clone();
+    assert!(
+        d.daemon
+            .acts
+            .host_send(&session, "first", "delivery:a", None)
+            .is_ok()
+    );
+    let wait_shown = |d: &test_daemon::TestDaemon| loop {
+        if let Some(shown) = d.daemon.acts.host_request(&session).unwrap() {
+            break shown;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let old = wait_shown(&d);
+    drop(first);
+    let second = crate::hosting::fixture::SurvivingHost::start(&d.daemon.acts.hosts, None);
+    assert_eq!(second.session, session, "the same session, another host");
+    d.restart();
+    assert!(
+        d.daemon
+            .acts
+            .host_send(&session, "second", "delivery:b", None)
+            .is_ok()
+    );
+    let new = wait_shown(&d);
+    assert_ne!(
+        old.reference(&session),
+        new.reference(&session),
+        "a reference names its host's incarnation, not the wire ID"
+    );
+    assert!(matches!(
+        d.daemon.acts.host_answer(&session, &old, true, None),
+        Err(SendFailure::NotSent(_))
+    ));
+    assert_eq!(
+        d.daemon.acts.host_request(&session).unwrap().as_ref(),
+        Some(&new),
+        "the replacement's request is still pending"
+    );
+    assert!(matches!(
+        d.daemon.acts.host_answer(&session, &new, true, None),
+        Ok(None)
+    ));
+    assert!(matches!(
+        d.daemon.acts.host_answer(&session, &new, true, None),
+        Err(SendFailure::NotSent(_))
+    ));
+    assert_eq!(second.prompts(), 1);
+}
+
 mod role_launch;
