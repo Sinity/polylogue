@@ -64,3 +64,64 @@ fn index_rows_written_per_live_append() {
         "rows one append writes to a 5- and a 400-prompt session"
     );
 }
+
+/// The writer's SQLite steps and the session rows summaries fold for one
+/// appended prompt to a session already `length` prompts long, once its
+/// summaries are current.
+fn work_for_one_append(length: u32) -> (u64, u64) {
+    let mut w = WriterArchive::new();
+    let mut messages = Vec::new();
+    for n in 0..length {
+        messages.extend(prose("s", n, 1_000 + i64::from(n) * 20, "a question"));
+    }
+    w.write("s", messages);
+    w.writer.summarize().unwrap();
+    let before = crate::writer::record();
+    *crate::activity::WRITER_STEPS_BY_SQL.lock().unwrap() = Some(Default::default());
+    w.write("s", prose("s", length, 900_000, "one more question"));
+    w.writer.summarize().unwrap();
+    let after = crate::writer::record();
+    let mut by: Vec<_> = crate::activity::WRITER_STEPS_BY_SQL
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap()
+        .into_iter()
+        .collect();
+    by.sort_by_key(|(_, steps)| std::cmp::Reverse(*steps));
+    for (sql, steps) in by.iter().take(8) {
+        eprintln!(
+            "length {length}: {steps} steps: {}",
+            &sql[..sql.len().min(160)]
+        );
+    }
+    (
+        after.vm_steps - before.vm_steps,
+        after.fold_rows - before.fold_rows,
+    )
+}
+
+/// A long live session is appended to many times an hour: summarizing
+/// one append folds what changed, not the session again.
+#[test]
+fn summarizing_an_append_folds_the_tail_not_the_session() {
+    let (_, short_folded) = work_for_one_append(5);
+    let (_, long_folded) = work_for_one_append(400);
+    assert!(
+        long_folded <= short_folded.max(1) * 2,
+        "rows folded for one append: {short_folded} at 5 prompts, {long_folded} at 400"
+    );
+}
+
+/// Composing one append reads what changed, not the session again.
+#[test]
+#[ignore = "a new message sets Ancestry scope, and PARENT_CONSUMERS then joins every statement of the session to its shown row"]
+fn composing_an_append_reads_the_tail_not_the_session() {
+    let (short_steps, _) = work_for_one_append(5);
+    let (long_steps, _) = work_for_one_append(400);
+    // An 80 times longer session; B-tree depth may add a few steps.
+    assert!(
+        long_steps <= short_steps * 2,
+        "writer steps for one append: {short_steps} at 5 prompts, {long_steps} at 400"
+    );
+}

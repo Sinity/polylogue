@@ -371,6 +371,8 @@ impl Engine {
         let result = polylogue_store::cancellation::under(&stop, || {
             self.resume_bundle_imports(&mut report)?;
             self.drive(&mut report, None, Self::quiet)?;
+            // What catch-up left to compose is in this run's report.
+            self.writer.wait_for_composition()?;
             self.commit(&mut report);
             self.phases.enter("finishing summaries and search");
             report.sessions_summarized += self.writer.summarize()?;

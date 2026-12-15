@@ -400,6 +400,11 @@ pub(crate) struct WriterStatements {
     pub vm_steps: u64,
 }
 
+/// While set, each writer statement's VM steps by its SQL (tests).
+#[cfg(test)]
+pub(crate) static WRITER_STEPS_BY_SQL: Mutex<Option<std::collections::HashMap<String, u64>>> =
+    Mutex::new(None);
+
 /// The running thread's [`WriterStatements`] so far.
 pub(crate) fn writer_statements() -> WriterStatements {
     RECORD
@@ -591,6 +596,10 @@ fn statement_ended(
                     .vm_steps;
                 state.writer_statements.statements += 1;
                 state.writer_statements.vm_steps += u64::from(steps);
+                #[cfg(test)]
+                if let Some(by) = WRITER_STEPS_BY_SQL.locked().as_mut() {
+                    *by.entry(running.sql.to_string()).or_default() += u64::from(steps);
+                }
             }
             Some((running.sql, running.counters_at_start))
         })

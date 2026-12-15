@@ -349,7 +349,11 @@ pub(super) fn release_composed(index: &mut Connection) -> Result<()> {
 pub(super) fn apply_composed(
     index: &mut Connection,
     composed: Vec<super::session_rows::component::RowSet>,
-) -> Result<Vec<bool>> {
+) -> Result<(Vec<bool>, u64)> {
+    let messages: Vec<u64> = composed
+        .iter()
+        .map(|rows| rows.messages.len() as u64)
+        .collect();
     let tx = index.transaction()?;
     let counter = crate::archive::bump_counter(&tx)?;
     let changes = ChangeSummary::default();
@@ -380,7 +384,13 @@ pub(super) fn apply_composed(
         )));
     }
     tx.commit()?;
-    Ok(applied)
+    let written = applied
+        .iter()
+        .zip(messages)
+        .filter(|(applied, _)| **applied)
+        .map(|(_, n)| n)
+        .sum();
+    Ok((applied, written))
 }
 
 /// Publish transcripts once after composition and leave the remaining

@@ -659,7 +659,7 @@ CREATE TABLE message (
   cache_read_tokens INTEGER,
   cache_write_tokens INTEGER,
   cache_write_5m_tokens INTEGER,
-  cache_write_1h_tokens INTEGER,
+  cache_write_long_tokens INTEGER,
   reasoning_tokens  INTEGER,
   speed             TEXT,
   service_tier      TEXT,

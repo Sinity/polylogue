@@ -942,7 +942,8 @@ impl WriterSender {
     /// Waits until the composition thread has composed every marked
     /// session. A component whose composition fails stays marked, and
     /// the index with it is refused.
-    pub(crate) fn wait_for_composition(&self) -> Result<()> {
+    pub fn wait_for_composition(&self) -> Result<()> {
+        self.flush_index(None, None)?;
         loop {
             let round = self.index.ask(IndexWriterMessage::ComposeRound)?;
             let pending = crate::index_rows::pending(&self.index.files()?.path)?.composition;
@@ -1405,7 +1406,10 @@ impl IndexWriterThread {
     }
 
     /// Whether this writer commits a batch with its composition pending: a
-    /// writer lent workers does unless somebody waits to read the batch.
+    /// writer filling an index from empty with lent workers does, unless
+    /// somebody waits to read the batch. A serving index composes at once:
+    /// applying a whole component would summarize its sessions again from
+    /// their first row on every append.
     fn defers_composition(&self, waited_for: bool) -> bool {
         #[cfg(any(test, feature = "fixture"))]
         if self
@@ -1415,7 +1419,10 @@ impl IndexWriterThread {
         {
             return true;
         }
-        !waited_for && self.queue_lends_workers()
+        !waited_for
+            && self.queue_lends_workers()
+            && crate::index::file::IndexStart::recorded(&self.index)
+                .is_ok_and(|start| start.is_some())
     }
 
     /// Whether a session is marked with its composition pending.
@@ -1437,12 +1444,13 @@ impl IndexWriterThread {
         let (rows, replies): (Vec<_>, Vec<_>) = composed.into_iter().unzip();
         let result = rows::apply_composed(&mut self.index, rows.into_iter().map(|r| *r).collect());
         match result {
-            Ok(applied) => {
+            Ok((applied, messages)) => {
                 record::composition_applied(&applied, started.elapsed());
                 if applied.iter().any(|&a| a) {
                     self.after_commit(AfterCommit {
                         content: true,
                         derived_from: true,
+                        messages,
                         commit_time: started.elapsed(),
                         wrote: record::Wrote::Composition,
                         ..AfterCommit::default()
