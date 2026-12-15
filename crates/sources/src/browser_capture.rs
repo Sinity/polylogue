@@ -459,13 +459,19 @@ impl DocumentParser for Capture {
         let mut elsewhere = false;
         sink.records
             .set_wire_origin(native.map(NativeShape::origin));
-        let declared = capture
-            .pointer("/session/provider_session_id")
+        // An observation names the conversation its receipt acknowledges;
+        // provider JSON for another conversation publishes nothing. In a
+        // historical capture the collector's ID is only metadata, and the
+        // provider JSON names the conversation.
+        let declared = observation
+            .and(capture.pointer("/session/provider_session_id"))
             .and_then(Json::as_str)
             .and_then(|native| session_id(origin, native));
         // Provider JSON is decoded apart from what this document already
-        // holds, so a payload for another conversation publishes nothing.
-        let held = native.map(|_| std::mem::take(&mut *sink.out));
+        // holds, so a payload for another conversation leaves no rows.
+        let held = native
+            .filter(|_| declared.is_some())
+            .map(|_| std::mem::take(&mut *sink.out));
         match (native, raw) {
             (Some(NativeShape::CodexCloud), Some(raw)) => {
                 let result = serde_json::to_vec(raw)

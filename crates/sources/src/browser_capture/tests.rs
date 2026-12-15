@@ -297,14 +297,14 @@ fn a_capture_is_temporary_when_its_session_kind_says_so() {
 }
 
 #[test]
-fn a_capture_whose_provider_conversation_has_another_identity_holds_none() {
+fn a_capture_whose_provider_conversation_has_another_identity_is_refused() {
     let bytes = capture(
         chatgpt_payload(),
         json!({"provider":"chatgpt", "provider_session_id":"another"}),
     );
     assert_eq!(
         files(&bytes).unwrap_err(),
-        "the capture holds no single conversation"
+        "the provider's conversation has another identity than the capture names"
     );
 }
 
