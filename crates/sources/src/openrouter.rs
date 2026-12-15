@@ -191,16 +191,16 @@ impl ExportParser for OpenRouter {
         item: &mut dyn ItemSink,
     ) -> Result<ScanStats, ScanError> {
         *self = Self::default();
-        let naming = &mut self.naming;
+        // A repeated key's later value replaces the earlier one, so only each
+        // key's last message can name the room.
+        let mut named: std::collections::HashMap<String, Option<(Vec<u8>, String)>> =
+            std::collections::HashMap::new();
         let (metadata, stats) = crate::export::scan_map(reader, "messages", |range, key, raw| {
             let (order, id) = message_header(raw, key);
-            if let Some(id) = id
-                && naming.as_ref().is_none_or(|(sort, _)| order.sort < *sort)
-            {
-                *naming = Some((order.sort.clone(), id));
-            }
+            named.insert(key.to_owned(), id.map(|id| (order.sort.clone(), id)));
             item.push(range, order, raw.get().as_bytes())
         })?;
+        self.naming = named.into_values().flatten().min();
         self.metadata = Some(metadata);
         Ok(stats)
     }

@@ -333,3 +333,15 @@ fn a_room_whose_first_message_has_no_id_keeps_its_later_messages() {
     assert_eq!(texts, ["first with id", "reply"]);
     assert_eq!(step.counts.unreadable["user: no usable id"], 1);
 }
+
+/// A repeated message key keeps its last value; the replaced message cannot
+/// name the room even when it is the earliest.
+#[test]
+fn a_replaced_message_does_not_name_the_room() {
+    let bytes = br#"{"version":"orpg.2.0","characters":{},"messages":{
+        "k":{"id":"replaced","type":"user","content":"old","createdAt":"2020-01-01T00:00:00Z"},
+        "m":{"id":"kept","type":"user","content":"First","createdAt":"2026-01-01T00:00:00Z"},
+        "k":{"id":"later","type":"user","content":"Second","createdAt":"2026-01-02T00:00:00Z"}}}"#;
+    let step = parse(bytes);
+    assert_eq!(step.output.sessions[0].id.native().as_str(), "kept");
+}
