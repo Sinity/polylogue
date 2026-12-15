@@ -222,14 +222,12 @@ pub(crate) fn resumable(
                 vec![id.clone()],
             )
         } else {
-            let mut tips = HashSet::new();
+            // The work resumes at the root's newest continuation; spawned
+            // and forked members are not places to resume it.
+            let root = reader.logical_root(&id)?;
+            let tips = [reader.latest_continuation(&root)?.unwrap_or(root)];
             let mut matching = Vec::new();
             for member in family {
-                tips.insert(
-                    reader
-                        .latest_continuation(&member)?
-                        .unwrap_or_else(|| member.clone()),
-                );
                 if member == id
                     || reader.selection_contains(
                         &selected,

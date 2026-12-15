@@ -28,6 +28,11 @@ pub struct NearbySession {
 pub struct ScopeSession {
     pub session: NearbySession,
     live: polylogue_model::live::LiveFacts,
+    /// The other sessions of its logical session, by kind
+    /// ([`Reader::logical_members`]); filled by [`Reader::sessions_under`].
+    pub members: Vec<(String, u64)>,
+    /// The sibling worktree it worked in, named by its caller.
+    pub worktree: Option<String>,
 }
 
 impl ScopeSession {
@@ -141,6 +146,8 @@ fn metadata(r: &rusqlite::Row<'_>) -> Result<ScopeSession> {
             .map(|json| serde_json::from_str(&json))
             .transpose()?
             .unwrap_or_default(),
+        members: Vec::new(),
+        worktree: None,
     })
 }
 
@@ -178,6 +185,11 @@ impl Reader<'_> {
         read(&fallback)
     }
 
+    /// Recent work here as logical sessions, newest logical activity first:
+    /// each main session that worked here, and the logical session of any
+    /// subagent, fork, continuation or resume that worked here, listed once
+    /// under its root even when the root's own directory is elsewhere. The
+    /// excluded session and its root's activity bound apply to the root.
     pub fn sessions_under(
         &self,
         dirs: &[String],
@@ -185,10 +197,22 @@ impl Reader<'_> {
         after: Option<Timestamp>,
     ) -> Result<Vec<ScopeSession>> {
         let mut stmt = self.conn()?.prepare_cached(&format!(
-            "WITH {ROOTS}, {LATEST}
-            SELECT {} FROM latest CROSS JOIN session s ON s.pk=latest.pk
-            WHERE s.id IS NOT ?2 AND (?3 IS NULL OR last_active_at > ?3)
-            ORDER BY {ORDER}",
+            "WITH {ROOTS}, {LATEST}, members(pk) AS (
+                SELECT m.pk FROM roots CROSS JOIN session m INDEXED BY session_cwd
+                 WHERE exact <> first AND m.cwd = exact AND m.kind<>'main'
+                UNION ALL
+                SELECT m.pk FROM roots CROSS JOIN session m INDEXED BY session_cwd
+                 WHERE m.cwd >= first AND m.cwd < end AND m.kind<>'main'
+            ), grouped(pk) AS (
+                SELECT DISTINCT coalesce(
+                  (SELECT r.pk FROM session_lineage l CROSS JOIN session r ON r.id=l.root
+                    WHERE l.session_pk=c.pk AND r.has_transcript=1), c.pk)
+                FROM (SELECT pk FROM latest UNION SELECT pk FROM members) c
+            )
+            SELECT {} FROM grouped CROSS JOIN session s ON s.pk=grouped.pk
+            WHERE s.kind='main' AND s.id IS NOT ?2
+              AND (?3 IS NULL OR coalesce(s.logical_active_at, s.last_active_at) > ?3)
+            ORDER BY coalesce(s.logical_active_at, s.last_active_at) DESC, origin, id",
             columns()
         ))?;
         let mut rows = stmt.query(params![
@@ -201,7 +225,39 @@ impl Reader<'_> {
             self.check()?;
             sessions.push(metadata(row)?);
         }
+        drop(rows);
+        let roots: Vec<SessionId> = sessions.iter().map(|s| s.session.id.clone()).collect();
+        let mut members = self.logical_members(&roots)?;
+        for s in &mut sessions {
+            s.members = members
+                .remove(&s.session.id.to_string())
+                .unwrap_or_default();
+        }
         Ok(sessions)
+    }
+
+    /// The other sessions of each given logical root, counted by kind in
+    /// stored-name order (`main` counts its forks, continuations and resumes).
+    pub fn logical_members(
+        &self,
+        roots: &[SessionId],
+    ) -> Result<std::collections::BTreeMap<String, Vec<(String, u64)>>> {
+        let mut stmt = self.conn()?.prepare_cached(
+            "SELECT l.root, s.kind, count(*) FROM session_lineage l INDEXED BY session_lineage_root
+               CROSS JOIN session s ON s.pk=l.session_pk
+             WHERE l.root IN (SELECT value FROM json_each(?1)) AND s.id<>l.root
+             GROUP BY l.root, s.kind ORDER BY l.root, s.kind",
+        )?;
+        let ids: Vec<String> = roots.iter().map(ToString::to_string).collect();
+        let mut members = std::collections::BTreeMap::<String, Vec<(String, u64)>>::new();
+        let mut rows = stmt.query([serde_json::to_string(&ids)?])?;
+        while let Some(row) = rows.next()? {
+            members
+                .entry(row.get(0)?)
+                .or_default()
+                .push((row.get(1)?, row.get::<_, i64>(2)? as u64));
+        }
+        Ok(members)
     }
 
     pub fn count_under(&self, dirs: &[String]) -> Result<usize> {

@@ -132,7 +132,7 @@ The context view reconstructs what the model had at the selected message from th
 
   ```
   Date parsing
-  claude-code · 2026-10-02 10:00–11:15 (1h 15m wall, 1h 2m clustered) · /home/op/morrow · branch main
+  claude-code · 2026-10-02 10:00–11:15 (1h 15m wall, 1h 2m clustered: model 39m, you 7m, file_read 7m, subagent 7m) · /home/op/morrow · branch main
   claude-fable-5-1 · 18 messages · 3 prompts · 13 tool calls (1 error) · $2.85 (+ $0.16 in subagents)
   tags project:morrow
   ```

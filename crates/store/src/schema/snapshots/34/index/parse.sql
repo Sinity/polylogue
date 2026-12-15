@@ -419,7 +419,7 @@ FROM field_shape_parse r, json_each(r.shapes) s, json_each(s.value, '$.ty') t;
 -- from the parses present (writer/compose.rs, writer/session_rows.rs).
 
 -- One session as readers see it. The columns after `harness_version` up to
--- `error_count` and `prompt_title`, `repo`, `repo_root`, `last_active_*` are
+-- `error_count` and `prompt_title`, `repo`, `repo_root`, `last_active_*`, `logical_active_*` are
 -- written by session summaries; the `live_*` columns by the live group.
 CREATE TABLE session (
   pk                INTEGER PRIMARY KEY AUTOINCREMENT, -- never reused: threads keep a session's state in memory under it
@@ -439,6 +439,9 @@ CREATE TABLE session (
   last_active_at    INTEGER,
   last_active_until INTEGER,
   last_active_precision TEXT,
+  logical_active_at INTEGER,                 -- last_active of the latest session in its logical session, on a root;
+  logical_active_until INTEGER,              -- its own last_active on any other session (lineage.rs)
+  logical_active_precision TEXT,
   cwd               TEXT,
   repo              TEXT,
   mode              TEXT,
@@ -470,7 +473,9 @@ CREATE TABLE session (
   CHECK ((started_at IS NULL) = (started_precision IS NULL)),
   CHECK (started_until IS NULL OR started_until > started_at),
   CHECK ((last_active_at IS NULL) = (last_active_precision IS NULL)),
-  CHECK (last_active_until IS NULL OR last_active_until > last_active_at)
+  CHECK (last_active_until IS NULL OR last_active_until > last_active_at),
+  CHECK ((logical_active_at IS NULL) = (logical_active_precision IS NULL)),
+  CHECK (logical_active_until IS NULL OR logical_active_until > logical_active_at)
 ) STRICT;
 CREATE INDEX session_started ON session(started_at);
 CREATE INDEX session_commit_number ON session(commit_number);
@@ -481,6 +486,8 @@ CREATE INDEX session_repo_root ON session(repo_root) WHERE repo_root IS NOT NULL
 CREATE INDEX session_live_commit_number ON session(live_commit_number) WHERE live_commit_number IS NOT NULL;
 CREATE INDEX session_summary_commit_number ON session(summary_commit_number) WHERE summary_commit_number IS NOT NULL;
 CREATE INDEX session_last_active ON session(last_active_at, id);
+-- Logical listings order roots by the activity of their whole logical session.
+CREATE INDEX session_logical_active ON session(logical_active_at, id);
 -- Directory briefs break activity ties by typed session ID. The resident
 -- set and latest-session queries need the reverse ID order above.
 CREATE INDEX session_directory_recency ON session(last_active_at DESC, origin, id)

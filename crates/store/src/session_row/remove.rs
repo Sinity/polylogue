@@ -19,6 +19,8 @@ pub(crate) fn remove(i: &Connection, pk: i64, id: &str, counter: i64) -> Result<
          (SELECT pk FROM message WHERE session_pk=?1)",
         [pk],
     )?;
+    // Its activity leaves the logical session it belonged to.
+    let root = crate::lineage::stored_root(i, pk)?;
     // Remove the dependent projection rows.
     let tables = crate::schema::index_columns(i)?;
     for (table, cols) in &tables {
@@ -61,6 +63,9 @@ pub(crate) fn remove(i: &Connection, pk: i64, id: &str, counter: i64) -> Result<
     // statements when links are composed.
     i.execute("DELETE FROM message WHERE session_pk = ?1", [pk])?;
     i.execute("DELETE FROM session WHERE pk = ?1", [pk])?;
+    if let Some(root) = root {
+        crate::lineage::refresh_logical_activity(i, root)?;
+    }
     Ok(())
 }
 

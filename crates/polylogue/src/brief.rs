@@ -218,6 +218,116 @@ fn scope_dirs(cwd: &Path) -> Vec<String> {
     dirs
 }
 
+/// "Here" for a directory brief: [`scope_dirs`], then every other worktree
+/// sharing the checkout's Git directory, found by reading Git's own files
+/// (no Git process), in path order.
+fn repository_dirs(cwd: &Path) -> Vec<String> {
+    let mut dirs = scope_dirs(cwd);
+    if let Some(root) = git_identity::repository_of(cwd) {
+        for tree in worktrees_of(&root) {
+            let tree = tree.to_string_lossy().into_owned();
+            if !dirs.contains(&tree) {
+                dirs.push(tree);
+            }
+        }
+    }
+    dirs
+}
+
+/// The working trees of the repository whose checkout is `root`: the main
+/// one and each linked worktree Git lists under `<common>/worktrees/*/gitdir`.
+/// An unreadable or missing file leaves that tree out, never the brief.
+fn worktrees_of(root: &Path) -> Vec<PathBuf> {
+    let dot_git = root.join(".git");
+    let common = if dot_git.is_dir() {
+        dot_git
+    } else {
+        let Some(own) = std::fs::read_to_string(&dot_git)
+            .ok()
+            .and_then(|text| Some(root.join(text.trim().strip_prefix("gitdir:")?.trim())))
+        else {
+            return Vec::new();
+        };
+        match std::fs::read_to_string(own.join("commondir")) {
+            Ok(common) => own.join(common.trim()),
+            Err(_) => return Vec::new(),
+        }
+    };
+    let common = common.canonicalize().unwrap_or(common);
+    let mut trees = Vec::new();
+    // A bare repository has no main working tree.
+    if common.file_name().is_some_and(|name| name == ".git")
+        && let Some(main) = common.parent()
+    {
+        trees.push(main.to_path_buf());
+    }
+    for entry in std::fs::read_dir(common.join("worktrees"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if let Ok(gitdir) = std::fs::read_to_string(entry.path().join("gitdir"))
+            && let Some(tree) = Path::new(gitdir.trim()).parent()
+            && tree.is_dir()
+        {
+            trees.push(tree.to_path_buf());
+        }
+    }
+    trees.sort();
+    trees
+}
+
+/// Names the sibling worktree each session worked in: the deepest of
+/// `dirs` beyond the caller's own `scope` that holds its directory.
+fn label_worktrees(sessions: &mut [ScopeSession], scope: &[String], dirs: &[String]) {
+    let under = |dir: &str, root: &str| Path::new(dir).starts_with(Path::new(root));
+    let own = scope.last();
+    for s in sessions {
+        let Some(cwd) = s.session.cwd.as_deref() else {
+            continue;
+        };
+        if own.is_some_and(|root| under(cwd, root)) {
+            continue;
+        }
+        s.worktree = dirs
+            .iter()
+            .filter(|tree| !scope.contains(tree) && under(cwd, tree))
+            .max_by_key(|tree| tree.len())
+            .and_then(|tree| Path::new(tree).file_name())
+            .map(|name| name.to_string_lossy().into_owned());
+    }
+}
+
+/// A last answer that is one JSON object, or ends in a fenced JSON block
+/// holding one: its top-level scalar fields as `key: value`, in order.
+fn structured_answer(text: &str) -> Option<Vec<String>> {
+    let trimmed = text.trim();
+    let json = if trimmed.starts_with('{') {
+        trimmed
+    } else {
+        let body = trimmed.strip_suffix("```")?;
+        let start = body.rfind("```json")?;
+        body[start + "```json".len()..].trim()
+    };
+    let serde_json::Value::Object(fields) = serde_json::from_str(json).ok()? else {
+        return None;
+    };
+    let lines: Vec<String> = fields
+        .iter()
+        .filter_map(|(key, value)| {
+            let value = match value {
+                serde_json::Value::String(text) => text.clone(),
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::Bool(b) => b.to_string(),
+                serde_json::Value::Null => "null".into(),
+                _ => return None,
+            };
+            Some(format!("{key}: {value}"))
+        })
+        .collect();
+    Some(lines)
+}
+
 /// Repository names known without looking up recorded sessions.
 fn repo_names(dirs: &[String]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
@@ -277,6 +387,8 @@ pub struct BriefContext<'a, 'reader> {
     pub context: &'a std::sync::Arc<polylogue_reading::operation::Context>,
     pub ranking_identity: Option<&'a str>,
     pub near: Option<&'a NearFn<'a>>,
+    /// Devkit's run history, read for failing checks in a directory brief.
+    pub checks: Option<&'a Path>,
 }
 
 /// Prepares the context `ask` wants. `delivery_id` goes in the text, so a
@@ -1156,6 +1268,31 @@ fn live_items(
 
 /// What a recent session did, in a few lines, from its stored summary and
 /// its live facts.
+/// One key's recorded runs: count, total and longest; calls with no
+/// result or no usable clocks are counted beside them, never as durations.
+fn command_time_line(c: &polylogue_store::measure::time::CommandTime) -> String {
+    let ms =
+        |ms: i64| polylogue_render::duration(ms as u64, polylogue_render::DurationUnit::Second);
+    let mut line = if c.timed == 0 {
+        format!("- {}: no timed run", c.key)
+    } else {
+        format!(
+            "- {}: {} timed, {} total, longest {}",
+            c.key,
+            c.timed,
+            ms(c.total_ms),
+            ms(c.longest_ms)
+        )
+    };
+    if c.no_result > 0 {
+        let _ = write!(line, "; {} without a result", c.no_result);
+    }
+    if c.untimed > 0 {
+        let _ = write!(line, "; {} untimed", c.untimed);
+    }
+    line
+}
+
 fn session_item(
     s: &ScopeSession,
     summary: Option<&SessionSummary>,
@@ -1175,6 +1312,20 @@ fn session_item(
             .as_deref()
             .map_or_else(|| "untitled".into(), |t| t.to_owned()),
     );
+    if let Some(tree) = &s.worktree {
+        let _ = write!(text, "  [worktree {tree}]");
+    }
+    if !s.members.is_empty() {
+        let members: Vec<String> = s
+            .members
+            .iter()
+            .map(|(kind, n)| match kind.as_str() {
+                "main" => format!("{n} continued, forked or resumed"),
+                kind => format!("{n} {kind}{}", if *n == 1 { "" } else { "s" }),
+            })
+            .collect();
+        let _ = write!(text, "\n    with: {}", members.join(", "));
+    }
     let mut did = Vec::new();
     let mut open = Vec::new();
     if let Some(work) = summary {
@@ -1231,7 +1382,18 @@ fn session_item(
         .and_then(|w| w.last_answer.as_ref())
         .map(|answer| answer.text.as_str())
     {
-        let _ = write!(text, "\n    last answer: \"{}\"", answer);
+        match structured_answer(answer) {
+            Some(fields) if !fields.is_empty() => {
+                let _ = write!(text, "\n    last answer fields:");
+                for field in fields {
+                    let _ = write!(text, "\n      {field}");
+                }
+                let _ = write!(text, "\n      rest: `polylogue session:{id} read --last 1`");
+            }
+            _ => {
+                let _ = write!(text, "\n    last answer: \"{}\"", answer);
+            }
+        }
     }
     BriefItem {
         expansion: Some(Expansion::Session(Box::new(s.clone()))),
@@ -1291,7 +1453,7 @@ fn compact_directory(
     budget: u64,
 ) -> Result<PreparedBrief, StoreError> {
     const RECENT: usize = 8;
-    let dirs = scope_dirs(cwd);
+    let dirs = repository_dirs(cwd);
     let reader = brief.reader;
     let mut fit = Fitter::new(
         budget,
@@ -1356,7 +1518,7 @@ fn session_start(
         ..
     } = *brief;
     let now: Timestamp = context.clock.now.into();
-    let dirs = scope_dirs(cwd);
+    let dirs = repository_dirs(cwd);
     let here = cwd.display().to_string();
     let me = session.map(ToString::to_string);
 
@@ -1379,11 +1541,25 @@ fn session_start(
             .find(|item| !item.is_note())
             .map(polylogue_model::missing::Missing::sentence)
     });
-    if let Some(reason) = gap {
-        let _ = writeln!(
-            header,
-            "The archive has not caught up yet: {reason}. `polylogue status` shows the rest."
-        );
+    match (brief.coverage, gap) {
+        (_, Some(reason)) => {
+            let _ = writeln!(
+                header,
+                "The archive has not caught up yet: {reason}. `polylogue status` shows the rest."
+            );
+        }
+        (Some(_), None) => {
+            let _ = writeln!(
+                header,
+                "The archive had caught up with its inputs when this brief was made."
+            );
+        }
+        (None, None) => {
+            let _ = writeln!(
+                header,
+                "Whether the archive is behind was not read for this brief; `polylogue status` shows it."
+            );
+        }
     }
     if let Some(p) = &previous {
         let _ = writeln!(
@@ -1421,7 +1597,11 @@ fn session_start(
     // Resolve directory, checkout and recipient notes before exhaustive
     // reads. A slow repository lookup cannot erase the known scope.
     let mut targets: Vec<Reference> = dirs.iter().cloned().map(Reference::Cwd).collect();
-    targets.extend(repo_names(&dirs).into_iter().map(Reference::Repo));
+    targets.extend(
+        repo_names(&scope_dirs(cwd))
+            .into_iter()
+            .map(Reference::Repo),
+    );
     if let Some(s) = session {
         targets.push(Reference::Session(s.clone()));
     }
@@ -1445,7 +1625,8 @@ fn session_start(
                     reader.recent_ids(&dirs, 1)
                 })
                 .is_some_and(|ids| ids.is_empty()));
-    let recent = recent.unwrap_or_default();
+    let mut recent = recent.unwrap_or_default();
+    label_worktrees(&mut recent, &scope_dirs(cwd), &dirs);
     if let Some(repos) = deadline.section(reader, "repository scope", || reader.repos_under(&dirs))
     {
         let extra: Vec<_> = repos
@@ -1563,6 +1744,76 @@ fn session_start(
             polylogue_render::shell_quote(&format!("cwd:{}", annotations::quoted(&here))),
         ),
     );
+    // What recorded commands took in these sessions: the same call
+    // intervals a session's time attributes, never an estimate per stage.
+    let ids: Vec<String> = recent.iter().map(|s| s.session.id.to_string()).collect();
+    if let Some(commands) = deadline.section(reader, "command durations", || {
+        polylogue_store::measure::time::command_times(reader, &ids)
+    }) {
+        let commands = commands
+            .into_iter()
+            .map(|c| BriefItem {
+                expansion: None,
+                attribution: None,
+                text: command_time_line(&c),
+                refs: Vec::new(),
+            })
+            .collect();
+        fit.section(
+            "Recorded command durations in those sessions (call to its result):",
+            commands,
+            "command durations",
+            &format!(
+                "polylogue {} --json",
+                polylogue_render::shell_quote(&format!(
+                    "cwd:{} | measure time",
+                    annotations::quoted(&here)
+                )),
+            ),
+        );
+    }
+    // Checks that failed in a checkout here with no later pass there.
+    if let Some(history) = brief.checks
+        && let Some(failing) = deadline.section(reader, "failing checks", || {
+            checks::failing(history, &dirs).map_err(StoreError::from)
+        })
+    {
+        let failing = failing
+            .into_iter()
+            .map(|c| {
+                let place = Path::new(&c.checkout)
+                    .file_name()
+                    .map_or(c.checkout.clone(), |n| n.to_string_lossy().into_owned());
+                let mut text = format!(
+                    "- {} {} in {place}: {} failed run{} since its last pass; latest {} (run {})",
+                    c.command,
+                    c.args,
+                    c.failures,
+                    if c.failures == 1 { "" } else { "s" },
+                    day(
+                        Timestamp::from_unix_ms(c.latest_at_ms),
+                        context.clock.day.zone()
+                    ),
+                    c.latest_run,
+                );
+                if let Some(failure) = &c.failure {
+                    let _ = write!(text, ": {failure}");
+                }
+                BriefItem {
+                    expansion: None,
+                    attribution: Some("devkit run history; not re-run".into()),
+                    text,
+                    refs: Vec::new(),
+                }
+            })
+            .collect();
+        fit.section(
+            "Checks that failed here with no later pass:",
+            failing,
+            "failing checks",
+            "cargo xtask history",
+        );
+    }
     let notices = deadline.section(reader, "notices", || {
         reader.pending_notice_candidates(&dirs, me.as_deref())
     });
@@ -2751,6 +3002,7 @@ fn search_brief(
     })
 }
 
+mod checks;
 mod recall;
 
 #[cfg(test)]

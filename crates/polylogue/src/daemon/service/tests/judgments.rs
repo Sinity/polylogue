@@ -114,6 +114,7 @@ fn the_operator_accepts_or_rejects_an_agents_note() {
             context: &operation,
             ranking_identity: None,
             near: None,
+            checks: None,
         },
         &[],
         &crate::brief::BriefRequest::SessionStart {

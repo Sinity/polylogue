@@ -177,5 +177,6 @@ A message reads as in progress only while no parse of it says it finished. A fin
 The **logical session** is the default unit of work: the root of a tree of `spawn`, `fork`, `continuation` and `resume` links, so one piece of work spread over subagents, forks, compactions and resumes reads as one thing. `reference` links never join it.
 
 - Listings, counts and measures show logical sessions, each expandable into its physical sessions; `physical:true` lists sessions one by one ([query.md](query.md#units-and-fields)).
+- A logical session is as recent as its latest session: its `last_active` is the latest `last_active` of the sessions it holds, so a root whose fork or continuation went on later is listed, shown and cut by that later activity. A physical session keeps its own.
 - References always name physical sessions exactly.
 - The stored root and depth are a derived product ([measures.md](measures.md#catalog)). Structural ancestry uses every explicit non-reference relation. Missing parents, conflicting parent identities and cycles produce typed unresolved results, with no chosen parent or cycle root. Copying content alone never changes the logical root.

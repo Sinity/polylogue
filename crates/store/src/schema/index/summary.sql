@@ -89,6 +89,15 @@ CREATE TABLE session_timing (
   last_stop_reason  TEXT
 ) STRICT;
 
+-- The moments one session was active: its clustered intervals, sorted and
+-- disjoint, so a selection's time unions them across sessions.
+CREATE TABLE session_active (
+  session_pk        INTEGER NOT NULL REFERENCES session(pk) ON DELETE CASCADE,
+  start_at          INTEGER NOT NULL,
+  end_at            INTEGER NOT NULL CHECK (end_at > start_at),
+  PRIMARY KEY (session_pk, start_at)
+) STRICT, WITHOUT ROWID;
+
 -- One time figure of one session for one party (human, model, tool).
 CREATE TABLE session_party_time (
   session_pk        INTEGER NOT NULL REFERENCES session(pk) ON DELETE CASCADE,
