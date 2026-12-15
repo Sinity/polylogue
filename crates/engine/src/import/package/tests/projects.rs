@@ -35,7 +35,7 @@ fn project_sidecar_declares_only_its_own_member() {
         .unwrap();
     assert!(report.work.errors.is_empty(), "{report:?}");
     // A dry run lists what the import would store: the sidecar alone.
-    assert_eq!(report.imported, [sidecar.clone()]);
+    assert_eq!(report.imported, std::slice::from_ref(&sidecar));
     let declared = report
         .members
         .iter()
