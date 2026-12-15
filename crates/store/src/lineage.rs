@@ -429,25 +429,36 @@ impl crate::read::Reader<'_> {
             .collect()
     }
 
-    /// The recorded session and the resumptions of that same work, in either direction.
-    pub fn logical_sessions(&self, session: &SessionId) -> Result<Vec<SessionId>> {
-        let ids: Vec<String> = self.conn()?.values(
-            "WITH RECURSIVE logical(id) AS (
-                SELECT ?1
-                UNION
-                SELECT CASE WHEN link.parent_id = logical.id THEN link.child_id ELSE link.parent_id END
-                FROM logical JOIN session_link link
-                    ON link.parent_id = logical.id OR link.child_id = logical.id
-                WHERE link.kind IN ('continuation', 'resume')
-             )
-             SELECT id FROM logical ORDER BY id",
+    /// The logical root of `session`: the stored or currently walked root
+    /// the query language merges it into, or the session itself while its
+    /// ancestry is unresolved.
+    pub fn logical_root(&self, session: &SessionId) -> Result<SessionId> {
+        let root: Option<String> = self.conn()?.value(
+            &format!(
+                "SELECT {} FROM session s WHERE s.id=?1",
+                crate::query::fields::logical_root_id("s")
+            ),
             [session.to_string()],
         )?;
+        root.map_or_else(
+            || Ok(session.clone()),
+            |id| SessionId::parse(&id).map_err(crate::StoreError::stored_data),
+        )
+    }
+
+    /// The sessions of `session`'s logical session: its root and every
+    /// session whose stored root that is, the same membership listings,
+    /// counts, measures and logical activity use; `session` itself always.
+    pub fn logical_sessions(&self, session: &SessionId) -> Result<Vec<SessionId>> {
+        let root = self.logical_root(session)?;
+        let ids: Vec<String> = self.conn()?.values(
+            "SELECT ?1 UNION SELECT ?2 UNION
+             SELECT s.id FROM session_lineage v JOIN session s ON s.pk=v.session_pk
+             WHERE v.root=?1 ORDER BY 1",
+            [root.to_string(), session.to_string()],
+        )?;
         ids.into_iter()
-            .map(|id| {
-                SessionId::parse(&id)
-                    .map_err(|error| crate::StoreError::stored_data(error.to_string()))
-            })
+            .map(|id| SessionId::parse(&id).map_err(crate::StoreError::stored_data))
             .collect()
     }
 

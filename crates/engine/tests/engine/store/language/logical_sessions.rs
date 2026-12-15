@@ -264,3 +264,35 @@ fn logical_activity_is_independent_of_summary_order() {
     let rows = |w: &WriterArchive| q(w, "sessions")["rows"].clone();
     assert_eq!(rows(&stepwise), rows(&once));
 }
+
+#[test]
+fn every_member_names_the_listing_s_logical_session() {
+    // Exclusion of a caller's own work and resume read the membership the
+    // listing merges by: from any member, spawned and forked ones included.
+    let w = logical_work();
+    for derived in [false, true] {
+        if derived {
+            w.writer.summarize().unwrap();
+        }
+        let pool = w.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        for member in ["codex:work-child", "codex:work-fork", "codex:work-resume"] {
+            let id = polylogue_model::SessionId::parse(member).unwrap();
+            assert_eq!(
+                reader.logical_root(&id).unwrap().to_string(),
+                "codex:work-root"
+            );
+            let members: Vec<String> = reader
+                .logical_sessions(&id)
+                .unwrap()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert!(members.contains(&member.to_owned()), "{member}");
+            assert!(!members.contains(&"codex:work-reference".to_owned()));
+            if derived {
+                assert_eq!(members.len(), 5, "{member}: {members:?}");
+            }
+        }
+    }
+}
