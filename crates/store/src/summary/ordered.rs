@@ -275,9 +275,8 @@ pub(crate) struct ResultRow {
 }
 
 impl CallRow {
-    /// Whether the call counts as an action of its session: a script call
-    /// counts through the commands it recorded, so a code call counts only
-    /// while the session holds no recorded command.
+    /// Whether the call is a code cell, which counts as an action through
+    /// the commands it ran (`session_sql::counts_as_action`).
     pub(crate) fn is_code(&self) -> bool {
         self.action.as_deref() == Some("code")
     }

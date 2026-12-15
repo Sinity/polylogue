@@ -501,6 +501,9 @@ pub(crate) struct Compiler<'a> {
     snippet_terms: Vec<SnippetTerms>,
     id_checks: Vec<IdCheck>,
     annotation_cutoffs: Vec<i64>,
+    /// The `seen_by:` cutoff of the annotation selection being lowered:
+    /// every row alias it reads through stands as of then.
+    annotations_as_of: Option<i64>,
     /// Fields shown beside each row because a condition or sort named them.
     shown: Vec<RowColumn>,
     current_fields: Option<Vec<String>>,
@@ -534,6 +537,7 @@ impl<'a> Compiler<'a> {
             resolved_times: Default::default(),
             id_checks: vec![],
             annotation_cutoffs: vec![],
+            annotations_as_of: None,
             shown: vec![],
             current_fields: None,
             aliases: 0,
@@ -603,7 +607,10 @@ impl<'a> Compiler<'a> {
 
     fn fresh(&mut self) -> Aliases {
         self.aliases += 1;
-        Aliases::suffixed(self.aliases)
+        Aliases {
+            as_of: self.annotations_as_of,
+            ..Aliases::suffixed(self.aliases)
+        }
     }
 
     fn lower_relation(
