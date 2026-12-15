@@ -459,22 +459,7 @@ impl ServerHandler for Server {
         context: RequestContext<RoleServer>,
     ) -> Result<CompleteResult, McpError> {
         let arguments = completion::arguments(request, &context)?;
-        let mut answer =
-            completion::answer(&self.target, arguments, deadline_ms(&context), &context.ct).await;
-        // A daemon of another protocol refuses completion as it refuses a
-        // tool call; the transport relaunches on the same tag.
-        if !self.relaunched
-            && let Err(error) = &mut answer
-            && let Some(Value::Object(data)) = &mut error.data
-            && data
-                .get("error")
-                .and_then(|failure| failure.get("code"))
-                .and_then(Value::as_str)
-                == Some(polylogue_model::Code::DaemonProtocolMismatch.as_str())
-        {
-            data.insert(RELAUNCH_TAG.into(), json!(true));
-        }
-        answer
+        completion::answer(&self.target, arguments, deadline_ms(&context), &context.ct).await
     }
 
     /// rmcp reads a request whose params do not fit its method as a custom
@@ -524,11 +509,6 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for EndsWithInput<T> {
         mut item: rmcp::service::TxJsonRpcMessage<RoleServer>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
         let mut display = None;
-        if let JsonRpcMessage::Error(error) = &mut item
-            && let Some(Value::Object(data)) = &mut error.error.data
-        {
-            mismatch = data.remove(RELAUNCH_TAG).is_some();
-        }
         if let JsonRpcMessage::Response(reply) = &mut item
             && let ServerResult::CallToolResult(call) = &mut reply.result
             && let Some(meta) = &mut call.meta
