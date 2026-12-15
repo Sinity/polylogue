@@ -51,6 +51,12 @@ struct ImportRun {
     stored: Vec<StoredImport>,
     /// Members handed on, refused ones included.
     members: usize,
+    /// Each container's directory entries while no member of it has been
+    /// accepted to carry them.
+    directories: std::collections::BTreeMap<
+        polylogue_model::BlobHash,
+        Vec<polylogue_store::ContainerDirectory>,
+    >,
 }
 
 /// Most members of one import committed in one group.
@@ -508,17 +514,33 @@ impl FileImport {
             stored: Vec::new(),
             original_stored: false,
             members: 0,
+            directories: Default::default(),
         }
     }
 
     /// Classifies one member and returns the original to store.
     fn import_member(
         run: &mut ImportRun,
-        member: package::Member,
+        mut member: package::Member,
         options: &ImportOptions,
         report: &mut ImportReport,
     ) -> Option<ImportItem> {
         run.members += 1;
+        // A container's directory entries travel with its first member; a
+        // refused member hands them to the next accepted one.
+        if let Some(place) = member.in_container.as_mut() {
+            if member.origin.is_none() {
+                if !place.directories.is_empty() {
+                    run.directories
+                        .entry(place.container)
+                        .or_default()
+                        .append(&mut place.directories);
+                }
+            } else if let Some(mut held) = run.directories.remove(&place.container) {
+                held.append(&mut place.directories);
+                place.directories = held;
+            }
+        }
         report.scratch_peak = report
             .scratch_peak
             .max(polylogue_store::staging::held_bytes());
