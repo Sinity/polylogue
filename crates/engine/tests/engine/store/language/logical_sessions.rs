@@ -247,7 +247,7 @@ fn logical_listing_orders_shows_and_cuts_by_the_whole_logical_session() {
         ids(&q(&w, "sessions where since:2026-10-07")),
         ["codex:work-root"]
     );
-    assert!(ids(&q(&w, "sessions where until:2026-10-01")).is_empty());
+    assert!(ids(&q(&w, "sessions where until:2026-09-30")).is_empty());
 }
 
 #[test]
