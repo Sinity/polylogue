@@ -25,7 +25,11 @@ pub struct Construct {
     pub unknown: &'static str,
     pub parameters: &'static [Parameter],
     validity: Validity,
+    /// Where the construct is tested and measured: for the generated
+    /// documentation, not for clients.
+    #[serde(skip)]
     pub tests: &'static [&'static str],
+    #[serde(skip)]
     pub figures: &'static [&'static str],
 }
 

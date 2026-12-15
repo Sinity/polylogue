@@ -108,7 +108,7 @@ impl clap_complete::engine::ValueCompleter for Query {
 
 /// How long one Tab waits for the daemon before offering the grammar alone.
 /// The completion class's budget is 50 ms per keystroke at p95
-/// (docs/latency.md); the wait is longer so that a loaded daemon still
+/// (docs/operations.md#latency-classes); the wait is longer so that a loaded daemon still
 /// answers with values, while a daemon that is down refuses at once.
 pub(crate) const KEYSTROKE_WAIT: Duration = Duration::from_millis(250);
 

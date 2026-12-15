@@ -115,7 +115,7 @@ struct Construct {
 - Read-time fields, units, measures and aggregates carry the same `Construct` in their registries.
 - The current [derived-data reference](derived.md) is rendered from the declarations and registries; a test fails when a stored table has no declaration or a declaration has no entry.
 - A registration test refuses an `Extracted` or `Judged` declaration without a recorded figure, and an `Exact` or `Parameterized` one without a named test.
-- `help fields [UNIT]` and `help --all` serve the catalog to people and agents through the CLI and MCP `help`. Each field's help is its `represents` sentence; its unknown word is its `unknown` rule.
+- `help fields [UNIT]` and `help --all` serve the catalog to people and agents through the CLI and MCP `help`. Each field's help is its `represents` sentence; its unknown word is its `unknown` rule. A field names its construct, and the first field computed by a construct carries its declaration (`construct_declaration`) without the test and figure references, which belong to `docs/derived.md`.
 
 ### Citation and figures
 

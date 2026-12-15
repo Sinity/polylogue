@@ -32,7 +32,6 @@ pub struct Bundle {
     header: ReadHeader,
     manifest: Option<Manifest>,
     format: Format,
-    with_blobs: bool,
     items: Option<ExportItems>,
     received: Counts,
     failed: bool,
@@ -46,12 +45,7 @@ fn parent_of(path: &Path) -> &Path {
 }
 
 impl Bundle {
-    pub fn new(
-        destination: &Path,
-        mut header: ReadHeader,
-        format: Format,
-        with_blobs: bool,
-    ) -> Result<Self> {
+    pub fn new(destination: &Path, mut header: ReadHeader, format: Format) -> Result<Self> {
         let parent = parent_of(destination);
         let staging = tempfile::Builder::new()
             .prefix(".polylogue-bundle-")
@@ -70,7 +64,9 @@ impl Bundle {
                 Counts::default(),
                 Flags {
                     format,
-                    with_blobs,
+                    // The CLI's bundles always carry the blobs their
+                    // records name.
+                    with_blobs: true,
                     read: *options,
                 },
                 None,
@@ -95,7 +91,6 @@ impl Bundle {
             header,
             manifest: Some(manifest),
             format,
-            with_blobs,
             items: Some(items),
             received: Counts::default(),
             failed: false,
@@ -214,12 +209,12 @@ impl Bundle {
         self.items
             .as_mut()
             .expect("open staging")
-            .push_ordered(0..bytes.len() as u64, key, alternate, reference, &bytes)
+            .push_grouped(0..bytes.len() as u64, key, alternate, reference, &bytes)
             .map_err(|e| self.error(e))
     }
     /// Chunks are contiguous per hash; each descriptor is checked at finish.
     pub fn blob_chunk(&mut self, hash: BlobHash, offset: u64, bytes: &[u8]) -> Result<()> {
-        if !self.with_blobs || self.failed {
+        if self.failed {
             return Err(self.error("unexpected blob bytes"));
         }
         let path = self.staging.join("blobs").join(hash.to_string());
@@ -317,9 +312,6 @@ impl Bundle {
         let mut manifest = self.manifest.take().expect("open bundle");
         manifest.counts = counts;
         manifest.coverage = footer.coverage.clone();
-        if matches!(self.format, Format::Markdown | Format::Html) {
-            self.write_records_member(&mut inventory)?;
-        }
         if self.format != Format::Jsonl {
             self.write_grouped_members(&mut inventory, footer)?;
         }
@@ -327,9 +319,15 @@ impl Bundle {
     }
 
     /// Counts the records and checks each blob's bytes against its
-    /// descriptor, listing each blob in the inventory.
+    /// descriptor, listing each blob in the inventory; a rendered bundle's
+    /// `records.jsonl` is written in the same pass.
     fn write_blob_members(&mut self, inventory: &mut File) -> std::result::Result<Counts, String> {
         let mut counts = Counts::default();
+        let mut records = if matches!(self.format, Format::Markdown | Format::Html) {
+            Some(File::create(self.staging.join("records.jsonl")).map_err(string)?)
+        } else {
+            None
+        };
         self.items
             .as_mut()
             .expect("open staging")
@@ -338,11 +336,11 @@ impl Bundle {
         while let Some(item) = self.next()? {
             if let Some(record) = item.record() {
                 counts.count_output(record).map_err(string)?;
+                if let Some(records) = &mut records {
+                    line(records, record)?;
+                }
             }
             if let Some(Record::Blob(blob)) = item.record() {
-                if !self.with_blobs {
-                    return Err("blob descriptor without with_blobs".into());
-                }
                 let expected = format!("blobs/{}", blob.file.hash);
                 if blob.file.path != expected {
                     return Err("unexpected blob path".into());
@@ -382,31 +380,19 @@ impl Bundle {
                 }
             }
         }
-        Ok(counts)
-    }
-
-    /// `records.jsonl` beside a rendered bundle's pages.
-    fn write_records_member(&mut self, inventory: &mut File) -> std::result::Result<(), String> {
-        let mut records = File::create(self.staging.join("records.jsonl")).map_err(string)?;
-        self.items
-            .as_mut()
-            .expect("open staging")
-            .reset(Order::Primary)
-            .map_err(string)?;
-        while let Some(item) = self.next()? {
-            if let Some(record) = item.record() {
-                line(&mut records, record)?;
-            }
+        if let Some(records) = records {
+            // Listed only once every blob is verified.
+            records.sync_all().map_err(string)?;
+            line(
+                inventory,
+                &InventoryRecord {
+                    kind: MemberKind::Records,
+                    reference: None,
+                    file: describe(&self.staging, "records.jsonl")?,
+                },
+            )?;
         }
-        records.sync_all().map_err(string)?;
-        line(
-            inventory,
-            &InventoryRecord {
-                kind: MemberKind::Records,
-                reference: None,
-                file: describe(&self.staging, "records.jsonl")?,
-            },
-        )
+        Ok(counts)
     }
 
     /// One member per session or group: its records as JSON, or its page as
@@ -420,7 +406,7 @@ impl Bundle {
             self.items
                 .as_mut()
                 .expect("open staging")
-                .reset(Order::Alternate)
+                .reset(Order::Grouped)
                 .map_err(string)?;
             let mut pending = self.next()?;
             let rendered = matches!(self.format, Format::Markdown | Format::Html);
@@ -477,65 +463,71 @@ impl Bundle {
                 } else {
                     None
                 };
-                let mut header = first
-                    .parts()
-                    .iter()
-                    .find_map(|part| {
-                        if let ReadPart::Header(header) = part {
-                            Some(header.clone())
+                // JSON groups have no encoder, so they need no header.
+                let mut target = None;
+                let mut encoder = match rendered_file.as_mut() {
+                    None => None,
+                    Some(file) => {
+                        let mut header = first
+                            .parts()
+                            .iter()
+                            .find_map(|part| {
+                                if let ReadPart::Header(header) = part {
+                                    Some(header.clone())
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or_else(|| self.header.clone());
+                        header.target = reference(&first).to_owned();
+                        let session_record = if let Some(id) = first.record().and_then(session_id) {
+                            self.items
+                                .as_ref()
+                                .expect("open staging")
+                                .source_item(&format!("session:{id}"))
+                                .map_err(string)?
+                                .map(|item| {
+                                    serde_json::from_reader::<_, ReadRecord>(item.reader)
+                                        .map_err(string)
+                                })
+                                .transpose()?
                         } else {
                             None
+                        };
+                        if let Some(Record::Session(s)) =
+                            session_record.as_ref().and_then(ReadRecord::record)
+                        {
+                            header.kind = HeaderKind::Session {
+                                session: Box::new(s.session.clone()),
+                            };
+                            header.target = s.reference.clone();
+                            header.title = s
+                                .session
+                                .title
+                                .as_ref()
+                                .map(|t| ValueState::known(t.text.clone()))
+                                .unwrap_or_default();
                         }
-                    })
-                    .unwrap_or_else(|| self.header.clone());
-                header.target = reference(&first).to_owned();
-                let session_record = if let Some(id) = first.record().and_then(session_id) {
-                    self.items
-                        .as_ref()
-                        .expect("open staging")
-                        .source_item(&format!("session:{id}"))
-                        .map_err(string)?
-                        .map(|item| {
-                            serde_json::from_reader::<_, ReadRecord>(item.reader).map_err(string)
-                        })
-                        .transpose()?
-                } else {
-                    None
-                };
-                if let Some(Record::Session(s)) =
-                    session_record.as_ref().and_then(ReadRecord::record)
-                {
-                    header.kind = HeaderKind::Session {
-                        session: Box::new(s.session.clone()),
-                    };
-                    header.target = s.reference.clone();
-                    header.title = s
-                        .session
-                        .title
-                        .as_ref()
-                        .map(|t| ValueState::known(t.text.clone()))
-                        .unwrap_or_default();
-                }
-                let mut encoder = rendered_file
-                    .as_mut()
-                    .map(|file| {
-                        polylogue_render::Encoder::new(
-                            &header,
-                            if self.format == Format::Html {
-                                polylogue_render::Format::Html
-                            } else {
-                                polylogue_render::Format::Markdown
-                            },
-                            polylogue_render::EncodeOptions {
-                                commands: Some(crate::commands::declarations()),
-                                standalone_html: true,
-                                ..Default::default()
-                            },
-                            file,
+                        target = Some(header.target.clone());
+                        Some(
+                            polylogue_render::Encoder::new(
+                                &header,
+                                if self.format == Format::Html {
+                                    polylogue_render::Format::Html
+                                } else {
+                                    polylogue_render::Format::Markdown
+                                },
+                                polylogue_render::EncodeOptions {
+                                    commands: Some(crate::commands::declarations()),
+                                    standalone_html: true,
+                                    ..Default::default()
+                                },
+                                file,
+                            )
+                            .map_err(string)?,
                         )
-                    })
-                    .transpose()
-                    .map_err(string)?;
+                    }
+                };
                 let mut current = Some(first);
                 let mut separator = false;
                 while let Some(item) = current.take() {
@@ -593,7 +585,7 @@ impl Bundle {
                         inventory,
                         &InventoryRecord {
                             kind: MemberKind::Rendered,
-                            reference: Some(header.target.clone()),
+                            reference: target.take(),
                             file: describe(&self.staging, &path)?,
                         },
                     )?;

@@ -355,10 +355,22 @@ fn entries(subject: &str, unit: Option<Unit>) -> Result<Vec<Value>, String> {
             "session_fields": u.in_session,
             "relations": u.relations.iter().map(|r| json!({"prefix": r.prefix, "unit": r.target})).collect::<Vec<_>>(),
         })).collect(),
-        "fields" => fields::FIELDS.iter().filter(|f| unit.is_none_or(|u| u == f.unit)).map(|f| json!({
-            "unit": f.unit, "name": f.name, "kind": f.kind, "values": f.values, "help": f.help,
-            "construct": fields::construct(f),
-        })).collect(),
+        // A construct is declared on the first field it computes; later
+        // fields name it.
+        "fields" => {
+            let mut declared = std::collections::BTreeSet::new();
+            fields::FIELDS.iter().filter(|f| unit.is_none_or(|u| u == f.unit)).map(|f| {
+                let construct = fields::construct(f);
+                let mut entry = json!({
+                    "unit": f.unit, "name": f.name, "kind": f.kind, "values": f.values, "help": f.help,
+                    "construct": construct.map(|c| c.name),
+                });
+                if let Some(construct) = construct.filter(|c| declared.insert(c.name)) {
+                    entry["construct_declaration"] = json!(construct);
+                }
+                entry
+            }).collect()
+        },
         // The measures follow the transforms: `| measure NAME` ends a query.
         "transforms" => polylogue_query::catalog::TRANSFORMS
             .iter()
@@ -396,7 +408,7 @@ fn entries(subject: &str, unit: Option<Unit>) -> Result<Vec<Value>, String> {
                         .find(|description| description.spec.name == c.name);
                     json!({
                         "kind": "command", "name": c.name, "help": c.help,
-                        "tool": c.tool.map(commands::Tool::name), "http": c.http, "writes": c.writes,
+                        "tool": c.tool.map(commands::ToolAccess::name), "http": c.http, "writes": c.writes,
                         "arguments": description.map(|d| d.input_schema.clone()),
                         "unlisted": description.map(|d| unlisted(&d.spec.arguments)).unwrap_or_default(),
                         "answer": description.map(|d| d.output_schema.clone()),

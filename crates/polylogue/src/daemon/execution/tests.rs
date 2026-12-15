@@ -291,7 +291,7 @@ fn an_authored_write_commits_with_an_expired_read_deadline() {
     )
     .id(id.clone().as_ref())
     .by_operator();
-    // A pure write has no read deadline (docs/latency.md, writes and deadlines).
+    // A pure write has no read deadline (docs/operations.md#writes-and-deadlines).
     call.request.deadline = command_surface::Deadline::Milliseconds(0);
     let response = call.answer(&daemon.daemon);
     crate::test_answers::ok(response);

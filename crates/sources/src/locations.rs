@@ -19,8 +19,6 @@ pub struct Tool {
     /// Whether a git working tree inside the home is the user's own project
     /// rather than the tool's data.
     pub user_projects: bool,
-    /// The origin whose parser reads the tool's other files it can open.
-    pub parsed_by: Option<&'static str>,
     /// The origin of the tool's compressed (`.zst`) files.
     pub compressed: Option<&'static str>,
 }
@@ -423,7 +421,6 @@ pub static TOOLS: &[Tool] = &[
         profiles: None,
         other_roots: &[],
         user_projects: true,
-        parsed_by: None,
         compressed: None,
         root: crate::claude_code::ROOT,
         locations: &[
@@ -480,7 +477,6 @@ pub static TOOLS: &[Tool] = &[
         profiles: None,
         other_roots: &[crate::codex::database::ROOT],
         user_projects: false,
-        parsed_by: None,
         compressed: Some("codex-compressed"),
         root: crate::codex::ROOT,
         locations: &[
@@ -527,7 +523,6 @@ pub static TOOLS: &[Tool] = &[
         profiles: None,
         other_roots: &[],
         user_projects: false,
-        parsed_by: None,
         compressed: None,
         root: Root {
             env: None,
@@ -562,7 +557,6 @@ pub static TOOLS: &[Tool] = &[
         profiles: None,
         other_roots: &[],
         user_projects: false,
-        parsed_by: None,
         compressed: None,
         root: Root {
             env: None,
@@ -579,7 +573,6 @@ pub static TOOLS: &[Tool] = &[
         profiles: None,
         other_roots: &[],
         user_projects: false,
-        parsed_by: None,
         compressed: None,
         root: Root {
             env: None,
@@ -593,7 +586,6 @@ pub static TOOLS: &[Tool] = &[
         profiles: None,
         other_roots: &[],
         user_projects: false,
-        parsed_by: None,
         compressed: None,
         root: Root {
             env: None,
@@ -617,7 +609,6 @@ pub static TOOLS: &[Tool] = &[
         profiles: Some("profiles"),
         other_roots: &[],
         user_projects: false,
-        parsed_by: None,
         compressed: None,
         root: HERMES_ROOT,
         locations: &[
@@ -657,7 +648,6 @@ pub static TOOLS: &[Tool] = &[
         profiles: None,
         other_roots: &[],
         user_projects: false,
-        parsed_by: None,
         compressed: None,
         root: Root {
             env: None,
@@ -689,7 +679,6 @@ pub static TOOLS: &[Tool] = &[
         profiles: None,
         other_roots: &[],
         user_projects: false,
-        parsed_by: None,
         compressed: None,
         root: Root {
             env: None,
@@ -705,7 +694,6 @@ pub static TOOLS: &[Tool] = &[
         profiles: None,
         other_roots: &[],
         user_projects: false,
-        parsed_by: None,
         compressed: None,
         root: crate::direct_llm_api::ROOT,
         locations: &[],
@@ -721,7 +709,6 @@ pub static TOOLS: &[Tool] = &[
         profiles: None,
         other_roots: &[],
         user_projects: false,
-        parsed_by: None,
         compressed: None,
         root: Root {
             env: None,

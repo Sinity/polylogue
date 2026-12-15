@@ -453,7 +453,7 @@ fn server_instructions_are_the_card_naming_every_tool() {
     let info = Peer::start(&HomePaths::of(temp.path())).request(initialize());
     let text = info["result"]["instructions"].as_str().unwrap();
     assert_eq!(text, crate::manual::card());
-    for tool in [Tool::Read, Tool::Write, Tool::Act] {
+    for tool in [ToolAccess::Read, ToolAccess::Write, ToolAccess::Act] {
         assert!(text.contains(tool.name()), "{}", tool.name());
     }
     assert!(text.contains("operation defaults to \"rows\""));

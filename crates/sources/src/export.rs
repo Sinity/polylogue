@@ -711,13 +711,11 @@ pub fn refused(error: String, length: u64) -> crate::parse::ParseStep {
         "export",
         &polylogue_model::RecordOutcome::unreadable(format!("malformed JSON: {error}")),
     );
-    crate::parse::ParseStep {
-        output: Default::default(),
-        counts: records.finish().expect("refusal counted"),
-        start: 0,
-        consumed: length,
-        repeats_whole_conversations: false,
-    }
+    crate::parse::ParseStep::whole(
+        Default::default(),
+        records.finish().expect("refusal counted"),
+        length,
+    )
 }
 
 #[cfg(test)]

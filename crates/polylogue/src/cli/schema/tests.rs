@@ -26,7 +26,7 @@ fn infer_and_unread_share_typed_requests_and_keep_local_output_off_remote_surfac
         wire,
         json!({"origin":"claude-code","input":["opaque:input"],"revision":2,"field":["named"]})
     );
-    assert!(command.tool == Some(crate::commands::Tool::Read) && command.http);
+    assert!(command.tool == Some(crate::commands::ToolAccess::Read) && command.http);
     // MCP and HTTP requests carry the input schema's fields; `--to`
     // acts on the calling machine and is not one of them.
     let declared = crate::commands::declarations()
@@ -112,6 +112,7 @@ fn explicit_local_artifacts_are_reusable_for_diff_without_archive_access() {
         diff(
             command,
             &values,
+            serde_json::from_value(values.request.arguments.clone()).unwrap(),
             crate::config::OutputConfig::new(false, false, false, None),
             true
         ),
@@ -175,6 +176,7 @@ fn artifact_diff_reports_type_changes_in_empty_tables() {
         diff(
             command,
             &values,
+            serde_json::from_value(values.request.arguments.clone()).unwrap(),
             crate::config::OutputConfig::new(false, false, false, None),
             true
         ),

@@ -29,11 +29,12 @@ pub struct ExportItems {
     kept: bool,
 }
 
-/// Closed scan orders over the same staged payload bytes.
+/// Closed scan orders over the same staged payload bytes. `Grouped` reads
+/// only the items pushed with a group key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Order {
     Primary,
-    Alternate,
+    Grouped,
 }
 
 pub struct ExportItem {
@@ -83,10 +84,10 @@ impl ExportItems {
         })?;
         db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA cache_size=-1024;
             PRAGMA mmap_size=0; PRAGMA temp_store=FILE;
-            CREATE TABLE IF NOT EXISTS item(ordinal INTEGER PRIMARY KEY, source_key TEXT UNIQUE, sort BLOB NOT NULL, alternate_sort BLOB NOT NULL,
+            CREATE TABLE IF NOT EXISTS item(ordinal INTEGER PRIMARY KEY, source_key TEXT UNIQUE, sort BLOB NOT NULL, grouped_sort BLOB,
                 start INTEGER NOT NULL, end INTEGER NOT NULL, compressed_start INTEGER NOT NULL, compressed_end INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS item_order ON item(sort,ordinal);
-            CREATE INDEX IF NOT EXISTS item_alternate_order ON item(alternate_sort,ordinal);
+            CREATE INDEX IF NOT EXISTS item_grouped_order ON item(grouped_sort,ordinal) WHERE grouped_sort IS NOT NULL;
             CREATE TABLE IF NOT EXISTS message_first_session(message TEXT PRIMARY KEY,session TEXT NOT NULL) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS previous(session TEXT PRIMARY KEY,message TEXT NOT NULL) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,rank BLOB NOT NULL,data BLOB NOT NULL) WITHOUT ROWID; BEGIN;")?;
@@ -133,15 +134,27 @@ impl ExportItems {
         source_key: Option<&str>,
         raw: &[u8],
     ) -> Result<()> {
-        self.push_ordered(range, key.clone(), key, source_key, raw)
+        self.push_item(range, key, None, source_key, raw)
     }
 
-    /// Two traversal orders share one compressed payload and source identity.
-    pub fn push_ordered(
+    /// Stage an item that [`Order::Grouped`] also reads, by `group_key`.
+    /// Both orders share one compressed payload and source identity.
+    pub fn push_grouped(
         &mut self,
         range: Range<u64>,
         key: Vec<u8>,
-        alternate_key: Vec<u8>,
+        group_key: Vec<u8>,
+        source_key: Option<&str>,
+        raw: &[u8],
+    ) -> Result<()> {
+        self.push_item(range, key, Some(group_key), source_key, raw)
+    }
+
+    fn push_item(
+        &mut self,
+        range: Range<u64>,
+        key: Vec<u8>,
+        group_key: Option<Vec<u8>>,
         source_key: Option<&str>,
         raw: &[u8],
     ) -> Result<()> {
@@ -161,7 +174,7 @@ impl ExportItems {
         self.db
             .prepare_cached(
                 "INSERT INTO item VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
-             ON CONFLICT(source_key) DO UPDATE SET ordinal=excluded.ordinal,sort=excluded.sort,alternate_sort=excluded.alternate_sort,
+             ON CONFLICT(source_key) DO UPDATE SET ordinal=excluded.ordinal,sort=excluded.sort,grouped_sort=excluded.grouped_sort,
                 start=excluded.start,end=excluded.end,compressed_start=excluded.compressed_start,
                 compressed_end=excluded.compressed_end",
             )?
@@ -169,7 +182,7 @@ impl ExportItems {
                 self.ordinal,
                 source_key,
                 key,
-                alternate_key,
+                group_key,
                 range.start as i64,
                 range.end as i64,
                 start as i64,
@@ -208,7 +221,7 @@ impl ExportItems {
         let (sort, ordinal) = self.cursor.clone().unwrap_or((vec![], -1));
         let column = match self.order {
             Order::Primary => "sort",
-            Order::Alternate => "alternate_sort",
+            Order::Grouped => "grouped_sort",
         };
         // The next item with the same sort key, else the first with a larger
         // one: two seeks on the order's index. A row-value comparison seeks

@@ -91,7 +91,7 @@ fn bundle_selection_keeps_repeated_occurrences_when_records_are_deduplicated() {
             .collect(),
     )
     .unwrap();
-    let mut sink = Bundle::new(&destination, begin, Format::Jsonl, false).unwrap();
+    let mut sink = Bundle::new(&destination, begin, Format::Jsonl).unwrap();
     for id in ["b", "a", "b"] {
         sink.push(session(id)).unwrap();
     }
@@ -117,7 +117,7 @@ fn bundle_formats_pin_inventory_and_keep_source_records() {
     for format in [Format::Json, Format::Jsonl, Format::Markdown, Format::Html] {
         let root = tempfile::tempdir().unwrap();
         let destination = root.path().join("bundle");
-        let mut sink = Bundle::new(&destination, begin(), format, false).unwrap();
+        let mut sink = Bundle::new(&destination, begin(), format).unwrap();
         sink.push(session("a/../b")).unwrap();
         sink.push(session("last")).unwrap();
         sink.finish(complete(2)).unwrap();
@@ -156,11 +156,11 @@ fn bundle_formats_pin_inventory_and_keep_source_records() {
 fn final_count_failure_and_disconnect_preserve_previous_bundle_and_staging() {
     let root = tempfile::tempdir().unwrap();
     let destination = root.path().join("bundle");
-    let mut first = Bundle::new(&destination, begin(), Format::Json, false).unwrap();
+    let mut first = Bundle::new(&destination, begin(), Format::Json).unwrap();
     first.push(session("previous")).unwrap();
     first.finish(complete(1)).unwrap();
     let original = fs::read(destination.join("manifest.json")).unwrap();
-    let mut failed = Bundle::new(&destination, begin(), Format::Json, false).unwrap();
+    let mut failed = Bundle::new(&destination, begin(), Format::Json).unwrap();
     let staging = failed.staging().to_owned();
     failed.push(session("new")).unwrap();
     assert_eq!(
@@ -185,7 +185,7 @@ fn final_count_failure_and_disconnect_preserve_previous_bundle_and_staging() {
         fs::read(destination.join("manifest.json")).unwrap(),
         original
     );
-    let mut disconnected = Bundle::new(&destination, begin(), Format::Json, false).unwrap();
+    let mut disconnected = Bundle::new(&destination, begin(), Format::Json).unwrap();
     let staging = disconnected.staging().to_owned();
     disconnected.push(session("disconnected")).unwrap();
     drop(disconnected);
@@ -206,7 +206,7 @@ fn replacement_atomically_exchanges_complete_directories() {
     let root = tempfile::tempdir().unwrap();
     let destination = root.path().join("bundle");
     for name in ["old", "new"] {
-        let mut sink = Bundle::new(&destination, begin(), Format::Json, false).unwrap();
+        let mut sink = Bundle::new(&destination, begin(), Format::Json).unwrap();
         let staging = sink.staging().to_owned();
         sink.push(session(name)).unwrap();
         sink.finish(complete(1)).unwrap();
@@ -223,7 +223,7 @@ fn unrelated_directories_and_symlinks_are_refused() {
     let destination = root.path().join("unrelated");
     fs::create_dir(&destination).unwrap();
     fs::write(destination.join("keep"), b"operator bytes").unwrap();
-    let refused = Bundle::new(&destination, begin(), Format::Json, false)
+    let refused = Bundle::new(&destination, begin(), Format::Json)
         .err()
         .unwrap();
     assert_eq!(
@@ -236,15 +236,13 @@ fn unrelated_directories_and_symlinks_are_refused() {
     );
     // A link to a valid bundle is refused for being a link.
     let real = root.path().join("real");
-    let mut sink = Bundle::new(&real, begin(), Format::Json, false).unwrap();
+    let mut sink = Bundle::new(&real, begin(), Format::Json).unwrap();
     sink.push(session("kept")).unwrap();
     sink.finish(complete(1)).unwrap();
     let manifest_bytes = fs::read(real.join("manifest.json")).unwrap();
     let link = root.path().join("link");
     std::os::unix::fs::symlink(&real, &link).unwrap();
-    let refused = Bundle::new(&link, begin(), Format::Json, false)
-        .err()
-        .unwrap();
+    let refused = Bundle::new(&link, begin(), Format::Json).err().unwrap();
     assert_eq!(refused.message, "destination must be a bundle directory");
     assert_eq!(
         fs::read(real.join("manifest.json")).unwrap(),
@@ -255,7 +253,7 @@ fn unrelated_directories_and_symlinks_are_refused() {
 fn blob_hash_failure_writes_nothing_and_offsets_are_checked() {
     let root = tempfile::tempdir().unwrap();
     let destination = root.path().join("bundle");
-    let mut sink = Bundle::new(&destination, begin(), Format::Json, true).unwrap();
+    let mut sink = Bundle::new(&destination, begin(), Format::Json).unwrap();
     let hash = BlobHash::of(b"correct");
     sink.blob_chunk(hash, 0, b"altered").unwrap();
     sink.push(ReadRecord::Original {
@@ -283,7 +281,7 @@ fn blob_hash_failure_writes_nothing_and_offsets_are_checked() {
         "blob bytes do not match descriptor"
     );
     assert!(!destination.exists());
-    let mut sink = Bundle::new(&destination, begin(), Format::Json, true).unwrap();
+    let mut sink = Bundle::new(&destination, begin(), Format::Json).unwrap();
     sink.blob_chunk(hash, 0, b"c").unwrap();
     sink.blob_chunk(hash, 1, b"orrect").unwrap();
     assert_eq!(
@@ -295,12 +293,12 @@ fn blob_hash_failure_writes_nothing_and_offsets_are_checked() {
 fn duplicate_frames_deduplicate_content_and_conflicts_poison_delivery() {
     let root = tempfile::tempdir().unwrap();
     let destination = root.path().join("bundle");
-    let mut sink = Bundle::new(&destination, begin(), Format::Json, false).unwrap();
+    let mut sink = Bundle::new(&destination, begin(), Format::Json).unwrap();
     sink.push(session("one")).unwrap();
     sink.push(session("one")).unwrap();
     sink.finish(complete(2)).unwrap();
     assert_eq!(manifest(&destination).counts.sessions, 1);
-    let mut sink = Bundle::new(&destination, begin(), Format::Json, false).unwrap();
+    let mut sink = Bundle::new(&destination, begin(), Format::Json).unwrap();
     sink.push(session("one")).unwrap();
     let mut changed = session("one");
     if let ReadRecord::Original { record, .. } = &mut changed
@@ -353,7 +351,7 @@ fn sparse_records_union_in_the_physical_session_and_preserve_the_body_source() {
     second.block_ordinals.remove(0);
     let root = tempfile::tempdir().unwrap();
     let destination = root.path().join("bundle");
-    let mut sink = Bundle::new(&destination, begin(), Format::Json, false).unwrap();
+    let mut sink = Bundle::new(&destination, begin(), Format::Json).unwrap();
     sink.push(session("owner")).unwrap();
     for record in [second, first.clone(), full.clone(), first] {
         sink.push(ReadRecord::Original {
@@ -383,7 +381,7 @@ fn blob_chunks_are_pinned_and_unclaimed_bytes_are_refused() {
     let root = tempfile::tempdir().unwrap();
     let destination = root.path().join("bundle");
     let hash = BlobHash::of(b"complete");
-    let mut sink = Bundle::new(&destination, begin(), Format::Jsonl, true).unwrap();
+    let mut sink = Bundle::new(&destination, begin(), Format::Jsonl).unwrap();
     sink.blob_chunk(hash, 0, b"com").unwrap();
     sink.blob_chunk(hash, 3, b"plete").unwrap();
     sink.push(ReadRecord::Original {
@@ -410,7 +408,7 @@ fn blob_chunks_are_pinned_and_unclaimed_bytes_are_refused() {
         fs::read(destination.join(format!("blobs/{hash}"))).unwrap(),
         b"complete"
     );
-    let mut sink = Bundle::new(&destination, begin(), Format::Jsonl, true).unwrap();
+    let mut sink = Bundle::new(&destination, begin(), Format::Jsonl).unwrap();
     sink.blob_chunk(hash, 0, b"unclaimed").unwrap();
     assert_eq!(
         sink.finish(complete(0)).unwrap_err().message,
@@ -423,10 +421,10 @@ fn blob_chunks_are_pinned_and_unclaimed_bytes_are_refused() {
 fn injected_member_write_failure_keeps_previous_destination() {
     let root = tempfile::tempdir().unwrap();
     let destination = root.path().join("bundle");
-    let mut sink = Bundle::new(&destination, begin(), Format::Json, false).unwrap();
+    let mut sink = Bundle::new(&destination, begin(), Format::Json).unwrap();
     sink.push(session("old")).unwrap();
     sink.finish(complete(1)).unwrap();
-    let mut sink = Bundle::new(&destination, begin(), Format::Json, false).unwrap();
+    let mut sink = Bundle::new(&destination, begin(), Format::Json).unwrap();
     let staging = sink.staging().to_owned();
     sink.push(session("new")).unwrap();
     fs::write(staging.join("codex"), b"fault: directory cannot be created").unwrap();
@@ -441,7 +439,7 @@ fn presentation_omissions_render_without_source_payload() {
     for format in [Format::Json, Format::Jsonl, Format::Markdown, Format::Html] {
         let root = tempfile::tempdir().unwrap();
         let destination = root.path().join("bundle");
-        let mut sink = Bundle::new(&destination, begin(), format, false).unwrap();
+        let mut sink = Bundle::new(&destination, begin(), format).unwrap();
         sink.push(ReadRecord::Presentation {
             parts: vec![ReadPart::Item(ReadItem {
                 source: Source::record("document:omitted"),
