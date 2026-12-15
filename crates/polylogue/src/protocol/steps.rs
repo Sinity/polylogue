@@ -309,6 +309,9 @@ pub struct ResumeStep {
     /// With in: interrupt the session once the new one runs
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stop_source: bool,
+    /// Open the harness's own fork of the session: a new session sharing its history
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fork: bool,
 }
 
 #[cfg(test)]

@@ -124,7 +124,7 @@ Each verb takes a fixed number of words after it, then its options; only `save`'
 | `send` | 1: `TEXT` | `--about`, `--attach`, `--hosted-before TIME` (submit at once to one exact hosted session before that RFC 3339 instant); planned: `--page`, `--section` |
 | `answer` | 1: `allow`, `deny`, or quoted text | `--reason`, `--standing` |
 | `interrupt` | 0 | — |
-| `resume` | 0 | `--in HARNESS`, and with it `--at`, `--cwd`, `--stop-source`; with no selection `--cwd`, `--for`, `--page-size`, `--cursor`; planned: `--fork`, `--anyway` |
+| `resume` | 0 | `--in HARNESS`, and with it `--at`, `--cwd`, `--stop-source`; with no selection `--cwd`, `--for`, `--page-size`, `--cursor`; `--fork`; planned: `--anyway` |
 
 Line options on every line: `--json`, `--deadline MS|none`, `--request-id ID`, `--dry-run`, `--explain`, `--wait D`, `--all`. Listing options, before the first verb: `--page-size N`, `--fields a,b`, `--why`, `--to`, `--cursor`, `--budget`. The same concept has the same option name on every verb and command that has it ([Option names](#option-names)). Boolean line and listing flags accept explicit values, such as `--all=false` and `--why=true`. `--deadline` takes milliseconds or `none` on every surface; a value written as a duration (`--deadline 40s`) is refused with the milliseconds it is and, on a line, the line with that value.
 

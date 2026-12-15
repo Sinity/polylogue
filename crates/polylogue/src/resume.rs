@@ -33,19 +33,30 @@ pub struct Command {
     pub cwd: Option<String>,
 }
 
-/// The harness's own resume command for a session, when it has one; an
-/// error when building it refused the session's native ID.
+/// Whether a harness resume reopens the session itself or opens the
+/// harness's own fork of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reopen {
+    Session,
+    Fork,
+}
+
+/// The harness's own resume (or fork) command for a session, when it has
+/// one; an error when building it refused the session's native ID.
 fn harness_resume(
     session: &SessionId,
     cwd: Option<&str>,
+    reopen: Reopen,
 ) -> Result<Option<Command>, polylogue_model::live::channel::UnsafeNativeId> {
     let Some(harness) = polylogue_model::live::channel::harness(session.origin().as_str()) else {
         return Ok(None);
     };
-    let Some(mut argv) = harness
-        .resume_command(session.native().as_str(), None)?
-        .map(Vec::into_iter)
-    else {
+    let native = session.native().as_str();
+    let argv = match reopen {
+        Reopen::Session => harness.resume_command(native, None)?,
+        Reopen::Fork => harness.fork_command(native)?,
+    };
+    let Some(mut argv) = argv.map(Vec::into_iter) else {
         return Ok(None);
     };
     Ok(argv.next().map(|program| Command {
@@ -61,7 +72,7 @@ fn harness_resume(
 pub fn unsafe_native_id(
     session: &SessionId,
 ) -> Option<polylogue_model::live::channel::UnsafeNativeId> {
-    harness_resume(session, None).err()
+    harness_resume(session, None, Reopen::Session).err()
 }
 
 /// How to continue a session: its harness resume command if any, and the
@@ -74,14 +85,16 @@ pub struct Plan {
     pub context_assisted: Command,
 }
 
-pub fn plan(reader: &Reader<'_>, session: &SessionId) -> Result<Plan, StoreError> {
+pub fn plan(reader: &Reader<'_>, session: &SessionId, reopen: Reopen) -> Result<Plan, StoreError> {
     reader
         .session(session)?
         .ok_or_else(|| StoreError::NotFound(format!("session {session}")))?;
     let cwd = reader.resume_directory(session)?;
     Ok(Plan {
         session: session.clone(),
-        harness_command: harness_resume(session, cwd.as_deref()).ok().flatten(),
+        harness_command: harness_resume(session, cwd.as_deref(), reopen)
+            .ok()
+            .flatten(),
         context_assisted: Command {
             program: "polylogue".into(),
             args: vec![

@@ -239,6 +239,13 @@ reasons! {
         "this request ID already names a different operation";
     ResumeOptionsNeedIn "resume_options_need_in" => BadRequest {}
         "resume --at, --cwd and --stop-source apply only with --in HARNESS";
+    /// `resume --fork` names one session and opens it in its own harness.
+    ResumeForkOptions "resume_fork_options" => BadRequest {}
+        "resume --fork takes one session and no --in, --at, --cwd or --stop-source";
+    /// A session whose harness has no fork of its own, with the line that
+    /// continues its work in a new session instead.
+    NoHarnessFork "no_harness_fork" => Refused { session: String, line: String }
+        "unsupported: {session}'s harness has no fork of its own; continue its work in a new session instead: {line}";
     /// A session whose harness has no resume command of its own.
     NoHarnessResume "no_harness_resume" => BadRequest { session: String }
         "{session} has no harness resume command; use resume --in HARNESS";

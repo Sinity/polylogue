@@ -280,3 +280,69 @@ fn resume_refuses_a_running_session() {
         )
     );
 }
+
+/// A running session, with an ID as Claude Code issues them.
+const S3: &str = "7f3a2c10-0003-4000-8000-000000000003";
+
+/// `resume --fork` opens the harness's own fork, a new session, so it is
+/// offered for a running session that a plain resume refuses; it takes one
+/// session and none of the options of `--in` (docs/session-control.md,
+/// `--fork`).
+#[test]
+fn resume_fork_opens_the_harness_fork_of_a_running_session() {
+    let d = test_daemon::start_with_sources_and_workers(
+        "running session",
+        &|home| {
+            std::fs::write(
+                home.join(format!(".claude/projects/-p/{S3}.jsonl")),
+                format!(
+                    "{}\n",
+                    json!({
+                        "type": "user", "uuid": "u3", "sessionId": S3,
+                        "timestamp": "2026-03-01T10:00:00Z", "cwd": home,
+                        "message": {"role": "user", "content": "running session"}
+                    })
+                ),
+            )
+            .unwrap();
+            let spool = test_daemon::engine_config(home.to_owned())
+                .spool_dir(polylogue_sources::hook_spool::ORIGIN);
+            std::fs::create_dir_all(&spool).unwrap();
+            let now = jiff::Timestamp::now().as_nanosecond().to_string();
+            let event = json!({"at_ns": now, "event": "PreToolUse", "provider": "claude-code", "session_id": S3, "payload": {"tool_name": "Read", "tool_input": {"file_path": "/home/op/project/lib.rs"}}});
+            std::fs::write(spool.join("session-events.ndjson"), format!("{event}\n")).unwrap();
+        },
+        1,
+        2,
+    );
+    let selection = format!("session:claude-code:{S3}");
+    let answer = |selection: Option<&str>, step: serde_json::Value| {
+        let mut arguments = json!({"dry_run": true, "steps": [step]});
+        if let Some(selection) = selection {
+            arguments["selection"] = json!(selection);
+        }
+        serde_json::to_value(Call::new("rows", arguments).answer(&d.daemon)).unwrap()
+    };
+    let plain = answer(Some(&selection), json!({"verb": "resume"})).to_string();
+    assert!(plain.contains("session_running:"), "{plain}");
+    let fork = answer(Some(&selection), json!({"verb": "resume", "fork": true})).to_string();
+    assert!(
+        fork.contains(&format!("--resume={S3} --fork-session")),
+        "{fork}"
+    );
+    assert!(!fork.contains("session_running:"), "{fork}");
+    for (selection, step) in [
+        (None, json!({"verb": "resume", "fork": true})),
+        (
+            Some(selection.as_str()),
+            json!({"verb": "resume", "fork": true, "in": "codex"}),
+        ),
+        (
+            Some(selection.as_str()),
+            json!({"verb": "resume", "fork": true, "cwd": "/home/op"}),
+        ),
+    ] {
+        let refused = answer(selection, step).to_string();
+        assert!(refused.contains("resume_fork_options"), "{refused}");
+    }
+}

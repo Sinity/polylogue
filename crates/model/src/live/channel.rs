@@ -93,6 +93,10 @@ pub struct Harness {
     /// can: `{id}` stands for the session's native ID and `{text}` for the
     /// prompt.
     pub headless_resume: Option<&'static [&'static str]>,
+    /// The arguments that open the harness's own fork of a session in its
+    /// terminal interface: a new session sharing the source's history,
+    /// which the harness's own files link to the source.
+    pub fork: Option<&'static [&'static str]>,
     /// Whether the session with this native ID can be resumed on its own:
     /// a Claude Code subagent or sidechain cannot, its main session can.
     pub resumes_alone: fn(&str) -> bool,
@@ -188,6 +192,20 @@ impl Harness {
         }
     }
 
+    /// The command that opens the harness's own fork of the session
+    /// `native` in its terminal interface. `None` when the harness has no
+    /// fork or the session is not resumed on its own; an error for a native
+    /// ID the harness does not issue.
+    pub fn fork_command(&self, native: &str) -> Result<Option<Vec<String>>, UnsafeNativeId> {
+        if !(self.resumes_alone)(native) {
+            return Ok(None);
+        }
+        match self.fork {
+            Some(arguments) => self.command(arguments, Some(native), None),
+            None => Ok(None),
+        }
+    }
+
     /// The command line of `arguments` (this harness's `headless_resume` or
     /// `host_arguments`), with the session ID and the prompt in their
     /// places: `{id}` stands for the ID wherever it appears in a word,
@@ -241,6 +259,7 @@ pub const HARNESSES: &[Harness] = &[
         program: "claude",
         resume: Some(&["--resume={id}"]),
         headless_resume: Some(&["--resume={id}", "-p", "--", "{text}"]),
+        fork: Some(&["--resume={id}", "--fork-session"]),
         resumes_alone: claude_code_main_session,
         native_id: uuid,
         host: Some(HostProtocol::ClaudeStreamJson),
@@ -274,6 +293,7 @@ pub const HARNESSES: &[Harness] = &[
         program: "codex",
         resume: Some(&["resume", "--", "{id}"]),
         headless_resume: Some(&["exec", "resume", "--", "{id}", "{text}"]),
+        fork: Some(&["fork", "--", "{id}"]),
         resumes_alone: every_session,
         native_id: uuid,
         host: Some(HostProtocol::CodexAppServer),
@@ -298,6 +318,7 @@ pub const HARNESSES: &[Harness] = &[
         program: "gemini",
         resume: Some(&["--resume={id}"]),
         headless_resume: None,
+        fork: None,
         resumes_alone: every_session,
         native_id: uuid,
         host: Some(HostProtocol::Acp),
@@ -314,6 +335,7 @@ pub const HARNESSES: &[Harness] = &[
         program: "hermes",
         resume: None,
         headless_resume: None,
+        fork: None,
         resumes_alone: every_session,
         native_id: hermes_id,
         host: Some(HostProtocol::Acp),

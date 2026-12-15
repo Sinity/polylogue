@@ -23,8 +23,11 @@ pub(crate) struct Resume;
 impl Verb for Resume {
     type Step = ResumeStep;
     const NAME: &'static str = "resume";
-    const EXAMPLES: &'static [&'static str] =
-        &["polylogue resume", "polylogue self resume --in codex"];
+    const EXAMPLES: &'static [&'static str] = &[
+        "polylogue resume",
+        "polylogue self resume --in codex",
+        "polylogue self resume --fork",
+    ];
     const ROWS: RowRule = RowRule::One;
     const ACCESS: ToolAccess = ToolAccess::Act;
     fn run(step: ResumeStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
@@ -110,8 +113,22 @@ fn resume(
 ) -> Result<Answer<resume::Answer>, Failure> {
     if let Some(session) = session {
         let reader = call.reader()?;
-        return Ok(match crate::resume::plan(&reader, &session) {
+        let reopen = if step.fork {
+            crate::resume::Reopen::Fork
+        } else {
+            crate::resume::Reopen::Session
+        };
+        return Ok(match crate::resume::plan(&reader, &session, reopen) {
             Ok(plan) => {
+                if step.fork
+                    && plan.harness_command.is_none()
+                    && crate::resume::unsafe_native_id(&plan.session).is_none()
+                {
+                    return Err(Failure::refusal(Reason::NoHarnessFork {
+                        session: session.to_string(),
+                        line: format!("polylogue {session} resume --in HARNESS"),
+                    }));
+                }
                 if let Some(cwd) = plan
                     .harness_command
                     .as_ref()
@@ -275,6 +292,15 @@ fn session(
     selection: &Selection,
     call: &Call<'_>,
 ) -> Result<Option<SessionId>, Failure> {
+    if step.fork
+        && (selection.given == LineSubject::None
+            || step.harness.is_some()
+            || step.at.is_some()
+            || step.cwd.is_some()
+            || step.stop_source)
+    {
+        return Err(Reason::ResumeForkOptions {}.into());
+    }
     if selection.given == LineSubject::None {
         if step.harness.is_none() && (step.at.is_some() || step.stop_source) {
             return Err(Reason::ResumeOptionsNeedIn {}.into());
@@ -294,7 +320,8 @@ fn session(
             "resume found no session in the selection",
         )),
         [session] => {
-            if step.harness.is_none() {
+            // A fork is a new session, so the source may be running.
+            if step.harness.is_none() && !step.fork {
                 acts::refuse_running_resume(call.daemon, session)?;
             }
             Ok(Some(session.clone()))
