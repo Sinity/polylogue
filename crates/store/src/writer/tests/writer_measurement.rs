@@ -27,7 +27,6 @@ fn writer_measurement_counts_deferred_writes_at_the_outer_commit() {
     alias.parse[0].output.sessions[0].aliases.push(sid("copy"));
     let alias = w.commit_source(alias, &SOURCE_RECORD).unwrap();
     assert_eq!(w.writer.flush_rows().unwrap().messages, 0);
-    #[cfg(feature = "faults")]
     {
         let before = record();
         crate::fault::arm("write.batch_commit", "", crate::fault::Action::Fail, 0, 1);
@@ -62,7 +61,6 @@ fn writer_measurement_counts_deferred_writes_at_the_outer_commit() {
     assert_eq!(after.messages - before.messages, 1);
 }
 
-#[cfg(feature = "faults")]
 #[test]
 fn writer_measurement_counts_rolled_back_units_as_work() {
     let w = test_archive();

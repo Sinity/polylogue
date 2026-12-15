@@ -2276,7 +2276,6 @@ dependencies = [
  "polylogue-query",
  "polylogue-sandbox",
  "polylogue-sources",
- "polylogue-store",
  "proptest",
  "query-language",
  "quick_cache",

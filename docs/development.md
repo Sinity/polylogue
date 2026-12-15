@@ -12,7 +12,9 @@ Type-check a package and its tests with `cargo check --locked -p PACKAGE --tests
 
 For store unit tests use `cargo xtask test -p polylogue-store --lib`. These use the child-process helpers in `polylogue-sandbox` without building the engine or a second copy of the store. The query integration cases use archives built through the engine and share its test binary. Run them with `cargo xtask test -p polylogue-engine --test engine -E 'test(/^store::/)'`.
 
-Focused jobs use incremental compilation in the checkout's persistent target. The first build writes compiler state and later edits reuse it. The development shell calls rustc directly for these builds. Use `--cached` before the test selection for a shared compiler-cache build or `--target-dir /path/to/target` to select another target. Broad checks use the shared compiler cache.
+Focused jobs keep incremental compiler state in the checkout's persistent target. The shell runs incremental units directly and uses the shared compiler cache for eligible dependencies in the same build. Use `--cached` before the test selection to disable incremental compilation for a one-off batch, as broad checks do. Use `--target-dir /path/to/target` to select another target.
+
+For related edits, combine cases in a warm checkout, for example `cargo xtask test -p polylogue-store --lib -E 'test(first_case) | test(second_case)'`. Select the package and target first. A name filter alone can still build unrelated test binaries. For quick feedback, a recent pass on a nearby revision can justify skipping a rerun after an unrelated edit. Hosted checks cover the integrated changes.
 
 AgentCTL jobs that use the default development shell share its cached Nix environment within each checkout. The shell hook still runs for every job and selects the target and compiler wrapper. On machines without AgentCTL, the launcher uses `nix develop`.
 
