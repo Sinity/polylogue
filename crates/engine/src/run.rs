@@ -212,7 +212,6 @@ impl Engine {
         let stage = self.recompute_stage.get_or_insert_with(|| {
             use polylogue_model::missing::stages;
             let name = match step.group.as_str() {
-                "session" => stages::SESSIONS_AGAIN.to_owned(),
                 "live" => stages::LIVE_STATES.to_owned(),
                 "capture_facts" => stages::CAPTURE_FACTS.to_owned(),
                 group => format!("recomputing the {group} tables"),

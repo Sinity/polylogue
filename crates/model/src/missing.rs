@@ -11,7 +11,6 @@ pub mod stages {
     pub const PARSING: &str = "parsing stored files";
     pub const SESSION_DETAILS: &str = "computing titles and counts";
     pub const SEARCH: &str = "filling search";
-    pub const SESSIONS_AGAIN: &str = "putting sessions together again";
     pub const LIVE_STATES: &str = "replaying live session states";
     pub const CAPTURE_FACTS: &str = "refilling repository names and file order";
     pub const CHECKING: &str = "checking watched folders";
