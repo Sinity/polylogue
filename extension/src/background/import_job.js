@@ -11,6 +11,12 @@ const PAUSE_MS = 2000;
 const CHECK_EVERY = 10;
 const LIST_PASSES = 3;
 const BATCH_SIZE = 28;
+// Before each provider request the job checks its claim, which records
+// nothing. It reports (and so renews the claim) when the claim has less than
+// RENEW_MS left, or when its totals changed and PROGRESS_MS passed since the
+// last report.
+const RENEW_MS = 60_000;
+const PROGRESS_MS = 10_000;
 
 class ClaimLost extends Error {}
 class ImportPaused extends Error {}
@@ -25,13 +31,14 @@ function progress(job) {
 }
 
 export class ImportJob {
-  constructor({ chrome, host, capturer, instance, indexedDB = globalThis.indexedDB, log = () => {}, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+  constructor({ chrome, host, capturer, instance, indexedDB = globalThis.indexedDB, log = () => {}, now = () => Date.now(), sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
     this.chrome = chrome;
     this.host = host;
     this.capturer = capturer;
     this.instance = instance;
     this.checkpoints = new ImportCheckpoint(indexedDB);
     this.log = log;
+    this.now = now;
     this.sleep = sleep;
     this.running = null;
   }
@@ -60,22 +67,40 @@ export class ImportJob {
     const accepted = { listed, captured, unchanged, failed };
     let verified = false;
     const save = (listingChanged = false) => this.checkpoints.save(job.provider, state, listingChanged);
+    let reported = { at: this.now(), counts: JSON.stringify(accepted) };
+    let expires = Date.parse(job.claim_expires_at ?? "") || 0;
+    const counts = () => (verified ? { ...state.counts } : accepted);
+    const answered = (answer) => {
+      if (answer.job?.id !== job.id) throw new Error("the import job's claim has no accepted job");
+      expires = Date.parse(answer.job.claim_expires_at ?? "") || expires;
+    };
     const report = async (kind, detail = null) => {
       try {
         const reportingListing = verified || kind === "verified";
-        const answer = await this.host.call("internal import report", {
+        const sent = reportingListing ? { ...state.counts } : accepted;
+        answered(await this.host.call("internal import report", {
           id: job.id, by, report: {
             generation, kind, detail,
             scope: reportingListing ? state.scope : null,
-            counts: reportingListing ? { ...state.counts } : accepted,
+            counts: sent,
           },
-        });
-        if (answer.job?.id !== job.id) throw new Error("the import report has no accepted job");
+        }));
+        reported = { at: this.now(), counts: JSON.stringify(sent) };
       } catch (error) {
         throw new ClaimLost(error.message);
       }
     };
-    const before = () => report("progress");
+    // Cancellation or another claim must stop the next provider request.
+    const before = async () => {
+      const at = this.now();
+      const changed = JSON.stringify(counts()) !== reported.counts && at - reported.at >= PROGRESS_MS;
+      if (changed || expires - at < RENEW_MS) return report("progress");
+      try {
+        answered(await this.host.call("internal import check", { id: job.id, by, generation }));
+      } catch (error) {
+        throw new ClaimLost(error.message);
+      }
+    };
     const signIn = `Sign in to ${job.provider} in this browser, then run \`polylogue import ${job.provider}\` to resume.`;
     const wrongScope = "Select the account or workspace this import began in and start the import again.";
     const { tab, opened } = await workTab(this.chrome, job.provider);

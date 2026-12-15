@@ -63,6 +63,16 @@ row! {
     }
 }
 
+row! {
+    struct ImportClaimRow {
+        request: String,
+    }
+    statements {
+        const LATEST_OF_JOB = concat!("SELECT request FROM authored.import_job_event ev
+            WHERE job = ?1 AND kind = 'claimed' ORDER BY ", crate::chat_actions::event_order!("?2", "ev", " DESC"), " LIMIT 1");
+    }
+}
+
 impl Reader<'_> {
     /// Every import job, oldest first.
     pub fn import_jobs(&self) -> Result<Vec<ImportJob>> {
@@ -89,6 +99,35 @@ impl Reader<'_> {
             generation: generation.into(),
             binding: binding(conn, &job)?,
         })
+    }
+
+    /// The job's current state when `by` still holds the claim that started
+    /// `generation` at `now`. Reads the latest event and the latest claim
+    /// only, and records nothing: the extension checks before each provider
+    /// request and reports only what changed.
+    pub fn import_job_check(
+        &self,
+        id: &str,
+        by: &str,
+        generation: &str,
+        now: i64,
+    ) -> Result<ImportJob> {
+        let conn = self.conn()?;
+        let job = current(conn, id)?
+            .filter(|job| job.execution == polylogue_model::authored::RunsHere::Live)
+            .ok_or_else(|| refused("unknown_import_job"))?;
+        let (status, holder) = job.status(now);
+        if status.ended() {
+            return Err(refused("job_ended"));
+        }
+        let latest = conn.maybe(&ImportClaimRow::LATEST_OF_JOB, [id, job.execution.as_str()])?;
+        if holder != Some(by)
+            || generation.is_empty()
+            || latest.is_none_or(|claim| claim.request != generation)
+        {
+            return Err(refused("not_the_claimant"));
+        }
+        Ok(job)
     }
 
     pub fn current_import_job(&self, id: &str) -> Result<Option<ImportJob>> {
@@ -425,6 +464,7 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<ImportJobIdRow>();
     check.row::<ImportJobRow>();
     check.row::<ImportJobEventRow>();
+    check.row::<ImportClaimRow>();
 }
 
 #[cfg(test)]

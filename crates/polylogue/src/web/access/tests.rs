@@ -104,7 +104,7 @@ fn the_archive_path_is_scrubbed() {
 fn access_files_are_private() {
     let dir = tempfile::tempdir().unwrap();
     let rt = dir.path().join("k");
-    write_access_files(&rt, "tok", &loopback(1234)).unwrap();
+    write_access_files(&rt, Some("tok"), &loopback(1234)).unwrap();
     assert_eq!(fs::read_to_string(rt.join("token")).unwrap(), "tok");
     assert_eq!(fs::read_to_string(rt.join("port")).unwrap(), "1234");
     assert_eq!(
@@ -124,7 +124,7 @@ fn rewriting_access_files_restricts_existing_files_and_ignores_stale_temporary_p
     fs::set_permissions(&token, fs::Permissions::from_mode(0o644)).unwrap();
     fs::write(&other, "unchanged").unwrap();
     std::os::unix::fs::symlink(&other, dir.path().join("token.tmp")).unwrap();
-    write_access_files(dir.path(), "new", &loopback(4321)).unwrap();
+    write_access_files(dir.path(), Some("new"), &loopback(4321)).unwrap();
     assert_eq!(fs::read_to_string(token).unwrap(), "new");
     assert_eq!(fs::read_to_string(other).unwrap(), "unchanged");
     assert_eq!(
@@ -147,17 +147,25 @@ fn reader_location_uses_the_written_origin_and_requires_a_live_own_listener() {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    write_access_files(dir.path(), "synthetic-reader-token", &loopback(port)).unwrap();
+    write_access_files(dir.path(), Some("synthetic-reader-token"), &loopback(port)).unwrap();
     assert_eq!(
         reader_url_in(dir.path()).unwrap(),
         format!("http://127.0.0.1:{port}/auth#synthetic-reader-token")
     );
-    std::fs::remove_file(dir.path().join("token")).unwrap();
+    // A listener without a token (a loopback bind) is opened directly, and
+    // a token left by an earlier listener is removed.
+    write_access_files(dir.path(), None, &loopback(port)).unwrap();
+    assert!(!dir.path().join("token").exists());
+    assert_eq!(
+        reader_url_in(dir.path()).unwrap(),
+        format!("http://127.0.0.1:{port}/")
+    );
+    std::fs::remove_file(dir.path().join("origin")).unwrap();
     assert_eq!(
         reader_url_in(dir.path()).unwrap_err().kind(),
         io::ErrorKind::NotFound
     );
-    write_access_files(dir.path(), "synthetic-reader-token", &loopback(0)).unwrap();
+    write_access_files(dir.path(), Some("synthetic-reader-token"), &loopback(0)).unwrap();
     assert_eq!(
         reader_url_in(dir.path()).unwrap_err().to_string(),
         "no reader listens on the recorded port"
@@ -252,7 +260,7 @@ fn reader_location_agrees_with_daemon_paths_with_and_without_xdg_runtime_dir() {
         // The daemon writes through Paths; the client reads through its own entry point.
         write_access_files(
             &paths.runtime_dir(&archive),
-            "synthetic-reader-token",
+            Some("synthetic-reader-token"),
             &loopback(port),
         )
         .unwrap();

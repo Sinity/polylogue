@@ -152,7 +152,7 @@ fn http_answer(web: &Arc<crate::web::Web>, c: &Command, call: &RunnableRequest) 
         .header(axum::http::header::HOST, format!("127.0.0.1:{}", web.port))
         .header(
             axum::http::header::COOKIE,
-            format!("polylogue_{}={}", web.key, web.token),
+            format!("polylogue_{}={}", web.key, web.token.as_deref().unwrap()),
         )
         .body(body)
         .unwrap();
@@ -267,7 +267,7 @@ fn web(w: &test_daemon::TestDaemon) -> Arc<crate::web::Web> {
     Arc::new(crate::web::Web {
         daemon: Arc::clone(&w.daemon),
         key: "abc123def456".into(),
-        token: "t0ken".into(),
+        token: Some("t0ken".into()),
         port: 8765,
     })
 }

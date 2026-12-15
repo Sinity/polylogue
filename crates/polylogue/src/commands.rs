@@ -407,7 +407,7 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "install",
-        help: "Install harness hooks, Chrome or shell integration, or authorize Google Drive; --dry-run previews shell, Chrome or Drive installation (harness targets: planned, not built)",
+        help: "Install harness hooks, Chrome or shell integration, or authorize Google Drive; --dry-run prints what it would write and writes nothing",
         run: configured_local::<local::arguments::Install>(local::install),
         examples: &["polylogue install zsh --dry-run"],
         ..CLI
@@ -417,7 +417,7 @@ pub static COMMANDS: &[Command] = &[
         reason: "Acts on selected rows with verbs, in order, on every surface",
         // The class of a given line follows its steps (`line::latency`).
         latency: command_surface::LatencyClass::Search,
-        help: "A selection and the verbs that act on its rows, in order: the line every surface carries",
+        help: "Select rows and act on them with verbs, in order; the same line works in the CLI, MCP and the web",
         run: CommandRunner::Daemon(daemon::<line::Line>()),
         cli: Cli::Line,
         tool: Some(Tool::Read),
@@ -430,7 +430,7 @@ pub static COMMANDS: &[Command] = &[
         examples: &["polylogue dev schema infer codex"],
         reason: "Observe stored wire structure that parsed query rows cannot reconstruct",
         latency: command_surface::LatencyClass::Local,
-        help: "Observe stored inputs at idle priority; default: latest revisions of every origin",
+        help: "Infer the structure of stored inputs in the background; by default the latest revision of every origin",
         calling_process: Some(calling_process::schema::<calling_process::SchemaOutput>),
         run: CommandRunner::Daemon(daemon::<H::SchemaInfer>()),
         output: Some(crate::cli::schema::output),
@@ -443,7 +443,7 @@ pub static COMMANDS: &[Command] = &[
         examples: &["polylogue dev schema unread codex"],
         reason: "Expose stored wire paths outside the parser coverage",
         latency: command_surface::LatencyClass::Read,
-        help: "Show stored wire paths neither read nor kept, with drift and coverage",
+        help: "List the fields of stored inputs that Polylogue neither reads nor keeps, with how often each occurs and whether it is new",
         calling_process: Some(calling_process::schema::<calling_process::SchemaOutput>),
         run: CommandRunner::Daemon(daemon::<H::SchemaUnread>()),
         output: Some(crate::cli::schema::output),
@@ -469,7 +469,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         name: "dev recompute",
         examples: &["polylogue dev recompute summary --json"],
-        help: "Recompute one index table group (summary, live, capture_facts, search) as a stage status shows, and reply with how it ended and how long it took",
+        help: "Compute one group of index tables (summary, live, capture_facts, search) again and report how it ended and how long it took",
         reason: "Measure or redo the recompute of one index table group on demand",
         run: CommandRunner::Daemon(daemon::<H::Recompute>()),
         writes: true,
@@ -478,7 +478,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         name: "dev reparse",
         examples: &["polylogue dev reparse codex --json"],
-        help: "Parse every stored input of one origin again, newest first, as a stage status shows, and reply when done with how long it took",
+        help: "Parse every stored input of one origin again, newest first, and report how long it took",
         reason: "Measure or redo the parse of one origin's stored inputs on demand",
         run: CommandRunner::Daemon(daemon::<H::Reparse>()),
         writes: true,
@@ -498,7 +498,7 @@ pub static COMMANDS: &[Command] = &[
             "polylogue status --vectors",
             "polylogue status --verify --manifest /home/op/archive.tsv",
         ],
-        help: "What the archive holds and what the daemon is doing; --vectors counts stored vectors, --verify checks every stored byte at idle priority (CLI only)",
+        help: "What the archive holds and what the daemon is doing; --vectors counts stored vectors, --verify checks every stored byte in the background (CLI only)",
         reason: "Orient the caller with measured archive and daemon state",
         latency: command_surface::LatencyClass::Status,
         run: CommandRunner::Daemon(daemon::<H::Status>()),
@@ -564,7 +564,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         name: "set",
         examples: &["polylogue set browser.actions"],
-        help: "List the typed runtime settings catalog, read KEY, or write KEY VALUE. Includes reading.alternates, browser.actions, embed.* and plan.*. Standalone attention settings are local; in primary mode Sinex holds attention settings",
+        help: "List the typed runtime settings catalog, read KEY, or write KEY VALUE. Includes reading.alternates, browser.actions, embed.* and plan.*. Attention settings are kept in this archive",
         reason: "Inspect declared runtime settings and author changes at their declared scope",
         latency: command_surface::LatencyClass::Write,
         run: CommandRunner::Daemon(daemon::<H::Setting>()),
@@ -753,6 +753,15 @@ pub static COMMANDS: &[Command] = &[
         ..CLI
     },
     Command {
+        name: "internal import check",
+        reason: "The extension checks that it still holds an import job before each provider request",
+        help: "Check a held import job's claim without recording anything",
+        run: CommandRunner::Daemon(daemon::<browser::ImportJobCheck>()),
+        cli: Cli::Hidden,
+        tool: None,
+        ..CLI
+    },
+    Command {
         name: "internal import report",
         reason: "The extension reports an import job's progress",
         help: "Report a held import job's progress or outcome",
@@ -775,7 +784,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         name: "internal reader-url",
         reason: "The extension opens the running reader",
-        help: "The running reader's authenticated address",
+        help: "The running reader's address, with its sign-in where the listener has a token",
         run: CommandRunner::Daemon(daemon::<browser::ReaderUrl>()),
         cli: Cli::Hidden,
         tool: None,

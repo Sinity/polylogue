@@ -1011,7 +1011,7 @@ pub(crate) fn mode_refusal(path: &Path) -> Option<crate::daemon::service::ModeRe
         Ok(Some(text)) => match toml::from_str::<Header>(&text) {
             Ok(header) if header.mode == "standalone" => return None,
             Ok(header) if header.mode == "primary" => {
-                "it asks for primary mode, which is not built in this version".to_owned()
+                "it sets mode = \"primary\", which this version cannot run; remove the file or set mode = \"standalone\"".to_owned()
             }
             Ok(header) => format!("unknown archive mode {:?}", header.mode),
             Err(error) => error.to_string(),

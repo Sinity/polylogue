@@ -635,7 +635,7 @@ it.each(["message IDs", "search wrappers", "ambiguous IDs"])("reads one post-cli
     const commit = window.eval(`(${submitInPage.toString()})`);
     const observe = window.eval(`(${observeInPage.toString()})`);
     begin("a", "run", "begin");
-    const result = await execute({ id: "a", provider: "chatgpt", conversation: "c1", text: "Same text", submit: true }, "run");
+    const result = await execute({ id: "a", provider: "chatgpt", conversation: "c1", text: "Same text", submit: true }, "run", PROVIDERS.chatgpt.hosts);
     expect(result.outcome).toBe("prepared");
     expect(sends).toBe(0);
     expect(observe("a", "run")).toBeUndefined();
@@ -665,7 +665,7 @@ it("rejects a replaced document or changed composer before and after granting", 
     expect((await scope()).error).toBe("chat_document_changed");
     window.eval(`(${attachmentInPage.toString()})`)("a", "run", "begin");
     const execute = window.eval(`(${chatActionInPage.toString()})`);
-    await execute({ id: "a", provider: "chatgpt", text: "hello", submit: true }, "run");
+    await execute({ id: "a", provider: "chatgpt", text: "hello", submit: true }, "run", PROVIDERS.chatgpt.hosts);
     expect((await scope()).info.scope).toBe("acct");
     composer.textContent = "another turn";
     await expect(scope()).rejects.toThrow("prepared_composer_changed");
@@ -691,7 +691,7 @@ it("checks fresh scope inside the one-shot document dispatch after a grant", asy
     const prepare = window.eval(`(${chatActionInPage.toString()})`);
     const commit = window.eval(`(${submitInPage.toString()})`);
     const observe = window.eval(`(${observeInPage.toString()})`);
-    await prepare({ id: "a", provider: "chatgpt", text: "hello", submit: true }, "run");
+    await prepare({ id: "a", provider: "chatgpt", text: "hello", submit: true }, "run", PROVIDERS.chatgpt.hosts);
     const scope = await window.polylogueProvider.actionScope({ action: "a", generation: "run", prepared: true });
     expect(scope.info.scope).toBe("acct");
     account = "other";
@@ -708,7 +708,7 @@ it("refuses a requested effort on an account whose model switcher has no effort 
     html: "<body><div id='prompt-textarea'></div><button data-testid='model-switcher-dropdown-button'>Model</button></body>",
   });
   const execute = window.eval(`(${chatActionInPage.toString()})`);
-  const result = await execute({ provider: "chatgpt", conversation: null, text: "hello", model: "X", effort: "Extended", submit: false }, "run");
+  const result = await execute({ provider: "chatgpt", conversation: null, text: "hello", model: "X", effort: "Extended", submit: false }, "run", PROVIDERS.chatgpt.hosts);
   expect(result.ok).toBe(false);
   expect(result.detail).toContain("unsupported effort");
   window.close();
@@ -755,7 +755,7 @@ describe("chat actions in ChatGPT's current composer", () => {
     wireModelMenu(window);
     window.eval(`(${attachmentInPage.toString()})`)("a", "run", "begin");
     const execute = window.eval(`(${chatActionInPage.toString()})`);
-    const result = await execute({ id: "a", provider: "chatgpt", conversation: "c1", text: "Synthetic turn", submit: false, ...action }, "run");
+    const result = await execute({ id: "a", provider: "chatgpt", conversation: "c1", text: "Synthetic turn", submit: false, ...action }, "run", PROVIDERS.chatgpt.hosts);
     return { window, composer, result };
   };
 
@@ -796,7 +796,7 @@ describe("chat actions in ChatGPT's current composer", () => {
       begin("a", "run", "append", item, 0, Buffer.from("hi").toString("base64"));
       begin("a", "run", "finish", item);
       const execute = window.eval(`(${chatActionInPage.toString()})`);
-      const result = await execute({ id: "a", provider: "chatgpt", conversation: "c1", text: "Synthetic turn", attachments: [item], submit: false }, "run");
+      const result = await execute({ id: "a", provider: "chatgpt", conversation: "c1", text: "Synthetic turn", attachments: [item], submit: false }, "run", PROVIDERS.chatgpt.hosts);
       expect(result).toMatchObject({ ok: true, outcome: "drafted" });
       expect(changed).toEqual(["Attach files"]);
     } finally { window.close(); }

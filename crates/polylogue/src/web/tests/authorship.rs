@@ -3,7 +3,8 @@
 use super::*;
 
 /// A note posted to the real listener by a child process with `variables`
-/// as its whole environment beside `PATH`.
+/// as its whole environment beside `PATH`. It is not a browser: it sends no
+/// origin and, on loopback, no credential.
 fn post_note_from(server: &Server, id: &str, variables: &[(&str, &str)]) {
     let body = serde_json::json!({
         "operation": "rows",
@@ -14,8 +15,8 @@ fn post_note_from(server: &Server, id: &str, variables: &[(&str, &str)]) {
         },
     });
     let script = "import sys, urllib.request\n\
-        request = urllib.request.Request(sys.argv[1], data=sys.argv[3].encode(), headers={\n\
-            'Authorization': 'Bearer ' + sys.argv[2], 'Content-Type': 'application/json'})\n\
+        request = urllib.request.Request(sys.argv[1], data=sys.argv[2].encode(), headers={\n\
+            'Content-Type': 'application/json'})\n\
         sys.exit(0 if urllib.request.urlopen(request).status == 200 else 1)\n";
     let status = std::process::Command::new("python3")
         .env_clear()
@@ -25,7 +26,6 @@ fn post_note_from(server: &Server, id: &str, variables: &[(&str, &str)]) {
             "-c",
             script,
             &format!("http://127.0.0.1:{}/api/v1/rows", server.origin.port),
-            &server.token,
             &body.to_string(),
         ])
         .status()

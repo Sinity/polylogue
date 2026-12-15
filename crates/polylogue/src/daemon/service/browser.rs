@@ -562,6 +562,28 @@ browser!(
 );
 
 browser!(
+    ImportJobCheck,
+    protocol::ImportJobCheck,
+    protocol::ImportJobAnswer,
+    print::json,
+    Policy::READ,
+    |a, call| {
+        let reader = call.reader()?;
+        let now = call.invocation.at.unix_ms();
+        match reader.import_job_check(&a.id, &a.by, &a.generation, now) {
+            Ok(job) => Answer::ok(protocol::ImportJobAnswer::Current(
+                protocol::ImportJobCurrent {
+                    job: Some(Box::new(import_job::view(&job, now))),
+                    claim: None,
+                    repeat: false,
+                },
+            )),
+            Err(e) => refused(&e).answer(),
+        }
+    }
+);
+
+browser!(
     Conversations,
     protocol::Conversations,
     protocol::ConversationsAnswer,

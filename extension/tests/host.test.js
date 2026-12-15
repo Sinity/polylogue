@@ -146,7 +146,7 @@ it("forwards a selection's request ID and the popup's answer by operation name",
 });
 
 it("opens the reader address returned by the daemon", async () => {
-  const url = "http://127.0.0.1:8102/auth#test-token";
+  const url = "http://127.0.0.1:8102/";
   const chrome = fakeChrome({ operations: { "internal reader-url": () => ({ json: { url } }) } });
   const { handlers } = start(chrome, { indexedDB: new IDBFactory() });
   expect(await handlers["polylogue.reader"]()).toEqual({});

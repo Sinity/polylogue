@@ -74,8 +74,8 @@ fn http_get(server: &crate::web::Server, path: &str) -> std::net::TcpStream {
     let mut peer = std::net::TcpStream::connect(("127.0.0.1", server.origin.port)).unwrap();
     write!(
         peer,
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
-        server.origin.port, server.token
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        server.origin.port
     )
     .unwrap();
     peer

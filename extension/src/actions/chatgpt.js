@@ -103,7 +103,7 @@ export function observeInPage(actionId, runId) {
 }
 
 /** Perform all slow, reversible page work before asking for a grant. */
-export async function chatActionInPage(action, runId) {
+export async function chatActionInPage(action, runId, hosts) {
   // chrome.scripting serializes this function into the page, so every
   // helper lives inside it.
   const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -249,7 +249,8 @@ export async function chatActionInPage(action, runId) {
   const attachments = action.attachments || [];
 
   try {
-    if (location.hostname !== "chatgpt.com" && !location.hostname.endsWith(".chatgpt.com")) {
+    // The provider's declared hosts and their subdomains.
+    if (!hosts.some((host) => location.hostname === host || location.hostname.endsWith(`.${host}`))) {
       throw new Error("protocol_wrong_host");
     }
     if (action.provider !== "chatgpt") throw new Error("unsupported provider target mismatch");

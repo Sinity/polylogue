@@ -290,18 +290,6 @@ fn install_with_output(
             ),
         );
     };
-    if arguments.dry_run {
-        let not_built = crate::protocol::not_built(
-            &format!("install {target} --dry-run"),
-            "installing.md#installing",
-        );
-        return fail(
-            startup.client.output,
-            json,
-            polylogue_model::Code::NotBuilt,
-            &not_built.message,
-        );
-    }
     let path = match arguments.settings {
         Some(path) => std::path::PathBuf::from(path),
         None => match crate::hook::settings_path(harness, &startup.engine) {
@@ -316,6 +304,43 @@ fn install_with_output(
             }
         },
     };
+    // A preview is the settings file as the install or removal would leave
+    // it; with `--json`, that text and where it is.
+    if arguments.dry_run {
+        let previewed = crate::hook::preview(
+            &path,
+            harness,
+            || crate::hook::probe_version(harness),
+            !arguments.remove,
+        );
+        let written = previewed.and_then(|content| {
+            if json {
+                writeln!(
+                    output,
+                    "{}",
+                    serde_json::json!({"dry_run": true, "removed": arguments.remove, "files": [path], "content": content})
+                )
+            } else {
+                match content {
+                    Some(content) => output.write_all(content.as_bytes()),
+                    None => writeln!(output, "{} would not exist", path.display()),
+                }
+            }
+        });
+        return match written {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => fail(
+                startup.client.output,
+                json,
+                if error.kind() == std::io::ErrorKind::InvalidData {
+                    polylogue_model::Code::BadRequest
+                } else {
+                    polylogue_model::Code::Io
+                },
+                &error.to_string(),
+            ),
+        };
+    }
     match crate::hook::install(
         &path,
         harness,
@@ -724,9 +749,10 @@ fn installed_chrome_manifest(bytes: &[u8]) -> bool {
     .is_ok_and(|expected| expected == bytes)
 }
 
-/// Opens the web reader: reads the running daemon's port and token, checks
-/// that the port's listener is this user's, and opens `/auth#<token>` in
-/// the browser. The fragment never reaches a server log or history.
+/// Opens the web reader: reads the running daemon's address, checks that
+/// the port's listener is this user's, and opens it in the browser. Off
+/// loopback the address is the sign-in `/auth#<token>`; the fragment never
+/// reaches a server log or history.
 fn open_reader(client: &crate::config::Client, json: bool) -> ExitCode {
     use crate::web::access;
     let root = client.archive.clone();
@@ -762,7 +788,7 @@ fn open_reader(client: &crate::config::Client, json: bool) -> ExitCode {
     } else if opened {
         println!("opened {url}");
     } else {
-        // The operator's own terminal: the sign-in link may be shown here.
+        // The operator's own terminal: a sign-in link may be shown here.
         eprint!(
             "{}",
             super::print::diagnostic(

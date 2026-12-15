@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -160,19 +160,6 @@ async function browserClient(child, profile, base) {
     }
     return {
         close: () => socket.close(),
-        async authorize(token) {
-            const response = await fetch(new URL('/auth', base), {
-                method: 'POST', headers: { Origin: base }, body: new URLSearchParams({ token }),
-                signal: AbortSignal.timeout(4000),
-            });
-            const cookie = response.headers.getSetCookie().find(value => value.startsWith('polylogue_'));
-            if (!response.ok || !cookie) throw Error('isolated browser authentication failed');
-            const [name, value] = cookie.split(';', 1)[0].split('=', 2);
-            const admitted = await connection.request('Network.setCookie', {
-                name, value, url: base, httpOnly: true, sameSite: 'Strict',
-            });
-            if (!admitted.success) throw Error('browser rejected the archive cookie');
-        },
         async read(scenario, beforeTurn) {
             const initial = await evaluate('performance.timeOrigin');
             await connection.request('Page.navigate', { url: new URL(scenario.web, base).href });
@@ -323,12 +310,9 @@ async function runArm(corpus, build, surface) {
         const shared = ['--archive', home];
         const listen = surface === 'web' ? await port() : null;
         const base = 'http://127.0.0.1:' + listen;
-        const tokenFile = join(scratch, 'browser-token');
-        const token = listen ? randomBytes(32).toString('hex') : null;
         let clientSetupMs = 0;
         if (listen) {
             const began = performance.now();
-            writeFileSync(tokenFile, token, { flag: 'wx', mode: 0o600 });
             const profile = join(scratch, 'browser');
             chrome = spawn(browser, ['--headless=new', '--no-first-run', '--no-default-browser-check',
                 '--disable-background-networking', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
@@ -338,7 +322,7 @@ async function runArm(corpus, build, surface) {
         }
         const started = performance.now();
         daemon = spawn(build.path, [...shared, 'daemon', '--no-sources',
-            ...(listen ? ['--listen', '127.0.0.1:' + listen, '--auth-token-file', tokenFile] : [])],
+            ...(listen ? ['--listen', '127.0.0.1:' + listen] : [])],
             { env, stdio: 'ignore' });
         await waitUntil(() => {
             if (daemon.exitCode !== null || daemon.signalCode) {
@@ -357,14 +341,14 @@ async function runArm(corpus, build, surface) {
             const began = performance.now();
             await waitUntil(async () => {
                 try {
-                    const probe = await fetch(new URL('/auth', base), { signal: AbortSignal.timeout(500) });
+                    // The loopback listener needs no sign-in: its peer check admits this user.
+                    const probe = await fetch(new URL('/assets/shell.js', base), { signal: AbortSignal.timeout(500) });
                     await probe.body?.cancel();
                     return probe.ok;
                 } catch {
                     return false;
                 }
             }, 'isolated HTTP listener did not become ready');
-            await web.authorize(token);
             clientSetupMs += elapsed(began);
         }
         let tool;

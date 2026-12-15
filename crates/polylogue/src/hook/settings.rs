@@ -335,13 +335,53 @@ pub fn install(
     install: bool,
 ) -> std::io::Result<()> {
     let file = crate::installation::File::read(path)?;
+    match change(&file, harness, version, install)? {
+        Change::None => Ok(()),
+        Change::Restore => file.restore(),
+        Change::Write(new) => file.write(new.as_bytes()),
+    }
+}
+
+/// What [`install`] would leave in the settings file, without writing:
+/// its whole text, or `None` when the file would be removed or never made.
+pub fn preview(
+    path: &Path,
+    harness: Harness,
+    version: impl FnOnce() -> Option<HarnessVersion>,
+    install: bool,
+) -> std::io::Result<Option<String>> {
+    let file = crate::installation::File::read(path)?;
+    let text =
+        |bytes: Option<&[u8]>| bytes.map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+    Ok(match change(&file, harness, version, install)? {
+        Change::None => text(file.current()),
+        Change::Restore => text(file.backup()),
+        Change::Write(new) => Some(new),
+    })
+}
+
+/// The edit an install or removal makes to a settings file.
+enum Change {
+    None,
+    /// Put back the bytes kept before the first install, or remove a file
+    /// the install made.
+    Restore,
+    Write(String),
+}
+
+fn change(
+    file: &crate::installation::File,
+    harness: Harness,
+    version: impl FnOnce() -> Option<HarnessVersion>,
+    install: bool,
+) -> std::io::Result<Change> {
     let current = file
         .current()
         .map(std::str::from_utf8)
         .transpose()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     if current.is_none() && !install {
-        return Ok(());
+        return Ok(Change::None);
     }
     let text = current.unwrap_or("{}\n");
     // Refuse the settings before consulting an external harness launcher.
@@ -353,7 +393,7 @@ pub fn install(
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let restore = !install && saved.is_some_and(|saved| installed_from(saved, harness, text));
     if restore {
-        return file.restore();
+        return Ok(Change::Restore);
     }
     let version = install.then(version).flatten();
     let new = edit(text, harness, version.as_ref(), install)?;
@@ -364,9 +404,9 @@ pub fn install(
             .as_object()
             .is_some_and(|settings| settings.is_empty())
     {
-        return file.restore();
+        return Ok(Change::Restore);
     }
-    file.write(new.as_bytes())
+    Ok(Change::Write(new))
 }
 
 /// Whether `current` is what an install into `saved` produces. The harness

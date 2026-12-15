@@ -426,3 +426,79 @@ fn an_expired_unscoped_import_cannot_finish_under_another_profile() {
         ImportJobStatus::Incomplete
     );
 }
+
+#[test]
+fn checking_a_claim_reads_without_appending_and_sees_cancellation_and_reclaims() {
+    let (_dir, _archive, _lock, writer, reads) = setup();
+    start(&writer, "j1", "chatgpt");
+    let claim = |by: &str| {
+        write(
+            &writer,
+            UserWrite::ImportJobClaim {
+                by: by.into(),
+                deferred: Vec::new(),
+            },
+        )
+        .unwrap()
+    };
+    claim("ext-1");
+    let first = generation(&reads, "j1");
+    let events = |reads: &ReadPool| {
+        reads
+            .reader()
+            .unwrap()
+            .import_job("j1")
+            .unwrap()
+            .unwrap()
+            .events
+            .len()
+    };
+    let before = events(&reads);
+    let check = |by: &str, generation: &str, now: i64| {
+        reads
+            .reader()
+            .unwrap()
+            .import_job_check("j1", by, generation, now)
+    };
+    let held = check("ext-1", &first, 1).unwrap();
+    assert_eq!(held.status(1), (ImportJobStatus::Running, Some("ext-1")));
+    assert_eq!(events(&reads), before);
+    assert!(matches!(
+        check("ext-2", &first, 1),
+        Err(StoreError::ImportJob("not_the_claimant"))
+    ));
+    // An expired claim is no longer held, even by its own generation.
+    assert!(matches!(
+        check("ext-1", &first, 2 + IMPORT_JOB_CLAIM_MS),
+        Err(StoreError::ImportJob("not_the_claimant"))
+    ));
+    // A reclaim by the same instance starts a generation; the old one stops.
+    write(
+        &writer,
+        UserWrite::ImportJobReport {
+            job: "j1".into(),
+            by: "ext-1".into(),
+            report: report(&first, "verified", 0),
+        },
+    )
+    .unwrap();
+    claim("ext-1");
+    let next = generation(&reads, "j1");
+    assert!(matches!(
+        check("ext-1", &first, 1),
+        Err(StoreError::ImportJob("not_the_claimant"))
+    ));
+    check("ext-1", &next, 1).unwrap();
+    write(&writer, UserWrite::ImportJobCancel { job: "j1".into() }).unwrap();
+    assert!(matches!(
+        check("ext-1", &next, 1),
+        Err(StoreError::ImportJob("job_ended"))
+    ));
+    assert!(matches!(
+        reads
+            .reader()
+            .unwrap()
+            .import_job_check("missing", "ext-1", &next, 1),
+        Err(StoreError::ImportJob("unknown_import_job"))
+    ));
+}

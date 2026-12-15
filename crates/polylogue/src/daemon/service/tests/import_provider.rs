@@ -251,3 +251,35 @@ fn a_reused_stop_for_another_provider_conflicts() {
     let grok = crate::test_answers::ok(import(&d, json!({"paths": ["grok"]})));
     assert_eq!(grok["job"]["status"], "waiting");
 }
+
+#[test]
+fn import_check_answers_the_held_job_until_cancelled_and_records_nothing() {
+    let d = test_daemon::start("import provider check");
+    let started = crate::test_answers::ok(import(&d, json!({"paths": ["grok"]})));
+    let id = started["job"]["id"].as_str().unwrap().to_owned();
+    let claimed = claim(&d, "ext-1");
+    let generation = claimed["claim"]["generation"].clone();
+    let check = |by: &str| {
+        Call::new(
+            "internal import check",
+            json!({"id": id, "by": by, "generation": generation}),
+        )
+        .answer(&d.daemon)
+    };
+    let events = || {
+        d.daemon.reads.reader().unwrap().import_jobs().unwrap()[0]
+            .events
+            .len()
+    };
+    let before = events();
+    let held = crate::test_answers::ok(check("ext-1"));
+    assert_eq!(held["job"]["status"], "running");
+    assert_eq!(held["job"]["claimed_by"], "ext-1");
+    assert!(held["job"]["claim_expires_at"].is_string(), "{held}");
+    assert_eq!(events(), before);
+    let other = crate::test_answers::refusal(check("ext-2"));
+    assert_eq!(other.code.as_deref(), Some("not_the_claimant"), "{other:?}");
+    crate::test_answers::ok(import(&d, json!({"paths": ["grok"], "cancel": true})));
+    let ended = crate::test_answers::refusal(check("ext-1"));
+    assert_eq!(ended.code.as_deref(), Some("job_ended"), "{ended:?}");
+}

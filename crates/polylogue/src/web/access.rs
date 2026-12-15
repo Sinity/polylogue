@@ -3,12 +3,14 @@
 //! the port, so every request is checked:
 //!
 //! - the `Host` header names this listener (stops DNS rebinding);
-//! - the connection's peer belongs to the operator's uid;
-//! - every route but sign-in and the assets needs the archive's access
-//!   token, as the cookie named after the archive key or a bearer header.
+//! - on a loopback bind, the connection's peer belongs to the operator's
+//!   uid, and nothing else is asked;
+//! - off loopback, where any peer connects, every route but sign-in and the
+//!   assets needs the archive's access token, as the cookie named after the
+//!   archive key or a bearer header.
 
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -22,13 +24,6 @@ pub(super) fn verify_platform() -> io::Result<()> {
             "the web reader requires Linux TCP owner and peer process evidence",
         ))
     }
-}
-
-/// A fresh random token, 32 bytes as hex.
-pub fn new_token() -> io::Result<String> {
-    let mut bytes = [0u8; 32];
-    fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(hex::encode(bytes))
 }
 
 /// Where a browser reaches the listener.
@@ -76,13 +71,18 @@ impl std::fmt::Display for Origin {
     }
 }
 
-/// Writes the token, port and origin files (mode 0600) for clients that
-/// open the reader. A new daemon writes a new token, so pages from a
-/// previous run must authenticate again.
-pub fn write_access_files(dir: &Path, token: &str, origin: &Origin) -> io::Result<()> {
+/// Writes the port and origin files, and the token file for a listener
+/// that has a token (mode 0600), for clients that open the reader.
+pub fn write_access_files(dir: &Path, token: Option<&str>, origin: &Origin) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-    write_private(&dir.join("token"), token)?;
+    match token {
+        Some(token) => write_private(&dir.join("token"), token)?,
+        None => match fs::remove_file(dir.join("token")) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        },
+    }
     write_private(&dir.join("origin"), &origin.to_string())?;
     write_private(&dir.join("port"), &origin.port.to_string())
 }
@@ -91,8 +91,9 @@ fn write_private(path: &Path, text: &str) -> io::Result<()> {
     polylogue_engine::atomic_write::write_atomic(path, text.as_bytes(), None)
 }
 
-/// The running reader's authenticated entry point, as written by that
-/// archive's daemon. Verify the listener before disclosing its token.
+/// The running reader's entry point, as written by that archive's daemon:
+/// its sign-in with the token where it has one. Verify the listener before
+/// disclosing its token.
 pub fn reader_url(paths: &crate::config::Paths, root: &Path) -> io::Result<String> {
     let dir = paths.runtime_dir(root);
     reader_url_in(&dir)
@@ -100,7 +101,11 @@ pub fn reader_url(paths: &crate::config::Paths, root: &Path) -> io::Result<Strin
 
 pub(crate) fn reader_url_in(dir: &Path) -> io::Result<String> {
     verify_platform()?;
-    let token = fs::read_to_string(dir.join("token"))?;
+    let token = match fs::read_to_string(dir.join("token")) {
+        Ok(token) => Some(token),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
     let port = fs::read_to_string(dir.join("port"))?
         .trim()
         .parse::<u16>()
@@ -118,7 +123,10 @@ pub(crate) fn reader_url_in(dir: &Path) -> io::Result<String> {
             "another user owns a listener on the recorded port",
         ));
     }
-    Ok(format!("{}/auth#{}", origin.trim(), token.trim()))
+    Ok(match token {
+        Some(token) => format!("{}/auth#{}", origin.trim(), token.trim()),
+        None => format!("{}/", origin.trim()),
+    })
 }
 
 /// Whether a `Host` header names this listener.
@@ -129,7 +137,8 @@ pub fn host_allowed(host: Option<&str>, listen: SocketAddr) -> bool {
     let port = listen.port();
     // Off loopback the listener answers whatever name reaches it; every
     // route but sign-in and assets needs the token there, which a rebound
-    // page does not have.
+    // page does not have. On loopback, where no token is asked, only the
+    // loopback names are answered, so a rebound page cannot reach it.
     if !listen.ip().is_loopback() {
         return host
             .rsplit_once(':')

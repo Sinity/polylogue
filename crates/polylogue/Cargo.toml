@@ -14,7 +14,6 @@ publish.workspace = true
 "../../docs/agent-manual.md" = ["normal_cli_instructions_use_captured_harness_homes_and_remove_exactly"]
 
 [dependencies]
-hex.workspace = true
 crossbeam-channel.workspace = true
 command-surface = { workspace = true, features = ["runtime"] }
 schemars.workspace = true
@@ -71,6 +70,7 @@ fuzzy-matcher = "0.3"
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
 
 [dev-dependencies]
+hex.workspace = true
 polylogue-model = { workspace = true, features = ["fixture"] }
 polylogue-query = { workspace = true, features = ["fixture"] }
 zip.workspace = true

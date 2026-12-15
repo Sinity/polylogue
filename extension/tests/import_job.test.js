@@ -12,16 +12,24 @@ function setup({
   job, held, listing = null, conversation = null, acceptReport = () => true,
   database = new IDBFactory(), files = [], fetchFile = () => ({ status: 404 }), archived = new Map(),
   scheduler, binding = { kind: "unbound" }, generation = "new-claim",
+  acceptCheck = () => true, claimMs = 180_000,
 }) {
   const reports = [];
   const problems = [];
   const stored = [];
+  const checks = [];
+  // The daemon's claim lasts three minutes from the last accepted report.
+  const expiry = () => new Date(Date.now() + claimMs).toISOString();
   const operations = {
-    "internal import claim": () => ({ json: { job: { listed: 0, captured: 0, unchanged: 0, failed: 0, ...job }, claim: { generation, binding } } }),
+    "internal import claim": () => ({ json: { job: { listed: 0, captured: 0, unchanged: 0, failed: 0, claim_expires_at: expiry(), ...job }, claim: { generation, binding } } }),
     "internal import report": (body) => {
       const report = { by: body.by, ...body.report };
       reports.push(report);
-      return report.by === job.claimed_by && report.generation === generation && acceptReport(report) ? { json: { job: { ...job, status: report.kind } } } : { status: 409, json: { error: "not_the_claimant" } };
+      return report.by === job.claimed_by && report.generation === generation && acceptReport(report) ? { json: { job: { ...job, status: report.kind, claim_expires_at: expiry() } } } : { status: 409, json: { error: "not_the_claimant" } };
+    },
+    "internal import check": (body) => {
+      checks.push(body);
+      return body.by === job.claimed_by && body.generation === generation && acceptCheck(body) ? { json: { job: { ...job, status: "running" } } } : { status: 409, json: { error: "job_ended" } };
     },
     "spooled": ({ ids }) => ({ json: { spooled: ids.map((id) => held[id]?.spooled === true) } }),
     "internal conversations": (body) => {
@@ -68,7 +76,7 @@ function setup({
   const host = new Host(chrome.runtime);
   const capturer = new Capturer({ chrome, host, instance: async () => job.claimed_by, outbox: new Outbox(database), seen: chrome.storage.session, scheduler });
   const importJob = new ImportJob({ chrome, host, capturer, indexedDB: database, instance: async () => job.claimed_by, log: (text) => problems.push(text), sleep: async () => {} });
-  return { importJob, reports, stored, lists, chrome, capturer, problems, database, archived };
+  return { importJob, reports, checks, stored, lists, chrome, capturer, problems, database, archived };
 }
 
 const local = { kind: "local", by: "ext-1" };
@@ -210,14 +218,46 @@ it("continues the other ChatGPT partitions after a date cutoff in each partition
 it("observes cancellation within an unchanged page", async () => {
   const job = { id: "j1", provider: "chatgpt", claimed_by: "ext-1", listed: 0, captured: 0, unchanged: 0, failed: 0 };
   const conversations = Array.from({ length: 30 }, (_, i) => ({ id: String(i), updated_at: "2026-01-02T00:00:00Z" }));
-  let reportsSeen = 0;
-  const { importJob, reports } = setup({ job, held: Object.fromEntries(conversations.map((c) => [c.id, HELD["old-same"]])),
-    acceptReport: () => ++reportsSeen < 2,
+  let cancelled = false;
+  let checksSeen = 0;
+  const { importJob, reports, checks } = setup({ job, held: Object.fromEntries(conversations.map((c) => [c.id, HELD["old-same"]])),
+    acceptReport: () => !cancelled,
+    // The operator cancels after the first unchanged check.
+    acceptCheck: () => { if (++checksSeen === 3) cancelled = true; return !cancelled; },
     listing: () => ({ status: 200, info: { conversations, done: true, next: null } }),
   });
   await importJob.step();
-  expect(reports).toHaveLength(2);
-  expect(reports.some((report) => report.kind === "finished")).toBe(false);
+  expect(reports.map((report) => report.kind)).toEqual(["verified"]);
+  expect(checks).toHaveLength(3);
+});
+
+it("checks its claim before each provider request and records only changes", async () => {
+  const job = { id: "j1", provider: "chatgpt", claimed_by: "ext-1", listed: 0, captured: 0, unchanged: 0, failed: 0 };
+  const conversations = Array.from({ length: 30 }, (_, i) => ({ id: String(i), updated_at: "2026-01-02T00:00:00Z" }));
+  const { importJob, reports, checks } = setup({ job, held: Object.fromEntries(conversations.map((c) => [c.id, HELD["old-same"]])),
+    listing: () => ({ status: 200, info: { conversations, done: true, next: null } }),
+  });
+  await importJob.step();
+  expect(reports.map((report) => report.kind)).toEqual(["verified", "finished"]);
+  expect(checks.length).toBeGreaterThan(1);
+  expect(checks.every((check) => check.by === "ext-1" && check.generation === "new-claim")).toBe(true);
+});
+
+it("renews a claim that nears expiry with a progress report", async () => {
+  const job = { id: "j1", provider: "chatgpt", claimed_by: "ext-1", listed: 0, captured: 0, unchanged: 0, failed: 0 };
+  const conversations = Array.from({ length: 30 }, (_, i) => ({ id: String(i), updated_at: "2026-01-02T00:00:00Z" }));
+  const { importJob, reports, checks } = setup({ job, held: Object.fromEntries(conversations.map((c) => [c.id, HELD["old-same"]])),
+    claimMs: 30_000,
+    listing: () => ({ status: 200, info: { conversations, done: true, next: null } }),
+  });
+  await importJob.step();
+  // Every request finds less than a minute left, so each one renews.
+  expect(checks).toEqual([]);
+  const kinds = reports.map((report) => report.kind);
+  expect(kinds.slice(0, 2)).toEqual(["progress", "verified"]);
+  expect(kinds.at(-1)).toBe("finished");
+  expect(kinds.slice(2, -1).length).toBeGreaterThan(1);
+  expect(kinds.slice(2, -1).every((kind) => kind === "progress")).toBe(true);
 });
 
 it("a_resumed_import_counts_each_conversation_once", async () => {
@@ -359,6 +399,7 @@ it("after cancellation no second file starts, and a new import can finish it", a
   const requested = [];
   const first = setup({ job, files, held: {}, listing: () => listingPage(["c1"], null),
     acceptReport: () => !cancelled,
+    acceptCheck: () => !cancelled,
     fetchFile(id) { requested.push(id); began(); return blocked; },
   });
   const running = first.importJob.step();

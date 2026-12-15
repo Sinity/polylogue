@@ -82,6 +82,20 @@ pub struct ImportJobReport {
     pub report: ImportReport,
 }
 
+/// Whether the extension instance `by` still holds the claim that
+/// started `generation`, checked before each provider request without
+/// recording anything.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ImportJobCheck {
+    /// The job
+    pub id: String,
+    /// The extension instance holding the job's claim
+    pub by: String,
+    /// The generation its claim started
+    pub generation: String,
+}
+
 /// A report from the current claim. Traversal stays in the browser.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
