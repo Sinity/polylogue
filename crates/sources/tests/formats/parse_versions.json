@@ -88,11 +88,11 @@
     "3ce041d6cd908e0218919f480574b878589344270fab2f4ce36d6ed419278b0f"
   ],
   "hermes": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,hermes=3,row-dump=1",
-    "a9ccd659130f9b2b17263e4c033a742b8eef034dee76ae846b16ccff19428865"
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,hermes=4,row-dump=1",
+    "d6fb2f9cc2aecbc7a0b254e403c9042f7846032fb43e99690f96c526198b6998"
   ],
   "hermes-snapshot": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,hermes-snapshot=2,hermes=3,row-dump=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,hermes-snapshot=2,hermes=4,row-dump=1",
     "34cba255ad0277390f9fc65cef8127536ce1eb98a1c6c7ce3306bfb380be871e"
   ],
   "hook-spool": [
@@ -108,8 +108,8 @@
     "794871fcbd2f80313bfc34ccad3a674dd6cbcc65011c4476c1737a1d5ff4900f"
   ],
   "openrouter": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,openrouter=1",
-    "1930397c7ff994695b18fa100110d9c3631de203d0da5e731d0339cd350edcd6"
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,openrouter=2",
+    "1e58c38799c60dea6703680edf56df5e476c3bbf9d1b8727745eade4345603c0"
   ],
   "otel-genai": [
     "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,otel-genai=3",
