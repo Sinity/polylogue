@@ -58,6 +58,7 @@ let
         type = types.submodule {
           options = {
             away_command = nullableOption commandType "Command that receives each notice the route function sends away, as JSON on standard input.";
+            open_command = nullableOption commandType "Command that opens a reference the operator opened from a notification: the reference is its last argument, the activation token is in XDG_ACTIVATION_TOKEN.";
             deadline_ms = nullableOption types.ints.positive "Notification delivery deadline in milliseconds.";
           };
         };
