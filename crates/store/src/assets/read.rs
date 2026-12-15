@@ -4,6 +4,7 @@ use polylogue_model::attachment_binding::{
 };
 use polylogue_model::bundle::{self, Record};
 use polylogue_model::{Attachment, BlobHash, MessageId};
+use polylogue_sources::origin::PromptAttachments;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::sync::Arc;
@@ -278,12 +279,12 @@ impl Reader<'_> {
     ) -> Result<AttachmentResolution> {
         let conn = self.conn()?;
         let origin = supplier.origin.as_str();
-        let is_ai_studio = origin == polylogue_sources::ai_studio::ORIGIN;
+        let prompt_rule = polylogue_sources::origin::attachment_rule(origin).prompt_revision();
         let chatgpt = message.origin().as_str() == polylogue_sources::chatgpt::ORIGIN;
         let declared_size = source.size.filter(|_| chatgpt);
         let mut scopes =
             if origin == bundle::FORMAT || (source.blob.is_none() && source.source_id.is_some()) {
-                attachment_scopes(conn, &supplier.input, supplier.chain, is_ai_studio)?
+                attachment_scopes(conn, &supplier.input, supplier.chain, prompt_rule.is_some())?
             } else {
                 Vec::new()
             };
@@ -321,10 +322,11 @@ impl Reader<'_> {
         } else if let Some(id) = identity
             && source.blob.is_none()
         {
-            if is_ai_studio {
+            if let Some(rule) = prompt_rule {
                 drive::matches(
                     self,
                     conn,
+                    rule,
                     &supplier.input,
                     supplier.chain,
                     id,
@@ -368,8 +370,8 @@ impl Reader<'_> {
                 for scope in &scopes {
                     self.check()?;
                     let mut local = BTreeMap::new();
-                    if is_ai_studio {
-                        takeout_matches(conn, scope, &supplier.input, id, &mut local)?;
+                    if let Some(rule) = prompt_rule {
+                        takeout_matches(conn, rule, scope, &supplier.input, id, &mut local)?;
                     } else {
                         scope_matches(conn, scope, id, declared_size, &mut local)?;
                     }
@@ -702,15 +704,16 @@ fn bundle_matches(
     Ok(())
 }
 
-/// AI Studio imports made before attachment support may have no projected
-/// member for the prompt. The receiving observation still records the scope.
+/// Imports of prompts whose attachments follow the prompt revision, made
+/// before attachment support, may have no projected member for the prompt.
+/// The receiving observation still records the scope.
 fn attachment_scopes(
     conn: &Connection,
     input: &str,
     chain: i64,
-    ai_studio: bool,
+    prompt_revision: bool,
 ) -> Result<Vec<String>> {
-    if !ai_studio {
+    if !prompt_revision {
         return import_scopes(conn, input, chain);
     }
     let mut scopes = conn.prepare_cached(
@@ -726,14 +729,16 @@ fn attachment_scopes(
         .collect::<rusqlite::Result<Vec<String>>>()?)
 }
 
-/// An AI Studio export records IDs but may hold the bodies under other names.
-/// A sidecar names the exact original container and the expected body hash.
+/// An export of prompts records IDs but may hold the bodies under other
+/// names. A sidecar names the exact original container and the expected body
+/// hash.
 /// Both the prompt and the receiving member must be in that container.
 /// An older import may have expanded an attachment that is itself a ZIP.
 /// Its directory still records the whole hash, and a later receiving
 /// observation must record the original member's complete bytes.
 fn takeout_matches(
     conn: &Connection,
+    rule: &PromptAttachments,
     scope: &str,
     prompt: &str,
     source_id: &str,
@@ -753,19 +758,27 @@ fn takeout_matches(
              AND json_extract(admission.details_json,'$.import.import_id')=?1
              AND json_extract(admission.details_json,'$.import.member')=CAST(body.path_bytes AS TEXT)
          WHERE prompt.input=?2 AND prompt.kind='file' AND metadata.source_id=?3
-           AND CAST(prompt.path_bytes AS TEXT) GLOB 'Takeout/Drive/Google AI Studio/*'
-           AND CAST(body.path_bytes AS TEXT) GLOB 'Takeout/Drive/Google AI Studio/*'
+           AND CAST(prompt.path_bytes AS TEXT) GLOB ?5
+           AND CAST(body.path_bytes AS TEXT) GLOB ?5
            AND metadata.size=CAST(body.length AS TEXT)
          ORDER BY admission.input, admission.id",
     )?;
-    let rows = query.query_map(params![scope, prompt, source_id, super::RULES], |row| {
-        <(String, String, String, u64, Vec<u8>)>::try_from(row)
-    })?;
+    let rows = query.query_map(
+        params![
+            scope,
+            prompt,
+            source_id,
+            super::RULES,
+            rule.container_members
+        ],
+        |row| <(String, String, String, u64, Vec<u8>)>::try_from(row),
+    )?;
     for row in rows {
         let (input, observation, member, size, hash) = row?;
-        let blob = BlobHash(hash.try_into().map_err(|_| {
-            StoreError::stored_data("an AI Studio asset has an invalid stored hash")
-        })?);
+        let blob =
+            BlobHash(hash.try_into().map_err(|_| {
+                StoreError::stored_data("an export asset has an invalid stored hash")
+            })?);
         let Some(source) = received_source(conn, &input, &observation)? else {
             continue;
         };

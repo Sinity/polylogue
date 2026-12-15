@@ -132,7 +132,7 @@ pub(crate) fn received_source(
     observation: &str,
 ) -> Result<Option<AssetSource>> {
     let mut statement = conn.prepare_cached(
-        "SELECT r.chain,r.length,m.body_hash,CASE WHEN i.origin='ai-studio-drive-attachment' THEN o.path_bytes END
+        "SELECT r.chain,r.length,m.body_hash,CASE WHEN i.origin IN (SELECT value FROM json_each(?3)) THEN i.origin END,o.path_bytes
          FROM inputs.observation o JOIN inputs.revision r ON r.input=o.input AND r.number=o.revision
          JOIN inputs.input i ON i.id=o.input
          LEFT JOIN import_member m ON m.observation=o.id AND m.input=o.input AND m.revision=r.number
@@ -141,26 +141,30 @@ pub(crate) fn received_source(
            AND ((m.body_hash IS NOT NULL AND m.chain=r.chain AND m.length=r.length AND
                  r.number=(SELECT max(number) FROM inputs.revision WHERE input=o.input))
              OR (o.kind NOT IN ('imported','deleted') AND r.length>0
-                 AND (i.origin='ai-studio-drive-attachment' OR
+                 AND (i.origin IN (SELECT value FROM json_each(?3)) OR
                    (i.origin='browser-file' AND coalesce(o.length,r.length)=r.length))))"
     )?;
-    let Some((chain, mut length, body, drive_path)) = statement
-        .query_row(params![observation, input], |row| {
-            <(i64, i64, Option<Vec<u8>>, Option<Vec<u8>>)>::try_from(row)
+    let bodies = serde_json::to_string(&polylogue_sources::origin::attachment_body_origins())?;
+    let Some((chain, mut length, body, body_origin, path)) = statement
+        .query_row(params![observation, input, bodies], |row| {
+            <(i64, i64, Option<Vec<u8>>, Option<String>, Option<Vec<u8>>)>::try_from(row)
         })
         .optional()?
     else {
         return Ok(None);
     };
-    if let Some(path) = drive_path {
-        use polylogue_sources::ai_studio::drive_attachments::AssetBody;
+    if let Some(rule) = body_origin
+        .as_deref()
+        .and_then(polylogue_sources::origin::prompt_attachments_with_bodies)
+    {
         use std::os::unix::ffi::OsStrExt as _;
-        let Some(asset) =
-            AssetBody::from_path(std::path::Path::new(std::ffi::OsStr::from_bytes(&path)))
+        let Some(asset) = path
+            .as_deref()
+            .and_then(|path| (rule.body)(std::path::Path::new(std::ffi::OsStr::from_bytes(path))))
         else {
             return Ok(None);
         };
-        length = crate::to_i64(asset.size, "Drive attachment length")?;
+        length = crate::to_i64(asset.size, "captured attachment length")?;
         if !observed_length(conn, observation, length)? {
             return Ok(None);
         }

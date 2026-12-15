@@ -488,6 +488,89 @@ pub struct OriginSpec {
     /// What this origin's files are when they are side files (stored, not
     /// read as sessions), from the path they were found at.
     pub side_file: Option<SideFileOf>,
+    /// How the store finds the stored bytes an attachment of this origin's
+    /// messages names.
+    pub attachments: AttachmentRule,
+}
+
+/// How a message's attachment identifier is matched to stored bytes. The
+/// store applies the rule its message's origin declares and names no origin.
+#[derive(Clone, Copy)]
+pub enum AttachmentRule {
+    /// Members of the import that read the message, named by the asset ID
+    /// with the size its record declares.
+    ImportMembers,
+    /// Bodies a collector captured beside the exact prompt revision, and
+    /// members of the export container that held the prompt, named by its
+    /// asset sidecars.
+    PromptRevision(&'static PromptAttachments),
+}
+
+impl AttachmentRule {
+    pub fn prompt_revision(self) -> Option<&'static PromptAttachments> {
+        match self {
+            Self::ImportMembers => None,
+            Self::PromptRevision(rule) => Some(rule),
+        }
+    }
+}
+
+/// The paths of attachment bodies captured beside a prompt revision, and
+/// where an export container keeps the prompt and its bodies.
+pub struct PromptAttachments {
+    /// The origin of the captured bodies.
+    pub body_origin: &'static str,
+    /// The prompt a spool path holds, independent of its revision.
+    pub prompt_id: fn(&Path) -> Option<&str>,
+    /// The path prefix of the bodies eligible for one prompt revision (its
+    /// complete hash and size) and one attachment ID.
+    pub body_prefix: fn(&Path, polylogue_model::BlobHash, u64, &str) -> Option<PathBuf>,
+    /// A captured body's identity, from its path.
+    pub body: fn(&Path) -> Option<AttachmentBody>,
+    /// GLOB over container member paths that holds the prompt and its
+    /// bodies in an export.
+    pub container_members: &'static str,
+}
+
+/// A captured attachment body as its path records it.
+pub struct AttachmentBody {
+    pub hash: polylogue_model::BlobHash,
+    pub size: u64,
+    pub mime: String,
+}
+
+/// The attachment rule of the origin named `name`.
+pub fn attachment_rule(name: &str) -> AttachmentRule {
+    by_name(name).map_or(AttachmentRule::ImportMembers, |o| o.attachments)
+}
+
+/// The rule whose captured bodies have origin `body_origin`.
+pub fn prompt_attachments_with_bodies(body_origin: &str) -> Option<&'static PromptAttachments> {
+    ORIGINS
+        .iter()
+        .filter_map(|o| o.attachments.prompt_revision())
+        .find(|rule| rule.body_origin == body_origin)
+}
+
+/// The origins whose attachments follow the prompt revision.
+pub fn prompt_revision_origins() -> Vec<&'static str> {
+    ORIGINS
+        .iter()
+        .filter(|o| o.attachments.prompt_revision().is_some())
+        .map(|o| o.name)
+        .collect()
+}
+
+/// The origins of every declared captured attachment body.
+pub fn attachment_body_origins() -> Vec<&'static str> {
+    let mut out: Vec<_> = ORIGINS
+        .iter()
+        .filter_map(|o| o.attachments.prompt_revision())
+        .map(|rule| rule.body_origin)
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// The side file at a path, or `None` when the file there is not one.
@@ -728,6 +811,7 @@ const LIVE: OriginSpec = OriginSpec {
     compressed_form_of: None,
     owned_append_only: false,
     side_file: None,
+    attachments: AttachmentRule::ImportMembers,
 };
 
 /// The fields most imported origins share: an export the operator brings
@@ -1231,6 +1315,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             import_job: false,
         }),
         assets: Some(crate::ai_studio::assets::RULES),
+        attachments: AttachmentRule::PromptRevision(&crate::ai_studio::drive_attachments::RULE),
         ..LIVE
     },
     OriginSpec {

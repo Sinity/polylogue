@@ -357,6 +357,8 @@ Takeout prompts can name an attachment only by Drive file ID while the original 
 
 The mapping is evidence beside the export. It adds neither a prompt nor an attachment body. An attachment on a prompt from that Takeout can use an accepted member of the same ZIP when its whole stored body matches the claimed hash and size. A separate Drive revision retains its own attachment sources. Several member names for the same body give one result. Different verified bodies stay separate candidates. The original messages, original member names, and ZIP member positions remain available. Without exact evidence and an accepted matching body, the attachment remains unavailable.
 
+Both rules are declared with the AI Studio origin (`AttachmentRule::PromptRevision` in `crates/sources/src/origin.rs`): the captured body paths and the container members that hold a prompt and its bodies. Other origins declare `ImportMembers`, a member of the import that read the message named by the asset ID. The store applies the declared rule and names no origin.
+
 ## Source clocks
 
 Parsers keep each source time with its quality, its precision and any interval end the source declares. Whole epoch seconds and offset timestamps without fractions have second precision; fractional timestamps, epoch milliseconds and nanoseconds keep their subsecond instants. A missing or unreadable time has no instant and unknown quality. Capture observations and file times keep their own quality and never fill in a missing message time.
