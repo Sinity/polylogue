@@ -1,0 +1,28 @@
+{
+  "sessions": [
+    {
+      "id": "openrouter:question",
+      "kind": "main",
+      "messages": [
+        {
+          "id": "openrouter:question",
+          "role": "user",
+          "at": "2026-11-02T10:01:00Z",
+          "parent": null,
+          "text": "Name the room"
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "records": 3,
+    "used": {
+      "room": 1,
+      "user": 1
+    },
+    "skipped": {},
+    "unreadable": {
+      "user: no usable id": 1
+    }
+  }
+}

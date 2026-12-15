@@ -190,7 +190,7 @@ fn ordering_and_activity_read_last_header_values() {
         1, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1, b'n', b'e', b'w', 0, 0, b'k', b'e',
         b'y',
     ];
-    let order = message_order(&raw, "key");
+    let (order, _) = message_header(&raw, "key");
     assert_eq!(order.sort, expected);
     assert_eq!(order.newest_at, Some(-1));
 }
@@ -307,4 +307,29 @@ fn a_message_states_its_creation_time_as_the_newest_time() {
             .unwrap();
         assert_eq!((stats.elements, sink.newest_at), (1, expected));
     }
+}
+
+/// A first message without an ID cannot name the room; the earliest message
+/// that has one does, and the later messages stay in that session.
+#[test]
+fn a_room_whose_first_message_has_no_id_keeps_its_later_messages() {
+    let step = parse(&room(json!({
+        "k-0": {"type": "user", "characterId": "USER", "content": "no id here",
+                "createdAt": "2025-08-04T20:00:00.000Z"},
+        "k-1": {"id": "msg-1-aaa", "type": "user", "characterId": "USER", "content": "first with id",
+                "createdAt": "2025-08-04T20:01:00.000Z"},
+        "k-2": {"id": "msg-2-bbb", "type": "assistant", "characterId": "char-1",
+                "parentMessageId": "msg-1-aaa", "content": "reply",
+                "createdAt": "2025-08-04T20:02:00.000Z"}
+    })));
+    assert_eq!(step.output.sessions.len(), 1);
+    assert_eq!(step.output.sessions[0].id.native().as_str(), "msg-1-aaa");
+    let texts: Vec<String> = step
+        .output
+        .messages
+        .iter()
+        .map(|r| r.message.text())
+        .collect();
+    assert_eq!(texts, ["first with id", "reply"]);
+    assert_eq!(step.counts.unreadable["user: no usable id"], 1);
 }

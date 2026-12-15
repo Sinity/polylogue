@@ -3,7 +3,7 @@
 //! naming the character that wrote it and the message it answers.
 //!
 //! The export has no conversation ID. Its first message in declared order
-//! names the session. Matching message IDs unite repeated room exports.
+//! that has an ID names the session. Matching message IDs unite repeated room exports.
 //!
 //! Newer exports keep a message's text and reasoning out of the message: it
 //! lists item IDs, and the room's `items` map holds each item's parts.
@@ -11,7 +11,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("openrouter", 1);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("openrouter", 2);
 
 use crate::document::first_byte;
 use crate::document::{Sink, first_key, message_id, session_id, text_of, time_of};
@@ -60,6 +60,9 @@ pub struct OpenRouter {
     /// The room's message parts by item ID, in exports that keep a message's
     /// text and reasoning as items it lists (`items`) rather than inline.
     items: Json,
+    /// The room order and ID of the earliest message with an ID: the
+    /// session's name. A first message without one cannot name it.
+    naming: Option<(Vec<u8>, String)>,
 }
 
 static DOCUMENT_FIELDS: Fields = Fields::new(
@@ -188,8 +191,15 @@ impl ExportParser for OpenRouter {
         item: &mut dyn ItemSink,
     ) -> Result<ScanStats, ScanError> {
         *self = Self::default();
+        let naming = &mut self.naming;
         let (metadata, stats) = crate::export::scan_map(reader, "messages", |range, key, raw| {
-            item.push(range, message_order(raw, key), raw.get().as_bytes())
+            let (order, id) = message_header(raw, key);
+            if let Some(id) = id
+                && naming.as_ref().is_none_or(|(sort, _)| order.sort < *sort)
+            {
+                *naming = Some((order.sort.clone(), id));
+            }
+            item.push(range, order, raw.get().as_bytes())
         })?;
         self.metadata = Some(metadata);
         Ok(stats)
@@ -251,12 +261,15 @@ impl ExportParser for OpenRouter {
 impl OpenRouter {
     fn start(&mut self, doc: &Json, first: Option<&Json>, sink: &mut Sink<'_>) {
         sink.records.fields("room", doc, &DOCUMENT_FIELDS);
-        let Some(first_id) = first.and_then(|m| m.str("id").filter(|s| !s.is_empty())) else {
-            return sink
-                .records
-                .record("room", &RecordOutcome::skipped("a room with no messages"));
+        let Some((_, first_id)) = self.naming.take() else {
+            let reason = if first.is_some() {
+                "a room with no message ID"
+            } else {
+                "a room with no messages"
+            };
+            return sink.records.record("room", &RecordOutcome::skipped(reason));
         };
-        let Some(sid) = session_id(ORIGIN, first_id) else {
+        let Some(sid) = session_id(ORIGIN, &first_id) else {
             return sink
                 .records
                 .record("room", &RecordOutcome::unreadable("unusable message ID"));
@@ -325,28 +338,33 @@ impl OpenRouter {
 
 // Match (optional integer milliseconds, optional message ID, object key).
 // The final key resolves equal message headers independently of Cargo features.
-fn message_order<'a>(
+// Also the message's ID, when it has one.
+fn message_header<'a>(
     raw: &serde_json::value::RawValue,
     key: &'a str,
-) -> crate::export::ItemOrder<'a> {
-    let (sort, newest_at) = match serde_json::from_str::<Json>(raw.get()) {
+) -> (crate::export::ItemOrder<'a>, Option<String>) {
+    let (sort, newest_at, id) = match serde_json::from_str::<Json>(raw.get()) {
         Ok(value) if value.is_object() => {
             let at = value.get("createdAt").and_then(time_of);
             let id = value.str("id").filter(|id| !id.is_empty());
             (
                 room_order(at.map(crate::time::SourceTime::timestamp), id, key),
                 at.map(crate::time::SourceTime::unix_ms),
+                id.map(str::to_owned),
             )
         }
         // The shallow order still applies to records whose full body cannot
-        // be decoded. They do not contribute a clock.
-        _ => (shallow_message_order(raw, key), None),
+        // be decoded. They do not contribute a clock or name the room.
+        _ => (shallow_message_order(raw, key), None, None),
     };
-    crate::export::ItemOrder {
-        sort,
-        replace: Some(key),
-        newest_at,
-    }
+    (
+        crate::export::ItemOrder {
+            sort,
+            replace: Some(key),
+            newest_at,
+        },
+        id,
+    )
 }
 
 fn shallow_message_order(raw: &serde_json::value::RawValue, key: &str) -> Vec<u8> {
