@@ -214,7 +214,7 @@ fn no_progress_says_so_instead_of_a_number() {
     assert_eq!(kind.left_seconds, None);
     assert_eq!(
         kind.words,
-        "the queue for titles and counts has not shrunk for 5 min (50 sessions)"
+        "no titles and counts computed for 5 min (50 sessions)"
     );
 }
 

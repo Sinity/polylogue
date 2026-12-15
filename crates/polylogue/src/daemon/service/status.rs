@@ -319,6 +319,11 @@ impl StatusSnapshot {
         matches!(self.latest(), LatestSnapshot::Read(_))
     }
 
+    /// Whether the latest snapshot shows every one of `commits_made`.
+    fn shows_commits(&self, commits_made: u64) -> bool {
+        matches!(self.latest(), LatestSnapshot::Read(snapshot) if snapshot.commits_read >= commits_made)
+    }
+
     fn latest(&self) -> LatestSnapshot {
         let latest = self.latest.locked().clone();
         if let LatestSnapshot::Read(snapshot) = &latest
@@ -871,8 +876,10 @@ pub(crate) fn headline(d: &Daemon) -> Option<String> {
 
 /// Answers with `answer` once the status it composes has caught up after
 /// `after` changes (any, without it), or when `wait` has passed, within
-/// the request's own limit. Each look follows a change to what status
-/// reports; nothing is polled.
+/// the request's own limit. Caught up here also needs a snapshot that shows
+/// every commit made before the look: `caught_up` alone accepts a recent
+/// snapshot that misses the latest commits, and a waiter asks for those.
+/// Each look follows a change to what status reports; nothing is polled.
 pub(super) fn wait(
     call: &crate::daemon::handler::Call<'_>,
     wait: std::time::Duration,
@@ -885,12 +892,16 @@ pub(super) fn wait(
     let until = super::wait::until(wait, Some(call.limit));
     loop {
         call.limit.check()?;
+        let shows_commits = call
+            .daemon
+            .status_snapshot
+            .shows_commits(call.daemon.writer().commits_made());
         let current = answer();
         let Some(status) = current.value() else {
             return Ok(current);
         };
         let seen = status.changes;
-        if (status.caught_up && after.is_none_or(|after| seen > after))
+        if (status.caught_up && shows_commits && after.is_none_or(|after| seen > after))
             || std::time::Instant::now() >= until
         {
             return Ok(current);
