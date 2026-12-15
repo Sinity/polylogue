@@ -257,7 +257,7 @@ pub(super) fn install(
     let install = !arguments.remove;
     let targets = targets(startup, harness, arguments.settings.as_deref())?;
     if arguments.dry_run && install {
-        let version = crate::hook::probe_version(harness);
+        let version = crate::hook::probe_version(harness, &startup.config.programs);
         let mut files = Vec::new();
         for target in &targets {
             let current = previewed_current(&target.path)?;
@@ -298,7 +298,7 @@ pub(super) fn install(
     // Read and compute every change before the first write, so a refused
     // file leaves the others untouched.
     let version = install
-        .then(|| crate::hook::probe_version(harness))
+        .then(|| crate::hook::probe_version(harness, &startup.config.programs))
         .flatten();
     let mut planned = Vec::new();
     for target in &targets {
