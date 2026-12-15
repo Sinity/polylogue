@@ -86,6 +86,9 @@ pub struct WriterRecord {
     pub truncations_refused: u64,
     pub largest_log_bytes: u64,
     pub log_held: Duration,
+    /// Session names whose composition trails their statements
+    /// (`compose_pending`) after the writer's last transaction.
+    pub compose_pending: u64,
 }
 
 static RECORD: Mutex<WriterRecord> = Mutex::new(WriterRecord {
@@ -130,6 +133,7 @@ static RECORD: Mutex<WriterRecord> = Mutex::new(WriterRecord {
     truncations_refused: 0,
     largest_log_bytes: 0,
     log_held: Duration::ZERO,
+    compose_pending: 0,
 });
 
 /// The writer's work since the process started.
@@ -183,7 +187,8 @@ impl WriterRecord {
              pages by transaction: {} in {} batches, {} in {} of summaries alone, \
              {} in {} of search settles alone, {} in {} following the archive, {} in {} others; \
              batches ended by: {} a reader, {} a request, {} a sender, {} nothing coming, \
-             {} no catch-up in them, {} their size or age, {} no group arriving",
+             {} no catch-up in them, {} their size or age, {} no group arriving; \
+             compose_pending {}",
             self.transactions,
             self.batches,
             self.batches_lost,
@@ -241,6 +246,7 @@ impl WriterRecord {
             self.batches_ended[4],
             self.batches_ended[5],
             self.batches_ended[6],
+            self.compose_pending,
         )
     }
 }
@@ -394,6 +400,13 @@ pub(super) enum Ended {
     Full = 5,
     /// No group had come for a while.
     Idle = 6,
+}
+
+/// Records how many session names still wait for their composition.
+pub(super) fn composition_pending(conn: &Connection) -> Result<()> {
+    let pending: i64 = conn.query_row("SELECT count(*) FROM compose_pending", [], |r| r.get(0))?;
+    RECORD.locked().compose_pending = pending.max(0) as u64;
+    Ok(())
 }
 
 pub(super) fn batch_ended(by: Ended) {

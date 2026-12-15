@@ -3,10 +3,11 @@
 //! component of a marked session: every session whose statements its rows
 //! can read or move, through aliases, shared message IDs, copied prefixes,
 //! the messages its events follow and the rows it shows now.
-//! [`compose_component`] composes the component whole from the statements
-//! present on a connection that may be a read snapshot: it reads only
-//! statements, their content and the parse facts, never a composed row,
-//! and writes nothing. [`apply`] writes the difference between the
+//! Finding the component also reads the rows shown now, whose removal or
+//! move it must cover. [`compose_component`] composes the component whole
+//! from the statements present on a connection that may be a read
+//! snapshot: it reads only statements, their content and the parse facts,
+//! never a composed row, and writes nothing. [`apply`] writes the difference between the
 //! [`RowSet`] and the stored rows in the writer's transaction, unless a
 //! mark of the component moved since the snapshot.
 //!
@@ -15,21 +16,89 @@
 //! session settling are the same functions the writer's composition calls.
 use super::events::{self, displayed_alias};
 use super::links::RelationKey;
-use super::messages::{ConversationRow, membership};
+use super::messages::{ConversationRow, membership, set_membership};
 use super::*;
 use crate::content::ContentPiece;
 use std::collections::HashSet;
 
+/// A mark's place in its session's pending composition: the first
+/// commit it waits since, and the last commit that marked it. A mark that
+/// is the same at the apply as at the snapshot has had no statement of its
+/// session change in between.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::writer) struct Mark {
+    from_counter: i64,
+    marked_at: i64,
+}
+
 /// The sessions of one component, read on a connection whose statements
-/// composition reads.
+/// composition reads, with the marks among them.
 pub(in crate::writer) struct ComposeInput<'c> {
     conn: &'c Connection,
     /// Every session ID of the component, as stated and as shown.
     names: BTreeSet<String>,
+    marks: BTreeMap<String, Mark>,
+}
+
+/// The marks among `names` now.
+fn marks_among(conn: &Connection, names: &BTreeSet<String>) -> Result<BTreeMap<String, Mark>> {
+    let mut marks = BTreeMap::new();
+    let mut query = conn
+        .prepare_cached("SELECT from_counter,marked_at FROM compose_pending WHERE session_id=?1")?;
+    for name in names {
+        if let Some(mark) = query
+            .query_row([name], |r| {
+                Ok(Mark {
+                    from_counter: r.get(0)?,
+                    marked_at: r.get(1)?,
+                })
+            })
+            .optional()?
+        {
+            marks.insert(name.clone(), mark);
+        }
+    }
+    Ok(marks)
 }
 
 impl<'c> ComposeInput<'c> {
+    /// The components of every marked session, disjoint.
+    pub(in crate::writer) fn marked(conn: &'c Connection) -> Result<Vec<Self>> {
+        let marked: Vec<String> = conn
+            .prepare_cached("SELECT session_id FROM compose_pending ORDER BY session_id")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut ids = Identities::new(conn);
+        let mut components: Vec<BTreeSet<String>> = Vec::new();
+        let mut reached = BTreeSet::new();
+        for seed in marked {
+            if reached.contains(&seed) {
+                continue;
+            }
+            let mut names = closure(conn, &mut ids, [seed])?;
+            // A component can reach an earlier one that did not reach it
+            // (an event follows a message of another session): they are
+            // composed together.
+            let mut kept = Vec::with_capacity(components.len());
+            for earlier in components {
+                if earlier.is_disjoint(&names) {
+                    kept.push(earlier);
+                } else {
+                    names.extend(earlier);
+                }
+            }
+            reached.extend(names.iter().cloned());
+            kept.push(names);
+            components = kept;
+        }
+        components
+            .into_iter()
+            .map(|names| Self::of_names(conn, names))
+            .collect()
+    }
+
     /// The component of the sessions `seeds`, as stated or shown.
+    #[cfg(test)]
     pub(in crate::writer) fn of(
         conn: &'c Connection,
         seeds: impl IntoIterator<Item = String>,
@@ -39,7 +108,11 @@ impl<'c> ComposeInput<'c> {
     }
 
     fn of_names(conn: &'c Connection, names: BTreeSet<String>) -> Result<Self> {
-        Ok(Self { conn, names })
+        Ok(Self {
+            conn,
+            marks: marks_among(conn, &names)?,
+            names,
+        })
     }
 
     /// Every session ID of the component.
@@ -47,10 +120,16 @@ impl<'c> ComposeInput<'c> {
     pub(in crate::writer) fn names(&self) -> &BTreeSet<String> {
         &self.names
     }
+
+    /// Whether a session of the component is marked.
+    #[cfg(test)]
+    pub(in crate::writer) fn is_marked(&self) -> bool {
+        !self.marks.is_empty()
+    }
 }
 
 /// Every session ID the composition of `seeds` reads or writes rows of.
-fn closure(
+pub(super) fn closure(
     conn: &Connection,
     ids: &mut Identities<'_>,
     seeds: impl IntoIterator<Item = String>,
@@ -68,6 +147,19 @@ fn closure(
         let shown = ids.session(&name)?;
         queue.push(shown.clone());
         queue.extend(ids.stated(&shown)?);
+        // A copied prefix relates its ends whichever of them states its
+        // messages.
+        for ends in conn
+            .prepare_cached(
+                "SELECT child_id,parent_id FROM shared_prefix WHERE child_id=?1
+                 UNION SELECT child_id,parent_id FROM shared_prefix WHERE parent_id=?1",
+            )?
+            .query_map([&name], |r| <(String, String)>::try_from(r))?
+        {
+            let (child, parent) = ends?;
+            queue.push(child);
+            queue.push(parent);
+        }
         let stated: Vec<(String, i64, i64)> = conn
             .prepare_cached(
                 "SELECT DISTINCT message_id,input_pk,chain FROM message_parse WHERE session_id=?1",
@@ -119,11 +211,15 @@ fn closure(
         }
         // The rows shown now, which the composition moves or removes.
         if let Some(pk) = session_pk(conn, &name)? {
-            let shown_rows: Vec<String> = conn
-                .prepare_cached("SELECT id FROM message WHERE session_pk=?1")?
-                .query_map([pk], |r| r.get(0))?
+            let shown_rows: Vec<(String, Option<String>)> = conn
+                .prepare_cached("SELECT id,copy_of FROM message WHERE session_pk=?1")?
+                .query_map([pk], |r| <(String, Option<String>)>::try_from(r))?
                 .collect::<rusqlite::Result<_>>()?;
-            for message in shown_rows {
+            // A conversation's own copy is composed with the ID it copies.
+            for message in shown_rows
+                .into_iter()
+                .flat_map(|(id, origin)| std::iter::once(id).chain(origin))
+            {
                 if messages.insert(message.clone()) {
                     message_sessions(conn, ids, &message, &mut queue)?;
                 }
@@ -143,8 +239,8 @@ fn closure(
 }
 
 /// Queues the sessions that state message `id` under any of its names, the
-/// session that shows it or a copy of it, and the ends of the prefixes
-/// that list it.
+/// session that shows it or a copy of it, the sessions of the events that
+/// follow it, and the ends of the prefixes that list it.
 fn message_sessions(
     conn: &Connection,
     ids: &mut Identities<'_>,
@@ -167,6 +263,16 @@ fn message_sessions(
             "SELECT s.id FROM message m JOIN session s ON s.pk=m.session_pk WHERE m.id=?1
              UNION SELECT s.id FROM message m INDEXED BY message_copy
                JOIN session s ON s.pk=m.session_pk WHERE m.copy_of=?1",
+        )?
+        .query_map([id], |r| r.get::<_, String>(0))?
+    {
+        queue.push(session?);
+    }
+    // The events that follow it are placed by it.
+    for session in conn
+        .prepare_cached(
+            "SELECT DISTINCT session_id FROM event_parse
+             WHERE after_message_id=?1 AND session_id IS NOT NULL",
         )?
         .query_map([id], |r| r.get::<_, String>(0))?
     {
@@ -226,6 +332,8 @@ const CALL_COLUMNS: &str = "call_id,at,tool,action,command,path,run_by_script,co
     outcome,outcome_reason,result_message_id,result_position,exit_code,result_at,
     reported_duration_ms";
 const CALL_COLUMN_COUNT: usize = 15;
+/// Where a call's pairing starts among [`CALL_COLUMNS`].
+const PAIRING_COLUMNS: usize = 8;
 /// The event row columns composition decides.
 const EVENT_COLUMNS: &str =
     "position,after_message_id,kind,at,at_until,at_precision,session_order,statement_pk";
@@ -235,8 +343,10 @@ const EVENT_COLUMN_COUNT: usize = 8;
 /// rather than by row ID.
 #[derive(Debug, Default)]
 pub(in crate::writer) struct RowSet {
-    /// Every session ID of the component.
+    /// Every session ID of the component, and the marks among them at the
+    /// snapshot.
     names: BTreeSet<String>,
+    marks: BTreeMap<String, Mark>,
     /// Each session the component names, with whether it has a
     /// transcript; `None` when it shows no row.
     pub sessions: BTreeMap<String, Option<bool>>,
@@ -274,6 +384,12 @@ pub(in crate::writer) struct ShownEvent {
     pub session: Option<String>,
     /// [`EVENT_COLUMNS`].
     pub columns: Vec<Value>,
+}
+
+impl ShownEvent {
+    fn statement_pk(&self) -> &Value {
+        &self.columns[EVENT_COLUMN_COUNT - 1]
+    }
 }
 
 /// A message composed, before its calls are paired.
@@ -348,6 +464,7 @@ pub(in crate::writer) fn compose_component(input: &ComposeInput<'_>) -> Result<R
     let mut work = CompositionWork::new(&context, Identities::new(conn));
     let mut rows = RowSet {
         names: input.names.clone(),
+        marks: input.marks.clone(),
         ..RowSet::default()
     };
     // Every message stated under the component's names, as shown.
@@ -873,4 +990,377 @@ pub(in crate::writer) fn stored(conn: &Connection, composed: &RowSet) -> Result<
         });
     }
     Ok(found)
+}
+
+/// Writes `rows` where the stored rows differ, in the writer's
+/// transaction, and clears the component's marks. Writes nothing and
+/// returns false when a mark of the component moved since the snapshot
+/// `rows` were composed at: its statements changed since, and the marks
+/// stay for a later composition. Rows a transaction removed since the
+/// snapshot are written again or left removed as `rows` says.
+pub(in crate::writer) fn apply(context: &Context<'_>, rows: RowSet) -> Result<bool> {
+    let tx = context.tx;
+    let changes = context.changes;
+    if marks_among(tx, &rows.names)? != rows.marks {
+        return Ok(false);
+    }
+    let Stored {
+        rows: before,
+        sessions: mut session_pks,
+        messages: message_pks,
+        events: event_pks,
+    } = stored(tx, &rows)?;
+    for (name, state) in &rows.sessions {
+        let Some(own) = *state else { continue };
+        let pk = match session_pks.get(name) {
+            Some(&pk) => pk,
+            None => {
+                let pk = insert_session(tx, name, context.counter)?;
+                session_pks.insert(name.clone(), pk);
+                pk
+            }
+        };
+        if tx
+            .prepare_cached(
+                "UPDATE session SET has_transcript=?2 WHERE pk=?1 AND has_transcript IS NOT ?2",
+            )?
+            .execute(params![pk, own])?
+            > 0
+        {
+            changes.transcript_membership_changed(tx, name)?;
+            crate::lineage::mark_pending(tx, name)?;
+        }
+        changes.session(pk);
+        changes.whole_session(pk);
+    }
+    let mut released_texts = BTreeSet::new();
+    let mut shown_pks = BTreeMap::<&str, i64>::new();
+    for (id, &pk) in &message_pks {
+        if rows.messages.contains_key(id) {
+            shown_pks.insert(id, pk);
+        } else {
+            changes.message(tx, pk)?;
+            remove_message_row(tx, pk, &mut released_texts)?;
+        }
+    }
+    for (id, shown) in &rows.messages {
+        let session_pk = session_pks[&shown.session];
+        let mut columns = Vec::with_capacity(MESSAGE_COLUMNS.len() + 1);
+        columns.push(Value::Integer(session_pk));
+        columns.extend(shown.columns.iter().cloned());
+        let Some(&pk) = shown_pks.get(id.as_str()) else {
+            columns.push(Value::Text(id.clone()));
+            let pk: i64 = tx
+                .prepare_cached(&format!(
+                    "INSERT INTO message({},id) VALUES ({}) RETURNING pk",
+                    MESSAGE_COLUMNS.join(","),
+                    vec!["?"; MESSAGE_COLUMNS.len() + 1].join(",")
+                ))?
+                .query_row(rusqlite::params_from_iter(&columns), |r| r.get(0))?;
+            changes.new_message(pk);
+            if shown.copy_of.is_some() {
+                tx.prepare_cached("UPDATE message SET copy_of=?2 WHERE pk=?1")?
+                    .execute(params![pk, shown.copy_of])?;
+            }
+            insert_blocks(tx, pk, session_pk, &shown.blocks)?;
+            write_routes(tx, pk, &shown.routes)?;
+            shown_pks.insert(id, pk);
+            continue;
+        };
+        let old = &before.messages[id];
+        if old == shown {
+            continue;
+        }
+        changes.message(tx, pk)?;
+        if old.session != shown.session || old.columns != shown.columns {
+            tx.prepare_cached(&UPDATE_MESSAGE)?
+                .execute(rusqlite::params_from_iter(
+                    columns.iter().chain(std::iter::once(&Value::Integer(pk))),
+                ))?;
+        }
+        if old.copy_of != shown.copy_of {
+            tx.prepare_cached("UPDATE message SET copy_of=?2 WHERE pk=?1")?
+                .execute(params![pk, shown.copy_of])?;
+        }
+        let same_blocks = old.session == shown.session
+            && old.blocks.len() == shown.blocks.len()
+            && old.blocks.iter().zip(&shown.blocks).all(|(a, b)| {
+                a.columns == b.columns
+                    && a.call.as_ref().map(|c| &c[..PAIRING_COLUMNS])
+                        == b.call.as_ref().map(|c| &c[..PAIRING_COLUMNS])
+            });
+        if same_blocks {
+            for (position, (a, b)) in old.blocks.iter().zip(&shown.blocks).enumerate() {
+                if let (Some(a), Some(b)) = (&a.call, &b.call)
+                    && a != b
+                {
+                    tx.prepare_cached(
+                        "UPDATE tool_call SET outcome=?3,outcome_reason=?4,result_message_id=?5,
+                             result_position=?6,exit_code=?7,result_at=?8,reported_duration_ms=?9
+                         WHERE call_block_pk=(SELECT pk FROM block WHERE message_pk=?1 AND position=?2)",
+                    )?
+                    .execute(rusqlite::params_from_iter(
+                        [Value::Integer(pk), Value::Integer(position as i64)]
+                            .iter()
+                            .chain(&b[PAIRING_COLUMNS..]),
+                    ))?;
+                    if let Value::Text(call) = &b[0] {
+                        changes.call_result(tx, session_pk, call)?;
+                    }
+                }
+            }
+        } else {
+            clear_block_rows(tx, pk, &mut released_texts)?;
+            insert_blocks(tx, pk, session_pk, &shown.blocks)?;
+        }
+        if old.routes != shown.routes {
+            tx.prepare_cached("DELETE FROM message_route WHERE message_pk=?1")?
+                .execute([pk])?;
+            write_routes(tx, pk, &shown.routes)?;
+        }
+    }
+    for (&statement, member) in &rows.members {
+        let target = member.as_deref().map(|id| shown_pks[id]);
+        set_membership(tx, statement, target)?;
+    }
+    // An event whose selected statement changes is shown again: another
+    // event may select its old statement in this same component.
+    for (id, &pk) in &event_pks {
+        let keep = rows
+            .events
+            .get(id)
+            .is_some_and(|shown| shown.statement_pk() == before.events[id].statement_pk());
+        if !keep {
+            changes.event(tx, pk)?;
+            tx.prepare_cached("DELETE FROM event WHERE pk=?1")?
+                .execute([pk])?;
+        }
+    }
+    for (&statement, alias) in &rows.event_names {
+        tx.prepare_cached("UPDATE event_parse SET shown_as=?2 WHERE pk=?1 AND shown_as IS NOT ?2")?
+            .execute(params![statement, alias])?;
+    }
+    for (id, shown) in &rows.events {
+        let session_pk = shown.session.as_ref().map(|s| session_pks[s]);
+        let held = event_pks.get(id).filter(|_| {
+            before
+                .events
+                .get(id)
+                .is_some_and(|old| old.statement_pk() == shown.statement_pk())
+        });
+        match held {
+            Some(&pk) => {
+                if before.events[id] == *shown {
+                    continue;
+                }
+                changes.event(tx, pk)?;
+                tx.prepare_cached(&format!(
+                    "UPDATE event SET session_pk=?2,({EVENT_COLUMNS})=({}) WHERE pk=?1",
+                    (3..3 + EVENT_COLUMN_COUNT)
+                        .map(|n| format!("?{n}"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ))?
+                .execute(rusqlite::params_from_iter(
+                    [Value::Integer(pk), int(session_pk)]
+                        .iter()
+                        .chain(&shown.columns),
+                ))?;
+            }
+            None => {
+                let pk: i64 = tx
+                    .prepare_cached(&format!(
+                        "INSERT INTO event(id,session_pk,{EVENT_COLUMNS}) VALUES ({}) RETURNING pk",
+                        ["?"; EVENT_COLUMN_COUNT + 2].join(",")
+                    ))?
+                    .query_row(
+                        rusqlite::params_from_iter(
+                            [Value::Text(id.clone()), int(session_pk)]
+                                .iter()
+                                .chain(&shown.columns),
+                        ),
+                        |r| r.get(0),
+                    )?;
+                changes.new_event(pk);
+            }
+        }
+    }
+    let empty = Vec::new();
+    let keys: BTreeSet<&RelationKey> = rows
+        .relations
+        .keys()
+        .chain(before.relations.keys())
+        .collect();
+    for key in keys {
+        let now = rows.relations.get(key).unwrap_or(&empty);
+        let old = before.relations.get(key).unwrap_or(&empty);
+        if now == old {
+            continue;
+        }
+        let (parent, child, kind, reason) = key;
+        if crate::lineage::is_lineage(kind) {
+            if now.is_empty() != old.is_empty() {
+                changes.linked_sessions_changed();
+            }
+            crate::lineage::mark_pending(tx, child)?;
+        }
+        changes.link_child(tx, child)?;
+        tx.prepare_cached(
+            "DELETE FROM session_link WHERE parent_id=?1 AND child_id=?2 AND kind=?3 AND reason IS ?4",
+        )?
+        .execute(params![parent, child, kind, reason])?;
+        for relation in now {
+            tx.prepare_cached(
+                "INSERT INTO session_link(parent_id,child_id,kind,reason,copies_prefix,branch_point,
+                     spawning_call,evidence,source_chain,input_pk)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            )?
+            .execute(params![
+                parent,
+                child,
+                kind,
+                reason,
+                relation.copies_prefix,
+                relation.branch_point,
+                relation.spawning_call,
+                relation.evidence,
+                relation.source_chain,
+                relation.input_pk
+            ])?;
+        }
+        for session in [parent, child] {
+            if let Some(pk) = session_pk(tx, session)? {
+                changes.session(pk);
+            }
+        }
+    }
+    for (name, state) in &rows.sessions {
+        if state.is_some() {
+            continue;
+        }
+        let Some(&pk) = session_pks.get(name) else {
+            continue;
+        };
+        if tx.exists(
+            "SELECT EXISTS(SELECT 1 FROM message WHERE session_pk=?1)
+             OR EXISTS(SELECT 1 FROM event WHERE session_pk=?1)",
+            [pk],
+        )? {
+            return Err(StoreError::Invalid(
+                "a session without parses still shows rows".into(),
+            ));
+        }
+        if before.sessions.get(name).copied().flatten() == Some(true) {
+            changes.transcript_membership_changed(tx, name)?;
+        }
+        crate::session_row::remove(tx, pk, name, context.counter)?;
+        crate::lineage::mark_pending(tx, name)?;
+    }
+    for name in rows.marks.keys() {
+        tx.prepare_cached("DELETE FROM compose_pending WHERE session_id=?1")?
+            .execute([name])?;
+    }
+    parses::remove_released_texts(tx, &released_texts)?;
+    release_unless_pending(tx)?;
+    Ok(true)
+}
+
+/// Frees the content groups deferred withdrawals released, once no
+/// composition is pending: a stale block of a pending session can name one.
+pub(in crate::writer) fn release_unless_pending(tx: &Connection) -> Result<()> {
+    if !tx.exists("SELECT EXISTS(SELECT 1 FROM compose_pending)", [])? {
+        let released = tx
+            .prepare_cached("DELETE FROM compose_released RETURNING content_group")?
+            .query_map([], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<BTreeSet<i64>>>()?;
+        parses::remove_released_groups(tx, &released)?;
+    }
+    Ok(())
+}
+
+fn insert_blocks(
+    tx: &Connection,
+    message_pk: i64,
+    session_pk: i64,
+    blocks: &[ShownBlock],
+) -> Result<()> {
+    let block_sql = format!(
+        "INSERT INTO block(message_pk,session_pk,{BLOCK_COLUMNS}) VALUES ({}) RETURNING pk",
+        ["?"; BLOCK_COLUMN_COUNT + 2].join(",")
+    );
+    let call_sql = format!(
+        "INSERT INTO tool_call(session_pk,call_block_pk,{CALL_COLUMNS}) VALUES ({})",
+        ["?"; CALL_COLUMN_COUNT + 2].join(",")
+    );
+    for block in blocks {
+        let pk: i64 = tx.prepare_cached(&block_sql)?.query_row(
+            rusqlite::params_from_iter(
+                [Value::Integer(message_pk), Value::Integer(session_pk)]
+                    .iter()
+                    .chain(&block.columns),
+            ),
+            |r| r.get(0),
+        )?;
+        if let Some(call) = &block.call {
+            tx.prepare_cached(&call_sql)?
+                .execute(rusqlite::params_from_iter(
+                    [Value::Integer(session_pk), Value::Integer(pk)]
+                        .iter()
+                        .chain(call),
+                ))?;
+        }
+    }
+    Ok(())
+}
+
+fn write_routes(tx: &Connection, message_pk: i64, routes: &[(String, i64)]) -> Result<()> {
+    for (group, statement) in routes {
+        tx.prepare_cached(
+            "INSERT INTO message_route(message_pk,field_group,statement_pk) VALUES (?1,?2,?3)",
+        )?
+        .execute(params![message_pk, group, statement])?;
+    }
+    Ok(())
+}
+
+/// Removes a message's blocks and calls; the texts they named are released.
+fn clear_block_rows(tx: &Connection, message_pk: i64, released: &mut BTreeSet<i64>) -> Result<()> {
+    for text in tx
+        .prepare_cached("SELECT text_id FROM block WHERE message_pk=?1 AND text_id IS NOT NULL")?
+        .query_map([message_pk], |r| r.get::<_, i64>(0))?
+    {
+        released.insert(text?);
+    }
+    tx.prepare_cached(
+        "DELETE FROM tool_call WHERE call_block_pk IN (SELECT pk FROM block WHERE message_pk=?1)",
+    )?
+    .execute([message_pk])?;
+    tx.prepare_cached("DELETE FROM block WHERE message_pk=?1")?
+        .execute([message_pk])?;
+    Ok(())
+}
+
+fn remove_message_row(tx: &Connection, pk: i64, released: &mut BTreeSet<i64>) -> Result<()> {
+    clear_block_rows(tx, pk, released)?;
+    tx.prepare_cached("DELETE FROM message_route WHERE message_pk=?1")?
+        .execute([pk])?;
+    tx.prepare_cached("UPDATE message_parse SET message_pk=NULL WHERE message_pk=?1")?
+        .execute([pk])?;
+    tx.prepare_cached("DELETE FROM message WHERE pk=?1")?
+        .execute([pk])?;
+    Ok(())
+}
+
+/// Composes the marked components on `context`'s own transaction, which
+/// reads its own statements, and applies them.
+pub(in crate::writer) fn compose_marks(context: &Context<'_>) -> Result<()> {
+    for input in ComposeInput::marked(context.tx)? {
+        let rows = compose_component(&input)?;
+        if !apply(context, rows)? {
+            return Err(StoreError::internal(
+                "a composition mark moved inside its own transaction",
+            ));
+        }
+    }
+    Ok(())
 }

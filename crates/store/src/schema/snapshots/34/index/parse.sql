@@ -576,12 +576,12 @@ END;
 -- deferred change can reach through aliases, shared message IDs, links,
 -- copied prefixes and call outcomes, and composing a marked session
 -- composes it whole. Reads of a marked session report it pending.
--- marked counts the commits that marked it: a composition read at a
+-- marked_at is the last commit that marked it: a composition read at a
 -- snapshot applies only while the marks it read are unchanged.
 CREATE TABLE compose_pending (
   session_id        TEXT PRIMARY KEY,
   from_counter      INTEGER NOT NULL,
-  marked            INTEGER NOT NULL
+  marked_at         INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;
 
 -- Content groups a withdrawn or replaced statement named while composition
@@ -807,6 +807,8 @@ CREATE INDEX event_parse_id ON event_parse(pl_id_key(coalesce(shown_as,event_id)
 CREATE INDEX event_parse_session ON event_parse(session_id) WHERE session_id IS NOT NULL;
 CREATE INDEX event_parse_source ON event_parse(input_pk, chain, source_start);
 CREATE INDEX event_parse_group ON event_parse(content_group);
+-- The events that follow a message: its composition places them.
+CREATE INDEX event_parse_after ON event_parse(after_message_id) WHERE after_message_id IS NOT NULL;
 
 -- Placement and fields indexed for the displayed event.
 CREATE TABLE event (

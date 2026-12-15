@@ -24,7 +24,6 @@ use polylogue_model::{FieldGroup, FinishState, MessageId, Route, SessionKind};
 use rusqlite::types::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-#[cfg(test)]
 pub(crate) mod component;
 mod events;
 mod insert;
@@ -223,9 +222,9 @@ impl MeasuredBlocks {
 /// sessions whose composition earlier transactions left pending.
 pub(super) fn compose(
     context: &Context<'_>,
-    mut touched: ChangedNames,
+    touched: ChangedNames,
 ) -> Result<super::record::MessageWork> {
-    pending::take_marks(context.tx, &mut touched)?;
+    component::compose_marks(context)?;
     compose_now(context, touched)
 }
 

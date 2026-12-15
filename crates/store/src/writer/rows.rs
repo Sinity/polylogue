@@ -322,6 +322,7 @@ impl Pending {
             super::session_rows::compose(&context, self.names)?
         };
         finish_summaries(tx, &self.changes, counter)?;
+        super::record::composition_pending(tx)?;
         crate::summary::settle(
             tx,
             &self.settling.settled,
@@ -333,26 +334,40 @@ impl Pending {
 }
 
 /// Composes the sessions whose composition an earlier transaction left
-/// pending, in a transaction of its own; does nothing when none is marked.
-pub(super) fn compose_marked(index: &mut Connection) -> Result<()> {
+/// pending: each component on a read snapshot of `index_db`, applied in a
+/// transaction of the writer `index`. A component whose marks moved since
+/// the snapshot is discarded and its marks stay; whatever remains is then
+/// composed on the writer's own transaction. Does nothing when none is
+/// marked.
+pub(super) fn compose_marked(index: &mut Connection, index_db: &std::path::Path) -> Result<()> {
+    use super::session_rows::component::{ComposeInput, apply, compose_component};
     if !index.exists("SELECT EXISTS(SELECT 1 FROM compose_pending)", [])? {
-        return Ok(());
+        let tx = index.transaction()?;
+        super::session_rows::component::release_unless_pending(&tx)?;
+        return Ok(tx.commit()?);
     }
+    let composed = {
+        let read = crate::archive::open_read(index_db)?;
+        let snapshot = read.unchecked_transaction()?;
+        ComposeInput::marked(&snapshot)?
+            .iter()
+            .map(compose_component)
+            .collect::<Result<Vec<_>>>()?
+    };
     let tx = index.transaction()?;
     let counter = crate::archive::bump_counter(&tx)?;
     let changes = ChangeSummary::default();
-    super::session_rows::compose(
-        &super::session_rows::Context {
-            tx: &tx,
-            counter,
-            changes: &changes,
-        },
-        ChangedNames {
-            counter,
-            ..ChangedNames::default()
-        },
-    )?;
+    let context = super::session_rows::Context {
+        tx: &tx,
+        counter,
+        changes: &changes,
+    };
+    for rows in composed {
+        apply(&context, rows)?;
+    }
+    super::session_rows::component::compose_marks(&context)?;
     finish_summaries(&tx, &changes, counter)?;
+    super::record::composition_pending(&tx)?;
     tx.commit()?;
     Ok(())
 }

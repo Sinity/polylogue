@@ -485,12 +485,17 @@ store's module documentation, not of this page.
   it keeps the content groups withdrawn or replaced statements named in
   `compose_released` until composition applies: a stale block never names
   freed content, and a block row keeps its text. Reads of a marked session
-  report it pending (`Composing`), not empty or missing. A later composition
-  takes every mark and composes each marked session whole from the
-  statements present then, which gives the rows composing each transaction
-  in turn would have given. Today the writer composes in the same
-  transaction, so nothing is left marked; documents and events no session
-  states are always composed at once.
+  report it pending (`Composing`), not empty or missing. A marked session
+  is composed with its component, every session its rows can read or move,
+  from the statements present at a read snapshot, without reading any
+  composed row; the writer then writes the difference from the stored
+  rows in one transaction with the session summaries, unless a mark of the
+  component moved since the snapshot (`marked_at`), in which case the
+  result is discarded and the marks stay. This gives the rows composing
+  each transaction in turn would have given. The writer composes what
+  earlier runs left marked when it starts and with its next transaction
+  that composes at once; ordinary transactions still compose at once, and
+  documents and events no session states are always composed at once.
 - **A session and its transcript commit together.** Once the writer has
   composed a session's rows it resolves duplicates and active paths,
   including any paths through changed messages in other sessions. It writes

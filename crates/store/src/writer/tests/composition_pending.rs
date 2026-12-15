@@ -187,3 +187,87 @@ fn a_transaction_composed_at_once_composes_what_earlier_ones_left_pending() {
     assert_eq!(texts(&w, "s"), ["first"]);
     assert_eq!(texts(&w, "u"), ["second"]);
 }
+
+/// The marks pending now: (session, from_counter, marked_at).
+fn marks(w: &TestArchive) -> Vec<Json> {
+    ReadPool::open(&w.archive)
+        .unwrap()
+        .reader()
+        .unwrap()
+        .query(
+            "SELECT session_id,from_counter,marked_at FROM compose_pending ORDER BY session_id",
+            &[],
+        )
+        .unwrap()
+}
+
+/// A composition read at a snapshot before a later transaction withdrew the
+/// statements it selected is discarded when applied: its marks stay, no
+/// row names a withdrawn statement, and the next composition gives the
+/// rows of composing at once.
+#[test]
+fn a_composition_read_before_a_withdrawal_is_discarded_and_its_marks_stay() {
+    use crate::writer::session_rows::component::{ComposeInput, apply, compose_component};
+    let w = test_archive();
+    let shown = text_message("m", "s", Role::Assistant, "shown", None);
+    let exported = text_message("m", "s", Role::Assistant, "exported", Some("end_turn"));
+    w.store_reading(
+        batch("a", Route::Live, 0, vec![row(0, shown)], &["s"]),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    w.store_reading(export_batch(exported), Some(&EXPORT_RECORD))
+        .unwrap();
+    flushed(&w);
+    set_composition_deferred(true);
+    let longer = text_message("m", "s", Role::Assistant, "shown longer", None);
+    w.store_reading(
+        batch("a", Route::Live, 100, vec![row(0, longer)], &["s"]),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    flushed(&w);
+    let index_db = w.archive.index_db();
+    let composed = {
+        let read = crate::archive::open_read(&index_db).unwrap();
+        let snapshot = read.unchecked_transaction().unwrap();
+        let inputs = ComposeInput::marked(&snapshot).unwrap();
+        assert!(!inputs.is_empty());
+        inputs
+            .iter()
+            .map(|input| compose_component(input).unwrap())
+            .collect::<Vec<_>>()
+    };
+    // The statements the composition selected leave after its snapshot.
+    withdraw_a(&w);
+    flushed(&w);
+    let pending = marks(&w);
+    {
+        let mut conn = rusqlite::Connection::open(&index_db).unwrap();
+        crate::sql_functions::register_index(&conn).unwrap();
+        conn.busy_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let tx = conn.transaction().unwrap();
+        let changes = crate::change_summary::ChangeSummary::default();
+        let context = crate::writer::session_rows::Context {
+            tx: &tx,
+            counter: crate::archive::bump_counter(&tx).unwrap(),
+            changes: &changes,
+        };
+        for rows in composed {
+            assert!(
+                !apply(&context, rows).unwrap(),
+                "a stale composition applied"
+            );
+        }
+        tx.commit().unwrap();
+    }
+    assert_eq!(marks(&w), pending);
+    assert_rows_name_stored_statements(&w);
+    set_composition_deferred(false);
+    let w = w.reopen_after(|_| {});
+    super::recompute::settled(&w);
+    assert!(marks(&w).is_empty());
+    assert_eq!(texts(&w, "s"), ["exported"]);
+    assert_rows_name_stored_statements(&w);
+}

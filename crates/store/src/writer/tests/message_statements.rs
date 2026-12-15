@@ -1274,6 +1274,63 @@ fn a_content_named_message_a_rewrite_dropped_is_not_shown_whichever_chain_is_par
     assert_eq!(statements.len(), 3);
 }
 
+/// The same with another input still stating the dropped message, so it
+/// stays shown: the dropped chain's statement belongs to no row, whether it
+/// arrives before or after the rewrite, even when it states exactly what
+/// the shown statement states.
+#[test]
+fn a_statement_a_rewrite_dropped_joins_no_row_beside_a_surviving_supplier_in_either_order() {
+    let gone = || polylogue_model::MessageRow {
+        id_kind: polylogue_model::IdKind::Content,
+        ..row(10, said("s~user-00-0", "dropped by the rewrite", 1_000))
+    };
+    let found = |rewrite_first: bool| {
+        let w = test_archive();
+        let supplier = batch("a-supplier", Route::Live, 0, vec![gone()], &["s"]);
+        let supplier = w.commit_source(supplier, &[b'c'; 100]).unwrap();
+        w.writer.send(supplier).unwrap();
+        assert!(w.writer.flush().unwrap().errors.is_empty());
+        let first = batch(
+            "file",
+            Route::Live,
+            0,
+            vec![gone(), row(20, said("kept", "kept", 2_000))],
+            &["s"],
+        );
+        let first = w.commit_source(first, &[b'a'; 100]).unwrap();
+        let mut second = batch(
+            "file",
+            Route::Live,
+            0,
+            vec![row(10, said("kept", "kept", 2_000))],
+            &["s"],
+        );
+        second.change = Change::Rewritten;
+        let second = w.commit_source(second, &[b'b'; 100]).unwrap();
+        let order = if rewrite_first {
+            [second, first]
+        } else {
+            [first, second]
+        };
+        for part in order {
+            w.writer.send(part).unwrap();
+            assert!(w.writer.flush().unwrap().errors.is_empty());
+        }
+        (texts(&w), rows(&w, SHOWN), rows(&w, MEMBERSHIP))
+    };
+    let in_order = found(false);
+    assert_eq!(in_order, found(true));
+    let (_, _, membership) = in_order;
+    assert!(
+        membership
+            .iter()
+            .any(|m| m["message"] == "claude-code:s~user-00-0"
+                && m["input"] == "file"
+                && m["member"].is_null()),
+        "{membership:?}"
+    );
+}
+
 /// A capture log restating whole conversations, in two records: the first
 /// states `a` and `b`, the second states them again with `c` after them.
 fn restating_records() -> Batch {

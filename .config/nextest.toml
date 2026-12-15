@@ -12,3 +12,9 @@ fail-fast = false
 [[profile.default.overrides]]
 filter = 'test(twenty_thousand_generated_worlds)'
 slow-timeout = { period = "5m", terminate-after = 6 }
+
+# The composition properties over 256 generated worlds each store every
+# world twice and compose each of its components apart from the writer.
+[[profile.default.overrides]]
+filter = 'test(/composition_deferred_gives_the_same_rows|composition_apart_from_the_writer/)'
+slow-timeout = { period = "2m", terminate-after = 5 }

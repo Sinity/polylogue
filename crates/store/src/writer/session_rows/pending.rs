@@ -26,26 +26,6 @@ pub(in crate::writer) fn composition_deferred() -> bool {
 pub(crate) const SESSION_COMPOSING: &str =
     "SELECT EXISTS(SELECT 1 FROM compose_pending WHERE session_id=?1)";
 
-/// Joins the composition the marked sessions wait for to `touched`: each
-/// marked session is composed whole, and the content its deferred
-/// withdrawals released is freed once the rows no longer name it.
-pub(super) fn take_marks(tx: &Connection, touched: &mut ChangedNames) -> Result<()> {
-    let marked: Vec<String> = tx
-        .prepare_cached("DELETE FROM compose_pending RETURNING session_id")?
-        .query_map([], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    for session in marked {
-        touched.compose_whole(tx, &session)?;
-        touched.sessions.insert(session);
-    }
-    let released = tx
-        .prepare_cached("DELETE FROM compose_released RETURNING content_group")?
-        .query_map([], |row| row.get::<_, i64>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    touched.released_groups.extend(released);
-    Ok(())
-}
-
 /// Commits `touched`'s statements with their session rows pending. Shown
 /// documents and events no session states are composed now: no session
 /// mark can name them.
@@ -151,18 +131,29 @@ pub(in crate::writer) fn defer(
             stated.extend(session);
         }
     }
-    work.displaced.clear();
-    work.events.clear();
-    work.calls.clear();
-    for session in stated {
-        let shown = work.ids.session(&session)?;
-        for name in [session, shown] {
+    // The events that followed a removed message are placed again with
+    // their sessions.
+    for event in std::mem::take(&mut work.events) {
+        stated.extend(
             tx.prepare_cached(
-                "INSERT INTO compose_pending(session_id,from_counter,marked) VALUES (?1,?2,1)
-                 ON CONFLICT DO UPDATE SET marked=marked+1",
+                "SELECT DISTINCT session_id FROM event_parse
+                 WHERE pl_id_key(coalesce(shown_as,event_id))=pl_id_key(?1)
+                   AND coalesce(shown_as,event_id)=?1 AND session_id IS NOT NULL",
             )?
-            .execute(params![name, context.counter])?;
-        }
+            .query_map([&event], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+        );
+    }
+    work.displaced.clear();
+    work.calls.clear();
+    // Every session whose composition reads what changed is marked: the
+    // component of the sessions the change names.
+    for name in super::component::closure(tx, &mut work.ids, stated)? {
+        tx.prepare_cached(
+            "INSERT INTO compose_pending(session_id,from_counter,marked_at) VALUES (?1,?2,?2)
+             ON CONFLICT DO UPDATE SET marked_at=excluded.marked_at",
+        )?
+        .execute(params![name, context.counter])?;
     }
     for group in std::mem::take(&mut touched.released_groups) {
         tx.prepare_cached(
@@ -170,6 +161,7 @@ pub(in crate::writer) fn defer(
         )?
         .execute([group])?;
     }
+    super::component::release_unless_pending(tx)?;
     // A block row holds the text it names, so texts nothing else holds
     // can leave whatever composition is pending.
     let mut released_texts = std::mem::take(&mut work.released_texts);

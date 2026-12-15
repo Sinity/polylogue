@@ -471,15 +471,34 @@ fn unmatched(left: &[Digest], right: &[Digest]) -> (HashMap<Digest, u64>, HashMa
     only
 }
 
-/// Whether the index at `index_db` still has work queued: sessions waiting
-/// for their summaries or texts waiting for their full-text entries. Two
-/// indexes are compared once neither has.
-pub fn pending(index_db: &Path) -> Result<(u64, u64)> {
+/// The work an index still has queued: sessions whose composition trails
+/// their statements, sessions waiting for their summaries, and texts
+/// waiting for their full-text entries. Two indexes are compared once
+/// neither has any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Queued {
+    pub composition: u64,
+    pub summaries: u64,
+    pub search: u64,
+}
+
+impl Queued {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The work the index at `index_db` still has queued.
+pub fn pending(index_db: &Path) -> Result<Queued> {
     let conn = crate::archive::open_read(index_db)?;
-    Ok((
-        conn.scalar::<i64>("SELECT count(*) FROM summary_pending", [])?
-            .max(0) as u64,
-        conn.scalar::<i64>("SELECT count(*) FROM search_pending", [])?
-            .max(0) as u64,
-    ))
+    let count = |table: &str| -> Result<u64> {
+        Ok(conn
+            .scalar::<i64>(&format!("SELECT count(*) FROM {table}"), [])?
+            .max(0) as u64)
+    };
+    Ok(Queued {
+        composition: count("compose_pending")?,
+        summaries: count("summary_pending")?,
+        search: count("search_pending")?,
+    })
 }

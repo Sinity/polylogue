@@ -542,7 +542,11 @@ fn store_claim(tx: &Connection, existing: &MessageStatement, old: Option<i64>) -
     Ok(())
 }
 
-fn set_membership(tx: &Connection, statement_pk: i64, message_pk: Option<i64>) -> Result<()> {
+pub(super) fn set_membership(
+    tx: &Connection,
+    statement_pk: i64,
+    message_pk: Option<i64>,
+) -> Result<()> {
     tx.prepare_cached(
         "UPDATE message_parse SET message_pk=?2 WHERE pk=?1 AND message_pk IS NOT ?2",
     )?
@@ -1977,9 +1981,14 @@ impl<'c> CompositionWork<'_, 'c> {
                     .iter()
                     .all(|input| added.input.as_str() > input.as_str())
                 && inputs.insert(added.input_pk);
+            // A content-named statement a newer complete chain of its input
+            // no longer holds is retracted: it belongs to no row, which
+            // full selection decides.
             if !same
                 || self.facts.kind(tx, &added)? != main_kind
                 || self.facts.export_activity_at(tx, &added)? != main_observed
+                || (added.content_named()
+                    && self.facts.newer_complete(tx, added.input_pk, added.chain)?)
             {
                 return Ok(None);
             }
