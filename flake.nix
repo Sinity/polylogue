@@ -57,7 +57,7 @@
         };
         quick = pkgs.linkFarm "polylogue-quick-checks" (
           pkgs.lib.mapAttrsToList (name: path: { inherit name path; }) {
-            inherit (build.checks) nix-fmt settings;
+            inherit (build.checks) compiler-cache nix-fmt settings;
             inherit modules;
           }
         );
