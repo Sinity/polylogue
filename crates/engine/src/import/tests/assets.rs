@@ -538,7 +538,9 @@ fn sidecar_parsing_is_scoped_to_its_declared_role_in_each_import() {
                     .work
                     .errors
                     .iter()
-                    .any(|error| error.to_string().contains("asset sidecar"))
+                    .any(|error| error.to_string().contains("asset sidecar")),
+                "{:?}",
+                report.work.errors
             );
         } else {
             assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
