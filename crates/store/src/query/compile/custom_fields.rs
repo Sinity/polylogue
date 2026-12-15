@@ -132,6 +132,25 @@ pub(super) fn similar_misplaced(span: Span) -> QueryError {
 }
 
 impl Compiler<'_> {
+    /// A top-level `since:` or `until:` on sessions also bounds the
+    /// messages a measure reads. Conditions joined by AND narrow: the
+    /// latest start and the earliest end win. The window rounds as the
+    /// condition does, so a measure reads the messages of the sessions it
+    /// selects.
+    pub(super) fn measure_bound(&mut self, name: &str, t: &Time) {
+        match name {
+            "since" => {
+                let start = time::ceil_ms(t.start());
+                self.session_window.0 = Some(self.session_window.0.map_or(start, |s| s.max(start)));
+            }
+            "until" => {
+                let bound = time::ceil_ms(t.until_bound());
+                self.session_window.1 = Some(self.session_window.1.map_or(bound, |u| u.min(bound)));
+            }
+            _ => {}
+        }
+    }
+
     /// The similarities of the rows `where_sql` selects from `scope` to the
     /// `similar:` text, using the texts of each row's `unit`. A text's similarity is
     /// looked up for the selected rows' texts, never for the archive's
@@ -266,11 +285,7 @@ pub(crate) fn since(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
     }
     let t = x.time(c)?;
     if x.cx.answer().is_some() && x.unit == Unit::Sessions {
-        // Conditions joined by AND narrow: the latest start wins. The
-        // window rounds as the condition does, so a measure reads the
-        // messages of the sessions it selects.
-        let start = time::ceil_ms(t.start());
-        c.session_window.0 = Some(c.session_window.0.map_or(start, |s| s.max(start)));
+        c.measure_bound("since", &t);
     }
     let window = units::spec(x.unit)
         .since
@@ -316,8 +331,7 @@ pub(crate) fn since(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
 pub(crate) fn until(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
     let t = x.time(c)?;
     if x.cx.answer().is_some() && x.unit == Unit::Sessions {
-        let bound = time::ceil_ms(t.until_bound());
-        c.session_window.1 = Some(c.session_window.1.map_or(bound, |u| u.min(bound)));
+        c.measure_bound("until", &t);
     }
     let window = units::spec(x.unit)
         .until

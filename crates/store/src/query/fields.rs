@@ -677,10 +677,25 @@ pub fn first_seen_of(m: &str) -> String {
     )
 }
 
+macro_rules! open_call {
+    () => {
+        "({t}.result_message_id IS NULL AND {t}.outcome = 'unknown' \
+         AND coalesce(json_extract({s}.live_facts, '$.open_call.call_id') = {t}.call_id, 0))"
+    };
+}
+
 /// A stored `unknown` call with no result that the session's live state
 /// names as its open call: the `pending` outcome, decided when read.
-pub(crate) const OPEN_CALL: &str = "({t}.result_message_id IS NULL AND {t}.outcome = 'unknown' \
-     AND coalesce(json_extract({s}.live_facts, '$.open_call.call_id') = {t}.call_id, 0))";
+pub(crate) const OPEN_CALL: &str = open_call!();
+
+/// A call's outcome as a column shows, sorts and groups it: `pending` for
+/// the open call and no value for a stored `unknown`, as its condition
+/// reads it.
+pub(crate) const CALL_OUTCOME_VALUE: &str = concat!(
+    "NULLIF(CASE WHEN ",
+    open_call!(),
+    " THEN 'pending' ELSE {t}.outcome END, 'unknown')"
+);
 
 pub(crate) fn call_outcome(a: &Aliases) -> String {
     format!(

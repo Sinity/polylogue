@@ -261,6 +261,17 @@ impl super::Relation {
             rest
         };
         match &mut self.rows {
+            super::RowSql::Keyed(keyed) if self.counts_near && !self.near_last => {
+                // Rows without a similarity may stand anywhere in this
+                // order, so the cut's own rows are counted.
+                keyed.selected = cut(&keyed.selected, &self.order);
+                keyed.members = None;
+                keyed.count = Some(format!(
+                    "SELECT count(*), count(*) FILTER (WHERE _near IS NULL) FROM ({})",
+                    keyed.selected
+                ));
+                self.window = Some(window);
+            }
             super::RowSql::Keyed(keyed) => {
                 keyed.selected = cut(&keyed.selected, &self.order);
                 keyed.members = None;

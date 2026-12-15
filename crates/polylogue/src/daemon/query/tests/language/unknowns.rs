@@ -358,3 +358,29 @@ fn known_on_a_special_field_is_the_complement_of_unknown() {
     assert!(sessions("sessions where physical:true model:unknown").is_empty());
     assert!(sessions("sessions where physical:true NOT model:known").is_empty());
 }
+
+#[test]
+fn a_projected_or_grouped_field_keeps_its_unknown() {
+    let mut w = morrow();
+    let s = "claude-code:unknown-author";
+    let mut unattributed = msg(s, "claude-code:u0", Role::User, "a note", None);
+    unattributed.prompt_kind = None;
+    w.write_session(session(s), vec![unattributed]);
+    let mine = format!("messages where session:{s}");
+    let count = |text: String| q(&w, &text)["count"].as_u64().unwrap_or(0);
+    assert_eq!(count(format!("{mine} written_by:unknown")), 1);
+    assert_eq!(
+        count(format!(
+            "{mine} | fields id, written_by | where written_by:unknown"
+        )),
+        1
+    );
+    assert_eq!(
+        count(format!(
+            "{mine} | fields id, written_by | where NOT written_by:human"
+        )),
+        0
+    );
+    let v = q(&w, &format!("{mine} | group by written_by | count"));
+    assert_eq!(v["rows"][0]["written_by"], Value::Null, "{v}");
+}
