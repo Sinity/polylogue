@@ -209,6 +209,11 @@ fn refusal(kind: &NewAnnotation, refused: Refused<StoreError>) -> StoreError {
         Refusal::Count { declared, written } => crate::StoreError::internal(format!(
             "the request declared {declared} writes and carries {written}"
         )),
+        // The plan's key is an encoded graph key, which always names a
+        // revision.
+        Refusal::Identity(error) => {
+            crate::StoreError::internal(format!("an annotation graph key is invalid: {error}"))
+        }
         Refusal::Abandoned(write) => {
             crate::StoreError::internal(format!("write {write} of this request was refused"))
         }

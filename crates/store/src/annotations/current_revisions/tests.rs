@@ -507,6 +507,7 @@ fn qualified(kind: &str, revision: &Revision) -> Revision {
         format!("{kind}:{}", revision.root),
         format!("{kind}:{}", revision.rev),
     )
+    .unwrap()
 }
 
 /// A generated record as one annotation, and, when it has at most one base

@@ -97,7 +97,7 @@ fn history_boundaries(
             continue;
         }
         if let authored::Target::Revision(revision) = &target {
-            let row = get(conn, native(&revision.rev))?
+            let row = get(conn, &native(&revision.rev))?
                 .ok_or_else(|| StoreError::NotFound(reference(revision).to_string()))?;
             times.extend(row.fact.created_at);
             pending.push(authored::Target::Root(revision.root.clone()));
