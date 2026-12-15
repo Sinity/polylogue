@@ -368,7 +368,7 @@ A footnote that gives a container and a quotation is pinned to the exact span wh
 
 ### Sends
 
-A bracketed address at the start of a line sends the rest of the line, and its indented continuation, to that address, under the same rules for where markers count:
+(Planned, not built: text written through Polylogue does not send yet; `send` is the way to send.) A bracketed address at the start of a line of text written through Polylogue's own write path (a note, a message, a page's text) sends the rest of the line, and its indented continuation, to that address, under the same rules for where markers count:
 
 | Marker | Sends to |
 |---|---|
@@ -376,7 +376,8 @@ A bracketed address at the start of a line sends the rest of the line, and its i
 | `@[@reviewer] look at the findings` | the session a member alias resolves to ([pages.md](pages.md#members)) |
 | `@[sessions where repo:morrow running:true] stop and commit` | the running sessions the query selects, as `send --all` does |
 
-- **Once per marker.** The send's ID derives from the marker as an annotation's does (origin, provider message ID, the line's hash and its occurrence), so re-parsing, re-importing, quoting or translating the message never sends twice. Sending the same text again is a new message.
+- **Only authored text sends.** Markup in captured or imported text (a transcript, an export, a bundle, a quoted message) is text: reading it for the first time, parsing it again or importing it again records no delivery and no act, because nobody wrote it to Polylogue as a send.
+- **Once per marker.** The send's ID derives from the authored revision and the marker (the line's hash and its occurrence), so revising other text, quoting or translating the message never sends twice. Sending the same text again is a new message.
 - A bare `@reviewer` without brackets is plain text, so nobody sends by accident.
 - The sender is the message's author; delivery, recording and outcomes are those of `send` ([session-control.md](session-control.md#send)). A send that cannot resolve its address is counted with the other marker failures.
 
