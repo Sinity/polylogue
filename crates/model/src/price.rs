@@ -322,7 +322,7 @@ impl Catalog {
     }
 
     /// The price for a model as a tool names it. Tools add vendor prefixes,
-    /// release dates and context-size tags to the catalog's names; those are
+    /// release dates, context-size tags and reasoning-effort suffixes to the catalog's names; those are
     /// removed in turn until a name matches.
     /// The row in force at `at` (Unix ms) is the latest one effective on or
     /// before it.
@@ -347,7 +347,18 @@ impl Catalog {
         if let Some(p) = self.models.get(name) {
             return Some(p);
         }
-        self.models.get(strip_date(name))
+        let name = strip_date(name);
+        if let Some(p) = self.models.get(name) {
+            return Some(p);
+        }
+        // A reasoning effort chosen for a Claude request changes how many
+        // tokens it uses, not what one token costs. Other vendors' suffixed
+        // names are chat-app models without token counts (prices.json).
+        EFFORTS
+            .iter()
+            .filter(|_| name.starts_with("claude-"))
+            .find_map(|effort| name.strip_suffix(effort))
+            .and_then(|base| self.models.get(base))
     }
 
     /// API-equivalent cost of one response at `at` (Unix ms) in nano-USD,
@@ -520,6 +531,9 @@ impl Unpriced {
 
 /// `claude-opus-4-1-20250805` → `claude-opus-4-1`, `gpt-5-2025-08-07` →
 /// `gpt-5`.
+/// Reasoning-effort suffixes tools append to a model name.
+const EFFORTS: &[&str] = &["-minimal", "-low", "-medium", "-high", "-xhigh", "-max"];
+
 fn strip_date(name: &str) -> &str {
     let b = name.as_bytes();
     let digits = |s: &[u8]| s.iter().all(u8::is_ascii_digit);
