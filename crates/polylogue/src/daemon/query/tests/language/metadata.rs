@@ -378,3 +378,51 @@ fn a_set_on_a_number_time_or_bool_field_matches_any_member() {
     }
     assert_eq!(ids("sessions where messages:(1|3) | sort by id"), [A, C]);
 }
+
+/// `code_lang:` matches a fence's language tag and a language the source
+/// declares for a code part; untagged code names no language, and
+/// `has:code` still finds it.
+#[test]
+fn code_lang_reads_fence_tags_and_declared_languages() {
+    let mut w = morrow();
+    let s = "claude-code:code-langs";
+    let fenced = msg(
+        s,
+        "claude-code:fenced",
+        Role::Assistant,
+        "Try:\n```Rust\nfn main() {}\n```\n",
+        Some(1_000),
+    );
+    let untagged = msg(
+        s,
+        "claude-code:untagged",
+        Role::Assistant,
+        "```\nplain\n```",
+        Some(2_000),
+    );
+    let mut declared = msg(
+        s,
+        "claude-code:declared",
+        Role::Assistant,
+        "see the cell",
+        Some(3_000),
+    );
+    declared.attrs.insert(
+        "code_languages".into(),
+        json!([{"block": 0, "language": "python"}]),
+    );
+    w.write_session(session(s), vec![fenced, untagged, declared]);
+    let ids = |text: &str| -> Vec<String> {
+        q(&w, &format!("messages where session:{s} {text}"))["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(ids("code_lang:rust"), ["claude-code:fenced"]);
+    assert_eq!(ids("has:code code_lang:rust"), ["claude-code:fenced"]);
+    assert_eq!(ids("code_lang:python"), ["claude-code:declared"]);
+    assert!(ids("code_lang:plain").is_empty());
+    assert_eq!(ids("has:code").len(), 2);
+}

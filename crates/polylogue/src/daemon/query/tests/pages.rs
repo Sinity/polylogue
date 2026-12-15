@@ -881,3 +881,38 @@ fn a_degraded_first_page_keeps_its_order_after_the_provider_recovers() {
     assert_eq!(ranked_listing(&w, 3, &failing, &working), degraded);
     assert_eq!(ranked_listing(&w, 3, &working, &working), ranked);
 }
+
+/// An empty answer names the one condition whose removal alone gives rows,
+/// with those rows' count and, for `since:`, the latest time that matches;
+/// a condition whose removal leaves it empty is not named.
+#[test]
+fn an_empty_answer_names_the_condition_that_emptied_it() {
+    let w = morrow();
+    let matching = q(&w, "sessions where origin:claude-code")["count"].clone();
+    let empty = q(&w, "sessions where origin:claude-code since:2030-01-01");
+    assert_eq!(empty["outcome"], "empty", "{empty}");
+    let emptied = empty["emptied_by"].as_array().unwrap();
+    assert_eq!(emptied.len(), 1, "{empty}");
+    assert_eq!(emptied[0]["clause"], "since:\"2030-01-01\"");
+    assert_eq!(emptied[0]["matches"], matching);
+    // The nearest bound matches: the latest physical activity among the
+    // rows the other condition keeps.
+    let nearest = emptied[0]["nearest"].as_str().unwrap();
+    let at_nearest = q(
+        &w,
+        &format!("sessions where origin:claude-code since:{nearest}"),
+    );
+    assert!(at_nearest["count"].as_u64().unwrap() > 0, "{at_nearest}");
+    assert!(
+        empty["notes"].as_array().unwrap().iter().any(|note| note
+            .as_str()
+            .unwrap()
+            .starts_with("since:\"2030-01-01\" emptied")),
+        "{empty}"
+    );
+    assert!(
+        q(&w, "sessions where origin:claude-code")
+            .get("emptied_by")
+            .is_none()
+    );
+}

@@ -27,6 +27,8 @@ macro_rules! polylogue_field_declarations {
                 => Rule::NONE.sql_fn(|a| session_sql::cost_with_parents(&a.s)),
             MessagesLang = sp(Messages,"lang","A current alternate in this language")
                 => Rule::NONE.custom(custom::alternate_lang),
+            MessagesCodeLang = sp(Messages,"code_lang","A language of its code: one the source declares, or a fence's language tag")
+                => Rule::NONE.custom(custom::code_lang),
             MessagesAlternate = f(Messages,"alternate",Bool,"A current alternate holds text for this message")
                 => Rule::NONE.sql_fn(message_alternate),
             AnnotationsAt = f(Annotations,"at",Time,"When this annotation was authored")

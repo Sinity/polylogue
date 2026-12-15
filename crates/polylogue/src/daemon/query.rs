@@ -906,6 +906,9 @@ pub struct PreparedQuery<'read, 'pool> {
     count_program: Option<Program>,
     /// The program whose explanation counts `--why` asked for.
     why_program: Option<Program>,
+    /// The program of an empty first page, whose conditions are tried one
+    /// at a time for the one that emptied it.
+    empty_program: Option<Program>,
     similarity: Option<std::sync::Arc<polylogue_store::vectors::Similarity>>,
 }
 impl PreparedQuery<'_, '_> {
@@ -917,6 +920,9 @@ impl PreparedQuery<'_, '_> {
         let mut answer = self.answer;
         if let Some(program) = &self.why_program {
             explain_counts(self.reader, program, self.similarity.as_ref(), &mut answer)?;
+        }
+        if let Some(program) = &self.empty_program {
+            name_emptying(self.reader, program, self.similarity.as_ref(), &mut answer)?;
         }
         Ok(answer)
     }
@@ -951,11 +957,15 @@ impl PreparedQuery<'_, '_> {
             mut answer,
             count_program,
             why_program,
+            empty_program,
             similarity,
             ..
         } = self;
         if let Some(program) = &why_program {
             explain_counts(reader, program, similarity.as_ref(), &mut answer)?;
+        }
+        if let Some(program) = &empty_program {
+            name_emptying(reader, program, similarity.as_ref(), &mut answer)?;
         }
         let Some(program) = count_program else {
             return Ok(answer);
@@ -1020,6 +1030,41 @@ fn explain_counts(
             rows.notes.push(note.clone());
             answer.notes.push(note);
         }
+    }
+    Ok(())
+}
+
+/// An empty first page names each top-level condition whose removal alone
+/// gives rows, and for a time bound the nearest bound that matches, from
+/// the counts its compiled plan holds (docs/query.md: Replies).
+fn name_emptying(
+    reader: &Reader<'_>,
+    program: &Program,
+    similarity: Option<&std::sync::Arc<polylogue_store::vectors::Similarity>>,
+    answer: &mut QueryAnswer,
+) -> Result<(), Failure> {
+    polylogue_store::read::limit::ReadLimit::set_stage("emptying conditions");
+    let params = values(&program.params);
+    let relax = || polylogue_store::query::execute::relaxations(reader, program, &params);
+    let emptied_by = match similarity {
+        Some(similarity) => reader.with_similarity(std::sync::Arc::clone(similarity), relax),
+        None => relax(),
+    }?;
+    for relaxation in &emptied_by {
+        let mut note = format!(
+            "{} emptied the answer: without it {} rows match",
+            relaxation.clause, relaxation.matches
+        );
+        if let Some(nearest) = &relaxation.nearest {
+            note.push_str(&format!("; the nearest bound that matches is {nearest}"));
+        }
+        answer.notes.push(note.clone());
+        if let crate::protocol::query::Answer::Rows(rows) = &mut answer.value {
+            rows.notes.push(note);
+        }
+    }
+    if let crate::protocol::query::Answer::Rows(rows) = &mut answer.value {
+        rows.emptied_by = emptied_by;
     }
     Ok(())
 }
@@ -1319,6 +1364,11 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
             && ask.why
             && matches!(answer.value, crate::protocol::query::Answer::Rows(_)))
         .then(|| program.clone());
+        let empty_program = (fixed.is_none()
+            && ask.cursor.is_none()
+            && answer.outcome == Outcome::Empty
+            && matches!(answer.value, crate::protocol::query::Answer::Rows(_)))
+        .then(|| program.clone());
         // An answer cut to a number of rows is counted by the page that
         // holds them all: its count statement would read the cut again.
         let counted = match &mut answer.value {
@@ -1349,6 +1399,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
             here: preview_seed.and_then(|_| opts.here.clone()),
             count_program,
             why_program,
+            empty_program,
             similarity,
         })
     };
@@ -1561,6 +1612,7 @@ fn answer(
             definitions: program.definitions.clone(),
             unknown,
             why: None,
+            emptied_by: Vec::new(),
         })),
         outcome,
         notes: answer_notes,

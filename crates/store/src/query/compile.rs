@@ -102,6 +102,13 @@ pub struct WhyClause {
     pub matches_sql: Option<String>,
     pub clause: String,
     pub sql: String,
+    /// The rows every other top-level condition keeps, without this one:
+    /// what an empty answer reads to name the condition that emptied it.
+    pub without_sql: Option<String>,
+    /// For a top-level `since:` (`until:`), the latest (earliest) stored
+    /// time, in milliseconds, among the rows the other conditions keep: the
+    /// nearest bound that would match.
+    pub nearest_sql: Option<String>,
 }
 
 /// A `similar:` term to rank by: the text whose similarity to each stored
@@ -511,6 +518,9 @@ pub(crate) struct Compiler<'a> {
     definitions: Vec<Definition>,
     /// Top-level `since:`/`until:` bounds on the sessions, for measures.
     session_window: (Option<i64>, Option<i64>),
+    /// Whether a `since:` or `until:` in an enclosing conjunction bounds
+    /// the rows being lowered, so a condition below it reads few rows.
+    time_windowed: bool,
     /// Membership and its isolated explanation read the same lowered operand.
     lowered_queries: std::collections::HashMap<*const QueryBinding, Relation>,
     explain: bool,
@@ -540,6 +550,7 @@ impl<'a> Compiler<'a> {
             similar_text: None,
             definitions: vec![],
             session_window: (None, None),
+            time_windowed: false,
             lowered_queries: Default::default(),
             explain: false,
             why: Default::default(),
