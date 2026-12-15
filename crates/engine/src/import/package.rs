@@ -679,16 +679,29 @@ fn expand(
             checksum: listed.checksum,
             modified_at: listed.modified_at,
             within: within.clone(),
-            directories: std::mem::take(&mut directories),
+            directories: Vec::new(),
         });
         pending.push(child);
     }
+    // The container's directory entries travel with the first of its
+    // members handed on, whichever order the members take.
+    let mut directories = Some(directories).filter(|directories| !directories.is_empty());
+    let mut sink = |mut walked: Walked| {
+        if let Walked::Member(member) = &mut walked
+            && let Some(place) = member.in_container.as_mut()
+            && place.container == hash
+            && let Some(directories) = directories.take()
+        {
+            place.directories = directories;
+        }
+        sink(walked)
+    };
     seen.ancestors.push(hash);
     let walked = if let Container::Zip = container {
-        hand_on_zip(pending, &root, &mut file, archive, origin, seen, sink)
+        hand_on_zip(pending, &root, &mut file, archive, origin, seen, &mut sink)
     } else {
         drop(file);
-        expand_members(pending, &root, archive, origin, seen, sink)
+        expand_members(pending, &root, archive, origin, seen, &mut sink)
     };
     seen.ancestors.pop();
     walked
