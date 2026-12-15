@@ -2607,7 +2607,8 @@ fn prepared_projection_follows_omissions_and_spooled_replacement() {
         let after = record().message_reads;
         let queued = if replacement { 0 } else { 3 };
         assert_eq!(after.prepared_values - before.prepared_values, queued);
-        assert_eq!(after.header_decodes - before.header_decodes, queued);
+        // A prepared projection carries its parsed header.
+        assert_eq!(after.header_decodes - before.header_decodes, 0);
         assert_eq!(after.full_values - before.full_values, 3 - queued);
         let pool = ReadPool::open(&w.archive).unwrap();
         let reader = pool.reader().unwrap();
@@ -2656,12 +2657,13 @@ fn prepared_projection_follows_omissions_and_spooled_replacement() {
 fn oversized_projection_uses_the_stored_value_without_excluding_neighbours() {
     let w = test_archive();
     let mut wide = said("wide", "one two", 1_000);
+    // The header is kept with the measured blocks. Its decoded size
+    // alone exceeds what the part may keep.
+    let allowance = crate::archive::MemoryBudget::default().prepared_bytes();
     wide.attrs
-        .insert("detail".into(), json!("x".repeat(80_000)));
-    // The block's type name is needed for binding even after its payload
-    // is dropped. Its size alone exceeds the per-message allowance.
+        .insert("detail".into(), json!("x".repeat(allowance / 2)));
     wide.blocks.push(Block::Other {
-        type_name: "x".repeat(80_000),
+        type_name: "x".into(),
         data: json!({"nested": [null, true]}),
     });
     let messages = vec![wide, said("small", "three", 2_000)];

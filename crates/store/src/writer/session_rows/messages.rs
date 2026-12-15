@@ -2436,12 +2436,24 @@ impl<'c> CompositionWork<'_, 'c> {
         };
         let content = &standing[main];
         // Selection already composed a header for multiple statements. A
-        // singleton only needs its packed fields if its blocks are ready.
-        let (mut message, value) = if let Some(value) = self.prepared.take(content) {
+        // singleton takes the fields its parse prepared with its blocks.
+        let (mut message, value) = if let Some(mut value) = self.prepared.take(content) {
             self.reads.prepared_values += 1;
-            let message = match header {
-                Some(message) => message,
-                None => {
+            let prepared = value.measured.header.take();
+            let message = match (header, prepared) {
+                (Some(message), _) => message,
+                (None, Some(message)) => {
+                    #[cfg(debug_assertions)]
+                    {
+                        let stored = crate::encoding::read_message_fields(
+                            self.reader.bytes(tx, content.stored)?,
+                        )?
+                        .0;
+                        debug_assert_eq!(stored, *message, "a prepared header is its stored one");
+                    }
+                    *message
+                }
+                (None, None) => {
                     self.reads.header_decodes += 1;
                     let (message, count) = crate::encoding::read_message_fields(
                         self.reader.bytes(tx, content.stored)?,

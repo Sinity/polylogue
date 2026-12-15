@@ -129,13 +129,20 @@ impl PreparedRows {
 }
 
 impl ParsePart {
+    #[cfg(any(test, feature = "fixture"))]
     pub(crate) fn prepare(
         self,
         available: impl FnMut(BlobHash) -> Result<Option<u64>>,
     ) -> Result<PreparedPart> {
-        self.prepare_with_budget(available, 4 * 1024 * 1024)
+        self.prepare_with_budget(
+            available,
+            crate::archive::MemoryBudget::default().prepared_bytes(),
+        )
     }
 
+    /// `remaining` bounds the measured blocks the part keeps for
+    /// composition. They are a stripped copy of parsed rows that the parse
+    /// queue already bounds, so a part may keep as much as its batch can.
     pub(in crate::writer) fn prepare_with_budget(
         self,
         mut available: impl FnMut(BlobHash) -> Result<Option<u64>>,
@@ -243,7 +250,15 @@ impl ParsePart {
                 }
             };
             super::super::hook_fields::validate(&row, &packed)?;
-            let message = row.message;
+            let mut message = row.message;
+            let blocks = std::mem::take(&mut message.blocks);
+            let projection = MeasuredBlocks::prepare(
+                blocks,
+                &message,
+                &mut packed,
+                !stored.is_empty(),
+                &mut remaining,
+            );
             messages.push((
                 MessageFacts {
                     native_finish: FinishState::of(&message, Route::Live),
@@ -257,12 +272,7 @@ impl ParsePart {
                     response: row.response,
                     id_kind: row.id_kind,
                     content_name,
-                    projection: MeasuredBlocks::prepare(
-                        message.blocks,
-                        &mut packed,
-                        !stored.is_empty(),
-                        &mut remaining,
-                    ),
+                    projection,
                     attributes: row.attributes,
                     page_text: row.page_text,
                 },

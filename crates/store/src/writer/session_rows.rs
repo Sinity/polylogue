@@ -74,27 +74,41 @@ pub(crate) struct Context<'a> {
     pub changes: &'a ChangeSummary,
 }
 
-/// Only block facts survive preparation. The chosen header supplies
-/// authorship and pricing and may contain arbitrary nested provider data.
+/// Block facts and the header survive preparation. The header supplies
+/// authorship and pricing and may contain arbitrary nested provider data,
+/// so it is charged by a multiple of its stored length.
 #[derive(Debug, Clone)]
 pub(in crate::writer) struct MeasuredBlocks {
     blocks: Vec<Block>,
     words: i64,
     metrics: Vec<BlockMetrics>,
+    /// The fields its stored piece holds before its blocks; `None` when
+    /// measured from stored blocks, whose header is read with them.
+    header: Option<Box<Message>>,
     charge: usize,
 }
 
 impl MeasuredBlocks {
+    /// A decoded header holds at most this many times its JSON length.
+    const HEADER_EXPANSION: usize = 4;
+
     pub(in crate::writer) fn prepare(
         blocks: Vec<Block>,
+        header: &Message,
         packed: &mut PreparedMessage,
         marked: bool,
         remaining: &mut usize,
     ) -> Option<Box<Self>> {
         // A stored-field marker can change the measured value, and a
         // partial view may gain blocks. Neither can be bound as prepared.
-        let limit = (*remaining).min(64 * 1024);
+        let limit = *remaining;
+        let fields = packed
+            .pieces
+            .first()
+            .map_or(packed.content.length as usize, |piece| piece.start);
         let base = size_of::<Self>()
+            + size_of::<Message>()
+            + fields * Self::HEADER_EXPANSION
             + blocks.capacity() * size_of::<Block>()
             + packed.pieces.capacity() * size_of::<crate::encoding::BlockPiece>();
         if !marked && packed.has_all_blocks() && base <= limit {
@@ -102,6 +116,10 @@ impl MeasuredBlocks {
             measured.charge += base;
             if measured.charge <= limit {
                 *remaining -= measured.charge;
+                measured.header = Some(Box::new(Message {
+                    blocks: Vec::new(),
+                    ..header.clone()
+                }));
                 return Some(Box::new(measured));
             }
         }
@@ -125,6 +143,7 @@ impl MeasuredBlocks {
             blocks,
             words,
             metrics,
+            header: None,
             charge,
         }
     }
