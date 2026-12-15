@@ -423,7 +423,9 @@ fn replacing_a_container_after_its_receiving_hash_refuses_the_walk() {
     let error = walk(&source, &archive, None, &mut |walked| {
         match walked {
             Walked::Top(_) => std::fs::rename(&replacement, &source)?,
-            Walked::Member(_) => panic!("a different container supplied a member"),
+            Walked::Member(_) | Walked::Listing(_) => {
+                panic!("a different container supplied a member")
+            }
         }
         Ok(())
     })

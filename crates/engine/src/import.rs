@@ -51,12 +51,6 @@ struct ImportRun {
     stored: Vec<StoredImport>,
     /// Members handed on, refused ones included.
     members: usize,
-    /// Each container's directory entries while no member of it has been
-    /// accepted to carry them.
-    directories: std::collections::BTreeMap<
-        polylogue_model::BlobHash,
-        Vec<polylogue_store::ContainerDirectory>,
-    >,
 }
 
 /// Most members of one import committed in one group.
@@ -240,6 +234,7 @@ impl FileImport {
         let mut runs = Vec::<ImportRun>::new();
         let mut queued = Vec::new();
         let mut queued_bytes = 0;
+        let mut unstored = Vec::new();
         for path in paths {
             check()?;
             self.archive.stop().check()?;
@@ -257,9 +252,13 @@ impl FileImport {
                     }
                     package::Walked::Member(member) => {
                         let at = current.expect("the top is walked before its members");
-                        if let Some(item) =
-                            Self::import_member(&mut runs[at], *member, options, &mut report)
-                        {
+                        if let Some(item) = Self::import_member(
+                            &mut runs[at],
+                            *member,
+                            options,
+                            &mut report,
+                            &mut unstored,
+                        ) {
                             queued_bytes += item.staged.prepared.len();
                             queued.push((at, item));
                             if queued.len() >= IMPORT_GROUP_MEMBERS
@@ -278,6 +277,15 @@ impl FileImport {
                                     std::io::Error::other("the import stopped")
                                 })?;
                             }
+                        }
+                        Ok(())
+                    }
+                    package::Walked::Listing(place) => {
+                        if !options.dry_run {
+                            unstored.push(polylogue_store::UnstoredMember {
+                                place: *place,
+                                length: None,
+                            });
                         }
                         Ok(())
                     }
@@ -302,6 +310,11 @@ impl FileImport {
             }
         }
         self.store_queued_imports(&mut runs, queued, &mut report, &check, &mut received)?;
+        if !unstored.is_empty() {
+            check()?;
+            let position = self.writer.record_unstored_members(unstored)?;
+            report.position.inputs = report.position.inputs.max(position.inputs);
+        }
         let mut stored_packages = Vec::with_capacity(runs.len());
         for mut run in runs {
             if run.original_stored {
@@ -514,33 +527,18 @@ impl FileImport {
             stored: Vec::new(),
             original_stored: false,
             members: 0,
-            directories: Default::default(),
         }
     }
 
     /// Classifies one member and returns the original to store.
     fn import_member(
         run: &mut ImportRun,
-        mut member: package::Member,
+        member: package::Member,
         options: &ImportOptions,
         report: &mut ImportReport,
+        unstored: &mut Vec<polylogue_store::UnstoredMember>,
     ) -> Option<ImportItem> {
         run.members += 1;
-        // A container's directory entries travel with its first member; a
-        // refused member hands them to the next accepted one.
-        if let Some(place) = member.in_container.as_mut() {
-            if member.origin.is_none() {
-                if !place.directories.is_empty() {
-                    run.directories
-                        .entry(place.container)
-                        .or_default()
-                        .append(&mut place.directories);
-                }
-            } else if let Some(mut held) = run.directories.remove(&place.container) {
-                held.append(&mut place.directories);
-                place.directories = held;
-            }
-        }
         report.scratch_peak = report
             .scratch_peak
             .max(polylogue_store::staging::held_bytes());
@@ -556,6 +554,16 @@ impl FileImport {
                 .refusal
                 .unwrap_or_else(|| "no declared structure matched".into());
             recognition::refuse(report, &member.path, reason.clone());
+            // A refused member of a container is not stored, but it stays in
+            // the container's listing, with any entries it carries.
+            if let Some(place) = member.in_container
+                && !options.dry_run
+            {
+                unstored.push(polylogue_store::UnstoredMember {
+                    place,
+                    length: Some(member.bytes.len()),
+                });
+            }
             report.members.push(ImportClassification {
                 path: member.path,
                 container_member,

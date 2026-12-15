@@ -426,3 +426,20 @@ fn an_expired_unscoped_import_cannot_finish_under_another_profile() {
         ImportJobStatus::Incomplete
     );
 }
+
+#[test]
+fn negative_stored_count_is_invalid() {
+    // A count is never negative; one stored so is the archive's fault and
+    // is reported, not read as zero.
+    let (_dir, archive, _lock, writer, reads) = setup();
+    start(&writer, "job", "chatgpt");
+    rusqlite::Connection::open(archive.paths.authored_db())
+        .unwrap()
+        .execute(
+            "UPDATE import_job_event SET listed = -1 WHERE job = 'job'",
+            [],
+        )
+        .unwrap();
+    let error = reads.reader().unwrap().import_job("job").unwrap_err();
+    assert!(matches!(error, StoreError::StoredValue { .. }), "{error:?}");
+}

@@ -220,11 +220,10 @@ impl Reader<'_> {
             .query_map([source], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let mut candidates = Vec::new();
+        // Every current head competes: a root with two heads of the
+        // preferred key is ambiguous, as naming that root is.
         for root in roots {
-            let mut current = heads(conn, &root)?;
-            if current.len() == 1 {
-                candidates.push(current.remove(0));
-            }
+            candidates.extend(heads(conn, &root)?);
         }
         for preference in keys {
             let mut matched: Vec<_> = candidates

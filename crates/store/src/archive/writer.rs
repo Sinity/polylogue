@@ -115,6 +115,9 @@ pub enum Group {
     RestoredHookOriginals(Vec<HookOriginal>),
     /// A complete original population and the exact carrier records it replaces.
     ReplacedHookCompaction(HookCompaction),
+    /// Container entries no stored input carries: refused members and the
+    /// directories of a container none of whose members was stored.
+    UnstoredMembers(Vec<crate::UnstoredMember>),
     /// A request recorded by another archive, as its bundle states it, for
     /// the authored writer.
     RestoredRequest(Box<polylogue_model::authored::PreparedRequest>),
@@ -140,6 +143,8 @@ pub enum Outcome {
     Stored(Vec<StoredInput>),
     ReplacedHookCompaction(HookCompactionResult),
     Restored(UserOutcome),
+    /// Container entries recorded.
+    Recorded,
 }
 
 /// A user request and what the writer checks before committing it.
@@ -524,7 +529,9 @@ impl ArchiveSender {
     pub fn commit(&self, group: Group) -> Result<Committed<Outcome>> {
         let (reply, wait) = sync_channel(1);
         match group {
-            Group::RestoredHookOriginals(_) | Group::ReplacedHookCompaction(_) => {
+            Group::RestoredHookOriginals(_)
+            | Group::ReplacedHookCompaction(_)
+            | Group::UnstoredMembers(_) => {
                 self.send_capture(Capture::Commit(Box::new(group), reply))
             }
             Group::RestoredRequest(_) | Group::RestoredAnnotation { .. } => self
@@ -537,6 +544,13 @@ impl ArchiveSender {
                 .map_err(|_| self.0.gone()),
         }?;
         wait.recv().map_err(|_| self.0.gone())?
+    }
+
+    /// Records container entries no stored input carries: the refused
+    /// members of an import and the directories of a container none of
+    /// whose members was stored, so the container's listing is whole.
+    pub fn record_unstored_members(&self, members: Vec<crate::UnstoredMember>) -> Result<Position> {
+        Ok(self.commit(Group::UnstoredMembers(members))?.position)
     }
 
     /// Waits until every capture group handed over before is committed.
@@ -914,6 +928,12 @@ impl WriterThread {
                     position: committed.position,
                     outcome: Outcome::ReplacedHookCompaction(committed.outcome),
                 }),
+            Group::UnstoredMembers(members) => {
+                self.record_unstored(members).map(|position| Committed {
+                    position,
+                    outcome: Outcome::Recorded,
+                })
+            }
             Group::RestoredAnnotation { fact, import } => self
                 .restore_annotation(*fact, import)
                 .map(|committed| Committed {
@@ -922,6 +942,20 @@ impl WriterThread {
                 }),
         };
         let _ = reply.send(result);
+    }
+
+    /// Records container entries no stored input carries, in one commit.
+    fn record_unstored(&mut self, members: Vec<crate::UnstoredMember>) -> Result<Position> {
+        if members.is_empty() {
+            return self.position();
+        }
+        let tx = self.begin()?;
+        let seq = self.bump(&tx)?;
+        for member in &members {
+            self.stop.check()?;
+            member.record(&tx, seq)?;
+        }
+        self.commit_capture(tx, seq)
     }
 
     /// The position as it stands, for a request that writes nothing.

@@ -23,7 +23,8 @@ pub struct Collector {
     /// The callback verifies bytes, not parser completion or provider presence.
     pub advance: Option<AdvanceCollector>,
     /// Writes new inputs into the spool and returns the errors for the pass.
-    /// Collectors check the stop flag between files.
+    /// Collectors check the stop flag between files; the Antigravity server
+    /// collector also checks it while a request waits.
     pub sync: fn(&CollectorPaths<'_>, &std::sync::atomic::AtomicBool) -> Vec<String>,
 }
 

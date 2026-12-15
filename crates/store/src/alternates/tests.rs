@@ -808,3 +808,45 @@ fn a_withdrawal_finds_its_target_among_revisions_of_the_named_kind() {
         vec!["note".to_owned()]
     );
 }
+
+#[test]
+fn variant_with_two_heads_is_ambiguous() {
+    // Two current revisions of one root: naming the root by reference is
+    // ambiguous, and selecting an alternate for its source is too.
+    // A fork arises when another machine's revision of the same base is
+    // restored next to the local one.
+    let archive = crate::fixture::writer::WriterArchive::new();
+    for r in [
+        request("first", None, "one"),
+        request("left", Some("first"), "two"),
+    ] {
+        archive.writer.archive().user(r).unwrap();
+    }
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute(
+        "ATTACH ?1 AS authored",
+        [archive.archive.paths.authored_db().to_str().unwrap()],
+    )
+    .unwrap();
+    let mut right = edition("right", Some("first"));
+    right.root = "first".into();
+    restore(&conn, vec![right]).unwrap();
+    drop(conn);
+    archive.writer.flush_rows().unwrap();
+    let pool = crate::ReadPool::open(&archive.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let enabled = vec!["translation:pl".into()];
+    let Err(StoreError::Ambiguous { mut candidates, .. }) =
+        reader.selected_alternate("message:codex:source", BlobHash([1; 32]), &enabled, false)
+    else {
+        panic!("a root with two heads is ambiguous");
+    };
+    candidates.sort();
+    assert_eq!(
+        candidates,
+        [
+            reference_string("first", "left"),
+            reference_string("first", "right")
+        ]
+    );
+}
