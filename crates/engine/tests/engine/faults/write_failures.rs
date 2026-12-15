@@ -268,13 +268,14 @@ fn kill_scenario_view(w: &ClaudeHome) -> Vec<Vec<polylogue_model::bundle::Record
         .collect()
 }
 
-/// What the archive holds after the scenario, apart from times and
-/// observation identities: each archive file's commit number, every
-/// revision and every stored blob's bytes, and the index's counts.
+/// What the archive holds after the scenario, apart from times and the
+/// identities derived from where the home is: each archive file's commit
+/// number, every revision's number, chain and length, every stored blob's
+/// bytes, and the index's counts.
 #[derive(Debug, PartialEq)]
 struct ScenarioRecord {
     commit_numbers: Vec<(&'static str, Option<String>)>,
-    revisions: Vec<(String, i64, i64, i64)>,
+    revisions: Vec<(i64, i64, i64)>,
     blobs: Vec<Vec<u8>>,
     counts: (u64, u64, u64, u64),
     parse_states: std::collections::BTreeMap<String, u64>,
@@ -309,11 +310,9 @@ fn scenario_record(w: &ClaudeHome) -> ScenarioRecord {
     )
     .unwrap();
     let revisions = inputs
-        .prepare("SELECT input, number, chain, length FROM revision ORDER BY input, number")
+        .prepare("SELECT number, chain, length FROM revision ORDER BY length, number, chain")
         .unwrap()
-        .query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();

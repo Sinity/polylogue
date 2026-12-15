@@ -624,6 +624,7 @@ fn directories_survive_a_refused_first_member() {
             (3, "Takeout/NotebookLM/".to_owned()),
         ]
     );
+    drop(reader);
     let files: Vec<(i64, bool)> = listing(&engine)
         .into_iter()
         .filter(|(_, kind, _, _)| kind == "file")

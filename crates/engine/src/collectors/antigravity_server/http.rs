@@ -34,10 +34,9 @@ struct Exchange<'a> {
 
 impl Exchange<'_> {
     /// The next socket wait: at most one slice, ending at the deadline.
+    /// The stop is checked only when a wait went unanswered, so a reply
+    /// already sent is read in full.
     fn slice(&self) -> io::Result<Duration> {
-        if self.stop.load(Ordering::Relaxed) {
-            return Err(io::Error::other(Stopped));
-        }
         let left = self.deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "timeout"));
@@ -70,7 +69,12 @@ impl Read for Exchange<'_> {
         loop {
             self.stream.set_read_timeout(Some(self.slice()?))?;
             match self.stream.read(buf) {
-                Err(e) if waiting(&e) || e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if waiting(&e) => {
+                    if self.stop.load(Ordering::Relaxed) {
+                        return Err(io::Error::other(Stopped));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 other => return other,
             }
         }
@@ -82,7 +86,12 @@ impl Write for Exchange<'_> {
         loop {
             self.stream.set_write_timeout(Some(self.slice()?))?;
             match self.stream.write(buf) {
-                Err(e) if waiting(&e) || e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if waiting(&e) => {
+                    if self.stop.load(Ordering::Relaxed) {
+                        return Err(io::Error::other(Stopped));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 other => return other,
             }
         }
