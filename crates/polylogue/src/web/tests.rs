@@ -871,7 +871,7 @@ fn a_request_the_stop_cancels_still_gets_its_reply_over_http() {
     let mut server = start_on(Arc::clone(&runtime.daemon), 0).unwrap();
     let mut peer = std::net::TcpStream::connect(("127.0.0.1", server.origin.port)).unwrap();
     let sql = "WITH%20RECURSIVE%20n(x)%20AS%20(SELECT%201%20UNION%20ALL%20SELECT%20x%2B1%20FROM%20n%20WHERE%20x%3C2000000000)%20SELECT%20count(*)%20FROM%20n";
-    write!(peer, "GET /api/v1/dev/sql?statement={sql} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n", server.origin.port, server.token).unwrap();
+    write!(peer, "GET /api/v1/dev/sql?statement={sql} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", server.origin.port).unwrap();
     assert!(
         runtime
             .daemon
