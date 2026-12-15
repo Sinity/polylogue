@@ -43,10 +43,7 @@ fn line_end(input: &mut impl BufRead) {
 #[test]
 fn socket_shutdown_unblocks_idle_and_incomplete_clients() {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = crate::test_daemon::engine_config(std::path::PathBuf::from("/synthetic/home"));
-    config.home = dir.path().to_owned();
-    config.tool_dirs.clear();
-    config.workers = 1;
+    let config = crate::test_daemon::empty_home(dir.path().to_owned(), 1);
     let runtime = crate::test_daemon::start_runtime(&dir.path().join("archive"), config).unwrap();
     let mut server = Server::start(Arc::clone(&runtime.daemon)).unwrap();
     let _idle = crate::socket::connect(&runtime.daemon.address().socket).unwrap();
@@ -69,10 +66,7 @@ fn socket_shutdown_unblocks_idle_and_incomplete_clients() {
 #[test]
 fn acknowledged_socket_write_survives_runtime_shutdown() {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = crate::test_daemon::engine_config(std::path::PathBuf::from("/synthetic/home"));
-    config.home = dir.path().to_owned();
-    config.tool_dirs.clear();
-    config.workers = 1;
+    let config = crate::test_daemon::empty_home(dir.path().to_owned(), 1);
     let root = dir.path().join("archive");
     let mut runtime = crate::test_daemon::start_runtime(&root, config).unwrap();
     let mut server = Server::start(Arc::clone(&runtime.daemon)).unwrap();
@@ -110,10 +104,7 @@ fn acknowledged_socket_write_survives_runtime_shutdown() {
 #[test]
 fn dropping_a_stopped_socket_owner_does_not_remove_the_next_socket() {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = crate::test_daemon::engine_config(std::path::PathBuf::from("/synthetic/home"));
-    config.home = dir.path().to_owned();
-    config.tool_dirs.clear();
-    config.workers = 1;
+    let config = crate::test_daemon::empty_home(dir.path().to_owned(), 1);
     let root = dir.path().join("archive");
     let first = crate::test_daemon::start_runtime(&root, config).unwrap();
     let mut old = Server::start(Arc::clone(&first.daemon)).unwrap();
@@ -126,10 +117,7 @@ fn dropping_a_stopped_socket_owner_does_not_remove_the_next_socket() {
 #[test]
 fn application_shutdown_joins_socket_clients_while_all_reader_slots_remain_held() {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = crate::test_daemon::engine_config(std::path::PathBuf::from("/synthetic/home"));
-    config.home = dir.path().to_owned();
-    config.tool_dirs.clear();
-    config.workers = 1;
+    let config = crate::test_daemon::empty_home(dir.path().to_owned(), 1);
     let mut runtime =
         crate::test_daemon::start_runtime(&dir.path().join("archive"), config).unwrap();
     let daemon = Arc::clone(&runtime.daemon);
@@ -167,10 +155,7 @@ fn application_shutdown_joins_socket_clients_while_all_reader_slots_remain_held(
 #[test]
 fn listener_stop_is_visible_before_clients_join() {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = crate::test_daemon::engine_config(std::path::PathBuf::from("/synthetic/home"));
-    config.home = dir.path().to_owned();
-    config.tool_dirs.clear();
-    config.workers = 1;
+    let config = crate::test_daemon::empty_home(dir.path().to_owned(), 1);
     let runtime = crate::test_daemon::start_runtime(&dir.path().join("archive"), config).unwrap();
     let daemon = Arc::clone(&runtime.daemon);
     let reader = daemon.reads.reader().unwrap();
@@ -213,9 +198,7 @@ fn listener_stop_is_visible_before_clients_join() {
 #[test]
 fn shutdown_cancels_a_started_socket_read_before_joining_its_transport() {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = crate::test_daemon::engine_config(dir.path().to_owned());
-    config.tool_dirs.clear();
-    config.workers = 1;
+    let config = crate::test_daemon::empty_home(dir.path().to_owned(), 1);
     let mut runtime =
         crate::test_daemon::start_runtime(&dir.path().join("archive"), config).unwrap();
     let mut server = Server::start(Arc::clone(&runtime.daemon)).unwrap();
@@ -260,9 +243,7 @@ fn shutdown_cancels_reads_without_revoking_a_handed_over_write() {
     use polylogue_store::writer::DispatchStage;
     for phase in [DispatchStage::BeforeParentCheck, DispatchStage::Owned] {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = crate::test_daemon::engine_config(dir.path().to_owned());
-        config.tool_dirs.clear();
-        config.workers = 2;
+        let config = crate::test_daemon::empty_home(dir.path().to_owned(), 2);
         let root = dir.path().join("archive");
         let mut runtime = crate::test_daemon::start_runtime(&root, config).unwrap();
         let mut server = Server::start(Arc::clone(&runtime.daemon)).unwrap();
@@ -440,9 +421,7 @@ fn a_request_line_that_is_not_utf8_is_refused_and_the_connection_continues() {
 #[test]
 fn a_request_sent_during_the_stop_answers_shutting_down_before_the_socket_drains() {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = crate::test_daemon::engine_config(dir.path().join("home"));
-    config.tool_dirs.clear();
-    config.workers = 1;
+    let config = crate::test_daemon::empty_home(dir.path().join("home"), 1);
     let runtime = crate::test_daemon::start_runtime(&dir.path().join("archive"), config).unwrap();
     let mut server = Server::start(Arc::clone(&runtime.daemon)).unwrap();
     let mut stream = crate::socket::connect(&runtime.daemon.address().socket).unwrap();
@@ -498,9 +477,7 @@ fn a_daemon_run_until_idle_exits_with_its_summary_and_reads_sources_only_when_as
         polylogue_testkit::claude_user("u1", "s1", "words on disk"),
     )
     .unwrap();
-    let mut engine = crate::test_daemon::engine_config(home.clone());
-    engine.tool_dirs.clear();
-    engine.workers = 1;
+    let engine = crate::test_daemon::empty_home(home.clone(), 1);
     let root = dir.path().join("archive");
     let startup = crate::config::Startup::for_test(engine, &root);
     let inputs = || {
@@ -1424,9 +1401,7 @@ fn handoff_keeps_the_admitted_socket_until_its_matching_display() {
 }
 
 fn isolated_startup(root: &std::path::Path) -> crate::config::Startup {
-    let mut engine = crate::test_daemon::engine_config(root.join("home"));
-    engine.tool_dirs.clear();
-    engine.workers = 1;
+    let engine = crate::test_daemon::empty_home(root.join("home"), 1);
     crate::config::Startup::for_test(engine, &root.join("archive"))
 }
 

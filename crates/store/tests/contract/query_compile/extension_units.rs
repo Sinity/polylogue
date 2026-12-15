@@ -2,12 +2,12 @@
 //! extension was asked to do, each row standing where its events leave it at
 //! the query's instant (docs/query.md, units and fields).
 use super::*;
-use crate::fixture::writer::WriterArchive;
 use polylogue_model::BlobHash;
 use polylogue_model::user::{
     ChatBinding, ChatClaim, ChatUpdate, ImportJobCounts, ImportJobReport, NewChatAction,
     NewImportJob, UserWrite,
 };
+use polylogue_store::fixture::writer::WriterArchive;
 use serde_json::{Value, json};
 
 /// The instant `opts` resolves queries at.
@@ -19,7 +19,7 @@ fn rows(fixture: &WriterArchive, text: &str) -> Vec<Value> {
     let reader = reads.reader().unwrap();
     let mut rows = reader.query_rows(&program).unwrap();
     for row in &mut rows {
-        crate::query::execute::present(&program, row).unwrap();
+        polylogue_store::query::execute::present(&program, row).unwrap();
     }
     rows
 }

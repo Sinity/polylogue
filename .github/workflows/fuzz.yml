@@ -1,0 +1,38 @@
+name: fuzz
+
+# Coverage-guided runs of every target in `fuzz/` from its seeds, through
+# the same `cargo xtask fuzz` as a local run. Pull requests replay the seeds
+# in the ordinary tests (docs/testing.md#fuzzing).
+on:
+  schedule:
+    - cron: "41 2 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds per target
+        default: "1200"
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [import_bytes, reference, line]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - uses: DeterminateSystems/magic-nix-cache-action@v8
+      - name: Fuzz ${{ matrix.target }} from its seeds
+        run: >-
+          nix develop --command cargo xtask fuzz run ${{ matrix.target }}
+          --seconds ${{ inputs.seconds || '1200' }} --memory-mb 4096
+          --output fuzz-output/${{ matrix.target }}
+      - name: Keep any crashing input
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: fuzz-output/${{ matrix.target }}/artifacts/
+          if-no-files-found: ignore

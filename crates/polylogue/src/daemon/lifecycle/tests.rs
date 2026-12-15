@@ -666,9 +666,7 @@ fn isolated_signal_child() {
     let root = std::path::PathBuf::from(std::env::var_os("POLYLOGUE_LIFECYCLE_ROOT").unwrap());
     let home = root.parent().unwrap().join("home");
     std::fs::create_dir_all(&home).unwrap();
-    let mut engine = crate::test_daemon::engine_config(home);
-    engine.tool_dirs.clear();
-    engine.workers = 1;
+    let engine = crate::test_daemon::empty_home(home, 1);
     let mut startup = crate::config::Startup::for_test(engine, &root);
     startup.lifecycle = inputs;
     if matches!(mode.as_str(), "worker-exit" | "blocked-status") {
@@ -783,9 +781,7 @@ fn probe_fits_the_watchdog_budget_during_a_vector_load() {
 #[test]
 fn handoff_finishes_an_admitted_reader_before_releasing_the_archive() {
     let directory = tempfile::tempdir().unwrap();
-    let mut config = crate::test_daemon::engine_config(directory.path().to_owned());
-    config.tool_dirs.clear();
-    config.workers = 1;
+    let config = crate::test_daemon::empty_home(directory.path().to_owned(), 1);
     let runtime =
         crate::test_daemon::start_runtime(&directory.path().join("archive"), config).unwrap();
     let daemon = std::sync::Arc::clone(&runtime.daemon);

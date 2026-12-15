@@ -62,7 +62,7 @@ fn waiting_on_run_history_records_once_and_wakes_for_an_independent_run() {
         authorship::{Authorship, Channel},
     };
     use polylogue_store::{StoreError, read::limit::ReadLimit};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let mut d = test_daemon::start("waiting on query history");
     d.pause_notices();
@@ -102,19 +102,13 @@ fn waiting_on_run_history_records_once_and_wakes_for_an_independent_run() {
             .within(limit);
             scope.spawn(move || send.send(wait.answer(daemon)).unwrap());
         }
-        let ready = Instant::now() + Duration::from_secs(7);
-        while limits
-            .iter()
-            .any(|limit| limit.stage() != Some("listing wait"))
-            && Instant::now() < ready
-        {
-            std::thread::sleep(Duration::from_millis(2));
+        for limit in &limits {
+            assert_eq!(
+                limit.wait_for_stage(Duration::from_secs(60), |stage| stage
+                    == Some("listing wait")),
+                Some("listing wait")
+            );
         }
-        assert!(
-            limits
-                .iter()
-                .all(|limit| limit.stage() == Some("listing wait"))
-        );
         assert_eq!(
             number_of_runs(),
             2,

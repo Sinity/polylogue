@@ -79,6 +79,10 @@ enum Cli {
     /// Representative measurements of the shipped binary: population
     /// inventory, nested samples, workloads, paired comparison, profiles.
     Bench(Box<bench::Bench>),
+    /// The coverage-guided fuzz targets in `fuzz/`: list them, run one from
+    /// its seeds for a time and memory budget, or replay one input.
+    #[command(subcommand)]
+    Fuzz(devkit::fuzz::Fuzz),
     #[command(flatten)]
     CommonLink(devkit::cli::CommonLink),
     /// Write the browser extension's provider table
@@ -476,7 +480,12 @@ fn main() -> ExitCode {
         }),
         Cli::Run(options) => exit_code(development::execute(options)),
         Cli::Bench(command) => bench::execute(*command),
-        Cli::CommonLink(command) => devkit::cli::common_link(command, &["fuzz/Cargo.lock"]),
+        Cli::Fuzz(command) => run("fuzz", &[], |run| {
+            run.step("fuzz", |run| {
+                devkit::fuzz::execute(run, &command).map_err(devkit::Failed::from)
+            })
+        }),
+        Cli::CommonLink(command) => devkit::cli::common_link(command, &[]),
         Cli::ExtensionProviders => exit_code(extension_providers()),
         Cli::Shared(command) => devkit::cli::execute("polylogue", command),
     }

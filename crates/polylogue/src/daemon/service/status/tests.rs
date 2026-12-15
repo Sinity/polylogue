@@ -115,12 +115,12 @@ fn status_is_not_caught_up_when_it_cannot_read_completeness() {
 }
 
 fn status_is_waiting(limit: &polylogue_store::read::limit::ReadLimit) {
-    use std::time::{Duration, Instant};
-    let until = Instant::now() + Duration::from_secs(10);
-    while limit.stage() != Some("status wait") {
-        assert!(Instant::now() < until, "status did not reach its wait");
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    assert_eq!(
+        limit.wait_for_stage(std::time::Duration::from_secs(60), |stage| stage
+            == Some("status wait")),
+        Some("status wait"),
+        "status did not reach its wait"
+    );
 }
 
 #[test]
@@ -836,7 +836,11 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
     let request = |details| {
         crate::test_daemon::Call::new("status", serde_json::json!({"details":details})).answer(d)
     };
-    let mcp = crate::mcp::tests::call(d.archive.paths(), "status", serde_json::Map::new()).unwrap();
+    // The size of the answer is under test, not its read deadline: a loaded
+    // host must not turn this into a deadline refusal.
+    let mut params = crate::mcp::tests::tool_call("status", serde_json::json!({}), "status-size");
+    params["arguments"]["deadline"] = serde_json::Value::Null;
+    let mcp = crate::mcp::tests::call_params(d.archive.paths(), params).unwrap();
     // On failure, the size of each part says what to shorten.
     let parts = || -> String {
         let value: serde_json::Value = serde_json::from_str(&mcp).unwrap_or_default();

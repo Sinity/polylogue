@@ -1,8 +1,8 @@
 //! A `| where` stage straight after the source joins its selection, except
 //! where the conjunction would mean something else (docs/query.md, Stages).
 use super::*;
-use crate::fixture::writer::{WriterArchive, message_in};
 use polylogue_model::{Block, Role, Session, SessionId, SessionKind};
+use polylogue_store::fixture::writer::{WriterArchive, message_in};
 use serde_json::Value;
 
 /// Two sessions: `older` in east with a user prompt answered 2 s later, and
@@ -48,7 +48,7 @@ fn ids(fixture: &WriterArchive, text: &str) -> Vec<String> {
         .unwrap_or_else(|error| panic!("{text}: {error}"))
         .into_iter()
         .map(|mut row| {
-            crate::query::execute::present(&program, &mut row).unwrap();
+            polylogue_store::query::execute::present(&program, &mut row).unwrap();
             row
         })
         .map(|row| match &row["id"] {

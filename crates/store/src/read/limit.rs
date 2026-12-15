@@ -5,7 +5,7 @@ use polylogue_model::LockExt;
 use rusqlite::Connection;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 thread_local! {
@@ -135,6 +135,8 @@ pub struct ReadLimit {
     /// `u64::MAX` while none runs.
     step_stop: Arc<AtomicU64>,
     stages: Arc<Mutex<ReadStages>>,
+    /// Notified on every stage change, so a test can wait for a stage.
+    stage_changed: Arc<Condvar>,
     statements: Arc<Mutex<Vec<StatementCost>>>,
     scopes: Arc<Mutex<Vec<super::scope::ReadScopeToken>>>,
     /// The programs the request ran: none yet, none that ranks its rows,
@@ -167,6 +169,7 @@ impl ReadLimit {
             steps: Arc::new(AtomicU64::new(0)),
             step_stop: Arc::new(AtomicU64::new(u64::MAX)),
             stages: Default::default(),
+            stage_changed: Default::default(),
             statements: Default::default(),
             scopes: Default::default(),
             programs: Default::default(),
@@ -264,8 +267,28 @@ impl ReadLimit {
             let now = Instant::now();
             stages.close(now);
             stages.current = stage.map(|name| (name, now));
+            self.stage_changed.notify_all();
         }
         previous
+    }
+
+    /// Waits until the current stage satisfies `reached`, or `within`
+    /// passes; returns the stage at that moment. Each look follows a stage
+    /// change, so nothing is polled.
+    #[cfg(any(test, feature = "fixture"))]
+    pub fn wait_for_stage(
+        &self,
+        within: Duration,
+        reached: impl Fn(Option<&'static str>) -> bool,
+    ) -> Option<&'static str> {
+        let current = |stages: &ReadStages| stages.current.map(|(name, _)| name);
+        let stages = self.stages.locked();
+        let (stages, _) = polylogue_model::unpoisoned(self.stage_changed.wait_timeout_while(
+            stages,
+            within,
+            |stages| !reached(current(stages)),
+        ));
+        current(&stages)
     }
 
     /// Elapsed time per stage in first-entered order, the current stage

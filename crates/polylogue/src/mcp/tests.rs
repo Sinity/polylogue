@@ -214,7 +214,7 @@ impl Drop for Peer {
     }
 }
 
-fn call_params(archive: &HomePaths, params: Value) -> Result<String, String> {
+pub(crate) fn call_params(archive: &HomePaths, params: Value) -> Result<String, String> {
     call_with_limit(
         archive,
         params["name"].as_str().unwrap(),
