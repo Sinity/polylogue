@@ -58,7 +58,7 @@ fn until_date_uses_logical_day_end_and_until_instant_covers_its_precision_unit()
         ),
     ] {
         let mut request = ask(text);
-        request.clock.day = clock(0, "Europe/Warsaw", 240).day;
+        request.context = fixture_context(OCT1 + 7 * DAY, "Europe/Warsaw", 240);
         let answer = run(&reader, request).unwrap();
         let actual: Vec<&str> = answer["rows"]
             .as_array()

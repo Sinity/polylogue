@@ -180,37 +180,6 @@ fn validate_value(
     Ok((value, rubric))
 }
 
-/// Withdrawals of alternates are checked here; withdrawals of annotations are
-/// checked by the request rules, which see this request's earlier writes.
-fn alternate_targets(conn: &Connection, statement: &NewAnnotation) -> Result<BTreeSet<String>> {
-    let mut roots = BTreeSet::new();
-    for link in &statement.links {
-        let (
-            LinkRole::Withdraws,
-            Reference::Alternate {
-                revision,
-                part: None,
-            },
-        ) = (link.role, &link.reference)
-        else {
-            continue;
-        };
-        let found = match &revision.revision {
-            None => conn
-                .prepare_cached("SELECT 1 FROM authored.alternate WHERE root=?1 LIMIT 1")?
-                .exists([&revision.root])?,
-            Some(id) => conn
-                .prepare_cached("SELECT 1 FROM authored.alternate WHERE id=?1 AND root=?2")?
-                .exists(params![id, revision.root])?,
-        };
-        if !found {
-            return Err(StoreError::NotFound(link.reference.to_string()));
-        }
-        roots.insert(Entity::Alternate.key(&revision.root));
-    }
-    Ok(roots)
-}
-
 fn refusal(kind: &NewAnnotation, refused: Refused<StoreError>) -> StoreError {
     let list = |revisions: Vec<Revision>| -> Vec<String> {
         revisions.iter().map(|r| reference(r).to_string()).collect()
@@ -434,7 +403,6 @@ fn accept(
         let (value, rubric) =
             validate_value(conn, request, &mut statement, live_value, mode, saved)?;
         pages::bind_links(conn, &mut statement, counter)?;
-        let alternates = alternate_targets(conn, &statement)?;
         let unique = statement
             .unique(&value, &request.authorship.author, rubric.as_ref())
             .map_err(|error| Reason::BadAnnotation {
@@ -451,9 +419,9 @@ fn accept(
                         revision: Some(id),
                     }),
                 ) => revises.push(Entity::Annotation.revision(root, id)),
-                (LinkRole::Withdraws, Reference::Annotation(revision)) => {
-                    withdraws.push(Entity::Annotation.target(revision))
-                }
+                // Annotations and alternates are separate namespaces: the
+                // plan finds each target among the revisions of its own kind.
+                (LinkRole::Withdraws, reference) => withdraws.extend(withdrawal_target(reference)),
                 _ => {}
             }
         }
@@ -489,10 +457,6 @@ fn accept(
         }
         let record = planned.records.pop().expect("one placed record");
         let header = &record.header;
-        // Alternate edges stay inside one family and never withdraw
-        // anything themselves. Undo through an annotation, in contrast,
-        // follows all of its outgoing targets in Plan's affected_roots.
-        dirty.extend(alternates);
         withdrew |= !header.withdraws.is_empty();
         revised |= !header.revises.is_empty();
         if conn

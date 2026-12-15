@@ -599,13 +599,13 @@ describe("the background worker's own messages", () => {
       { id: "e4", state: "finished" }, { id: "e3", state: "cancelled" }, { id: "e2", state: "finished" },
       { id: "r1", state: "running" }, { id: "e1", state: "finished" },
     ];
-    const actions = [{ id: "a1", state: "awaiting_approval" }, { id: "a2", state: "submitted" }];
+    const actions = [{ id: "a1", state: "awaiting_approval" }, { id: "a2", state: "submitted" }, { id: "a3", state: "blocked" }];
     const { extension } = worker({
       "rows": ({ selection }) => ({ json: { reply: { rows: selection === "import_jobs" ? jobs : actions } } }),
     });
     const shown = await extension.popup(null);
     expect(shown.importJob.map((job) => job.id)).toEqual(["r1", "e4", "e3", "e2"]);
-    expect(shown.approvals.map((action) => action.id)).toEqual(["a1"]);
+    expect(shown.approvals.map((action) => action.id)).toEqual(["a1", "a3"]);
     expect(shown.version).toBe("9.9.9");
   });
 });

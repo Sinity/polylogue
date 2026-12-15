@@ -555,6 +555,8 @@ mod attachments;
 
 mod judgments;
 
+mod occurrences;
+
 mod saved;
 
 mod archive_outcomes;

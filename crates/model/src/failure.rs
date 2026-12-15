@@ -311,6 +311,11 @@ reasons! {
         "{reference} is not a {expected}";
     /// An `answer allow` by an author who is neither the operator nor the one
     /// who started that hosted session here.
+    /// An act on a session (an answer, an interrupt) that did not reach
+    /// it, with the typed reason its delivery records, as `send` reports
+    /// per recipient.
+    ActNotSent "act_not_sent" => Refused { delivery: String, reason: crate::delivery::NotSentReason }
+        "not_sent: {reason}";
     AllowNeedsOperator "allow_needs_operator" => OperatorRequired { session: String }
         "only the operator, or the author who started {session} here, allows its requests; anyone may deny one; the operator runs `polylogue {session} answer allow`";
     /// A paid embedding run asked for by another author than the operator.

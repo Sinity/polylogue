@@ -161,7 +161,7 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
     }
     const daemonUp = status.daemon === "running";
     const jobs = daemonUp ? (await host.call("rows", { selection: "import_jobs" }).catch(() => null))?.reply?.rows || [] : [];
-    const actions = daemonUp ? (await host.call("rows", { selection: "chat_actions where state:awaiting_approval" }).catch(() => null))?.reply?.rows || [] : [];
+    const actions = daemonUp ? (await host.call("rows", { selection: "chat_actions where state:(awaiting_approval|blocked)" }).catch(() => null))?.reply?.rows || [] : [];
     const { problems } = await session.get({ problems: [] });
     return {
       status,
@@ -173,7 +173,9 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
         ...jobs.filter((job) => !JOB_ENDED.includes(job.state)),
         ...jobs.filter((job) => JOB_ENDED.includes(job.state)).slice(0, JOBS_ENDED_SHOWN),
       ],
-      approvals: actions.filter((action) => action.state === "awaiting_approval"),
+      // Held turns, and actions a provider refused before submission: neither
+      // is sent until the operator answers.
+      approvals: actions.filter((action) => ["awaiting_approval", "blocked"].includes(action.state)),
       problems,
       settings: await settings(),
       version: chrome.runtime.getManifest().version,

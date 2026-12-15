@@ -1,7 +1,7 @@
 //! The live view, the change feed and the signal notices as queries:
 //! `sessions` with live fields, the `feed` unit and `deliveries`.
 
-use super::{QueryRequest, clock, run};
+use super::{QueryRequest, fixture_context, run};
 use polylogue_model::{Event, Json, Output, Session, SessionId, SessionKind, Timestamp};
 use polylogue_store::ReadPool;
 use polylogue_store::fixture::writer::WriterArchive;
@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 fn ask(text: &str, now: i64) -> QueryRequest<'_> {
     QueryRequest {
         page_size: Some(100),
-        clock: clock(now, "UTC", 0),
+        context: fixture_context(now, "UTC", 0),
         ..super::ask(text)
     }
 }

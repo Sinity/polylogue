@@ -5,7 +5,8 @@ use crate::fixture::writer::WriterArchive;
 use crate::{ReadPool, StoreError};
 use authored::{Header, History, Revision, Target};
 use polylogue_model::{
-    Author, Reference, RevisionReference, Timestamp,
+    Alternate, AlternateEffect, AlternateKind, Author, BlobHash, Reference, RevisionReference,
+    Timestamp,
     annotation::{
         AnnotationFact, AnnotationKind, AnnotationLink, AnnotationPatch, Change, LinkRole,
         NewAnnotation, NewAnnotationLink,
@@ -403,16 +404,32 @@ fn reading_current_annotations_about_a_target_uses_indexes_only() {
 }
 
 fn fact(header: &Header) -> AnnotationFact {
+    mixed_fact(header, &[])
+}
+
+/// The namespace the n-th withdrawal target of a generated record names.
+fn target_kind(alternate_targets: &[bool], n: usize) -> &'static str {
+    if alternate_targets.get(n).copied().unwrap_or(false) {
+        "alternate"
+    } else {
+        "annotation"
+    }
+}
+
+/// An annotation for a generated record. Its n-th withdrawal target names an
+/// alternate when `alternate_targets[n]` is set, otherwise an annotation.
+fn mixed_fact(header: &Header, alternate_targets: &[bool]) -> AnnotationFact {
     let withdrawal = header.kind == authored_generator::WITHDRAWAL;
     let mut links = Vec::new();
     if withdrawal {
-        for target in &header.withdraws {
+        for (n, target) in header.withdraws.iter().enumerate() {
+            let kind = target_kind(alternate_targets, n);
             links.push(AnnotationLink {
                 role: LinkRole::Withdraws,
                 reference: r(&match target {
-                    Target::Root(root) => format!("annotation:{root}"),
+                    Target::Root(root) => format!("{kind}:{root}"),
                     Target::Revision(revision) => {
-                        format!("annotation:{}@{}", revision.root, revision.rev)
+                        format!("{kind}:{}@{}", revision.root, revision.rev)
                     }
                 }),
                 seen_hash: None,
@@ -483,6 +500,92 @@ fn expected(history: &mut History) -> Vec<(String, String, bool, bool)> {
 
 fn archive() -> Connection {
     crate::authored_records::test_db::archive()
+}
+
+fn qualified(kind: &str, revision: &Revision) -> Revision {
+    Revision::new(
+        format!("{kind}:{}", revision.root),
+        format!("{kind}:{}", revision.rev),
+    )
+}
+
+/// A generated record as one annotation, and, when it has at most one base
+/// and withdraws nothing, also as an alternate with the same raw IDs. Each
+/// comes with its header in kind-qualified names, the form the full
+/// recomputation reads.
+fn both_kinds(
+    header: &Header,
+    alternate_targets: &[bool],
+) -> (AnnotationFact, Header, Option<(Alternate, Header)>) {
+    let annotation = Header {
+        root: format!("annotation:{}", header.root),
+        rev: format!("annotation:{}", header.rev),
+        revises: header
+            .revises
+            .iter()
+            .map(|base| qualified("annotation", base))
+            .collect(),
+        withdraws: header
+            .withdraws
+            .iter()
+            .enumerate()
+            .map(|(n, target)| {
+                let kind = target_kind(alternate_targets, n);
+                match target {
+                    Target::Root(root) => Target::Root(format!("{kind}:{root}")),
+                    Target::Revision(revision) => Target::Revision(qualified(kind, revision)),
+                }
+            })
+            .collect(),
+        ..header.clone()
+    };
+    let alternate = (header.withdraws.is_empty() && header.revises.len() <= 1).then(|| {
+        let base = header.revises.first();
+        let record = Alternate {
+            id: header.rev.clone(),
+            root: header.root.clone(),
+            base: base.map(|base| base.rev.clone()),
+            source: "message:codex:source".into(),
+            source_hash: BlobHash([1; 32]),
+            kind: AlternateKind::Translation,
+            from_lang: Some("en".into()),
+            to_lang: Some("pl".into()),
+            author: Author::Operator,
+            via: "cli".into(),
+            method: None,
+            machine: "synthetic".into(),
+            created_at: Timestamp::from_unix_ms(header.at.unwrap_or(0)).unwrap(),
+            commit_number: 0,
+        };
+        let qualified_header = Header {
+            root: format!("alternate:{}", header.root),
+            rev: format!("alternate:{}", header.rev),
+            kind: "translation".into(),
+            revises: base
+                .map(|base| qualified("alternate", base))
+                .into_iter()
+                .collect(),
+            withdraws: Default::default(),
+            ..header.clone()
+        };
+        (record, qualified_header)
+    });
+    (mixed_fact(header, alternate_targets), annotation, alternate)
+}
+
+/// Every stored standing of either kind, in kind-qualified names.
+fn stored_qualified(conn: &Connection) -> Vec<(String, String, bool, bool)> {
+    conn.prepare(
+        "SELECT kind||':'||root,kind||':'||id,state='current',state='withdrawn'
+         FROM authored.revision_standing ORDER BY 1,2",
+    )
+    .unwrap()
+    .query_map([], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    })
+    .unwrap()
+    .collect::<rusqlite::Result<_>>()
+    .unwrap()
 }
 
 #[test]
@@ -599,5 +702,47 @@ proptest! {
             tx.commit().unwrap();
         }
         prop_assert_eq!(stored(&conn), expected(&mut full));
+    }
+    /// Annotations and alternates share raw IDs; annotation withdrawals name
+    /// either kind. Restored in any order, a child before its parent, the
+    /// incrementally maintained standing equals a full recomputation of what
+    /// has been restored so far after every batch.
+    #[test]
+    fn incremental_standing_of_both_kinds_equals_a_full_recomputation(
+        generated in authored_generator::history(24),
+        batch_size in 1usize..=6,
+        order in proptest::collection::vec(any::<u32>(), 24),
+        alternate_targets in proptest::collection::vec(proptest::collection::vec(any::<bool>(), 4), 24),
+    ) {
+        let mut records: Vec<(u32, Header)> = generated
+            .records()
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, header)| (order[index % order.len()], header))
+            .collect();
+        records.sort_by_key(|(key, header)| (*key, header.rev.clone()));
+        let conn = archive();
+        let mut prefix = History::new();
+        for (counter, batch) in records.chunks(batch_size).enumerate() {
+            let mut facts = Vec::new();
+            let mut alternates = AlternateEffect::default();
+            for (_, header) in batch {
+                let index: usize = header.rev[1..].parse().unwrap();
+                let (fact, annotation, alternate) =
+                    both_kinds(header, &alternate_targets[index % alternate_targets.len()]);
+                facts.push(fact);
+                prefix.push(annotation, Vec::new());
+                if let Some((alternate, header)) = alternate {
+                    alternates.alternates.push(alternate);
+                    prefix.push(header, Vec::new());
+                }
+            }
+            let tx = conn.unchecked_transaction().unwrap();
+            crate::annotations::apply_revisions(&tx, &facts, &alternates, counter as i64 + 1)
+                .unwrap();
+            tx.commit().unwrap();
+            prop_assert_eq!(stored_qualified(&conn), expected(&mut prefix));
+        }
     }
 }

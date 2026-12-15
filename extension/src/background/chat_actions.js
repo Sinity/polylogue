@@ -12,6 +12,13 @@ import { askPage, loaded, providerOf } from "./tabs.js";
 
 const CHUNK_BYTES = 256 * 1024;
 const RENEW_MS = 60_000;
+// The writer's chat claim (CHAT_CLAIM_MS in the model).
+const CLAIM_MS = 180_000;
+
+/** The host or its connection failed; the writer never answered. */
+function transportFailure(error) {
+  return /^(host_|native_)/.test(String(error?.code || ""));
+}
 const CONFIRM_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 /** Where an action's turn is written. */
@@ -124,10 +131,18 @@ export class ChatActions {
     let tracked = false;
     let lost = false;
     let renewal;
+    // The writer's claim lasts CLAIM_MS from its last accepted renewal. A
+    // renewal the host could not carry leaves that claim standing: the next
+    // tick retries, and only a refusal or the claim's expiry ends the run.
+    let claimUntil = Date.now() + CLAIM_MS;
     const renew = () => {
+      const asked = Date.now();
       renewal ||= report({ outcome: "renew" }).then((answer) => {
         if (answer.action?.status !== "claimed" || answer.action.claimed_by !== claim.by) lost = true;
-      }).catch(() => { lost = true; }).finally(() => { renewal = null; });
+        else claimUntil = asked + CLAIM_MS;
+      }).catch((error) => {
+        if (!transportFailure(error) || Date.now() >= claimUntil) lost = true;
+      }).finally(() => { renewal = null; });
       return renewal;
     };
     const timer = setInterval(renew, RENEW_MS);

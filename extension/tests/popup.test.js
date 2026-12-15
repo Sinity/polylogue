@@ -77,6 +77,18 @@ describe("the popup", () => {
     expect(sent.filter((m) => m.type === "polylogue.answer")[1]).toMatchObject({ value: "allow" });
   });
 
+  it("offers a blocked action to be sent again or cancelled, with why it paused", async () => {
+    const approvals = [{ id: "b1", provider: "chatgpt", conversation: "c1", text: "hello", state: "blocked", detail: "rate limited" }];
+    const { window, sent } = await open((message) => (message.type === "polylogue.popup" ? state({ approvals }) : { ok: true }));
+    const row = window.document.querySelector("#approvals li");
+    expect(row.querySelector("span").textContent).toBe("ChatGPT: send into conversation c1 (paused: rate limited)");
+    const [again, cancel] = row.querySelectorAll("button");
+    expect([again.textContent, cancel.textContent]).toEqual(["Send again", "Cancel"]);
+    again.click();
+    await until(() => sent.some((m) => m.type === "polylogue.answer"), "the answer");
+    expect(sent.find((m) => m.type === "polylogue.answer")).toEqual({ type: "polylogue.answer", id: "b1", value: "allow" });
+  });
+
   it("names every file a held turn sends and keeps the turn's line breaks", async () => {
     const text = "first line\n\n  indented line";
     const attachments = [
