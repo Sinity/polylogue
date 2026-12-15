@@ -191,11 +191,16 @@ pub enum Local<A> {
     ),
 }
 
+/// What a client command still runs once it has its configuration.
+pub type ClientRun<'a> = Box<dyn FnOnce(&crate::config::Client, bool) -> ExitCode + 'a>;
+/// What a deployment command still runs once it has its configuration.
+pub type DeploymentRun<'a> = Box<dyn FnOnce(&crate::config::Startup, bool) -> ExitCode + 'a>;
+
 /// A local command with its arguments decoded, waiting for its configuration.
 pub enum Prepared<'a> {
     Alone(Box<dyn FnOnce(crate::config::OutputConfig, bool) -> ExitCode + 'a>),
-    Client(Box<dyn FnOnce(&crate::config::Client, bool) -> ExitCode + 'a>),
-    Deployment(Box<dyn FnOnce(&crate::config::Startup, bool) -> ExitCode + 'a>),
+    Client(ClientRun<'a>),
+    Deployment(DeploymentRun<'a>),
 }
 
 impl<A> LocalCommand for Local<A>
