@@ -1530,3 +1530,48 @@ fn appending_to_a_long_session_folds_each_row_once() {
         .unwrap();
     assert_eq!(unanswered, 1, "every call but the last has its result");
 }
+
+/// An event with no time and no message to follow (a Claude Code side
+/// file) comes after the session's placed rows: appending one folds the
+/// session's tail, not every row from the first (docs/sessions.md, events).
+#[test]
+fn an_unplaced_event_folds_only_the_session_tail() {
+    let w = test_archive();
+    let rows = (0..1_200u64)
+        .map(|n| {
+            let mut m = message(&format!("m{n}"), Role::Assistant, "earlier work");
+            m.at = Timestamp::from_unix_ms(1_000 + n as i64 * 10);
+            row(n / 12, m)
+        })
+        .collect();
+    w.store_reading(
+        batch("i1", Route::Live, 0, rows, &["s"]),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    w.writer.summarize().unwrap();
+    let folded = crate::summary::rows_summarized();
+    let mut side = batch("i2-side-file", Route::Live, 0, vec![], &[]);
+    side.parse[0].output.push_event(polylogue_model::Event {
+        session: Some(sid("s")),
+        kind: "tool_result_file".into(),
+        at: None,
+        at_quality: polylogue_model::TimeQuality::Unknown,
+        at_precision: None,
+        at_until: None,
+        after: None,
+        range: Some((0, 100)),
+        data: serde_json::json!({"file": "synthetic.txt"}),
+    });
+    w.store_reading(side, Some(&SOURCE_RECORD)).unwrap();
+    let report = w.writer.flush().unwrap();
+    assert!(report.errors.is_empty(), "{report:?}");
+    w.writer.summarize().unwrap();
+    let read = crate::summary::rows_summarized() - folded;
+    assert!(
+        (1..crate::summary::ordered::EVERY).contains(&read),
+        "an unplaced event refolded {read} rows"
+    );
+    assert_matches_rows(&w, "s");
+}

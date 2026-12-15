@@ -959,6 +959,18 @@ pub(crate) fn message_order_key(
     bytes
 }
 
+/// The place of an event that states no time and follows no message: after
+/// every placed row of its session (`02`, then [`message_order_key`]'s
+/// fields), so a new or restated one reaches only the session's tail
+/// (docs/sessions.md, events). Unlike a message without a time, which comes
+/// at the start in its input's order, such an event has no place in the
+/// conversation to keep.
+pub(crate) fn unplaced_event_order_key(input: &str, seq: i64, position: i64) -> Vec<u8> {
+    let mut bytes = message_order_key(None, input, seq, position);
+    bytes[0] = 2;
+    bytes
+}
+
 /// The order time a session order was made with ([`message_order_key`]).
 pub(crate) fn order_time_of(order: &[u8]) -> Option<i64> {
     let time: [u8; 8] = order.get(1..9)?.try_into().ok()?;

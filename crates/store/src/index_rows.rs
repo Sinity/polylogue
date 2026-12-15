@@ -26,6 +26,8 @@ const SKIPPED_TABLES: &[&str] = &[
     // Saved fold states sit where each summary run ended; the summaries they
     // produce are compared.
     "summary_resume",
+    // Marks of pending sessions by count, kept only until a summary write.
+    "summary_mark",
     // Sessions that existed for a while and left, which follows arrival order.
     "vanished_session",
     // Content is packed into one group per parsed part, and a text into the

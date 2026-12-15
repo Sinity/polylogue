@@ -1200,6 +1200,58 @@ fn appending_one_message_to_a_long_session_reads_the_appended_row() {
     );
 }
 
+/// A session appended to while it is folded from its first row keeps the
+/// fold's states before the append: the fold's outputs are stale and are
+/// not applied, but the next fold resumes near the append instead of from
+/// the first row. Without this a session appended to faster than a whole
+/// fold takes is folded from its first row for ever.
+#[test]
+fn a_fold_outrun_by_an_append_keeps_its_states_before_the_append() {
+    let mut w = WriterArchive::new();
+    let mut messages = Vec::new();
+    for n in 0..3_000 {
+        messages.extend(prose("s", n, 1_000 + i64::from(n) * 20, "a question"));
+    }
+    w.write("s", messages);
+    // A change reaching the first row (as a whole composition does) marks
+    // the summarized session pending from there.
+    {
+        let index = rusqlite::Connection::open(w.archive.index_db()).unwrap();
+        let pk: i64 = index
+            .query_row(
+                "SELECT pk FROM session WHERE id = 'claude-code:s'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        super::mark(&index, pk, &super::Key::start(), None).unwrap();
+    }
+    let pause = w.writer.sender().pause_summary_for_test();
+    w.write_underived("s", prose("s", 3_000, 500_000, "one more question"));
+    // The fold from the first row is computed and held before it applies,
+    // and the session is appended to meanwhile.
+    pause.wait().unwrap();
+    w.write_underived("s", prose("s", 3_001, 500_100, "and another"));
+    let before = super::rows_summarized();
+    pause.release();
+    w.writer.summarize().unwrap();
+    let read = super::rows_summarized() - before;
+    assert!(
+        read <= super::ordered::EVERY + 1,
+        "the fold after the append read {read} rows"
+    );
+    let index = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    let (count, pending): (i64, i64) = index
+        .query_row(
+            "SELECT message_count, (SELECT count(*) FROM summary_pending)
+             FROM session WHERE id = 'claude-code:s'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((count, pending), (3_002, 0));
+}
+
 /// Publication includes the new lines. A read never leaves its snapshot
 /// to wait for a pass that can only publish at a later position.
 #[test]

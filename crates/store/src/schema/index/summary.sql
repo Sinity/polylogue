@@ -44,6 +44,15 @@ CREATE TABLE summary_pending (
 ) STRICT;
 CREATE INDEX summary_pending_by_activity ON summary_pending(observed_at DESC, session_pk);
 
+-- Each mark of a pending session, by its count: a summary write the rows
+-- outran keeps its states before the marks made after it was taken.
+CREATE TABLE summary_mark (
+  session_pk        INTEGER NOT NULL REFERENCES summary_pending(session_pk) ON DELETE CASCADE,
+  marked            INTEGER NOT NULL,
+  from_order        BLOB NOT NULL,
+  PRIMARY KEY (session_pk, marked)
+) STRICT, WITHOUT ROWID;
+
 -- How many of one session's rows have one value of one field (`model` of its
 -- messages, `tool` of its calls).
 CREATE TABLE session_field_count (
