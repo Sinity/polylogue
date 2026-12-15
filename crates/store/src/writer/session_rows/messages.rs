@@ -167,6 +167,21 @@ fn statements(
         .collect::<rusqlite::Result<_>>()?)
 }
 
+static BY_PK: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("{STATEMENTS} WHERE p.pk=?1"));
+/// The shown row of a message ID, and the inputs of the statements other
+/// than the selected one that supply its field groups.
+const SHOWN_ROW: &str = "SELECT pk,copy_of,statement_pk,session_order FROM message WHERE id=?1";
+const COPIED: &str = "SELECT 1 FROM message INDEXED BY message_copy WHERE copy_of=?1 LIMIT 1";
+/// Whether a statement of the ID holds a sparse view, which composition
+/// checks against every other statement.
+const SPARSE_STATED: &str = "SELECT 1 FROM message_parse INDEXED BY message_parse_sparse
+     WHERE typeof(block_shape)='blob' AND message_id=?1 LIMIT 1";
+const SUPPLIER_INPUTS: &str = "SELECT i.id FROM message_route r
+     JOIN message_parse p ON p.pk=r.statement_pk JOIN input_key i ON i.pk=p.input_pk
+     WHERE r.message_pk=?1";
+const INPUT_STATES: &str =
+    "SELECT 1 FROM message_parse WHERE input_pk=?1 AND chain=?2 AND message_id=?3 LIMIT 1";
 static BY_ID: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!("{STATEMENTS} WHERE pl_id_key(p.message_id)=pl_id_key(?1) AND p.message_id=?1")
 });
@@ -227,6 +242,12 @@ pub(crate) fn statement_reads() -> Vec<String> {
         STATED_KEYS,
         PARENT_CONSUMERS,
         SHOWN_KEYS,
+        BY_PK.as_str(),
+        SHOWN_ROW,
+        COPIED,
+        SPARSE_STATED,
+        SUPPLIER_INPUTS,
+        INPUT_STATES,
     ]
     .into_iter()
     .map(str::to_owned)
@@ -580,12 +601,19 @@ fn touch_member(
 /// ordinal or complete a version whose hash it does not reproduce. Refuse
 /// that input inside its unit, without deciding any display fields.
 pub(in crate::writer) fn validate_sparse(tx: &Connection, touched: &ChangedNames) -> Result<()> {
-    if touched.messages.is_empty() && touched.whole.is_empty() {
+    if touched.messages.is_empty()
+        && touched.message_additions.is_empty()
+        && touched.whole.is_empty()
+    {
         return Ok(());
     }
     let mut ids = Identities::new(tx);
     let mut names = BTreeSet::new();
-    for id in touched.messages.keys() {
+    for id in touched
+        .messages
+        .keys()
+        .chain(touched.message_additions.keys())
+    {
         names.insert(id.clone());
         let shown = ids.message(id)?;
         names.extend(ids.stated_messages(&shown)?);
@@ -1417,7 +1445,29 @@ pub(in crate::writer) fn write(
             touch_member(tx, old, touched)?;
         }
         store_claim(tx, &existing, own.map(|old| old.pk))?;
-        touch(&existing, touched);
+        if own.is_none()
+            && existing.layout.is_complete()
+            && !touched
+                .replaced
+                .contains_key(&(existing.input_pk, existing.chain))
+        {
+            // A first statement of the ID by this chain: it may state what
+            // the shown statement states ([`CompositionWork::screen_message_additions`]).
+            touched.sessions.insert(existing.session.clone());
+            if !existing.id_kind.is_native() {
+                touched.named_sessions.insert(existing.session.clone());
+            }
+            touched
+                .message_additions
+                .entry(existing.id.clone())
+                .or_default()
+                .push((
+                    tx.last_insert_rowid(),
+                    (existing.stored.group, existing.stored.start),
+                ));
+        } else {
+            touch(&existing, touched);
+        }
         if let (Some(measured), Some(text_ids)) = (&row.projection, resolved) {
             touched
                 .prepared
@@ -1772,6 +1822,126 @@ impl<'c> CompositionWork<'_, 'c> {
     /// Each conversation shows what its own source recorded: the origin
     /// keeps the ID, and a conversation whose statements say something else
     /// shows its own message, named by its content ([`own_copy_name`]).
+    /// Joins first statements of an ID by their chain to the shown message
+    /// when composing it again cannot change any row; any other is composed.
+    ///
+    /// Such a statement `a` must state, in every fact composition reads,
+    /// what the statement shown (`s`) states: content and block hashes,
+    /// stated session, route, completion, ID kind, session kind and export
+    /// time, with complete layouts. Then:
+    /// - placement: the message is placed by the least order key of its
+    ///   statements, and `a`'s is not less than the one shown;
+    /// - grouping: no conversation holds a copy of the message, and `a` has
+    ///   `s`'s blocks, so it joins `s`'s conversation;
+    /// - integrity: no statement of the ID holds a sparse view, whose
+    ///   agreement with every other statement composition checks;
+    /// - fields: each field group comes from the first of its eligible
+    ///   statements by an order whose last tie-break is the input ID. `a`
+    ///   is eligible wherever `s` is and ties `s` up to the input, so it
+    ///   can supply a group only in place of a statement of the same
+    ///   content, which states the same values; with an input ID after `s`'s
+    ///   and after every other supplier's it supplies none.
+    ///
+    /// `a`'s input states nothing else of the ID, so no input's newest
+    /// chain changes and nothing is retracted.
+    pub(super) fn screen_message_additions(&mut self, touched: &mut ChangedNames) -> Result<()> {
+        for (id, added) in std::mem::take(&mut touched.message_additions) {
+            if touched.messages.contains_key(&id) {
+                continue;
+            }
+            let pks: Vec<i64> = added.iter().map(|(pk, _)| *pk).collect();
+            match self.joins_shown(&id, &pks)? {
+                Some(message_pk) => {
+                    for pk in pks {
+                        set_membership(self.context.tx, pk, Some(message_pk))?;
+                    }
+                }
+                None => {
+                    let change = touched.messages.entry(id).or_default();
+                    for (_, place) in added {
+                        change.merge(ChangedMessage { place: Some(place) });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The shown message the statements `pks` of `id` join, if they change nothing.
+    fn joins_shown(&mut self, id: &str, pks: &[i64]) -> Result<Option<i64>> {
+        let tx = self.context.tx;
+        let Some((message_pk, copy_of, shown, order)) = tx
+            .prepare_cached(SHOWN_ROW)?
+            .query_row([id], |row| {
+                <(i64, Option<String>, Option<i64>, Vec<u8>)>::try_from(row)
+            })
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let Some(shown) = shown else { return Ok(None) };
+        let found = |sql: &str| -> Result<bool> {
+            Ok(tx
+                .prepare_cached(sql)?
+                .query_row([id], |_| Ok(()))
+                .optional()?
+                .is_some())
+        };
+        if copy_of.is_some() || found(COPIED)? || found(SPARSE_STATED)? {
+            return Ok(None);
+        }
+        let Some(main) = statements(tx, &BY_PK, [shown])?.pop() else {
+            return Ok(None);
+        };
+        if main.id != id || !main.layout.is_complete() {
+            return Ok(None);
+        }
+        let suppliers: Vec<String> = tx
+            .prepare_cached(SUPPLIER_INPUTS)?
+            .query_map([message_pk], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let main_kind = self.facts.kind(tx, &main)?;
+        let main_observed = self.facts.export_activity_at(tx, &main)?;
+        let mut inputs = BTreeSet::from([main.input_pk]);
+        for &pk in pks {
+            let Some(added) = statements(tx, &BY_PK, [pk])?.pop() else {
+                return Ok(None);
+            };
+            let same = added.id == main.id
+                && added.hash == main.hash
+                && added.blocks_hash == main.blocks_hash
+                && added.session == main.session
+                && added.route == main.route
+                && added.completion == main.completion
+                && added.id_kind == main.id_kind
+                && added.layout.is_complete()
+                && added.display_order() >= order
+                && added.input.as_str() > main.input.as_str()
+                && suppliers
+                    .iter()
+                    .all(|input| added.input.as_str() > input.as_str())
+                && inputs.insert(added.input_pk);
+            if !same
+                || self.facts.kind(tx, &added)? != main_kind
+                || self.facts.export_activity_at(tx, &added)? != main_observed
+            {
+                return Ok(None);
+            }
+            for chain in self.input_chains(added.input_pk)? {
+                if chain != added.chain
+                    && tx
+                        .prepare_cached(INPUT_STATES)?
+                        .query_row(params![added.input_pk, chain, id], |_| Ok(()))
+                        .optional()?
+                        .is_some()
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(message_pk))
+    }
+
     pub(super) fn compose_message(
         &mut self,
         shown: &str,

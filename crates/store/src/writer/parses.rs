@@ -56,6 +56,11 @@ pub(crate) struct ChangedNames {
     /// reading every statement of the ID; any other change to the ID takes
     /// it through full selection.
     pub event_additions: BTreeMap<String, Vec<i64>>,
+    /// Message IDs a chain stated for the first time, with the statements'
+    /// rows and stored places. A statement that states what the shown
+    /// statement states joins the shown message without composing it
+    /// again; any other is composed ([`super::session_rows`]).
+    pub message_additions: BTreeMap<String, Vec<(i64, (i64, i64))>>,
     /// Calls whose background outcomes changed: (stated session, call ID).
     pub calls: BTreeSet<(String, String)>,
     /// Source coordinates changed inside the current unit.
@@ -94,6 +99,9 @@ impl ChangedNames {
         self.links.extend(unit.links);
         self.origin_links.extend(unit.origin_links);
         self.documents.extend(unit.documents);
+        for (id, added) in unit.message_additions {
+            self.message_additions.entry(id).or_default().extend(added);
+        }
         for (id, added) in unit.event_additions {
             self.event_additions.entry(id).or_default().extend(added);
         }

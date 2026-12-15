@@ -486,6 +486,7 @@ impl<'c> CompositionWork<'_, 'c> {
                 touched.whole.insert(shown);
             }
         }
+        self.screen_message_additions(&mut touched)?;
         self.screen_event_additions(&mut touched)?;
         self.affected_event_sessions(&mut touched)?;
         let ChangedNames {
@@ -502,6 +503,7 @@ impl<'c> CompositionWork<'_, 'c> {
             origin_links,
             documents,
             event_additions: _,
+            message_additions: _,
             calls,
             order: _,
             released_texts,

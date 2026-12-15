@@ -896,7 +896,7 @@ impl CompositionWork<'_, '_> {
     }
 
     /// The chains of an input, read once per composition.
-    fn input_chains(&mut self, input_pk: i64) -> Result<Vec<i64>> {
+    pub(super) fn input_chains(&mut self, input_pk: i64) -> Result<Vec<i64>> {
         if let Some(chains) = self.input_chains.get(&input_pk) {
             return Ok(chains.clone());
         }

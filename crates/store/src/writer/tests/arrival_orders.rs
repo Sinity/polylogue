@@ -1090,6 +1090,46 @@ fn many_versions_restating_one_session_show_the_rows_of_one_build() {
     );
 }
 
+/// Versions of one session from inputs of one route state the same
+/// messages: a later version joins the shown message without composing it,
+/// whichever input's ID sorts first, and a version that states a message
+/// differently, places it earlier or completes it is composed. Every order
+/// and flush gives the rows of one build of all of them.
+#[test]
+fn same_route_versions_of_one_session_show_the_rows_of_one_build() {
+    let stated = |body: u8| Part {
+        events: vec![event_after(Some("t1"), false, Some(2_100), 0)],
+        ..stating(vec![
+            turn("t0", Some(1_000), Body::Text(0)),
+            turn("t1", Some(2_000), Body::Text(body)),
+        ])
+    };
+    let earlier = || {
+        let mut part = stated(1);
+        part.turns[0].at = Some(500);
+        part
+    };
+    let world = World {
+        inputs: vec![
+            input("b", Route::Capture, vec![stated(1)]),
+            input("b2", Route::Capture, vec![stated(1)]),
+            input("b3", Route::Capture, vec![stated(0)]),
+            input("a", Route::Capture, vec![stated(1)]),
+            input("c", Route::Capture, vec![earlier()]),
+        ],
+        ..World::default()
+    };
+    assert_orders_agree(
+        &world,
+        &[
+            (0..5).map(|i| part(i, 0)).collect(),
+            (0..5).rev().map(|i| part(i, 0)).collect(),
+            vec![part(1, 0), part(3, 0), part(0, 0), part(4, 0), part(2, 0)],
+            vec![part(4, 0), part(2, 0), part(1, 0), part(0, 0), part(3, 0)],
+        ],
+    );
+}
+
 /// A message's time taken from another source is not that source's
 /// statement about the messages after it: a file's later untimed messages
 /// are ordered by the file's own times whenever the other source arrived,
