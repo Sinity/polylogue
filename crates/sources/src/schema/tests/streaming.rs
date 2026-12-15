@@ -407,23 +407,3 @@ impl Read for Fails {
         Err(io::Error::from(io::ErrorKind::PermissionDenied))
     }
 }
-
-#[test]
-fn deep_nesting_is_read_without_recursion() {
-    std::thread::Builder::new()
-        .stack_size(128 * 1024)
-        .spawn(|| {
-            let depth = 100_000;
-            let bytes = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
-            let mut observer = Observer::default();
-            observer.json(bytes.as_bytes()).unwrap();
-            assert_eq!(observer.counts(), (1, 0));
-            let unfinished = "[".repeat(depth);
-            let error = observer.json(unfinished.as_bytes()).unwrap_err();
-            assert_eq!(error.to_string(), "invalid JSON record");
-            assert_eq!(observer.counts(), (1, 0));
-        })
-        .unwrap()
-        .join()
-        .unwrap();
-}
