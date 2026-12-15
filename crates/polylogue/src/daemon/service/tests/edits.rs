@@ -31,6 +31,14 @@ fn written(answer: &StepsAnswer) -> String {
             reply: StepAnswer::Wrote(outcome),
             ..
         } => outcome.id.clone(),
+        StepOutcome::Done {
+            reply: StepAnswer::WroteEach(outcome),
+            ..
+        } => outcome.id.clone().expect("a note names what it wrote"),
+        StepOutcome::Done {
+            reply: StepAnswer::Revised(outcome),
+            ..
+        } => outcome.id.clone(),
         other => panic!("expected a write, got {other:?}"),
     }
 }

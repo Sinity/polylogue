@@ -77,7 +77,7 @@ fn edit_preserves_imported_claim_fields_and_root_retries_keep_their_receipt() {
     };
     let run = |id: &str, text: &str| {
         let written = crate::test_answers::step(line(&d, id, edit(text)));
-        let StepAnswer::Wrote(outcome) = written else {
+        let StepAnswer::Revised(outcome) = written else {
             panic!("expected edit receipt, got {written:?}");
         };
         outcome
