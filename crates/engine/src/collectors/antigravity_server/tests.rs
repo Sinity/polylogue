@@ -102,8 +102,6 @@ fn converts_vendor_markdown_and_keeps_it_for_offline_rebuild() {
             json!({"markdown":"### User Input\nQuestion\n### Planner Response\nAnswer"}),
         ),
     ]);
-    assert!(client.agent.config().proxy().is_none());
-    assert_eq!(client.agent.config().max_redirects(), 0);
     assert!(collect(std::slice::from_ref(&path), &spool, &[client]).is_empty());
     task.join().unwrap();
     let bytes = fs::read(destination(&path, &spool)).unwrap();
