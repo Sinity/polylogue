@@ -15,10 +15,11 @@ use std::path::Path;
 
 pub mod cli;
 pub mod database;
+pub mod history;
 
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("antigravity", 1);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("antigravity", 2);
 
 pub const ORIGIN: &str = "antigravity";
 /// The IDE's data folders under `~/.gemini`, each read by the language
@@ -32,11 +33,13 @@ pub(crate) const LOCATIONS: &[&str] = &[
     ".gemini/antigravity/brain/*/.system_generated/logs/transcript_full.jsonl",
     ".gemini/antigravity-ide/brain/*/.system_generated/logs/transcript_full.jsonl",
     cli::LOCATION,
+    history::LOCATION,
 ];
 
 pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
     let head = head.bytes;
     cli::recognize(path)
+        || history::recognize(path)
         || (path.extension().is_some_and(|e| e == "pb")
             && path.ancestors().any(|p| {
                 p.file_name().is_some_and(|name| name == "conversations")
@@ -54,6 +57,9 @@ pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
 pub fn open(path: &Path) -> Option<Parse> {
     if cli::recognize(path) {
         return cli::open(path);
+    }
+    if history::recognize(path) {
+        return history::open(path);
     }
     if path.extension().is_some_and(|e| e == "pb") {
         path.file_stem()

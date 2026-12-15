@@ -846,7 +846,11 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         name: "antigravity",
-        parts: parts!(crate::antigravity::PART, crate::antigravity::cli::PART),
+        parts: parts!(
+            crate::antigravity::PART,
+            crate::antigravity::cli::PART,
+            crate::antigravity::history::PART
+        ),
         locations: crate::antigravity::LOCATIONS,
         recognize: crate::antigravity::recognize,
         open: crate::antigravity::open,

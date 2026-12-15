@@ -1,6 +1,6 @@
 {
   "ai-studio": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,ai-studio=2,inline-bytes=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,ai-studio=3,inline-bytes=1",
     "66d53ea11ece4726957b8ffb192884469782398213fa0e7d1723558bf3eaf652"
   ],
   "aider": [
@@ -8,7 +8,7 @@
     "d45d8b9e745b127f491ccc90d1ab03c74be904ed7a96684cf16436958c2f6bc7"
   ],
   "antigravity": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,antigravity=1,antigravity-cli=2",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,antigravity=2,antigravity-cli=2,antigravity-history=1",
     "4782a10352c13ddce87d12b788b7183ef08be8ef35cfa1beafdf95c8eb3a00c0"
   ],
   "antigravity-database": [
@@ -16,11 +16,11 @@
     "f8a5181b0b459bcf64dd6ac43c60f0353d88a90a1ba244a976fc7f5772ec74ef"
   ],
   "antigravity-exports": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,antigravity=1,antigravity-cli=2",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,antigravity=2,antigravity-cli=2",
     "772aeaf490963ed1d9ba12440682a9730f823105dc2a36129b8433e3fe71cd64"
   ],
   "browser-capture": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,browser-capture=8,chatgpt=8,claude-ai=4,codex-cloud=1,gemini-app=2,grok=3,inline-bytes=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,browser-capture=8,chatgpt=8,claude-ai=5,codex-cloud=1,gemini-app=3,grok=3,inline-bytes=1",
     "640c717e5682a19dacfeeff7aef9495d0e77e44ecfa9ec8bef936a23c0c45d75"
   ],
   "browser-file": [
@@ -36,7 +36,7 @@
     "9c31f532588be7e92c2313d51c5fd381b8534e2ded6141b52cadc56537ef02cc"
   ],
   "claude-ai": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,claude-ai=4,inline-bytes=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,claude-ai=5,inline-bytes=1",
     "f4877d5e80658a6721269caf97696afefb0da091bc35830fe471af1a4b8bd87f"
   ],
   "claude-code": [
@@ -72,11 +72,11 @@
     "7c34ffbb1a9096ff5ad2caeddff7469d7c5578c7236b3ada4b2215893d09ea0f"
   ],
   "gemini-app": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,gemini-app=2",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,gemini-app=3",
     "97b60bc1b86d341a821a4131b4c7704655ccc404e465cbca4ffd9d4b150c68bb"
   ],
   "gemini-cli": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,gemini-cli=3",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,gemini-cli=4",
     "76a94ef6f23d015d8610c65383f273be5eac30b716ffc0dadacfc681bb8db7b5"
   ],
   "grok": [
@@ -112,7 +112,7 @@
     "1930397c7ff994695b18fa100110d9c3631de203d0da5e731d0339cd350edcd6"
   ],
   "otel-genai": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,otel-genai=2",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,otel-genai=3",
     "650683ce91991046f7ebbd395ea320f66bfff0028a4a6e6c63e9283dd8be1406"
   ],
   "pi": [
