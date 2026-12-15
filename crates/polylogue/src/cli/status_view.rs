@@ -678,10 +678,6 @@ fn files(status: &Answer, view: &View<'_>) -> Vec<String> {
             count_words(growing)
         ));
     }
-    let repeated = total(FileState::Repeated);
-    if repeated > 0 {
-        lines.push(format!("{} covered by a newer copy", count_words(repeated)));
-    }
     // Side files by origin and kind, from the links made when they were
     // stored; without links yet, by origin from the counts.
     let side = total(FileState::Side);

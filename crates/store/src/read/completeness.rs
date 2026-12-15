@@ -531,8 +531,6 @@ polylogue_model::stored_names! {
         ReadAgain => "read_again",
         /// Grew; the new part is not read yet.
         NewLines => "new_lines",
-        /// A newer copy of the same file begins with all of it.
-        Repeated => "repeated",
         /// A record is still being written past the last whole one.
         Growing => "growing",
         /// A side file a tool writes beside its sessions, stored as it is.
@@ -648,7 +646,6 @@ fn judge(chains: &ChainCounts, contracts: &[ParserContract]) -> FileCounts {
             Some(ParserContract::Expected { .. }) => match status {
                 Status::Done => add(origin, FileState::Read, n),
                 Status::Waiting => add(origin, FileState::Growing, n),
-                Status::Repeated => add(origin, FileState::Repeated, n),
                 Status::NoParser => add(origin, FileState::NoReader, n),
                 Status::Refused => add(origin, FileState::Refused, n),
                 Status::Failed => add(origin, FileState::Failed, n),

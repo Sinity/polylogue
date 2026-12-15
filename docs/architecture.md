@@ -382,11 +382,11 @@ store's module documentation, not of this page.
   parse commits only where the stored state ends; one planned from an earlier
   state is refused and changes nothing, so no plan's memory of a position can
   disagree with the index. The state is the only record of parsing progress.
-- **Repeating bytes alone does not retire a parse.** A newer chain of
-  the same input must cover the earlier chain's contributions and source
-  evidence before its parse can be omitted. A record can end differently
-  at the end of an input. Later records can amend earlier messages.
-  See [parses](archive.md#parses).
+- **Repeating bytes does not retire a parse.** A record can end differently
+  at the end of an input, and later records can amend earlier messages, so
+  an older chain keeps its parse. When chains of one input state the same
+  thing, the writer keeps the newest chain's statement as that parse
+  commits. See [parses](archive.md#parses).
 - **Readers see committed prefixes.** A first parse can publish in parts.
   Each part commits whole records together with its checkpoint. A replacement
   publishes all its parts in one transaction. Readers cannot see statements
