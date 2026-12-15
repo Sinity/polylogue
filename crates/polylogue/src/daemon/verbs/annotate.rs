@@ -475,11 +475,7 @@ pub(super) fn write_once<W: Into<StepWrite>>(
         }
         Ok(Some(receipt.committed))
     };
-    let reply = |receipt| {
-        committed_step(command_surface::Answer::ok(receipt), call, |result| {
-            StepAnswer::Wrote(result.outcome)
-        })
-    };
+    let reply = |receipt| written_step(command_surface::Answer::ok(receipt), call);
     if let Some(receipt) = committed(&reader)? {
         return reply(receipt);
     }
@@ -573,11 +569,51 @@ fn wrote(
     call: &Call<'_>,
     scope: Option<polylogue_store::ReadScopeToken>,
 ) -> Result<StepDone, Failure> {
-    committed_step(
+    written_step(
         crate::daemon::service::submit_step_result(call, write, scope),
         call,
-        |result| StepAnswer::Wrote(result.outcome),
     )
+}
+
+/// A committed authored write as its step. A revise request answers with
+/// the rows it left unrevised because their base was no longer current,
+/// each naming the family's current revisions as of this reply.
+fn written_step(
+    answer: command_surface::Answer<
+        polylogue_store::archive::writer::Committed<polylogue_store::user_writes::WriteResult>,
+    >,
+    call: &Call<'_>,
+) -> Result<StepDone, Failure> {
+    let mut stale = Vec::new();
+    if let command_surface::Outcome::Ok(committed) | command_surface::Outcome::Empty(committed) =
+        &answer.outcome
+        && let Some(unrevised) = &committed.outcome.unrevised
+    {
+        let reader = call.reader()?;
+        for base in unrevised {
+            let root = RevisionReference {
+                root: base.root.clone(),
+                revision: None,
+            };
+            let current = reader
+                .annotation_family_state(&root)?
+                .map(|family| family.heads.iter().map(ToString::to_string).collect())
+                .unwrap_or_default();
+            stale.push(polylogue_model::user::StaleBase {
+                reference: Reference::Annotation(base.clone()).to_string(),
+                current,
+            });
+        }
+    }
+    committed_step(answer, call, |result| match result.unrevised {
+        Some(_) => StepAnswer::Revised(polylogue_model::user::ReviseOutcome {
+            id: result.outcome.id,
+            repeat: result.outcome.repeat,
+            written: result.written.len(),
+            refused: stale,
+        }),
+        None => StepAnswer::Wrote(result.outcome),
+    })
 }
 
 pub(crate) struct Withdraw;

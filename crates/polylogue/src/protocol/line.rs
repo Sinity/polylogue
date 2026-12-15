@@ -180,6 +180,7 @@ pub enum StepAnswer {
     Brief(Box<crate::brief::BriefReply>),
     Wrote(UserOutcome),
     WroteEach(AssertQueryOutcome),
+    Revised(polylogue_model::user::ReviseOutcome),
     Saved(SaveReport),
     Sent(super::acts::SendReport),
     /// What `answer`, `interrupt` and `resume --in` did to each session.

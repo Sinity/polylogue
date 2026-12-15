@@ -263,7 +263,7 @@ pub(crate) fn write_preparing(
             expanded.push(statement.clone());
         }
     }
-    accept(conn, &expanded, true, context, saved).map(|(outcome, _)| outcome)
+    accept(conn, &expanded, true, Stale::Refuse, context, saved).map(|(outcome, _)| outcome)
 }
 
 /// Actual placements in statement order, including reused revision identities.
@@ -273,7 +273,7 @@ pub(crate) fn write_parts_preparing(
     context: WriteContext<'_>,
     saved: &mut SavedResolver<'_>,
 ) -> Result<Vec<UserOutcome>> {
-    accept(conn, statements, true, context, saved).map(|(_, parts)| parts)
+    accept(conn, statements, true, Stale::Refuse, context, saved).map(|(_, parts)| parts)
 }
 
 fn text_and_relations(statement: &mut NewAnnotation) -> Result<HashMap<Reference, Vec<String>>> {
@@ -348,12 +348,23 @@ fn needs_current(statement: &NewAnnotation) -> bool {
         })
 }
 
+/// What a verb-written statement whose base is no longer current does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stale {
+    /// Refuse the whole request.
+    Refuse,
+    /// Skip that statement and commit the others; the request is refused
+    /// only when every statement was stale. Its ordinal stays unused.
+    SkipRow,
+}
+
 /// The caller owns the transaction. Insert each witnessed fact before
 /// resolving the next statement, so skipped ordinals have no presence.
 fn accept(
     conn: &Connection,
     statements: &[NewAnnotation],
     live_value: bool,
+    on_stale: Stale,
     context: WriteContext<'_>,
     saved: &mut SavedResolver<'_>,
 ) -> Result<(UserOutcome, Vec<UserOutcome>)> {
@@ -385,6 +396,7 @@ fn accept(
     let mut dirty = BTreeSet::new();
     let mut withdrew = false;
     let mut revised = false;
+    let mut first_stale = None;
     for (index, original) in statements.iter().enumerate() {
         if index == 0
             && let Some(id) = reused_page
@@ -432,7 +444,7 @@ fn accept(
         }
         let id = authored::write_id(&request.id, index + 1, statements.len());
         let mut plan = Plan::new(Entity::Annotation.key(&id), 1, arrival.clone(), &mut store);
-        let placed = plan
+        let planned = plan
             .add(Write {
                 kind: statement.kind.as_str().into(),
                 key: statement.key.clone(),
@@ -442,8 +454,15 @@ fn accept(
                 withdraws,
                 unique,
             })
-            .map_err(|error| refusal(&statement, error))?;
-        let mut planned = plan.finish().map_err(|error| refusal(&statement, error))?;
+            .and_then(|placed| plan.finish().map(|planned| (placed, planned)))
+            .map_err(|error| refusal(&statement, error));
+        let (placed, mut planned) = match planned {
+            Err(error @ StoreError::Stale { .. }) if on_stale == Stale::SkipRow => {
+                first_stale.get_or_insert(error);
+                continue;
+            }
+            result => result?,
+        };
         match placed {
             Placed::Already { heads } => {
                 let head = heads.first().expect("an occupied slot has a holder");
@@ -524,6 +543,11 @@ fn accept(
         dirty.extend(planned.affected_roots.iter().cloned());
         affected.extend(planned.affected_roots);
     }
+    if parts.is_empty()
+        && let Some(stale) = first_stale
+    {
+        return Err(stale);
+    }
     let affected = annotation_roots(affected);
     if request.authorship.author != Author::Operator && (revised || withdrew) {
         // A family withdrawal or a withdrawal of a withdrawal can change
@@ -557,15 +581,41 @@ pub(crate) fn revise_preparing(
     context: WriteContext<'_>,
     saved: &mut SavedResolver<'_>,
 ) -> Result<UserOutcome> {
-    let statement = revision_statement(conn, bases, patch)?;
+    let statements = revision_groups(conn, bases)?
+        .iter()
+        .map(|group| revision_statement(conn, group, patch))
+        .collect::<Result<Vec<_>>>()?;
     accept(
         conn,
-        &[statement],
+        &statements,
         !matches!(patch.value, Change::Keep),
+        Stale::SkipRow,
         context,
         saved,
     )
     .map(|(outcome, _)| outcome)
+}
+
+/// The revisions one revise request writes: one per family, so a stale
+/// row is refused alone while the others commit. Bases of a kind with a
+/// uniqueness slot stay one revision, since naming the heads of several
+/// families in one slot is how that slot's conflict is resolved.
+fn revision_groups(
+    conn: &Connection,
+    bases: &[RevisionReference],
+) -> Result<Vec<Vec<RevisionReference>>> {
+    let mut groups: Vec<Vec<RevisionReference>> = Vec::new();
+    for base in bases {
+        let kind = exact_fact(conn, &Reference::Annotation(base.clone()))?.kind;
+        if kind.spec().uniqueness.is_some() {
+            return Ok(vec![bases.to_vec()]);
+        }
+        match groups.iter_mut().find(|group| group[0].root == base.root) {
+            Some(group) => group.push(base.clone()),
+            None => groups.push(vec![base.clone()]),
+        }
+    }
+    Ok(groups)
 }
 
 /// A revision inherits its base's kind, key, value, expiry and links unless

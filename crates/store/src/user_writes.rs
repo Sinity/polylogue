@@ -22,6 +22,8 @@ pub struct WriteResult {
     pub written: Vec<polylogue_model::Reference>,
     /// Resolved tag targets absent from the original accepted write's effects.
     pub already: Vec<polylogue_model::Reference>,
+    /// For a revise request, the bases no revision names: refused as stale.
+    pub unrevised: Option<Vec<polylogue_model::RevisionReference>>,
 }
 impl WriteResult {
     pub(crate) fn recorded(
@@ -39,12 +41,35 @@ impl WriteResult {
             outcome,
             save,
             already: Self::already(&prepared.request, &prepared.effect),
+            unrevised: Self::unrevised(&prepared.request, &prepared.effect),
             written: if matches!(prepared.request.write, UserWrite::MarkSeen { .. }) {
                 Vec::new()
             } else {
                 Self::references(&prepared.effect)
             },
         })
+    }
+    fn unrevised(
+        request: &UserRequest,
+        effect: &polylogue_model::authored::AuthoredEffect,
+    ) -> Option<Vec<polylogue_model::RevisionReference>> {
+        let UserWrite::ReviseAnnotations { bases, .. } = &request.write else {
+            return None;
+        };
+        let unrevised = bases
+            .iter()
+            .filter(|base| {
+                let base = polylogue_model::Reference::Annotation((*base).clone());
+                !effect.annotations.iter().any(|fact| {
+                    fact.links.iter().any(|link| {
+                        link.role == polylogue_model::annotation::LinkRole::Revises
+                            && link.reference == base
+                    })
+                })
+            })
+            .cloned()
+            .collect();
+        Some(unrevised)
     }
     fn already(
         request: &UserRequest,
@@ -422,6 +447,7 @@ pub(crate) fn apply_resolving(
                 save: None,
                 written: Vec::new(),
                 already: Vec::new(),
+                unrevised: None,
             });
         }
         Some(marks)
@@ -436,6 +462,7 @@ pub(crate) fn apply_resolving(
             save: None,
             written: WriteResult::references(&prepared.effect),
             already: Vec::new(),
+            unrevised: None,
         });
     }
     let at = r.at.unix_ms();

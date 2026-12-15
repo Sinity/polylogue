@@ -229,6 +229,7 @@ pub(crate) fn step_reply(
         StepAnswer::Sent(report) => sent(report, style),
         StepAnswer::Acted(acted) => acted.iter().map(|one| act(one, style)).collect(),
         StepAnswer::WroteEach(report) => wrote_each(report, verb),
+        StepAnswer::Revised(report) => revised(report),
         StepAnswer::Wrote(outcome) => wrote(outcome, verb),
         StepAnswer::Attachment(page) => json(page, style),
     }
@@ -242,6 +243,34 @@ fn wrote(outcome: &polylogue_model::user::UserOutcome, verb: &str) -> String {
     } else {
         format!("{verb}: wrote {id}\n")
     }
+}
+
+fn revised(report: &polylogue_model::user::ReviseOutcome) -> String {
+    use polylogue_render::terminal::escape;
+    let mut out = String::new();
+    if report.repeat {
+        out.push_str("repeat; no new writes\n");
+    }
+    let suffix = if report.written == 1 { "" } else { "s" };
+    let _ = writeln!(
+        out,
+        "wrote {} revision{suffix}; earlier revisions kept",
+        report.written
+    );
+    for stale in &report.refused {
+        let _ = writeln!(
+            out,
+            "conflict: {} is no longer current; current: {}",
+            escape(&stale.reference),
+            stale
+                .current
+                .iter()
+                .map(|reference| escape(reference))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    out
 }
 
 fn wrote_each(report: &polylogue_model::user::AssertQueryOutcome, verb: &str) -> String {

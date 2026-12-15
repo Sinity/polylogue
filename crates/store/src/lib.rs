@@ -407,7 +407,7 @@ impl StoreError {
             Self::ScopeChanged => Code::ScopeChanged,
             Self::IndexBuilding(_) => Code::IndexBuilding,
             Self::Conflict(_) => Code::Conflict,
-            Self::Stale { .. } => Code::Stale,
+            Self::Stale { .. } => Code::Conflict,
             Self::Ambiguous { .. } => Code::Ambiguous,
             Self::IncompleteParents(_) => Code::IncompleteParents,
             Self::NotFound(_) => Code::NotFound,
