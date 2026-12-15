@@ -150,10 +150,6 @@ fn rows(generated: &[Generated]) -> Vec<MessageRow> {
 fn add(state: &mut State, m: &MessageRow) -> bool {
     state.script |= m.calls.iter().any(|c| c.run_by_script);
     matches!(state.with_code.add(m, |_| true), ResumeCheck::Continue)
-        && matches!(
-            state.without_code.add(m, |c| !c.is_code()),
-            ResumeCheck::Continue
-        )
 }
 
 /// The fold's value over `rows`, keeping (settling) its state after each
@@ -172,15 +168,11 @@ fn fold(rows: &[MessageRow], kept: &[usize]) -> ((Span, Vec<PartyTime>), usize) 
         }
         if kept.contains(&i) {
             state.with_code.settle();
-            state.without_code.settle();
         }
     }
-    let part = if state.script {
-        &state.without_code
-    } else {
-        &state.with_code
-    };
-    (part.whole().finish(), restarts)
+    // A session a script ran calls in is read whole at the end; the fold's
+    // own calculation is what must survive keeping.
+    (state.with_code.whole().finish(), restarts)
 }
 
 proptest! {
@@ -234,8 +226,6 @@ fn a_kept_state_holds_only_the_latest_rows_unsettled() {
     for m in &rows {
         assert!(add(&mut state, m));
         state.with_code.settle();
-        state.without_code.settle();
     }
     assert_eq!(state.with_code.pending.len(), UNSETTLED_TAIL);
-    assert_eq!(state.without_code.pending.len(), UNSETTLED_TAIL);
 }

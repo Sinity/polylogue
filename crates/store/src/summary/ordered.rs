@@ -274,14 +274,6 @@ pub(crate) struct ResultRow {
     pub own_at: Option<i64>,
 }
 
-impl CallRow {
-    /// Whether the call is a code cell, which counts as an action through
-    /// the commands it ran (`session_sql::counts_as_action`).
-    pub(crate) fn is_code(&self) -> bool {
-        self.action.as_deref() == Some("code")
-    }
-}
-
 pub(crate) struct EventRow {
     pub key: Key,
     pub kind: String,
