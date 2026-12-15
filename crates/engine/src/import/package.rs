@@ -208,6 +208,9 @@ impl PendingMember {
 pub(super) enum Walked {
     Top(Vec<(PathBuf, polylogue_model::BlobHash)>),
     Member(Box<Member>),
+    /// A container's directory entries when none of its members was handed
+    /// on: the first directory is the place, the others ride with it.
+    Listing(Box<InContainer>),
 }
 
 /// Walks the files of `path` and hands each member to `sink` as soon as it
@@ -675,6 +678,20 @@ fn expand(
         unchanged(&descriptor, facts, facts.size)?;
     }
     let mut pending = Vec::new();
+    let place = |position, kind: &str, path_bytes, modified_at| InContainer {
+        container: hash,
+        format: container.format().into(),
+        container_length: length,
+        member_count,
+        position,
+        kind: kind.into(),
+        path_bytes,
+        stored_length: None,
+        checksum: None,
+        modified_at,
+        within: within.clone(),
+        directories: Vec::new(),
+    };
     for (listed, mut child) in children {
         child.in_container = Some(InContainer {
             container: hash,
@@ -693,27 +710,53 @@ fn expand(
         pending.push(child);
     }
     // The container's directory entries travel with the first of its
-    // members handed on, whichever order the members take.
+    // members handed on, or with the first entry of a container nested in
+    // it, whichever order the members take.
     let mut directories = Some(directories).filter(|directories| !directories.is_empty());
-    let mut sink = |mut walked: Walked| {
-        if let Walked::Member(member) = &mut walked
-            && let Some(place) = member.in_container.as_mut()
-            && place.container == hash
-            && let Some(directories) = directories.take()
-        {
-            place.directories = directories;
+    let mut carry = |walked: &mut Walked| {
+        let mut level = match walked {
+            Walked::Member(member) => member.in_container.as_mut(),
+            Walked::Listing(place) => Some(&mut **place),
+            Walked::Top(_) => None,
+        };
+        while let Some(place) = level {
+            if place.container == hash {
+                if let Some(directories) = directories.take() {
+                    place.directories.extend(directories);
+                }
+                break;
+            }
+            level = place.within.as_deref_mut();
         }
-        sink(walked)
     };
     seen.ancestors.push(hash);
-    let walked = if let Container::Zip = container {
-        hand_on_zip(pending, &root, &mut file, archive, origin, seen, &mut sink)
-    } else {
-        drop(file);
-        expand_members(pending, &root, archive, origin, seen, &mut sink)
+    let walked = {
+        let mut sink = |mut walked: Walked| {
+            carry(&mut walked);
+            sink(walked)
+        };
+        if let Container::Zip = container {
+            hand_on_zip(pending, &root, &mut file, archive, origin, seen, &mut sink)
+        } else {
+            drop(file);
+            expand_members(pending, &root, archive, origin, seen, &mut sink)
+        }
     };
     seen.ancestors.pop();
-    walked
+    walked?;
+    // A container holding only directories still has its listing recorded.
+    if let Some(mut directories) = directories {
+        let first = directories.remove(0);
+        let mut listing = place(
+            first.position,
+            "directory",
+            first.path_bytes,
+            first.modified_at,
+        );
+        listing.directories = directories;
+        sink(Walked::Listing(Box::new(listing)))?;
+    }
+    Ok(())
 }
 
 /// A ZIP archive's second pass: its level classified, its files and nested

@@ -386,87 +386,36 @@ impl InputRows {
             }
             // The member's container and every container it is nested in,
             // each recorded once: a repeated import adds no row.
-            let mut member = Some((
+            let (new_container, new_member) = crate::container_members::record(
+                tx,
                 o.container.as_ref(),
                 Some(self.input.as_str()),
-                None,
                 length,
-            ));
-            while let Some((Some(c), input, nested, member_length)) = member {
-                let new_container = tx
-                    .prepare_cached(
-                        "INSERT OR IGNORE INTO inputs.container(hash, format, length, member_count,
-                         commit_number)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    )?
-                    .execute(params![
-                        c.container.0.as_slice(),
-                        c.format,
-                        c.container_length as i64,
-                        c.member_count as i64,
-                        seq,
-                    ])?;
-                let new_member = tx.prepare_cached(
-                    "INSERT OR IGNORE INTO inputs.container_member(container, position, path_bytes,
-                         kind, length, stored_length, checksum, modified_at, input, nested,
-                         commit_number)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                )?
-                .execute(params![
-                    c.container.0.as_slice(),
-                    c.position as i64,
-                    c.path_bytes,
-                    c.kind,
-                    member_length,
-                    c.stored_length.map(|length| length as i64),
-                    c.checksum,
-                    c.modified_at,
-                    input,
-                    nested,
-                    seq,
-                ])?;
-                // A native encoding can be sighted at another path or by
-                // another input. Only the framing and lengths are intrinsic.
-                if c.format == "zstd" && class != ObservationClass::Imported && input.is_some() {
-                    let same = c.within.is_none()
-                        && c.position == 0 && c.member_count == 1 && c.kind == "file"
-                        && c.stored_length == Some(c.container_length)
-                        && c.directories.is_empty()
-                        && ((new_container == 1 && new_member == 1) || tx.scalar::<bool>(
-                            "SELECT EXISTS(SELECT 1 FROM inputs.container c
-                             JOIN inputs.container_member m ON m.container=c.hash
-                             WHERE c.hash=?1 AND c.format='zstd' AND c.length=?2 AND c.member_count=1
-                               AND m.position=0 AND m.kind='file' AND m.length=?3 AND m.stored_length=?2)",
-                            params![c.container.0.as_slice(), c.container_length as i64, member_length],
-                        )?);
-                    if !same {
-                        return Err(crate::StoreError::Conflict(
-                            "inconsistent native zstd member".into(),
-                        ));
-                    }
+                seq,
+            )?;
+            // A native encoding can be sighted at another path or by
+            // another input. Only the framing and lengths are intrinsic.
+            if let Some(c) = &o.container
+                && c.format == "zstd"
+                && class != ObservationClass::Imported
+            {
+                let member_length = length;
+                let same = c.within.is_none()
+                    && c.position == 0 && c.member_count == 1 && c.kind == "file"
+                    && c.stored_length == Some(c.container_length)
+                    && c.directories.is_empty()
+                    && ((new_container && new_member) || tx.scalar::<bool>(
+                        "SELECT EXISTS(SELECT 1 FROM inputs.container c
+                         JOIN inputs.container_member m ON m.container=c.hash
+                         WHERE c.hash=?1 AND c.format='zstd' AND c.length=?2 AND c.member_count=1
+                           AND m.position=0 AND m.kind='file' AND m.length=?3 AND m.stored_length=?2)",
+                        params![c.container.0.as_slice(), c.container_length as i64, member_length],
+                    )?);
+                if !same {
+                    return Err(crate::StoreError::Conflict(
+                        "inconsistent native zstd member".into(),
+                    ));
                 }
-                for directory in &c.directories {
-                    tx.prepare_cached(
-                        "INSERT OR IGNORE INTO inputs.container_member(container, position,
-                             path_bytes, kind, modified_at, commit_number)
-                         VALUES (?1, ?2, ?3, 'directory', ?4, ?5)",
-                    )?
-                    .execute(params![
-                        c.container.0.as_slice(),
-                        directory.position as i64,
-                        directory.path_bytes,
-                        directory.modified_at,
-                        seq,
-                    ])?;
-                }
-                member = c.within.as_deref().map(|within| {
-                    (
-                        Some(within),
-                        None,
-                        Some(c.container.0.to_vec()),
-                        Some(c.container_length as i64),
-                    )
-                });
             }
         }
         Ok(())

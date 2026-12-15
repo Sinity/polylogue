@@ -28,6 +28,7 @@ pub(crate) mod chat_actions;
 mod commit_positions;
 pub mod completion;
 mod container_members;
+pub use container_members::UnstoredMember;
 mod content;
 pub mod context;
 pub(crate) mod documents;
