@@ -114,6 +114,7 @@ fn answer() -> Answer {
         recent_log: Vec::new(),
         threads: Vec::new(),
         slow_statements: Vec::new(),
+        slow_reads: Vec::new(),
     }
 }
 
@@ -784,5 +785,42 @@ fn the_headline_names_the_revision_and_how_the_previous_run_ended() {
     assert_eq!(
         plain(&status, &[]).lines().nth(1).unwrap(),
         "           daemon 4479 · up 17h 35m · polylogue 0.41.0 (4c811bb7ea) · previous run clean · prices synthetic prices"
+    );
+}
+
+/// Slow reads show with `--details`, newest first, with each stage's time.
+#[test]
+fn slow_reads_show_their_stage_times_with_details() {
+    let mut status = answer();
+    status.slow_reads = vec![crate::protocol::status::SlowRead {
+        at: Some(at(today(13, 9, 0))),
+        operation: "rows".into(),
+        request: "0123456789abcdef".into(),
+        degraded: false,
+        milliseconds: 1520.0,
+        sqlite_steps: 42,
+        stages: vec![
+            crate::protocol::status::StageTime {
+                stage: "page".into(),
+                milliseconds: 1400.0,
+            },
+            crate::protocol::status::StageTime {
+                stage: "send".into(),
+                milliseconds: 20.5,
+            },
+        ],
+    }];
+    assert!(!plain(&status, &[]).contains("SLOW READS"));
+    let details = render(
+        &status,
+        &[],
+        &View {
+            details: true,
+            ..view(TextStyle::Plain)
+        },
+    );
+    assert!(
+        details.contains("SLOW READS 13:09:00 · rows (0123456789abcdef) answered in 1520.0 ms, 42 SQLite steps | page 1400.0 ms, send 20.5 ms"),
+        "{details}"
     );
 }

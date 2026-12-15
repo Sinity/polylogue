@@ -237,6 +237,60 @@ pub struct Answer {
     pub threads: Vec<polylogue_store::activity::Thread>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slow_statements: Vec<polylogue_store::activity::SlowStatement>,
+    /// The most recent finite reads that took a second or more to prepare,
+    /// oldest first, with the time in each named stage, longest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slow_reads: Vec<SlowRead>,
+}
+
+/// A finite read slower than every class budget, as its journal record
+/// gives it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SlowRead {
+    /// When it was recorded; absent if the clock could not be read.
+    pub at: Option<polylogue_model::Timestamp>,
+    pub operation: String,
+    /// The request identifier, or a short hash of a caller-supplied one.
+    pub request: String,
+    pub degraded: bool,
+    pub milliseconds: f64,
+    pub sqlite_steps: u64,
+    pub stages: Vec<StageTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StageTime {
+    pub stage: String,
+    pub milliseconds: f64,
+}
+
+impl SlowRead {
+    /// `rows (request) answered in 1234.5 ms, 10 SQLite steps | page 1000.0 ms, …`
+    pub fn summary(&self) -> String {
+        let outcome = if self.degraded {
+            "degraded"
+        } else {
+            "answered"
+        };
+        let mut line = format!(
+            "{} ({}) {outcome} in {:.1} ms, {} SQLite steps",
+            self.operation, self.request, self.milliseconds, self.sqlite_steps
+        );
+        if !self.stages.is_empty() {
+            line.push_str(" | ");
+            line.push_str(
+                &self
+                    .stages
+                    .iter()
+                    .map(|stage| format!("{} {:.1} ms", stage.stage, stage.milliseconds))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
+        line
+    }
 }
 
 /// The price catalog in force (`docs/measures.md`, The price catalog).

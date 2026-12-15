@@ -658,6 +658,7 @@ fn compose(
         recent_log: recent_log(whole_log, details),
         threads: Vec::new(),
         slow_statements: Vec::new(),
+        slow_reads: Vec::new(),
     };
     if let Some(snapshot) = snapshot {
         fill_from_snapshot(d, &mut status, snapshot, details, now, &mut problems);
@@ -796,7 +797,7 @@ fn fill_from_snapshot(
     status.session_starts_without_context = snapshot.missing_context.clone();
 }
 
-/// Adds the threads and slow statements to `status`, with each worker's
+/// Adds the threads, slow reads and slow statements to `status`, with each worker's
 /// problem among the problems, and gives the reply its outcome: degraded by
 /// a problem or by missing work, with the missing work's notes as notes.
 fn finish(
@@ -806,6 +807,7 @@ fn finish(
     mut problems: Vec<String>,
 ) -> command_surface::Answer<crate::protocol::status::Answer> {
     status.threads = polylogue_store::activity::threads(crate::protocol::status::STATEMENTS_AFTER);
+    status.slow_reads = crate::daemon::execution::slow_reads();
     if whole_log {
         status.slow_statements = polylogue_store::activity::slow_statements();
     }
