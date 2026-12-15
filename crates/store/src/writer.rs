@@ -943,7 +943,8 @@ impl WriterSender {
     /// session. A component whose composition fails stays marked, and
     /// the index with it is refused.
     pub fn wait_for_composition(&self) -> Result<()> {
-        self.flush_index(None, None)?;
+        // A prior send can still be crossing from the archive queue.
+        self.archive.flush()?;
         loop {
             let round = self.index.ask(IndexWriterMessage::ComposeRound)?;
             let pending = crate::index_rows::pending(&self.index.files()?.path)?.composition;
@@ -2003,6 +2004,7 @@ impl IndexWriterThread {
                     && recomputes.is_empty()
                     && search_waits.is_empty()
                     && summarize_waits.is_empty()
+                    && compose_rounds.is_empty()
                     && coverage.is_empty()
                     && live_clock.is_empty()
                     && flushes.is_empty());
