@@ -1500,14 +1500,29 @@ struct MessageHeader {
 /// always come from the chosen statement.
 type PreparedKey = (Piece, [u8; 32]);
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub(in crate::writer) struct PreparedValues {
     values: HashMap<PreparedKey, (String, Box<ProjectedBlocks>)>,
     pub(super) charge: usize,
+    /// The bytes the values may hold: what the batch's messages carry
+    /// beyond it is read back from their stored bytes at composition.
+    limit: usize,
+}
+
+impl Default for PreparedValues {
+    fn default() -> Self {
+        Self::with_limit(32 << 20)
+    }
 }
 
 impl PreparedValues {
-    const LIMIT: usize = 32 * 1024 * 1024;
+    pub(in crate::writer) fn with_limit(limit: usize) -> Self {
+        Self {
+            values: HashMap::new(),
+            charge: 0,
+            limit,
+        }
+    }
 
     fn admit(
         &mut self,
@@ -1548,7 +1563,7 @@ impl PreparedValues {
         charge: usize,
         value: impl FnOnce() -> (String, Box<ProjectedBlocks>),
     ) {
-        if self.charge + charge <= Self::LIMIT
+        if self.charge + charge <= self.limit
             && let std::collections::hash_map::Entry::Vacant(slot) = self.values.entry(key)
         {
             self.charge += charge;

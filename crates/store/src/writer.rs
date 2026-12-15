@@ -2724,6 +2724,9 @@ impl IndexWriterThread {
         let mut unit = rows::Pending {
             names: parses::ChangedNames {
                 counter,
+                prepared: session_rows::PreparedValues::with_limit(
+                    self.location.memory_budget().prepared_bytes(),
+                ),
                 ..Default::default()
             },
             settling,

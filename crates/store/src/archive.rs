@@ -99,6 +99,13 @@ impl MemoryBudget {
     pub fn writer_cache_mib(self) -> i64 {
         ((self.total / 2) >> 20).max(1) as i64
     }
+    /// The composed message values a writer batch keeps from its parses,
+    /// so composition need not read them back: a sixty-fourth.
+    pub fn prepared_bytes(self) -> usize {
+        usize::try_from(self.total / 64)
+            .unwrap_or(usize::MAX)
+            .max(32 << 20)
+    }
     /// The page cache of each archive file's writer.
     pub fn archive_cache_mib(self) -> i64 {
         ((self.total / 32) >> 20).max(1) as i64
