@@ -9,7 +9,7 @@ use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
 pub const PART: crate::origin::ParserPart =
-    crate::origin::ParserPart::new("claude-code-side-files", 1);
+    crate::origin::ParserPart::new("claude-code-side-files", 2);
 
 use super::session_id;
 use crate::lines::Record;
@@ -179,11 +179,17 @@ fn file_event(
 }
 
 fn json(bytes: &[u8]) -> Result<Json, RecordOutcome> {
-    serde_json::from_slice(bytes)
+    serde_json::from_slice(crate::document::after_byte_order_mark(bytes))
         .map_err(|e| RecordOutcome::unreadable(format!("malformed JSON: {e}")))
 }
 
 impl DocumentParser for SideFile {
+    /// Each event cites the whole file and snapshots report its size, so the
+    /// parser sees every stored byte; its JSON kinds skip the mark to decode.
+    fn strips_byte_order_mark(&self) -> bool {
+        false
+    }
+
     fn document(&self, bytes: &[u8], out: &mut Output, records: &mut Records) {
         let len = bytes.len();
         let (kind, outcome) = match &self.side {

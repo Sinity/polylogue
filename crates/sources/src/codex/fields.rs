@@ -35,6 +35,8 @@ static MESSAGE: Fields = Fields::new(
         ("content[].image_url", Read(T::String)),
         ("content[].file_url", Read(T::String)),
         ("content[].filename", Read(T::String)),
+        // A `local_image` part names an image file on the machine.
+        ("content[].path", Read(T::String)),
         // A `code` part (2025 assistant items) is kept whole as a block.
         ("content[].code", Read(T::String)),
         ("content[].language", Read(T::String)),
@@ -97,6 +99,7 @@ static MESSAGE: Fields = Fields::new(
                 "input_image",
                 "image",
                 "input_file",
+                "local_image",
                 "code",
             ],
         },
@@ -312,6 +315,19 @@ pub(crate) static ITEM_COMPLETED: Fields = Fields::new(
     }],
 );
 
+/// The outer record around an item: its time, kind, place and the item.
+/// Anything else beside them is reported unread. `client_authored` among
+/// them says nothing established about who wrote the item.
+pub(crate) static ENVELOPE: Fields = Fields::new(
+    "envelope",
+    &[
+        ("type", Read(T::String)),
+        ("timestamp", Read(T::StringOrNumber)),
+        ("ordinal", Read(T::Number)),
+        ("payload", Read(T::Object)),
+    ],
+);
+
 pub(crate) static USER_MESSAGE: Fields = Fields::new(
     "user_message",
     &[
@@ -320,6 +336,9 @@ pub(crate) static USER_MESSAGE: Fields = Fields::new(
         ("message", Read(T::String)),
         ("images", Read(T::Array)),
         ("images[]", Read(T::String)),
+        ("local_images", Read(T::Array)),
+        ("local_images[]", Read(T::StringOrObject)),
+        ("local_images[].path", Read(T::String)),
     ],
 );
 

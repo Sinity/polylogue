@@ -1683,3 +1683,111 @@ fn the_prompt_a_session_was_started_with_has_an_unknown_writer() {
     );
     assert_eq!(prompt_writers(&parser, &[first(None)]), [prose("p1")]);
 }
+
+/// Equivalent encodings of a file start the same session: a byte order
+/// mark or blank lines ahead of the first record, read at once or with the
+/// first read holding only them, leave the queued prompt's writer unknown.
+#[test]
+fn a_byte_order_mark_or_leading_blank_line_keeps_the_queued_prompt() {
+    use crate::parse::IncrementalParser;
+    use polylogue_model::WrittenBy;
+    let records = [
+        json!({"type":"queue-operation","operation":"enqueue","sessionId":"s1",
+               "timestamp":"2026-01-01T00:00:00Z","content":"Classify this title."}),
+        json!({"type":"user","uuid":"p1","sessionId":"s1","parentUuid":null,
+               "message":{"role":"user","content":"Classify this title."}}),
+    ];
+    let body = jsonl(&records);
+    let parser = main_file("s1");
+    for prefix in [&b"\xEF\xBB\xBF"[..], b"\n", b"\xEF\xBB\xBF\r\n\n"] {
+        let mut whole = prefix.to_vec();
+        whole.extend(&body);
+        for cut in [0, prefix.len()] {
+            let mut steps = Vec::new();
+            let (first, state) = parser.step(None, &whole[..cut], 0, false).unwrap();
+            let consumed = first.consumed;
+            steps.push(first);
+            let (second, _) = parser
+                .step(Some(&state), &whole[consumed as usize..], consumed, true)
+                .unwrap();
+            steps.push(second);
+            let writers: Vec<_> = final_messages(&steps)
+                .iter()
+                .filter(|m| m.role == Role::User)
+                .map(WrittenBy::of)
+                .collect();
+            assert_eq!(writers, [WrittenBy::Unknown], "prefix {prefix:?} cut {cut}");
+        }
+    }
+}
+
+/// A finished input that ends in a compaction boundary keeps the boundary:
+/// no summary will follow it. A live file still waits for one.
+#[test]
+fn a_finished_input_ending_in_a_compaction_keeps_the_boundary() {
+    use crate::parse::IncrementalParser;
+    let input = jsonl(&[
+        json!({"type":"user","uuid":"first","sessionId":"s1","message":{"content":"original"}}),
+        json!({"type":"system","subtype":"compact_boundary","uuid":"boundary","sessionId":"s1",
+               "logicalParentUuid":"first","compactMetadata":{"trigger":"manual","preTokens":90000}}),
+    ]);
+    let boundaries = |finished| {
+        let (step, _) = main_file("s1").step(None, &input, 0, finished).unwrap();
+        step.output
+            .events
+            .iter()
+            .filter(|row| row.event.kind == "compaction")
+            .map(|row| row.event.range)
+            .collect::<Vec<_>>()
+    };
+    assert!(boundaries(false).is_empty());
+    let boundary_start = input[..input.len() - 1]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .unwrap() as u64
+        + 1;
+    assert_eq!(
+        boundaries(true),
+        [Some((boundary_start, input.len() as u64 - 1))]
+    );
+}
+
+/// A compaction summary of another session does not complete the pending
+/// boundary: the boundary is sent as it is and the summary is a boundary of
+/// its own session.
+#[test]
+fn a_summary_of_another_session_does_not_take_the_pending_boundary() {
+    let input = jsonl(&[
+        json!({"type":"user","uuid":"first","sessionId":"s1","message":{"content":"original"}}),
+        json!({"type":"system","subtype":"compact_boundary","uuid":"boundary","sessionId":"s1",
+               "logicalParentUuid":"first","compactMetadata":{"trigger":"manual","preTokens":90000}}),
+        json!({"type":"user","uuid":"summary","sessionId":"s2","isCompactSummary":true,
+               "message":{"content":"Another session's context."}}),
+    ]);
+    let step = run(&main_file("s1"), &mut ParserState::default(), &input, 0).unwrap();
+    let mut by_session: Vec<_> = step
+        .output
+        .events
+        .iter()
+        .filter(|row| row.event.kind == "compaction")
+        .map(|row| {
+            let data: polylogue_model::CompactionBoundary =
+                serde_json::from_value(row.event.data.clone()).unwrap();
+            (
+                row.event
+                    .session
+                    .as_ref()
+                    .map(|s| s.native().as_str().to_owned()),
+                data.summary.map(|m| m.native().as_str().to_owned()),
+            )
+        })
+        .collect();
+    by_session.sort();
+    assert_eq!(
+        by_session,
+        [
+            (Some("s1".to_owned()), None),
+            (Some("s2".to_owned()), Some("summary".to_owned())),
+        ]
+    );
+}

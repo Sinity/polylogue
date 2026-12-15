@@ -38,8 +38,9 @@ pub trait Parser {
 
     /// Called when no complete record remains. Sends anything still open
     /// (a message whose continuation may arrive later) as an upsert, and
-    /// keeps it open in the parser state.
-    fn flush(&self, _parser_state: &mut Self::ParserState, _out: &mut Output) {}
+    /// keeps it open in the parser state. `finished` says the input will
+    /// not grow, so nothing still waiting for a later record will get one.
+    fn flush(&self, _parser_state: &mut Self::ParserState, _out: &mut Output, _finished: bool) {}
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -141,7 +142,7 @@ pub(crate) fn run_to<P: Parser>(
             ),
         }
     }
-    parser.flush(parser_state, &mut output);
+    parser.flush(parser_state, &mut output, finished);
     let counts = sink.finish()?;
     Ok(ParseStep {
         output,
@@ -189,6 +190,13 @@ impl<P: Parser + Send> IncrementalParser for P {
 /// them and records each outcome in the shared record counts.
 pub trait DocumentParser {
     fn document(&self, bytes: &[u8], out: &mut Output, records: &mut Records);
+
+    /// Whether the parser is given the document without a leading byte
+    /// order mark. A parser of files whose bytes are content rather than
+    /// text to decode takes them as stored.
+    fn strips_byte_order_mark(&self) -> bool {
+        true
+    }
 }
 
 /// Parses a complete document. Each step covers the whole input, so there
@@ -199,11 +207,12 @@ pub(crate) fn run_document<D: DocumentParser + ?Sized>(
 ) -> Result<ParseStep, ParseError> {
     let mut output = Output::default();
     let mut sink = Records::default();
-    parser.document(
-        crate::document::after_byte_order_mark(bytes),
-        &mut output,
-        &mut sink,
-    );
+    let body = if parser.strips_byte_order_mark() {
+        crate::document::after_byte_order_mark(bytes)
+    } else {
+        bytes
+    };
+    parser.document(body, &mut output, &mut sink);
     // Document parsers emit messages in reading order, not at byte offsets.
     for row in &mut output.messages {
         row.offset = 0;

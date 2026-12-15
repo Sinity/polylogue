@@ -19,7 +19,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex", 6);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex", 7);
 /// Rollout record interpretation, independent of the SQLite dump reader.
 pub const ROLLOUT_PART: crate::origin::ParserPart =
     crate::origin::ParserPart::new("codex-rollout", 2);
@@ -324,6 +324,10 @@ pub(crate) struct ParserState {
     usage: usage::Observer,
     #[serde(default)]
     scope_recorded: bool,
+    /// The file's first record has been read. Its byte offset cannot say
+    /// so: a byte order mark or blank lines may come before it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    started: bool,
     /// The open turn's tool calls, by call ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     calls: BTreeMap<String, Call>,
@@ -906,7 +910,7 @@ impl Rollout {
                     .unwrap_or(&Json::Null);
                 let (text, attachments) = items::output_parts(raw, &mut out.blobs);
                 let (outcome, duration) =
-                    self.answer(parser_state, session, id.as_deref(), &text, at, out);
+                    self.answer(parser_state, session, id.as_deref(), (&text, raw), at, out);
                 let block = Block::ToolResult {
                     reported_duration_ms: duration.or_else(|| items::reported_duration(&text)),
                     call_id: id,
@@ -963,12 +967,13 @@ impl Rollout {
     /// The outcome of a call's output, and its duration when the harness
     /// recorded one. Updates the call a `write_stdin` or `wait` continues,
     /// and links an agent a `spawn_agent` call started.
+    /// The output is its text and the value as recorded.
     fn answer(
         &self,
         parser_state: &mut ParserState,
         session: &SessionId,
         call_id: Option<&str>,
-        text: &str,
+        (text, raw): (&str, &Json),
         at: Option<crate::time::SourceTime>,
         out: &mut Output,
     ) -> (ToolOutcome, Option<u64>) {
@@ -980,7 +985,8 @@ impl Rollout {
         } else {
             call.tool.as_str()
         };
-        let (mut outcome, running) = items::output_outcome(tool, text);
+        let (mut outcome, running) =
+            items::output_outcome(tool, text, raw.is_object().then_some(raw));
         let mut duration = None;
         if let Some(done) = &call.completed {
             outcome = done.outcome.clone();
@@ -1319,6 +1325,15 @@ fn user_event_item(event: &Json) -> Json {
                 .map(|url| serde_json::json!({"type": "input_image", "image_url": url})),
         );
     }
+    if let Some(images) = event.array("local_images") {
+        content.extend(
+            images
+                .iter()
+                .filter_map(|image| image.as_str().or_else(|| image.str("path")))
+                .filter(|path| !path.is_empty())
+                .map(|path| serde_json::json!({"type": "local_image", "path": path})),
+        );
+    }
     let mut item = serde_json::json!({"type": "message", "role": "user", "content": content});
     if let Some(id) = event.str("client_id").filter(|s| !s.is_empty()) {
         item["id"] = Json::String(id.to_owned());
@@ -1353,6 +1368,30 @@ impl Prompt {
         let extra: Vec<_> = blocks
             .into_iter()
             .filter(|block| !matches!(block, Block::Text { .. }) && !original.contains(block))
+            .collect();
+        // The event names a local image by path where the item carries it
+        // inline: in order, the path names the item's image without one.
+        let mut unnamed = original.iter_mut().filter_map(|block| match block {
+            Block::Image(image) if image.url.is_none() => Some(image),
+            _ => None,
+        });
+        let extra: Vec<_> = extra
+            .into_iter()
+            .filter_map(|block| match block {
+                Block::Image(local)
+                    if local.blob.is_none()
+                        && local.url.as_deref().is_some_and(items::is_local_path) =>
+                {
+                    match unnamed.next() {
+                        Some(image) => {
+                            image.url = local.url;
+                            None
+                        }
+                        None => Some(Block::Image(local)),
+                    }
+                }
+                other => Some(other),
+            })
             .collect();
         original.extend(extra);
         self.row.end = end;
@@ -1446,6 +1485,7 @@ impl Parser for Rollout {
         out: &mut Output,
         records: &mut Records,
     ) -> RecordOutcome {
+        let first = !std::mem::replace(&mut parser_state.started, true);
         if !v.is_object() {
             return RecordOutcome::unreadable("record is not a JSON object");
         }
@@ -1467,8 +1507,17 @@ impl Parser for Rollout {
         if user_event {
             records.fields("event_msg/user_message", p, &fields::USER_MESSAGE);
         }
+        // A checked payload's envelope is accounted on its own: the
+        // driver's whole-record pass does not run once a record is checked.
+        if wrapped && (user_event || (ty == "response_item" && sub != "token_count")) {
+            records.fields(
+                &format!("{ty} envelope"),
+                &crate::fields::header(v, &["payload"]),
+                &fields::ENVELOPE,
+            );
+        }
         parser_state.current = Some((record.offset, record.offset + record.bytes.len() as u64));
-        if record.offset == 0 {
+        if first {
             parser_state.usage.start();
         }
         let copied = Self::copied(parser_state, ordinal);
@@ -1647,7 +1696,7 @@ impl Parser for Rollout {
         }
     }
 
-    fn flush(&self, parser_state: &mut ParserState, out: &mut Output) {
+    fn flush(&self, parser_state: &mut ParserState, out: &mut Output, _finished: bool) {
         // Nothing read yet names nothing: the session's facts come with its
         // first record.
         if !parser_state.scope_recorded

@@ -41,6 +41,9 @@ fn content_block(item: &Json, blobs: &mut Vec<ExtractedBlob>) -> Block {
             text: item.str("code").unwrap_or_default().to_owned(),
         },
         "input_image" | "image" => Block::Image(image(item, AttachmentDirection::Input, blobs)),
+        "local_image" if item.str("path").is_some_and(|p| !p.is_empty()) => {
+            Block::Image(local_image(item.str("path").unwrap_or_default()))
+        }
         "input_file" => Block::File(Attachment {
             name: item
                 .str("filename")
@@ -58,6 +61,21 @@ fn content_block(item: &Json, blobs: &mut Vec<ExtractedBlob>) -> Block {
             data: item.clone(),
         },
     }
+}
+
+/// An image named by its path on the machine the session ran on. Capture
+/// collects the file by the same path.
+pub(crate) fn local_image(path: &str) -> Attachment {
+    Attachment {
+        url: Some(path.to_owned()),
+        direction: AttachmentDirection::Input,
+        ..Attachment::default()
+    }
+}
+
+/// A local path, not a `data:`, `file:` or network URL.
+pub(crate) fn is_local_path(url: &str) -> bool {
+    !url.contains("://") && !url.starts_with("data:")
 }
 
 /// A base64 `data:` URL claims inline bytes. Other URLs are references.
@@ -347,7 +365,14 @@ fn number_after<'a>(header: &[&'a str], marker: &str) -> Option<&'a str> {
 }
 
 /// The outcome a tool output reports, and the command it left running.
-pub(crate) fn output_outcome(tool: &str, output: &str) -> (ToolOutcome, Option<RunningCommand>) {
+/// `structured` is the output as the record wrote it, when that is an
+/// object: its status fields count as they do in the same object written
+/// as a string.
+pub(crate) fn output_outcome(
+    tool: &str,
+    output: &str,
+    structured: Option<&Json>,
+) -> (ToolOutcome, Option<RunningCommand>) {
     let head: Vec<&str> = harness_header(output).collect();
     if let Some(code) = number_after(&head, "Process exited with code")
         .or_else(|| number_after(&head, "Exit code:"))
@@ -376,7 +401,11 @@ pub(crate) fn output_outcome(tool: &str, output: &str) -> (ToolOutcome, Option<R
             None,
         );
     }
-    if let Ok(Json::Object(map)) = serde_json::from_str::<Json>(output.trim()) {
+    let parsed = structured
+        .is_none()
+        .then(|| serde_json::from_str::<Json>(output.trim()).ok())
+        .flatten();
+    if let Some(Json::Object(map)) = structured.or(parsed.as_ref()) {
         if let Some(code) = map.get("metadata").and_then(|m| m.i64("exit_code")) {
             return (exit(code), None);
         }

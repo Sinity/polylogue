@@ -337,3 +337,23 @@ fn content_of_every_declared_shape_is_kept() {
     assert!(blocks(&record, &Json::Null, &mut blobs).is_empty());
     assert!(blobs.is_empty());
 }
+
+/// A sole result takes unkeyed metadata, but not metadata that names
+/// another call: that call's failure and duration are not this one's.
+#[test]
+fn a_sole_result_does_not_take_metadata_naming_another_call() {
+    let item = json!({"type":"tool_result","tool_use_id":"A","is_error":false,"content":"ok"});
+    for key in ["tool_use_id", "toolUseId", "call_id"] {
+        let record = json!({"toolUseResult":{key:"B","exitCode":7,"interrupted":true}});
+        assert_eq!(result(record, item.clone()), ToolOutcome::Ok, "{key}");
+    }
+    let keyed = json!({"toolUseResult":{"results":[{"tool_use_id":"B","interrupted":true}]}});
+    assert_eq!(result(keyed, item.clone()), ToolOutcome::Ok);
+    let unkeyed = json!({"toolUseResult":{"interrupted":true}});
+    assert_eq!(
+        result(unkeyed, item),
+        ToolOutcome::Error {
+            reason: Some(ErrorReason::Interrupted)
+        }
+    );
+}

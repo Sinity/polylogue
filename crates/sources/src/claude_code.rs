@@ -17,7 +17,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 4);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 5);
 pub const ORIGIN: &str = "claude-code";
 
 pub mod blocks;
@@ -171,6 +171,10 @@ pub(crate) struct ParserState {
     /// a program supplied (`claude -p`, or a prompt on the command line).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     queued_prompt: bool,
+    /// The file's first record has been read. Its byte offset cannot say
+    /// so: a byte order mark or blank lines may come before it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    started: bool,
 }
 
 impl ParserState {
@@ -543,8 +547,20 @@ impl ClaudeCode {
         out: &mut Output,
         records: &mut Records,
     ) -> RecordOutcome {
-        let Decoded { record, .. } = decoded;
-        let pending = parser_state.pending_boundary.take();
+        let Decoded {
+            record,
+            session: record_session,
+            ..
+        } = decoded;
+        let mut pending = parser_state.pending_boundary.take();
+        // A summary completes only its own session's boundary; another
+        // session's boundary is sent as it is.
+        if let Some(mut other) = pending.take_if(|b| {
+            b.session.as_ref().map(|s| s.native().as_str()) != Some(record_session.native.as_str())
+        }) {
+            other.range = other.range.map(|(start, _)| (start, range(record).1));
+            out.push_event(other);
+        }
         let own = if pending.is_none() {
             if self.event(parser_state, decoded, "compaction", out) != RecordOutcome::Used {
                 return RecordOutcome::unreadable("compaction has no session");
@@ -1328,7 +1344,11 @@ impl Parser for ClaudeCode {
     type ParserState = ParserState;
 
     /// Session facts go out in the order of their native IDs.
-    fn flush(&self, _: &mut ParserState, out: &mut Output) {
+    fn flush(&self, parser_state: &mut ParserState, out: &mut Output, finished: bool) {
+        // No summary follows a boundary at the end of a finished input.
+        if finished && let Some(boundary) = parser_state.pending_boundary.take() {
+            out.push_event(boundary);
+        }
         out.sessions
             .sort_by(|a, b| a.id.native().as_str().cmp(b.id.native().as_str()));
     }
@@ -1356,13 +1376,14 @@ impl Parser for ClaudeCode {
         out: &mut Output,
         records: &mut Records,
     ) -> RecordOutcome {
+        let first = !std::mem::replace(&mut parser_state.started, true);
         if !v.is_object() {
             return RecordOutcome::unreadable("record is not a JSON object");
         }
         let Some(ty) = v.str("type").filter(|s| !s.is_empty()) else {
             return RecordOutcome::skipped("no type field");
         };
-        if record.offset == 0 {
+        if first {
             parser_state.queued_prompt =
                 ty == "queue-operation" && v.str("operation") == Some("enqueue");
         }

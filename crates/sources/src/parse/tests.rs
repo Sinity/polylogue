@@ -53,7 +53,7 @@ impl Parser for ClassifiedLines {
         }
     }
 
-    fn flush(&self, _: &mut Self::ParserState, _: &mut Output) {}
+    fn flush(&self, _: &mut Self::ParserState, _: &mut Output, _: bool) {}
 }
 
 #[test]

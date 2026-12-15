@@ -110,7 +110,7 @@ impl Parser for SessionIndex {
         RecordOutcome::Used
     }
 
-    fn flush(&self, parser_state: &mut Names, out: &mut Output) {
+    fn flush(&self, parser_state: &mut Names, out: &mut Output, _finished: bool) {
         for (id, name) in &parser_state.names {
             if let Some(sid) = session_id(id) {
                 let mut s = Session::new(sid, SessionKind::Main);
