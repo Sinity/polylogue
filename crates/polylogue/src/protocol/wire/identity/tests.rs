@@ -1,12 +1,7 @@
 use super::*;
 
 fn fresh() -> String {
-    fingerprint(
-        crate::commands::declarations().descriptions(),
-        schemars::schema_for!(super::super::OutgoingRequest<'static>).to_value(),
-        native_events(),
-        accepted_options(),
-    )
+    fingerprint()
 }
 
 #[test]

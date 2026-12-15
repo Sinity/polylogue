@@ -364,7 +364,7 @@ pub struct Client {
     pub(crate) mcp_socket: Option<PathBuf>,
     /// How `polylogue mcp` relaunches itself (its arguments are set by the
     /// command).
-    pub(crate) mcp_relaunch: crate::mcp::relaunch::Relaunch,
+    pub(crate) mcp_relaunch: mcp_relaunch::Relaunch,
     pub clock: WallClock,
     pub output: OutputConfig,
     /// The pager a terminal read is shown through: `$PAGER`, else `less -FRX`.
@@ -619,10 +619,7 @@ impl Client {
             paths,
             archive,
             mcp_socket,
-            mcp_relaunch: crate::mcp::relaunch::Relaunch::from_environment(
-                &process.environment,
-                &overrides,
-            ),
+            mcp_relaunch: crate::mcp::relaunch(&process.environment, &overrides),
             clock: process.clock.clone(),
             output: process.output,
             pager: process
@@ -958,7 +955,7 @@ impl Client {
             paths: config.paths.clone(),
             archive: config.archive.clone(),
             mcp_socket: None,
-            mcp_relaunch: crate::mcp::relaunch::Relaunch::default(),
+            mcp_relaunch: mcp_relaunch::Relaunch::default(),
             clock,
             output: OutputConfig::new(false, false, true, None),
             pager: "cat".into(),

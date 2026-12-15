@@ -581,7 +581,10 @@ fn refuses_other_socket(previous: &std::path::Path) {
     assert!(!out.status.success(), "{out:?}");
     assert!(out.stdout.is_empty(), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("different daemon socket"), "{stderr}");
+    assert!(
+        stderr.contains("cannot continue the session against a different daemon"),
+        "{stderr}"
+    );
 }
 
 /// An inline client sends its version with each request. There is no
