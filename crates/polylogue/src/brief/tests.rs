@@ -81,6 +81,42 @@ fn a_checkout_root_joins_the_scope() {
 }
 
 #[test]
+fn every_worktree_of_the_checkout_is_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let main = root.join("proj/repo");
+    let linked = root.join("worktrees/feature");
+    let admin = main.join(".git/worktrees/feature");
+    std::fs::create_dir_all(&admin).unwrap();
+    std::fs::create_dir_all(main.join("crates/x")).unwrap();
+    std::fs::create_dir_all(&linked).unwrap();
+    std::fs::write(
+        linked.join(".git"),
+        format!("gitdir: {}\n", admin.display()),
+    )
+    .unwrap();
+    std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+    std::fs::write(
+        admin.join("gitdir"),
+        format!("{}\n", linked.join(".git").display()),
+    )
+    .unwrap();
+    // A worktree whose directory is gone is not here.
+    let stale = main.join(".git/worktrees/gone");
+    std::fs::create_dir_all(&stale).unwrap();
+    std::fs::write(stale.join("gitdir"), "/nonexistent/gone/.git\n").unwrap();
+    let text = |p: &Path| p.to_string_lossy().into_owned();
+    // From the main checkout and from the linked worktree alike.
+    assert_eq!(
+        repository_dirs(&main.join("crates/x")),
+        [text(&main.join("crates/x")), text(&main), text(&linked)]
+    );
+    assert_eq!(repository_dirs(&linked), [text(&linked), text(&main)]);
+    // The repository's names still come from the caller's own checkout.
+    assert_eq!(repo_names(&scope_dirs(&linked)), ["feature"]);
+}
+
+#[test]
 fn start_sources_parse_from_harness_names() {
     assert_eq!(StartSource::parse("startup"), StartSource::Startup);
     assert_eq!(StartSource::parse("resume"), StartSource::Resume);
@@ -517,6 +553,17 @@ fn a_brief_reports_what_recent_sessions_did_and_what_is_open() {
             "    open: a tool call never finished\n",
         )
     );
+    // Results recorded in the calls' own message give no duration, and
+    // calls never answered are not finished runs.
+    let durations = section_text(
+        &p.text,
+        "Recorded command durations in those sessions (call to its result):",
+    );
+    assert!(
+        durations.contains("- cargo fmt: no timed run; 2 without a result\n"),
+        "{durations}"
+    );
+    assert!(!durations.contains(" timed, "), "{durations}");
     assert!(p.text.len() <= DEFAULT_BUDGET as usize * 4);
     assert!(p.text.contains(&crate::manual::text()));
     assert!(p.refs.contains(&"session:claude-code:s1".to_owned()));
@@ -1208,6 +1255,7 @@ fn a_brief_past_its_deadline_answers_with_the_sections_it_has() {
             "recent sessions",
             "repository scope",
             "open Beads",
+            "command durations",
             "notices",
             "annotations by other authors"
         ]

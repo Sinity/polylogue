@@ -218,6 +218,65 @@ fn scope_dirs(cwd: &Path) -> Vec<String> {
     dirs
 }
 
+/// "Here" for a directory brief: [`scope_dirs`], then every other worktree
+/// sharing the checkout's Git directory, found by reading Git's own files
+/// (no Git process), in path order.
+fn repository_dirs(cwd: &Path) -> Vec<String> {
+    let mut dirs = scope_dirs(cwd);
+    if let Some(root) = git_identity::repository_of(cwd) {
+        for tree in worktrees_of(&root) {
+            let tree = tree.to_string_lossy().into_owned();
+            if !dirs.contains(&tree) {
+                dirs.push(tree);
+            }
+        }
+    }
+    dirs
+}
+
+/// The working trees of the repository whose checkout is `root`: the main
+/// one and each linked worktree Git lists under `<common>/worktrees/*/gitdir`.
+/// An unreadable or missing file leaves that tree out, never the brief.
+fn worktrees_of(root: &Path) -> Vec<PathBuf> {
+    let dot_git = root.join(".git");
+    let common = if dot_git.is_dir() {
+        dot_git
+    } else {
+        let Some(own) = std::fs::read_to_string(&dot_git)
+            .ok()
+            .and_then(|text| Some(root.join(text.trim().strip_prefix("gitdir:")?.trim())))
+        else {
+            return Vec::new();
+        };
+        match std::fs::read_to_string(own.join("commondir")) {
+            Ok(common) => own.join(common.trim()),
+            Err(_) => return Vec::new(),
+        }
+    };
+    let common = common.canonicalize().unwrap_or(common);
+    let mut trees = Vec::new();
+    // A bare repository has no main working tree.
+    if common.file_name().is_some_and(|name| name == ".git")
+        && let Some(main) = common.parent()
+    {
+        trees.push(main.to_path_buf());
+    }
+    for entry in std::fs::read_dir(common.join("worktrees"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if let Ok(gitdir) = std::fs::read_to_string(entry.path().join("gitdir"))
+            && let Some(tree) = Path::new(gitdir.trim()).parent()
+            && tree.is_dir()
+        {
+            trees.push(tree.to_path_buf());
+        }
+    }
+    trees.sort();
+    trees
+}
+
 /// Repository names known without looking up recorded sessions.
 fn repo_names(dirs: &[String]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
@@ -1156,6 +1215,31 @@ fn live_items(
 
 /// What a recent session did, in a few lines, from its stored summary and
 /// its live facts.
+/// One key's recorded runs: count, total and longest; calls with no
+/// result or no usable clocks are counted beside them, never as durations.
+fn command_time_line(c: &polylogue_store::measure::time::CommandTime) -> String {
+    let ms =
+        |ms: i64| polylogue_render::duration(ms as u64, polylogue_render::DurationUnit::Second);
+    let mut line = if c.timed == 0 {
+        format!("- {}: no timed run", c.key)
+    } else {
+        format!(
+            "- {}: {} timed, {} total, longest {}",
+            c.key,
+            c.timed,
+            ms(c.total_ms),
+            ms(c.longest_ms)
+        )
+    };
+    if c.no_result > 0 {
+        let _ = write!(line, "; {} without a result", c.no_result);
+    }
+    if c.untimed > 0 {
+        let _ = write!(line, "; {} untimed", c.untimed);
+    }
+    line
+}
+
 fn session_item(
     s: &ScopeSession,
     summary: Option<&SessionSummary>,
@@ -1291,7 +1375,7 @@ fn compact_directory(
     budget: u64,
 ) -> Result<PreparedBrief, StoreError> {
     const RECENT: usize = 8;
-    let dirs = scope_dirs(cwd);
+    let dirs = repository_dirs(cwd);
     let reader = brief.reader;
     let mut fit = Fitter::new(
         budget,
@@ -1356,7 +1440,7 @@ fn session_start(
         ..
     } = *brief;
     let now: Timestamp = context.clock.now.into();
-    let dirs = scope_dirs(cwd);
+    let dirs = repository_dirs(cwd);
     let here = cwd.display().to_string();
     let me = session.map(ToString::to_string);
 
@@ -1421,7 +1505,11 @@ fn session_start(
     // Resolve directory, checkout and recipient notes before exhaustive
     // reads. A slow repository lookup cannot erase the known scope.
     let mut targets: Vec<Reference> = dirs.iter().cloned().map(Reference::Cwd).collect();
-    targets.extend(repo_names(&dirs).into_iter().map(Reference::Repo));
+    targets.extend(
+        repo_names(&scope_dirs(cwd))
+            .into_iter()
+            .map(Reference::Repo),
+    );
     if let Some(s) = session {
         targets.push(Reference::Session(s.clone()));
     }
@@ -1563,6 +1651,34 @@ fn session_start(
             polylogue_render::shell_quote(&format!("cwd:{}", annotations::quoted(&here))),
         ),
     );
+    // What recorded commands took in these sessions: the same call
+    // intervals a session's time attributes, never an estimate per stage.
+    let ids: Vec<String> = recent.iter().map(|s| s.session.id.to_string()).collect();
+    if let Some(commands) = deadline.section(reader, "command durations", || {
+        polylogue_store::measure::time::command_times(reader, &ids)
+    }) {
+        let commands = commands
+            .into_iter()
+            .map(|c| BriefItem {
+                expansion: None,
+                attribution: None,
+                text: command_time_line(&c),
+                refs: Vec::new(),
+            })
+            .collect();
+        fit.section(
+            "Recorded command durations in those sessions (call to its result):",
+            commands,
+            "command durations",
+            &format!(
+                "polylogue {} --json",
+                polylogue_render::shell_quote(&format!(
+                    "cwd:{} | measure time",
+                    annotations::quoted(&here)
+                )),
+            ),
+        );
+    }
     let notices = deadline.section(reader, "notices", || {
         reader.pending_notice_candidates(&dirs, me.as_deref())
     });
