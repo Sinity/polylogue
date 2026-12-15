@@ -63,7 +63,11 @@
     $("approvals").replaceChildren(...actions.map((action) => {
       // The turn is shown whole: it is posted under the operator's account.
       const what = action.conversation ? `send into conversation ${action.conversation}` : "submit a new conversation";
-      const li = item(`${words.providerName(action.provider)}: ${what}`, action.text);
+      const blocked = action.state === "blocked";
+      // A blocked action was never submitted; it waits for the operator to
+      // send it again or cancel it.
+      const why = blocked ? ` (paused: ${action.detail || "refused by the provider"})` : "";
+      const li = item(`${words.providerName(action.provider)}: ${what}${why}`, action.text);
       // Its text keeps the line breaks it will be sent with.
       li.querySelector("p.meta").classList.add("prompt");
       // The files go first, so the card names each one before Allow.
@@ -81,7 +85,8 @@
       const buttons = document.createElement("div");
       buttons.className = "buttons";
       // The operator's answer, as `polylogue SESSION answer allow|deny` gives it.
-      for (const [label, value] of [["Allow", "allow"], ["Deny", "deny"]]) {
+      const labels = blocked ? [["Send again", "allow"], ["Cancel", "deny"]] : [["Allow", "allow"], ["Deny", "deny"]];
+      for (const [label, value] of labels) {
         const button = document.createElement("button");
         button.textContent = label;
         if (value === "allow") button.className = "primary";

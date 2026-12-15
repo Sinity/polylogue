@@ -2079,11 +2079,14 @@ pub(crate) fn answer(
         &reach.probe(&d.acts, session),
     ) {
         Ok(chosen) => chosen,
+        // Nothing is recorded: no answer was accepted. The reason is the
+        // one a send or an interrupt records for the same channel refusal.
         Err(refusal) => {
-            return Ok(error(
-                polylogue_model::Code::Refused,
-                format!("{}: {}", refusal.reason, refusal.detail),
-            ));
+            return Ok(Failure::refusal(Reason::ActNotSent {
+                delivery: request_id.to_owned(),
+                reason: refused(&refusal, reach.state),
+            })
+            .answer());
         }
     };
     // A hosted session's requests come to Polylogue's connection; an
@@ -2373,8 +2376,14 @@ fn interrupt_reply(
 ) -> Result<Answer<InterruptReply>, Failure> {
     let state = act_state(record, Waiting::Nowhere)?;
     if state.outcome == ActOutcome::NotSent {
-        let why = match (&state.reason, &state.note) {
-            (Some(reason), _) => reason.to_string(),
+        let why = match (state.reason, &state.note) {
+            (Some(reason), _) => {
+                return Ok(Failure::refusal(Reason::ActNotSent {
+                    delivery: record.id.clone(),
+                    reason,
+                })
+                .answer());
+            }
             (None, Some(note)) => note.clone(),
             (None, None) => "why it was not sent is not recorded".into(),
         };

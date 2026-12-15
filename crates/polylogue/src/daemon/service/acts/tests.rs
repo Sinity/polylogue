@@ -3201,3 +3201,335 @@ fn a_sync_failure_in_a_report_accepted_at_stop_overrides_clean_exit() {
         crate::daemon::phase::Phase::StoppedForStorage { .. }
     ));
 }
+
+/// A message to a hosted session behind its running prompt waits in that
+/// daemon's connection. The daemon restarts; the host and its agent
+/// survive and are reattached to the exact session. The running prompt's
+/// record stays as it was, the waiting one is never given to the agent by
+/// either daemon, and a repeat of its request replays the record.
+#[test]
+fn a_hosted_message_waiting_at_restart_is_never_sent_twice() {
+    let mut d = test_daemon::start_with_clock("surviving host", at("2026-03-01T10:05:00Z"));
+    let host = crate::hosting::fixture::SurvivingHost::start(&d.daemon.acts.hosts, None);
+    super::recover_host_submissions(&d.daemon);
+    assert!(d.daemon.acts.is_hosted(&host.session));
+    let send = |d: &test_daemon::TestDaemon, delivery: &str, text: &str| {
+        let pack = format!("delivery:{delivery}\n{text}");
+        author(
+            &d.daemon,
+            &invocation(d),
+            delivery.into(),
+            UserWrite::Deliver(Delivery {
+                recipient_kind: "session".into(),
+                recipient_id: Some(host.session.to_string()),
+                sender: DeliverySender::Act,
+                event: DeliveryEvent::Message,
+                cwd: None,
+                text: pack.clone(),
+                refs: vec![],
+                left_out: vec![],
+                read_position: None,
+                channel: Some(Channel::Protocol),
+                control: None,
+            }),
+        )
+        .unwrap();
+        super::protocol_send(
+            &d.daemon,
+            &invocation(d),
+            &host.session,
+            delivery,
+            &pack,
+            None,
+        )
+        .unwrap()
+    };
+    assert_eq!(send(&d, "running", "first"), Waiting::Nowhere);
+    assert_eq!(outcome(&d, "running"), "delivered");
+    assert_eq!(send(&d, "waiting", "second"), Waiting::HostQueue);
+    let replay = |d: &test_daemon::TestDaemon, delivery: &str| {
+        super::previous_send(&d.daemon, &invocation(d), delivery, &host.session)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(host.prompts(), 1);
+
+    d.restart();
+    assert!(
+        d.daemon.acts.is_hosted(&host.session),
+        "the surviving host is reattached to the same session"
+    );
+    assert_eq!(outcome(&d, "running"), "delivered");
+    let waiting = replay(&d, "waiting");
+    assert_ne!(waiting.outcome, ActOutcome::Delivered, "{waiting:?}");
+    // The running prompt ends; nothing the old daemon held is sent now.
+    let shown = d
+        .daemon
+        .acts
+        .host_request(&host.session)
+        .unwrap()
+        .expect("the reattached host shows the running prompt's request");
+    d.daemon
+        .acts
+        .host_answer(&host.session, &shown, true, None)
+        .unwrap();
+    // The next message reaches the same agent, at once or behind the
+    // ending prompt; the agent counts two prompts, so the waiting one
+    // never reached it.
+    send(&d, "after", "third");
+    // The agent reads a prompt after the host reports it written, and
+    // then holds it on a permission request: nothing arrives behind it.
+    until(&d, || {
+        outcome(&d, "after") == "delivered" && host.prompts() >= 2
+    });
+    assert_eq!(
+        host.prompts(),
+        2,
+        "the waiting message never reached the agent"
+    );
+    assert_eq!(replay(&d, "waiting").outcome, waiting.outcome);
+}
+
+/// A hosted session on a disposable host, through the ordinary verbs: a
+/// message reaches the exact session, the daemon restarts while the agent
+/// waits on a permission request, and the reattached host takes the answer
+/// for that exact request. An answer known not to have been sent leaves
+/// the request open for the next one.
+#[test]
+fn a_surviving_host_is_reached_and_answered_exactly_across_restart() {
+    let mut d = test_daemon::start("surviving host verbs");
+    let host = crate::hosting::fixture::SurvivingHost::start(
+        &d.daemon.acts.hosts,
+        Some(&d.daemon.acts.spool),
+    );
+    super::recover_host_submissions(&d.daemon);
+    let target = host.session.to_string();
+    let settled = |d: &test_daemon::TestDaemon| {
+        super::session_state(&d.daemon, &host.session, now(&d.daemon))
+            .unwrap()
+            .is_some_and(|reach| reach.settled && reach.state.active())
+    };
+    // The host publishes its status once its agent works: the first turn,
+    // as a start gives it, then a message through the send verb, which
+    // waits behind it on the same exact session.
+    let pack = "delivery:first\nfirst";
+    author(
+        &d.daemon,
+        &invocation(&d),
+        "first".into(),
+        UserWrite::Deliver(Delivery {
+            recipient_kind: "session".into(),
+            recipient_id: Some(target.clone()),
+            sender: DeliverySender::Act,
+            event: DeliveryEvent::FirstTurn,
+            cwd: None,
+            text: pack.into(),
+            refs: vec![],
+            left_out: vec![],
+            read_position: None,
+            channel: Some(Channel::Protocol),
+            control: None,
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        super::protocol_send(
+            &d.daemon,
+            &invocation(&d),
+            &host.session,
+            "first",
+            pack,
+            None
+        )
+        .unwrap(),
+        Waiting::Nowhere
+    );
+    until(&d, || settled(&d));
+    let sent = crate::test_answers::ok(
+        super::send(
+            &d.daemon,
+            &invocation(&d),
+            "send-1",
+            &target,
+            "second",
+            true,
+            None,
+            None,
+        )
+        .unwrap(),
+    );
+    let row = &sent.deliveries[0];
+    assert_eq!(row.session, host.session, "the exact receiver");
+    assert_eq!(row.channel, Some(Channel::Protocol), "{row:?}");
+    assert_eq!(host.prompts(), 1);
+
+    d.restart();
+    assert!(d.daemon.acts.is_hosted(&host.session));
+    let shown = d
+        .daemon
+        .acts
+        .host_request(&host.session)
+        .unwrap()
+        .expect("the reattached host shows the pending request");
+    // An earlier answer known never to have reached the host.
+    let reference = shown.reference(&host.session);
+    author(
+        &d.daemon,
+        &invocation(&d),
+        "answer-unsent".into(),
+        UserWrite::Deliver(Delivery {
+            recipient_kind: "session".into(),
+            recipient_id: Some(target.clone()),
+            sender: DeliverySender::Act,
+            event: DeliveryEvent::Control,
+            cwd: None,
+            text: String::new(),
+            refs: vec![reference.clone()],
+            left_out: vec![],
+            read_position: None,
+            channel: Some(Channel::Protocol),
+            control: Some(Control::Answer {
+                request: reference,
+                approve: false,
+                text: None,
+                standing: false,
+                tool: None,
+                input: Value::Null,
+            }),
+        }),
+    )
+    .unwrap();
+    record_outcome(
+        &d.daemon,
+        &invocation(&d),
+        "answer-unsent",
+        DeliveryFacts::not_sent(
+            NotSentReason::Failed {
+                message: "the connection closed first".into(),
+            },
+            Some(Channel::Protocol),
+        ),
+    )
+    .unwrap();
+    until(&d, || settled(&d));
+    let answered = crate::test_answers::json(
+        super::answer(
+            &d.daemon,
+            &invocation(&d),
+            "answer-1",
+            &host.session,
+            false,
+            None,
+            false,
+        )
+        .unwrap(),
+    );
+    assert_eq!(answered["outcome"], "delivered", "{answered}");
+    // Repeating the answer's request replays it and answers nothing again.
+    let repeated = crate::test_answers::json(
+        super::answer(
+            &d.daemon,
+            &invocation(&d),
+            "answer-1",
+            &host.session,
+            false,
+            None,
+            false,
+        )
+        .unwrap(),
+    );
+    assert_eq!(repeated["outcome"], "delivered", "{repeated}");
+    assert_eq!(host.prompts(), 1);
+}
+
+/// An answer to a session no channel reaches is refused with the typed
+/// reason a send to it records, the same on the command line and over MCP.
+#[test]
+fn an_unreachable_answer_is_refused_for_the_reason_a_send_records() {
+    let d = test_daemon::start_with_clock("ended", at("2026-03-02T10:00:00Z"));
+    let sent = crate::test_answers::json(
+        super::send(
+            &d.daemon,
+            &invocation(&d),
+            "send-ended",
+            "@[claude-code:s1]",
+            "rebase",
+            true,
+            None,
+            None,
+        )
+        .unwrap(),
+    );
+    let recorded = sent["deliveries"][0]["reason"].clone();
+    assert_eq!(
+        recorded,
+        json!({"kind": "session_not_live", "state": "ended"})
+    );
+    for via in [command_surface::Via::Cli, command_surface::Via::Mcp] {
+        let answer = crate::test_daemon::Call::new(
+            "rows",
+            json!({"selection": "session:claude-code:s1", "steps": [{"verb": "answer", "value": "deny"}]}),
+        )
+        .authorship(invocation(&d).authorship)
+        .channel(via)
+        .answer(&d.daemon);
+        let report = crate::test_answers::line(answer);
+        let error = &report["reply"]["steps"][0]["outcome"]["error"];
+        assert_eq!(error["kind"], "refused", "{via:?}: {report}");
+        assert_eq!(error["reason"]["name"], "act_not_sent", "{via:?}: {error}");
+        assert_eq!(
+            error["reason"]["fields"]["reason"], recorded,
+            "{via:?}: {error}"
+        );
+        assert_eq!(
+            error["message"], "not_sent: session_not_live: the session is ended",
+            "{via:?}"
+        );
+    }
+}
+
+/// Once a hook's receipt is queued for the writer, the deliveries listing
+/// and a repeat of the sending request both report it, never the
+/// committed state it replaces.
+#[test]
+fn a_listing_and_a_retry_agree_once_a_receipt_is_queued() {
+    let d = test_daemon::start_with_clock("mailbox", at("2026-03-01T10:05:00Z"));
+    prepared(&d, "message-a", "first");
+    crate::mailbox::raise(d.daemon.acts.mail(), &s1()).unwrap();
+    assert_eq!(claim_ids(&d), ["message-a"]);
+    let retry = |d: &test_daemon::TestDaemon| {
+        let row = super::previous_send(&d.daemon, &invocation(d), "message-a", &s1())
+            .unwrap()
+            .unwrap();
+        serde_json::to_value(row.outcome).unwrap()
+    };
+    assert_eq!(
+        (outcome(&d, "message-a"), retry(&d)),
+        (json!("unknown"), json!("unknown"))
+    );
+    crate::test_answers::ok(
+        crate::test_daemon::Call::new(
+            "internal delivery-event",
+            json!({"delivery": "message-a", "outcome": "delivered"}),
+        )
+        .id("receipt-a")
+        .channel(command_surface::Via::Hook)
+        .answer(&d.daemon),
+    );
+    // Right after the receipt is queued, before anything waits for the
+    // writer: neither reader reports the `unknown` it replaces.
+    let during = retry(&d);
+    let listing = outcome(&d, "message-a");
+    assert_eq!((listing, during), (json!("delivered"), json!("delivered")));
+    crate::test_answers::ok(
+        crate::test_daemon::Call::new(
+            "set",
+            json!({"key":"drive.client_id","value":"synthetic-client"}),
+        )
+        .answer(&d.daemon),
+    );
+    assert_eq!(
+        (outcome(&d, "message-a"), retry(&d)),
+        (json!("delivered"), json!("delivered"))
+    );
+}
