@@ -140,6 +140,7 @@ fn a_refused_step_binding_publishes_neither_questions_nor_child_receipt() {
     let sender = store.writer.sender();
     sender.user(crate::fixture::authored::operator_request("line".into(), UserWrite::ResolveLine {
         request: serde_json::json!({"operation":"rows", "arguments":{"steps":[{"verb":"save"}]}}),
+        session: None,
         resolved: None,
         retained: None,
     })).unwrap();

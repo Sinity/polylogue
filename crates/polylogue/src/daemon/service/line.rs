@@ -781,6 +781,7 @@ fn prepare<'a>(
         };
         Some(UserWrite::ResolveLine {
             request: serde_json::to_value(request).map_err(Failure::internal)?,
+            session: call.invocation.calling_session().map(str::to_owned),
             resolved: None,
             retained: None,
         })
@@ -840,13 +841,19 @@ fn prepare<'a>(
         .with_suggestion(command_surface::Suggestion::Request(retry))
         .into());
     }
-    if let Some(intended @ UserWrite::ResolveLine { request, .. }) = &intended {
+    if let Some(
+        intended @ UserWrite::ResolveLine {
+            request, session, ..
+        },
+    ) = &intended
+    {
         let accepted = answers::write(
             call.daemon,
             call.invocation,
             call.request_id.into(),
             UserWrite::ResolveLine {
                 request: request.clone(),
+                session: session.clone(),
                 resolved: selection.resolved,
                 retained: selection.retained,
             },
@@ -1075,6 +1082,7 @@ fn chosen(
         request,
         resolved: Some(targets),
         retained: Some(mut retained),
+        ..
     } = original.write
     else {
         return Err(invalid());

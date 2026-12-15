@@ -251,6 +251,10 @@ pub enum UserWrite {
     /// A line's accepted intent and fixed population, shared by every step and retry.
     ResolveLine {
         request: serde_json::Value,
+        /// The calling session the transport bound `self` to; the same
+        /// request from another session is another line.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
         resolved: Option<Vec<crate::Reference>>,
         retained: Option<Box<LineSelection>>,
     },
@@ -425,8 +429,11 @@ impl UserWrite {
     /// The caller's content, without data resolved when the write runs.
     pub fn intent(&self) -> Self {
         let mut intent = match self {
-            Self::ResolveLine { request, .. } => Self::ResolveLine {
+            Self::ResolveLine {
+                request, session, ..
+            } => Self::ResolveLine {
                 request: request.clone(),
+                session: session.clone(),
                 resolved: None,
                 retained: None,
             },
