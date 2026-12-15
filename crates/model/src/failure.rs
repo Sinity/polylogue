@@ -467,10 +467,6 @@ reasons! {
     /// older is not known.
     OtherBuild "other_build" => DaemonProtocolMismatch { client: String, daemon: String }
         "this client (revision {client}) and the daemon (revision {daemon}) are different builds whose requests and replies differ; run the installed client again (an MCP server: reconnect it, in Claude Code with /mcp), and if this is the installed client, the daemon is replaced at the operator's next activation";
-    /// The daemon predates protocol identities and refused the field that
-    /// names one.
-    DaemonOlderThanClient "daemon_older_than_client" => DaemonProtocolMismatch {}
-        "the daemon is an older build than this client; it is replaced at the operator's next activation";
     /// An MCP server that relaunched as the installed program still speaks
     /// another protocol than the daemon: the daemon is not the installed
     /// build.
