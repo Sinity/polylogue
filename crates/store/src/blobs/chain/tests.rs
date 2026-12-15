@@ -48,7 +48,13 @@ impl Fixture {
         let preparation = hashed_blobs::Preparation::new(self._dir.path().join("parts")).unwrap();
         let prepared = rows
             .iter()
-            .map(|(_, _, _, bytes)| preparation.plain(*bytes, crate::blobs::LEVEL).unwrap())
+            .map(|(_, _, _, bytes)| {
+                preparation
+                    .plain_checked(*bytes, crate::blobs::LEVEL, || {
+                        Ok::<_, hashed_blobs::Error>(())
+                    })
+                    .unwrap()
+            })
             .collect::<Vec<_>>();
         let end: i64 = self
             .conn

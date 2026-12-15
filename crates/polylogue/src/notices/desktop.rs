@@ -23,6 +23,14 @@ fn persist_update(d: &Daemon, update: &NotificationUpdate) -> Result<(), HeldNot
     let (prior, mut checkpoint) = load_or_initial(d, &reader, &context)?;
     drop(reader);
     checkpoint.notifications = Some(update.state.clone());
+    // Desktop acts are the operator's acts through the host policy. The
+    // receipts themselves are the record of what the operator did.
+    if let Some(host) = &mut checkpoint.host {
+        let now = context.clock.now.as_millisecond();
+        for receipt in &update.receipts {
+            host.apply_receipt(receipt, now);
+        }
+    }
     let events = update
         .receipts
         .iter()

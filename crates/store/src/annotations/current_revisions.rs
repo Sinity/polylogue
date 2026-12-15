@@ -79,8 +79,8 @@ fn standings(
         for state in graph.root_state(&key).map_err(revisions_error)?.revisions {
             visit(
                 entity,
-                root,
-                native(&state.revision.rev),
+                &root,
+                &native(&state.revision.rev),
                 Standing::of(state.current, state.withdrawn)?,
             )?;
         }

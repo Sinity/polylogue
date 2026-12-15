@@ -444,7 +444,7 @@ fn outlets_use_typed_arguments_and_stable_resolved_identity() {
         Error::Invalid(message) => assert_eq!(
             message,
             format!(
-                "{}: TOML parse error at line 2, column 1\n  |\n2 | route='command'\n  | ^^^^^\nunknown field `route`, expected `away_command` or `deadline_ms`\n",
+                "{}: TOML parse error at line 2, column 1\n  |\n2 | route='command'\n  | ^^^^^\nunknown field `route`, expected one of `away_command`, `open_command`, `deadline_ms`\n",
                 path.display()
             )
         ),
