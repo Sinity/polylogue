@@ -15,7 +15,7 @@ impl Sink for Client {
         self.received.extend_from_slice(&bytes[..taken]);
         Ok(taken)
     }
-    fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+    fn send(&mut self, bytes: &[u8], _: Option<Instant>) -> io::Result<()> {
         self.waited += bytes.len();
         self.received.extend_from_slice(bytes);
         Ok(())
@@ -45,7 +45,7 @@ fn a_slow_client_gets_every_byte_in_order_without_a_write_waiting() {
     assert!(sent.len() > MEMORY, "the reply outgrows the memory share");
     assert_eq!(spill.sink.waited, 0, "no write waited for the client");
     assert_eq!(spill.sink.received.len(), 10);
-    let client = spill.finish().unwrap();
+    let client = spill.finish(None).unwrap();
     assert_eq!(client.received, sent);
 }
 
@@ -64,7 +64,7 @@ fn a_client_that_keeps_up_takes_each_write_at_once() {
     spill.write(b"begin").unwrap();
     spill.write(b"record").unwrap();
     assert_eq!(spill.sink.received, b"beginrecord");
-    let client = spill.finish().unwrap();
+    let client = spill.finish(None).unwrap();
     assert_eq!(
         (client.received.as_slice(), client.waited),
         (&b"beginrecord"[..], 0)

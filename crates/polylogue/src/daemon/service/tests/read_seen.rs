@@ -710,8 +710,12 @@ fn a_stream_refusal_keeps_only_the_reports_accepted_by_the_transport() {
             self.0.events(frames)
         }
 
-        fn answer(&mut self, answer: Answer<Value>) -> io::Result<()> {
-            self.0.answer(answer)
+        fn answer(
+            &mut self,
+            answer: Answer<Value>,
+            until: Option<std::time::Instant>,
+        ) -> io::Result<()> {
+            self.0.answer(answer, until)
         }
     }
 

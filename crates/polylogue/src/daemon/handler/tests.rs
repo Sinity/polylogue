@@ -713,7 +713,11 @@ fn failed_report_delivery_retains_the_committed_write_and_skips_the_read() {
         fn events(&mut self, _: &[u8]) -> std::io::Result<()> {
             Err(std::io::Error::other("report refused"))
         }
-        fn answer(&mut self, answer: Answer<Value>) -> std::io::Result<()> {
+        fn answer(
+            &mut self,
+            answer: Answer<Value>,
+            _: Option<std::time::Instant>,
+        ) -> std::io::Result<()> {
             assert!(self.0.replace(answer).is_none());
             Ok(())
         }

@@ -8,13 +8,20 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::time::Instant;
 
 /// A transport's side of one reply.
 pub(crate) trait Output {
     /// Bytes of server-sent-event frames, in order.
     fn events(&mut self, frames: &[u8]) -> io::Result<()>;
-    /// The terminal answer. Nothing follows it.
-    fn answer(&mut self, answer: Answer<Value>) -> io::Result<()>;
+    /// Sends every event held for a slow client, waiting for the client
+    /// until `until`; a reply that holds nothing has nothing to send.
+    fn flush(&mut self, _until: Option<Instant>) -> io::Result<()> {
+        Ok(())
+    }
+    /// The terminal answer, sent with what is held before it, waiting for
+    /// the client until `until`. Nothing follows it.
+    fn answer(&mut self, answer: Answer<Value>, until: Option<Instant>) -> io::Result<()>;
 }
 
 /// The final answer as the server-sent-event frame that ends a reply.
@@ -36,7 +43,7 @@ impl Output for CollectedReply {
         self.events.extend_from_slice(frames);
         Ok(())
     }
-    fn answer(&mut self, answer: Answer<Value>) -> io::Result<()> {
+    fn answer(&mut self, answer: Answer<Value>, _: Option<Instant>) -> io::Result<()> {
         self.answer = Some(answer);
         Ok(())
     }
@@ -47,8 +54,11 @@ pub(crate) trait Sink {
     /// Sends what the client takes now of `bytes`, without waiting; 0 when
     /// it takes nothing more now.
     fn try_send(&mut self, bytes: &[u8]) -> io::Result<usize>;
-    /// Sends all of `bytes`, at the client's pace.
-    fn send(&mut self, bytes: &[u8]) -> io::Result<()>;
+    /// Sends all of `bytes` at the client's pace until `until`; past it,
+    /// only what the client takes at once, failing with
+    /// [`io::ErrorKind::TimedOut`] when that is not all of it. A hang-up or
+    /// a stopping daemon ends the wait at once.
+    fn send(&mut self, bytes: &[u8], until: Option<Instant>) -> io::Result<()>;
 }
 
 /// Bytes kept in memory before the rest goes to the spill file.
@@ -59,8 +69,9 @@ const SPILL_PART: usize = 256 << 10;
 /// Sends while a reply is produced without ever waiting for the client:
 /// what the client has not taken waits in memory, up to [`MEMORY`] bytes,
 /// and beyond that in a file under the archive's staging directory.
-/// [`Spill::finish`], called once production has ended and its reader is
-/// released, sends the rest at the client's pace.
+/// [`Spill::flush`], called by a producer about to wait without a reader,
+/// and [`Spill::finish`], called once production has ended and its reader
+/// is released, send the rest at the client's pace.
 pub(crate) struct Spill<S: Sink> {
     sink: S,
     memory: VecDeque<u8>,
@@ -92,7 +103,7 @@ impl<S: Sink> Spill<S> {
 
     /// Sends `bytes` after whatever is held, without waiting.
     pub(crate) fn write(&mut self, mut bytes: &[u8]) -> io::Result<()> {
-        self.send_held(false)?;
+        self.send_held(None)?;
         if !self.holding() {
             let sent = self.sink.try_send(bytes)?;
             bytes = &bytes[sent..];
@@ -118,15 +129,16 @@ impl<S: Sink> Spill<S> {
     }
 
     /// Sends what is held, in order: without waiting, as much as the client
-    /// takes now; or, `waiting`, all of it.
-    fn send_held(&mut self, waiting: bool) -> io::Result<()> {
+    /// takes now; or, `waiting`, all of it by its deadline.
+    fn send_held(&mut self, waiting: Option<Option<Instant>>) -> io::Result<()> {
         while !self.memory.is_empty() {
             let front = self.memory.as_slices().0;
-            let sent = if waiting {
-                self.sink.send(front)?;
-                front.len()
-            } else {
-                self.sink.try_send(front)?
+            let sent = match waiting {
+                Some(until) => {
+                    self.sink.send(front, until)?;
+                    front.len()
+                }
+                None => self.sink.try_send(front)?,
             };
             if sent == 0 {
                 return Ok(());
@@ -151,11 +163,12 @@ impl<S: Sink> Spill<S> {
                 file.read_exact(&mut self.part)?;
                 self.sent += length as u64;
             }
-            let sent = if waiting {
-                self.sink.send(&self.part)?;
-                self.part.len()
-            } else {
-                self.sink.try_send(&self.part)?
+            let sent = match waiting {
+                Some(until) => {
+                    self.sink.send(&self.part, until)?;
+                    self.part.len()
+                }
+                None => self.sink.try_send(&self.part)?,
             };
             if sent == 0 {
                 return Ok(());
@@ -164,9 +177,17 @@ impl<S: Sink> Spill<S> {
         }
     }
 
-    /// Sends everything held at the client's pace and returns the sink.
-    pub(crate) fn finish(mut self) -> io::Result<S> {
-        self.send_held(true)?;
+    /// Sends everything held at the client's pace, until `until`. A
+    /// producer calls it before it waits for more to produce, so what it
+    /// already produced never waits for its next production.
+    pub(crate) fn flush(&mut self, until: Option<Instant>) -> io::Result<()> {
+        self.send_held(Some(until))
+    }
+
+    /// Sends everything held at the client's pace, until `until`, and
+    /// returns the sink.
+    pub(crate) fn finish(mut self, until: Option<Instant>) -> io::Result<S> {
+        self.send_held(Some(until))?;
         Ok(self.sink)
     }
 }

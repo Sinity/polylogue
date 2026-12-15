@@ -57,10 +57,34 @@ impl Sink for Connection<'_> {
         }
     }
 
-    fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        self.set_waiting(true)?;
+    fn send(&mut self, bytes: &[u8], until: Option<Instant>) -> std::io::Result<()> {
         for piece in bytes.chunks(SEND_CHUNK) {
-            self.stream.write_all(piece)?;
+            let mut rest = piece;
+            while !rest.is_empty() {
+                let left = until.map(|until| until.saturating_duration_since(Instant::now()));
+                if left.is_some_and(|left| left.is_zero()) {
+                    // Past the deadline the client gets what it takes at once.
+                    let sent = self.try_send(rest)?;
+                    if sent < rest.len() {
+                        return Err(std::io::ErrorKind::TimedOut.into());
+                    }
+                    break;
+                }
+                self.set_waiting(true)?;
+                self.stream.set_write_timeout(left)?;
+                match self.stream.write(rest) {
+                    Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                    Ok(sent) => rest = &rest[sent..],
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(error) => return Err(error),
+                }
+            }
         }
         Ok(())
     }
@@ -105,16 +129,19 @@ impl Output for Reply<'_> {
         spill.write(frames)
     }
 
+    fn flush(&mut self, until: Option<Instant>) -> std::io::Result<()> {
+        self.spill.as_mut().ok_or_else(answered)?.flush(until)
+    }
+
     fn answer(
         &mut self,
         answer: command_surface::Answer<serde_json::Value>,
+        until: Option<Instant>,
     ) -> std::io::Result<()> {
         self.events(&answer_frame(&answer)?)?;
-        self.spill
-            .take()
-            .ok_or_else(answered)?
-            .finish()?
-            .set_waiting(true)?;
+        let mut connection = self.spill.take().ok_or_else(answered)?.finish(until)?;
+        connection.set_waiting(true)?;
+        connection.stream.set_write_timeout(None)?;
         self.sent = true;
         Ok(())
     }
