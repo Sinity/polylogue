@@ -241,7 +241,8 @@ impl Parameters {
                     self.value(from, used, position)?;
                     self.value(to, used, position)?;
                 }
-                ConditionKind::Text { text, .. } => {
+                // A quoted phrase is the text as written, `"$word"` too.
+                ConditionKind::Text { text, mode } if *mode != TextMode::Phrase => {
                     if let Some(argument) = self.argument(text, used, position)? {
                         *text = value_text(&argument.value)?;
                     }

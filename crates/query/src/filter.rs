@@ -269,6 +269,8 @@ pub enum TimeTest {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Comparison {
     Match(Value),
+    /// `F in RANGE`: a time within a period.
+    Within(Value),
     Compare(Op, String),
     Between(String, String),
 }
@@ -397,6 +399,11 @@ impl Binder<'_> {
                 ConditionKind::In { left, query } => {
                     self.membership(left, query, c.span, child(kind.field("query")))?
                 }
+                // `F in RANGE` is the time field within the range, `F:RANGE`.
+                ConditionKind::TimeRange {
+                    left: Expression::Field { name },
+                    value,
+                } => self.field(unit, name, Comparison::Within(value.clone()), c.span)?,
                 ConditionKind::Compare { .. } | ConditionKind::Between { .. } => {
                     match self.bind_native_scalar(c, unit)? {
                         Some(filter) => filter,
@@ -804,6 +811,19 @@ impl Binder<'_> {
             return Err(unknown_field(self.text, field, unit, span));
         };
         let def = id.declaration();
+        // A set on a field compared by value matches any one of its values.
+        if let Comparison::Match(Value::Set { values }) = &comparison
+            && matches!(
+                def.kind,
+                Kind::Number | Kind::Money | Kind::Duration | Kind::Time | Kind::Bool
+            )
+        {
+            return values
+                .iter()
+                .map(|value| self.field(unit, field, Comparison::Match(value.clone()), span))
+                .collect::<Result<_, _>>()
+                .map(Filter::Any);
+        }
         let test = match comparison {
             Comparison::Match(Value::Any) => Test::Any,
             comparison if def.kind != Kind::Special => {
@@ -858,6 +878,7 @@ impl Binder<'_> {
                 Value::Parameter { name } => SpecialCondition::Parameter(name),
                 set => SpecialCondition::Set(alternatives(&set)),
             }),
+            Comparison::Within(_) => return Err(not_a_time(def.name, span)),
             Comparison::Compare(op, value) => Test::Special(SpecialCondition::Compare(op, value)),
             Comparison::Between(from, to) => Test::Special(SpecialCondition::Between(from, to)),
         };
@@ -888,7 +909,16 @@ impl Binder<'_> {
                 .scalar(name, text)
                 .map_err(|message| bad(text, message))
         };
-        use Comparison::{Between, Compare, Match};
+        use Comparison::{Between, Compare, Match, Within};
+        // A duration alone is an instant that far back, which no stored
+        // time equals: the range it means is written `F in last D`.
+        let bare_duration = |text: &str| match query_language::time::duration(text) {
+            Some(_) => Err(bad(
+                text,
+                format!("a bare duration is not a time instant; write `{name} in last {text}`"),
+            )),
+            None => Ok(()),
+        };
         Ok(match (kind, comparison) {
             (_, Match(Value::Any)) => Test::Any,
             (_, Match(Value::Unknown)) => Test::Unknown,
@@ -945,10 +975,19 @@ impl Binder<'_> {
             (Kind::Number | Kind::Money | Kind::Duration, Between(from, to)) => {
                 Test::NumberBetween(scalar(from)?, scalar(to)?)
             }
-            (Kind::Time, Match(Value::Scalar { text, .. })) => {
+            (
+                Kind::Time,
+                Match(Value::Scalar { text, .. }) | Within(Value::Scalar { text, .. }),
+            ) => {
+                if matches!(comparison, Match(_)) {
+                    bare_duration(text)?;
+                }
                 Test::Time(TimeTest::Within(self.time(text, span)?))
             }
             (Kind::Time, Compare(op, value)) => {
+                if matches!(op, Op::Eq | Op::Ne) {
+                    bare_duration(value)?;
+                }
                 let at = self.time(value, span)?;
                 if matches!(op, Op::Contains | Op::Prefix) {
                     return Err(not_built("this time comparison operator"));
@@ -959,6 +998,7 @@ impl Binder<'_> {
                 self.time(from, span)?,
                 self.time(to, span)?,
             )),
+            (_, Within(_)) => return Err(not_a_time(name, span)),
             (kind, comparison) => {
                 return Err(QueryError::Invalid {
                     message: format!(
@@ -1032,6 +1072,14 @@ pub fn alternatives(v: &Value) -> Vec<String> {
         Value::Known => vec!["known".into()],
         Value::Parameter { name } => vec![format!("${name}")],
         Value::Any => vec![],
+    }
+}
+
+/// `F in RANGE` on a field that holds no time.
+fn not_a_time(name: &str, span: Span) -> QueryError {
+    QueryError::Invalid {
+        message: format!("{name} holds no time; `in` takes a time field and a period"),
+        position: span.start,
     }
 }
 

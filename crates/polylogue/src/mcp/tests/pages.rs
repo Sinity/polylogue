@@ -1448,6 +1448,14 @@ fn competing_saved_slot_bodies_are_readable_evidence_but_never_placements() {
         ),
         [json!({"page":"accepted"})],
     );
+    // A page name matches without regard to case, as `pages where name:` does.
+    assert_eq!(
+        pages.rows(
+            "unambiguous-links-case",
+            &format!("links where page:Accepted target:{SESSION} | fields page")
+        ),
+        [json!({"page":"accepted"})],
+    );
     assert!(
         pages
             .rows(

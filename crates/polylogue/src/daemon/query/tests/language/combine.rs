@@ -194,6 +194,15 @@ fn saved_queries_take_their_parameters_as_values() {
     }
     // `$word` the caller writes is a word.
     assert_eq!(q(&w, "messages where \"$HOME\"")["outcome"], "empty");
+    // A quoted `"$word"` in a saved query is the phrase as written, never a
+    // parameter: the query takes no value for it.
+    saved(&w, "literal", "messages where \"$HOME\"");
+    let v = q(&w, "query:literal");
+    assert_eq!(v["outcome"], "empty");
+    assert_eq!(
+        error(&w, "query:literal(HOME=chrono)").code(),
+        "invalid_query"
+    );
 }
 
 #[test]

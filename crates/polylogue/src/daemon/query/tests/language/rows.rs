@@ -446,3 +446,49 @@ fn blocks_of_one_message_page_in_position_order() {
         .collect();
     assert_eq!(positions, (0..12).collect::<Vec<_>>());
 }
+
+#[test]
+fn a_sorted_word_search_pages_every_match_in_the_sort_order() {
+    // The latest block repeats the word most, so ranks best: the best
+    // ranked texts are the last in time order.
+    const S: &str = "claude-code:sorted-search";
+    let w = written(vec![(
+        session(S),
+        (1..=5)
+            .map(|i| {
+                msg(
+                    S,
+                    &format!("claude-code:m{i}"),
+                    Role::User,
+                    &format!("{} filler text", "orchid ".repeat(i)),
+                    at(1, 12 + i as i64),
+                )
+            })
+            .collect(),
+    )]);
+    let pool = w.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    for (text, descending) in [
+        ("blocks where orchid | sort by at", false),
+        ("blocks where orchid | sort by at desc", true),
+    ] {
+        let (rows, count) = every_page(
+            &reader,
+            QueryRequest {
+                page_size: Some(2),
+                ..ask(text)
+            },
+        );
+        assert_eq!(count, 5, "{text}");
+        let mut times: Vec<&str> = rows.iter().map(|r| r["at"].as_str().unwrap()).collect();
+        assert_eq!(times.len(), 5, "{text}: {rows:?}");
+        let mut expected = times.clone();
+        expected.sort();
+        if descending {
+            expected.reverse();
+        }
+        expected.dedup();
+        times.dedup();
+        assert_eq!(times, expected, "{text}");
+    }
+}
