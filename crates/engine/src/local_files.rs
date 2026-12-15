@@ -476,7 +476,7 @@ impl<'a> Collector<'a> {
         for (transcript, records) in outcomes {
             let mut manifest = tempfile::tempfile_in(self.archive.staging_dir())?;
             for record in records {
-                serde_json::to_writer(&mut manifest, &record)?;
+                serde_json::to_writer(&mut manifest, &record).map_err(std::io::Error::from)?;
                 manifest.write_all(b"\n")?;
             }
             self.store_reference_manifest(manifest, &transcript)?;
