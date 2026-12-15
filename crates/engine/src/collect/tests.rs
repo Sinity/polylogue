@@ -1001,3 +1001,53 @@ fn an_unreadable_declared_file_is_isolated_and_a_repaired_one_becomes_collected(
     let scan = scan_with_file_counts(&e.config);
     assert_eq!(classes(&scan), [(Class::Collected, None, 3)]);
 }
+
+#[test]
+fn polylogue_own_and_earlier_state_files_are_ignored_and_an_unmatched_spool_stays_unrecognized() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    let mut config = crate::test_config();
+    config.home = home.home.clone();
+    config.tool_dirs.clear();
+    let state = config.state_dir();
+    let write = |relative: &str, body: &[u8]| {
+        let path = state.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, body).unwrap();
+    };
+    write("hooks/4104.ndjson", b"{\"event\":\"x\"}\n");
+    // What the daemon, the browser host and the Drive collector keep.
+    write("daemon.lock", b"");
+    write("browser-capture/chatgpt/c1.lock", b"");
+    write("drive/token.json", b"{}");
+    write("drive/ai-studio/.pending/p1.json", b"{}");
+    // What an earlier Polylogue left behind.
+    write("index.sqlite", b"x");
+    write("runs.json", b"[]");
+    write("mcp-call-log/a1/1.json", b"{}");
+    write("backup-attestations/k/1.key", b"k");
+    write("hooks/.writers/12", b"");
+    // A spool whose name no declared pattern knows stays visible.
+    write("hooks/4105.jsonl", b"{}\n");
+    write("new-spool/a.jsonl", b"{}\n");
+    let scan = scan_with_file_counts(&config);
+    let rows: Vec<_> = coverage(&scan)
+        .into_iter()
+        .filter(|row| row.root == state)
+        .map(|row| (row.class, row.pattern, row.files))
+        .collect();
+    let unrecognized: Vec<_> = rows
+        .iter()
+        .filter(|(class, ..)| *class == Class::Unrecognized)
+        .map(|(_, pattern, files)| (pattern.as_str(), *files))
+        .collect();
+    assert_eq!(
+        unrecognized,
+        [("hooks/**/*.jsonl", 1), ("new-spool/**/*.jsonl", 1)]
+    );
+    let ignored: u64 = rows
+        .iter()
+        .filter(|(class, ..)| *class == Class::Ignored)
+        .map(|(_, _, files)| *files)
+        .sum();
+    assert_eq!(ignored, 9);
+}

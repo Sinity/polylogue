@@ -1,10 +1,110 @@
 //! Local-image references in session files are read when observed. Recorded directories
 //! alone resolve relative paths; coverage facts survive with the captured bytes.
+//! A referenced file that exists but cannot be read is tried again a few
+//! times by later scans, only while its path still names the same file.
 use crate::*;
-use polylogue_model::Json;
+use polylogue_model::{Failure, Json};
 use polylogue_sources::origin::LocalReferences;
 use std::io::{BufRead, Seek, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::sync::Mutex;
+use std::time::Instant;
+
+/// How many times an unreadable referenced file is read again before it
+/// is given up. Each wait is four times the one before, from
+/// [`crate::retry::RETRY_AFTER`]: about an hour and a half in all.
+pub(crate) const ATTEMPTS: u32 = 4;
+
+/// Referenced files that existed and could not be read when their line
+/// was captured. Like every retry ([`crate::retry`]) they are held in
+/// memory: after a restart the manifest's `unreadable` record, with its
+/// reason, is the answer, and a later file at the path is never taken for
+/// the one the line named.
+#[derive(Clone, Default)]
+pub(crate) struct Waiting(Arc<Mutex<WaitingFiles>>);
+
+#[derive(Default)]
+struct WaitingFiles {
+    pending: Vec<Pending>,
+    /// Given up since capture last took them, for its report.
+    given_up: Vec<Failure>,
+}
+
+/// One line's reference to a file that could not be read.
+struct Pending {
+    path: PathBuf,
+    transcript: String,
+    /// The line's manifest record, as it was first written.
+    record: Json,
+    /// The file the line named: its device and inode then.
+    identity: (u64, u64),
+    attempts: u32,
+    at: Instant,
+    failure: Failure,
+}
+
+impl Waiting {
+    /// What is waiting to be read again, for `status`.
+    pub(crate) fn failures(&self) -> Vec<Failure> {
+        let waiting = self.0.lock().expect("waiting references");
+        waiting.pending.iter().map(|p| p.failure.clone()).collect()
+    }
+
+    /// The references given up since the last call.
+    pub(crate) fn take_given_up(&self) -> Vec<Failure> {
+        std::mem::take(&mut self.0.lock().expect("waiting references").given_up)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.lock().unwrap().pending.len()
+    }
+
+    /// Makes every waiting reference due now.
+    #[cfg(test)]
+    pub(crate) fn due_now(&self) {
+        let now = Instant::now();
+        for pending in &mut self.0.lock().unwrap().pending {
+            pending.at = now;
+        }
+    }
+
+    fn wait(&self, pending: Pending) {
+        self.0
+            .lock()
+            .expect("waiting references")
+            .pending
+            .push(pending);
+    }
+
+    fn take_due(&self, now: Instant) -> Vec<Pending> {
+        let mut waiting = self.0.lock().expect("waiting references");
+        let (due, later) = std::mem::take(&mut waiting.pending)
+            .into_iter()
+            .partition(|p| p.at <= now);
+        waiting.pending = later;
+        due
+    }
+}
+
+/// The device and inode of the file at `path`, following a link as the
+/// read does.
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// Why a referenced file could not be read, in words that depend only on
+/// the kind of failure, so a manifest's bytes (its identity) do not change
+/// with an operating system's message.
+fn unreadable_reason(error: &EngineError) -> String {
+    match error {
+        EngineError::Io(io) => format!("I/O error: {}", io.kind()),
+        EngineError::Store(polylogue_store::StoreError::Io(io)) => {
+            format!("I/O error: {}", io.kind())
+        }
+        other => other.to_string(),
+    }
+}
 
 /// Whether a record refers to a local file by a relative path.
 fn has_relative_reference(references: LocalReferences, value: &Json) -> bool {
@@ -66,6 +166,7 @@ fn directory_before(
 pub(crate) struct ReferenceCapture {
     references: LocalReferences,
     config: Config,
+    waiting: Waiting,
 }
 
 /// What collecting a range's local files read and stored.
@@ -77,10 +178,11 @@ pub(crate) struct ReferenceCounts {
 
 impl ReferenceCapture {
     /// The collection for an origin whose records name local files.
-    pub(crate) fn of(origin: &OriginSpec, config: &Config) -> Option<Self> {
+    pub(crate) fn of(origin: &OriginSpec, config: &Config, waiting: &Waiting) -> Option<Self> {
         Some(Self {
             references: origin.local_references?,
             config: config.clone(),
+            waiting: waiting.clone(),
         })
     }
 
@@ -205,6 +307,7 @@ impl<'a> Collector<'a> {
         transcript: &str,
         counts: &mut ReferenceCounts,
     ) -> Result<(), EngineError> {
+        self.read_waiting_again()?;
         let references = self.capture.references;
         let mut manifest = None;
         let mut directory: Option<PathBuf> = None;
@@ -237,6 +340,7 @@ impl<'a> Collector<'a> {
                     let mut record = serde_json::json!({"type":"polylogue.local_reference","transcript":transcript,"source_start":offset,"source_end":offset+line.len() as u64,"reference":raw,"cwd":directory.as_ref().map(|p|p.to_string_lossy()),"path":resolved.as_ref().map(|p|p.to_string_lossy())});
                     if let Some(path) = resolved {
                         self.observe_local_file(&path, &mut record, counts);
+                        self.wait_if_unreadable(&path, transcript, &record);
                     } else {
                         record["status"] = "unresolved".into();
                         record["reason"] = "relative reference has no recorded absolute cwd".into();
@@ -270,9 +374,114 @@ impl<'a> Collector<'a> {
             Ok(None) => record["status"] = "missing".into(),
             Err(error) => {
                 record["status"] = "unreadable".into();
-                record["reason"] = error.to_string().into();
+                record["reason"] = unreadable_reason(&error).into();
             }
         }
+    }
+
+    /// A reference recorded unreadable waits to be read again while its
+    /// path names a file whose identity is known.
+    fn wait_if_unreadable(&self, path: &Path, transcript: &str, record: &Json) {
+        if record["status"] != "unreadable" {
+            return;
+        }
+        let Some(identity) = identity(path) else {
+            return;
+        };
+        self.capture.waiting.wait(Pending {
+            path: path.to_path_buf(),
+            transcript: transcript.to_owned(),
+            record: record.clone(),
+            identity,
+            attempts: 0,
+            at: Instant::now() + crate::retry::RETRY_AFTER,
+            failure: Failure::stated(
+                path.display(),
+                polylogue_model::Cause::Environment,
+                polylogue_model::Code::Io,
+                format!(
+                    "a local file {transcript} names could not be read ({}); it is read again",
+                    record["reason"].as_str().unwrap_or_default()
+                ),
+            ),
+        });
+    }
+
+    /// Reads again the waiting references whose time has come. The file
+    /// read is the one the line named only when the path still holds the
+    /// same device and inode: a file that is gone is missing, and another
+    /// file at the path is never attributed to the line. Each outcome is a
+    /// new manifest record for the line, beside the first.
+    fn read_waiting_again(&mut self) -> Result<(), EngineError> {
+        let due = self.capture.waiting.take_due(Instant::now());
+        if due.is_empty() {
+            return Ok(());
+        }
+        let mut outcomes: BTreeMap<String, Vec<Json>> = BTreeMap::new();
+        for mut pending in due {
+            let mut record = pending.record.clone();
+            record["attempt"] = (pending.attempts + 1).into();
+            match identity(&pending.path) {
+                None if !pending.path.exists() => {
+                    record["status"] = "missing".into();
+                    record["reason"] = "the unreadable file is gone".into();
+                }
+                Some(now) if now != pending.identity => {
+                    record["status"] = "replaced".into();
+                    record["reason"] = "the path now holds another file".into();
+                }
+                _ => {
+                    let mut counts = ReferenceCounts::default();
+                    match self.capture_local_file(&pending.path, &mut counts) {
+                        Ok(Some(hash)) if identity(&pending.path) == Some(pending.identity) => {
+                            record["status"] = "collected".into();
+                            record["input"] = hash.into();
+                        }
+                        Ok(_) => {
+                            record["status"] = "replaced".into();
+                            record["reason"] = "the path now holds another file".into();
+                        }
+                        Err(error) => {
+                            pending.attempts += 1;
+                            if pending.attempts < ATTEMPTS {
+                                pending.at = Instant::now()
+                                    + crate::retry::RETRY_AFTER * 4u32.pow(pending.attempts);
+                                self.capture.waiting.wait(pending);
+                            } else {
+                                let given_up = Failure::stated(
+                                    pending.path.display(),
+                                    polylogue_model::Cause::Environment,
+                                    polylogue_model::Code::Io,
+                                    format!(
+                                        "a local file {} names could not be read after {ATTEMPTS} attempts: {}",
+                                        pending.transcript,
+                                        unreadable_reason(&error)
+                                    ),
+                                );
+                                self.capture
+                                    .waiting
+                                    .0
+                                    .lock()
+                                    .expect("waiting references")
+                                    .given_up
+                                    .push(given_up);
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            outcomes.entry(pending.transcript).or_default().push(record);
+        }
+        for (transcript, records) in outcomes {
+            let mut manifest = tempfile::tempfile_in(self.archive.staging_dir())?;
+            for record in records {
+                serde_json::to_writer(&mut manifest, &record)?;
+                manifest.write_all(b"\n")?;
+            }
+            self.store_reference_manifest(manifest, &transcript)?;
+        }
+        Ok(())
     }
 
     fn store_reference_manifest(
