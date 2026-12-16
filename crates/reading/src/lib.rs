@@ -1178,6 +1178,10 @@ pub fn views(page: &ReadPage, options: &ReadOptions) -> impl Iterator<Item = Rea
         if view == header.view || view == View::Transcript {
             return true;
         }
+        // A comparison needs at least two distinct rows.
+        if view == View::Compare {
+            return false;
+        }
         if view == View::Trace {
             return message && trace_accepts_alternate(options);
         }
