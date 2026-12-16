@@ -39,9 +39,6 @@
         inherit pkgs toolchain;
         packages = [
           pkgs.nix
-          pkgs.perf
-          pkgs.samply
-          pkgs.sqlite-analyzer
           pkgs.gcc
           pkgs.cargo-hakari
           pkgs.nodejs_22
