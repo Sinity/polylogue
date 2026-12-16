@@ -392,3 +392,50 @@ fn the_statements_of_a_traced_message_are_found_by_its_id_and_row() {
         "{plan:#?}"
     );
 }
+
+#[test]
+fn trace_file_line_names_read_commit() {
+    let mut archive = WriterArchive::new();
+    let head = "0123456789abcdef0123456789abcdef01234567";
+    let read = format!("git show {head}:src/lib.rs");
+    for (n, command, success) in [
+        (1, read.clone(), true),
+        (2, "git show HEAD:src/lib.rs".into(), true),
+        (3, format!("{read} | head -1"), true),
+        (4, format!("git show {}:src/lib.rs", "f".repeat(40)), false),
+    ] {
+        archive.write(
+            "trace",
+            bash("trace", n, n as i64, &command, success, "first\nsecond\n"),
+        );
+    }
+    let pool = crate::ReadPool::open(&archive.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let trace = reader
+        .file_line_trace("src/lib.rs", None, 2)
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(trace.chain.first(),Some(TraceStep::FileRead {path,commit,line:2}) if path=="src/lib.rs" && commit==head)
+    );
+    assert_eq!(
+        trace.item,
+        Reference::File {
+            path: "src/lib.rs".into(),
+            commit: head.into()
+        }
+    );
+    assert!(trace.chain.iter().any(|step|matches!(step, TraceStep::Record {reference:Reference::Block {message,..}} if message.to_string()=="claude-code:trace-c1")));
+    assert!(
+        reader
+            .file_line_trace("src/lib.rs", None, 3)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        reader
+            .file_line_trace("src/lib.rs", Some(&"f".repeat(40)), 1)
+            .unwrap()
+            .is_none()
+    );
+}

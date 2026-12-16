@@ -709,6 +709,7 @@ pub(crate) fn trace_lines(card: &polylogue_model::read::TraceCard) -> Vec<String
     let mut lines = vec![format!("Trace: {}", card.item)];
     for step in &card.chain {
         lines.push(match step {
+            TraceStep::FileRead {path,commit,line} => format!("Read {path} line {line} at commit {commit}"),
             TraceStep::Record{reference}=>format!("Record: {reference}"),
             TraceStep::InputRecord {
                 input, chain, start, end, route, shown,

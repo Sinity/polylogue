@@ -261,7 +261,7 @@ $ polylogue 'span:message:codex:019d0f2a:m42#c=120-380' read --view trace
 
 Record traces show the stored input chain and record byte range, every overlapping byte extent with its BLAKE3 address and offsets, and the current reader checkpoint (version, status and parsed position). The shown source carries the message and supplies its present field groups unless the trace credits them to another statement. A contributing statement lists the borrowed groups by name, such as `model` or `usage`. Additional statements carry no recorded field credit, and an absent field has no supplier. For multiple statements or a renamed record, the trace gives the message and session as stated in the input. This distinguishes conversations even within one export chain. A sparse message can recover blocks from several statements. Its trace lists the record routes and field credits and identifies the gap in per-block attribution.
 
-Unknown record ends and unavailable checkpoint evidence are stated explicitly. These are source-byte coordinates. Span coordinates continue to address the parsed text. Quote origins, paste origins and file-line lineage are not built yet and are named in the trace card. A file-line trace returns `not_built`.
+Unknown record ends and unavailable checkpoint evidence are stated explicitly. These are source-byte coordinates. Span coordinates continue to address the parsed text. A file-line trace names the commit only when a recorded read identifies the revision and covers that line. A prompt's HEAD does not prove the revision of a later read. If more than one revision matches, select one with `file:PATH@COMMIT#Ln`. A missing read is not evidence that a line never existed. Quote and paste origins and earlier edits remain separate gaps in the trace.
 
 A span trace checks both bounds in the available prefix and points to the original block at the start. A start inside the separator belongs to the preceding block. A span that crosses an unavailable block is refused. A span addressed directly to an available block uses that block's own text.
 
@@ -269,4 +269,4 @@ Matching input bytes identify other stored chains where the recorded prefix
 agreement reaches the cited range. The match describes the bytes at those
 offsets. A reader checkpoint requires separate evidence from an actual reading.
 
-It reads the record-to-bytes chain ([archive.md](archive.md#trace-data)). The quote and paste origin index and file-line lineage it is designed to read do not exist yet. A trace of anything other than a message, span, block, tool call or file line is refused as an invalid query.
+It reads the record-to-bytes chain ([archive.md](archive.md#trace-data)). The quote and paste origin index and the history of edits to a line are not yet available. A trace of anything other than a message, span, block, tool call or file line is refused as an invalid query.
