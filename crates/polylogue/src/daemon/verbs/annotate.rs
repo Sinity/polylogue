@@ -74,7 +74,8 @@ enum OnPage<'a> {
 fn on_page<'a>(step: &'a NoteStep, selection: &'a Selection) -> Result<OnPage<'a>, Failure> {
     let page = super::page::selected(selection)?;
     let kind = step.kind.as_deref();
-    if (step.check.is_some() || step.expect.is_some()) && !matches!(kind, Some("claim" | "finding"))
+    if (step.check.is_some() || step.expect.is_some())
+        && !matches!(kind, Some("claim" | "finding" | "forecast"))
     {
         return Err(Failure::bad_value(
             "--check and --expect belong to claims and findings",
@@ -158,20 +159,56 @@ fn note(step: &NoteStep) -> Result<NewAnnotation, Failure> {
     Ok(NewAnnotation {
         kind,
         key: key.clone(),
-        value: Some(match (check, expect) {
-            (None, None) => Value::String(text.clone()),
-            (Some(query), Some(expect)) => {
-                let check = polylogue_model::annotation::values::Check {
-                    query: query.clone(),
-                    expect: expect.clone(),
-                };
-                check.validate().map_err(Failure::bad_value)?;
-                serde_json::json!({"text":text,"check":check})
-            }
-            _ => {
+        value: Some(if kind == AnnotationKind::Forecast {
+            let mut value: Value = serde_json::from_str(text).map_err(|e| {
+                Failure::bad_value(format!(
+                    "forecast expects probability, horizon and resolution as JSON: {e}"
+                ))
+            })?;
+            if expect.is_some() {
                 return Err(Failure::bad_value(
-                    "give --check QUERY and --expect together",
+                    "forecast uses --check query:HASH without --expect",
                 ));
+            }
+            if let Some(query) = check {
+                if Reference::parse(query)
+                    .ok()
+                    .and_then(|r| r.query_id())
+                    .is_none()
+                {
+                    return Err(Failure::bad_value(
+                        "forecast --check needs an exact query:HASH",
+                    ));
+                }
+                let fields = value
+                    .as_object_mut()
+                    .ok_or_else(|| Failure::bad_value("forecast needs a JSON object"))?;
+                if fields
+                    .insert("resolves_by".into(), Value::String(query.clone()))
+                    .is_some()
+                {
+                    return Err(Failure::bad_value(
+                        "give only one of resolves_by and --check",
+                    ));
+                }
+            }
+            value
+        } else {
+            match (check, expect) {
+                (None, None) => Value::String(text.clone()),
+                (Some(query), Some(expect)) => {
+                    let check = polylogue_model::annotation::values::Check {
+                        query: query.clone(),
+                        expect: expect.clone(),
+                    };
+                    check.validate().map_err(Failure::bad_value)?;
+                    serde_json::json!({"text":text,"check":check})
+                }
+                _ => {
+                    return Err(Failure::bad_value(
+                        "give --check QUERY and --expect together",
+                    ));
+                }
             }
         }),
         valid_until,

@@ -426,3 +426,55 @@ fn save_after_first_run_is_not_pre_registration() {
         .unwrap();
     assert_eq!(history.saved_rows[0].registration.as_ref(), Some(&summary));
 }
+
+#[test]
+fn forecast_check_names_hash_and_reports_pre_registration() {
+    let hash = rows(&two_sessions(), "discover", "sessions")["resolved"]["query"].clone();
+    assert!(hash.is_string());
+    let d = two_sessions();
+    let write = |id: &str, step: Value, at: i64| {
+        let answer = Call::new(
+            "rows",
+            json!({"selection":"session:claude-code:s1","steps":[step]}),
+        )
+        .id(id)
+        .at(polylogue_model::Timestamp::from_unix_ms(at).unwrap())
+        .answer(&d.daemon);
+        let StepAnswer::WroteEach(written) = crate::test_answers::step(answer) else {
+            panic!("expected note")
+        };
+        written.id.unwrap()
+    };
+    let claim = write(
+        "question",
+        json!({"verb":"note","as":"claim","text":"There are sessions","check":hash,"expect":"rows"}),
+        1,
+    );
+    let run = rows(&d, "first-run", "sessions");
+    let evidence = &run["resolved"]["registration"];
+    assert_eq!(
+        evidence["registered_by"],
+        format!("annotation:{claim}@{claim}")
+    );
+    assert_eq!(evidence["pre_registered"], true);
+    let forecast = write(
+        "prediction",
+        json!({"verb":"note","as":"forecast","key":"review","text":r#"{"probability":0.8,"horizon":"2027-01-01T00:00:00Z"}"#,"check":hash}),
+        2,
+    );
+    for id in [&forecast, &claim] {
+        let answer = line(
+            &d,
+            &format!("read-{id}"),
+            json!({"selection":format!("annotation:{id}"),"steps":[{"verb":"read"}]}),
+        );
+        let StepAnswer::Read(page) = crate::test_answers::step(answer) else {
+            panic!("expected read")
+        };
+        let polylogue_model::read::ItemKind::Other { data, .. } = &page.document.items[0].kind
+        else {
+            panic!("expected annotation")
+        };
+        assert_eq!(&data["registrations"][id], evidence);
+    }
+}

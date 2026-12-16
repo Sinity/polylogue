@@ -818,7 +818,7 @@ fn composition_edges_are_read_from_the_stored_source() {
 }
 
 #[test]
-fn registration_is_strictly_before_the_first_exact_run_even_when_it_arrives_last() {
+fn question_saved_before_first_run_is_pre_registered() {
     let archive = WriterArchive::new();
     let pool = archive.reads().unwrap();
     let plan =

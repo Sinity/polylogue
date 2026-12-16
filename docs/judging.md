@@ -60,7 +60,7 @@ Planned; `measure agreement` is not built yet. How far a rubric run agrees with 
 
 ## Forecasts
 
-A `forecast` names an event, a probability, a horizon and what resolves it; the resolution is an annotation that `replies_to` it with the outcome. Calibration uses only forecasts written before their event resolved (by the resolving record's time) and is reported with its count.
+A `forecast` names an event, a probability, a horizon and what resolves it; the resolution is an annotation that `replies_to` it with the outcome. A forecast can use `note --as forecast --key EVENT --check query:HASH` with a JSON body giving `probability` and `horizon`. The reference becomes `resolves_by`. A read reports the question’s [pre-registration](saved-queries.md#pre-registration) alongside the revision. The prediction alone does not register the question. Calibration uses only forecasts written before their event resolved (by the resolving record's time) and is reported with its count.
 
 ## Rubrics and rubric runs
 

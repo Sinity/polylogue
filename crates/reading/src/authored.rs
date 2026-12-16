@@ -54,19 +54,37 @@ fn direct_annotation(
 }
 
 pub(super) fn check_claims(
+    reader: &Reader<'_>,
+    at: polylogue_model::Timestamp,
     record: &Record,
     facts: &mut LayoutFacts,
     evaluate: &dyn Fn(
         &polylogue_model::annotation::values::Check,
     ) -> polylogue_model::read::ClaimCheck,
-) {
+) -> Result<(), Error> {
     use polylogue_model::{annotation::AnnotationKind, read::ClaimCheck};
     let annotations = match record {
         Record::Authored(row) => row.prepared.effect.annotations.as_slice(),
         Record::Annotation(row) => std::slice::from_ref(&row.annotation),
-        _ => return,
+        _ => return Ok(()),
     };
     for note in annotations {
+        let question = note
+            .value
+            .as_ref()
+            .and_then(|v| match note.kind {
+                AnnotationKind::Forecast => v.get("resolves_by"),
+                AnnotationKind::Claim | AnnotationKind::Finding => v.pointer("/check/query"),
+                _ => None,
+            })
+            .and_then(|v| v.as_str())
+            .and_then(|s| Reference::parse(s).ok())
+            .and_then(|r| r.query_id());
+        if let Some(id) = question {
+            facts
+                .registrations
+                .insert(note.id.clone(), reader.registration(id, at)?);
+        }
         if !matches!(note.kind, AnnotationKind::Claim | AnnotationKind::Finding) {
             continue;
         }
@@ -86,4 +104,5 @@ pub(super) fn check_claims(
         };
         facts.checks.insert(note.id.clone(), result);
     }
+    Ok(())
 }

@@ -130,6 +130,8 @@ pub struct LayoutFacts {
     pub authored: Option<AuthoredSelection>,
     /// Current observations keyed by the exact annotation revision.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub registrations: BTreeMap<String, crate::saved_queries::Registration>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub checks: BTreeMap<String, ClaimCheck>,
     #[serde(default)]
     pub before: Vec<PreparedIndicator>,

@@ -304,6 +304,9 @@ fn notes(type_name: &str, data: &serde_json::Value, rendering: &Rendering<'_>) -
                 @if let Some(at) = note["created_at"].as_str() { " · " @match serde_json::from_value::<polylogue_model::Timestamp>(note["created_at"].clone()) { Ok(at) => { time { (polylogue_model::local_minute(at, rendering.zone)) } }, Err(_) => { (at) } } }
             }
             (note_value(&note["value"]))
+            @if let Ok(registration) = serde_json::from_value::<polylogue_model::saved_queries::Registration>(data["registrations"][id].clone()) {
+                p class="meta" { (registration) }
+            }
             @if let Some(state) = data["checks"][id]["state"].as_str() {
                 p class="meta" { "Check · " (state) }
                 @if let Some(rows) = data["checks"][id]["rows"].as_array() {
