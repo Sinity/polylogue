@@ -169,8 +169,7 @@ pub fn discover(
     };
     let engine = &startup.engine;
     let config = match polylogue_engine::Config::new(
-        root,
-        std::collections::BTreeMap::new(),
+        polylogue_engine::Roots::new(root),
         engine.machine.clone(),
         engine.host.clone(),
         1,
@@ -207,81 +206,72 @@ pub fn discover(
     ExitCode::SUCCESS
 }
 
-/// Install harness hooks, browser or shell integration, or Drive authorization.
-pub fn install(
-    _: &Command,
-    v: &command_surface::ParsedCommand,
-    arguments: arguments::Install,
-    startup: &crate::config::Startup,
-    json: bool,
-) -> ExitCode {
-    install_with_output(
-        v,
-        &arguments,
-        startup,
-        json,
-        &mut std::io::stdout().lock(),
-        &crate::auth::Drive::default(),
-    )
-}
-
-/// Whether an install call is a shell's integration, which needs only the
-/// client's paths: a package build prints it where there is no machine
+/// Whether an install call runs on the client configuration: every target
+/// but Drive, whose authorization reads the engine's state and the machine
+/// identity. A package build runs these previews where there is no machine
 /// identity.
-pub fn installs_shell(arguments: &arguments::Install) -> bool {
-    !arguments.instructions && matches!(arguments.target.as_str(), "zsh" | "bash" | "fish")
+pub fn installs_on_client(arguments: &arguments::Install) -> bool {
+    arguments.instructions || arguments.target != "drive"
 }
 
-/// Install or preview a shell's completion and picker integration.
-pub fn install_shell(
+/// Install harness hooks, browser or shell integration, or preview them.
+pub fn install(
     _: &Command,
     _: &command_surface::ParsedCommand,
     arguments: arguments::Install,
     client: &crate::config::Client,
     json: bool,
 ) -> ExitCode {
-    installed_by(
-        client.output,
+    install_with_output(&arguments, client, json, &mut std::io::stdout().lock())
+}
+
+/// Authorize Google Drive, or take the authorization back.
+pub fn install_drive(
+    _: &Command,
+    parsed: &command_surface::ParsedCommand,
+    arguments: arguments::Install,
+    startup: &crate::config::Startup,
+    json: bool,
+) -> ExitCode {
+    authorize_drive(
+        parsed,
+        startup,
+        &arguments,
         json,
-        shell::install(client, &arguments, json, &mut std::io::stdout().lock()),
-        polylogue_model::Code::BadRequest,
+        &mut std::io::stdout().lock(),
+        &crate::auth::Drive::default(),
     )
 }
 
 fn install_with_output(
-    v: &command_surface::ParsedCommand,
     arguments: &arguments::Install,
-    startup: &crate::config::Startup,
+    client: &crate::config::Client,
     json: bool,
     output: &mut dyn std::io::Write,
-    drive: &crate::auth::Drive,
 ) -> ExitCode {
     let target = arguments.target.as_str();
     if arguments.instructions {
         return installed(
-            startup,
+            client,
             json,
-            instructions::install(startup, arguments, json, output),
+            instructions::install(client, arguments, json, output),
             polylogue_model::Code::BadRequest,
         );
     }
-    if installs_shell(arguments) {
+    if matches!(target, "zsh" | "bash" | "fish") {
         return installed(
-            startup,
+            client,
             json,
-            shell::install(&startup.client, arguments, json, output),
+            shell::install(client, arguments, json, output),
             polylogue_model::Code::BadRequest,
         );
     }
     if target == "chrome" {
-        return install_chrome(startup, arguments, json, output);
-    }
-    if target == "drive" {
-        return install_drive(v, startup, arguments, json, output, drive);
+        return install_chrome(client, arguments, json, output);
     }
     let Some(harness) = crate::hook::Harness::parse(target) else {
         return fail(
-            startup.client.output,
+            client.output,
             json,
             polylogue_model::Code::BadRequest,
             &format!(
@@ -290,14 +280,14 @@ fn install_with_output(
         );
     };
     installed(
-        startup,
+        client,
         json,
-        harness::install(startup, arguments, harness, json, output),
+        harness::install(client, arguments, harness, json, output),
         polylogue_model::Code::BadRequest,
     )
 }
 
-fn install_drive(
+fn authorize_drive(
     parsed: &command_surface::ParsedCommand,
     startup: &crate::config::Startup,
     arguments: &arguments::Install,
@@ -384,18 +374,23 @@ fn install_drive(
         }
         Ok(())
     })();
-    installed(startup, json, result, polylogue_model::Code::BadValue)
+    installed(
+        &startup.client,
+        json,
+        result,
+        polylogue_model::Code::BadValue,
+    )
 }
 
 /// The exit of an installation: success, or its failure, where input the
 /// caller can correct is `invalid` and anything else `io`.
 fn installed(
-    startup: &crate::config::Startup,
+    client: &crate::config::Client,
     json: bool,
     result: std::io::Result<()>,
     invalid: polylogue_model::Code,
 ) -> ExitCode {
-    installed_by(startup.client.output, json, result, invalid)
+    installed_by(client.output, json, result, invalid)
 }
 
 fn installed_by(
@@ -466,7 +461,7 @@ pub fn host_manifest_dirs(config: &std::path::Path) -> Vec<std::path::PathBuf> {
 }
 
 fn install_chrome(
-    startup: &crate::config::Startup,
+    client: &crate::config::Client,
     arguments: &arguments::Install,
     json: bool,
     output: &mut dyn std::io::Write,
@@ -482,18 +477,18 @@ fn install_chrome(
             .unwrap_or(crate::browser::native::CHROME_EXTENSION_ID);
         if id.len() != 32 || !id.bytes().all(|byte| (b'a'..=b'p').contains(&byte)) {
             return fail(
-                startup.client.output,
+                client.output,
                 json,
                 polylogue_model::Code::BadRequest,
                 "`--extension-id` uses the 32 letters a through p shown in chrome://extensions",
             );
         }
         let program = arguments.program.as_deref().unwrap_or("polylogue");
-        let binary = match browser_program(program) {
+        let binary = match browser_program(program, &client.programs) {
             Ok(binary) => binary,
             Err(error) => {
                 return fail(
-                    startup.client.output,
+                    client.output,
                     json,
                     polylogue_model::Code::Io,
                     &error.to_string(),
@@ -504,7 +499,7 @@ fn install_chrome(
             Ok(bytes) => Some(bytes),
             Err(error) => {
                 return fail(
-                    startup.client.output,
+                    client.output,
                     json,
                     polylogue_model::Code::Io,
                     &error.to_string(),
@@ -516,7 +511,7 @@ fn install_chrome(
         if dry_run && !remove {
             let manifest = manifest.as_deref().expect("an install has a manifest");
             if json {
-                let files: Vec<_> = host_manifest_dirs(&startup.config.paths.config)
+                let files: Vec<_> = host_manifest_dirs(&client.paths.config)
                     .into_iter()
                     .map(|directory| directory.join(format!("{}.json", crate::browser::HOST_NAME)))
                     .collect();
@@ -532,7 +527,7 @@ fn install_chrome(
         }
         let mut changed = Vec::new();
         let name = format!("{}.json", crate::browser::HOST_NAME);
-        for directory in host_manifest_dirs(&startup.config.paths.config) {
+        for directory in host_manifest_dirs(&client.paths.config) {
             let path = directory.join(&name);
             let file = crate::installation::File::read(&path).map_err(|error| {
                 if path.is_symlink() {
@@ -590,7 +585,7 @@ fn install_chrome(
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(
-            startup.client.output,
+            client.output,
             json,
             polylogue_model::Code::Io,
             &error.to_string(),
@@ -598,7 +593,10 @@ fn install_chrome(
     }
 }
 
-fn browser_program(program: &str) -> std::io::Result<std::path::PathBuf> {
+fn browser_program(
+    program: &str,
+    programs: &[std::path::PathBuf],
+) -> std::io::Result<std::path::PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
@@ -610,8 +608,8 @@ fn browser_program(program: &str) -> std::io::Result<std::path::PathBuf> {
         let path = PathBuf::from(program);
         executable(&path).then_some(path)
     } else {
-        let search_path = std::env::var_os("PATH").unwrap_or_default();
-        std::env::split_paths(&search_path)
+        programs
+            .iter()
             .map(|directory| directory.join(program))
             .find(|path| executable(path))
     };

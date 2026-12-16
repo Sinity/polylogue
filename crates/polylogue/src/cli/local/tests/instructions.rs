@@ -11,9 +11,11 @@ fn setup(overrides: bool) -> (tempfile::TempDir, Startup) {
     let mut config = crate::test_daemon::engine_config(dir.path().join("home"));
     if overrides {
         config
+            .roots
             .tool_dirs
             .insert("CLAUDE_CONFIG_DIR".into(), dir.path().join("custom claude"));
         config
+            .roots
             .tool_dirs
             .insert("CODEX_HOME".into(), PathBuf::from("custom codex"));
     }
@@ -46,12 +48,10 @@ fn install(startup: &Startup, harness: &str, extra: &[&str]) -> (ExitCode, Vec<u
     let (_, parsed) = crate::cli::parse(&words).unwrap();
     let mut output = Vec::new();
     let code = super::super::install_with_output(
-        &parsed,
         &serde_json::from_value(parsed.request.arguments.clone()).unwrap(),
-        startup,
+        &startup.client,
         true,
         &mut output,
-        &crate::auth::Drive::default(),
     );
     (code, output)
 }
@@ -361,8 +361,9 @@ fn hermes_and_non_harness_targets_refuse_instructions_without_writes() {
         crate::cli::parse(&["polylogue", "install", "hermes", "--instructions"]).unwrap();
     let arguments: super::super::arguments::Install =
         serde_json::from_value(parsed.request.arguments).unwrap();
-    let error = super::super::instructions::install(&startup, &arguments, true, &mut Vec::new())
-        .unwrap_err();
+    let error =
+        super::super::instructions::install(&startup.client, &arguments, true, &mut Vec::new())
+            .unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     assert_eq!(
         error.to_string(),

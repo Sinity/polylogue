@@ -8,8 +8,7 @@ fn missing_roots_advance_without_watching_unrelated_subtrees_or_reads() {
     let unrelated = home.path().join("unrelated/deep");
     fs::create_dir_all(&unrelated).unwrap();
     let mut config = crate::test_config();
-    config.home = home.path().to_path_buf();
-    config.tool_dirs.clear();
+    config.roots = crate::Roots::new(home.path().to_path_buf());
     let (tx, rx) = crossbeam_channel::unbounded();
     let mut roots = Roots::new(&config, tx, &Default::default()).unwrap();
     fs::write(unrelated.join("ignored"), "unrelated").unwrap();
@@ -60,8 +59,7 @@ fn repeated_paths_are_coalesced_and_watch_failures_request_a_full_scan() {
 fn removing_a_watched_root_marks_it_for_rewatch_but_a_change_below_it_does_not() {
     let home = tempfile::tempdir().unwrap();
     let mut config = crate::test_config();
-    config.home = home.path().to_path_buf();
-    config.tool_dirs.clear();
+    config.roots = crate::Roots::new(home.path().to_path_buf());
     fs::create_dir_all(config.spool_dir(polylogue_sources::browser_capture::ORIGIN)).unwrap();
     let (tx, _rx) = crossbeam_channel::unbounded();
     let mut roots = Roots::new(&config, tx, &Default::default()).unwrap();
@@ -85,8 +83,7 @@ fn removing_a_watched_root_marks_it_for_rewatch_but_a_change_below_it_does_not()
 fn a_take_returns_the_paths_and_the_overflow_seen_since_the_last() {
     let home = tempfile::tempdir().unwrap();
     let mut config = crate::test_config();
-    config.home = home.path().to_path_buf();
-    config.tool_dirs.clear();
+    config.roots = crate::Roots::new(home.path().to_path_buf());
     let (send, _) = crossbeam_channel::unbounded();
     let mut roots = Roots::new(&config, send, &Default::default()).unwrap();
     let path = home.path().join("cold.jsonl");
@@ -119,8 +116,7 @@ fn refresh_ends_while_a_source_directory_keeps_coming_and_going() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let home = tempfile::tempdir().unwrap();
     let mut config = crate::test_config();
-    config.home = home.path().to_path_buf();
-    config.tool_dirs.clear();
+    config.roots = crate::Roots::new(home.path().to_path_buf());
     let (tx, _rx) = crossbeam_channel::unbounded();
     let stop = polylogue_store::cancellation::Cancellation::default();
     let mut roots = Roots::new(&config, tx, &stop).unwrap();
@@ -176,8 +172,7 @@ fn a_file_written_in_a_new_directory_before_notify_watches_it_is_reported() {
     fault::clear();
     let home = tempfile::tempdir().unwrap();
     let mut config = crate::test_config();
-    config.home = home.path().to_path_buf();
-    config.tool_dirs.clear();
+    config.roots = crate::Roots::new(home.path().to_path_buf());
     let spool = config.spool_dir(polylogue_sources::browser_capture::ORIGIN);
     fs::create_dir_all(&spool).unwrap();
     let (tx, rx) = crossbeam_channel::unbounded();
@@ -253,8 +248,7 @@ fn browser_file_shares_capture_watch_but_is_only_a_side_file() {
     use polylogue_sources::{browser_capture, browser_file};
     let home = tempfile::tempdir().unwrap();
     let mut config = crate::test_config();
-    config.home = home.path().to_path_buf();
-    config.tool_dirs.clear();
+    config.roots = crate::Roots::new(home.path().to_path_buf());
     let spool = config.spool_dir(browser_capture::ORIGIN);
     assert_eq!(spool, config.spool_dir(browser_file::ORIGIN));
     let provider = spool.join("example");

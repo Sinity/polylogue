@@ -17,26 +17,31 @@ search index from that record.
 
 ## Install
 
-With Nix:
+Three paths, each ending at the same first run
+([getting started](docs/installing.md#getting-started)):
 
 ```sh
-nix build github:Sinity/polylogue      # the package, at ./result/bin/polylogue
-nix develop                             # a development shell
+cargo install --locked --path crates/polylogue   # Cargo, from a checkout
+nix profile install github:Sinity/polylogue      # Nix
 ```
 
-The flake also provides a Home Manager module (the package and one user
-service per named archive) and a NixOS module (the system service). Hooks, MCP
-registration and the browser extension's host are installed with
-`polylogue install HARNESS` and `polylogue install chrome`
-([operations](docs/installing.md#installing)). See
-[development](docs/development.md#deployment-modules) for their use and
-[operations](docs/installing.md#deployment) for the deployment contract.
-
-With Cargo, from a checkout:
+or the flake's Home Manager module `homeModules.polylogue` (the package and
+one user service per named archive); a NixOS module provides the system
+service. Then:
 
 ```sh
-cargo build --release -p polylogue
+polylogue demo ~/morrow                  # a sample archive and a ten-step walk
+polylogue install claude-code --dry-run  # what wiring Claude Code would write
+polylogue install claude-code
 ```
+
+Without the Home Manager module, the daemon runs as a systemd user unit
+([running the daemon without Nix](docs/installing.md#running-the-daemon-without-nix)).
+Other harnesses, Chrome and shells are installed the same way
+([installing](docs/installing.md#installing)). See
+[development](docs/development.md#deployment-modules) for the modules and
+[deployment](docs/installing.md#deployment) for the deployment contract. The
+two published GitHub releases are of the earlier Python Polylogue.
 
 The Nix package also builds the Sinex event declarations. The
 [deployment guide](docs/installing.md#deployment) describes the modes

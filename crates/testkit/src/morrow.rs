@@ -110,8 +110,7 @@ impl Morrow {
     pub fn config(&self) -> Config {
         Config {
             clock: polylogue_model::WallClock::fixed("2026-10-07T10:00:00Z".parse().unwrap()),
-            home: self.home.clone(),
-            tool_dirs: Default::default(),
+            roots: polylogue_engine::Roots::new(self.home.clone()),
             workers: 3,
             memory_budget: Default::default(),
             reader_memory_bytes: 128 << 20,

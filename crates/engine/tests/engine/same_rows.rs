@@ -10,7 +10,7 @@ use polylogue_testkit::activity::{Activity, ActivityPart, ToolResult, Transcript
 use polylogue_testkit::{Morrow, MorrowSet};
 use std::path::{Path, PathBuf};
 
-/// Reads `config.home` into a new archive under `root`, imports `exports`,
+/// Reads `config.roots.home` into a new archive under `root`, imports `exports`,
 /// and waits for summaries and search; returns the index's path.
 fn build(root: &Path, config: Config, exports: &[PathBuf]) -> PathBuf {
     let (archive, lock) = Archive::open_or_create(root).expect("open the archive");
@@ -179,8 +179,7 @@ fn generated_sessions_built_twice_hold_the_same_rows() {
     write_files(&home, &generated_sessions(30, 12));
     let config = |workers, chunk| Config {
         clock: polylogue_model::WallClock::fixed("2026-10-07T10:00:00Z".parse().unwrap()),
-        home: home.clone(),
-        tool_dirs: Default::default(),
+        roots: polylogue_engine::Roots::new(home.clone()),
         workers,
         memory_budget: Default::default(),
         reader_memory_bytes: 128 << 20,

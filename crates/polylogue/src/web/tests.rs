@@ -859,7 +859,7 @@ fn a_request_the_stop_cancels_still_gets_its_reply_over_http() {
     use std::io::{Read, Write};
     let dir = tempfile::tempdir().unwrap();
     let mut config = crate::test_daemon::engine_config(dir.path().to_owned());
-    config.tool_dirs.clear();
+    config.roots.tool_dirs.clear();
     config.workers = 1;
     let mut runtime =
         crate::test_daemon::start_runtime(&dir.path().join("archive"), config).unwrap();

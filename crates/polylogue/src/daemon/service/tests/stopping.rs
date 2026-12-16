@@ -174,6 +174,7 @@ fn missing_index_serves_committed_rows_during_replay_and_resumes_them() {
         crate::config::Config::for_test(&config, &root),
         config.clone(),
         polylogue_engine::Lifetime::UntilStopped,
+        Vec::new(),
         &Default::default(),
     )
     .unwrap();
@@ -344,6 +345,7 @@ fn a_new_archive_shows_files_newest_first_whatever_tool_wrote_them() {
         crate::config::Config::for_test(&engine, &root),
         engine,
         polylogue_engine::Lifetime::UntilStopped,
+        Vec::new(),
         &Default::default(),
     )
     .unwrap();
@@ -746,6 +748,7 @@ fn status_reports_a_source_walk_and_what_the_loop_then_did() {
         crate::config::Config::for_test(&config, &archive),
         config,
         polylogue_engine::Lifetime::UntilIdle,
+        Vec::new(),
         &Default::default(),
     )
     .unwrap();

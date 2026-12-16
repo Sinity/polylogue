@@ -39,7 +39,7 @@ fn hand_off(engine: &mut crate::Engine, spool: &Path) {
     let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     let paths = CollectorPaths {
-        home: &engine.config.home.clone(),
+        home: &engine.config.roots.home.clone(),
         state: spool,
         spool,
     };

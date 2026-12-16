@@ -65,8 +65,7 @@ pub fn import_bytes(bytes: &[u8]) {
     std::fs::create_dir_all(&home).expect("home");
     let config = Config {
         clock: polylogue_model::WallClock::fixed(jiff::Timestamp::UNIX_EPOCH),
-        home,
-        tool_dirs: Default::default(),
+        roots: polylogue_engine::Roots::new(home),
         workers: 1,
         memory_budget: Default::default(),
         reader_memory_bytes: 32 << 20,

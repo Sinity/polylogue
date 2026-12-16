@@ -117,6 +117,7 @@ fn a_new_spelling_of_a_watched_path_reuses_only_unchanged_file_facts() {
         std::os::unix::fs::symlink(w.home.join(".claude"), &alias).unwrap();
         let mut config = w.config(64 << 20);
         config
+            .roots
             .tool_dirs
             .insert("CLAUDE_CONFIG_DIR".into(), alias.clone());
         let (archive, lock) = Archive::open_or_create(&w.root).unwrap();

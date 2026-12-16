@@ -24,8 +24,7 @@ pub(crate) fn request_line(request: &impl serde::Serialize) -> String {
 
 pub(crate) fn engine_config(home: PathBuf) -> Config {
     Config::new(
-        home,
-        Default::default(),
+        polylogue_engine::Roots::new(home),
         "synthetic-machine".into(),
         "synthetic-host".into(),
         DEFAULT_WORKERS,
@@ -38,7 +37,7 @@ pub(crate) fn engine_config(home: PathBuf) -> Config {
 /// default directories, and `workers` loop and request workers.
 pub(crate) fn empty_home(home: impl Into<PathBuf>, workers: usize) -> Config {
     let mut config = engine_config(home.into());
-    config.tool_dirs.clear();
+    config.roots.tool_dirs.clear();
     config.workers = workers;
     config
 }
@@ -61,6 +60,7 @@ pub(crate) fn start_with_deployment(
         deployment,
         engine,
         polylogue_engine::Lifetime::UntilStopped,
+        Vec::new(),
         &Default::default(),
     )?;
     let until = std::time::Instant::now() + Duration::from_secs(60);

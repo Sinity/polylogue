@@ -748,6 +748,7 @@ fn isolated_signal_child() {
             std::sync::Arc::clone(&startup.config),
             startup.engine.clone(),
             polylogue_engine::Lifetime::UntilStopped,
+            startup.client.programs.clone(),
             &Progress::default(),
         )
         .unwrap();
