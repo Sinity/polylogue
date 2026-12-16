@@ -254,13 +254,16 @@ impl Pending {
             let subject = self.subject().into_owned();
             let sidecar = self.sidecar.clone();
             move |panic| {
-                let _ = parsed.send(Outcome::Lost {
-                    input,
-                    chain,
-                    sidecar,
-                    subject,
-                    panic,
-                });
+                // A closed parse queue has already abandoned this chain.
+                parsed
+                    .send(Outcome::Lost {
+                        input,
+                        chain,
+                        sidecar,
+                        subject,
+                        panic,
+                    })
+                    .ok();
             }
         };
         Task {
@@ -455,7 +458,7 @@ struct Refusal(polylogue_store::StoreError);
 fn admitted(answer: Parts, chain: &mut Pending) -> Result<(), Refusal> {
     let checkpoint = answer
         .recv()
-        .map_err(|_| Refusal(polylogue_store::StoreError::WriterGone))?
+        .map_err(|std::sync::mpsc::RecvError| Refusal(polylogue_store::StoreError::WriterGone))?
         .map_err(Refusal)?;
     chain.checkpoint = Some(checkpoint);
     Ok(())
@@ -1141,7 +1144,8 @@ impl Work<Context> for ParseTask {
         let Self { parse, parsed } = *self;
         let done = parse.finish(cut);
         Box::new(move || {
-            let _ = parsed.send(Outcome::Parsed(Box::new(done)));
+            // The next catch-up reads committed progress if the loop has shut down.
+            parsed.send(Outcome::Parsed(Box::new(done))).ok();
         })
     }
 }

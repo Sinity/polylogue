@@ -47,13 +47,17 @@ pub(super) fn answer_settle(
 ) {
     match open {
         Some(owed) if result.is_ok() => owed.push(Box::new(move |lost| {
-            let _ = reply.send(match lost {
-                Some(error) => Err(error.for_group_member()),
-                None => result,
-            });
+            // The transaction has settled even if the search thread shut down.
+            reply
+                .send(match lost {
+                    Some(error) => Err(error.for_group_member()),
+                    None => result,
+                })
+                .ok();
         })),
         _ => {
-            let _ = reply.send(result);
+            // A stopped search thread needs no acknowledgement.
+            reply.send(result).ok();
         }
     }
 }
@@ -131,10 +135,13 @@ impl SearchWaitReply {
             left.1 = Some(error);
         }
         if left.0 == 0 {
-            let _ = self.reply.send(match left.1.take() {
-                Some(error) => Err(error),
-                None => Ok(()),
-            });
+            // The final waiter may have cancelled while other files settled.
+            self.reply
+                .send(match left.1.take() {
+                    Some(error) => Err(error),
+                    None => Ok(()),
+                })
+                .ok();
         }
     }
 }
@@ -206,7 +213,8 @@ impl Search {
     pub(super) fn wake(&self) {
         for file in &self.files {
             if let Some(w) = &file.wake {
-                let _ = w.try_send(());
+                // One wake covers all outstanding rows until the thread drains its queue.
+                w.try_send(()).ok();
             }
         }
     }
@@ -236,8 +244,10 @@ impl Search {
             file.wake.take();
         }
         for file in &mut self.files {
-            if let Some(h) = file.handle.take() {
-                let _ = h.join();
+            if let Some(h) = file.handle.take()
+                && h.join().is_err()
+            {
+                crate::log!(error, "search worker panicked during execution");
             }
         }
     }
@@ -449,7 +459,7 @@ impl Worker {
         let answer = self.settling.pop_front().expect("checked above");
         answer
             .recv()
-            .map_err(|_| StoreError::WriterGone)
+            .map_err(|std::sync::mpsc::RecvError| StoreError::WriterGone)
             .and_then(|settled| settled.map(|_| ()))
     }
 
@@ -499,8 +509,7 @@ impl Worker {
         }
         let (reply, answer) = sync_channel(1);
         self.queue
-            .send(IndexWriterMessage::SearchSettle(Box::new(written), reply))
-            .map_err(|_| StoreError::WriterGone)?;
+            .send(IndexWriterMessage::SearchSettle(Box::new(written), reply))?;
         self.settling.push_back(answer);
         // A later commit that overtook this read leaves its queue row for
         // ordinary catch-up. It cannot keep the older request here.

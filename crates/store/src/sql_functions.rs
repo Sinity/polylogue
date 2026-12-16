@@ -307,7 +307,7 @@ pub(crate) fn with_similarity<T>(
             SIMILARITY.with(|s| *s.borrow_mut() = previous);
         }
     }
-    let _restore = Restore(SIMILARITY.with(|s| s.borrow_mut().replace(similarity)));
+    let _restore: Restore = Restore(SIMILARITY.with(|s| s.borrow_mut().replace(similarity)));
     f()
 }
 
@@ -407,7 +407,7 @@ impl CalendarContext {
             .lock()
             .expect("calendar scope lock")
             .push(clock.day.clone());
-        let _restore = Restore(self.clone());
+        let _restore: Restore = Restore(self.clone());
         f()
     }
 }

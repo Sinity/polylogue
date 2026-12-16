@@ -61,7 +61,10 @@ fn captured_input_survives_stop_before_parse_and_deleted_source() {
     wait_until("archive commit hold", fault::held);
     stop.cancel();
     fault::release();
-    let _ = run.join().unwrap();
+    assert!(matches!(
+        run.join().unwrap(),
+        Err(polylogue_engine::EngineError::Stopped)
+    ));
     fault::clear();
 
     // Bytes are durable in inputs.db, while parsing has not happened yet.
@@ -123,7 +126,10 @@ fn a_stored_input_no_longer_watched_is_indexed_from_its_bytes() {
     wait_until("archive commit hold", fault::held);
     stop.cancel();
     fault::release();
-    let _ = run.join().unwrap();
+    assert!(matches!(
+        run.join().unwrap(),
+        Err(polylogue_engine::EngineError::Stopped)
+    ));
     fault::clear();
 
     assert!(w.texts("unwatched").is_empty(), "stopped before any parse");
@@ -219,7 +225,9 @@ fn late_parse_cannot_move_reading_backward_after_live_append() {
         capture_read: None,
         release: Default::default(),
     };
-    let _ = writer.send(stale_batch);
+    writer
+        .send(stale_batch)
+        .expect("queue the stale continuation before checking flush");
     let report = writer.flush().unwrap();
     assert!(
         !report.errors.is_empty(),

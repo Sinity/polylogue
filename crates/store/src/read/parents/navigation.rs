@@ -146,7 +146,7 @@ impl MessageSelection<'_, '_> {
         for (session, members) in self.sessions().into_iter().rev() {
             let members = members.map(|keys| keys.into_iter().collect::<HashSet<_>>());
             let mut found = None;
-            let _ = conn.each(&statement, params![session, prompts], |candidate| {
+            let _flow = conn.each(&statement, params![session, prompts], |candidate| {
                 if members
                     .as_ref()
                     .is_some_and(|members| !members.contains(&candidate.pk))

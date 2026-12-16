@@ -175,7 +175,11 @@ impl Provider {
         }
     }
     fn stop(&mut self) {
-        let _ = ureq::get(&format!("{}/stop", self.base)).call();
+        if let Err(error) = ureq::get(&format!("{}/stop", self.base)).call()
+            && !std::thread::panicking()
+        {
+            panic!("could not stop the Drive test server: {error}");
+        }
     }
     fn finish(mut self) -> Vec<Request> {
         self.stop();
@@ -187,7 +191,10 @@ impl Drop for Provider {
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
             self.stop();
-            let _ = worker.join();
+            let joined = worker.join();
+            if !std::thread::panicking() {
+                joined.unwrap();
+            }
         }
     }
 }

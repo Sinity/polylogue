@@ -71,6 +71,13 @@ impl Snapshot {
         let now = read_at.as_millisecond();
         let contracts = polylogue_engine::parser_contracts();
         let text = |error: polylogue_store::StoreError| error.to_string();
+        // These reads publish independent observations. A failed restart
+        // can keep the older snapshot pinned, but it still covers commits_read.
+        let restart = || {
+            if let Err(error) = reader.restart() {
+                polylogue_store::log!(warning, "restarting the status reader: {error}");
+            }
+        };
         let scope = reader.scope_token();
         // Measures the counts once; the file counts reuse it.
         let (missing, summaries_due) = match reader.missing_and_summaries_due(&contracts) {
@@ -78,11 +85,11 @@ impl Snapshot {
             Err(error) => (Err(error), Vec::new()),
         };
         let files = reader.file_counts(&contracts).map_err(text);
-        let _ = reader.restart();
+        restart();
         let missing_context = crate::hook::missing_context(reader).ok();
-        let _ = reader.restart();
+        restart();
         let store = reader.status(&contracts).map_err(text);
-        let _ = reader.restart();
+        restart();
         let notices = serde_json::from_value(crate::notices::recent(reader, now))
             .map_err(|problem| problem.to_string());
         let running = reader.running_candidates(now).map_err(text);
@@ -93,7 +100,7 @@ impl Snapshot {
             &mut d.status_snapshot.quota.locked(),
         )
         .map_err(text);
-        let _ = reader.restart();
+        restart();
         let previous = match d.status_snapshot.latest() {
             LatestSnapshot::Read(previous)
                 if previous.unpriced_models.is_ok()
@@ -111,7 +118,7 @@ impl Snapshot {
                     now - crate::protocol::status::UNPRICED_WINDOW_MS,
                 )
                 .map_err(text);
-                let _ = reader.restart();
+                restart();
                 (models, std::time::Instant::now())
             }
         };
@@ -171,14 +178,17 @@ pub(crate) struct StatusSnapshot {
     read_end: std::sync::Mutex<Option<(std::time::Instant, std::time::Duration)>>,
 }
 
-/// Whether `missing` names stored files still being read
-/// ([`StatusSnapshot::catching_up`]).
+/// A parsed file can still be waiting for composition to publish its
+/// session. Until then a missing session is not evidence that it ended.
 fn shows_catch_up(missing: &[Missing]) -> bool {
     use polylogue_model::missing::MissingKind;
     missing.iter().any(|item| {
         matches!(
             item.kind,
-            MissingKind::FilesNotRead | MissingKind::FilesReadAgain | MissingKind::IndexBuilding
+            MissingKind::FilesNotRead
+                | MissingKind::FilesReadAgain
+                | MissingKind::IndexBuilding
+                | MissingKind::Composition
         )
     })
 }
@@ -1002,7 +1012,9 @@ fn pending_writes(d: &Daemon) -> crate::protocol::status::PendingWrites {
         })
         .count() as u64;
     // A test waits here for a status reply about to wait on the spool.
-    let _ = polylogue_store::fault::check("status.live_spool", "");
+    if let Err(error) = polylogue_store::fault::check("status.live_spool", "") {
+        polylogue_store::log!(error, "observing the live spool: {error}");
+    }
     let spool = d.live_spool.locked().summary();
     let (live_event_lines, spool_error) = (spool.lines, spool.error);
     crate::protocol::status::PendingWrites {

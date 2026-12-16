@@ -95,7 +95,10 @@ fn replacement(row: &Match) -> Result<(), &'static str> {
     // The exact converter replay is the witness connecting these records.
     // Prefer the original clock to the converter's computed at_ns wrapper.
     // A payload's own at_ns field is source data and needs separate review.
-    let source: Json = serde_json::from_str(&row.original).map_err(|_| "unreadable original")?;
+    // Retention counts use fixed reasons, never excerpts of a source record.
+    let Ok(source) = serde_json::from_str::<Json>(&row.original) else {
+        return Err("unreadable original");
+    };
     if source.pointer("/payload/at_ns").is_some() && original.data != converted.data {
         return Err("payload time changed");
     }

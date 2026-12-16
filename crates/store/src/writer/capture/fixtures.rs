@@ -54,16 +54,13 @@ impl WriterSender {
             return Err(StoreError::invalid("source bytes require a prepared batch"));
         }
         if batch.replays_stored_bytes() {
-            return self
-                .index
-                .send(IndexWriterMessage::Batch(ParsedGroup {
-                    batches: vec![ParsedBatch::prepare(self, batch, &[])?],
-                    atomic: false,
-                    replay: true,
-                    waits: Waits::Nobody,
-                    reply: Reply::Nobody,
-                }))
-                .map_err(|_| StoreError::WriterGone);
+            return self.index.send(IndexWriterMessage::Batch(ParsedGroup {
+                batches: vec![ParsedBatch::prepare(self, batch, &[])?],
+                atomic: false,
+                replay: true,
+                waits: Waits::Nobody,
+                reply: Reply::Nobody,
+            }));
         }
         self.stage_readings(
             vec![PreparedBatch::new(batch, Vec::new())],
@@ -78,7 +75,7 @@ impl WriterSender {
     pub fn store_group(&self, group: Vec<PreparedBatch>) -> Result<Vec<Result<Committed>>> {
         self.enqueue_group(group, Waits::Reader)?
             .recv()
-            .map_err(|_| StoreError::WriterGone)
+            .map_err(|std::sync::mpsc::RecvError| StoreError::WriterGone)
     }
 
     /// Return a receiver for the index outcome once the originals are synced.
@@ -151,7 +148,10 @@ impl WriterSender {
                 if stored.iter().any(Result::is_ok) {
                     self.followed(position, None)?;
                 }
-                let _ = reply.send(stored_answer(stored, &[], Vec::new(), atomic));
+                // There is no queued batch and the fixture caller may have left.
+                reply
+                    .send(stored_answer(stored, &[], Vec::new(), atomic))
+                    .ok();
                 return Ok(());
             }
             Reply::Stored {
@@ -172,15 +172,13 @@ impl WriterSender {
             }
             Reply::Nobody
         };
-        self.index
-            .send(IndexWriterMessage::Batch(ParsedGroup {
-                batches,
-                atomic,
-                replay,
-                waits,
-                reply,
-            }))
-            .map_err(|_| StoreError::WriterGone)
+        self.index.send(IndexWriterMessage::Batch(ParsedGroup {
+            batches,
+            atomic,
+            replay,
+            waits,
+            reply,
+        }))
     }
 
     /// Stores one import's bytes: a batch with an observation and no parsed

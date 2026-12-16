@@ -133,7 +133,7 @@ fn a_killed_handoff_loses_no_spooled_byte() {
             "{point}: the child did not stop there: {status}"
         );
         child.kill().unwrap();
-        let _ = child.wait();
+        assert!(!child.wait().expect("reap killed child").success());
 
         assert_eq!(
             std::fs::read(&pending).unwrap(),
