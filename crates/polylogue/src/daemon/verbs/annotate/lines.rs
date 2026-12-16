@@ -60,6 +60,9 @@ fn parse(input: &str, call: &Call<'_>) -> Result<Batch, Failure> {
 impl Verb for ImportLines {
     type Step = ImportLinesStep;
     const NAME: &'static str = "import-lines";
+    const EXAMPLES: &'static [&'static str] = &[
+        r#"polylogue import-lines '{"kind":"note","value":"Check the totals","links":[{"role":"about","reference":"session:codex:example"}]}'"#,
+    ];
     const ROWS: RowRule = RowRule::Any;
     const ACCESS: ToolAccess = ToolAccess::Write;
     fn run(step: ImportLinesStep, _: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
