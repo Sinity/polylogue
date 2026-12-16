@@ -393,3 +393,66 @@ fn completion_handler_answers_from_the_daemons_reader() {
     let values = response.value().cloned().unwrap();
     assert_eq!(values[0]["value"], "2000", "{values}");
 }
+
+#[test]
+fn projects_count_current_tags_and_servers_count_calls_across_tools() {
+    use polylogue_store::fixture::writer::call;
+    let mut fixture = WriterArchive::new();
+    for (session, names) in [
+        (
+            "a",
+            &["mcp__atlas__search", "mcp__atlas__read", "mcp__atlas"][..],
+        ),
+        (
+            "b",
+            &["mcp__atlas__read", "mcp__amber__list", "local__atlas__read"][..],
+        ),
+    ] {
+        let mut messages = Vec::new();
+        for (n, name) in names.iter().enumerate() {
+            messages.extend(call(
+                session,
+                n as u32,
+                100 + 10 * n as i64,
+                name,
+                None,
+                serde_json::Value::Null,
+                Ok("done"),
+            ));
+        }
+        fixture.write(session, messages);
+        fixture.note(
+            "tag",
+            Some("project:morrow"),
+            None,
+            &format!("session:claude-code:{session}"),
+        );
+    }
+    let servers = "tool_calls where mcp_server:a";
+    let found = candidates(&fixture, servers, servers.len())
+        .into_iter()
+        .map(|item| (item.value, item.help))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        found,
+        [
+            ("atlas".into(), "3 occurrences".into()),
+            ("amber".into(), "1 occurrence".into())
+        ]
+    );
+    let filter = "project:mo";
+    let projects = candidates(&fixture, filter, filter.len());
+    assert!(
+        projects
+            .iter()
+            .any(|item| item.value == "morrow" && item.help == "2 occurrences"),
+        "{projects:?}"
+    );
+    let project = "tag:project:mo";
+    let tags = candidates(&fixture, project, project.len());
+    assert!(
+        tags.iter()
+            .any(|item| item.value.contains("morrow") && item.help == "2 occurrences"),
+        "{tags:?}"
+    );
+}

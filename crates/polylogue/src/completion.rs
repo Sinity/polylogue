@@ -148,7 +148,11 @@ pub(crate) fn complete(
         if let Some(help) = descriptions.get(&value) {
             candidate.help = help.clone();
         } else if let Some(count) = counts.get(&value) {
-            candidate.help = format!("{count} occurrences");
+            candidate.help = if *count == 1 {
+                "1 occurrence".into()
+            } else {
+                format!("{count} occurrences")
+            };
         }
     }
     if requirements.value.is_some() {

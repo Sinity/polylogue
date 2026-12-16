@@ -734,7 +734,12 @@ pub(crate) fn tag(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, 
     let s = x.s();
     let mut parts = vec![];
     for v in x.values() {
-        let p = c.text_param(&v.to_lowercase());
+        let value = if x.name == "project" {
+            format!("project:{v}")
+        } else {
+            v.to_string()
+        };
+        let p = c.text_param(&value.to_lowercase());
         parts.push(format!(
             "EXISTS (SELECT 1 FROM authored.annotation tn JOIN authored.annotation_link tt ON tt.annotation = tn.id AND tt.role = 'about' \
              WHERE tn.kind = 'tag' AND tt.ref = 'session:' || {s}.id AND {} \
@@ -948,10 +953,10 @@ pub(crate) fn mcp_server(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<S
     if vs.is_empty() {
         return Err(x.need_value());
     }
+    let name = crate::query::fields::mcp_server_name(&format!("{}.tool", x.scope.a.t));
     Ok(format!(
-        "({t}.tool LIKE 'mcp\\_\\_%' ESCAPE '\\' AND instr(substr({t}.tool, 6), '__') > 0 AND pl_lower(substr({t}.tool, 6, instr(substr({t}.tool, 6), '__') - 1)) IN ({}))",
-        vs.join(", "),
-        t = x.scope.a.t
+        "coalesce(pl_lower({name}) IN ({}), 0)",
+        vs.join(", ")
     ))
 }
 
