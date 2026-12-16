@@ -172,6 +172,23 @@ impl<W: Write> Encoder<'_, W> {
                 label: format!("· {annotation_kind} · by {author}"),
                 text: text.clone(),
             },
+            SlotContent::Excerpt {
+                text,
+                state: state @ polylogue_model::annotation::TargetState::Current,
+                author,
+                session,
+                time,
+            } => BlockBody::Excerpt {
+                text: text.clone(),
+                source: source_line(
+                    author,
+                    session.as_deref(),
+                    time,
+                    &item.source.reference,
+                    *state,
+                    &self.zone,
+                ),
+            },
             other => {
                 let mut shown = Encoder {
                     out: Vec::new(),

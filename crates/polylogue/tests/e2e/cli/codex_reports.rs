@@ -15,7 +15,7 @@ fn codex_counts_usage_and_keeps_recorded_text() {
     let original = polylogue_testkit::codex::observations(THREAD);
     std::fs::write(&source, &original).unwrap();
     let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let status = wait_caught_up(&env);
     assert_eq!(status["store"]["sessions"], 1);
     let out = cli(&env, &["--json", "sessions | measure usage"]);
@@ -147,7 +147,7 @@ fn a_price_override_file_prices_the_daemons_costs() {
     )
     .unwrap();
     let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let status = wait_caught_up(&env);
     assert_eq!(status["store"]["sessions"], 1);
     let out = cli(&env, &["--json", "sessions | measure usage"]);
@@ -181,7 +181,7 @@ fn status_shows_the_price_catalog_and_a_refused_override_file() {
     )
     .unwrap();
     let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let status = wait_caught_up(&env);
     let prices = &status["prices"];
     assert_eq!(prices["hash"].as_str().unwrap().len(), 64, "{prices}");

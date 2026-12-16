@@ -697,7 +697,8 @@ fn attributed_note(
     use polylogue_model::annotation::LinkRole;
     let reference = note.fact.reference();
     let mut contrary = Vec::new();
-    let _ = reader.visit_annotation_references_linked(
+    // The callback collects all links and never requests an early stop.
+    let _flow: std::ops::ControlFlow<()> = reader.visit_annotation_references_linked(
         &reference,
         &[LinkRole::Challenges, LinkRole::Corrects],
         |annotation| {
@@ -737,25 +738,27 @@ fn attributed_note(
             .annotation(&revision)?
             .ok_or_else(|| StoreError::NotFound(revision.to_string()))?;
         let state = judgment(&correction, true);
-        let _ = write!(
+        write!(
             attribution,
             "; contrary {} author:{} via:{} judgment:{}",
             correction.fact.reference(),
             correction.fact.author,
             correction.fact.via.as_str(),
             state
-        );
-        let _ = writeln!(
+        )
+        .expect("writing to a String");
+        writeln!(
             text,
             "Contrary note, author:{} via:{}; judgment {state}: {}",
             correction.fact.author,
             correction.fact.via.as_str(),
             note_line(&correction, context.clock.day.zone())
-        );
+        )
+        .expect("writing to a String");
         refs.push(correction.fact.reference().to_string());
     }
     if !not_inlined.is_empty() {
-        let _ = write!(
+        write!(
             attribution,
             "; contrary annotations not inlined: {}; inspect: {}",
             not_inlined.len(),
@@ -764,7 +767,8 @@ fn attributed_note(
                 .map(|reference| format!("`polylogue {reference} read`"))
                 .collect::<Vec<_>>()
                 .join(", ")
-        );
+        )
+        .expect("writing to a String");
     }
     text.push_str(&note_line(note, context.clock.day.zone()));
     refs.push(reference.to_string());
@@ -1032,12 +1036,12 @@ impl Fitter {
             .collect();
         let mut tail = String::new();
         for pointer in &self.pointers {
-            let _ = writeln!(tail, "- {pointer}");
+            writeln!(tail, "- {pointer}").expect("writing to a String");
         }
         if let Some(late) = &self.late {
-            let _ = writeln!(tail, "{late}");
+            writeln!(tail, "{late}").expect("writing to a String");
         }
-        let _ = writeln!(tail, "{closing}");
+        writeln!(tail, "{closing}").expect("writing to a String");
         let tail = escape(&tail);
         let reserved = MAP_HEADING.len() + maps.iter().map(String::len).sum::<usize>() + tail.len();
         let Some(mut available) = ByteBudget::new(self.room, reserved) else {
@@ -1253,25 +1257,25 @@ fn live_items(
                 .map_or("untitled".into(), |t| t.to_owned());
             let mut line = format!("- {id}  {title}: {state}");
             if let Some(on) = s.waiting_on_at(now) {
-                let _ = write!(line, " ({on})");
+                write!(line, " ({on})").expect("writing to a String");
             }
             if let Some(cwd) = s.session.cwd.as_deref() {
-                let _ = write!(line, ", in {cwd}");
+                write!(line, ", in {cwd}").expect("writing to a String");
             }
             if let Some(task) = s.task() {
-                let _ = write!(line, ", task {task}");
+                write!(line, ", task {task}").expect("writing to a String");
             }
             if s.edited_files() > 0 {
                 let files = s.edited_files();
                 let noun = if files == 1 { "file" } else { "files" };
-                let _ = write!(line, ", uncommitted edits to {files} {noun}");
+                write!(line, ", uncommitted edits to {files} {noun}").expect("writing to a String");
             }
 
             if let Some(todo) = s.todo() {
-                let _ = write!(line, ", doing \"{}\"", todo);
+                write!(line, ", doing \"{}\"", todo).expect("writing to a String");
             }
             if let Some(at) = s.last_event_at().and_then(Timestamp::from_unix_ms) {
-                let _ = write!(line, ", last event {}", day(Some(at), zone));
+                write!(line, ", last event {}", day(Some(at), zone)).expect("writing to a String");
             }
             BriefItem {
                 expansion: None,
@@ -1302,10 +1306,10 @@ fn command_time_line(c: &polylogue_store::measure::time::CommandTime) -> String 
         )
     };
     if c.no_result > 0 {
-        let _ = write!(line, "; {} without a result", c.no_result);
+        write!(line, "; {} without a result", c.no_result).expect("writing to a String");
     }
     if c.untimed > 0 {
-        let _ = write!(line, "; {} untimed", c.untimed);
+        write!(line, "; {} untimed", c.untimed).expect("writing to a String");
     }
     line
 }
@@ -1330,7 +1334,7 @@ fn session_item(
             .map_or_else(|| "untitled".into(), |t| t.to_owned()),
     );
     if let Some(tree) = &s.worktree {
-        let _ = write!(text, "  [worktree {tree}]");
+        write!(text, "  [worktree {tree}]").expect("writing to a String");
     }
     if !s.members.is_empty() {
         let members: Vec<String> = s
@@ -1341,7 +1345,8 @@ fn session_item(
                 kind => format!("{n} {kind}{}", if *n == 1 { "" } else { "s" }),
             })
             .collect();
-        let _ = write!(text, "\n    with: {}", members.join(", "));
+        write!(text, "\n    with: {}", members.join(", "))
+            .expect("writing to String is infallible");
     }
     let mut did = Vec::new();
     let mut open = Vec::new();
@@ -1384,7 +1389,7 @@ fn session_item(
         did.push(format!("claimed {task}; no close or release observed"));
     }
     if !did.is_empty() {
-        let _ = write!(text, "\n    did: {}", did.join("; "));
+        write!(text, "\n    did: {}", did.join("; ")).expect("writing to String is infallible");
     }
     if s.open_tool_call() || summary.is_some_and(|w| w.unfinished_tool_call) {
         open.push("a tool call never finished".to_owned());
@@ -1393,7 +1398,7 @@ fn session_item(
         open.push(format!("waiting on {w}"));
     }
     if !open.is_empty() {
-        let _ = write!(text, "\n    open: {}", open.join("; "));
+        write!(text, "\n    open: {}", open.join("; ")).expect("writing to String is infallible");
     }
     if let Some(answer) = summary
         .and_then(|w| w.last_answer.as_ref())
@@ -1401,14 +1406,15 @@ fn session_item(
     {
         match structured_answer(answer) {
             Some(fields) if !fields.is_empty() => {
-                let _ = write!(text, "\n    last answer fields:");
+                write!(text, "\n    last answer fields:").expect("writing to a String");
                 for field in fields {
-                    let _ = write!(text, "\n      {field}");
+                    write!(text, "\n      {field}").expect("writing to a String");
                 }
-                let _ = write!(text, "\n      rest: `polylogue session:{id} read --last 1`");
+                write!(text, "\n      rest: `polylogue session:{id} read --last 1`")
+                    .expect("writing to a String");
             }
             _ => {
-                let _ = write!(text, "\n    last answer: \"{}\"", answer);
+                write!(text, "\n    last answer: \"{}\"", answer).expect("writing to a String");
             }
         }
     }
@@ -1521,6 +1527,62 @@ fn compact_directory(
     })
 }
 
+fn directory_methods(
+    brief: &BriefContext<'_, '_>,
+    cwd: &Path,
+) -> Result<Vec<BriefItem>, StoreError> {
+    use crate::daemon::query::{self, QueryRequest};
+    use polylogue_model::read::Applicability;
+    let reader = brief.reader;
+    let reviewed = "kind:method current:true (author:operator OR (agent:true judged:accepted))";
+    let candidates = annotations::list(reader, reviewed, brief.context)?;
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let request = QueryRequest::new("", std::sync::Arc::clone(brief.context));
+    let mut options = query::execution_options(reader, &request, 0)
+        .map_err(|failure| annotations::store_error(&failure, reviewed))?;
+    options.here = Some(
+        crate::daemon::here::scope(cwd, reader)
+            .map_err(|failure| annotations::store_error(&failure, reviewed))?,
+    );
+    let mut items = Vec::new();
+    let mut unknown = 0;
+    for note in candidates {
+        if note
+            .fact
+            .valid_until
+            .is_some_and(|until| until <= Timestamp::from(brief.context.clock.now))
+        {
+            continue;
+        }
+        let reference = note.fact.reference().to_string();
+        let method = serde_json::from_value(note.fact.value.unwrap_or_default())
+            .map_err(StoreError::stored_data)?;
+        match reader.assess_method(&method, "here", &options)?.state {
+            Applicability::Applicable => items.push(BriefItem {
+                expansion: None,
+                attribution: Some(format!(
+                    "{} via {}",
+                    note.fact.author,
+                    note.fact.via.as_str()
+                )),
+                text: format!(
+                    "{} · polylogue {reference} read",
+                    note.fact.key.unwrap_or_default()
+                ),
+                refs: vec![reference],
+            }),
+            Applicability::Unassessed => unknown += 1,
+            Applicability::NotApplicable => {}
+        }
+    }
+    if unknown > 0 {
+        items.push(BriefItem{expansion:None,attribution:Some("archive checks".into()),text:format!("{unknown} methods unassessed. Read conditions with polylogue 'annotations where {reviewed}' read"),refs:vec![]});
+    }
+    Ok(items)
+}
+
 fn session_start(
     brief: &BriefContext<'_, '_>,
     cwd: &Path,
@@ -1562,30 +1624,33 @@ fn session_start(
     });
     match (brief.coverage, gap) {
         (_, Some(reason)) => {
-            let _ = writeln!(
+            writeln!(
                 header,
                 "The archive has not caught up yet: {reason}. `polylogue status` shows the rest."
-            );
+            )
+            .expect("writing to a String");
         }
         (Some(_), None) => {
-            let _ = writeln!(
+            writeln!(
                 header,
                 "The archive had caught up with its inputs when this brief was made."
-            );
+            )
+            .expect("writing to a String");
         }
         (None, None) => {
-            let _ = writeln!(
+            writeln!(
                 header,
                 "Whether the archive is behind was not read for this brief; `polylogue status` shows it."
-            );
+            ).expect("writing to a String");
         }
     }
     if let Some(p) = &previous {
-        let _ = writeln!(
+        writeln!(
             header,
             "Changes since your last brief at {}.",
             day(Some(p.at), context.clock.day.zone())
-        );
+        )
+        .expect("writing to a String");
     }
     // The operator's own words after compaction are never cut.
     let mut prompt_refs = Vec::new();
@@ -1597,18 +1662,20 @@ fn session_start(
             .section(reader, "operator prompts", || reader.prompts(s))
             .unwrap_or_default();
         if !prompts.is_empty() {
-            let _ = writeln!(
+            writeln!(
                 protected_prompts,
                 "\nEvery prompt the operator typed in this session, verbatim, oldest first:"
-            );
+            )
+            .expect("writing to a String");
             for p in &prompts {
-                let _ = writeln!(
+                writeln!(
                     protected_prompts,
                     "\n[written_by:human author:operator session:{s} message:{} at:{}]\n┃ {}",
                     p.message_id,
                     day(p.at, context.clock.day.zone()),
                     archive_json(&serde_json::json!(&p.text))
-                );
+                )
+                .expect("writing to a String");
                 prompt_refs.push(polylogue_model::message_reference(&p.message_id));
             }
         }
@@ -1701,7 +1768,8 @@ fn session_start(
     }
     header.push_str(&protected_prompts);
     if no_sessions {
-        let _ = writeln!(header, "No session is recorded for this directory: {here}.");
+        writeln!(header, "No session is recorded for this directory: {here}.")
+            .expect("writing to a String");
     }
     let mut fit = Fitter::new(budget, header)?;
     fit.refs.extend(prompt_refs);
@@ -1717,6 +1785,16 @@ fn session_start(
         "operator notes",
         &operator_notes_command,
     );
+    if let Some(methods) =
+        deadline.section(reader, "method checks", || directory_methods(brief, cwd))
+    {
+        fit.section(
+            "Methods that apply here:",
+            methods,
+            "methods",
+            "polylogue 'annotations where kind:method applies:here' read",
+        );
+    }
     if let Some(live) = live {
         fit.section(
             "Other agents working here now:",
@@ -1819,7 +1897,7 @@ fn session_start(
                     c.latest_run,
                 );
                 if let Some(failure) = &c.failure {
-                    let _ = write!(text, ": {failure}");
+                    write!(text, ": {failure}").expect("writing to a String");
                 }
                 BriefItem {
                     expansion: None,
@@ -1934,10 +2012,10 @@ fn session_start(
         let mut text = String::new();
         for note in notes {
             let note = annotation_item(reader, &note, context)?;
-            let _ = writeln!(text, "{}", note.text);
+            writeln!(text, "{}", note.text).expect("writing to a String");
             if let Some(attribution) = &note.attribution {
                 let target = expanded.attribution.get_or_insert_with(String::new);
-                let _ = write!(target, "; {attribution}");
+                write!(target, "; {attribution}").expect("writing to a String");
             }
             expanded.refs.extend(note.refs);
         }
@@ -1948,7 +2026,7 @@ fn session_start(
                 .refs
                 .push(polylogue_model::message_reference(&prompt.message_id));
             let attribution = expanded.attribution.get_or_insert_with(String::new);
-            let _ = write!(attribution, "; latest observed request recorded written_by:{} message:{}; older prompts: `polylogue session:{} read --view dialogue`", prompt.written_by, prompt.message_id, session.session.id);
+            write!(attribution, "; latest observed request recorded written_by:{} message:{}; older prompts: `polylogue session:{} read --view dialogue`", prompt.written_by, prompt.message_id, session.session.id).expect("writing to a String");
         }
         text.push_str(&expanded.text);
         expanded.text = text;
@@ -2093,10 +2171,11 @@ fn rows_brief(
     if let Some((query, cursor)) = continuation {
         let command = brief_command(query, cwd, recipient);
         let budget = budget_arg(budget);
-        let _ = writeln!(
+        writeln!(
             closing,
             "\nMore rows: `{command} --cursor {cursor} --budget {budget}`"
-        );
+        )
+        .expect("writing to a String");
     }
     let room = fitter.room;
     let (text, refs, left_out) = fitter.finish(&closing, |item| {
@@ -2109,7 +2188,8 @@ fn rows_brief(
             Reference::Message(id) => {
                 let passage = reader.passage(&id.to_string())?.ok_or_else(missing)?;
                 if let Some(label) = &mut attribution {
-                    let _ = write!(label, "; written by {}", passage.written_by);
+                    write!(label, "; written by {}", passage.written_by)
+                        .expect("writing to a String");
                 }
                 passage.text
             }
@@ -2184,18 +2264,20 @@ pub(crate) fn brief_command(
         polylogue_render::shell_quote(selection)
     );
     if let Some(cwd) = cwd {
-        let _ = write!(
+        write!(
             command,
             " --cwd {}",
             polylogue_render::shell_quote(&cwd.to_string_lossy())
-        );
+        )
+        .expect("writing to a String");
     }
     if let Some(session) = recipient {
-        let _ = write!(
+        write!(
             command,
             " --for {}",
             polylogue_render::shell_quote(&session.to_string())
-        );
+        )
+        .expect("writing to a String");
     }
     command
 }
@@ -2213,7 +2295,8 @@ pub(crate) fn missing_session(session: &SessionId) -> String {
     if let Some(origin) = polylogue_sources::origin::by_name(session.origin().as_str())
         && origin.web.is_some()
     {
-        let _ = write!(text, "; capture it with `polylogue import {}`", origin.name);
+        write!(text, "; capture it with `polylogue import {}`", origin.name)
+            .expect("writing to a String");
     }
     text
 }
@@ -2306,34 +2389,35 @@ fn session_brief(
 
     let mut text = first_line("takeover", delivery_id);
     let mut refs = vec![format!("session:{id}")];
-    let _ = writeln!(
+    writeln!(
         text,
         "Polylogue takeover of session {id}{}",
         delivered(delivery_id)
-    );
+    )
+    .expect("writing to a String");
     if session != asked {
-        let _ = writeln!(text, "Continuation of session {asked}.");
+        writeln!(text, "Continuation of session {asked}.").expect("writing to a String");
         refs.push(format!("session:{asked}"));
     }
     if let Some(title) = title {
-        let _ = writeln!(text, "Title: {title}");
+        writeln!(text, "Title: {title}").expect("writing to a String");
     }
     if let Some(cwd) = s.cwd.last() {
-        let _ = writeln!(text, "Working directory: {cwd}");
+        writeln!(text, "Working directory: {cwd}").expect("writing to a String");
     }
     let shown_state = state
         .as_ref()
         .map_or("unknown", |live| live.view.state.as_str());
-    let _ = writeln!(text, "Session state: {shown_state}");
+    writeln!(text, "Session state: {shown_state}").expect("writing to a String");
     if let Some(url) = polylogue_sources::origin::conversation_url(session) {
-        let _ = writeln!(text, "Provider conversation: {url}");
+        writeln!(text, "Provider conversation: {url}").expect("writing to a String");
     }
     if let Some((count, _)) = &messages {
-        let _ = writeln!(text, "Messages available: {count}");
+        writeln!(text, "Messages available: {count}").expect("writing to a String");
     }
     let mut left_out = Vec::new();
     if let Some(other_annotations @ 1..) = other_annotations {
-        let _ = writeln!(
+        writeln!(
             text,
             "Annotations by other authors, not yet accepted: {other_annotations}; list them with `polylogue {}`.",
             polylogue_render::shell_quote(&format!(
@@ -2341,21 +2425,22 @@ fn session_brief(
                 serde_json::to_string(&session_reference.to_string())
                     .expect("reference serializes")
             ))
-        );
+        ).expect("writing to a String");
         left_out.push(LeftOut {
             item: format!("{other_annotations} annotations by other authors"),
             reason: "an annotation by another author needs an eligible operator judgment before injection".into(),
         });
     }
     for issue in messages.iter().flat_map(|(_, issues)| issues) {
-        let _ = writeln!(text, "Parents incomplete: {issue}");
+        writeln!(text, "Parents incomplete: {issue}").expect("writing to a String");
         left_out.push(LeftOut {
             item: "inherited session content".into(),
             reason: issue.to_string(),
         });
     }
     if open_items.any() {
-        let _ = writeln!(text, "Left open: {}.", open_items.phrases().join("; "));
+        writeln!(text, "Left open: {}.", open_items.phrases().join("; "))
+            .expect("writing to a String");
     }
     let mut fit = Fitter::new(budget, text)?;
     deadline.show_failures(&mut fit);
@@ -2518,11 +2603,12 @@ fn search_query(
     };
     let mut excluded = String::from("NOT written_by:harness");
     for session in excluded_sessions {
-        let _ = write!(
+        write!(
             excluded,
             " NOT session:{}",
             annotations::quoted(&session.to_string())
-        );
+        )
+        .expect("writing to a String");
     }
     let mut lists: Vec<(&'static str, String)> = Vec::new();
     let mut word_terms = Vec::new();
@@ -2742,20 +2828,22 @@ fn search_brief(
     }
 
     let mut out = with_notices(&first_line("recall", delivery_id));
-    let _ = writeln!(
+    writeln!(
         out,
         "Polylogue recall for {:?}{}",
         text_in.trim(),
         delivered(delivery_id)
-    );
+    )
+    .expect("writing to a String");
     if cursor.is_some() {
-        let _ = writeln!(out, "A later page of hits.");
+        writeln!(out, "A later page of hits.").expect("writing to a String");
     }
     if let Some(reason) = &similarity_failed {
-        let _ = writeln!(out, "Similarity could not run ({reason}); words only.");
+        writeln!(out, "Similarity could not run ({reason}); words only.")
+            .expect("writing to a String");
     }
     if page.is_empty() {
-        let _ = writeln!(
+        writeln!(
             out,
             "No stored message matches{}.",
             if words.is_empty() {
@@ -2765,12 +2853,14 @@ fn search_brief(
             } else {
                 format!(" all of: {}", words.join(", "))
             }
-        );
+        )
+        .expect("writing to a String");
         if !similarity && similarity_failed.is_none() {
-            let _ = writeln!(
+            writeln!(
                 out,
                 "semantic search is off, so related work under other wording may exist"
-            );
+            )
+            .expect("writing to a String");
         }
     }
 
@@ -2852,12 +2942,13 @@ fn search_brief(
     let budget_arg = budget_arg(budget);
     let mut closing = String::new();
     if search_summary.indexes.is_empty() {
-        let _ = writeln!(
+        writeln!(
             closing,
             "\nNo search ran: the text has no words to look for."
-        );
+        )
+        .expect("writing to a String");
     } else {
-        let _ = writeln!(
+        writeln!(
             closing,
             "\nHow this was found: {}, ranked together by reciprocal rank fusion{}; \
          {} hits in {} sessions{}. Before each hit an agent wrote, the last prompt a person \
@@ -2887,7 +2978,8 @@ fn search_brief(
                 Some(c) => format!("; more: `{brief_command} --cursor {c} --budget {budget_arg}`"),
                 None => String::new(),
             }
-        );
+        )
+        .expect("writing to a String");
     }
     let bytes = usize::try_from(budget.saturating_mul(4)).unwrap_or(usize::MAX);
     let mut out = escape(&out);
@@ -2971,10 +3063,11 @@ fn search_brief(
             .collect::<Vec<_>>();
         let unjudged = unjudged_other_annotations(reader, &targets, context)?;
         if unjudged != 0 {
-            let _ = writeln!(
+            writeln!(
                 closing,
                 "{unjudged} agent annotations on these sessions have no operator judgment."
-            );
+            )
+            .expect("writing to a String");
         }
     }
     // The unjudged-note count is part of the mandatory closing too.

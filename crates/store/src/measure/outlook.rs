@@ -127,7 +127,7 @@ pub fn outlook(
     now: i64,
     options: &str,
 ) -> Result<Outlook> {
-    selection.session_condition("s.pk")?;
+    selection.member_condition("s.pk")?;
     let (provider, method) = options.split_once(':').unwrap_or((options, "linear"));
     validate_method(method)?;
     let mut answer = Outlook {
@@ -396,8 +396,13 @@ fn ratio(amount: i64, numerator: i64, denominator: i64) -> Result<i64> {
     if denominator <= 0 {
         return Ok(amount);
     }
-    i64::try_from(i128::from(amount) * i128::from(numerator) / i128::from(denominator))
-        .map_err(|_| StoreError::internal("billing projection exceeds SQLite's integer range"))
+    i64::try_from(i128::from(amount) * i128::from(numerator) / i128::from(denominator)).map_err(
+        |error| {
+            StoreError::internal(format!(
+                "billing projection exceeds SQLite's integer range: {error}"
+            ))
+        },
+    )
 }
 
 #[derive(Default)]

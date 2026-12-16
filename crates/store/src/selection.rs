@@ -799,7 +799,7 @@ impl Reader<'_> {
             }
         })?;
         if !batch.is_empty() {
-            let _ = flush(&mut batch)?;
+            let _flow = flush(&mut batch)?;
         }
         Ok(())
     }
@@ -870,9 +870,10 @@ impl Reader<'_> {
         while let Some(row) = rows.next()? {
             self.conn()?;
             let id: String = row.get(0)?;
-            let session = SessionId::parse(&id).map_err(|_| {
-                StoreError::internal("a message membership has an invalid session identity")
-            })?;
+            let session = crate::ResultExt::or_internal(
+                SessionId::parse(&id),
+                "a message membership has an invalid session identity",
+            )?;
             if visit(session)?.is_break() {
                 break;
             }
@@ -1014,7 +1015,12 @@ impl Reader<'_> {
             plan.bindings().saved_results.keys().map(String::as_str),
         )?;
         self.conn()?;
-        Ok(crate::query::lower_bound(plan, bound, &options)?)
+        Ok(crate::query::compile::lower_with_methods(
+            plan,
+            bound,
+            &options,
+            crate::query::compile::Methods::Read(self),
+        )?)
     }
 }
 /// The saved results with these ids, read from their stored columns; an id

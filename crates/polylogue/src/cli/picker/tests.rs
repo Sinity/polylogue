@@ -55,6 +55,15 @@ impl Fixture {
     }
     fn rows(&self) -> Vec<Candidate> {
         match self.case.as_str() {
+            "review" => ["alpha", "skip", "beta", "gamma"]
+                .into_iter()
+                .enumerate()
+                .map(|(ordinal, name)| Candidate {
+                    ordinal,
+                    reference: format!("annotation:{name}@{name}"),
+                    ..row(name)
+                })
+                .collect(),
             "empty" => vec![],
             "single" => vec![row("Alpha")],
             "repeated" => ["Alpha", "Beta", "Alpha"]
@@ -76,16 +85,14 @@ impl Fixture {
         let kind = kind.to_owned();
         let name = name.to_owned();
         // A remote service may finish even after its caller drops the socket.
-        let (send, receive) = tokio::sync::oneshot::channel();
         let release = self.release.clone();
         self.emit(json!({"started":kind,"name":name}));
-        let task = tokio::spawn(async move {
+        tokio::spawn(async move {
             release.acquire().await.unwrap().forget();
             emit(&events, json!({"completed":kind,"name":name}));
-            let _ = send.send(());
-        });
-        let _ = receive.await;
-        task.abort();
+        })
+        .await
+        .expect("remote service completed");
     }
 }
 fn emit(events: &Mutex<UnixStream>, event: Value) {
@@ -145,7 +152,7 @@ impl Source for Fixture {
             self.delayed("preview", "Alpha").await;
         }
         if self.case == "held" && name == "Beta" {
-            let _dropped = DroppedPreview(self.events.clone(), name.to_owned());
+            let _dropped: DroppedPreview = DroppedPreview(self.events.clone(), name.to_owned());
             std::future::pending::<()>().await;
         }
         if name == "Beta" {
@@ -157,6 +164,10 @@ impl Source for Fixture {
             format!("overview: {name} at {} columns", request.width)
         };
         Ok(text)
+    }
+    fn judge(&self, reference: &str, action: &str) -> Result<String> {
+        self.emit(json!({"judge":action,"on":reference}));
+        Ok(format!("undo {reference}"))
     }
     fn read(&self, reference: &str) -> Result<()> {
         self.emit(json!({"action":"Read","references":[reference],
@@ -311,7 +322,8 @@ impl Terminal {
             std::thread::spawn(move || {
                 let mut bytes = vec![];
                 reader.read_to_end(&mut bytes).unwrap();
-                let _ = send_output.send(bytes);
+                // A cancelled picker test no longer consumes the terminal transcript.
+                send_output.send(bytes).ok();
             });
         }
         let (socket, _) = listener.accept().unwrap();
@@ -395,8 +407,12 @@ impl Terminal {
 }
 impl Drop for Terminal {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let killed = self.child.kill();
+        let reaped = self.child.wait();
+        if !std::thread::panicking() {
+            killed.expect("stop the fixture process");
+            reaped.expect("reap the fixture process");
+        }
     }
 }
 
@@ -868,6 +884,9 @@ impl Source for Scripted {
     async fn preview(&self, _: PreviewRequest) -> Result<String> {
         std::future::pending().await
     }
+    fn judge(&self, _: &str, _: &str) -> Result<String> {
+        panic!("no judgments in the paging test")
+    }
     fn read(&self, _: &str) -> Result<()> {
         Ok(())
     }
@@ -1144,4 +1163,30 @@ fn picker_backtracking_preserves_each_cursor_and_replaces_abandoned_pages() {
         );
     }
     assert!(back.pop().unwrap().is_none());
+}
+
+#[test]
+fn picker_judge_keys_write_and_skip_writes_nothing() {
+    let mut terminal = Terminal::new("review", true, true);
+    terminal.until("^a accept");
+    terminal.send(b"\x01\x0a\x18\x04\x1b");
+    let (_, output, events) = terminal.finish();
+    let judgments = events
+        .into_iter()
+        .filter(|e| e.get("judge").is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        judgments,
+        [
+            json!({"judge":"accept","on":"annotation:alpha@alpha"}),
+            json!({"judge":"reject","on":"annotation:beta@beta"}),
+            json!({"judge":"defer","on":"annotation:gamma@gamma"})
+        ]
+    );
+    for name in ["alpha", "beta", "gamma"] {
+        assert!(
+            output.contains(&format!("undo annotation:{name}@{name}")),
+            "{output}"
+        );
+    }
 }

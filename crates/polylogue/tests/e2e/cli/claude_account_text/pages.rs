@@ -41,7 +41,7 @@ fn document_pages_preserve_prefix_and_refuse_cross_content_stale_and_tampered_co
     let source = dir.path().join("documents.json");
     write_documents(&source, &[doc.clone(), other]);
     let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     eprintln!("document pages: initial import");
     let imported = cli(&env, &["--json", "import", source.to_str().unwrap()]);
     let _ = import_report(&env, &imported);

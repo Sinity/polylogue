@@ -87,8 +87,8 @@ fn asset_on_chain(
     length: i64,
 ) -> Result<Option<AssetSource>> {
     let extents = &AssetExtent::OF_CHAIN;
-    let length =
-        u64::try_from(length).map_err(|_| crate::StoreError::stored(0, "negative asset length"))?;
+    let length = u64::try_from(length)
+        .map_err(|error| crate::StoreError::stored(0, format!("negative asset length: {error}")))?;
     if length == 0 {
         return Ok(None);
     }
@@ -98,7 +98,7 @@ fn asset_on_chain(
     let mut end = 0u64;
     let mut count = 0;
     let mut blob = None;
-    let _ = conn.each(extents, params![input, chain, length], |row| {
+    let _flow = conn.each(extents, params![input, chain, length], |row| {
         let AssetExtent {
             offset,
             length: size,
@@ -121,11 +121,12 @@ fn asset_on_chain(
                 "the asset's stored extents are incomplete",
             ));
         }
-        let current = polylogue_model::BlobHash(
-            bytes
-                .try_into()
-                .map_err(|_| crate::StoreError::stored(2, "invalid asset extent hash"))?,
-        );
+        let current = polylogue_model::BlobHash(bytes.try_into().map_err(|bytes: Vec<u8>| {
+            crate::StoreError::stored(
+                2,
+                format!("invalid asset extent hash: {} bytes", bytes.len()),
+            )
+        })?);
         count += 1;
         end = end
             .checked_add(size as u64)
@@ -247,7 +248,7 @@ impl Reader<'_> {
         let conn = self.conn()?;
         let mut digest = blake3::Hasher::new();
         let mut any = false;
-        let _ = conn.each(
+        let _flow = conn.each(
             &ImportChange::OF_SESSION,
             ImportChange::of_session(&session.to_string())?,
             |row| {
@@ -383,8 +384,10 @@ impl Sidecar {
         let rules = export_assets()
             .find(|rules| (rules.sidecar_kind)(&self.kind).is_some())
             .ok_or_else(|| StoreError::internal("unknown asset sidecar role"))?;
-        let hash = polylogue_model::BlobHash::parse(input)
-            .map_err(|_| StoreError::stored_data("invalid sidecar input hash"))?;
+        let hash = crate::ResultExt::or_stored(
+            polylogue_model::BlobHash::parse(input),
+            "invalid sidecar input hash",
+        )?;
         if length == 0 {
             received::check_frame(&blobs, blobs.extent(&hashed_blobs::Hash(hash.0))?, || {
                 archive.stop().check()

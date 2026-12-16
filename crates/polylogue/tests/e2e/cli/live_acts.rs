@@ -162,7 +162,7 @@ fn a_host_started_without_capture_leaves_the_spool_untouched() {
     );
     let mut command = env.command();
     command.env("PATH", env.path_with(&bin));
-    let _daemon = super::serving(command, &["--no-sources"]);
+    let _daemon: crate::cli::Daemon = super::serving(command, &["--no-sources"]);
 
     let out = cli(
         &env,
@@ -340,7 +340,7 @@ done
     // A restarted daemon reads the same stored record and repeats the same
     // reply, cancellation included.
     kill_daemon(&mut daemon);
-    let _daemon = start_daemon_with(&env, env.command());
+    let _daemon: crate::cli::Daemon = start_daemon_with(&env, env.command());
     let mut after_restart = answer();
     after_restart.as_object_mut().unwrap().remove("note");
     assert_eq!(after_restart, row);
@@ -659,7 +659,7 @@ done
     archive
         .execute_batch("DROP TRIGGER lose_scoped_outcome")
         .unwrap();
-    let _daemon = start_daemon_with(&env, env.command());
+    let _daemon: crate::cli::Daemon = start_daemon_with(&env, env.command());
     let replay = hosted("new", exact, &before, 0);
     let intentional = &step(&replay)["reached"][0]["deliveries"][0];
     assert_eq!(intentional["outcome"], "delivered");
@@ -883,8 +883,10 @@ fn a_start_retried_after_a_crash_before_its_answer_submits_no_second_turn() {
     let mut first = start_in_background(&env, root.path(), "morrow-start");
     wait_for("the first turn", || first_turns(root.path()) == 1);
     kill_daemon(&mut daemon);
-    let _ = first.wait();
-    let _daemon = start_daemon_with(&env, env.command());
+    first
+        .wait()
+        .expect("first client exited after daemon shutdown");
+    let _daemon: crate::cli::Daemon = start_daemon_with(&env, env.command());
 
     let retried = cli(
         &env,
@@ -953,7 +955,7 @@ fn a_start_whose_outcome_cannot_commit_is_never_reported_delivered() {
         "{answered:?}"
     );
     drop(locked);
-    let _daemon = start_daemon_with(&env, env.command());
+    let _daemon: crate::cli::Daemon = start_daemon_with(&env, env.command());
 
     let retried = cli(
         &env,

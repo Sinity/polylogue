@@ -1,7 +1,9 @@
 mod annotation_edits;
+mod compare;
 mod paging;
 mod query_words;
 mod read_after_write;
+mod rubrics;
 mod saved_queries;
 mod saved_word;
 mod short_references;
@@ -2180,10 +2182,10 @@ fn cancelling_a_listing_waiting_across_an_index_replacement_wakes_it() {
     .within(&limit);
     std::thread::scope(|scope| {
         let (send, receive) = std::sync::mpsc::sync_channel(1);
-        let _stop = CancelOnDrop::new(limit.cancellation.clone());
+        let _stop: CancelOnDrop = CancelOnDrop::new(limit.cancellation.clone());
         let daemon = &d.daemon;
         scope.spawn(move || {
-            let _ = send.send(request.answer(daemon));
+            send.send(request.answer(daemon)).expect("request receiver");
         });
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while limit.stage() != Some("listing wait") {

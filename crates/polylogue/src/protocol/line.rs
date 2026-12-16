@@ -179,6 +179,11 @@ pub enum StepAnswer {
     Followed(Box<super::follow::Marks>),
     Brief(Box<crate::brief::BriefReply>),
     Wrote(UserOutcome),
+    Annotated {
+        outcome: Option<UserOutcome>,
+        accepted: Vec<usize>,
+        refused: Vec<LineRefusal>,
+    },
     WroteEach(AssertQueryOutcome),
     Revised(polylogue_model::user::ReviseOutcome),
     Saved(SaveReport),
@@ -186,6 +191,13 @@ pub enum StepAnswer {
     /// What `answer`, `interrupt` and `resume --in` did to each session.
     Acted(Vec<super::acts::ActReply>),
     Resume(Box<super::resume::Answer>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LineRefusal {
+    pub line: usize,
+    pub reason: String,
 }
 
 pub use polylogue_model::user::SaveReport;

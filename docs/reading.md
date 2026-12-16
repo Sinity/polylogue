@@ -63,7 +63,7 @@ A view chooses content. A view exists only where its output is not a list of row
 | `changes` | sessions | per file, the cumulative diff of edits in order (failed edits counted, not made); commands run with outcomes; commits and pull requests captured for the session; check runs |
 | `live` | sessions | live state, what it waits on, the open call, the task, peers, the process tree ([live-sessions.md](live-sessions.md#live-state)) |
 | `raw` | messages, sessions, documents | the stored input bytes of the selected messages or the shown document as the provider wrote them |
-| `compare` (planned, not built) | two or more rows | side by side, aligned by prompt (`--align lineage\|time\|file` for the others); with `--blind`, labelled `A`, `B`, … ([Compare and blind](#compare-and-blind)) |
+| `compare` | two or more rows | side by side, aligned by prompt (planned alignments include lineage, time and file); with `--blind`, labelled `A`, `B`, … ([Compare and blind](#compare-and-blind)) |
 | `contents` (planned, not built) | a page | the generated table of contents ([pages.md](pages.md#reading)) |
 | `trace` | a message, span, block, tool call, or a file line (`file:PATH#Ln`) | where it came from ([Trace](#trace)) |
 
@@ -232,9 +232,7 @@ An alternate is another rendering of content: a translation, transliteration, si
 
 ## Compare and blind
 
-Planned, not built: the `compare` view, `--align` and `--blind` are designed below but not implemented.
-
-The `compare` view shows two or more rows side by side, each column with its header facts: `polylogue '@1,2' read --view compare`. `--align` chooses how rows line up: `prompt` (the default, matching prompts), `lineage` (shared ancestry: a fork and its parent from the branch point), `time` (wall-clock time) or `file` (edits to the same file side by side): `polylogue '@1,2' read --view compare --align file`.
+The `compare` view shows two or more rows side by side, aligned by matching prompts in occurrence order: `polylogue '@1,2' read --view compare`. The default is `--align prompt`. Column header facts and three more alignments are planned, `lineage` (shared ancestry: a fork and its parent from the branch point), `time` (wall-clock time) or `file` (edits to the same file side by side): `polylogue '@1,2' read --view compare --align file`.
 
 **Blind.** References name their provider (`session:codex:…`), so a blind comparison never shows or takes one. `--blind` works only on a saved result, so the rows and their order are fixed before anyone looks:
 

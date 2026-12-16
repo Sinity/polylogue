@@ -20,6 +20,8 @@ use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 pub(crate) mod current_revisions;
+mod methods;
+pub(crate) mod rubrics;
 mod saved;
 pub(crate) mod sql;
 pub(crate) use saved::{
@@ -34,6 +36,7 @@ pub(crate) mod seen;
 pub(crate) mod settings;
 pub(crate) mod standing_at;
 mod write;
+pub use write::check_statement;
 pub(crate) use write::{WriteContext, revise_preparing, write_parts_preparing, write_preparing};
 
 row! {
@@ -145,7 +148,7 @@ fn record(row: AnnotationRow) -> Result<Annotation> {
 }
 fn links(conn: &Connection, id: &str) -> Result<Vec<AnnotationLink>> {
     let mut result = Vec::new();
-    let _ = conn.each(&AnnotationLinkRow::OF_ANNOTATION, [id], |row| {
+    let _flow = conn.each(&AnnotationLinkRow::OF_ANNOTATION, [id], |row| {
         result.push(AnnotationLink {
             role: decode_name(0, row.role)?,
             reference: Reference::parse(&row.reference).map_err(|error| {
@@ -190,7 +193,7 @@ pub(crate) fn canonical_fact(fact: &AnnotationFact) -> Result<AnnotationFact> {
 
 /// The exact rubric revision an annotation was derived from: the one
 /// `derived_from` link to a stored rubric.
-fn rubric_of<'a>(
+pub(crate) fn rubric_of<'a>(
     conn: &Connection,
     links: impl IntoIterator<Item = (LinkRole, &'a Reference)>,
 ) -> Result<Option<Reference>> {
@@ -663,7 +666,7 @@ impl<'a> StoredLinks<'a> {
     fn incoming(&self, reference: &Reference, role: LinkRole) -> Result<Vec<Revision>> {
         check_read()?;
         let mut incoming = Vec::new();
-        let _ = self.conn.each(
+        let _flow = self.conn.each(
             &IncomingLinkRow::OF_REFERENCE,
             params![reference.to_string(), role.as_str()],
             |row| {
@@ -680,7 +683,7 @@ impl<'a> StoredLinks<'a> {
     fn outgoing(&self, record: &Revision, role: LinkRole) -> Result<Vec<Reference>> {
         check_read()?;
         let mut references = Vec::new();
-        let _ = self.conn.each(
+        let _flow = self.conn.each(
             &OutgoingLinkRow::OF_ANNOTATION,
             params![native(&record.rev), role.as_str(), native(&record.root)],
             |row| {
@@ -707,7 +710,7 @@ impl Links for StoredLinks<'_> {
             Entity::Alternate => &RevisionRow::ALTERNATES,
         };
         let mut result = Vec::new();
-        let _ = self.conn.each(statement, [root.as_ref()], |row| {
+        let _flow = self.conn.each(statement, [root.as_ref()], |row| {
             if self.in_view(row.created_at) && self.committed(row.commit_number) {
                 result.push(entity.revision(&root, &row.id));
             }
@@ -832,4 +835,5 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<SlotHolderRow>();
 
     saved::declared_rows(check);
+    rubrics::declared_rows(check);
 }

@@ -15,7 +15,7 @@ pub(super) fn execute(
     }
     args.extend(["--repetitions".into(), repetitions.to_string()]);
     let mut run = devkit::Run::start("polylogue", "bench reads", &args);
-    let _ = run.step("workload", |run| {
+    let result = run.step("workload", |run| {
         let _lock = lock(root)?;
         let id = run.id().ok_or("benchmark history is unavailable")?;
         let out = run.root.join(root).join("reads").join(format!("real-{id}"));
@@ -59,5 +59,6 @@ pub(super) fn execute(
         }
         Ok(())
     });
+    run.fail_with(&result);
     run.finish()
 }

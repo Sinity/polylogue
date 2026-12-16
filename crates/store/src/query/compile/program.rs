@@ -7,6 +7,21 @@ use polylogue_query::filter::{Filter, SpecialCondition, Test};
 /// The activity of a logical session, stored on its root (`lineage.rs`).
 const LOGICAL_ACTIVITY: &str = "{s}.logical_active_at";
 
+/// A logical root and its physical session have the same address. Keep
+/// which clock was shown in the accepted native path, so reading that
+/// address later uses the same activity even without the original query.
+const LOGICAL_ACTIVITY_PATH: &str = "logical.last_active";
+
+fn logical_activity(scope: &RowContext, columns: &mut [RowColumn]) {
+    for column in columns
+        .iter_mut()
+        .filter(|column| column.0 == "last_active")
+    {
+        column.1 = scope.a.expand(LOGICAL_ACTIVITY);
+        column.4 = LOGICAL_ACTIVITY_PATH.into();
+    }
+}
+
 /// One selection's SQL while it is lowered: its rows, conditions and stages.
 struct SelectionSql<'s> {
     scope: RowContext,
@@ -158,6 +173,9 @@ impl<'a> Compiler<'a> {
             .map(|&id| (id, units::default_sql(id, &scope.a)))
             .collect();
         let mut where_sql: Vec<String> = applied.iter().map(|(_, sql)| sql.clone()).collect();
+        if let Methods::Condition(target) = self.methods {
+            where_sql.push(custom_fields::method_scope(self, &scope, target)?);
+        }
         let defaults_only = where_sql.clone();
         if let Some(input) = &purpose.within {
             let key = scope.a.expand(units::spec(scope.unit).key);
@@ -316,9 +334,10 @@ impl<'a> Compiler<'a> {
         if rest.iter().any(|argument| !matches!(argument, ExtensionArgument::Optional(values) if values.is_empty())) {
             return Err(not_built("measure by"));
         }
-        if selection.unit != Unit::Sessions {
+        if !matches!(selection.unit, Unit::Sessions | Unit::Annotations) {
             return Err(QueryError::Invalid {
-                message: "`| measure WHAT` follows a session query and ends it".into(),
+                message: "`| measure WHAT` follows a session or annotation query and ends it"
+                    .into(),
                 position: span.start,
             });
         }
@@ -793,11 +812,6 @@ impl<'a> Compiler<'a> {
     ) -> Result<(String, Vec<RowColumn>, Vec<RelationColumn>), QueryError> {
         let (pk, mut cols) =
             row_columns(scope.unit, &scope.a, self.opts.clock.now.as_millisecond());
-        if self.is_logical(scope) {
-            for column in cols.iter_mut().filter(|column| column.0 == "last_active") {
-                column.1 = scope.a.expand(LOGICAL_ACTIVITY);
-            }
-        }
         if let FieldSelection::Fields(fields) = &selection.field_selection {
             cols.clear();
             for field in fields {
@@ -817,6 +831,10 @@ impl<'a> Compiler<'a> {
             )
         };
         let mut columns: Vec<_> = cols.iter().map(declared).collect();
+        if self.is_logical(scope) && !matches!(selection.field_selection, FieldSelection::Fields(_))
+        {
+            logical_activity(scope, &mut cols);
+        }
         // A field a top-level comparison tests is shown beside the row as a
         // convenience; it never takes a name an attached list has, since
         // only a shown column the query asks for is refused for that
@@ -1175,6 +1193,8 @@ pub(crate) fn native_projection(
         .is_some_and(|field| !field.starts_with('+'))
     {
         cols.clear();
+    } else if unit == Unit::Sessions && paths.iter().any(|path| path == LOGICAL_ACTIVITY_PATH) {
+        logical_activity(&scope, &mut cols);
     }
     for field in paths.iter().skip(cols.len()) {
         cols.push(compiler.output_field(&scope, field)?);

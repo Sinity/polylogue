@@ -193,7 +193,7 @@ impl Operation for Line {
             return Ok(answer.map(LineAnswer::Steps));
         }
         if rows.dry_run {
-            let resolved = summary(&selection);
+            let resolved = visible_rows(&selection, &rows.steps);
             let steps = rows
                 .steps
                 .iter()
@@ -558,6 +558,7 @@ fn repeated(rows: &Rows, call: &Call<'_>) -> Result<command_surface::RunnableReq
     {
         return Ok(request);
     }
+    request.operation = "rows".into();
     request.arguments = serde_json::to_value(rows).map_err(Failure::internal)?;
     Ok(request)
 }
@@ -638,6 +639,26 @@ fn refused_surface(rows: &Rows, call: &Call<'_>) -> Result<Option<Failure>, Fail
 
 /// The refusals of a line's shape, before anything resolves.
 fn check(rows: &Rows, given: &LineSubject) -> Result<(), Failure> {
+    for step in &rows.steps {
+        if let Step::Read(read) = step
+            && read.options.view == polylogue_model::read::View::Compare
+            && (read.delivery.streams() || read.follow || read.fixed_run.is_some())
+        {
+            return Err(Failure::bad_request("compare needs a paged reading"));
+        }
+        if (matches!(step,Step::Read(r) if r.options.blind)
+            || matches!(step,Step::Judge(j) if j.seed.is_some()))
+            && (rows.steps.len() != 1
+                || !matches!(
+                    given,
+                    LineSubject::Reference(Reference::Result { row: None, .. })
+                ))
+        {
+            return Err(Failure::bad_request(
+                "blind comparisons need a single step on a kept result. First run save, then result:ID read --view compare --blind",
+            ));
+        }
+    }
     if rows.picked.is_some()
         && (!matches!(given, LineSubject::References(_)) || rows.steps.is_empty() || picking(rows))
     {
@@ -680,6 +701,18 @@ fn check(rows: &Rows, given: &LineSubject) -> Result<(), Failure> {
         {
             return Err(Failure::bad_request(
                 "--fixed-run requires a single paged read with no selection",
+            ));
+        }
+        return Ok(());
+    }
+    if rows
+        .steps
+        .iter()
+        .any(|step| matches!(step, Step::ImportLines(_)))
+    {
+        if *given != LineSubject::None || rows.steps.len() != 1 {
+            return Err(Failure::bad_request(
+                "import-lines takes its targets from its lines and runs alone",
             ));
         }
         return Ok(());
@@ -775,10 +808,17 @@ fn prepare<'a>(
     let intended = if !rows.dry_run && rows.access() > ToolAccess::Read {
         // The reply's format is how the caller reads the answer, not what
         // the line does: a retry asking for JSON is the same line.
-        let request = command_surface::RunnableRequest {
+        let mut request = command_surface::RunnableRequest {
             format: Default::default(),
             ..repeated(rows, call)?
         };
+        // The accepted identity must bind even malformed lines, but their
+        // contents must never enter the archive. The step holds only valid facts.
+        if let [Step::ImportLines(input)] = rows.steps.as_slice() {
+            request.arguments["steps"][0]["lines"] = serde_json::Value::String(
+                polylogue_model::BlobHash::of(input.lines.as_bytes()).to_string(),
+            );
+        }
         Some(UserWrite::ResolveLine {
             request: serde_json::to_value(request).map_err(Failure::internal)?,
             session: call.invocation.calling_session().map(str::to_owned),
@@ -942,21 +982,26 @@ fn resolve(given: LineSubject, rows: &Rows, call: &Call<'_>) -> Result<Selection
         LineSubject::Query(text) => Some(text.clone()),
         _ => None,
     };
-    // A fixed Page placement binds the exact saved result itself.
-    let places_result = matches!(
+    // Fixed placements and rubric runs name the kept result itself.
+    let binds_result = matches!(
         &given,
         LineSubject::Reference(Reference::Result { row: None, .. })
-    ) && matches!(steps, [Step::Save(save)] if save.places() && save.fixed && !save.live);
+    ) && (matches!(steps, [Step::Save(save)] if save.places() && save.fixed && !save.live)
+        || matches!(steps,[Step::Note(note)] if note.kind.as_deref()==Some("rubric_run")));
+    let compare=steps.iter().any(|step|matches!(step,Step::Read(read) if read.options.view==polylogue_model::read::View::Compare));
     let result_rows = matches!(&given, LineSubject::Reference(Reference::Result { .. }))
-        && !places_result
-        && (steps.len() > 1 || steps.iter().any(|step| step.access() > ToolAccess::Read));
+        && !binds_result
+        && (compare
+            || steps.len() > 1
+            || steps.iter().any(|step| step.access() > ToolAccess::Read));
     // Keeping rows as a saved result retains them; placing them on a page
     // takes their references only.
     let keeps_rows = steps
         .iter()
         .any(|step| matches!(step, Step::Save(save) if !save.places()));
     let capture = pick || result_rows || keeps_rows;
-    let needed = steps.len() > 1
+    let needed = compare
+        || steps.len() > 1
         || steps.iter().any(|step| {
             (step.access() > ToolAccess::Read
                 && !matches!(step, Step::Save(save) if save.places() && save.live))
@@ -1040,6 +1085,16 @@ fn resolve(given: LineSubject, rows: &Rows, call: &Call<'_>) -> Result<Selection
     })
 }
 
+fn visible_rows(selection: &Selection, steps: &[Step]) -> Option<ResolvedRows> {
+    if steps.iter().any(|s| {
+        matches!(s,Step::Read(r) if r.options.blind)
+            || matches!(s,Step::Judge(j) if j.seed.is_some())
+    }) {
+        return None;
+    }
+    summary(selection)
+}
+
 /// The resolved rows as the answer states them.
 fn summary(selection: &Selection) -> Option<ResolvedRows> {
     let resolved = selection.resolved.as_ref()?;
@@ -1087,9 +1142,14 @@ fn chosen(
     else {
         return Err(invalid());
     };
-    let request: command_surface::RunnableRequest =
-        serde_json::from_value(request).map_err(|_| invalid())?;
-    let original: Rows = serde_json::from_value(request.arguments).map_err(|_| invalid())?;
+    // A malformed stored prefix is not an accepted choice. Decoding errors
+    // may quote private arguments from that prefix.
+    let Ok(request) = serde_json::from_value::<command_surface::RunnableRequest>(request) else {
+        return Err(invalid());
+    };
+    let Ok(original) = serde_json::from_value::<Rows>(request.arguments) else {
+        return Err(invalid());
+    };
     if !picking(&original) {
         return Err(invalid());
     }
@@ -1104,7 +1164,7 @@ fn chosen(
     })
 }
 
-fn step_request(line: &str, index: usize) -> String {
+pub(super) fn step_request(line: &str, index: usize) -> String {
     format!("{line}-{}", index + 1)
 }
 
@@ -1179,7 +1239,7 @@ fn execute_steps(
     let mut envelope = Envelope::default();
     let mut outcome = Outcome::Empty(());
 
-    let mut resolved = summary(selection);
+    let mut resolved = visible_rows(selection, &steps);
     let mut after_write = None;
     for (index, step) in steps.into_iter().enumerate() {
         let verb = step.verb();

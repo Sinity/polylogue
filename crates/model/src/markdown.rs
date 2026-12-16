@@ -265,7 +265,12 @@ pub enum BlockBody {
         label: String,
         text: String,
     },
-    /// What the slot shows for reading only (an excerpt, a card, query
+    /// The quote is editable only by narrowing its original source.
+    Excerpt {
+        source: String,
+        text: String,
+    },
+    /// What the slot shows for reading only (a card, query
     /// rows); edits to it are not checked in.
     Generated {
         label: String,
@@ -331,6 +336,18 @@ pub fn print_block(block: &Block) -> String {
                 out.push_str(text.trim_end());
                 out.push('\n');
             }
+            BlockBody::Excerpt { text, source } => {
+                if let Some(slot) = &slot {
+                    out.push_str(&format!("<!-- slot {slot} excerpt -->\n"));
+                }
+                for line in text.split('\n') {
+                    out.push_str("> ");
+                    out.push_str(line);
+                    out.push('\n');
+                }
+                out.push_str(&one_line(source));
+                out.push('\n');
+            }
             BlockBody::Generated { label, text } => {
                 if let Some(slot) = &slot {
                     out.push_str(&format!(
@@ -378,6 +395,9 @@ pub fn parse_working_copy(source: &str) -> Result<WorkingCopy, TextError> {
         if line.trim_end() == "---" {
             break;
         }
+        if line.starts_with('#') {
+            continue;
+        }
         let (key, value) = line
             .split_once(':')
             .ok_or_else(|| error(at, "a header line is `key: value`"))?;
@@ -396,11 +416,25 @@ pub fn parse_working_copy(source: &str) -> Result<WorkingCopy, TextError> {
             .cloned()
             .ok_or_else(|| error(1, &format!("the header has no {key}")))
     };
-    let mut copy = WorkingCopy {
+    let copy = WorkingCopy {
         page: take("page")?,
         title: take("title")?,
         record: take("record")?,
-        blocks: Vec::new(),
+        blocks: parse_blocks(&lines, at)?,
+    };
+    Ok(copy)
+}
+
+/// The same body grammar for standalone notes and Page working copies.
+pub fn parse_note_blocks(source: &str) -> Result<Vec<Block>, TextError> {
+    parse_blocks(&source.lines().collect::<Vec<_>>(), 0)
+}
+
+fn parse_blocks(lines: &[&str], at: usize) -> Result<Vec<Block>, TextError> {
+    let mut blocks = Vec::new();
+    let error = |line: usize, problem: &str| TextError::WorkingCopy {
+        line,
+        problem: problem.into(),
     };
     // Each part: the slot comment's line and words (none before the first
     // comment) and the lines under it.
@@ -441,12 +475,7 @@ pub fn parse_working_copy(source: &str) -> Result<WorkingCopy, TextError> {
     for (comment, body) in parts {
         let text = body.join("\n").trim_matches('\n').trim_end().to_owned();
         let Some((line, words)) = comment else {
-            if !text.is_empty() {
-                copy.blocks.push(Block {
-                    slot: None,
-                    body: BlockBody::New { text },
-                });
-            }
+            blocks.extend(markdown_blocks(&text));
             continue;
         };
         let slot = words
@@ -464,7 +493,7 @@ pub fn parse_working_copy(source: &str) -> Result<WorkingCopy, TextError> {
                     return Err(error(line, "a heading slot holds one `#` line"));
                 }
                 let after = lines.collect::<Vec<_>>().join("\n");
-                copy.blocks.push(Block {
+                blocks.push(Block {
                     slot: Some(slot),
                     body: BlockBody::Heading {
                         level: level as u8,
@@ -472,14 +501,7 @@ pub fn parse_working_copy(source: &str) -> Result<WorkingCopy, TextError> {
                     },
                 });
                 let after = after.trim_matches('\n').trim_end();
-                if !after.is_empty() {
-                    copy.blocks.push(Block {
-                        slot: None,
-                        body: BlockBody::New {
-                            text: after.to_owned(),
-                        },
-                    });
-                }
+                blocks.extend(markdown_blocks(after));
                 continue;
             }
             Some("text") => BlockBody::Text {
@@ -490,6 +512,24 @@ pub fn parse_working_copy(source: &str) -> Result<WorkingCopy, TextError> {
                 label: rest(3),
                 text,
             },
+            Some("excerpt") => {
+                let mut lines = text.lines();
+                let source = lines
+                    .next_back()
+                    .filter(|s| s.starts_with("— "))
+                    .ok_or_else(|| error(line, "keep the excerpt source line"))?;
+                BlockBody::Excerpt {
+                    source: source.to_owned(),
+                    text: lines
+                        .map(|s| {
+                            s.strip_prefix("> ")
+                                .or_else(|| s.strip_prefix('>'))
+                                .ok_or_else(|| error(line, "keep the excerpt as a quote"))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                        .join("\n"),
+                }
+            }
             Some("generated") => BlockBody::Generated {
                 label: rest(2),
                 text: text
@@ -501,17 +541,150 @@ pub fn parse_working_copy(source: &str) -> Result<WorkingCopy, TextError> {
             _ => {
                 return Err(error(
                     line,
-                    "a slot comment says heading, text or generated after the slot",
+                    "a slot comment says heading, text, excerpt or generated after the slot",
                 ));
             }
         };
-        copy.blocks.push(Block {
+        blocks.push(Block {
             slot: Some(slot),
             body,
         });
     }
-    Ok(copy)
+    Ok(blocks)
+}
+
+/// Split only unmarked material. An existing note may contain any number
+/// of paragraphs, headings and code samples.
+pub fn markdown_blocks(source: &str) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    let mut depth = 0;
+    for (event, range) in Parser::new_ext(source, Options::ENABLE_FOOTNOTES).into_offset_iter() {
+        if matches!(event, Event::End(_)) {
+            depth -= 1;
+            continue;
+        }
+        let top = depth == 0;
+        if matches!(event, Event::Start(_)) {
+            depth += 1;
+        }
+        if !top {
+            continue;
+        }
+        let raw = source[range].trim_end();
+        if raw.is_empty() {
+            continue;
+        }
+        let body = match event {
+            Event::Start(Tag::Heading { level, .. }) => BlockBody::Heading {
+                level: level as u8,
+                text: raw
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .trim_start_matches('#')
+                    .trim()
+                    .to_owned(),
+            },
+            Event::Start(Tag::FootnoteDefinition(label)) => {
+                let mut attached = false;
+                for Block { body, .. } in &mut blocks {
+                    if let BlockBody::New { text } = body
+                        && text.contains(&format!("[^{label}]"))
+                    {
+                        text.push_str("\n\n");
+                        text.push_str(raw);
+                        attached = true;
+                    }
+                }
+                if attached {
+                    continue;
+                }
+                BlockBody::New { text: raw.into() }
+            }
+            _ => BlockBody::New { text: raw.into() },
+        };
+        blocks.push(Block { slot: None, body });
+    }
+    blocks
+}
+
+/// Normalize a file stem or wiki title to a Page name.
+pub fn page_name(title: &str) -> String {
+    title
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Rewrite wiki links in prose only. CommonMark keeps literal brackets in
+/// inline code, fenced examples and link destinations out of these ranges.
+pub fn wiki_links(source: &str) -> String {
+    let mut text = source.to_owned();
+    let mut prose: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut literal = 0;
+    for (event, range) in Parser::new_ext(source, Options::ENABLE_FOOTNOTES).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. }) => literal += 1,
+            Event::End(TagEnd::CodeBlock | TagEnd::Link | TagEnd::Image) => literal -= 1,
+            Event::Text(_) if literal == 0 => {
+                if let Some(last) = prose.last_mut()
+                    && last.end == range.start
+                {
+                    last.end = range.end;
+                } else {
+                    prose.push(range);
+                }
+            }
+            _ => {}
+        }
+    }
+    for range in prose.into_iter().rev() {
+        let mut rest = &source[range.clone()];
+        let mut out = String::new();
+        while let Some((before, after)) = rest.split_once("[[")
+            && let Some((target, tail)) = after.split_once("]]")
+        {
+            out.push_str(before);
+            let (name, label) = target.split_once('|').unwrap_or((target, target));
+            let name = page_name(name);
+            if name.is_empty() || before.ends_with('\\') {
+                out.push_str(&format!("[[{target}]]"));
+            } else {
+                out.push_str(&format!("[{label}](page:{name})"));
+            }
+            rest = tail;
+        }
+        out.push_str(rest);
+        text.replace_range(range, &out);
+    }
+    text
 }
 
 #[cfg(test)]
 mod tests;
+
+/// Rewrite inline Markdown destinations only. An image or code example
+/// containing the same file name is literal text.
+pub fn imported_links(source: &str, resolve: impl Fn(&str) -> Option<String>) -> String {
+    let mut edits = Vec::new();
+    for (event, range) in Parser::new_ext(source, Options::ENABLE_FOOTNOTES).into_offset_iter() {
+        if let Event::Start(Tag::Link {
+            dest_url,
+            link_type: pulldown_cmark::LinkType::Inline,
+            ..
+        }) = event
+            && let Some(target) = resolve(&dest_url)
+            && let Some(index) = source[range.clone()].rfind(dest_url.as_ref())
+        {
+            let at = range.start + index;
+            edits.push((at..at + dest_url.len(), target));
+        }
+    }
+    let mut result = source.to_owned();
+    for (range, target) in edits.into_iter().rev() {
+        result.replace_range(range, &target);
+    }
+    result
+}

@@ -4,25 +4,22 @@ use super::printed;
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
 use crate::daemon::verbs::StepDone;
-use crate::protocol::line::StepAnswer;
+
 use crate::protocol::not_built;
 use crate::protocol::steps::ReadStep;
 use polylogue_model::annotation::values::{self, SlotForm, SlotMode};
 use polylogue_model::annotation::{Annotation, AnnotationLink, LinkRole, TargetState};
 use polylogue_model::page::{PlacedSlot, SlotBody, reading_order};
 use polylogue_model::read::{
-    AnnotationAt, Card, Citation, CursorError, CursorSeal, Figure, HeaderKind, ItemKind, ItemPlace,
-    PageBudget, ReadDirection, ReadFooter, ReadFraming, ReadHeader, ReadItem, ReadOptions,
-    ReadPageSnapshot, ReadRecordKind, ReadRecordLocator, SelectionKey, SelectionLocator,
-    SlotContent, SlotItem, Source, TimeValue, ValueState, View, options_digest,
+    AnnotationAt, Card, Citation, Figure, HeaderKind, ItemKind, ReadHeader, ReadItem, ReadOptions,
+    SelectionKey, SlotContent, SlotItem, Source, TimeValue, ValueState, View,
 };
-use polylogue_model::{BlobHash, Code, Reference, RevisionReference, Timestamp, WrittenBy};
+use polylogue_model::{BlobHash, Code, Reference, RevisionReference, WrittenBy};
 use polylogue_reading::operation::Context;
-use polylogue_render::pager::{Frame, PageBuilder, PageError, PagerPush};
+
 use polylogue_store::Reader;
 use polylogue_store::read::limit::ReadLimit;
-use query_language::time::Clock;
-use serde::{Deserialize, Serialize};
+
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -186,47 +183,8 @@ fn render(
         format!("page:{}", page.name())
     };
     request.target.clone_from(&target);
-    let position = reader.read_position()?;
-    let seal = CursorSeal {
-        key: reader.cursor_key()?,
-        index_instance: position.index_instance.clone(),
-    };
-    let input = options_digest(&(
-        printed(&shown),
-        &request.options,
-        request.format,
-        &context.invocation().authorship,
-        context
-            .invocation()
-            .working_directory()
-            .map(|path| path.as_os_str().as_encoded_bytes()),
-        context.invocation().calling_session(),
-        context.cursor_versions(),
-    ));
-    let cut = BlobHash::of(
-        &serde_json::to_vec(&(&position, reader.search_position()?)).map_err(Failure::internal)?,
-    );
-    let cursor = request
-        .cursor
-        .as_deref()
-        .map(|cursor| PagePlace::open(cursor, &seal, &input, cut))
-        .transpose()?;
-    let at = cursor
-        .as_ref()
-        .map_or(context.invocation().at, |cursor| cursor.at);
-    let clock = Clock::new(at.into(), context.clock.day.clone());
-    let evaluation = Arc::new(context.rerun_clock(clock).map_err(Failure::from)?);
-    let snapshot = ReadPageSnapshot {
-        selection: SelectionKey::address(&Reference::Page(shown.clone()))
-            .map_err(Failure::internal)?,
-        execution: None,
-        ran_at: at,
-        read_position: position,
-        missing: Vec::new(),
-        incomplete: Vec::new(),
-    };
     let header = ReadHeader {
-        target,
+        target: target.clone(),
         view: request.options.view,
         title: match record["title"].as_str() {
             Some(title) => ValueState::known(title.to_owned()),
@@ -242,127 +200,29 @@ fn render(
         snapshot: None,
         options: None,
     };
-    let start = cursor.as_ref().map(|cursor| cursor.place);
-    let backwards = cursor
-        .as_ref()
-        .is_some_and(|cursor| cursor.direction == ReadDirection::Before);
-    let budget = PageBudget::default().with_tokens(request.budget);
-    let frame = Frame {
-        format: request.format,
-        snapshot,
+    let listing = super::super::presentation::Listing {
         header,
+        notes,
+        count: slots.len() + unreadable.len(),
+        selection: SelectionKey::address(&Reference::Page(shown.clone()))
+            .map_err(Failure::internal)?,
+        address: printed(&shown),
     };
-    let direction = cursor
-        .as_ref()
-        .map_or(ReadDirection::After, |c| c.direction);
-    let framing = ReadFraming::Address {
-        reference: printed(&shown),
-    };
-    let mut pager =
-        PageBuilder::new(frame, budget, direction, start, framing).map_err(page_failure)?;
-    let count = slots.len() + unreadable.len();
-    let first = start.map_or(0, |place| place.selection.record.ordinal as usize);
-    if start.is_some() && first >= count {
-        return Err(Failure::stale_cursor(
-            "the slot no longer exists; read the page again",
-        ));
-    }
-    let remaining = if backwards { first + 1 } else { count - first };
-    for offset in 0..remaining {
-        reader.check()?;
-        let index = if backwards {
-            first - offset
-        } else {
-            first + offset
-        };
-        let shown = if let Some(slot) = slots.get(index) {
-            item(&reader, &evaluation, call.limit, slot, as_of)?
-        } else {
-            let (slot, error) = &unreadable[index - slots.len()];
-            unreadable_item(slot, error)
-        };
-        let at = SelectionLocator {
-            row: 0,
-            record: ReadRecordLocator {
-                kind: ReadRecordKind::Presentation,
-                ordinal: index as u64,
-            },
-        };
-        if pager.push_at(at, 0, shown).map_err(page_failure)? == PagerPush::Full {
-            break;
-        }
-    }
-    let continue_at = |place: &ItemPlace, direction| {
-        let cursor = PagePlace {
-            input: input.clone(),
-            cut,
-            place: *place,
-            direction,
-            at,
-        };
-        crate::daemon::verbs::read::ready_read(
-            request,
-            Some(seal.seal(CURSOR_DOMAIN, &cursor)),
-            context,
-            deadline,
-        )
-        .map_err(|error| PageError::Serialization(error.to_string()))
-    };
-    let page = pager
-        .finish_records(
-            ReadFooter {
-                count: ValueState::known(count as u64),
-                ..ReadFooter::default()
-            },
-            continue_at,
-        )
-        .map_err(page_failure)?;
-    reader.check()?;
-    let mut answer = command_surface::Answer::ok(StepAnswer::Read(Box::new(page)));
-    answer.envelope.notes = notes;
-    Ok(answer.into())
-}
-
-const CURSOR_DOMAIN: &[u8] = b"polylogue.authored-page\0";
-
-#[derive(Serialize, Deserialize)]
-struct PagePlace {
-    input: String,
-    cut: BlobHash,
-    place: ItemPlace,
-    direction: ReadDirection,
-    at: Timestamp,
-}
-
-impl PagePlace {
-    fn open(text: &str, seal: &CursorSeal, input: &str, cut: BlobHash) -> Result<Self, Failure> {
-        let cursor: Self = seal
-            .open(CURSOR_DOMAIN, text)
-            .map_err(|error| match error {
-                CursorError::Stale | CursorError::EarlierBuild => {
-                    Failure::stale_cursor("the reading changed; read the page again")
-                }
-                _ => Failure::bad_request(error.to_string()),
-            })?;
-        if cursor.cut != cut {
-            return Err(Failure::stale_cursor(
-                "the archive changed; read the page again",
-            ));
-        }
-        if cursor.input != input {
-            return Err(Failure::bad_request(
-                "the Page cursor belongs to different read options or viewer bindings",
-            ));
-        }
-        Ok(cursor)
-    }
-}
-
-fn page_failure(error: PageError) -> Failure {
-    match error {
-        PageError::ItemChanged => Failure::stale_cursor("the slot changed; read the page again"),
-        error => polylogue_reading::Error::from(error).into(),
-    }
+    super::super::presentation::render(
+        request,
+        &reader,
+        context,
+        deadline,
+        listing,
+        |index, evaluation| {
+            if let Some(slot) = slots.get(index) {
+                item(&reader, evaluation, call.limit, slot, as_of)
+            } else {
+                let (slot, error) = &unreadable[index - slots.len()];
+                Ok(unreadable_item(slot, error))
+            }
+        },
+    )
 }
 
 fn unreadable_item(slot: &Annotation, error: &str) -> ReadItem {
