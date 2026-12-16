@@ -103,7 +103,7 @@ A change to the write path is judged by paired runs: the base and the change, ru
 A workload checks the manifest hash and each input's length and BLAKE3 hash before launching the daemon. A sample is drawn once into a new directory.
 
 **Workloads.** Each run reflinks the sample's home and exports into its own run directory, so the daemon may write into its home without changing the sample. This isolates the files but does not flush system caches. When the benchmark creates an archive or a separate index directory it requests the daemon's usual Btrfs setting before the copy. Compare `conditions.no_cow_flag` for the actual archive and index databases across runs. A null flag means the filesystem or host did not report it. Failed read probes keep the reply's diagnostic notes, including the stage of a timeout when known. The daemon runs as `polylogue --archive RUN/archive --state-home RUN/home/.local/state daemon` in a transient systemd user unit with `--memory-max` (`MemoryMax`, no swap) and `--cpus` (process affinity). Its priority is set for the run only, by `--io-weight` (default 100), `--io-class` (`best-effort`, `realtime`, `idle`; default `best-effort`), `--io-level` (0 to 7; default 4), `--cpu-weight` (default 100) and `--nice` (default 0), so a measurement runs at normal priority while its job and the running daemon keep their low one; the values are recorded in each result's `conditions.priority`. Under AgentCTL the unit joins the job's slice and is bound to it. Its environment is cleared except for the run's home, whose XDG data and state directories stay at their defaults. The unit's accounting gives CPU-seconds, block-device bytes read and written, and peak memory. When `perf` is installed, the daemon runs under `perf stat` for its user-space instruction count.
-- `bench cold --sample DIR --binary PATH`: a fresh archive. The exports are offered at the start, in order. Every `--poll-seconds` (default 10) the run records `status --details`, the count and latest activity of visible sessions for every origin in one query (`sessions | group by origin | agg count(), max(last_active)`) in `progress.jsonl`. It also records the size of each top-level entry of the archive directory, for write rates per file. Milestones come from status's `missing` list: parsed when nothing unread is missing (`files_not_read`, `new_lines_not_read`, `files_read_again`, `index_building`, and `folders_being_checked` until the first check of the watched folders has ended), search complete without `search_text`, summaries complete without `session_details`. Once the imports have returned, each poll is a `status --wait` that answers as soon as the daemon has caught up, and the run ends at the first status whose `caught_up` holds (its index has taken in the archive's latest commit and nothing is pending), or at `--timeout-seconds`. The harness reads no other field to decide that; the milestones before it are measurements. An export is offered again only when no reply came. Every attempt's exit status and standard error are recorded, along with the final reply's failure or missing work. An import that fails, refuses inputs, or reports unreadable records makes the run `imports_incomplete` after the accepted work is done. If the walk falls short of the sample's file or byte counts for any watched origin, the report lists the gaps and withholds the convergence time. The totals can reveal omissions but cannot prove individual file identity. `--reads-per-minute N` alternates a listing, a session read when available and a search. Search uses a word from the first title or `test` when the title supplies none.
+- `bench cold --sample DIR --binary PATH`: a fresh archive. The exports are offered at the start, in order. Every `--poll-seconds` (default 10) the run records `status --details`, the count and latest activity of visible sessions for every origin in one query (`sessions | group by origin | agg count(), max(last_active)`) in `progress.jsonl`. It also records the size of each top-level entry of the archive directory, for write rates per file. Milestones come from status's `missing` list: parsed when nothing unread is missing (`files_not_read`, `new_lines_not_read`, `files_read_again`, `index_building`, and `folders_being_checked` until the first check of the watched folders has ended), search complete without `search_text`, summaries complete without `session_details`. Once the imports have returned, each poll is a `status --wait` that answers as soon as the daemon has caught up, and the run ends at the first status whose `caught_up` holds (its index has taken in the archive's latest commit and nothing is pending), at the requested measurement window, or at `--timeout-seconds`. Three consecutive missing status replies, a resource sampling failure or daemon exit stop the run early. Only `caught_up` establishes convergence and the milestones before it are measurements. An export is offered again only when no reply came. Every attempt's exit status and standard error are recorded, along with the final reply's failure or missing work. An import that fails, refuses inputs, or reports unreadable records makes the run `imports_incomplete` after the accepted work is done. If the walk falls short of the sample's file or byte counts for any watched origin, the report lists the gaps and withholds the convergence time. The totals can reveal omissions but cannot prove individual file identity. `--reads-per-minute N` alternates a listing, a session read when available and a search. Search uses a word from the first title or `test` when the title supplies none.
 - `bench cold --population --sample INVENTORY ...`: the whole population a `bench inventory` directory lists, read where it lies: no draw, export caps or copies. The population's home must already be read-only, such as a read-only bind mount of a live home; the run refuses a writable one. The daemon keeps its own state and data in the run, so a live home's spools are not read as sources. Its exports are offered from the population root. Files that change during the run are part of what it reports.
 - `bench reindex --archive DIR <cold options>`: a whole index rebuild. There is no source walk to wait for. Parsing and search can finish while session summaries still have work. The driver copies the stored record, excluding entries matching `--index` (by default `index`, `index.db*` and `search-*`); an archive kept without its index is copied whole. The daemon rebuilds from the stored originals with source discovery off. The input-byte ratios use the archive’s logical stored bytes. Repeat `--at CONDITION` to exercise restart during this same stored replay. `--in-place` runs on the `--archive` home itself instead of a copy: a disposable writable home without an index, such as a filesystem snapshot made for the run; the driver never removes it. `bench reparse --in-place` likewise runs on a disposable home that holds its index. Client probes run with their normal request deadlines.
 - `bench reparse --archive DIR <cold options>`: opens a copy of a converged archive with its index. Use `--upgrade` with an index the previous release finished to let the candidate's actual version and schema rules select the work. To isolate the cost of replacement at one version, omit `--upgrade`. The driver then marks the copy's chains as parsed by another version. Repeat `--origin NAME` to limit that forced work to selected formats. The daemon starts with source discovery off and follows ordinary catch-up. The run records its mode and selected origins, and `reparse.chains` counts forced invalidations where requested. The input-byte ratios use all logical stored bytes. Report the affected chains and their logical bytes separately for a release upgrade.
@@ -113,7 +113,7 @@ A workload checks the manifest hash and each input's length and BLAKE3 hash befo
 
 `--out` defaults to `SAMPLE/runs` for measurements that take a sample. The daemon uses a short, private runtime directory for its socket, separate from the report path. The directory is removed when the run finishes. For cold, restart, reindex, append and startup measurements, `--index-root DIR` puts each private index on the filesystem of the existing directory `DIR`. The run directory holds the archive and source copies while the benchmark runs. It keeps the logs and results. `--keep-archive` also retains the copies and the private index for a later reindex, startup or tail measurement.
 
-**Results files.** Every run writes `OUT/RUN.json` in schema `polylogue-bench-result/1`. Its keys are `workload`, `run`, `finished_unix`, `binary` (path, BLAKE3, version), `sample` (name, manifest hash, files, bytes, or the archive for `start`), `conditions` (memory limit, CPU set, wrapper, and the workload's options), `outcome` (`completed`, `imports_incomplete`, `timeout`, `daemon_exited`), `figures` (each with `kind` `work` or `time` and its `value`, null when unknown) and `detail` (the workload's own record: imports with their times and session counts, restarts, the final status, the daemon's opening steps, the lines it logged after being asked to stop, which include its stage and worker times, and host load). Work figures count what was done: CPU-seconds, instructions, bytes read and written per input byte, peak memory, how often the daemon's memory reached the unit's limits (`memory.max_events`, `memory.high_events`, `memory.oom_kills`, from the cgroup's `memory.events`), CPU-seconds per kind of daemon thread (`thread.writer_cpu_seconds` for the index writer, `thread.parse_cpu_seconds` for the parse workers), archive bytes per input byte and per archive entry (`files.NAME_per_input_byte`), sessions and messages, the daemon's own counters since it started (`product.*`, from status's `since_start`), and the writer's shutdown counts (`writer.*`). Writer pages, statements, database steps and content decodes are normalized by messages processed by the writer. Unit writes per stored message use the final logical message count. Time figures follow: seconds per pipeline stage as the daemon timed them (`stage.NAME_seconds`), first status answer, parsed, search complete, summaries complete, converged, first listed session and first listing of the session that is newest at the end, per origin, each import, read latency by class (p50, p95, largest), and wall time.
+**Results files.** Every run writes `OUT/RUN.json` in schema `polylogue-bench-result/1`. Its keys are `workload`, `run`, `finished_unix`, `binary` (path, BLAKE3, version), `sample` (name, manifest hash, files, bytes, or the archive for `start`), `conditions` (memory limit, CPU set, wrapper, and the workload's options), `outcome` (`completed`, `window`, `imports_incomplete`, `timeout`, `daemon_exited`, `missing_status`, `aborted`), `figures` (each with `kind` `work` or `time` and its `value`, null when unknown) and `detail` (the workload's own record: imports with their times and session counts, restarts, the final status, the daemon's opening steps, the lines it logged after being asked to stop, which include its stage and worker times, and host load). Work figures count what was done: CPU-seconds, instructions, bytes read and written per input byte, peak memory, how often the daemon's memory reached the unit's limits (`memory.max_events`, `memory.high_events`, `memory.oom_kills`, from the cgroup's `memory.events`), CPU-seconds per kind of daemon thread (`thread.writer_cpu_seconds` for the index writer, `thread.parse_cpu_seconds` for the parse workers), archive bytes per input byte and per archive entry (`files.NAME_per_input_byte`), sessions and messages, the daemon's own counters since it started (`product.*`, from status's `since_start`), and the writer's shutdown counts (`writer.*`). Writer pages, statements, database steps and content decodes are normalized by messages processed by the writer. Unit writes per stored message use the final logical message count. Time figures follow: seconds per pipeline stage as the daemon timed them (`stage.NAME_seconds`), first status answer, parsed, search complete, summaries complete, converged, first listed session and first listing of the session that is newest at the end, per origin, each import, read latency by class (p50, p95, largest), and wall time.
 
 **Pairs and comparison.** `bench pair --before LABEL=PATH --after LABEL=PATH --out DIR [--pairs 6] WORKLOAD <workload options>` runs the workload for both builds in alternation, starting with a different build on alternate pairs. It writes each build's runs under `DIR/pair-ID/LABEL/` and the comparison to `DIR/pair-ID/comparison.json`. `bench compare A B` compares two results files, or two directories whose runs are paired in name order. For each figure, work figures first, it gives both medians, the median of the per-pair ratios B/A, and an interval for that median taken from the order statistics of the ratios, with the interval's coverage. Six pairs give [smallest, largest] at 96.9%; five or fewer reach less than 95%, and the coverage says so. The comparison reports "B lower" or "B higher" when the interval excludes 1, else "no difference shown". Runs need the same sample and conditions, with no profiler. Both must complete or both must reach the same requested measurement window. The comparison runs after each pair so a failure stops further runs. CPU-seconds and instructions vary far less between repetitions than wall time (0.6% against 21% over three repetitions of one 3 GB build on 29 November 2026), so they detect small changes first.
 
@@ -132,6 +132,50 @@ Besides these, the measured behaviour is interactive reads, the CLI latency clas
 The report times daemon startup separately and gives a cold archive up to two minutes to open its socket. The first scenario's first request measures the new process before deliberate warm-up. The report includes pre-start index residency so process startup is not mistaken for evicted file pages. Every later scenario primes its request before measuring 20 warm repetitions by default. A percentile requires the full set of verified replies; incomplete runs still show every attempt and failure. CLI and MCP compare the ordered typed content as well as the expected text. The headless Chrome run follows the rendered navigation and checks that the visible page contains it. Reports keep sample timings, outcomes, answer digests, misses, host load, and both executable revisions in native benchmark history. On Linux the report records daemon and status-worker I/O and CPU over each timed request and the arm as a whole. Those counters can include overlapping background work. The status log's completed slow statements give additional worker context. Run through the existing `measure` operation on isolated copies while leaving the live daemon undisturbed.
 
 When the hosted check needs Rust tests, one builder compiles the suite and runs the checkout launcher test. Four Nextest shards run the remaining tests from the build archive in parallel ([development](development.md)). The builder and each shard publish a JUnit report. Job timings are available in the workflow runs (`gh run list --workflow check`).
+
+### Measuring a stored archive
+
+Use `bench pair` and `bench compare` for two builds, including builds on
+a disposable snapshot. With `reindex` or `reparse --upgrade`, use `--stored`
+and point both `--archive` and `--sample` at that one archive root. The two
+runs work on separate copies. In an isolated service use `--within-unit`
+to inherit its resource limits and network isolation. Use absolute paths
+to the executables and keep the reports private.
+
+For a short comparison run `bench pair --before old=PATH --after new=PATH
+--pairs 1 --out DIR reparse --upgrade --stored --within-unit --sample ROOT
+--archive ROOT --window-seconds 15 --poll-seconds 2`. The interval starts
+at launch. The archive identity, input catalog and its log identify the stored sample. Only windows of the same duration are comparable. A slow
+writer statement is logged after one second. Its longest execution plus
+one second for each other logged execution gives a lower bound. A window
+fails when one statement occupies at least a third of it and that bound
+is more than 1.5 times the largest bound in the earlier build. The error
+names the statement. Nested calls can overlap, so do not sum them.
+This is a stop condition for an expensive rebuild. One pair can show that
+a statement already occupied the time budget, even under load. It cannot
+establish a speed difference. The same lower bound is reported as a time
+figure with the usual quiet-run and interval rules. With inherited limits
+the amount of unrelated host activity is unknown.
+
+Stored archives already contain their original bytes. A restart at `stored:FRACTION` requires a capture workload.
+
+Compare a smaller cut to completion with the same pair command using
+`reindex` without a window. Use the full cut and a 60-second window for
+reads under load with `reparse --upgrade --reads-per-minute 12`.
+For a complete rebuild run `bench profile --tool perf reindex --stored
+--within-unit --sample ROOT --archive ROOT --binary PATH --out DIR
+--writer-profile --expected-messages N --timeout-seconds 3600 --keep-archive`. Supply the
+independent count for that cut. Check search, summaries, composition and
+common reads before adopting the index. An interval cannot establish
+convergence.
+
+The progress file tracks visible messages and pending work. Three missing
+status replies end a run. In the enclosing service, `resources.jsonl`
+records scheduler time and wait channels by thread, memory, CPU and I/O.
+With `--writer-profile`, instrumented daemons write `writer.json` from the writer's SQLite trace,
+including execution counts, VM and full-scan steps, busy waits, log frames
+and query plans. The `sqlite.*` figures cover the entire writer connection, with rates per visible message on a completed rebuild. The `writer.*` figures still cover the work of the writer per message it processed. Earlier builds lack the SQLite profile. A complete profiled
+run with an expected count requires writer measurements.
 
 ### Convergence release acceptance
 
@@ -168,40 +212,3 @@ a structural change that needs it.
 ## Row dictionary
 
 `crates/store/src/encoding/rows.dict` compresses index rows. It is generated only from the synthetic samples in `crates/store/examples/row_dictionary/samples.rs`, and `row_dictionary_rebuilds_from_its_samples` confirms that it reproduces from them; `cargo run -p polylogue-store --example row_dictionary PATH` regenerates it. Changing it is an index format change. Archive records never depend on it.
-
-### Measuring a stored archive
-
-Use `bench pair` and `bench compare` for two builds, including builds on
-a disposable snapshot. With `reindex` or `reparse --upgrade`, use `--stored`
-and point both `--archive` and `--sample` at that one archive root. The two
-runs work on separate copies. In an isolated service use `--within-unit`
-to inherit its resource limits and network isolation. Use absolute paths
-to the executables and keep the reports private.
-
-For a short comparison run `bench pair --before old=PATH --after new=PATH
---pairs 1 --out DIR reparse --upgrade --stored --within-unit --sample ROOT
---archive ROOT --window-seconds 15 --poll-seconds 2`. The interval starts
-at launch. The archive identity, input catalog and its log identify the stored sample. Only windows of the same duration are comparable. A slow
-writer statement is logged after one second. Its longest execution plus
-one second for each other logged execution gives a lower bound. A window
-fails when one statement occupies at least a third of it and that bound
-is more than 1.5 times the largest bound in the earlier build. The error
-names the statement. Nested calls can overlap, so do not sum them.
-
-Compare a smaller cut to completion with the same pair command using
-`reindex` without a window. Use the full cut and a 60-second window for
-reads under load with `reparse --upgrade --reads-per-minute 12`.
-For a complete rebuild run `bench profile --tool perf reindex --stored
---within-unit --sample ROOT --archive ROOT --binary PATH --out DIR
---expected-messages N --timeout-seconds 3600 --keep-archive`. Supply the
-independent count for that cut. Check search, summaries, composition and
-common reads before adopting the index. An interval cannot establish
-convergence.
-
-The progress file tracks visible messages and pending work. Three missing
-status replies end a run. In the enclosing service, `resources.jsonl`
-records scheduler time and wait channels by thread, memory, CPU and I/O.
-Instrumented daemons write `writer.json` from the writer's SQLite trace,
-including execution counts, VM and full-scan steps, busy waits, log frames
-and query plans. Earlier builds lack these figures. A complete profiled
-run with an expected count requires writer measurements.

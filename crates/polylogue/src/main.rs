@@ -10,38 +10,5 @@
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> std::process::ExitCode {
-    let Some(path) = std::env::var_os("POLYLOGUE_WRITER_PROFILE") else {
-        return polylogue::main();
-    };
-    let path = std::path::PathBuf::from(path);
-    polylogue_store::activity::enable_writer_profile();
-    let (stop, until) = std::sync::mpsc::channel::<()>();
-    std::thread::scope(|scope| {
-        scope.spawn(move || {
-            let tmp = path.with_extension("tmp");
-            loop {
-                let done = !matches!(
-                    until.recv_timeout(std::time::Duration::from_secs(2)),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                );
-                let profile = polylogue_store::activity::writer_profile();
-                let result = std::fs::File::create(&tmp).and_then(|file| {
-                    let mut file = std::io::BufWriter::new(file);
-                    serde_json::to_writer(&mut file, &profile)?;
-                    std::io::Write::flush(&mut file)?;
-                    std::fs::rename(&tmp, &path)
-                });
-                if let Err(error) = result {
-                    eprintln!("writer profile: {error}");
-                    break;
-                }
-                if done {
-                    break;
-                }
-            }
-        });
-        let result = polylogue::main();
-        drop(stop);
-        result
-    })
+    polylogue::main()
 }

@@ -67,7 +67,7 @@ pub fn run(
 
 /// Folds every `perf.data-N` in a run directory beside it and writes
 /// `perf-hot.json`, which it returns.
-pub(super) fn fold_run(dir: &Path) -> Result<Value, String> {
+fn fold_run(dir: &Path) -> Result<Value, String> {
     let mut recorded: Vec<(usize, PathBuf)> = fs::read_dir(dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?
         .filter_map(|entry| {
@@ -267,9 +267,7 @@ pub fn hottest(stacks: &BTreeMap<String, u64>, top: usize) -> Value {
 }
 
 pub(super) fn profile_process(status: &Value, dir: &Path, seconds: f64) -> Result<f64, String> {
-    let pid = status["pid"]
-        .as_u64()
-        .ok_or("heartbeat without daemon pid")?;
+    let pid = status["pid"].as_u64().ok_or("status without daemon pid")?;
     let root = PathBuf::from(format!("/proc/{pid}"));
     let stat = |name: &str| fs::read_to_string(root.join(name)).map_err(|e| format!("{name}: {e}"));
     let mut tasks = Vec::new();

@@ -58,11 +58,14 @@ pub struct ColdArgs {
     /// Run the daemon in this already isolated unit and record its resource use.
     #[arg(long, conflicts_with_all = ["memory_max", "cpus"])]
     pub within_unit: bool,
+    /// Record SQLite statement work and plans on the writer connection.
+    #[arg(long)]
+    pub writer_profile: bool,
     /// Stop after a measured interval, without claiming convergence.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     pub window_seconds: Option<u64>,
     /// Require a complete result with this many visible messages.
-    #[arg(long, conflicts_with = "window_seconds", value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(long, requires = "writer_profile", conflicts_with = "window_seconds", value_parser = clap::value_parser!(u64).range(1..))]
     pub expected_messages: Option<u64>,
     /// Read the whole inventoried population where it lies instead of a
     /// sample copy: no draw, caps or copies. Its home, which must be
@@ -308,7 +311,7 @@ impl StopAt {
             StopAt::Seconds(n) => seconds >= *n,
             StopAt::Stored(fraction) => status["store"]["stored_bytes"]
                 .as_u64()
-                .is_some_and(|b| b as f64 >= fraction * input_bytes as f64),
+                .is_some_and(|b| input_bytes > 0 && b as f64 >= fraction * input_bytes as f64),
             StopAt::Messages(n) => status["store"]["messages"]
                 .as_u64()
                 .is_some_and(|m| m >= *n),
@@ -1288,6 +1291,11 @@ pub fn run(
     out: Option<&Path>,
 ) -> Result<PathBuf, String> {
     if args.stored {
+        if stops.iter().any(|stop| matches!(stop, StopAt::Stored(_))) {
+            return Err(
+                "stored:FRACTION needs a sample being captured, not an existing archive".into(),
+            );
+        }
         let archive = match start {
             Start::StoredRecord(from) => &from.archive,
             Start::ParsedAgain(from) => &from.archive,
@@ -1437,7 +1445,7 @@ pub fn run(
     let (host_before, host_pressure_before) = (daemon::Host::now(), daemon::Pressure::host());
     let mut unit_pressure = daemon::Pressure::default();
     let started = Instant::now();
-    if args.within_unit {
+    if args.writer_profile {
         run.client.environment.push((
             "POLYLOGUE_WRITER_PROFILE".into(),
             run.dir.join("writer.json").into_os_string(),
@@ -1521,7 +1529,7 @@ pub fn run(
             match run.client.wait_status(poll, after) {
                 Ok(status) => Some(status),
                 Err(error) => {
-                    eprintln!("status heartbeat failed: {error}");
+                    eprintln!("status request failed: {error}");
                     failure.get_or_insert(error);
                     None
                 }
@@ -1555,14 +1563,14 @@ pub fn run(
         if !status["caught_up"].is_boolean() {
             missed += 1;
             if missed == 3 {
-                break "missing_heartbeat";
+                break "missing_status";
             }
             continue;
         }
         missed = 0;
         failure = None;
         eprintln!(
-            "heartbeat {seconds:.1}s messages={} composition={} search={} summaries={}",
+            "status {seconds:.1}s messages={} composition={} search={} summaries={}",
             status["store"]["messages"],
             status["store"]["composition_pending"],
             status["store"]["search_pending"],
@@ -1652,8 +1660,11 @@ pub fn run(
     // What else ran over the run, from the host's totals less the unit's.
     let (host_after, host_pressure_after) = (daemon::Host::now(), daemon::Pressure::host());
     let accounted_seconds = started.elapsed().as_secs_f64();
-    let others = host_after.others(host_before, accounting, accounted_seconds);
-    let quiet = daemon::quiet(&others);
+    // An inherited unit includes the driver and clients. Their share
+    // cannot be subtracted using the child process's counters alone.
+    let others =
+        (!args.within_unit).then(|| host_after.others(host_before, accounting, accounted_seconds));
+    let quiet = others.as_ref().map(daemon::quiet);
     if let Some(worker) = importer {
         worker
             .join()
@@ -1846,6 +1857,9 @@ pub fn run(
     }
     if args.within_unit {
         conditions["within_unit"] = json!(true);
+    }
+    if args.writer_profile {
+        conditions["writer_profile"] = json!(true);
         let path = run.dir.join("writer.json");
         if path.exists() {
             let contents = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1859,10 +1873,10 @@ pub fn run(
                 "wal_frames",
             ] {
                 let value = sql[key].as_f64();
-                figures.work(format!("writer.{key}"), value);
+                figures.work(format!("sqlite.{key}"), value);
                 if settled && matches!(start, Start::StoredRecord(_)) && key != "wal_frames" {
                     figures.work(
-                        format!("writer.{key}_per_message"),
+                        format!("sqlite.{key}_per_visible_message"),
                         value.zip(messages).map(|(n, count)| n / count as f64),
                     );
                 }
@@ -1874,9 +1888,13 @@ pub fn run(
         } else if args.expected_messages.is_some() {
             return Err("missing writer profile".into());
         }
-        if let Some((seconds, sql)) = super::compare::slow_writer(&last_status) {
-            eprintln!("slow writer statement took at least {seconds:.2}s across executions: {sql}");
-        }
+    }
+    if let Some((seconds, sql)) = super::compare::slow_writer(&last_status) {
+        figures.time(
+            "sqlite.longest_statement_lower_bound_seconds",
+            Some(seconds),
+        );
+        eprintln!("slow writer statement took at least {seconds:.2}s across executions: {sql}");
     }
     let results = Results {
         workload,
@@ -1889,7 +1907,7 @@ pub fn run(
         },
         conditions,
         outcome: outcome.into(),
-        quiet: Some(quiet),
+        quiet,
         figures,
         detail: json!({
             "run_directory": run.dir,

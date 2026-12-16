@@ -1057,6 +1057,7 @@ fn stop_points_parse_and_read_status() {
     for bad in ["stored:2", "seconds:-1", "doing:", "later", "messages:x"] {
         assert!(bad.parse::<StopAt>().is_err(), "{bad}");
     }
+    assert!(!StopAt::Stored(0.5).reached(1., &current, 0));
     assert_eq!(StopAt::Stored(0.25).to_string(), "stored:0.25");
 }
 

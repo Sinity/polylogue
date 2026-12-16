@@ -215,8 +215,8 @@ fn wait_for_status(
         "none".to_owned()
     };
     let wait = format!("{}s", wait.as_secs().max(1));
-    // The wait sets its own bound, so a loaded host delays the answer
-    // instead of turning it into a timeout.
+    // Detailed benchmark observations allow two seconds for the reply
+    // beyond the requested wait. Other callers rely on the wait alone.
     command.args(["--deadline", &deadline, "--json", "status", "--wait", &wait]);
     if details {
         // Completed slow statements are included only with the retained log.

@@ -388,7 +388,7 @@ fn a_statement_text_is_read_once_per_prepared_statement() {
 }
 
 #[test]
-fn writer_census_plans_unbound_statements_without_executing_writes() {
+fn writer_profile_plans_unbound_statements_without_executing_writes() {
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     conn.execute_batch("CREATE TEMP TABLE sample(k INTEGER PRIMARY KEY,v TEXT); INSERT INTO sample VALUES(1,'kept')").unwrap();
     let seek = statements::explain(&conn, "DELETE FROM sample WHERE k=?1").unwrap();
