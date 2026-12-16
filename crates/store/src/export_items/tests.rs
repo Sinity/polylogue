@@ -6,10 +6,10 @@ fn stored_items_reopen_payload_and_order_after_disconnect() {
     {
         let mut items = ExportItems::in_directory(directory.path()).unwrap();
         items
-            .push_ordered(10..20, vec![2], vec![1], Some("second"), b"second bytes")
+            .push_grouped(10..20, vec![2], vec![1], Some("second"), b"second bytes")
             .unwrap();
         items
-            .push_ordered(30..40, vec![1], vec![2], Some("first"), b"first bytes")
+            .push_grouped(30..40, vec![1], vec![2], Some("first"), b"first bytes")
             .unwrap();
     }
     let mut items = ExportItems::in_directory(directory.path()).unwrap();
@@ -22,7 +22,7 @@ fn stored_items_reopen_payload_and_order_after_disconnect() {
         .read_to_string(&mut bytes)
         .unwrap();
     assert_eq!(bytes, "first bytes");
-    items.reset(Order::Alternate).unwrap();
+    items.reset(Order::Grouped).unwrap();
     bytes.clear();
     items
         .next_item()
@@ -185,10 +185,10 @@ fn previous_messages_are_independent_for_interleaved_conversations() {
 fn staged_payloads_share_bytes_across_restartable_orders_and_independent_readers() {
     let mut items = ExportItems::new().unwrap();
     items
-        .push_ordered(10..11, vec![2], vec![1], Some("second"), b"second")
+        .push_grouped(10..11, vec![2], vec![1], Some("second"), b"second")
         .unwrap();
     items
-        .push_ordered(20..21, vec![1], vec![2], Some("first"), b"first")
+        .push_grouped(20..21, vec![1], vec![2], Some("first"), b"first")
         .unwrap();
     let mut a = items.next_item().unwrap().unwrap();
     let mut b = items.next_item().unwrap().unwrap();
@@ -198,7 +198,7 @@ fn staged_payloads_share_bytes_across_restartable_orders_and_independent_readers
     text.clear();
     a.reader.read_to_string(&mut text).unwrap();
     assert_eq!(text, "first");
-    items.reset(Order::Alternate).unwrap();
+    items.reset(Order::Grouped).unwrap();
     let mut first = items.next_item().unwrap().unwrap();
     text.clear();
     first.reader.read_to_string(&mut text).unwrap();
@@ -208,7 +208,7 @@ fn staged_payloads_share_bytes_across_restartable_orders_and_independent_readers
     found.reader.read_to_string(&mut text).unwrap();
     assert_eq!(text, "first");
     items
-        .push_ordered(30..31, vec![3], vec![3], Some("third"), b"third")
+        .push_grouped(30..31, vec![3], vec![3], Some("third"), b"third")
         .unwrap();
     items.reset(Order::Primary).unwrap();
     let mut got = Vec::new();
@@ -218,4 +218,21 @@ fn staged_payloads_share_bytes_across_restartable_orders_and_independent_readers
         got.push(value);
     }
     assert_eq!(got, vec!["first", "second", "third"]);
+}
+
+#[test]
+fn the_grouped_order_reads_only_items_with_a_group_key() {
+    let mut items = ExportItems::new().unwrap();
+    items.push(0..1, vec![1], Some("plain"), b"plain").unwrap();
+    items
+        .push_grouped(1..2, vec![2], vec![9], Some("grouped"), b"grouped")
+        .unwrap();
+    items.reset(Order::Grouped).unwrap();
+    let mut got = Vec::new();
+    while let Some(mut item) = items.next_item().unwrap() {
+        let mut value = String::new();
+        item.reader.read_to_string(&mut value).unwrap();
+        got.push(value);
+    }
+    assert_eq!(got, ["grouped"]);
 }

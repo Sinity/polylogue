@@ -1,6 +1,6 @@
 //! Read connections. The daemon keeps a pool; every read in one request
-//! sees one consistent read transaction on `index.db` with `archive.db`
-//! attached.
+//! sees one consistent read transaction on `index.db` with the archive
+//! files (`inputs`, `authored`, `queries`) attached.
 
 use crate::ConnExt as _;
 use crate::archive::Archive;
@@ -375,8 +375,8 @@ struct PoolState {
     waiters: usize,
 }
 
-/// One consistent read: a read transaction on `index.db` with `archive.db`
-/// attached as `a`. Acquire, use and drop it on the same thread. Returned to
+/// One consistent read: a read transaction on `index.db` with the archive
+/// files attached under their own names. Acquire, use and drop it on the same thread. Returned to
 /// the pool when dropped. Holding a reader slot takes no read lock; the first
 /// database access starts the read on both databases and checks them. A
 /// reader following publication starts on the currently selected files.

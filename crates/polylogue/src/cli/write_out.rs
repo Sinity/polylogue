@@ -606,7 +606,6 @@ fn write_read_stream(
                             destination.ok_or_else(|| invalid("directory destination missing"))?,
                             header,
                             package_format.ok_or_else(|| invalid("directory format missing"))?,
-                            true,
                         )
                         .map_err(invalid)?,
                     ))

@@ -44,6 +44,7 @@ pub(super) async fn answer(
     let structured = match run(
         target,
         request,
+        None,
         deadline_ms,
         cancelled,
         None,

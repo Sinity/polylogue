@@ -10,7 +10,7 @@
 mod completion;
 
 use crate::client::{Connection, Target};
-use crate::commands::{COMMANDS, Command, Tool};
+use crate::commands::{COMMANDS, Command, ToolAccess};
 use crate::protocol::line::LineAnswer;
 use command_surface::Answer;
 use polylogue_model::LockExt as _;
@@ -38,7 +38,7 @@ pub fn tool_commands() -> impl Iterator<Item = &'static Command> {
 }
 
 /// The operations of one tool.
-pub fn operations(tool: Tool) -> impl Iterator<Item = &'static Command> {
+pub fn operations(tool: ToolAccess) -> impl Iterator<Item = &'static Command> {
     tool_commands().filter(move |c| c.tool == Some(tool))
 }
 
@@ -194,16 +194,39 @@ async fn answer_call(
     // The row's typed arguments are checked here, as the daemon checks them,
     // so a malformed call is refused without a daemon.
     let command = crate::commands::command(&request.operation).expect("a parsed call names a row");
-    if let Err(failure) = crate::daemon::handler::policy(
-        command,
+    let Some(row) = command.operation() else {
+        return Ok(refusal(
+            crate::protocol::failure(
+                polylogue_model::Code::BadRequest,
+                format!("{} runs in the calling process", command.name),
+            ),
+            None,
+        ));
+    };
+    let inspection = match row.inspect(
         &request.arguments,
         polylogue_model::authorship::Channel::Mcp,
     ) {
-        return Ok(refusal(failure.error, None));
+        Ok(inspection) => inspection,
+        Err(failure) => return Ok(refusal(failure.error, None)),
+    };
+    if let Some(arguments) = inspection.without_stream {
+        let next = command_surface::RunnableRequest {
+            arguments,
+            ..request.clone()
+        };
+        return Ok(refusal_with_call(
+            crate::protocol::failure(
+                polylogue_model::Code::BadRequest,
+                "a model cannot hold a stream; read again to continue",
+            ),
+            next,
+        ));
     }
     run(
         target,
         request,
+        Some(inspection.policy),
         deadline_ms,
         cancelled,
         tool_call_id,
@@ -212,10 +235,13 @@ async fn answer_call(
     .await
 }
 
-/// Runs one operation as the typed request the call names.
+/// Runs one operation as the typed request the call names. A tool call
+/// brings the policy `answer_call` decoded; completion builds its arguments
+/// from the typed struct and its policy is computed with its budget.
 async fn run(
     target: &Target,
     request: command_surface::RunnableRequest,
+    policy: Option<crate::daemon::handler::Policy>,
     deadline_ms: Option<i64>,
     cancelled: &CancellationToken,
     tool_call_id: Option<String>,
@@ -223,31 +249,6 @@ async fn run(
 ) -> Result<Reply, String> {
     let command = crate::commands::command(&request.operation)
         .ok_or_else(|| bad_request(&format!("unknown operation {}", request.operation)))?;
-    // A tool call's arguments were checked against the row's policy in
-    // `answer_call`; completion builds its arguments from the typed struct.
-    if command.operation().is_some() {
-        let paged = match command
-            .operation()
-            .map(|row| row.without_stream(&request.arguments))
-            .transpose()
-        {
-            Ok(paged) => paged.flatten(),
-            Err(failure) => return Ok(refusal(failure.error, None)),
-        };
-        if let Some(arguments) = paged {
-            let next = command_surface::RunnableRequest {
-                arguments,
-                ..request.clone()
-            };
-            return Ok(refusal_with_call(
-                crate::protocol::failure(
-                    polylogue_model::Code::BadRequest,
-                    "a model cannot hold a stream; read again to continue",
-                ),
-                next,
-            ));
-        }
-    }
     let mut caller = crate::client::this_process();
     if tool_call_id.is_some() {
         caller.tool_call_id = tool_call_id;
@@ -255,6 +256,7 @@ async fn run(
     let answer = crate::client::call_as_bounded(
         target,
         &request,
+        policy,
         cancelled,
         caller,
         deadline_ms,

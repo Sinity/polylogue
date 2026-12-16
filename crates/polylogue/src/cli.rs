@@ -18,7 +18,7 @@ pub(crate) mod staged_file;
 pub(crate) mod status_view;
 pub(crate) mod write_out;
 
-use crate::commands::{COMMANDS, Cli, Command, CommandRunner, GROUPS, LocalRun};
+use crate::commands::{COMMANDS, Cli, Command, CommandRunner, GROUPS, Prepared};
 use clap::ArgAction;
 use clap::parser::{ArgMatches, ValueSource};
 use command_surface::{
@@ -343,16 +343,6 @@ fn command_values(
     };
     let parsed = parsed(command, matches, words)
         .map_err(|error| fail(output, json, polylogue_model::Code::BadRequest, &error))?;
-    if let CommandRunner::Local(local) = command.run {
-        (local.validate)(&parsed.request.arguments).map_err(|error| {
-            fail(
-                output,
-                parsed.json,
-                polylogue_model::Code::BadRequest,
-                &error,
-            )
-        })?;
-    }
     Ok((command, parsed))
 }
 
@@ -501,14 +491,17 @@ pub(crate) fn run_command(
         }
     }
     match command.run {
-        CommandRunner::Local(local) => match local.run {
-            LocalRun::Alone(run) => run(command, &values, output, json),
-            LocalRun::Client(run) => match client() {
-                Ok(client) => run(command, &values, &client, json),
+        // The arguments are decoded before any configuration loads, so a
+        // malformed command line fails even where the configuration would.
+        CommandRunner::Local(local) => match local.prepare(command, &values) {
+            Err(error) => fail(output, json, polylogue_model::Code::BadRequest, &error),
+            Ok(Prepared::Alone(run)) => run(output, json),
+            Ok(Prepared::Client(run)) => match client() {
+                Ok(client) => run(&client, json),
                 Err(exit) => exit,
             },
-            LocalRun::Deployment(run) => match startup() {
-                Ok(startup) => run(command, &values, &startup, json),
+            Ok(Prepared::Deployment(run)) => match startup() {
+                Ok(startup) => run(&startup, json),
                 Err(exit) => exit,
             },
         },

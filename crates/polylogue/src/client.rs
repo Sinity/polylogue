@@ -139,9 +139,7 @@ pub(crate) fn connection_deadline(
     request: &command_surface::RunnableRequest,
     parent_deadline_ms: Option<i64>,
 ) -> Option<Duration> {
-    use crate::daemon::handler::ReadTimeLimit;
-    let command = crate::commands::command(&request.operation);
-    let policy = command.and_then(|command| {
+    let policy = crate::commands::command(&request.operation).and_then(|command| {
         crate::daemon::handler::policy(
             command,
             &request.arguments,
@@ -149,6 +147,18 @@ pub(crate) fn connection_deadline(
         )
         .ok()
     });
+    budget(request, policy, parent_deadline_ms)
+}
+
+/// [`connection_deadline`] for a request whose policy the caller decoded on
+/// its own channel.
+fn budget(
+    request: &command_surface::RunnableRequest,
+    policy: Option<crate::daemon::handler::Policy>,
+    parent_deadline_ms: Option<i64>,
+) -> Option<Duration> {
+    use crate::daemon::handler::ReadTimeLimit;
+    let command = crate::commands::command(&request.operation);
     let class = match (command, &policy) {
         (Some(command), Some(policy)) => policy.latency(command),
         (Some(command), None) => command.latency,
@@ -290,16 +300,28 @@ pub(crate) struct Exchange<'a> {
 
 impl<'a> Exchange<'a> {
     pub(crate) fn new(request: &'a command_surface::RunnableRequest) -> Self {
+        Self::with(request, this_process(), None, None, || {
+            connection_deadline(request, None)
+        })
+    }
+
+    fn with(
+        request: &'a command_surface::RunnableRequest,
+        caller: command_surface::CallerEvidence,
+        parent_deadline_ms: Option<i64>,
+        connection: Option<&'a Connection>,
+        budget: impl FnOnce() -> Option<Duration>,
+    ) -> Self {
         // The protocol identity is computed (or read from its cache) before
-        // the exchange's budget below starts. A hook's budget starts
-        // earlier, after the identity is ready (`hook::ready_now`).
+        // the exchange's budget starts. A hook's budget starts earlier,
+        // after the identity is ready (`hook::ready_now`).
         let _ = crate::protocol::wire::identity();
         Self {
             request,
-            caller: this_process(),
-            parent_deadline_ms: None,
-            budget: connection_deadline(request, None),
-            connection: None,
+            caller,
+            parent_deadline_ms,
+            budget: budget(),
+            connection,
         }
     }
 
@@ -578,30 +600,34 @@ pub(crate) enum Target {
 }
 
 /// Runs the exchange on a blocking thread and hangs it up on cancellation.
+/// A `policy` the caller decoded on its own channel bounds the exchange;
+/// without one the request's command-line policy does.
 pub(crate) async fn call_as_bounded(
     target: &Target,
     request: &command_surface::RunnableRequest,
+    policy: Option<crate::daemon::handler::Policy>,
     cancelled: &tokio_util::sync::CancellationToken,
     caller: command_surface::CallerEvidence,
     parent_deadline_ms: Option<i64>,
     hang_up: &std::sync::Arc<Connection>,
 ) -> io::Result<Answer<Value>> {
-    let mut work = tokio::task::spawn_blocking({
-        let (target, request, hang_up) = (target.clone(), request.clone(), hang_up.clone());
-        move || {
-            let exchange = Exchange {
-                caller,
-                parent_deadline_ms,
-                budget: connection_deadline(&request, parent_deadline_ms),
-                connection: Some(&hang_up),
-                ..Exchange::new(&request)
-            };
-            match target {
-                Target::Daemon(daemon) => exchange.call_ready(&daemon),
-                Target::Socket(path) => answer_with_deadline(exchange.call(&path)),
+    let mut work =
+        tokio::task::spawn_blocking({
+            let (target, request, hang_up) = (target.clone(), request.clone(), hang_up.clone());
+            move || {
+                let exchange =
+                    Exchange::with(&request, caller, parent_deadline_ms, Some(&hang_up), || {
+                        match policy {
+                            Some(policy) => budget(&request, Some(policy), parent_deadline_ms),
+                            None => connection_deadline(&request, parent_deadline_ms),
+                        }
+                    });
+                match target {
+                    Target::Daemon(daemon) => exchange.call_ready(&daemon),
+                    Target::Socket(path) => answer_with_deadline(exchange.call(&path)),
+                }
             }
-        }
-    });
+        });
     tokio::select! {
         answer = &mut work => return answer.map_err(io::Error::other)?,
         () = cancelled.cancelled() => hang_up.hang_up(),
@@ -625,11 +651,7 @@ pub(crate) fn call_streaming(
     budget: Option<Duration>,
     event: impl FnMut(SseEvent) -> io::Result<bool>,
 ) -> io::Result<Option<Answer<Value>>> {
-    let exchange = Exchange {
-        budget,
-        ..Exchange::new(request)
-    };
-    exchange.stream(daemon, event)
+    Exchange::with(request, this_process(), None, None, || budget).stream(daemon, event)
 }
 
 impl Exchange<'_> {

@@ -402,16 +402,14 @@ fn content_row(text: &str, position: u64) -> MessageRow {
 }
 
 fn step_of(rows: Vec<MessageRow>) -> ParseStep {
-    ParseStep {
-        output: Output {
+    ParseStep::whole(
+        Output {
             messages: rows,
             ..Output::default()
         },
-        counts: Default::default(),
-        consumed: 0,
-        start: 0,
-        repeats_whole_conversations: false,
-    }
+        Default::default(),
+        0,
+    )
 }
 
 fn ids(steps: &[ParseStep]) -> Vec<String> {

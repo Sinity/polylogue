@@ -144,7 +144,7 @@ impl<'reader, 'pool> Blobs<'reader, 'pool> {
         self.write_blob(hash, size, |buffer| bytes.read(buffer), stream, check)
     }
     fn sent(&self, hash: BlobHash) -> Result<bool, Error> {
-        Ok(self.seen.source_item(&hash.to_string())?.is_some())
+        Ok(self.seen.metadata(&hash.to_string())?.is_some())
     }
     fn write_blob(
         &mut self,
@@ -198,8 +198,7 @@ impl<'reader, 'pool> Blobs<'reader, 'pool> {
                 base64: String::new(),
             })?;
         }
-        self.seen
-            .push(0..0, hash.0.to_vec(), Some(&hash.to_string()), b"")?;
+        self.seen.remember_metadata(&hash.to_string(), b"")?;
         Ok(())
     }
 }

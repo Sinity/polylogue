@@ -18,6 +18,7 @@ fn invoke(startup: &crate::config::Startup, shell: &str, options: &[&str]) -> (E
     let mut output = vec![];
     let code = super::super::install_with_output(
         &parsed,
+        &serde_json::from_value(parsed.request.arguments.clone()).unwrap(),
         startup,
         true,
         &mut output,

@@ -1,4 +1,4 @@
-//! The stages after a selection, in the order they apply (docs/transforms.md:
+//! The stages after a selection, in the order they apply (docs/query.md:
 //! Transforms, Combining queries). A stage points at the bound transforms it
 //! lowers rather than copying them; the store reads those transforms and
 //! lowers each stage to one statement over the rows entering it.

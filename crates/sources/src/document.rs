@@ -319,9 +319,10 @@ impl Shape {
         } else {
             &mark[..n]
         };
-        serde_json::from_reader::<_, TopLevel>(start.chain(reader))
-            .ok()
-            .map(|top| top.0)
+        let mut de = serde_json::Deserializer::from_reader(start.chain(reader));
+        let node = serde::de::DeserializeSeed::deserialize(Probe { depth: 3 }, &mut de).ok()?;
+        de.end().ok()?;
+        Some(node.into_shape())
     }
 }
 
@@ -336,272 +337,132 @@ fn read_up_to(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     Ok(filled)
 }
 
-struct TopLevel(Shape);
+/// A JSON value as far as recognition reads it: its kind, the kinds of its
+/// known keys when it is an object, and its first element when it is an
+/// array, each to a bounded depth. Everything deeper is skipped unread.
+#[derive(Default)]
+struct Node {
+    kind: Option<Kind>,
+    keys: BTreeMap<ShapeKey, Node>,
+    first: Option<Box<Node>>,
+}
 
-impl<'de> serde::Deserialize<'de> for TopLevel {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
-        #[derive(Default)]
-        struct Object {
-            keys: BTreeMap<ShapeKey, Kind>,
-            first_elements: BTreeMap<ShapeKey, BTreeMap<ShapeKey, Kind>>,
-        }
-        struct Fields;
-        impl<'de> Visitor<'de> for Fields {
-            type Value = Object;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a JSON value")
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                let mut object = Object::default();
-                while let Some(key) = map.next_key::<ShapeKey>()? {
-                    if key == ShapeKey::Unknown {
-                        map.next_value::<IgnoredAny>()?;
-                    } else {
-                        let member = map.next_value::<Member>()?;
-                        object.keys.insert(key, member.kind);
-                        if let Some(first) = member.first_element {
-                            object.first_elements.insert(key, first);
-                        }
-                    }
-                }
-                Ok(object)
-            }
-            fn visit_seq<S: SeqAccess<'de>>(self, _: S) -> Result<Self::Value, S::Error> {
-                Ok(Default::default())
-            }
-            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(Default::default())
-            }
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(Default::default())
-            }
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(Default::default())
-            }
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(Default::default())
-            }
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(Default::default())
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(Default::default())
-            }
-        }
-        struct ShapeVisitor;
-        impl<'de> Visitor<'de> for ShapeVisitor {
-            type Value = Shape;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a JSON value")
-            }
-            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Shape, M::Error> {
-                let object = Fields.visit_map(map)?;
-                Ok(Shape {
-                    top: Some(Kind::Object),
-                    keys: object.keys,
-                    first_elements: object.first_elements,
-                })
-            }
-            fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Shape, S::Error> {
-                let keys = seq
-                    .next_element::<Element>()?
-                    .map(|e| e.0)
-                    .unwrap_or_default();
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(Shape {
-                    top: Some(Kind::Array),
-                    keys,
-                    first_elements: Default::default(),
-                })
-            }
-            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Shape, E> {
-                Ok(Shape {
-                    top: Some(Kind::String),
-                    ..Shape::default()
-                })
-            }
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Shape, E> {
-                Ok(other())
-            }
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Shape, E> {
-                Ok(other())
-            }
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Shape, E> {
-                Ok(other())
-            }
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Shape, E> {
-                Ok(other())
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Shape, E> {
-                Ok(other())
-            }
-        }
-        fn other() -> Shape {
-            Shape {
-                top: Some(Kind::Other),
-                ..Shape::default()
-            }
-        }
-        struct Element(BTreeMap<ShapeKey, Kind>);
-        impl<'de> serde::Deserialize<'de> for Element {
-            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                d.deserialize_any(Fields).map(|object| Element(object.keys))
-            }
-        }
-        /// A known key's value: its kind and, for an array, the keys of its
-        /// first element.
-        struct Member {
-            kind: Kind,
-            first_element: Option<BTreeMap<ShapeKey, Kind>>,
-        }
-        impl<'de> serde::Deserialize<'de> for Member {
-            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                struct MemberVisitor;
-                impl<'de> Visitor<'de> for MemberVisitor {
-                    type Value = Member;
-                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                        f.write_str("a JSON value")
-                    }
-                    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Member, S::Error> {
-                        let first = seq.next_element::<FirstElement>()?.map(|e| e.0);
-                        while seq.next_element::<IgnoredAny>()?.is_some() {}
-                        Ok(Member {
-                            kind: Kind::Array,
-                            first_element: Some(first.unwrap_or_default()),
-                        })
-                    }
-                    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Member, M::Error> {
-                        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                        Ok(Member::of(Kind::Object))
-                    }
-                    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Member, E> {
-                        Ok(Member::of(Kind::String))
-                    }
-                    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Member, E> {
-                        Ok(Member::of(Kind::Other))
-                    }
-                    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Member, E> {
-                        Ok(Member::of(Kind::Other))
-                    }
-                    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Member, E> {
-                        Ok(Member::of(Kind::Other))
-                    }
-                    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Member, E> {
-                        Ok(Member::of(Kind::Other))
-                    }
-                    fn visit_unit<E: serde::de::Error>(self) -> Result<Member, E> {
-                        Ok(Member::of(Kind::Other))
-                    }
-                }
-                d.deserialize_any(MemberVisitor)
-            }
-        }
-        impl Member {
-            fn of(kind: Kind) -> Self {
-                Self {
-                    kind,
-                    first_element: None,
-                }
-            }
-        }
-        /// The keys of an array's first element with the kinds of their
-        /// values, one level deep; empty when the element is not an object.
-        struct FirstElement(BTreeMap<ShapeKey, Kind>);
-        impl<'de> serde::Deserialize<'de> for FirstElement {
-            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                struct Keys;
-                impl<'de> Visitor<'de> for Keys {
-                    type Value = BTreeMap<ShapeKey, Kind>;
-                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                        f.write_str("a JSON value")
-                    }
-                    fn visit_map<M: MapAccess<'de>>(
-                        self,
-                        mut map: M,
-                    ) -> Result<Self::Value, M::Error> {
-                        let mut keys = BTreeMap::new();
-                        while let Some(key) = map.next_key::<ShapeKey>()? {
-                            if key == ShapeKey::Unknown {
-                                map.next_value::<IgnoredAny>()?;
-                            } else {
-                                keys.insert(key, map.next_value::<ValueKind>()?.0);
-                            }
-                        }
-                        Ok(keys)
-                    }
-                    fn visit_seq<S: SeqAccess<'de>>(
-                        self,
-                        mut seq: S,
-                    ) -> Result<Self::Value, S::Error> {
-                        while seq.next_element::<IgnoredAny>()?.is_some() {}
-                        Ok(Default::default())
-                    }
-                    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                        Ok(Default::default())
-                    }
-                    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                        Ok(Default::default())
-                    }
-                    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                        Ok(Default::default())
-                    }
-                    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                        Ok(Default::default())
-                    }
-                    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                        Ok(Default::default())
-                    }
-                    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                        Ok(Default::default())
-                    }
-                }
-                d.deserialize_any(Keys).map(FirstElement)
-            }
-        }
-        d.deserialize_any(ShapeVisitor).map(TopLevel)
+impl Node {
+    fn kinds(&self) -> BTreeMap<ShapeKey, Kind> {
+        self.keys
+            .iter()
+            .filter_map(|(key, node)| Some((*key, node.kind?)))
+            .collect()
     }
 }
 
-struct ValueKind(Kind);
+/// Reads a [`Node`], looking `depth` levels into objects and arrays.
+#[derive(Clone, Copy)]
+struct Probe {
+    depth: u8,
+}
 
-impl<'de> serde::Deserialize<'de> for ValueKind {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
-        struct MemberVisitor;
-        impl<'de> Visitor<'de> for MemberVisitor {
-            type Value = Kind;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a JSON value")
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Kind, M::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(Kind::Object)
-            }
-            fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Kind, S::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(Kind::Array)
-            }
-            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Kind, E> {
-                Ok(Kind::String)
-            }
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Kind, E> {
-                Ok(Kind::Other)
-            }
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Kind, E> {
-                Ok(Kind::Other)
-            }
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Kind, E> {
-                Ok(Kind::Other)
-            }
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Kind, E> {
-                Ok(Kind::Other)
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Kind, E> {
-                Ok(Kind::Other)
+impl<'de> serde::de::DeserializeSeed<'de> for Probe {
+    type Value = Node;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Node, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for Probe {
+    type Value = Node;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Node, M::Error> {
+        use serde::de::IgnoredAny;
+        let mut node = Node::of(Kind::Object);
+        if self.depth == 0 {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            return Ok(node);
+        }
+        let inner = Probe {
+            depth: self.depth - 1,
+        };
+        while let Some(key) = map.next_key::<ShapeKey>()? {
+            if key == ShapeKey::Unknown {
+                map.next_value::<IgnoredAny>()?;
+            } else {
+                node.keys.insert(key, map.next_value_seed(inner)?);
             }
         }
-        d.deserialize_any(MemberVisitor).map(ValueKind)
+        Ok(node)
+    }
+    fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut seq: S) -> Result<Node, S::Error> {
+        let mut node = Node::of(Kind::Array);
+        if self.depth > 0 {
+            node.first = seq
+                .next_element_seed(Probe {
+                    depth: self.depth - 1,
+                })?
+                .map(Box::new);
+        }
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(node)
+    }
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Node, E> {
+        Ok(Node::of(Kind::String))
+    }
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Node, E> {
+        Ok(Node::of(Kind::Other))
+    }
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Node, E> {
+        Ok(Node::of(Kind::Other))
+    }
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Node, E> {
+        Ok(Node::of(Kind::Other))
+    }
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Node, E> {
+        Ok(Node::of(Kind::Other))
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Node, E> {
+        Ok(Node::of(Kind::Other))
+    }
+}
+
+impl Node {
+    fn of(kind: Kind) -> Self {
+        Self {
+            kind: Some(kind),
+            ..Self::default()
+        }
+    }
+
+    /// The recognition shape of a top-level value read to depth 3: a
+    /// top-level object's member arrays keep their first element's keys; a
+    /// top-level array contributes its first element's keys.
+    fn into_shape(self) -> Shape {
+        match self.kind {
+            Some(Kind::Object) => Shape {
+                top: self.kind,
+                keys: self.kinds(),
+                first_elements: self
+                    .keys
+                    .iter()
+                    .filter(|(_, node)| node.kind == Some(Kind::Array))
+                    .map(|(key, node)| {
+                        (
+                            *key,
+                            node.first.as_deref().map(Node::kinds).unwrap_or_default(),
+                        )
+                    })
+                    .collect(),
+            },
+            Some(Kind::Array) => Shape {
+                top: self.kind,
+                keys: self.first.as_deref().map(Node::kinds).unwrap_or_default(),
+                first_elements: BTreeMap::new(),
+            },
+            top => Shape {
+                top,
+                ..Shape::default()
+            },
+        }
     }
 }
 

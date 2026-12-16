@@ -1,5 +1,5 @@
 //! `sum_<field>`, `unknown_<field>` and `pending_<field>`
-//! (docs/transforms.md, `agg`): the sum counts every selected session's
+//! (docs/query.md#transforms, `agg`): the sum counts every selected session's
 //! rows whether its summary is computed or not, a message count is never
 //! unknown, and `pending_<field>` counts the sessions whose summary is not
 //! computed yet.

@@ -207,7 +207,19 @@ fn fields_expose_their_construct() {
         .iter()
         .find(|e| e["name"] == "clustered_time")
         .unwrap();
-    assert_eq!(field["construct"]["name"], "session_span");
+    assert_eq!(field["construct"], "session_span");
+    let declarations: Vec<_> = page["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["construct_declaration"]["name"] == "session_span")
+        .collect();
+    assert_eq!(declarations.len(), 1);
+    assert!(
+        declarations[0]["construct_declaration"]
+            .get("tests")
+            .is_none()
+    );
 }
 
 /// `help capabilities` (docs/interfaces.md, Operation table) publishes what

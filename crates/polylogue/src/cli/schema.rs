@@ -11,26 +11,18 @@ use std::{
 pub fn diff(
     _: &Command,
     values: &command_surface::ParsedCommand,
+    arguments: crate::cli::local::arguments::SchemaDiff,
     output: crate::config::OutputConfig,
     json: bool,
 ) -> ExitCode {
     run(values, json, output, || {
-        let read = |name| -> Result<Inference, String> {
-            let file = File::open(
-                values
-                    .request
-                    .arguments
-                    .get(name)
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_default(),
-            )
-            .map_err(|_| format!("cannot read {name} schema"))?;
+        let read = |name, path: &str| -> Result<Inference, String> {
+            let file = File::open(path).map_err(|_| format!("cannot read {name} schema"))?;
             serde_json::from_reader(BufReader::new(file))
                 .map_err(|_| format!("invalid {name} schema artifact"))
         };
-        let before = read("before")?;
-        let after = read("after")?;
+        let before = read("before", &arguments.before)?;
+        let after = read("after", &arguments.after)?;
         let mut origins = serde_json::Map::new();
         let mut reasons = std::collections::BTreeSet::new();
         if before.selection != after.selection {

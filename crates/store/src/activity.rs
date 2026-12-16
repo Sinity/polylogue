@@ -147,7 +147,7 @@ pub struct Statement {
 pub(crate) enum Connection {
     /// A write connection to `index.db` or for setup.
     Writer,
-    /// The writer's connection to `archive.db`.
+    /// A writer's connection to one archive file.
     ArchiveWriter,
     /// A read-only connection.
     Reader,
@@ -428,6 +428,7 @@ pub(crate) fn trace_statements(conn: &rusqlite::Connection, connection: Connecti
             state = Box::into_raw(Box::new(ConnectionTrace {
                 connection,
                 texts: std::collections::HashMap::new(),
+                #[cfg(test)]
                 texts_read: 0,
             }));
             ffi::sqlite3_set_clientdata(
@@ -464,6 +465,7 @@ struct ConnectionTrace {
     /// The SQL text of each prepared statement seen, by its handle.
     texts: std::collections::HashMap<usize, Arc<str>>,
     /// How many times a statement's text was read from SQLite.
+    #[cfg(test)]
     texts_read: u64,
 }
 
@@ -483,7 +485,10 @@ impl ConnectionTrace {
             return Some(Arc::clone(text));
         }
         let text = statement_text(stmt)?;
-        self.texts_read += 1;
+        #[cfg(test)]
+        {
+            self.texts_read += 1;
+        }
         if self.texts.len() >= KEPT_TEXTS {
             self.texts.clear();
         }

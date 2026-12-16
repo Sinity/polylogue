@@ -513,7 +513,7 @@ fn status_carries_the_recent_log_and_log_returns_every_kept_record() {
 /// each arrive within the status class's default deadline, also while every
 /// read connection is held, as reads waiting on a disk busy with the
 /// writer's I/O hold them (docs/operations.md#status,
-/// docs/latency.md#warm-state).
+/// docs/operations.md#the-daemons-cache).
 #[test]
 fn status_answers_within_its_default_deadline_while_a_pass_ingests_a_large_corpus() {
     use polylogue_store::fault::{self, Action};

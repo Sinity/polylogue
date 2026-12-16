@@ -21,6 +21,7 @@ fn install_zsh_dry_run_prints_completion_script() {
     assert_eq!(
         install_with_output(
             &parsed,
+            &serde_json::from_value(parsed.request.arguments.clone()).unwrap(),
             &startup,
             false,
             &mut output,
@@ -58,6 +59,7 @@ fn install_harness_writes_hooks() {
     assert_eq!(
         install_with_output(
             &parsed,
+            &serde_json::from_value(parsed.request.arguments.clone()).unwrap(),
             &startup,
             true,
             &mut output,
@@ -112,6 +114,7 @@ fn chrome_install(startup: &crate::config::Startup, options: &[&str]) -> (ExitCo
     let mut output = Vec::new();
     let exit = install_with_output(
         &parsed,
+        &serde_json::from_value(parsed.request.arguments.clone()).unwrap(),
         startup,
         true,
         &mut output,

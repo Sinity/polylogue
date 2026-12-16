@@ -1,6 +1,6 @@
 use super::*;
 
-fn invoke(archive: &HomePaths, tool: Tool, call: Value) -> (String, Answer<Value>, bool) {
+fn invoke(archive: &HomePaths, tool: ToolAccess, call: Value) -> (String, Answer<Value>, bool) {
     let (text, structured, failed) = call_with_limit(
         archive,
         tool.name(),
@@ -18,7 +18,7 @@ fn mcp_rows_default_operation() {
     let daemon = test_daemon::start("a prompt for the listing");
     let (text, answer, failed) = invoke(
         daemon.daemon.archive.paths(),
-        Tool::Read,
+        ToolAccess::Read,
         json!({"arguments":{"selection":"sessions"}}),
     );
     assert!(!failed, "{text}");
@@ -53,7 +53,7 @@ fn mcp_listing_pages_carry_their_offset_and_previous_cursor() {
         if let Some(cursor) = cursor {
             call["cursor"] = json!(cursor);
         }
-        let (text, answer, failed) = invoke(daemon.daemon.archive.paths(), Tool::Read, call);
+        let (text, answer, failed) = invoke(daemon.daemon.archive.paths(), ToolAccess::Read, call);
         assert!(!failed, "{text}");
         answer.value().unwrap()["reply"].clone()
     };
@@ -102,21 +102,28 @@ fn mcp_listing_text_pages_by_runnable_calls() {
     };
     let (first, _, failed) = invoke(
         archive,
-        Tool::Read,
+        ToolAccess::Read,
         json!({"arguments":{"selection":"sessions | sort by id","fields":["id"],"page_size":2}}),
     );
     assert!(!failed, "{first}");
     assert!(!first.contains("--cursor"), "{first}");
     assert!(first.contains("\nshown 2 of 3\n"), "{first}");
-    let (second, answer, failed) = invoke(archive, Tool::Read, call_labelled(&first, "next page"));
+    let (second, answer, failed) = invoke(
+        archive,
+        ToolAccess::Read,
+        call_labelled(&first, "next page"),
+    );
     assert!(!failed, "{second}");
     assert_eq!(
         answer.value().unwrap()["reply"]["rows"],
         json!([{"id":"claude-code:s3"}])
     );
     assert!(!second.contains("next: next page"), "{second}");
-    let (back, answer, failed) =
-        invoke(archive, Tool::Read, call_labelled(&second, "previous page"));
+    let (back, answer, failed) = invoke(
+        archive,
+        ToolAccess::Read,
+        call_labelled(&second, "previous page"),
+    );
     assert!(!failed, "{back}");
     assert_eq!(answer.value().unwrap()["reply"]["offset"], 0);
     assert_eq!(answer.envelope.shown, Some(2));
@@ -126,10 +133,14 @@ fn mcp_listing_text_pages_by_runnable_calls() {
 fn mcp_retry_without_request_id_repeats() {
     let daemon = test_daemon::start("a prompt for the note");
     let call = json!({"arguments":{"selection":"session:claude-code:s1","steps":[{"verb":"note","text":"The timeout follows the read."}]}});
-    let (_, first, failed) = invoke(daemon.daemon.archive.paths(), Tool::Write, call.clone());
+    let (_, first, failed) = invoke(
+        daemon.daemon.archive.paths(),
+        ToolAccess::Write,
+        call.clone(),
+    );
     assert!(!failed, "{first:?}");
     // Moving a retry to a larger tool keeps the home tool's request identity.
-    let (_, second, failed) = invoke(daemon.daemon.archive.paths(), Tool::Act, call);
+    let (_, second, failed) = invoke(daemon.daemon.archive.paths(), ToolAccess::Act, call);
     assert!(!failed, "{second:?}");
     let first = first.value().unwrap();
     let second = second.value().unwrap();
@@ -144,7 +155,7 @@ fn mcp_retry_without_request_id_repeats() {
     // A client that sends `"request_id": null` gives no request ID either.
     let mut with_null = json!({"arguments":{"selection":"session:claude-code:s1","steps":[{"verb":"note","text":"The timeout follows the read."}]}});
     with_null["request_id"] = Value::Null;
-    let (_, third, failed) = invoke(daemon.daemon.archive.paths(), Tool::Write, with_null);
+    let (_, third, failed) = invoke(daemon.daemon.archive.paths(), ToolAccess::Write, with_null);
     assert!(!failed, "{third:?}");
     assert_eq!(
         third.value().unwrap()["reply"]["steps"][0]["outcome"]["reply"]["reply"]["repeat"],
@@ -152,7 +163,7 @@ fn mcp_retry_without_request_id_repeats() {
     );
     let (_, notes, failed) = invoke(
         daemon.daemon.archive.paths(),
-        Tool::Read,
+        ToolAccess::Read,
         json!({"arguments":{"selection":"annotations where kind:note"}}),
     );
     assert!(!failed, "{notes:?}");
@@ -165,7 +176,7 @@ fn read_tool_refuses_write_step() {
     let call = json!({"arguments":{"selection":"session:claude-code:s1","steps":[{"verb":"note","text":"A note."}]},"deadline":null});
     let (text, answer, failed) = invoke(
         &polylogue_store::paths::HomePaths::of(directory.path()),
-        Tool::Read,
+        ToolAccess::Read,
         call.clone(),
     );
     assert!(failed);
@@ -192,7 +203,7 @@ fn write_tool_runs_read_operations() {
     let daemon = test_daemon::start("a prompt for status");
     let (_, answer, failed) = invoke(
         daemon.daemon.archive.paths(),
-        Tool::Write,
+        ToolAccess::Write,
         json!({"operation":"status","arguments":{}}),
     );
     assert!(!failed, "{answer:?}");
@@ -214,7 +225,11 @@ fn needs_all_next_call_adds_all() {
         2,
     );
     let call = json!({"arguments":{"selection":"sessions","steps":[{"verb":"tag","name":"later"}]},"deadline":null,"request_id":"all-required"});
-    let (text, answer, failed) = invoke(daemon.daemon.archive.paths(), Tool::Write, call.clone());
+    let (text, answer, failed) = invoke(
+        daemon.daemon.archive.paths(),
+        ToolAccess::Write,
+        call.clone(),
+    );
     assert!(failed, "{text}");
     assert_eq!(answer.failure().unwrap().code.as_deref(), Some("needs_all"));
     assert_eq!(answer.envelope.next.len(), 1);
@@ -226,7 +241,7 @@ fn needs_all_next_call_adds_all() {
     assert_eq!(next.deadline, command_surface::Deadline::None);
     let (text, answer, failed) = invoke(
         daemon.daemon.archive.paths(),
-        Tool::Write,
+        ToolAccess::Write,
         crate::commands::declarations().mcp_call(next).unwrap()["arguments"].clone(),
     );
     assert!(!failed, "{text}");
@@ -241,7 +256,7 @@ fn mcp_step_failure_keeps_undo_and_skipped_steps() {
     let daemon = test_daemon::start("a prompt for step reports");
     let (text, answer, failed) = invoke(
         daemon.daemon.archive.paths(),
-        Tool::Write,
+        ToolAccess::Write,
         json!({"arguments":{
         "selection":"session:claude-code:s1","steps":[
             {"verb":"note","text":"A note."},
@@ -271,7 +286,7 @@ fn mcp_read_step_renders_archive_text() {
     let daemon = test_daemon::start("a prompt in the shared read renderer");
     let (text, answer, failed) = invoke(
         daemon.daemon.archive.paths(),
-        Tool::Read,
+        ToolAccess::Read,
         json!({"arguments":{"selection":"session:claude-code:s1","steps":[{"verb":"read"}]}}),
     );
     assert!(!failed, "{answer:?}");
@@ -287,7 +302,7 @@ fn mcp_follow_returns_paged_call() {
     let daemon = test_daemon::start("a prompt in the finite read after follow");
     let (_, answer, failed) = invoke(
         daemon.daemon.archive.paths(),
-        Tool::Read,
+        ToolAccess::Read,
         json!({"arguments":{"selection":"session:claude-code:s1","steps":[{"verb":"read","follow":true,"view":"dialogue","budget":128}]}}),
     );
     assert!(failed);
@@ -307,7 +322,7 @@ fn mcp_follow_returns_paged_call() {
     );
     let (text, read, failed) = invoke(
         daemon.daemon.archive.paths(),
-        Tool::Read,
+        ToolAccess::Read,
         crate::commands::declarations().mcp_call(next).unwrap()["arguments"].clone(),
     );
     assert!(!failed, "{read:?}");
@@ -326,7 +341,7 @@ fn set_listing_is_read_access() {
     let daemon = test_daemon::start("a prompt for setting access");
     let (_, catalog, failed) = invoke(
         daemon.daemon.archive.paths(),
-        Tool::Read,
+        ToolAccess::Read,
         json!({"operation":"set","arguments":{}}),
     );
     assert!(!failed, "{catalog:?}");
@@ -338,14 +353,22 @@ fn set_listing_is_read_access() {
     assert_eq!(listed["value"], json!({"type":"boolean","value":false}));
 
     let show = json!({"operation":"set","arguments":{"key":"browser.actions"}});
-    let (_, current, failed) = invoke(daemon.daemon.archive.paths(), Tool::Read, show.clone());
+    let (_, current, failed) = invoke(
+        daemon.daemon.archive.paths(),
+        ToolAccess::Read,
+        show.clone(),
+    );
     assert!(!failed, "{current:?}");
     let current = current.value().unwrap().clone();
     assert_eq!(current["key"], "browser.actions");
     assert_eq!(current["value"], json!({"type":"boolean","value":false}));
 
     let call = json!({"operation":"set","arguments":{"key":"browser.actions","value":"on"}});
-    let (text, refused, failed) = invoke(daemon.daemon.archive.paths(), Tool::Read, call.clone());
+    let (text, refused, failed) = invoke(
+        daemon.daemon.archive.paths(),
+        ToolAccess::Read,
+        call.clone(),
+    );
     assert!(failed, "{text}");
     assert_eq!(
         refused.failure().unwrap().message,
@@ -362,7 +385,7 @@ fn set_listing_is_read_access() {
     .unwrap();
     assert_eq!(corrected["operation"], "set", "{}", next.label);
     assert_eq!(corrected["arguments"], call["arguments"], "{}", next.label);
-    let (_, unchanged, failed) = invoke(daemon.daemon.archive.paths(), Tool::Read, show);
+    let (_, unchanged, failed) = invoke(daemon.daemon.archive.paths(), ToolAccess::Read, show);
     assert!(!failed, "{unchanged:?}");
     assert_eq!(unchanged.value().unwrap(), &current);
 }
@@ -373,7 +396,7 @@ fn import_provider_is_act_access() {
     let archive = polylogue_store::paths::HomePaths::of(directory.path());
     for provider in ["chatgpt", "claude-ai", "gemini", "grok"] {
         let call = json!({"operation":"import","arguments":{"paths":[provider]}});
-        let (text, refused, failed) = invoke(&archive, Tool::Write, call.clone());
+        let (text, refused, failed) = invoke(&archive, ToolAccess::Write, call.clone());
         assert!(failed, "{provider}: {text}");
         assert_eq!(
             refused.failure().unwrap().message,
@@ -388,7 +411,7 @@ fn import_provider_is_act_access() {
                 .unwrap();
         assert_eq!(corrected["operation"], "import");
         assert_eq!(corrected["arguments"], call["arguments"]);
-        let (_, accepted, failed) = invoke(&archive, Tool::Act, corrected);
+        let (_, accepted, failed) = invoke(&archive, ToolAccess::Act, corrected);
         assert!(failed);
         assert_eq!(
             accepted.failure().unwrap().code.as_deref(),
@@ -397,14 +420,14 @@ fn import_provider_is_act_access() {
 
         let (text, path, failed) = invoke(
             &archive,
-            Tool::Write,
+            ToolAccess::Write,
             json!({"operation":"import","arguments":{"paths":[format!("./{provider}")]}}),
         );
         assert!(failed, "{provider}: {text}");
         assert_eq!(path.failure().unwrap().code.as_deref(), Some("not_running"));
 
         let named = json!({"operation":"import","arguments":{"provider":provider}});
-        let (text, refused, failed) = invoke(&archive, Tool::Write, named.clone());
+        let (text, refused, failed) = invoke(&archive, ToolAccess::Write, named.clone());
         assert!(failed, "{provider}: {text}");
         assert_eq!(
             refused.failure().unwrap().message,
@@ -514,7 +537,7 @@ fn mcp_selection_of_a_saved_name_is_its_saved_query() {
     // As a search, `recent` matches no word of the prompt.
     let (text, answer, failed) = invoke(
         archive,
-        Tool::Read,
+        ToolAccess::Read,
         json!({"arguments":{"selection":"recent"}}),
     );
     assert!(!failed, "{text}");
@@ -525,7 +548,7 @@ fn mcp_selection_of_a_saved_name_is_its_saved_query() {
     // `waiting` is also a field, which the query language refuses bare.
     let (text, answer, failed) = invoke(
         archive,
-        Tool::Read,
+        ToolAccess::Read,
         json!({"arguments":{"selection":"waiting"}}),
     );
     assert!(!failed, "{text}");
@@ -535,13 +558,13 @@ fn mcp_selection_of_a_saved_name_is_its_saved_query() {
     );
     let (text, _, failed) = invoke(
         archive,
-        Tool::Write,
+        ToolAccess::Write,
         json!({"arguments":{"selection":"sessions where origin:claude-code","steps":[{"verb":"save","name":"mine"}]}}),
     );
     assert!(!failed, "{text}");
     let (text, answer, failed) = invoke(
         archive,
-        Tool::Read,
+        ToolAccess::Read,
         json!({"arguments":{"selection":"mine"}}),
     );
     assert!(!failed, "{text}");
@@ -553,7 +576,7 @@ fn preview_refusal_is_advice_without_an_execution_error() {
     let daemon = test_daemon::start("preview a read");
     let (text, answer, failed) = invoke(
         daemon.daemon.archive.paths(),
-        Tool::Read,
+        ToolAccess::Read,
         json!({"arguments":{"selection":"session:claude-code:s1","dry_run":true,
             "steps":[{"verb":"read","show":["unknown-kind"]}]}}),
     );

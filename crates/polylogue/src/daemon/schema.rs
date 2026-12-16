@@ -293,7 +293,7 @@ fn observe_bytes(
     } else {
         match (spec.open)(Path::new(path)).ok_or("unsupported_framing")? {
             Parse::Lines(_) => Framing::Lines,
-            Parse::CaptureLog(_) => Framing::CaptureLog,
+            Parse::CaptureLog(_) => return Err("browser_capture_format"),
             Parse::Document(_) | Parse::Export(_) => {
                 loop {
                     let buf = bytes.fill_buf().map_err(|_| "input_read")?;
