@@ -444,6 +444,13 @@ pub const MESSAGE_HAS: [HasValue; 4] = [
     },
 ];
 
+/// The server in a qualified MCP tool name. A plain tool has no server.
+pub(crate) fn mcp_server_name(tool: &str) -> String {
+    format!(
+        "CASE WHEN {tool} LIKE 'mcp\\_\\_%' ESCAPE '\\' AND instr(substr({tool}, 6), '__') > 0 THEN substr({tool}, 6, instr(substr({tool}, 6), '__') - 1) END"
+    )
+}
+
 macro_rules! field_rules {
     ($($(#[$doc:meta])* $id:ident = $declaration:expr => $rule:expr,)*) => {
         /// How the store reads each published field.

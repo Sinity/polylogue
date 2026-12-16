@@ -684,6 +684,8 @@ macro_rules! polylogue_field_declarations {
                 => Rule::NONE.custom(custom::model).sql(
                         "(SELECT x.model FROM message x WHERE x.session_pk = {s}.pk AND x.model IS NOT NULL GROUP BY x.model ORDER BY count(*) DESC LIMIT 1)",
                     ),
+            SessionsProject = sp(Sessions, "project", "the name in a project:NAME session tag")
+                => Rule::NONE.custom(custom::project),
             SessionsTag = sp(
                     Sessions,
                     "tag",
@@ -1037,9 +1039,7 @@ macro_rules! polylogue_field_declarations {
                     "mcp_server",
                     "for MCP tools, the server part of the name",
                 )
-                => Rule::NONE.custom(custom::mcp_server).sql(
-                        "CASE WHEN {t}.tool LIKE 'mcp\\_\\_%' ESCAPE '\\' AND instr(substr({t}.tool, 6), '__') > 0 THEN substr({t}.tool, 6, instr(substr({t}.tool, 6), '__') - 1) END",
-                    ),
+                => Rule::NONE.custom(custom::mcp_server).sql_fn(|a| mcp_server_name(&format!("{}.tool", a.t))),
             ToolCallsAction = v(
                     ToolCalls,
                     "action",
