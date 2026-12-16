@@ -46,6 +46,7 @@
           pkgs.zip
           pkgs.zstd
           pkgs.dbus
+          pkgs.util-linux
           pkgs.sqlite
           pkgs.zsh
           pkgs.fish
