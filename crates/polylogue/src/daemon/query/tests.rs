@@ -836,14 +836,22 @@ fn hidden_logical_root_still_counts_in_a_measurement() {
 }
 
 #[test]
-fn saved_session_activity_keeps_the_selected_scope() {
+fn native_hydration_preserves_logical_and_physical_activity_at_the_same_address() {
     let archive = logical_work();
     let pool = archive.reads().unwrap();
     let reader = pool.reader().unwrap();
-    for text in ["sessions", "sessions where physical:true"] {
-        let listed = run(&reader, ask(text)).unwrap();
+    // The root worked on the first day, and its fork on the fifth.
+    for (text, activity) in [
+        ("sessions where cwd:/w/a", "2026-10-05T10:00:00Z"),
+        (
+            "sessions where physical:true cwd:/w/a",
+            "2026-10-01T10:00:00Z",
+        ),
+    ] {
         let saved = save_rows(&reader, ask(text)).unwrap();
-        assert_eq!(saved["rows"], listed["rows"], "{text}");
+        let row = &saved["rows"][0];
+        assert_eq!(row["id"], "codex:work-root", "{text}");
+        assert_eq!(row["last_active"], activity, "{text}");
     }
 }
 
