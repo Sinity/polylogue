@@ -3,8 +3,8 @@
 //! `daemon::verbs`, acts on live sessions in `acts`, the browser extension's
 //! in `browser`.
 use super::{
-    Failure, advisory_silence, context, delivery_event, error, ok, query_targets_in,
-    repeated_request, status, store_error, write, write_from_read,
+    Failure, advisory_silence, context, delivery_event, error, query_targets_in, repeated_request,
+    status, store_error, write, write_from_read,
 };
 use crate::brief::BriefRequest;
 use crate::cli::print;
