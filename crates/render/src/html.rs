@@ -451,6 +451,12 @@ fn item_markup(
             ItemKind::Call { call } => { details class="tool-call" open[call.input.is_some() || call.output.is_some()] { summary { (call_line(call)) } @if let Some(error)=&call.error_line { p class="error" { (error) } } @if let Some(input)=&call.input { pre class="input" { (serde_json::to_string_pretty(input).expect("JSON serializes")) } } @if let Some(output)=&call.output { pre class="output" { (output) } } @if let Some(excerpt)=&call.output_excerpt { @for part in &excerpt.parts { @match part { OutputPart::Text {text,..}=>{ pre { (text) } }, OutputPart::Omission {lines,characters,..}=>{ p class="omission" { (crate::encode::skipped_text(*lines, *characters)) } } } } @if let Some(open)=&excerpt.open { (ready(open, commands)?) } } @if let Some(e)=&call.edit { (edit(e)) } @if let Some(child)=&call.child { (card(&Card::Delegation { card:child.clone() }, rendering)?) } } },
             ItemKind::Attachment { attachment,supplied_by,availability,link,inline_bytes,verified_hash,open } => { @if let Some(src)=inline_image(attachment,inline_bytes.as_deref(),verified_hash.as_ref(),inline_limit) { img src=(src) alt=(attachment.name.as_deref().unwrap_or("attachment")); } p class="attachment" { "▣ " @if let Some(url)=link.as_deref().filter(|url|safe_url(url)) { a href=(url) { (attachment.name.as_deref().unwrap_or("attachment")) } } @else { (attachment.name.as_deref().unwrap_or("attachment")) } " (" (crate::encode::attachment_details(attachment)) ")" @for note in attachment_notes(supplied_by, availability) { " · " (note) } @if let Some(open)=open { " " (ready(open, commands)?) } } },
             ItemKind::LinkIssue { issue } => { aside class="indicator link-issue" { "Parents incomplete: " (issue) } },
+            ItemKind::Comparison{prompt,columns} => {
+                table { @if let Some(prompt)=prompt { caption { (prompt) } }
+                    thead { tr { @for column in columns { th { (&column.label) } } } }
+                    tbody { tr { @for column in columns { td { pre { (column.answer.as_deref().unwrap_or("No answer recorded")) } } } } }
+                }
+            },
             ItemKind::Other { type_name,data } => { @match notes(type_name, data, rendering) {
                 Some(notes) => { (notes) details { summary { "Stored record" } pre { (serde_json::to_string_pretty(data).expect("JSON serializes")) } } },
                 None => { details { summary { (type_name) } pre { (serde_json::to_string_pretty(data).expect("JSON serializes")) } } },

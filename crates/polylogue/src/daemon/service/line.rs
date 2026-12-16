@@ -193,7 +193,7 @@ impl Operation for Line {
             return Ok(answer.map(LineAnswer::Steps));
         }
         if rows.dry_run {
-            let resolved = summary(&selection);
+            let resolved = visible_rows(&selection, &rows.steps);
             let steps = rows
                 .steps
                 .iter()
@@ -638,6 +638,26 @@ fn refused_surface(rows: &Rows, call: &Call<'_>) -> Result<Option<Failure>, Fail
 
 /// The refusals of a line's shape, before anything resolves.
 fn check(rows: &Rows, given: &LineSubject) -> Result<(), Failure> {
+    for step in &rows.steps {
+        if let Step::Read(read) = step
+            && read.options.view == polylogue_model::read::View::Compare
+            && (read.delivery.streams() || read.follow || read.fixed_run.is_some())
+        {
+            return Err(Failure::bad_request("compare needs a paged reading"));
+        }
+        if (matches!(step,Step::Read(r) if r.options.blind)
+            || matches!(step,Step::Judge(j) if j.seed.is_some()))
+            && (rows.steps.len() != 1
+                || !matches!(
+                    given,
+                    LineSubject::Reference(Reference::Result { row: None, .. })
+                ))
+        {
+            return Err(Failure::bad_request(
+                "blind comparisons need a single step on a kept result. First run save, then result:ID read --view compare --blind",
+            ));
+        }
+    }
     if rows.picked.is_some()
         && (!matches!(given, LineSubject::References(_)) || rows.steps.is_empty() || picking(rows))
     {
@@ -947,16 +967,20 @@ fn resolve(given: LineSubject, rows: &Rows, call: &Call<'_>) -> Result<Selection
         &given,
         LineSubject::Reference(Reference::Result { row: None, .. })
     ) && matches!(steps, [Step::Save(save)] if save.places() && save.fixed && !save.live);
+    let compare=steps.iter().any(|step|matches!(step,Step::Read(read) if read.options.view==polylogue_model::read::View::Compare));
     let result_rows = matches!(&given, LineSubject::Reference(Reference::Result { .. }))
         && !places_result
-        && (steps.len() > 1 || steps.iter().any(|step| step.access() > ToolAccess::Read));
+        && (compare
+            || steps.len() > 1
+            || steps.iter().any(|step| step.access() > ToolAccess::Read));
     // Keeping rows as a saved result retains them; placing them on a page
     // takes their references only.
     let keeps_rows = steps
         .iter()
         .any(|step| matches!(step, Step::Save(save) if !save.places()));
     let capture = pick || result_rows || keeps_rows;
-    let needed = steps.len() > 1
+    let needed = compare
+        || steps.len() > 1
         || steps.iter().any(|step| {
             (step.access() > ToolAccess::Read
                 && !matches!(step, Step::Save(save) if save.places() && save.live))
@@ -1038,6 +1062,16 @@ fn resolve(given: LineSubject, rows: &Rows, call: &Call<'_>) -> Result<Selection
         resolved: accepted.references,
         retained: accepted.retained,
     })
+}
+
+fn visible_rows(selection: &Selection, steps: &[Step]) -> Option<ResolvedRows> {
+    if steps.iter().any(|s| {
+        matches!(s,Step::Read(r) if r.options.blind)
+            || matches!(s,Step::Judge(j) if j.seed.is_some())
+    }) {
+        return None;
+    }
+    summary(selection)
 }
 
 /// The resolved rows as the answer states them.
@@ -1179,7 +1213,7 @@ fn execute_steps(
     let mut envelope = Envelope::default();
     let mut outcome = Outcome::Empty(());
 
-    let mut resolved = summary(selection);
+    let mut resolved = visible_rows(selection, &steps);
     let mut after_write = None;
     for (index, step) in steps.into_iter().enumerate() {
         let verb = step.verb();

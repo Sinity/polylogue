@@ -217,6 +217,13 @@ pub struct MessageHeader {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct ComparedAnswer {
+    pub label: String,
+    pub answer: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ReadItem {
     pub source: Source,
     pub kind: ItemKind,
@@ -224,6 +231,10 @@ pub struct ReadItem {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ItemKind {
+    Comparison {
+        prompt: Option<String>,
+        columns: Vec<ComparedAnswer>,
+    },
     LinkIssue {
         issue: super::ParentIssue,
     },

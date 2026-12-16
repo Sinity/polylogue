@@ -641,6 +641,8 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
             K::Comparison => Value::Comparison(Box::new(Comparison {
                 verdict: Verdict::Tie,
                 rubric: None,
+                blind: None,
+                reason: None,
             })),
             K::Rubric => Value::Rubric(Box::new(Rubric {
                 instructions: "Assess clarity".into(),

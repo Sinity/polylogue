@@ -451,6 +451,18 @@ impl<'a, W: Write> Encoder<'a, W> {
             ItemKind::LinkIssue { issue } => {
                 self.line(&format!("Parents incomplete: {issue}"))?;
             }
+            ItemKind::Comparison { prompt, columns } => {
+                if let Some(prompt) = prompt {
+                    self.line(prompt)?;
+                }
+                for column in columns {
+                    self.line(&column.label)?;
+                    self.literal(
+                        column.answer.as_deref().unwrap_or("No answer recorded"),
+                        "text",
+                    )?;
+                }
+            }
             ItemKind::Other { type_name, data } => {
                 self.line(type_name)?;
                 self.literal(&serde_json::to_string_pretty(data)?, "json")?;

@@ -1,4 +1,5 @@
 mod annotation_edits;
+mod compare;
 mod paging;
 mod query_words;
 mod read_after_write;

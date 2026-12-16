@@ -67,7 +67,8 @@ record!(Forecast {
 });
 record!(Blind {order:u64,hidden:Vec<String>,seed:Option<String>});
 record!(Judgment {reason:Option<String>,blind:Option<Blind>});
-record!(Comparison {verdict:Verdict,rubric:Option<Reference>});
+record!(BlindComparison {result:Reference,seed:u64,labels:BTreeMap<String,Reference>,hidden:Vec<String>});
+record!(Comparison {verdict:Verdict,rubric:Option<Reference>,blind:Option<BlindComparison>,reason:Option<String>});
 record!(Rubric {instructions:String,unit_query:String,fields:Vec<Field>,abstain:bool,confidence:bool,rationale:Option<bool>});
 record!(Field {name:String,value_type:FieldType,enum_values:Option<Vec<Json>>,minimum:Option<serde_json::Number>,maximum:Option<serde_json::Number>,required:Option<bool>,description:Option<String>});
 record!(RubricRun {rubric:Option<Reference>,population:Option<Reference>,counts:BTreeMap<String,u64>});

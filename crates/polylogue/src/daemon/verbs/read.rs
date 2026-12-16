@@ -40,6 +40,9 @@ impl Verb for Read {
                 command_surface::TokenBudget::Default => ReadBudget::Default,
             };
         }
+        if step.options.view == polylogue_model::read::View::Compare {
+            return super::compare::read(step, selection, call);
+        }
         if step.follow {
             return Err(Reason::FollowStreams {}.into());
         }

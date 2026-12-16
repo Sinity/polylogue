@@ -232,8 +232,6 @@ An alternate is another rendering of content: a translation, transliteration, si
 
 ## Compare and blind
 
-Planned, not built: the `compare` view, `--align` and `--blind` are designed below but not implemented.
-
 The `compare` view shows two or more rows side by side, each column with its header facts: `polylogue '@1,2' read --view compare`. `--align` chooses how rows line up: `prompt` (the default, matching prompts), `lineage` (shared ancestry: a fork and its parent from the branch point), `time` (wall-clock time) or `file` (edits to the same file side by side): `polylogue '@1,2' read --view compare --align file`.
 
 **Blind.** References name their provider (`session:codex:…`), so a blind comparison never shows or takes one. `--blind` works only on a saved result, so the rows and their order are fixed before anyone looks:
