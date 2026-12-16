@@ -109,7 +109,7 @@ weekday_offset() compared with `>=`.[^1]
 
 - Each slot comment names the slot's exact revision; a text slot also names the exact annotation revision it shows. Those are the bases check-in expects.
 - Check-in compares each block with the revision it names and sends only the changed ones, each with its own text, as one request with one undo line: a changed text revises its annotation, a changed heading revises its slot, a changed `title` revises the page record. A block whose base is no longer current is refused alone (`refused` in the reply, naming the current revision); the others commit.
-- Everything up to the next slot comment belongs to a slot, so a paragraph added under a note is part of that note. A slot comment inside a fenced block is content.
+- Everything up to the next slot comment belongs to a slot, so a paragraph added under a note is part of that note. A slot comment inside a CommonMark code block or a generated region is content. A shorter fence inside a longer example does not end it.
 - Generated regions are never checked in. An unchanged file is refused with `nothing to check in`.
 - Not built yet: new blocks (text before the first slot comment, or after a heading), moves, `fixed`/`current` changes, excerpt narrowing, conflict regions, `import FILE.md` and the terminal editor; the rest of this page describes them.
 
