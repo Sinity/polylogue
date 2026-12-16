@@ -54,7 +54,8 @@ fn direct_annotation(
 }
 
 pub(super) fn observations(
-    reader: &polylogue_store::Reader<'_>,
+    reader: &Reader<'_>,
+    at: polylogue_model::Timestamp,
     record: &Record,
     facts: &mut LayoutFacts,
     evaluate: &dyn Fn(
@@ -72,6 +73,23 @@ pub(super) fn observations(
             && let Some(progress) = reader.rubric_progress(note)?
         {
             facts.rubric_progress.insert(note.id.clone(), progress);
+        }
+        let question = note
+            .value
+            .as_ref()
+            .and_then(|v| match note.kind {
+                AnnotationKind::Forecast | AnnotationKind::Finding | AnnotationKind::Claim => {
+                    v.pointer("/check/query")
+                }
+                _ => None,
+            })
+            .and_then(|v| v.as_str())
+            .and_then(|s| Reference::parse(s).ok())
+            .and_then(|r| r.query_id());
+        if let Some(id) = question {
+            facts
+                .registrations
+                .insert(note.id.clone(), reader.registration(id, at)?);
         }
         if !matches!(note.kind, AnnotationKind::Claim | AnnotationKind::Finding) {
             continue;

@@ -407,6 +407,7 @@ impl Walk<'_, '_, '_, '_> {
                 if !matches!(options.view, View::Raw) {
                     super::authored::observations(
                         reader,
+                        rendering.at,
                         original,
                         &mut facts,
                         rendering.check_claim,

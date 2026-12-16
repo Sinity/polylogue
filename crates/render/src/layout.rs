@@ -1128,6 +1128,9 @@ fn annotation_data(mut data: serde_json::Value, facts: &LayoutFacts) -> serde_js
     if !facts.rubric_progress.is_empty() {
         data["rubric_progress"] = json!(facts.rubric_progress);
     }
+    if !facts.registrations.is_empty() {
+        data["registrations"] = json!(facts.registrations);
+    }
     if !facts.checks.is_empty() {
         data["checks"] = json!(facts.checks);
     }

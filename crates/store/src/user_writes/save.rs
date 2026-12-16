@@ -285,6 +285,7 @@ pub(super) fn apply(
             request: request.id.clone(),
             saved: saved_part,
             saved_rows: SavedResultSummary {
+                registration: None,
                 result: polylogue_model::Reference::Result {
                     id: request.id.clone(),
                     row: None,

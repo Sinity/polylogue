@@ -27,13 +27,30 @@ impl Verb for Save {
         let accepted = call
             .accepted_line
             .ok_or_else(|| Failure::internal("Save has no accepted line"))?;
-        if let Some(receipt) = accepted.receipt(&call.reader()?, call)? {
+        let registration = selection
+            .retained
+            .as_ref()
+            .filter(|s| s.run.is_some())
+            .map(|s| {
+                let binding = &s.binding.replay.context;
+                Ok::<_, Failure>(
+                    call.reader()?
+                        .registration(binding.query, binding.clock.now.into())?,
+                )
+            })
+            .transpose()?;
+        let receipt = accepted.receipt(&call.reader()?, call)?;
+        if let Some(receipt) = receipt {
             if !receipt.bound {
                 // An old Save record does not establish the accepted saved rows
                 // and values. Its frozen result remains readable through its own ID.
                 return Err(super::annotate::unproven_retry(call));
             }
-            return reply(command_surface::Answer::ok(receipt.committed), call);
+            return reply(
+                command_surface::Answer::ok(receipt.committed),
+                call,
+                registration,
+            );
         }
         check(&step, selection)?;
         let rows = selection
@@ -70,6 +87,7 @@ impl Verb for Save {
         reply(
             handlers::save_selection(step, query, selection, call)?,
             call,
+            registration,
         )
     }
 
@@ -104,11 +122,13 @@ fn reply(
         polylogue_store::archive::writer::Committed<polylogue_store::user_writes::WriteResult>,
     >,
     call: &Call<'_>,
+    registration: Option<polylogue_model::saved_queries::Registration>,
 ) -> Result<StepDone, Failure> {
     super::committed_step(answer, call, |result| {
         let mut report = result
             .save
             .expect("Save transaction returns its resolved outcomes");
+        report.saved_rows.registration = registration.map(Box::new);
         report.repeat |= result.outcome.repeat;
         StepAnswer::Saved(report)
     })
