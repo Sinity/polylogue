@@ -4,6 +4,8 @@
 //!
 //! Its output is versioned by [`crate::parse::PART`].
 
+pub mod native;
+
 use crate::Records;
 use crate::parse::{MessageRow, Output};
 use polylogue_model::batch::{Alias, DocumentRow, EventRow, FragmentRow};

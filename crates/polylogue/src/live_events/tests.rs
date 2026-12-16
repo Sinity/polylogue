@@ -1012,3 +1012,38 @@ fn raw_byte_paths_and_failed_reads_keep_the_commit_range() {
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0]["payload"]["commit"], head);
 }
+
+#[test]
+fn repository_instructions_follow_a_verified_live_root_not_an_old_pid() {
+    let temp = tempfile::tempdir().unwrap();
+    let proc_root = temp.path().join("proc");
+    let repo = temp.path().join("repo");
+    let cwd = repo.join("nested/child");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+    for path in [
+        repo.join("CLAUDE.md"),
+        repo.join("nested/CLAUDE.md"),
+        temp.path().join("CLAUDE.md"),
+        cwd.join("AGENTS.md"),
+    ] {
+        std::fs::write(path, "instruction").unwrap();
+    }
+    fake_proc(&proc_root, &[(10, 1, 500, "claude")]);
+    std::os::unix::fs::symlink(&cwd, proc_root.join("10/cwd")).unwrap();
+    let mut watcher = Watcher::new(
+        Some(proc_root.clone()),
+        "b1".into(),
+        Some(0),
+        Default::default(),
+    );
+    let roots = [root("s", 10, 500, "b1")];
+    assert_eq!(watcher.update_roots(&roots, now()).len(), 1);
+    assert_eq!(
+        watcher.instructions(),
+        BTreeSet::from([repo.join("CLAUDE.md"), repo.join("nested/CLAUDE.md")])
+    );
+    fake_proc(&proc_root, &[(10, 1, 700, "other")]);
+    std::os::unix::fs::symlink(&cwd, proc_root.join("10/cwd")).unwrap();
+    assert!(watcher.instructions().is_empty());
+}

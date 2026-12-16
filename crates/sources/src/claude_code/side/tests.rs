@@ -156,7 +156,7 @@ fn tool_results_and_file_snapshots_cite_their_bytes() {
 }
 
 #[test]
-fn plans_and_memory_are_kept_with_a_reason() {
+fn plans_are_kept_with_a_reason() {
     let step = run_document(
         &SideFile {
             side: SideFileKind::Plan,
@@ -171,23 +171,6 @@ fn plans_and_memory_are_kept_with_a_reason() {
         [(
             &"plan: a plan names no session; sessions name their plan by slug (plan event)"
                 .to_owned(),
-            &1
-        )]
-    );
-    assert!(step.counts.unreadable.is_empty());
-    let step = run_document(
-        &SideFile {
-            side: SideFileKind::Memory,
-        },
-        b"# memory",
-    )
-    .unwrap();
-    assert!(step.output.events.is_empty());
-    assert_eq!(step.counts.records, 1);
-    assert_eq!(
-        step.counts.skipped.iter().collect::<Vec<_>>(),
-        [(
-            &"memory: project memory belongs to the project directory, not a session".to_owned(),
             &1
         )]
     );

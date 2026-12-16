@@ -1139,7 +1139,7 @@ impl Operation for Reparse {
         let parsed = || {
             ORIGINS
                 .iter()
-                .filter(|spec| spec.support == Support::Parsed)
+                .filter(|spec| spec.support == Support::Parsed || spec.documents_only())
         };
         if !parsed().any(|spec| spec.name == origin) {
             return Err(Failure::refusal(polylogue_model::Reason::UnknownChoice {

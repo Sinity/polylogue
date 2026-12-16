@@ -122,7 +122,9 @@ pub fn discover(config: &Config) -> Vec<DiscoveredFile> {
                 Some(polylogue_sources::Parse::Export(_))
             ) {
                 FileKind::Export
-            } else if found.origin.support == polylogue_sources::Support::Parsed {
+            } else if found.origin.support == polylogue_sources::Support::Parsed
+                || found.origin.native_document(&found.path).is_some()
+            {
                 FileKind::Watched
             } else {
                 FileKind::Side
@@ -142,6 +144,43 @@ pub fn discover(config: &Config) -> Vec<DiscoveredFile> {
             .then_with(|| a.path.cmp(&b.path))
     });
     files
+}
+
+/// A file alias can add a location to an already collected instruction.
+/// It never grants read access to another file or directory.
+pub(crate) fn instruction_target(config: &Config, path: &Path) -> std::io::Result<Option<PathBuf>> {
+    use polylogue_sources::locations::SideKind;
+    if !path.is_symlink() {
+        return Ok(None);
+    }
+    for tool in polylogue_sources::locations::TOOLS {
+        let root = config.root(tool.root);
+        let Ok(relative) = path.strip_prefix(&root) else {
+            continue;
+        };
+        let instruction = |file: &Path| {
+            tool.locations.iter().any(|location| {
+                location.kind == SideKind::Instructions
+                    && Matched::of(file).location(location.pattern)
+            })
+        };
+        if !instruction(relative) {
+            continue;
+        }
+        let target = match fs::canonicalize(path) {
+            Ok(target) => target,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let home = fs::canonicalize(&root)?;
+        let Ok(name) = target.strip_prefix(home) else {
+            return Ok(None);
+        };
+        if instruction(name) && target.metadata()?.is_file() {
+            return Ok(Some(root.join(name)));
+        }
+    }
+    Ok(None)
 }
 
 /// Changed files and the contents of newly created or moved directories.
@@ -177,6 +216,23 @@ pub fn scan_paths(
                 let mut matched = Vec::new();
                 let segs: Vec<_> = pattern.split('/').collect();
                 walk_paths(&root, &segs, paths, &mut matched, &mut unreadable);
+                if !pattern.contains('*') {
+                    let file = root.join(pattern);
+                    if under(paths, &file) {
+                        match instruction_target(config, &file) {
+                            Ok(Some(_)) => matched.push(file),
+                            Ok(None) => {}
+                            Err(error) => {
+                                polylogue_store::log!(
+                                    warning,
+                                    "cannot resolve instruction alias {}: {error}",
+                                    file.display()
+                                );
+                                unreadable.push(file);
+                            }
+                        }
+                    }
+                }
                 for path in matched {
                     let relative = path.strip_prefix(&root).expect("location under root");
                     let matched = Matched::of(relative);
@@ -415,12 +471,29 @@ pub(crate) fn scan_with_known(
             }
             let relative = path.strip_prefix(&root).unwrap_or(&path);
             let below_root = Matched::of(relative);
-            let ignored = meta
-                .file_type()
-                .is_symlink()
+            let alias = if meta.file_type().is_symlink() {
+                match instruction_target(config, &path) {
+                    Ok(target) => target.is_some(),
+                    Err(error) => {
+                        scan.unreadable.push(path.clone());
+                        scan.errors.push(
+                            polylogue_model::Failure::new(
+                                path.display(),
+                                &crate::EngineError::from(error),
+                            )
+                            .doing("resolving instruction alias"),
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                false
+            };
+            let ignored = (meta.file_type().is_symlink() && !alias)
                 .then_some(("**", "symbolic link is not followed"))
                 .or_else(|| {
-                    (!meta.is_file()).then_some(("**", "special filesystem entry is not read"))
+                    (!meta.is_file() && !alias)
+                        .then_some(("**", "special filesystem entry is not read"))
                 })
                 .or_else(|| git_metadata(&below_root, tool).then_some((".git/**", "git metadata")))
                 .or_else(|| {
@@ -487,7 +560,7 @@ pub(crate) fn scan_with_known(
                     st.origin.name == origin.name
                         && st.facts == Some(polylogue_store::FileFacts::of(&meta))
                 });
-                let claim = if unchanged_known {
+                let claim = if alias || unchanged_known {
                     Ok(true)
                 } else {
                     origin.claims(&path)

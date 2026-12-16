@@ -118,6 +118,8 @@ pub struct Location {
     /// A glob of path components: `*` within one, `**` for any number.
     pub pattern: &'static str,
     pub kind: SideKind,
+    /// A literal file the harness also reads in a working tree.
+    pub in_repository: bool,
     /// The origin whose session the files belong to and the component of
     /// the path that names it, when the path names one.
     pub session: Option<(&'static str, SessionIn)>,
@@ -136,7 +138,15 @@ const fn at(pattern: &'static str, kind: SideKind) -> Location {
     Location {
         pattern,
         kind,
+        in_repository: false,
         session: None,
+    }
+}
+
+const fn instruction(name: &'static str) -> Location {
+    Location {
+        in_repository: true,
+        ..at(name, SideKind::Instructions)
     }
 }
 
@@ -205,8 +215,8 @@ pub fn unrecognized_pattern(relative: &Path) -> String {
 
 /// A file found at one of [`TOOLS`]' locations, from its full path. The
 /// home is where the path's start ends in the tool's default home (or one
-/// of its profiles); a home moved by its variable is found as the start
-/// that leaves the longest path matching a location.
+/// of its profiles); otherwise prefer a literal repository instruction
+/// before inferring a relocated home from the longest matching path.
 pub fn tool_side_file(path: &Path) -> Option<SideFile> {
     let names: Vec<&str> = path
         .components()
@@ -215,7 +225,7 @@ pub fn tool_side_file(path: &Path) -> Option<SideFile> {
             _ => None,
         })
         .collect();
-    let mut best: Option<((bool, isize), &Tool, &Location, usize)> = None;
+    let mut best: Option<((u8, isize), &Tool, &Location, usize)> = None;
     for start in 0..names.len() {
         let relative: PathBuf = names[start..].iter().collect();
         let matched = Matched::of(&relative);
@@ -227,12 +237,12 @@ pub fn tool_side_file(path: &Path) -> Option<SideFile> {
             else {
                 continue;
             };
-            // A deeper home is the more specific one; without a home, the
-            // longest relative path.
             let rank = if tool.is_home(&names[..start]) {
-                (false, -(start as isize))
+                (0, -(start as isize))
+            } else if location.in_repository {
+                (1, start as isize)
             } else {
-                (true, start as isize)
+                (2, start as isize)
             };
             if best.as_ref().is_none_or(|(known, ..)| rank < *known) {
                 best = Some((rank, tool, location, start));
@@ -488,6 +498,7 @@ pub static TOOLS: &[Tool] = &[
         locations: &[
             at("*.meta.json", SideKind::AgentMetadata),
             at("tool-results/**", SideKind::ToolOutput),
+            instruction("CLAUDE.md"),
             at("memory/**", SideKind::Memory),
             at("todos/**", SideKind::TodoList),
             at("tasks/**", SideKind::Task).session_directory("claude-code", 1),
@@ -547,6 +558,8 @@ pub static TOOLS: &[Tool] = &[
                 SideKind::CompressedRollout,
             ),
             at("archived_sessions/**", SideKind::SessionFile),
+            instruction("AGENTS.md"),
+            instruction("AGENTS.override.md"),
             at("memories/**/*.md", SideKind::Memory),
             at("attachments/**", SideKind::Attachment),
             at("shell_snapshots/**", SideKind::ShellSnapshot),
@@ -591,6 +604,7 @@ pub static TOOLS: &[Tool] = &[
             default: ".gemini",
         },
         locations: &[
+            instruction("GEMINI.md"),
             at("tmp/*/chats/session-*.json", SideKind::SessionFile),
             at("tmp/*/chats/session-*.jsonl", SideKind::SessionFile),
             at("tmp/*/chats/*/*.json", SideKind::SessionFile),
