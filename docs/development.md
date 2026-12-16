@@ -165,8 +165,8 @@ daemon run. The daemon replaces the JSON file every two seconds and on
 exit. Each statement has its unexpanded SQL, query plan, total VM steps,
 execution count, elapsed microseconds and a latency histogram. Each bin
 ends just below the corresponding `elapsed_below_us` value. The final bin
-has no upper bound. The first write to `main.meta` measures transaction
-acquisition including lock waits. The busy handler separately totals its
+has no upper bound. The first write to `main.meta` measures the time to
+begin writing, including lock waits. The busy handler separately totals its
 sleep time and retries. Run timing comparisons with the same profiling
 settings on both sides.
 

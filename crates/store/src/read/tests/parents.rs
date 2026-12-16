@@ -512,7 +512,7 @@ mod scaling;
 /// Exercise a single connected history at two database sizes. An append
 /// beyond the fork cannot change any inherited prefix.
 #[test]
-#[ignore = "large index qualification"]
+#[ignore = "large linked history with concurrent readers"]
 fn a_hundred_thousand_linked_messages_keep_append_work_local() {
     let small = scaling::cost(10);
     let large = scaling::cost(100);
