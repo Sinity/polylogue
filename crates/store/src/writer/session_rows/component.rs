@@ -488,41 +488,6 @@ fn call_columns(
 /// Composes the component whole from the statements `input`'s connection
 /// reads. Reads no composed row and writes nothing.
 pub(in crate::writer) fn compose_component(input: &ComposeInput<'_>) -> Result<RowSet> {
-    // Inline composition belongs to the writer's transaction.
-    build_component(input, &mut || Ok(()))
-}
-
-/// Release an old read mark between statements, never inside a write.
-/// The same check used at apply protects all rows built so far.
-pub(in crate::writer) fn renew_snapshot(input: &ComposeInput<'_>) -> Result<()> {
-    input.conn.execute_batch("ROLLBACK; BEGIN")?;
-    if marks_among(input.conn, &input.names)? != input.marks {
-        return Err(StoreError::ScopeChanged);
-    }
-    Ok(())
-}
-
-/// This connection belongs exclusively to the background worker.
-pub(in crate::writer) fn compose_on_reader(
-    conn: &Connection,
-    names: BTreeSet<String>,
-) -> Result<RowSet> {
-    let snapshot = conn.unchecked_transaction()?;
-    let mut since = std::time::Instant::now();
-    let input = ComposeInput::of_names(&snapshot, names)?;
-    build_component(&input, &mut || {
-        if since.elapsed() >= crate::archive::LOG_RESTART_WAIT / 2 {
-            renew_snapshot(&input)?;
-            since = std::time::Instant::now();
-        }
-        Ok(())
-    })
-}
-
-fn build_component(
-    input: &ComposeInput<'_>,
-    check: &mut impl FnMut() -> Result<()>,
-) -> Result<RowSet> {
     let conn = input.conn;
     let changes = ChangeSummary::default();
     let context = Context {
@@ -539,7 +504,6 @@ fn build_component(
     // Every message stated under the component's names, as shown.
     let mut shown_ids = BTreeSet::new();
     for name in &input.names {
-        check()?;
         let shown = work.ids.session(name)?;
         let stated: Vec<String> = conn
             .prepare_cached("SELECT DISTINCT message_id FROM message_parse WHERE session_id=?1")?
@@ -551,7 +515,6 @@ fn build_component(
     }
     let mut built = BTreeMap::<String, Built>::new();
     for shown in &shown_ids {
-        check()?;
         let selected = work.select_statements(shown)?;
         if selected.standing.is_empty() {
             continue;
@@ -588,12 +551,11 @@ fn build_component(
                 .insert(existing.pk, membership(&produced, i, selected.retracted[i]));
         }
     }
-    let pairings = pair_calls(&mut work, &built, check)?;
-    compose_events(&mut work, &input.names, &built, &mut rows, check)?;
+    let pairings = pair_calls(&mut work, &built)?;
+    compose_events(&mut work, &input.names, &built, &mut rows)?;
     // Relations of the component's sessions, as shown.
     let mut keys = BTreeSet::new();
     for name in &input.names {
-        check()?;
         let named: Vec<RelationKey> = conn
             .prepare_cached(
                 "SELECT parent_id,child_id,kind,reason FROM link_parse WHERE parent_id=?1
@@ -611,7 +573,6 @@ fn build_component(
         }
     }
     for key in keys {
-        check()?;
         let relations = work.relation_rows(&key)?;
         if !relations.is_empty() {
             rows.relations.insert(key, relations);
@@ -663,7 +624,6 @@ fn build_component(
     sessions.extend(rows.messages.values().map(|m| m.session.clone()));
     sessions.extend(rows.events.values().filter_map(|e| e.session.clone()));
     for session in sessions {
-        check()?;
         let (mut own, mut stated_at_all) = work.session_statements(&session)?;
         if !own
             && rows
@@ -698,7 +658,6 @@ fn build_component(
 fn pair_calls(
     work: &mut CompositionWork<'_, '_>,
     built: &BTreeMap<String, Built>,
-    check: &mut impl FnMut() -> Result<()>,
 ) -> Result<BTreeMap<(String, String), Pairing>> {
     type Answer<'b> = (
         &'b [u8],
@@ -739,7 +698,6 @@ fn pair_calls(
     }
     let mut pairings = BTreeMap::new();
     for ((session, call), messages) in calls {
-        check()?;
         let mut result = results.get(&(session.as_str(), call.as_str())).copied();
         if result.is_none() {
             let origins: BTreeSet<&str> = messages
@@ -773,7 +731,6 @@ fn compose_events(
     names: &BTreeSet<String>,
     built: &BTreeMap<String, Built>,
     rows: &mut RowSet,
-    check: &mut impl FnMut() -> Result<()>,
 ) -> Result<()> {
     type Named = (
         i64,
@@ -798,7 +755,6 @@ fn compose_events(
         p.content_group,p.content_start,p.content_length,p.data_length,p.shown_as FROM event_parse p";
     let mut statements = BTreeMap::<i64, Named>::new();
     for name in names {
-        check()?;
         for named in conn
             .prepare_cached(&format!("{NAMED} WHERE p.session_id=?1"))?
             .query_map([name], read)?
@@ -813,7 +769,6 @@ fn compose_events(
         shown_names.extend(alias.clone());
     }
     for id in shown_names {
-        check()?;
         for named in conn
             .prepare_cached(&format!(
                 "{NAMED} WHERE pl_id_key(coalesce(p.shown_as,p.event_id))=pl_id_key(?1)
@@ -827,7 +782,6 @@ fn compose_events(
     }
     let mut by_name = BTreeMap::<String, Vec<i64>>::new();
     for (pk, (_, id, session, after, piece, _)) in statements {
-        check()?;
         let alias = displayed_alias(
             conn,
             &mut work.reader,
@@ -844,7 +798,6 @@ fn compose_events(
         rows.event_names.insert(pk, alias);
     }
     for (id, pks) in by_name {
-        check()?;
         let candidates = candidates_by_pk(conn, &pks)?;
         let selected = work.select_event(candidates)?;
         let (at, until, precision) = work.event_time(&selected)?;

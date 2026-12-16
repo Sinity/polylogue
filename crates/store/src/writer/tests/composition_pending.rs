@@ -274,9 +274,7 @@ fn composition_rolls_back_a_route_to_a_missing_statement() {
 /// rows of composing at once.
 #[test]
 fn a_composition_read_before_a_withdrawal_is_discarded_and_its_marks_stay() {
-    use crate::writer::session_rows::component::{
-        ComposeInput, apply, compose_component, renew_snapshot,
-    };
+    use crate::writer::session_rows::component::{ComposeInput, apply, compose_component};
     let w = test_archive();
     let shown = text_message("m", "s", Role::Assistant, "shown", None);
     let exported = text_message("m", "s", Role::Assistant, "exported", Some("end_turn"));
@@ -302,20 +300,14 @@ fn a_composition_read_before_a_withdrawal_is_discarded_and_its_marks_stay() {
         let snapshot = read.unchecked_transaction().unwrap();
         let inputs = ComposeInput::marked(&snapshot).unwrap();
         assert!(!inputs.is_empty());
-        renew_snapshot(&inputs[0]).unwrap();
-        let rows = inputs
+        inputs
             .iter()
             .map(|input| compose_component(input).unwrap())
-            .collect::<Vec<_>>();
-        // The statements leave while a worker still has its read open.
-        withdraw_a(&w);
-        flushed(&w);
-        assert!(matches!(
-            renew_snapshot(&inputs[0]),
-            Err(crate::StoreError::ScopeChanged)
-        ));
-        rows
+            .collect::<Vec<_>>()
     };
+    // The statements the composition selected leave after its snapshot.
+    withdraw_a(&w);
+    flushed(&w);
     let pending = marks(&w);
     {
         let mut conn = rusqlite::Connection::open(&index_db).unwrap();

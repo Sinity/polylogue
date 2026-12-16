@@ -1,23 +1,19 @@
 //! The composition thread (docs/architecture.md, composition): it composes
-//! the components of marked sessions beside the writer, renewing long
-//! snapshots while their marks stay the same. It can borrow parse workers.
-//! It sends each [`RowSet`] to the writer, which only applies it
+//! the components of marked sessions beside the writer, each on a read
+//! snapshot, in parse workers the writer was lent when it has them, and
+//! sends each [`RowSet`] to the writer, which only applies it
 //! ([`super::session_rows::component::apply`]). The writer wakes it after
 //! every commit that leaves a session marked. A component whose marks moved
 //! since its snapshot is discarded by the writer and composed again on a
 //! later wake; one whose composition fails stays marked and is tried again
 //! only once its marks move.
 
-use super::session_rows::component::{ComposeInput, Mark, RowSet, compose_on_reader};
+use super::session_rows::component::{ComposeInput, Mark, RowSet, compose_component};
 
-/// A changed component stays pending for the next round, just as if
-/// its marks moved between the last read and the writer's apply.
-fn composed(conn: &Connection, names: BTreeSet<String>) -> Result<Option<RowSet>> {
+/// Composes `input`, recording its time.
+fn composed(input: &ComposeInput<'_>) -> Result<RowSet> {
     let started = std::time::Instant::now();
-    let rows = match compose_on_reader(conn, names) {
-        Err(StoreError::ScopeChanged) => Ok(None),
-        result => result.map(Some),
-    };
+    let rows = compose_component(input);
     super::record::component_composed(started.elapsed());
     rows
 }
@@ -191,7 +187,7 @@ struct Worker {
 
 /// A component composed on a lent worker, joined before the round ends.
 struct Running {
-    result: Receiver<Result<Option<RowSet>>>,
+    result: Receiver<Result<RowSet>>,
 }
 
 impl Drop for Running {
@@ -227,8 +223,10 @@ impl Worker {
         result
     }
 
-    /// The round chooses the work, then each worker reads fresh marks.
-    /// A round can take minutes, so no snapshot spans the round.
+    /// Each component is composed on a snapshot of its own, taken when its
+    /// composition starts and released when it ends: the writer's copy of
+    /// the index log waits for readers that hold a snapshot for seconds,
+    /// and a round over every component of a filling index takes minutes.
     fn round_on(&mut self, conn: &Connection, every: bool) -> Result<Round> {
         let lent = self.queue.summary_workers.locked().clone();
         let mut due = Vec::new();
@@ -274,21 +272,6 @@ impl Worker {
             VecDeque::new();
         let mut replies = Vec::new();
         let mut failed = Vec::new();
-        let mut finish = |names, marks, result: Result<Option<RowSet>>| -> Result<()> {
-            match result {
-                Ok(Some(rows)) => replies.push(self.send(rows)?),
-                Ok(None) => {} // A newer mark already schedules the replacement.
-                Err(error) => failed.push((names, marks, error)),
-            }
-            Ok(())
-        };
-        let receive = |running: Running| {
-            running.result.recv().unwrap_or_else(|_| {
-                Err(StoreError::internal(
-                    "a composition worker ended without a result",
-                ))
-            })
-        };
         for (names, marks) in due {
             self.stopping.check()?;
             if in_flight.len() < slots
@@ -298,16 +281,36 @@ impl Worker {
                 in_flight.push_back((names, marks, running));
                 continue;
             }
-            let rows = composed(conn, names.clone());
-            finish(names, marks, rows)?;
+            let rows = conn
+                .unchecked_transaction()
+                .map_err(StoreError::from)
+                .and_then(|snapshot| composed(&ComposeInput::of_names(&snapshot, names.clone())?));
+            match rows {
+                Ok(rows) => replies.push(self.send(rows)?),
+                Err(error) => failed.push((names, marks, error)),
+            }
             if in_flight.len() >= slots
                 && let Some((names, marks, running)) = in_flight.pop_front()
             {
-                finish(names, marks, receive(running))?;
+                match running.result.recv().unwrap_or_else(|_| {
+                    Err(StoreError::internal(
+                        "a composition worker ended without a result",
+                    ))
+                }) {
+                    Ok(rows) => replies.push(self.send(rows)?),
+                    Err(error) => failed.push((names, marks, error)),
+                }
             }
         }
         for (names, marks, running) in in_flight.drain(..) {
-            finish(names, marks, receive(running))?;
+            match running.result.recv().unwrap_or_else(|_| {
+                Err(StoreError::internal(
+                    "a composition worker ended without a result",
+                ))
+            }) {
+                Ok(rows) => replies.push(self.send(rows)?),
+                Err(error) => failed.push((names, marks, error)),
+            }
         }
         for (names, marks, error) in failed {
             if self.stopping.is_cancelled() {
@@ -359,7 +362,8 @@ impl Worker {
                 }
                 stop.check()?;
                 let (_, read) = slot.as_ref().expect("opened");
-                composed(read, names)
+                let snapshot = read.unchecked_transaction()?;
+                composed(&ComposeInput::of_names(&snapshot, names)?)
             });
             let _ = done.send(outcome);
         });
