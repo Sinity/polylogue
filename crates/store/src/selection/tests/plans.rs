@@ -373,7 +373,9 @@ fn a_bounded_failure_query_seeks_dates_and_retains_unpaired_failures() {
         (
             "tool_calls where since:1970-01-01T00:00:05Z",
             "INDEX tool_call_result_time",
-            &["coarse", "unpaired", "recent", "ok"][..],
+            // `coarse` began in second 4 but its result, exact to the
+            // millisecond, came at 4.901 s: it ended before the bound.
+            &["unpaired", "recent", "ok"][..],
         ),
         (
             "tool_calls where since:1970-01-01T00:00:05Z outcome:ok",
@@ -426,7 +428,7 @@ fn a_bounded_failure_query_seeks_dates_and_retains_unpaired_failures() {
     // keeps the time condition out of the optimizer's required conjuncts.
     let oracle =
         "tool_calls where outcome:error AND (since:1970-01-01T00:00:05Z OR outcome:pending)";
-    let expected = ["coarse", "unpaired", "recent"];
+    let expected = ["unpaired", "recent"];
     assert_eq!(ids(&fixture, oracle, "command"), expected);
     assert_eq!(ids(&fixture, query, "command"), expected);
 }

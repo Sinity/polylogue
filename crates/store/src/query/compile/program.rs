@@ -121,7 +121,11 @@ impl<'a> Compiler<'a> {
                 accepted.then_some(languages)
             })
             .flatten();
-        let scope = RowContext::plain(selection.unit);
+        let mut scope = RowContext::plain(selection.unit);
+        if let Some(cutoff) = self.seen_by_cutoff(selection)? {
+            self.annotations_as_of = Some(cutoff);
+        }
+        scope.a.as_of = self.annotations_as_of;
         let similar = match &selection.semantic {
             Some(semantic) if !purpose.similar => {
                 return Err(custom_fields::similar_misplaced(semantic.span));

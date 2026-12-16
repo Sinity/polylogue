@@ -274,15 +274,6 @@ pub(crate) struct ResultRow {
     pub own_at: Option<i64>,
 }
 
-impl CallRow {
-    /// Whether the call counts as an action of its session: a script call
-    /// counts through the commands it recorded, so a code call counts only
-    /// while the session holds no recorded command.
-    pub(crate) fn is_code(&self) -> bool {
-        self.action.as_deref() == Some("code")
-    }
-}
-
 pub(crate) struct EventRow {
     pub key: Key,
     pub kind: String,

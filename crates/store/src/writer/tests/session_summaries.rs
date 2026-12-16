@@ -29,6 +29,7 @@ fn counts_follow_script_calls_and_late_results() {
     let w = test_archive();
     let c = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
     let mut code = text_message("code", "s", Role::Assistant, "", None);
+    code.at = polylogue_model::Timestamp::from_unix_ms(1000);
     code.blocks = vec![Block::ToolCall {
         call_id: Some("code".into()),
         tool: Some("run".into()),
@@ -51,8 +52,10 @@ fn counts_follow_script_calls_and_late_results() {
         .unwrap()
     };
     assert_eq!(calls(&c), (1, 0));
-    // A call run by a script: the code call counts through its commands.
+    // A call run by a script after the cell: while the cell has no
+    // result, what it ran is unknown, so it still counts itself.
     let mut script = text_message("command", "s", Role::Assistant, "", None);
+    script.at = polylogue_model::Timestamp::from_unix_ms(2000);
     script.blocks = vec![Block::ToolCall {
         call_id: Some("command".into()),
         tool: Some("shell".into()),
@@ -68,8 +71,9 @@ fn counts_follow_script_calls_and_late_results() {
         &c,
         batch("script-input", Route::Live, 0, vec![row(0, script)], &["s"]),
     );
-    assert_eq!(calls(&c), (1, 0));
+    assert_eq!(calls(&c), (2, 0));
     let mut result = text_message("result", "s", Role::User, "", None);
+    result.at = polylogue_model::Timestamp::from_unix_ms(3000);
     result.blocks = vec![Block::ToolResult {
         reported_duration_ms: None,
         call_id: Some("command".into()),
@@ -84,6 +88,24 @@ fn counts_follow_script_calls_and_late_results() {
         &w,
         &c,
         batch("late-input", Route::Live, 0, vec![row(0, result)], &["s"]),
+    );
+    assert_eq!(calls(&c), (2, 1));
+    // The cell's result: the command came between the cell and it, so the
+    // cell counts through its command.
+    let mut done = text_message("done", "s", Role::User, "", None);
+    done.at = polylogue_model::Timestamp::from_unix_ms(4000);
+    done.blocks = vec![Block::ToolResult {
+        reported_duration_ms: None,
+        call_id: Some("code".into()),
+        outcome: ToolOutcome::Ok,
+        output: Some("done".into()),
+        data: None,
+        attachments: vec![],
+    }];
+    apply(
+        &w,
+        &c,
+        batch("done-input", Route::Live, 0, vec![row(0, done)], &["s"]),
     );
     assert_eq!(calls(&c), (1, 1));
     // Without a script call the code call counts again.

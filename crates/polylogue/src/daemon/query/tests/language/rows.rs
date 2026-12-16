@@ -635,3 +635,36 @@ fn a_hybrid_count_counts_a_selected_row_without_a_vector() {
     assert_eq!(v["rows"].as_array().unwrap().len(), 62);
     assert_eq!(v["unknown"]["similar"], 1, "{}", v["unknown"]);
 }
+
+#[test]
+fn pages_listed_a_row_at_a_time_include_every_current_revision() {
+    let w = morrow();
+    // Two current revisions of one page (a conflict) and another page.
+    let root = polylogue_store::user_writes::new_request_id();
+    w.restore_page(&root, "shared", "first revision");
+    w.restore_page(&root, "shared", "second revision");
+    w.restore_page(
+        &polylogue_store::user_writes::new_request_id(),
+        "other",
+        "other page",
+    );
+    let pool = w.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let whole = q(&w, "pages | fields title")["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["title"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(whole.len(), 3, "{whole:?}");
+    let (rows, count) = every_page(
+        &reader,
+        QueryRequest {
+            page_size: Some(1),
+            ..ask("pages | fields title")
+        },
+    );
+    assert_eq!(count, 3);
+    let paged: Vec<_> = rows.iter().map(|row| row["title"].clone()).collect();
+    assert_eq!(paged, whole);
+}

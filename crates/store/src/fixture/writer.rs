@@ -874,6 +874,33 @@ impl WriterArchive {
         id
     }
 
+    /// A revision of the page `root` named `name`, as another machine wrote
+    /// it through the restore path: beside a revision of the same root
+    /// written elsewhere, both are current (a conflict); its ID.
+    pub fn restore_page(&self, root: &str, name: &str, title: &str) -> String {
+        use polylogue_model::annotation::{AnnotationFact, AnnotationKind};
+        let at = self.next_request_time();
+        let id = crate::user_writes::new_request_id();
+        let fact = AnnotationFact {
+            id: id.clone(),
+            root: root.to_owned(),
+            kind: AnnotationKind::Page,
+            key: Some(name.to_owned()),
+            value: Some(serde_json::json!({ "title": title, "layout": "linear", "brief": "off" })),
+            author: polylogue_model::Author::Operator,
+            via: polylogue_model::authorship::Channel::Cli,
+            machine: "another-machine".into(),
+            created_at: Some(Timestamp::from_unix_ms(at).expect("a request time")),
+            valid_until: None,
+            links: vec![],
+        };
+        self.writer
+            .archive()
+            .restore_annotation(fact, None)
+            .expect("restore the page");
+        id
+    }
+
     /// The saved query `name` defined by `plan` as another archive wrote
     /// it, brought in through the restore path: beside a saved query of the
     /// same name written here it is a second current definition, not a

@@ -7,7 +7,9 @@ pub(crate) mod pages;
 
 use super::*;
 use polylogue_model::{CallOutcome, LINK_KIND_NAMES, LINK_REASON_NAMES, query_objects::RunOutcome};
-use polylogue_query::filter::{SpecialCondition, Test, TimeTest, closed_set_message};
+use polylogue_query::filter::{
+    FieldTest, Filter, SpecialCondition, Test, TimeTest, closed_set_message,
+};
 
 /// A special field's compile rule.
 pub(crate) type CustomFieldRule =
@@ -291,35 +293,58 @@ pub(crate) fn since(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
         .since
         .ok_or_else(|| c.unknown_field(x.name, x.unit, x.span))?;
     if let Some(stored) = fields::time_window(x.unit, true, &x.scope.a) {
-        let test = c.time_test(
-            &stored,
-            time::TimePredicate::Overlap {
-                since: Some(t.start()),
-                until: None,
-            },
-            x.cx.requires_match(),
-        );
         if x.unit != Unit::ToolCalls {
-            return Ok(test);
+            return Ok(c.time_test(
+                &stored,
+                time::TimePredicate::Overlap {
+                    since: Some(t.start()),
+                    until: None,
+                },
+                x.cx.requires_match(),
+            ));
         }
-        // A call without a result has no known end: it overlaps the window
-        // when it began inside it, and otherwise may or may not have. A
-        // call's own time is its message's start, so where only matches
-        // count, the calls with a result are a range of the call's time
-        // widened by the longest message period, which tool_call_outcome_time
-        // (with an outcome) or tool_call_result_time seeks beside the calls
-        // without one.
+        // An answered call ends with its result: it overlaps the window
+        // when its result message's period does. A call without a result
+        // has no known end: it overlaps when it began inside the window,
+        // and otherwise may or may not have. Where only matches count, the
+        // answered calls are read from the result messages in the window,
+        // a range of message_period, joined back by tool_call_result.
         let call = &x.scope.a.t;
         let start = time::ceil_ms(t.start());
-        return Ok(match stored.longest() {
-            Some(longest) if x.cx.requires_match() => format!(
-                "(((({call}.result_message_id IS NULL) = 0 AND {call}.at >= {start} - {longest}) AND {test}) \
+        let result = Aliases {
+            m: format!("{call}_rm"),
+            ..x.scope.a.clone()
+        };
+        let reported =
+            fields::stored_time(Unit::Messages, "at", &result).expect("messages store their time");
+        let window = time::TimePredicate::Overlap {
+            since: Some(t.start()),
+            until: None,
+        };
+        let rm = &result.m;
+        let answered = if x.cx.requires_match() {
+            let reached = c.time_test(&reported, window, true);
+            format!(
+                "{call}.pk IN (SELECT {call}_rc.pk FROM message {rm} \
+                 JOIN tool_call {call}_rc ON {call}_rc.result_message_id={rm}.id AND {call}_rc.session_pk={rm}.session_pk \
+                 WHERE {reached})"
+            )
+        } else {
+            let reached = c.time_test(&reported, window, false);
+            format!(
+                "(SELECT {reached} FROM message {rm} WHERE {rm}.session_pk={call}.session_pk AND {rm}.id={call}.result_message_id)"
+            )
+        };
+        return Ok(if x.cx.requires_match() {
+            format!(
+                "(({call}.result_message_id IS NOT NULL AND {answered}) \
                  OR (({call}.result_message_id IS NULL) = 1 AND {call}.at >= {start}))"
-            ),
-            _ => format!(
-                "(CASE WHEN {call}.result_message_id IS NOT NULL THEN {test} \
+            )
+        } else {
+            format!(
+                "(CASE WHEN {call}.result_message_id IS NOT NULL THEN {answered} \
                  WHEN {call}.at >= {start} THEN 1 END)"
-            ),
+            )
         });
     }
     Ok(x.scope
@@ -348,6 +373,42 @@ pub(crate) fn until(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
     }
     let bound = time::ceil_ms(t.until_bound());
     Ok(x.scope.a.expand(window).replace("{v}", &bound.to_string()))
+}
+
+impl Compiler<'_> {
+    /// The cutoff of an annotation selection's top-level `seen_by:`: its
+    /// rows' standing (`current`, `withdrawn`) is read as of then too, the
+    /// one interpretation its membership has.
+    pub(super) fn seen_by_cutoff(
+        &self,
+        selection: &polylogue_query::selection::Selection,
+    ) -> Result<Option<i64>, QueryError> {
+        fn top<'f>(filter: &'f Filter, out: &mut Vec<&'f Filter>) {
+            match filter {
+                Filter::All(all) => all.iter().for_each(|f| top(f, out)),
+                other => out.push(other),
+            }
+        }
+        if selection.unit != Unit::Annotations {
+            return Ok(None);
+        }
+        let mut conjuncts = vec![];
+        if let Some(filter) = &selection.filter {
+            top(filter, &mut conjuncts);
+        }
+        for filter in conjuncts {
+            if let Filter::Field(FieldTest {
+                field,
+                test: Test::Time(TimeTest::Within(at)),
+                ..
+            }) = filter
+                && field.declaration().name == "seen_by"
+            {
+                return Ok(Some(self.resolved(at).end_ms()?));
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// `seen_by:T`: what Polylogue had seen by T, read with today's
