@@ -112,8 +112,8 @@ fn changes_view_shows_repository_at_each_recorded_prompt() {
             serde_json::json!({"repo_state":{"unavailable":"checkout offline"}}),
         ].into_iter().enumerate() {
             let mut record = serde_json::json!({
-                "event":"UserPromptSubmit", "provider":"claude-code","session_id":"s1",
                 "at_ns":1_790_856_000_000_000_000u64 + n as u64 * 1_000_000_000,
+                "event":"UserPromptSubmit", "provider":"claude-code","session_id":"s1",
                 "payload":{"session_id":"s1","prompt":"do not include this prose"}
             });
             record.as_object_mut().unwrap().extend(observation.as_object().unwrap().clone());
