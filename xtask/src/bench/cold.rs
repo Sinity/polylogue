@@ -1275,7 +1275,24 @@ pub fn run(
     wrapper: Wrapper,
     out: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    let sample = if args.population {
+    run_monitored(args, stops, start, binary, wrapper, out, None)
+}
+
+/// A window is an explicit measurement boundary, never evidence of convergence.
+pub type Monitor<'a> = dyn FnMut(&Observation, &Path) -> Result<bool, String> + 'a;
+pub fn run_monitored(
+    args: &ColdArgs,
+    stops: &[StopAt],
+    start: Start<'_>,
+    binary: &Path,
+    wrapper: Wrapper,
+    out: Option<&Path>,
+    mut monitor: Option<&mut Monitor<'_>>,
+) -> Result<PathBuf, String> {
+    let timeout = Duration::from_secs(args.timeout_seconds);
+    let sample = if monitor.is_some() {
+        Sample::stored(&args.sample)?
+    } else if args.population {
         Sample::population(&args.sample)?
     } else {
         Sample::load(&args.sample)?
@@ -1409,8 +1426,23 @@ pub fn run(
     let (host_before, host_pressure_before) = (daemon::Host::now(), daemon::Pressure::host());
     let mut unit_pressure = daemon::Pressure::default();
     let started = Instant::now();
+    if monitor.is_some() {
+        run.client.environment.push((
+            "POLYLOGUE_BENCH_LEDGER".into(),
+            run.dir.join("writer.json").into_os_string(),
+        ));
+    }
     let mut unit = run.launch(daemon_args)?;
-    let (first, first_status_seconds) = run.wait_ready(&unit, started, Duration::from_secs(600))?;
+    run.client
+        .environment
+        .retain(|(key, _)| key != "POLYLOGUE_BENCH_LEDGER");
+    let (first, first_status_seconds) = run.wait_ready(
+        &unit,
+        started,
+        timeout
+            .saturating_sub(started.elapsed())
+            .min(Duration::from_secs(600)),
+    )?;
     let mut pid = pid_of(&first);
     let affinity = pid
         .and_then(|pid| fs::read_to_string(format!("/proc/{pid}/status")).ok())
@@ -1459,7 +1491,14 @@ pub fn run(
     // Memory limit events of the daemons that ended, and of the running one.
     let (mut memory_ended, mut memory_now) = (MemoryEvents::default(), MemoryEvents::default());
     let poll = Duration::from_secs(args.poll_seconds);
+    let mut missed = 0;
+    let mut failure = None;
     let outcome = loop {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            break "timeout";
+        }
+        let poll = poll.min(remaining);
         let imported = imports_done.lock().expect("import end").is_some();
         let status = if imported && pending.is_empty() {
             // Answers as soon as the daemon has caught up after the last
@@ -1468,7 +1507,14 @@ pub fn run(
                 .last()
                 .and_then(|o| o.status.as_ref())
                 .and_then(|status| status["changes"].as_u64());
-            run.client.wait_status(poll, after).ok()
+            match run.client.wait_status(poll, after) {
+                Ok(status) => Some(status),
+                Err(error) => {
+                    eprintln!("status heartbeat failed: {error}");
+                    failure.get_or_insert(error);
+                    None
+                }
+            }
         } else {
             thread::sleep(poll);
             run.client.status()
@@ -1489,6 +1535,38 @@ pub fn run(
         }
         let status = observation.status.clone().unwrap_or(Value::Null);
         observations.push(observation);
+        if started.elapsed() >= timeout {
+            break "timeout";
+        }
+        if !unit.running() {
+            break "daemon_exited";
+        }
+        if !status["caught_up"].is_boolean() {
+            missed += 1;
+            if missed == 3 {
+                break "missing_heartbeat";
+            }
+            continue;
+        }
+        missed = 0;
+        failure = None;
+        eprintln!(
+            "heartbeat {seconds:.1}s messages={} composition={} search={} summaries={}",
+            status["store"]["messages"],
+            status["store"]["composition_pending"],
+            status["store"]["search_pending"],
+            status["store"]["summaries_pending"]
+        );
+        if let Some(callback) = monitor.as_mut() {
+            match callback(observations.last().expect("just pushed"), &run.dir) {
+                Ok(true) if imported && pending.is_empty() && !caught_up(&status) => break "window",
+                Ok(_) => (),
+                Err(error) => {
+                    failure = Some(error);
+                    break "aborted";
+                }
+            }
+        }
         if let Some(back) = &regain
             && back.observe(&mut restarts[back.index], &status, seconds, &unit)
         {
@@ -1506,7 +1584,13 @@ pub fn run(
             accounting = accounting + unit.finish(None, Duration::from_secs(5));
             let launched = started.elapsed().as_secs_f64();
             unit = run.launch(daemon_args)?;
-            let (after, ready) = run.wait_ready(&unit, started, Duration::from_secs(600))?;
+            let (after, ready) = run.wait_ready(
+                &unit,
+                started,
+                timeout
+                    .saturating_sub(started.elapsed())
+                    .min(Duration::from_secs(600)),
+            )?;
             pid = pid_of(&after);
             let mut restart = json!({
                 "at": at.to_string(), "killed_seconds": seconds,
@@ -1532,12 +1616,6 @@ pub fn run(
         if imported && pending.is_empty() && caught_up(&status) {
             break "completed";
         }
-        if seconds > args.timeout_seconds as f64 {
-            break "timeout";
-        }
-        if !unit.running() {
-            break "daemon_exited";
-        }
     };
     let end_seconds = started.elapsed().as_secs_f64();
     stop.store(true, Ordering::Relaxed);
@@ -1549,7 +1627,11 @@ pub fn run(
     let log_mark = daemon::log_length(&run.log);
     unit_pressure = unit_pressure + unit.pressure().unwrap_or_default();
     memory_now = unit.memory_events().unwrap_or(memory_now);
-    accounting = accounting + unit.finish(pid, Duration::from_secs(600));
+    accounting = accounting
+        + unit.finish(
+            pid,
+            Duration::from_secs(if outcome == "completed" { 600 } else { 5 }),
+        );
     let memory_events = memory_ended + memory_now;
     // What else ran over the run, from the host's totals less the unit's.
     let (host_after, host_pressure_after) = (daemon::Host::now(), daemon::Pressure::host());
@@ -1586,7 +1668,7 @@ pub fn run(
     };
     let found = milestones(&observations, imports_done);
     let covered = incomplete_imports == 0 && gaps.is_empty();
-    let converged = found.converged.filter(|_| covered);
+    let converged = found.converged.filter(|_| covered && settled);
     let mut figures = Figures::default();
     let input_bytes = if from_sample {
         Some(sample.bytes)
@@ -1745,7 +1827,11 @@ pub fn run(
         workload,
         run: run.id.clone(),
         binary: binary_json,
-        sample: sample.to_json(),
+        sample: if monitor.is_some() {
+            json!({"archive_metadata_hash":sample.manifest_hash,"stored_bytes":input_bytes,"archive":args.sample})
+        } else {
+            sample.to_json()
+        },
         conditions,
         outcome: outcome.into(),
         quiet: Some(quiet),
@@ -1759,7 +1845,7 @@ pub fn run(
             "input_basis": if from_sample { "sample files" } else { "stored originals" },
             "imports": imports,
             "chains_parsed_again": reparsed_chains,
-            "settled": settled,
+            "settled": settled, "failure": failure,
             "imports_returned_seconds": imports_done,
             "incomplete_imports": incomplete_imports,
             "source_gaps": gaps,
@@ -1785,6 +1871,13 @@ pub fn run(
     let path = results.write(&run.out)?;
     if args.keep_archive {
         run.keep_archive(external_index);
+    }
+    if !matches!(outcome, "completed" | "window") || !covered {
+        return Err(format!(
+            "{workload} {outcome}: {} (report {})",
+            failure.as_deref().unwrap_or("incomplete work"),
+            path.display()
+        ));
     }
     Ok(path)
 }

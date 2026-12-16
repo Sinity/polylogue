@@ -173,11 +173,11 @@ pub(super) fn copy(conn: &Connection, wait: Duration) -> Result<Copied> {
 /// copy ended are waited for. Called on the database's writing connection,
 /// which keeps its page cache across it.
 pub(super) fn truncate_copied(conn: &Connection, wait: Duration) -> Result<bool> {
-    conn.busy_timeout(wait)?;
+    crate::activity::ledger::busy_timeout(conn, wait)?;
     let busy = conn.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
         row.get::<_, i64>(0)
     });
-    conn.busy_timeout(crate::archive::BUSY_TIMEOUT)?;
+    crate::activity::ledger::busy_timeout(conn, crate::archive::BUSY_TIMEOUT)?;
     Ok(busy? == 0)
 }
 

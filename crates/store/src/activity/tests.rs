@@ -386,3 +386,24 @@ fn a_statement_text_is_read_once_per_prepared_statement() {
     }
     assert_eq!(texts_read(&conn) - read_before, 21);
 }
+
+#[test]
+fn writer_census_plans_unbound_statements_without_executing_writes() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TEMP TABLE sample(k INTEGER PRIMARY KEY,v TEXT); INSERT INTO sample VALUES(1,'kept')").unwrap();
+    let seek = ledger::explain(&conn, "DELETE FROM sample WHERE k=?1").unwrap();
+    let scan = ledger::explain(&conn, "SELECT k FROM sample WHERE v=?1").unwrap();
+    assert!(
+        seek.iter().any(|step| step.contains("SEARCH sample")),
+        "{seek:?}"
+    );
+    assert!(
+        scan.iter().any(|step| step.contains("SCAN sample")),
+        "{scan:?}"
+    );
+    let kept: String = conn
+        .query_row("SELECT v FROM sample", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept, "kept");
+    assert!(ledger::explain(&conn, "SELECT * FROM absent").is_err());
+}

@@ -736,6 +736,24 @@ pub struct Sample {
 }
 
 impl Sample {
+    /// Stored replay has no home or exports. Identify the snapshot by its
+    /// own archive metadata and report the stored population from status.
+    pub(super) fn stored(dir: &Path) -> Result<Self, String> {
+        let hash = devkit::bench::hash_file(&dir.join("archive/archive.json"))
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            dir: dir.into(),
+            name: "stored archive".into(),
+            manifest_hash: hash,
+            files: 0,
+            bytes: 0,
+            exports: Vec::new(),
+            export_origins: BTreeMap::new(),
+            watched: BTreeMap::new(),
+            sizes: BTreeMap::new(),
+        })
+    }
+
     /// A whole `bench inventory` population, read where it lies: every row,
     /// no draw and no caps. Its files are not copied or hashed; files that
     /// change during a run are what a live population does.

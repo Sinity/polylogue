@@ -67,7 +67,7 @@ pub fn run(
 
 /// Folds every `perf.data-N` in a run directory beside it and writes
 /// `perf-hot.json`, which it returns.
-fn fold_run(dir: &Path) -> Result<Value, String> {
+pub(super) fn fold_run(dir: &Path) -> Result<Value, String> {
     let mut recorded: Vec<(usize, PathBuf)> = fs::read_dir(dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?
         .filter_map(|entry| {

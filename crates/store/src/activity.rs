@@ -596,9 +596,9 @@ fn statement_ended(
             let running = state.statements.swap_remove(at);
             if writer {
                 // PROFILE sees the run's final VM steps.
-                let steps = StatementCounters::read(stmt)
-                    .since(running.counters_at_start)
-                    .vm_steps;
+                let work = StatementCounters::read(stmt).since(running.counters_at_start);
+                ledger::finished(&running.sql, work, running.since);
+                let steps = work.vm_steps;
                 state.writer_statements.statements += 1;
                 state.writer_statements.vm_steps += u64::from(steps);
                 #[cfg(test)]
@@ -653,6 +653,8 @@ fn report_slow_statement(
 }
 
 pub mod follow;
+pub(crate) mod ledger;
+pub use ledger::{WriterLedger, WriterStatement, enable_writer_ledger, writer_ledger};
 mod stages;
 pub use stages::{
     EstimateFrom, STALLED_AFTER, Stage, StageHandle, StageRun, Unit, names, set_earlier_runs,

@@ -168,3 +168,46 @@ a structural change that needs it.
 ## Row dictionary
 
 `crates/store/src/encoding/rows.dict` compresses index rows. It is generated only from the synthetic samples in `crates/store/examples/row_dictionary/samples.rs`, and `row_dictionary_rebuilds_from_its_samples` confirms that it reproduces from them; `cargo run -p polylogue-store --example row_dictionary PATH` regenerates it. Changing it is an index format change. Archive records never depend on it.
+
+### Reindex labs
+
+Run the prebuilt driver inside a writable, offline Polylogue lab. The lab
+owns the unit, limits and lifetime. It mounts the archive at
+`/lab/data/polylogue`. The driver makes independent copies for the deployed
+and candidate executables. Supply absolute paths with `--deployed` and
+`--binary`. Use `--out` for private reports. If supplied, `--sample` must
+name the same root as `--archive`. Keep these reports private. They can
+contain statement text, file names and diagnostic output.
+
+* `bench pulse` compares short fresh rebuild windows on the full cut.
+  It also imports the same 500 messages after 1,000 and 10,000 unrelated
+  messages, restarting the daemon between setup and the measured import.
+* `bench lap --slice DIR --initial N` rebuilds a smaller stored archive
+  to completion on both builds. It then opens copies of the full cut with
+  the existing index and reads under load for up to a minute. N is the
+  visible message count before the pending work. Use a cut with pending
+  arrivals so this measures actual progress.
+* `bench full --expected-messages N` samples the deployed executable for
+  30 seconds, then profiles the candidate from empty through settlement.
+  Supply an independent count for this fixed cut. A projection cannot
+  satisfy the one-hour target. The candidate's archive stays in its run
+  directory for the lifetime of the lab. Verify the reported message
+  count, common reads and equivalence before adopting an index.
+
+The driver reports progress from detailed status. Three missed replies,
+a deadline, an exited daemon or incomplete coverage fail the run. After
+warm-up the driver stops a candidate below a third of the deployed rate.
+The final rate must reach half the deployed rate. For instrumented pairs
+compare VM steps, full-scan steps and busy retries per message against
+1.5 times the deployed value. Older binaries expose slow SQL in status
+but lack the ledger. The report identifies unavailable comparisons.
+
+Each measured daemon writes a cumulative `writer.json` from its SQLite
+statement trace, including executions, elapsed time, VM and full-scan
+steps, sorts, automatic indexes, busy waits and the most recent WAL frame
+count. The writer plans new statements on its own connection with unbound
+parameters. Empty plans and planning errors are distinct. Inspect the two
+ledgers alongside `changed-plans.json`. The WAL count describes occupancy
+at a commit, not cumulative writes. `resources.jsonl` samples scheduler time,
+wait channels, memory and I/O. Full also records CPU stacks with perf.
+A window's successful verdict applies only to that window.

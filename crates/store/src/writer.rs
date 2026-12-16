@@ -382,6 +382,7 @@ fn open_index_writer(archive: &Archive, files: &IndexFiles) -> Result<Connection
     index.pragma_update(None, "wal_autocheckpoint", 0)?;
     crate::archive::count_log_frames(&index);
     attach_archive(&index, archive)?;
+    crate::activity::ledger::busy_timeout(&index, crate::archive::BUSY_TIMEOUT)?;
     Ok(index)
 }
 
@@ -1633,6 +1634,7 @@ impl IndexWriterThread {
         // A message examined while gathering consecutive replacements.
         let mut next_in_queue = None;
         loop {
+            crate::activity::ledger::explain_pending(&self.index);
             if self
                 .copying
                 .is_some_and(|since| since.elapsed() > log_copy::COPY_LIMIT)
