@@ -37,7 +37,7 @@ fn parse(input: &str) -> Batch {
 
 impl Verb for ImportLines {
     type Step = ImportLinesStep;
-    const NAME: &'static str = "import_lines";
+    const NAME: &'static str = "import-lines";
     const ROWS: RowRule = RowRule::Any;
     const ACCESS: ToolAccess = ToolAccess::Write;
     fn run(step: ImportLinesStep, _: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {

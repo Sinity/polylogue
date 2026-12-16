@@ -46,7 +46,7 @@ macro_rules! verbs {
     ($($variant:ident($step:ty $(, $boxed:ident)?) => $verb:ty;)+) => {
         /// One verb of a line with its options.
         #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-        #[serde(tag = "verb", rename_all = "snake_case")]
+        #[serde(tag = "verb", rename_all = "kebab-case")]
         pub enum Step {
             $($variant(verbs!(@type $step $(, $boxed)?)),)+
         }

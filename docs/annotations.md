@@ -255,7 +255,7 @@ On rows that are not annotations or alternates, the refusal gives an executable 
 
 ### Annotation lines
 
-Use `polylogue import_lines - < notes.jsonl` or a single `import_lines` step with
+Use `polylogue import-lines - < notes.jsonl` or a single `import-lines` step with
 `lines` containing the same newline-delimited JSON. Each nonblank line
 names its own targets. For example,
 
