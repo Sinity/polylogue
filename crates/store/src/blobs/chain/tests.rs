@@ -407,7 +407,8 @@ fn a_poisoned_extent_list_returns_a_typed_error() {
     let extents = Arc::clone(chain.extents.as_ref().unwrap());
     assert!(
         std::thread::spawn(move || {
-            let _locked = extents.connection();
+            let _locked: std::sync::MutexGuard<'_, Option<super::extents::Snapshot>> =
+                extents.connection();
             panic!("synthetic poisoned lock");
         })
         .join()

@@ -294,11 +294,11 @@ pub(super) fn datamarked(text: &str, indent: &str) -> String {
                 .is_some_and(|start| start.eq_ignore_ascii_case(role))
                 && lead[role.len()..].starts_with(':')
         });
-        let _ = write!(out, "{indent}┃ ");
+        write!(out, "{indent}┃ ").expect("writing to a String");
         match role {
             Some(role) => {
                 let at = line.len() - lead.len() + role.len();
-                let _ = write!(out, "{}\\{}", &line[..at], &line[at..]);
+                write!(out, "{}\\{}", &line[..at], &line[at..]).expect("writing to a String");
             }
             None => out.push_str(line),
         }
@@ -337,7 +337,7 @@ enum Shown {
 
 fn neighbour(out: &mut String, label: &str, passage: &Passage) {
     let (from, to) = around(&passage.text, (0, 0), NEIGHBOUR);
-    let _ = writeln!(
+    writeln!(
         out,
         "  {label}, written by {}, message:{}{}:",
         written_by(passage),
@@ -347,7 +347,8 @@ fn neighbour(out: &mut String, label: &str, passage: &Passage) {
         } else {
             String::new()
         }
-    );
+    )
+    .expect("writing to a String");
     out.push_str(&datamarked(&passage.text[from..to], "  "));
 }
 
@@ -362,10 +363,10 @@ fn render(entry: &Entry, shown: Shown, words: usize, zone: &jiff::tz::TimeZone) 
         p.session
     );
     if let Some(title) = &c.title {
-        let _ = write!(out, " ({title})");
+        write!(out, " ({title})").expect("writing to a String");
     }
     out.push('\n');
-    let _ = writeln!(
+    writeln!(
         out,
         "  holds {} of the {words} words{}; found in {}",
         entry.holds.len(),
@@ -375,7 +376,8 @@ fn render(entry: &Entry, shown: Shown, words: usize, zone: &jiff::tz::TimeZone) 
             format!(" ({})", entry.holds.join(", "))
         },
         c.found_in.join(", ")
-    );
+    )
+    .expect("writing to a String");
     if shown != Shown::Short
         && shown != Shown::Passage
         && let Some(before) = &c.before
@@ -394,7 +396,7 @@ fn render(entry: &Entry, shown: Shown, words: usize, zone: &jiff::tz::TimeZone) 
     // search's own snippet.
     let whole = match (&c.snippet, entry.holds.is_empty()) {
         (Some(snippet), true) => {
-            let _ = writeln!(out, "  the matching part of its output:");
+            writeln!(out, "  the matching part of its output:").expect("writing to a String");
             out.push_str(&datamarked(snippet, "  "));
             false
         }
@@ -408,13 +410,14 @@ fn render(entry: &Entry, shown: Shown, words: usize, zone: &jiff::tz::TimeZone) 
             let (from, to) = around(&p.text, entry.focus, limit);
             let whole = from == 0 && to == p.text.len();
             if whole {
-                let _ = writeln!(out, "  the message:");
+                writeln!(out, "  the message:").expect("writing to a String");
             } else {
-                let _ = writeln!(
+                writeln!(
                     out,
                     "  the message, bytes {from} to {to} of {}:",
                     p.text.len()
-                );
+                )
+                .expect("writing to a String");
             }
             out.push_str(&datamarked(&p.text[from..to], "  "));
             whole
@@ -427,7 +430,7 @@ fn render(entry: &Entry, shown: Shown, words: usize, zone: &jiff::tz::TimeZone) 
         neighbour(&mut out, "the turn after it", after);
     }
     if !entry.repeated_in.is_empty() {
-        let _ = writeln!(
+        writeln!(
             out,
             "  its matching passage is repeated in {} later message{}: {}",
             entry.repeated_in.len(),
@@ -442,7 +445,8 @@ fn render(entry: &Entry, shown: Shown, words: usize, zone: &jiff::tz::TimeZone) 
                 .map(|m| format!("message:{m}"))
                 .collect::<Vec<_>>()
                 .join(" ")
-        );
+        )
+        .expect("writing to a String");
     }
     out.push('\n');
     (polylogue_render::terminal::escape(&out), whole)

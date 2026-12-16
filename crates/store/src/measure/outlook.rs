@@ -396,8 +396,13 @@ fn ratio(amount: i64, numerator: i64, denominator: i64) -> Result<i64> {
     if denominator <= 0 {
         return Ok(amount);
     }
-    i64::try_from(i128::from(amount) * i128::from(numerator) / i128::from(denominator))
-        .map_err(|_| StoreError::internal("billing projection exceeds SQLite's integer range"))
+    i64::try_from(i128::from(amount) * i128::from(numerator) / i128::from(denominator)).map_err(
+        |error| {
+            StoreError::internal(format!(
+                "billing projection exceeds SQLite's integer range: {error}"
+            ))
+        },
+    )
 }
 
 #[derive(Default)]

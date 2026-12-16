@@ -290,10 +290,12 @@ pub fn run(config: &polylogue_engine::Config, socket: std::path::PathBuf) -> Exi
         Ok(host) => Arc::new(host),
         Err(error) => {
             let answer: Answer<Value> = crate::daemon::Failure::io(&error).answer();
-            let _ = write_message(
+            if let Err(send_error) = write_message(
                 &mut io::stdout().lock(),
                 &json!({"version": 2, "type": "answer", "answer": answer}),
-            );
+            ) {
+                eprintln!("polylogue internal browser-host: could not send refusal: {send_error}");
+            }
             eprintln!("polylogue internal browser-host: {error}");
             return ExitCode::FAILURE;
         }

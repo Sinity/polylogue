@@ -659,7 +659,7 @@ impl MessageSelection<'_, '_> {
             };
             for key in remaining {
                 let mut flow = ControlFlow::Continue(());
-                let _ = self.reader.visit_messages_where(
+                let _flow = self.reader.visit_messages_where(
                     key.session_pk,
                     &key.session,
                     Some(key.message_pk),
@@ -726,7 +726,7 @@ impl MessageSelection<'_, '_> {
             visit(message, parse)
         };
         if let Some((pk, id)) = &self.own {
-            let _ = self.reader.visit_messages_where(
+            let _flow = self.reader.visit_messages_where(
                 *pk,
                 id,
                 from,

@@ -129,7 +129,8 @@ pub(super) fn post(
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT.min(timeout))
         .map_err(|e| Error::Unavailable(format!("connection failed: {e}")))?;
-    let _ = stream.set_nodelay(true);
+    // Nagle only affects latency. Keep the connection if tuning is unavailable.
+    stream.set_nodelay(true).ok();
     let mut exchange = Exchange {
         stream,
         deadline,
@@ -165,11 +166,9 @@ pub(super) fn post(
             };
             let value = value.trim();
             if name.eq_ignore_ascii_case("content-length") {
-                length = Some(
-                    value
-                        .parse::<u64>()
-                        .map_err(|_| Error::Refused("malformed Content-Length".into()))?,
-                );
+                length = Some(value.parse::<u64>().map_err(|error| {
+                    Error::Refused(format!("malformed Content-Length: {error}"))
+                })?);
             } else if name.eq_ignore_ascii_case("transfer-encoding") {
                 chunked = value.to_ascii_lowercase().ends_with("chunked");
             }
@@ -189,7 +188,7 @@ pub(super) fn post(
             let line = read_line(&mut reader)?;
             let size = line.split(';').next().unwrap_or("").trim();
             let size = u64::from_str_radix(size, 16)
-                .map_err(|_| Error::Refused("malformed chunk size".into()))?;
+                .map_err(|error| Error::Refused(format!("malformed chunk size: {error}")))?;
             if size == 0 {
                 while !read_line(&mut reader)?.is_empty() {}
                 break;
@@ -222,7 +221,9 @@ fn read_line(reader: &mut BufReader<Exchange<'_>>) -> Result<String, Error> {
     if line.last() == Some(&b'\r') {
         line.pop();
     }
-    String::from_utf8(line).map_err(|_| Error::Refused("reply header is not UTF-8".into()))
+    String::from_utf8(line).map_err(|error| {
+        Error::Refused(format!("reply header is not UTF-8: {}", error.utf8_error()))
+    })
 }
 
 fn read_exact(

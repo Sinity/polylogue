@@ -104,7 +104,8 @@ mod fixture {
         }
         pub fn release(mut self) {
             if let Some(sender) = self.release.take() {
-                let _ = sender.send(());
+                // The paused writer may already have exited.
+                sender.send(()).ok();
             }
         }
     }
@@ -117,16 +118,22 @@ mod fixture {
     impl DispatchPauses {
         pub(crate) fn reach(&self, id: &str, phase: DispatchStage) -> Result<()> {
             let pause = {
-                let mut pauses = self.0.lock().map_err(|_| StoreError::WriterGone)?;
+                let mut pauses = self
+                    .0
+                    .lock()
+                    .map_err(|error| StoreError::internal(format!("dispatch pauses: {error}")))?;
                 pauses
                     .iter()
                     .position(|pause| pause.id == id && pause.phase == phase)
                     .map(|at| pauses.remove(at))
             };
             if let Some(pause) = pause {
-                let _ = pause.reached.send(());
+                if pause.reached.send(()).is_err() {
+                    return Ok(());
+                }
                 // No registry lock is held while the writer is paused.
-                let _ = pause.release.recv();
+                // Dropping the pause releases it just like an explicit send.
+                pause.release.recv().ok();
             }
             Ok(())
         }

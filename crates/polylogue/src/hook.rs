@@ -241,10 +241,10 @@ impl EmissionRecorder<'_> {
 
 fn request_id(at: jiff::Timestamp) -> std::io::Result<String> {
     let ns = at.as_nanosecond();
-    let seconds = u64::try_from(ns.div_euclid(1_000_000_000)).map_err(|_| {
+    let seconds = u64::try_from(ns.div_euclid(1_000_000_000)).map_err(|error| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "hook clock precedes the UUID epoch",
+            format!("hook clock precedes the UUID epoch: {error}"),
         )
     })?;
     let nanos = u32::try_from(ns.rem_euclid(1_000_000_000)).expect("subseconds fit u32");
@@ -589,10 +589,14 @@ fn spool_error(what: &str, error: &std::io::Error) {
     if let Ok(socket) = std::os::unix::net::UnixDatagram::unbound()
         && socket.set_nonblocking(true).is_ok()
     {
-        let _ = socket.send_to(
-            format!("PRIORITY=3\nSYSLOG_IDENTIFIER=polylogue-hook\nMESSAGE={message}\n").as_bytes(),
-            "/run/systemd/journal/socket",
-        );
+        // Stderr already carries the diagnostic if the journal cannot receive it.
+        socket
+            .send_to(
+                format!("PRIORITY=3\nSYSLOG_IDENTIFIER=polylogue-hook\nMESSAGE={message}\n")
+                    .as_bytes(),
+                "/run/systemd/journal/socket",
+            )
+            .ok();
     }
 }
 
@@ -1126,13 +1130,15 @@ fn run_event(
     {
         // This hook cannot infer inclusion from its own output. Wait for
         // the daemon to publish any new independent transcript evidence.
-        let _ = ask_daemon(
+        if let Err(error) = ask_daemon(
             startup,
             "internal mail-claim",
             json!({"session":session,"observe_only":true}),
             polylogue_store::user_writes::new_request_id(),
             HookDeadline::before(until),
-        );
+        ) {
+            report("could not observe mail delivery", &error);
+        }
     }
     if startup.hook.capture_only {
         return ExitCode::SUCCESS;
