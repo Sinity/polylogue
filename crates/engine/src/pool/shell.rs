@@ -23,7 +23,6 @@ use super::policy::{After, Ask, Held, Kind, Policy, Rank, Shape};
 use super::sys::{
     Arc, Condvar, JoinHandle, Mutex, MutexGuard, Sender, channel, locked, spawn, wait,
 };
-use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// What a task leaves for the thread that answers: it gives the task's
@@ -120,7 +119,9 @@ enum Threads {
 struct State<C> {
     policy: Policy<Task<C>>,
     threads: Threads,
-    jobs: VecDeque<Job>,
+    /// A loan belongs to the idle worker chosen for it. A parser finishing
+    /// a part before that worker wakes must not take its job.
+    jobs: Vec<Option<Job>>,
     /// Tasks that waited when the stop request was made, to be ended as
     /// stopped off the thread that made it.
     stopped_waiting: Vec<Task<C>>,
@@ -250,7 +251,7 @@ impl<C: Send + Sync + 'static> Shell<C> {
             state: Mutex::new(State {
                 policy: Policy::new(workers, limit),
                 threads: Threads::Unstarted,
-                jobs: VecDeque::new(),
+                jobs: (0..workers).map(|_| None).collect(),
                 stopped_waiting: Vec::new(),
                 unanswered: 0,
                 halted: false,
@@ -557,8 +558,9 @@ impl<C: Send + Sync + 'static> Shell<C> {
         if state.halted || state.closed || state.idle.is_empty() || !state.policy.lend() {
             return false;
         }
-        let worker = state.idle.pop().expect("an idle worker to lend");
-        state.jobs.push_back(job);
+        // Keep the most recently used parser available for the next part.
+        let worker = state.idle.remove(0);
+        state.jobs[worker] = Some(job);
         self.wake[worker].notify_one();
         true
     }
@@ -594,11 +596,25 @@ fn work<C: Send + Sync + 'static>(
                 }
                 if !state.halted
                     && !state.closed
+                    && let Some(job) = state.jobs[me].take()
+                {
+                    state.idle.retain(|&worker| worker != me);
+                    drop(state);
+                    // An auxiliary job owns its result. Restore the worker slot even if it panics.
+                    catch_unwind(AssertUnwindSafe(job)).ok();
+                    state = shell.state();
+                    state.policy.returned();
+                    // Return at the cold end of the idle list.
+                    woken = true;
+                    continue;
+                }
+                if !state.halted
+                    && !state.closed
                     && let Ask::Run(held) = state.policy.ask()
                 {
                     state.idle.retain(|&worker| worker != me);
                     // What this take left may be for another worker.
-                    if (state.policy.has_work() || !state.jobs.is_empty())
+                    if state.policy.has_work()
                         && let Some(worker) = state.idle.pop()
                     {
                         shell.wake[worker].notify_one();
@@ -608,17 +624,6 @@ fn work<C: Send + Sync + 'static>(
                 if state.closed {
                     state.idle.retain(|&worker| worker != me);
                     return;
-                }
-                if !state.halted
-                    && let Some(job) = state.jobs.pop_front()
-                {
-                    state.idle.retain(|&worker| worker != me);
-                    drop(state);
-                    // An auxiliary job owns its result. Restore the worker slot even if it panics.
-                    catch_unwind(AssertUnwindSafe(job)).ok();
-                    state = shell.state();
-                    state.policy.returned();
-                    continue;
                 }
                 // A worker woken for a task another took first goes back
                 // as the least recently idle, so the one that ran the last
