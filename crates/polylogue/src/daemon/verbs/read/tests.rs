@@ -62,6 +62,7 @@ fn every_option() -> ReadStep {
         "around": 2,
         "diff": "compaction:1",
         "alternate": "translation:pl",
+        "beside": true,
         "physical": true,
         "neutral_names": true,
         "at": "2026-11-21T10:00:00Z",

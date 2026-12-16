@@ -54,7 +54,7 @@ pub(super) fn visit(
     }
     Ok(())
 }
-fn part(row: &rusqlite::Row<'_>) -> Result<AlternatePart> {
+pub(super) fn part(row: &rusqlite::Row<'_>) -> Result<AlternatePart> {
     use crate::row::Columns;
     Ok(AlternatePart {
         alternate: row.get(0)?,

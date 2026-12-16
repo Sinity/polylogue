@@ -433,3 +433,91 @@ fn attachment_item(
         Ok(item)
     }
 }
+
+/// Resolve the mapped bodies of this message at the same position as its
+/// originals. Only the parts of a displayed body are materialized together.
+pub(super) fn present(
+    reader: &Reader<'_>,
+    record: &polylogue_model::bundle::Record,
+    facts: &mut LayoutFacts,
+    options: &ReadOptions,
+    keys: &[String],
+) -> Result<(), Error> {
+    use polylogue_model::{AlternateRelation, Reference, RevisionReference, bundle::Record};
+    let Record::Message(row) = record else {
+        return Ok(());
+    };
+    if keys.is_empty() || options.view == View::Raw {
+        return Ok(());
+    }
+    let message = Reference::Message(row.message.id.clone());
+    let named = options.alternate.is_some();
+    let mut selected = reader.reading_alternate(&message, keys, named)?;
+    if selected.is_none() {
+        selected = reader.reading_alternate(&Reference::Session(row.owner.clone()), keys, named)?;
+    }
+    let Some((alternate, source_stale)) = selected else {
+        return Ok(());
+    };
+    let revision = Reference::Alternate {
+        revision: RevisionReference::exact(alternate.root.clone(), alternate.id.clone()),
+        part: None,
+    }
+    .to_string();
+    let mut targets = vec![message];
+    targets.extend(row.block_ordinals.iter().map(|&n| Reference::Block {
+        message: row.message.id.clone(),
+        n,
+    }));
+    for original in targets {
+        let parts = reader.alternate_parts_for(&alternate.id, &original.to_string())?;
+        if parts.is_empty() {
+            continue;
+        }
+        let hash = reader.reference_hash(&original)?;
+        let stale = source_stale || parts.iter().any(|p| Some(p.of_hash) != hash);
+        if stale && !named {
+            continue;
+        }
+        let mut alignment = Vec::new();
+        if matches!(original, Reference::Message(_)) {
+            for (block, &n) in row.message.blocks.iter().zip(&row.block_ordinals) {
+                if let Some(body) = polylogue_model::text_body(block)
+                    .map_err(|e| Error::conflict(format!("alternate source unavailable: {e:?}")))?
+                {
+                    alignment.push(TextAlignment {
+                        source: Source::block(&row.message.id, &row.owner, n, facts.inherited),
+                        start: 0,
+                        end: body.len() as u64,
+                    });
+                }
+            }
+            if alignment.is_empty() {
+                continue;
+            }
+        }
+        let text = parts
+            .iter()
+            .filter(|p| p.relation != AlternateRelation::Omits)
+            .map(|p| p.body.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let mark = AlternateMark {
+            key: alternate.key(),
+            reference: revision.clone(),
+            original: original.to_string(),
+            stale,
+            show_original: None,
+        };
+        facts.alternates.insert(
+            original,
+            AlternateText {
+                mark,
+                alignment,
+                text,
+                relations: parts.iter().map(|p| p.relation).collect(),
+            },
+        )?;
+    }
+    Ok(())
+}

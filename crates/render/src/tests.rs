@@ -4034,7 +4034,9 @@ fn alternate_indicator_names_partial_omission_and_stale_state() {
     );
     assert_eq!(
         indicators(vec![Translates], true),
-        ["[alternate en · translates · alternate:synthetic@revision · stale]"]
+        [
+            "[alternate en · translates · alternate:synthetic@revision · alternate of an earlier text]"
+        ]
     );
 }
 #[test]

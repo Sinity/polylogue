@@ -402,6 +402,12 @@ pub struct Reader<'a> {
     vectors: std::cell::RefCell<Option<crate::vectors::Vectors>>,
     calendar: crate::sql_functions::CalendarContext,
     annotation_history_ready: std::cell::RefCell<std::collections::BTreeSet<i64>>,
+    pub(crate) alternate_session: std::cell::RefCell<
+        Option<(
+            polylogue_model::SessionId,
+            Option<polylogue_model::BlobHash>,
+        )>,
+    >,
     /// Sessions whose resident lines this read checked, and what it found.
     pub(crate) resident_seen:
         std::cell::RefCell<HashMap<i64, Option<Arc<crate::resident::ResidentSession>>>>,
@@ -966,6 +972,7 @@ impl ReadPool {
             vectors: std::cell::RefCell::new(None),
             calendar,
             annotation_history_ready: std::cell::RefCell::new(Default::default()),
+            alternate_session: Default::default(),
             resident_seen: Default::default(),
             ended: std::cell::Cell::new(false),
         };
@@ -1404,6 +1411,7 @@ impl Reader<'_> {
             self.ended.set(true);
             self.search_position.borrow_mut().take();
             self.annotation_history_ready.borrow_mut().clear();
+            self.alternate_session.replace(None);
             self.resident_seen.borrow_mut().clear();
         }
         Ok(())

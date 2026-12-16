@@ -717,6 +717,7 @@ fn selected_source<'reader, 'pool>(
 }
 
 struct Rendering<'a> {
+    alternates: &'a [String],
     at: polylogue_model::Timestamp,
     target: &'a str,
     options: &'a ReadOptions,
@@ -1465,6 +1466,7 @@ fn rows_page(
     };
     let ready_attachment = |at: &AttachmentPlace| services.attachment_call(reader, at);
     let rendering = Rendering {
+        alternates: &reading.alternates,
         at: operation.invocation().at,
         target: &reading.target,
         options: &reading.options,
@@ -1629,6 +1631,7 @@ fn rows_stream(
 ) -> Result<ReadFooter, Error> {
     let ready_attachment = |at: &AttachmentPlace| services.attachment_call(reader, at);
     let rendering = Rendering {
+        alternates: &reading.alternates,
         at: snapshot.ran_at,
         target: &reading.target,
         options: &reading.options,

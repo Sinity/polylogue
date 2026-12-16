@@ -469,6 +469,7 @@ pub(super) fn lay_out(
     reading: &Runs,
     entry: &PageEntry,
     options: &ReadOptions,
+    alternates: &[String],
     at: polylogue_model::Timestamp,
     cache: &mut Option<PreparedRecord>,
     bounded: bool,
@@ -533,13 +534,15 @@ pub(super) fn lay_out(
             attachments = output::attachments(reader, &mut raw)?;
             Some(raw)
         } else {
+            let mut facts = LayoutFacts {
+                inherited: inherited && matches!(&key, EntryKey::Message { .. }),
+                ..Default::default()
+            };
+            layout_facts::present(reader, &record, &mut facts, options, alternates)?;
             project_layout(
                 reader,
                 record,
-                LayoutFacts {
-                    inherited: inherited && matches!(&key, EntryKey::Message { .. }),
-                    ..Default::default()
-                },
+                facts,
                 options,
                 at,
                 &selected,

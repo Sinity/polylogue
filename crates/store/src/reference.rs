@@ -80,7 +80,6 @@ impl Reader<'_> {
     pub fn reading_version(&self, reference: &Reference) -> Result<Option<String>> {
         reading_version(self.conn()?, reference)
     }
-    #[cfg(any(test, feature = "fixture"))]
     pub fn reference_hash(&self, reference: &Reference) -> Result<Option<BlobHash>> {
         let mut hash = blake3::Hasher::new();
         Ok(self
