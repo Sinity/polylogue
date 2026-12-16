@@ -2050,3 +2050,39 @@ fn short_references_name_their_sessions_and_cost_the_same_at_any_size() {
         "20 short references, 48 to 384 sessions: {work:?} SQLite steps"
     );
 }
+
+#[test]
+fn issue_filter_selects_linked_sessions() {
+    let mut f = WriterArchive::new();
+    f.write(
+        "morrow",
+        crate::fixture::writer::bash(
+            "morrow",
+            1,
+            100,
+            "gh issue create",
+            true,
+            "https://github.com/example/morrow/issues/42",
+        ),
+    );
+    f.write(
+        "pull",
+        crate::fixture::writer::bash(
+            "pull",
+            2,
+            101,
+            "gh pr create",
+            true,
+            "https://github.com/example/morrow/pull/42",
+        ),
+    );
+    for term in [
+        "42",
+        "Example/Morrow#42",
+        "https://github.com/example/morrow/issues/42",
+    ] {
+        let got = rows(&f, &format!("sessions where issue:\"{term}\""), &["id"]);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0]["id"], "claude-code:morrow");
+    }
+}

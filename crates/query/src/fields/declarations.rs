@@ -530,6 +530,8 @@ macro_rules! polylogue_field_declarations {
                     "a commit recorded or linked (prefix, 7+ hex digits)",
                 )
                 => Rule::NONE.custom(custom::commit),
+            SessionsIssue = sp(Sessions,"issue","a GitHub issue URL witnessed in tool output")
+                => Rule::NONE.custom(custom::issue),
             SessionsPr = sp(Sessions, "pr", "a pull request linked to the session")
                 => Rule::NONE.custom(custom::pr),
             SessionsOutcome = v(

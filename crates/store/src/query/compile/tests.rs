@@ -49,6 +49,10 @@ fn pull_request_filter_forms() {
         ("o/n#abc", None),
         ("https://github.com/o/n/issues/42", None),
     ] {
-        assert_eq!(custom_fields::parse_pr(text), expected, "{text}");
+        assert_eq!(
+            custom_fields::parse_forge_ref(text, "pull"),
+            expected,
+            "{text}"
+        );
     }
 }

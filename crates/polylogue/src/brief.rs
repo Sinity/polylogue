@@ -1357,6 +1357,9 @@ fn session_item(
         if !work.pull_requests.is_empty() {
             did.push(format!("pull requests {}", work.pull_requests.join(", ")));
         }
+        if !work.issues.is_empty() {
+            did.push(format!("issues mentioned {}", work.issues.join(", ")));
+        }
         if work.files_changed > 0 {
             let shown: Vec<&str> = work
                 .recent_files
