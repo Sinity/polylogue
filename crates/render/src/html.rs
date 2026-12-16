@@ -304,6 +304,9 @@ fn notes(type_name: &str, data: &serde_json::Value, rendering: &Rendering<'_>) -
                 @if let Some(at) = note["created_at"].as_str() { " · " @match serde_json::from_value::<polylogue_model::Timestamp>(note["created_at"].clone()) { Ok(at) => { time { (polylogue_model::local_minute(at, rendering.zone)) } }, Err(_) => { (at) } } }
             }
             (note_value(&note["value"]))
+            @if let Some(state)=data["resolutions"][id]["state"].as_str(){
+                p class="meta" { "Calibration · " (state) }
+            }
             @if let Some(remaining)=data["rubric_progress"][id]["remaining"].as_u64() {
                 p { (data["rubric_progress"][id]["answered"]) " answered · " (remaining) " remaining" }
             }

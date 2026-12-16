@@ -74,6 +74,11 @@ pub(super) fn observations(
         {
             facts.rubric_progress.insert(note.id.clone(), progress);
         }
+        if note.kind == AnnotationKind::Forecast {
+            facts
+                .resolutions
+                .insert(note.id.clone(), reader.forecast_resolution(note)?);
+        }
         let question = note
             .value
             .as_ref()

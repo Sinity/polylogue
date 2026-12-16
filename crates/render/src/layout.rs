@@ -1125,6 +1125,19 @@ pub(crate) fn event_indicator(event: &polylogue_model::Event) -> Option<(Indicat
 }
 
 fn annotation_data(mut data: serde_json::Value, facts: &LayoutFacts) -> serde_json::Value {
+    if !facts.resolutions.is_empty() {
+        data["resolutions"] = json!(facts.resolutions);
+        data["calibration_count"] = json!(
+            facts
+                .resolutions
+                .values()
+                .filter(|r| matches!(
+                    r,
+                    polylogue_model::read::ForecastResolution::Eligible { .. }
+                ))
+                .count()
+        );
+    }
     if !facts.rubric_progress.is_empty() {
         data["rubric_progress"] = json!(facts.rubric_progress);
     }

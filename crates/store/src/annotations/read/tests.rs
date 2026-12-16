@@ -855,3 +855,66 @@ fn every_annotation_kind_round_trips_with_its_links() {
         assert_eq!(read.fact, fact, "{kind:?}");
     }
 }
+
+#[test]
+fn forecast_resolved_before_written_is_excluded() {
+    use polylogue_model::{
+        Author, Timestamp,
+        annotation::{AnnotationFact, AnnotationLink},
+        authorship::Channel,
+        read::ForecastResolution,
+    };
+    let (_dir, _archive, _lock, writer, reads) = setup();
+    for (id, time) in [("late", 1), ("simultaneous", 2), ("eligible", 3)] {
+        let forecast = AnnotationFact {
+            id: id.into(),
+            root: id.into(),
+            kind: AnnotationKind::Forecast,
+            key: Some(id.into()),
+            value: Some(
+                serde_json::json!({"probability":0.6,"horizon":"2026-10-01T00:00:00Z","resolves_by":"published result"}),
+            ),
+            author: Author::Operator,
+            via: Channel::Cli,
+            machine: "synthetic".into(),
+            created_at: Some(Timestamp::from_unix_ms(2)),
+            valid_until: None,
+            links: vec![AnnotationLink {
+                role: LinkRole::About,
+                reference: Reference::parse(&format!("session:codex:{id}")).unwrap(),
+                quote: None,
+                reading_version: None,
+                seen_hash: None,
+            }],
+        };
+        let mut reply = forecast.clone();
+        reply.id = format!("resolution-{id}");
+        reply.root = reply.id.clone();
+        reply.kind = AnnotationKind::Outcome;
+        reply.key = None;
+        reply.value = Some(serde_json::json!("solved"));
+        reply.created_at = Some(Timestamp::from_unix_ms(time));
+        reply.links.push(AnnotationLink {
+            role: LinkRole::RepliesTo,
+            reference: forecast.reference(),
+            quote: None,
+            reading_version: None,
+            seen_hash: None,
+        });
+        writer.archive().restore_annotation(reply, None).unwrap();
+        writer
+            .archive()
+            .restore_annotation(forecast.clone(), None)
+            .unwrap();
+        let resolution = reads
+            .reader()
+            .unwrap()
+            .forecast_resolution(&forecast)
+            .unwrap();
+        if id == "eligible" {
+            assert!(matches!(resolution, ForecastResolution::Eligible { .. }));
+        } else {
+            assert_eq!(resolution, ForecastResolution::AlreadyResolved);
+        }
+    }
+}
