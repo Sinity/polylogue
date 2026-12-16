@@ -390,3 +390,78 @@ fn an_unidentified_event_from_before_the_process_started_is_not_its() {
         "agent-new-agent"
     );
 }
+
+/// A command line run from a Claude Code subagent's shell carries no
+/// tool-call ID and the parent session's variables. Its command, read from
+/// the harness's shell, names the subagent whose open Bash call runs it;
+/// when two open calls run the same command, nothing tells them apart and
+/// the parent session stays the author.
+#[test]
+fn a_subagent_command_line_is_the_subagents_by_its_command() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("17.ndjson");
+    let registry = OpenCalls::new(directory.path().into());
+    let call = |tool: &str, agent: Option<&str>, name: &str, input: serde_json::Value| {
+        json!({"harness_pid":17,"provider":"claude-code","event":"PreToolUse","session_id":"main",
+            "payload":{"tool_use_id":tool,"agent_id":agent,"tool_name":name,"tool_input":input}})
+    };
+    append(&path, event("SessionStart", "main", None, None));
+    append(
+        &path,
+        call(
+            "agent-call",
+            None,
+            "Agent",
+            json!({"prompt": "polylogue send"}),
+        ),
+    );
+    append(
+        &path,
+        call(
+            "one",
+            Some("first"),
+            "Bash",
+            json!({"command": "polylogue send a"}),
+        ),
+    );
+    append(
+        &path,
+        call(
+            "two",
+            Some("second"),
+            "Bash",
+            json!({"command": "polylogue send b"}),
+        ),
+    );
+    let by_command = |command: &str| CallerEvidence {
+        session: AgentSession::parse("claude-code:main"),
+        tool_command: Some(command.into()),
+        ..caller_details(None)
+    };
+    let author = |command: &str| {
+        registry
+            .author(&by_command(command), Via::Cli)
+            .authorship
+            .author
+            .to_string()
+    };
+    assert_eq!(author("polylogue send a"), "agent:claude-code:agent-first");
+    assert_eq!(author("polylogue send b"), "agent:claude-code:agent-second");
+    assert_eq!(
+        author("polylogue send"),
+        "agent:claude-code:main",
+        "the Agent call's input is not a shell command"
+    );
+    append(
+        &path,
+        call(
+            "three",
+            Some("third"),
+            "Bash",
+            json!({"command": "polylogue send b"}),
+        ),
+    );
+    assert_eq!(author("polylogue send b"), "agent:claude-code:main");
+    append(&path, event("PostToolUse", "main", Some("three"), None));
+    assert_eq!(author("polylogue send b"), "agent:claude-code:agent-second");
+}

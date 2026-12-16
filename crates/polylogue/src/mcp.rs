@@ -459,7 +459,14 @@ impl ServerHandler for Server {
         context: RequestContext<RoleServer>,
     ) -> Result<CompleteResult, McpError> {
         let arguments = completion::arguments(request, &context)?;
-        completion::answer(&self.target, arguments, deadline_ms(&context), &context.ct).await
+        completion::answer(
+            &self.target,
+            arguments,
+            deadline_ms(&context),
+            &context.ct,
+            self.relaunched,
+        )
+        .await
     }
 
     /// rmcp reads a request whose params do not fit its method as a custom

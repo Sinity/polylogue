@@ -994,6 +994,19 @@ fn standing_permissions_are_exact_one_shot_and_compete_at_admission() {
     standing_answer(&d, "allow-first", "Edit", input.clone());
     standing_answer(&d, "duplicate", "Edit", input);
     assert_eq!(outcome(&d, "duplicate"), "not_sent");
+    // The later answer is refused naming the one that won.
+    let late = super::answer_reply(
+        &super::act_record(&d.daemon, "duplicate").unwrap(),
+        super::Waiting::Nowhere,
+        false,
+    )
+    .unwrap();
+    let late = late.failure().expect("the later answer is refused");
+    assert_eq!(late.code.as_deref(), Some("conflict"));
+    assert_eq!(
+        late.message,
+        "already_answered: request:claude-code:s1#1 was answered by delivery:allow-first"
+    );
     let reordered = json!({"change":{"to":2,"from":1},"path":"notes"});
     assert_eq!(
         decision(&d, "Write", reordered.clone())["decision"],
