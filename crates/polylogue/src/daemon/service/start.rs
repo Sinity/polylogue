@@ -367,7 +367,7 @@ pub(crate) fn start_owned(
         captures_sources: settings.captures,
         started: Instant::now(),
         state_dir: settings.state_dir(),
-        notice_rules: Mutex::new(serde_json::Value::Null),
+        notice_rules: Mutex::new(None),
         web: crate::web::Listening::default(),
         web_waiting: Mutex::default(),
     });

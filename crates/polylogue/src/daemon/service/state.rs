@@ -35,7 +35,7 @@ pub struct Daemon {
     /// and the Drive credential.
     pub(crate) state_dir: std::path::PathBuf,
     /// The signal rules in force and the ones refused, for `status`.
-    pub(crate) notice_rules: Mutex<serde_json::Value>,
+    pub(crate) notice_rules: Mutex<Option<crate::protocol::status::NoticeRules>>,
     /// The web reader's listener while it serves, for `status`.
     pub(crate) web: crate::web::Listening,
     /// Why the web reader is not serving yet while it waits for its
