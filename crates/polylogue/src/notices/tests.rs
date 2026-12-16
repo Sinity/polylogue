@@ -1,5 +1,6 @@
 use super::*;
 use polylogue_model::notice::PendingDelivery;
+use serde_json::json;
 
 pub(super) fn operation(
     d: &Daemon,
@@ -182,7 +183,12 @@ fn restart_recovers_confirmed_deliveries_and_unknown_attempts() {
         ),
     );
     fixture.pause_notices();
-    let ready = pending_delivery("confirmed-before-worker");
+    let ready = polylogue_store::fixture::notices::pending_delivery(
+        "synthetic",
+        "confirmed-before-worker",
+        1_792_332_000_000,
+        true,
+    );
     let unknown = pending_delivery("interrupted-after-unknown");
     let ready_id = ready.metadata.delivery.id().to_owned();
     let unknown_id = unknown.metadata.delivery.id().to_owned();
@@ -252,9 +258,10 @@ fn restart_recovers_confirmed_deliveries_and_unknown_attempts() {
     assert_eq!(receipts.len(), 1);
     // Status shows the committed desktop outcome of each recent notice,
     // so a failed delivery reads apart from one never attempted.
-    let reader = fixture.daemon.reads.reader().unwrap();
-    let (row, _) = reader.delivery(&ready_id).unwrap().unwrap();
-    let status = recent(&reader, row.at.unix_ms());
+    let reply = crate::test_answers::ok(
+        crate::test_daemon::Call::new("status", json!({})).answer(&fixture.daemon),
+    );
+    let status = &reply["notices"];
     let shown = status["latest"]
         .as_array()
         .unwrap()
@@ -304,7 +311,7 @@ fn reads_and_content_preserve_the_checkpoint_before_an_authored_rule() {
         load(&fixture.daemon).unwrap().unwrap().identity().unwrap(),
         baseline
     );
-    *fixture.daemon.notice_rules.lock().unwrap() = Value::Null;
+    *fixture.daemon.notice_rules.lock().unwrap() = None;
     let stop = fixture.daemon.archive.stop().child();
     let stopped = stop.clone();
     let daemon = Arc::clone(&fixture.daemon);
@@ -384,7 +391,7 @@ fn completion_commit_wakes_rules_while_operation_clock_is_stopped() {
     fixture.pause_notices();
     refresh_rules(&fixture.daemon, operation(&fixture.daemon).unwrap()).unwrap();
     assert!(load(&fixture.daemon).unwrap().is_none());
-    *fixture.daemon.notice_rules.lock().unwrap() = Value::Null;
+    *fixture.daemon.notice_rules.lock().unwrap() = None;
     let stop = fixture.daemon.archive.stop().child();
     let stopped = stop.clone();
     let daemon = Arc::clone(&fixture.daemon);
@@ -591,13 +598,15 @@ fn unavailable_dependencies_keep_the_annotation_pending() {
         .unwrap();
     assert_eq!(delivered, 0);
     let status = fixture.daemon.notice_rules.lock().unwrap();
-    assert!(status["rules"].as_array().unwrap().iter().any(|rule| {
-        rule["name"] == "waiting"
-            && rule["author"]
-                .as_str()
-                .is_some_and(|author| author != "unavailable")
-    }));
-    assert!(!status["held"].as_array().unwrap().is_empty());
+    let Some(NoticeRules::Observed { rules, held, .. }) = status.as_ref() else {
+        panic!("{status:?}")
+    };
+    assert!(
+        rules
+            .iter()
+            .any(|rule| rule.name == "waiting" && rule.author != "unavailable")
+    );
+    assert!(!held.is_empty());
 }
 
 /// A rule's last firing is the latest time of any of its stored
