@@ -303,7 +303,7 @@ fn memory_limit_events_are_read_from_the_cgroup_counts() {
         }
     );
     assert_eq!(
-        events.add(events),
+        events + events,
         daemon::MemoryEvents {
             high: 24,
             max: 6,
@@ -961,7 +961,7 @@ fn observation(
 }
 
 #[test]
-fn milestones_wait_for_the_imports_and_two_settled_polls() {
+fn milestones_wait_for_the_imports_and_convergence_for_caught_up() {
     let complete = status(true, "complete", "complete", "complete", 0);
     let observations = [
         observation(
@@ -1125,7 +1125,7 @@ fn accounting_adds_costs_and_keeps_the_highest_peak() {
         written_bytes: Some(4),
     };
     assert_eq!(
-        a.add(b),
+        a + b,
         daemon::Accounting {
             cpu_seconds: Some(3.0),
             memory_peak: Some(5),
@@ -1133,7 +1133,7 @@ fn accounting_adds_costs_and_keeps_the_highest_peak() {
             written_bytes: Some(4)
         }
     );
-    assert_eq!(a.add(b).since(a).read_bytes, Some(1));
+    assert_eq!((a + b).since(a).read_bytes, Some(1));
 }
 
 #[test]
@@ -1477,24 +1477,17 @@ fn later_checks_of_the_folders_are_not_missing_work_once_the_first_ended() {
     done.as_object_mut().unwrap().remove("missing");
     assert!(
         cold::Judged {
-            status: &done,
-            walked: false
+            status: &checking,
+            walked: true
         }
-        .converged()
+        .parsed()
     );
     assert!(
         !cold::Judged {
             status: &checking,
             walked: false
         }
-        .converged()
-    );
-    assert!(
-        cold::Judged {
-            status: &checking,
-            walked: true
-        }
-        .converged()
+        .parsed()
     );
     assert!(!cold::walked([&checking]));
     assert!(cold::walked([&checking, &done]));
@@ -2032,4 +2025,101 @@ fn a_log_mark_counts_bytes_and_excludes_an_earlier_daemon() {
     assert_eq!(daemon::log_after(&log, stop), "");
     file.set_len(0).unwrap();
     assert_eq!(daemon::log_after(&log, launch), "");
+}
+
+// Profiles.
+
+/// `perf script -F comm,tid,ip,sym` output: a parse worker in two stacks,
+/// the main thread in one, and a frame perf could not name.
+const PERF_SCRIPT: &str = "polylogue-parse 4242 \n\
+\t    55d0c0a1b2c3 sqlite3VdbeExec\n\
+\t    55d0c0a1b000 polylogue_store::writer::commit\n\
+\t    55d0c0a1a000 std::thread::main\n\
+\n\
+polylogue-parse 4243 \n\
+\t    55d0c0a1b2c3 sqlite3VdbeExec\n\
+\t    55d0c0a1b000 polylogue_store::writer::commit\n\
+\t    55d0c0a1a000 std::thread::main\n\
+\n\
+       polylogue 4200 \n\
+\t    55d0c0a1c000 <[u8; 4] as core::fmt::Debug>::fmt\n\
+\t    55d0c0a1d000 \n\
+\n";
+
+#[test]
+fn perf_samples_fold_into_stacks_led_by_the_kind_of_thread() {
+    let folded = profile::fold(PERF_SCRIPT.lines().map(str::to_owned));
+    assert_eq!(
+        folded,
+        BTreeMap::from([
+            (
+                "parse;std::thread::main;polylogue_store::writer::commit;sqlite3VdbeExec"
+                    .to_owned(),
+                2
+            ),
+            (
+                "main;[unknown];<[u8, 4] as core::fmt::Debug>::fmt".to_owned(),
+                1
+            ),
+        ])
+    );
+    assert_eq!(profile::thread_kind("polylogue-summary-12"), "summary");
+    assert_eq!(profile::thread_kind("polylogue-index"), "index");
+    assert_eq!(profile::thread_kind("tokio-runtime-w"), "tokio-runtime-w");
+}
+
+#[test]
+fn the_hottest_frames_are_given_per_kind_of_thread() {
+    let folded = profile::fold(PERF_SCRIPT.lines().map(str::to_owned));
+    let hot = profile::hottest(&folded, 2);
+    assert_eq!(hot["samples"], 3);
+    let parse = &hot["thread_kinds"][0];
+    assert_eq!(parse["kind"], "parse");
+    assert_eq!(parse["samples"], 2);
+    assert_eq!(parse["self"][0]["frame"], "sqlite3VdbeExec");
+    assert_eq!(parse["self"][0]["share"], 1.0);
+    // Every frame of the stack is in both samples; two are listed.
+    assert_eq!(parse["total"].as_array().unwrap().len(), 2);
+    assert_eq!(parse["total"][0]["samples"], 2);
+    assert_eq!(hot["thread_kinds"][1]["kind"], "main");
+}
+
+#[test]
+fn a_profiler_that_cannot_record_is_refused_before_anything_is_written() {
+    use clap::Parser;
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("sample");
+    let out = dir.path().join("runs");
+    let Bench {
+        command: BenchCommand::Profile { tool, workload },
+        ..
+    } = bench_of(
+        crate::Cli::try_parse_from([
+            "xtask",
+            "bench",
+            "profile",
+            "--tool",
+            "perf",
+            "cold",
+            "--sample",
+            sample.to_str().unwrap(),
+            "--binary",
+            "/bin/true",
+            "--out",
+            out.to_str().unwrap(),
+        ])
+        .unwrap(),
+    )
+    else {
+        panic!("a profile");
+    };
+    let nowhere = |_: &str| None;
+    let error = profile::run(tool, &workload, nowhere, Some("2")).unwrap_err();
+    assert!(error.contains("perf is not on PATH"), "{error}");
+    let found = |_: &str| Some(PathBuf::from("/bin/perf"));
+    let error = profile::run(tool, &workload, found, Some("3\n")).unwrap_err();
+    assert!(error.contains("perf_event_paranoid is 3"), "{error}");
+    assert!(!out.exists(), "a refused profile wrote {}", out.display());
+    assert_eq!(profile::unavailable(tool, found, Some("2")), None);
+    assert!(profile::unavailable(ProfileTool::Samply, found, Some("2")).is_some());
 }

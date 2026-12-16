@@ -319,11 +319,6 @@ impl StatusSnapshot {
         matches!(self.latest(), LatestSnapshot::Read(_))
     }
 
-    /// Whether the latest snapshot shows every one of `commits_made`.
-    fn shows_commits(&self, commits_made: u64) -> bool {
-        matches!(self.latest(), LatestSnapshot::Read(snapshot) if snapshot.commits_read >= commits_made)
-    }
-
     fn latest(&self) -> LatestSnapshot {
         let latest = self.latest.locked().clone();
         if let LatestSnapshot::Read(snapshot) = &latest
@@ -434,8 +429,8 @@ fn with_stage_time_left(missing: &mut [Missing], stages: &[Stage]) {
     }
 }
 
-/// How long after a snapshot was read it still answers "caught up" while
-/// the writer commits after it. Live sessions commit continuously, so a
+/// How long after a snapshot was read the headline still says up to date
+/// while the writer commits after it. Live sessions commit continuously, so a
 /// snapshot that shows every commit is rarely read; one is read again at
 /// most [`REFRESH_GAP`] after the last ended, and this allows that and as
 /// long again for the read itself.
@@ -636,6 +631,7 @@ fn compose(
         figures_from,
         changes,
         caught_up: false,
+        caught_up_recently: false,
         sources: None,
         missing: Vec::new(),
         time_left,
@@ -662,19 +658,22 @@ fn compose(
         recent_log: recent_log(whole_log, details),
         threads: Vec::new(),
         slow_statements: Vec::new(),
+        slow_reads: Vec::new(),
     };
     if let Some(snapshot) = snapshot {
         fill_from_snapshot(d, &mut status, snapshot, details, now, &mut problems);
-        status.caught_up = !status.loop_status.busy
+        let settled = !status.loop_status.busy
             && snapshot.missing.is_ok()
             && status.store.is_some()
             && status
                 .files
                 .as_ref()
                 .is_some_and(|files| !files.from_previous_run)
-            && !polylogue_model::missing::degrades(&missing)
-            && (snapshot.commits_read >= d.writer().commits_made()
-                || now.saturating_sub(snapshot.read_at.unix_ms()) <= CAUGHT_UP_WITHIN_MS);
+            && !polylogue_model::missing::degrades(&missing);
+        status.caught_up = settled && snapshot.commits_read >= d.writer().commits_made();
+        status.caught_up_recently = settled
+            && !status.caught_up
+            && now.saturating_sub(snapshot.read_at.unix_ms()) <= CAUGHT_UP_WITHIN_MS;
     }
     status.missing = missing;
     finish(status, whole_log, details, problems)
@@ -798,7 +797,7 @@ fn fill_from_snapshot(
     status.session_starts_without_context = snapshot.missing_context.clone();
 }
 
-/// Adds the threads and slow statements to `status`, with each worker's
+/// Adds the threads, slow reads and slow statements to `status`, with each worker's
 /// problem among the problems, and gives the reply its outcome: degraded by
 /// a problem or by missing work, with the missing work's notes as notes.
 fn finish(
@@ -808,6 +807,7 @@ fn finish(
     mut problems: Vec<String>,
 ) -> command_surface::Answer<crate::protocol::status::Answer> {
     status.threads = polylogue_store::activity::threads(crate::protocol::status::STATEMENTS_AFTER);
+    status.slow_reads = crate::daemon::execution::slow_reads();
     if whole_log {
         status.slow_statements = polylogue_store::activity::slow_statements();
     }
@@ -876,10 +876,8 @@ pub(crate) fn headline(d: &Daemon) -> Option<String> {
 
 /// Answers with `answer` once the status it composes has caught up after
 /// `after` changes (any, without it), or when `wait` has passed, within
-/// the request's own limit. Caught up here also needs a snapshot that shows
-/// every commit made before the look: `caught_up` alone accepts a recent
-/// snapshot that misses the latest commits, and a waiter asks for those.
-/// Each look follows a change to what status reports; nothing is polled.
+/// the request's own limit. Each look follows a change to what status
+/// reports; nothing is polled.
 pub(super) fn wait(
     call: &crate::daemon::handler::Call<'_>,
     wait: std::time::Duration,
@@ -892,16 +890,12 @@ pub(super) fn wait(
     let until = super::wait::until(wait, Some(call.limit));
     loop {
         call.limit.check()?;
-        let shows_commits = call
-            .daemon
-            .status_snapshot
-            .shows_commits(call.daemon.writer().commits_made());
         let current = answer();
         let Some(status) = current.value() else {
             return Ok(current);
         };
         let seen = status.changes;
-        if (status.caught_up && shows_commits && after.is_none_or(|after| seen > after))
+        if (status.caught_up && after.is_none_or(|after| seen > after))
             || std::time::Instant::now() >= until
         {
             return Ok(current);

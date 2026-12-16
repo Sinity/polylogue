@@ -86,9 +86,22 @@ pub(crate) fn describe_stop(
 const STATEMENTS_SHOWN: usize = 6;
 const STATEMENT_TEXT_SHOWN: usize = 240;
 
+/// How many slow reads status keeps, the most recent.
+pub(crate) const SLOW_READS_KEPT: usize = 32;
+
+static SLOW_READS: std::sync::Mutex<std::collections::VecDeque<crate::protocol::status::SlowRead>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// The kept slow reads, oldest first.
+pub(crate) fn slow_reads() -> Vec<crate::protocol::status::SlowRead> {
+    use polylogue_model::LockExt as _;
+    SLOW_READS.locked().iter().cloned().collect()
+}
+
 /// One record for a completed finite read that was slow, or for any one
 /// while the performance log is on, using only daemon labels, clock
-/// measurements and a safe correlation key.
+/// measurements and a safe correlation key. A slow read is also kept for
+/// `status`, from the same measurements the record prints.
 pub(crate) fn read_record(
     elapsed: Duration,
     operation: &str,
@@ -102,30 +115,8 @@ pub(crate) fn read_record(
     if !slow && !polylogue_store::log::performance_enabled() {
         return None;
     }
-    let request = uuid::Uuid::parse_str(request_id).map_or_else(
-        |_| blake3::hash(request_id.as_bytes()).to_hex()[..16].to_owned(),
-        |uuid| uuid.to_string(),
-    );
-    // Each static stage occurs once, even across many pages. A short
-    // stage must not disappear when another one takes longer.
-    let mut stages = limit.stage_timings();
-    stages.sort_by_key(|(_, elapsed)| std::cmp::Reverse(*elapsed));
-    let stages = stages
-        .into_iter()
-        .map(|(name, elapsed)| format!("{name} {:.1} ms", elapsed.as_secs_f64() * 1000.0))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let outcome = if degraded { "degraded" } else { "answered" };
-    let milliseconds = elapsed.as_secs_f64() * 1000.0;
-    let steps = limit.sqlite_steps();
-    let slow = if slow { "slow " } else { "" };
-    let mut message = format!(
-        "{slow}read {operation} ({request}) {outcome} in {milliseconds:.1} ms, {steps} SQLite steps"
-    );
-    if !stages.is_empty() {
-        message.push_str(" | ");
-        message.push_str(&stages);
-    }
+    let read = slow_read(elapsed, operation, request_id, degraded, limit);
+    let mut message = format!("{}read {}", if slow { "slow " } else { "" }, read.summary());
     for cost in limit.statement_costs().into_iter().take(STATEMENTS_SHOWN) {
         let counters = cost.counters;
         let sql = cost.sql.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -139,7 +130,47 @@ pub(crate) fn read_record(
             cost.elapsed.as_secs_f64() * 1000.0,
         ));
     }
+    if slow {
+        use polylogue_model::LockExt as _;
+        let mut kept = SLOW_READS.locked();
+        if kept.len() == SLOW_READS_KEPT {
+            kept.pop_front();
+        }
+        kept.push_back(read);
+    }
     Some(message)
+}
+
+fn slow_read(
+    elapsed: Duration,
+    operation: &str,
+    request_id: &str,
+    degraded: bool,
+    limit: &ReadLimit,
+) -> crate::protocol::status::SlowRead {
+    let request = uuid::Uuid::parse_str(request_id).map_or_else(
+        |_| blake3::hash(request_id.as_bytes()).to_hex()[..16].to_owned(),
+        |uuid| uuid.to_string(),
+    );
+    // Each static stage occurs once, even across many pages. A short
+    // stage must not disappear when another one takes longer.
+    let mut stages = limit.stage_timings();
+    stages.sort_by_key(|(_, elapsed)| std::cmp::Reverse(*elapsed));
+    crate::protocol::status::SlowRead {
+        at: polylogue_model::Timestamp::from_unix_ms(jiff::Timestamp::now().as_millisecond()),
+        operation: operation.to_owned(),
+        request,
+        degraded,
+        milliseconds: elapsed.as_secs_f64() * 1000.0,
+        sqlite_steps: limit.sqlite_steps(),
+        stages: stages
+            .into_iter()
+            .map(|(name, spent)| crate::protocol::status::StageTime {
+                stage: name.to_owned(),
+                milliseconds: spent.as_secs_f64() * 1000.0,
+            })
+            .collect(),
+    }
 }
 
 pub(crate) fn narrower(query: &str) -> Option<String> {

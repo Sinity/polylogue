@@ -2297,8 +2297,12 @@ dependencies = [
 name = "polylogue-testkit"
 version = "0.1.0"
 dependencies = [
+ "clap",
+ "command-surface",
+ "libc",
  "polylogue-engine",
  "polylogue-model",
+ "polylogue-sandbox",
  "polylogue-store",
  "serde_json",
  "tempfile",
@@ -4208,7 +4212,6 @@ dependencies = [
  "rand 0.10.3",
  "rand_core 0.6.4",
  "regex-syntax",
- "rusqlite",
  "rustix",
  "schemars",
  "serde",
@@ -4281,6 +4284,7 @@ dependencies = [
  "libc",
  "notify",
  "polylogue-sandbox",
+ "polylogue-testkit",
  "serde_json",
  "tempfile",
  "workspace-hack",
