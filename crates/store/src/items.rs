@@ -385,7 +385,7 @@ fn position(seq: u64) -> Result<i64> {
 
 fn counter(value: i64) -> Result<u64> {
     u64::try_from(value)
-        .map_err(|_| crate::StoreError::stored(0, "negative transcript line counter"))
+        .map_err(|_overflow| crate::StoreError::stored(0, "negative transcript line counter"))
 }
 
 /// The rows whose source record a raw reading shows.

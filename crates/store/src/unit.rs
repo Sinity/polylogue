@@ -20,7 +20,7 @@ fn begin_on_main(conn: &Connection) -> Result<()> {
     conn.execute_batch("BEGIN; UPDATE main.meta SET value = value WHERE key = ''")
         .inspect_err(|_| {
             if !conn.is_autocommit() {
-                let _ = conn.execute_batch("ROLLBACK");
+                let _cleanup = conn.execute_batch("ROLLBACK");
             }
         })?;
     Ok(())
@@ -93,10 +93,10 @@ impl Drop for Unit<'_> {
         // that changed rows cannot be separated from its batch.
         match self.joined {
             None => {
-                let _ = self.conn.execute_batch("ROLLBACK");
+                let _cleanup = self.conn.execute_batch("ROLLBACK");
             }
             Some(before) if self.conn.total_changes() != before => {
-                let _ = self.conn.execute_batch("ROLLBACK");
+                let _cleanup = self.conn.execute_batch("ROLLBACK");
                 ROLLED_BACK.set(true);
             }
             Some(_) => {}

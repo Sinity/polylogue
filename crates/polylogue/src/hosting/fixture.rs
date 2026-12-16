@@ -118,7 +118,7 @@ impl Drop for SurvivingHost {
             stop_agent(pid);
         }
         if let Some(server) = self.server.take() {
-            let _ = server.join();
+            let _thread_exit = server.join();
         }
     }
 }

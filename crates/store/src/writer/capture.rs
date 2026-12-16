@@ -111,7 +111,7 @@ impl WriterSender {
         if let Ok(wake) = self.index.wake.lock()
             && let Some(wake) = wake.as_ref()
         {
-            let _ = wake.try_send(IndexWriterMessage::ParsesDrained { resumes });
+            let _already_queued = wake.try_send(IndexWriterMessage::ParsesDrained { resumes });
         }
     }
 
@@ -141,7 +141,7 @@ impl WriterSender {
                 waits,
                 reply: Reply::Parse { checkpoint, reply },
             }))
-            .map_err(|_| StoreError::WriterGone)?;
+            .map_err(|_cause| StoreError::WriterGone)?;
         crate::fault::check("write.enqueued", &input)?;
         Ok(wait)
     }

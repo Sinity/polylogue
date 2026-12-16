@@ -253,7 +253,7 @@ struct Publication {
 impl WriterPublication {
     fn wake(&self) {
         if let Some(cue) = self.progress.locked().as_ref() {
-            let _ = cue.try_send(());
+            let _already_queued = cue.try_send(());
         }
     }
 
@@ -287,11 +287,11 @@ impl WriterQueue {
     fn send(&self, message: IndexWriterMessage) -> std::result::Result<(), ()> {
         self.bulk
             .lock()
-            .map_err(|_| ())?
+            .map_err(|_cause| ())?
             .as_ref()
             .ok_or(())?
             .send(message)
-            .map_err(|_| ())
+            .map_err(|_cause| ())
     }
 
     fn ask<T>(
@@ -300,8 +300,8 @@ impl WriterQueue {
     ) -> Result<T> {
         let (reply, wait) = sync_channel(1);
         self.send(message(reply))
-            .map_err(|_| StoreError::WriterGone)?;
-        wait.recv().map_err(|_| StoreError::WriterGone)?
+            .map_err(|_cause| StoreError::WriterGone)?;
+        wait.recv().map_err(|_cause| StoreError::WriterGone)?
     }
 
     fn stop(&self) {
@@ -311,7 +311,7 @@ impl WriterQueue {
         if let Ok(mut accepting) = self.bulk.lock()
             && let Some(sender) = accepting.take()
         {
-            let _ = sender.send(IndexWriterMessage::Stop);
+            let _receiver_gone = sender.send(IndexWriterMessage::Stop);
         }
     }
 }
@@ -406,7 +406,7 @@ fn wait_for_commit(
     if !commits.position().index_covers(&required) {
         let wake = follow.wake_handle();
         let _cancel = stop.on_cancel(move || {
-            let _ = wake.try_send(());
+            let _already_queued = wake.try_send(());
         });
         while !commits.position().index_covers(&required) {
             stop.check()?;
@@ -621,7 +621,7 @@ impl IndexWriter {
                 if let Ok(wake) = wake.lock()
                     && let Some(wake) = wake.as_ref()
                 {
-                    let _ = wake.try_send(IndexWriterMessage::Follow);
+                    let _already_queued = wake.try_send(IndexWriterMessage::Follow);
                 }
             })
         };
@@ -631,7 +631,7 @@ impl IndexWriter {
             && let Some(wake) = queue.wake.locked().as_ref()
         {
             // A previously committed position will not send a new wake.
-            let _ = wake.try_send(IndexWriterMessage::Follow);
+            let _already_queued = wake.try_send(IndexWriterMessage::Follow);
         }
         let mut inner = IndexWriterThread {
             foreground_summaries: HashSet::new(),
@@ -697,7 +697,7 @@ impl IndexWriter {
     fn stop(&mut self) {
         self.queue.stop();
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            let _thread_exit = handle.join();
         }
     }
 }
@@ -834,7 +834,7 @@ impl WriterSender {
                 && let Ok(wake) = self.index.wake.lock()
                 && let Some(wake) = wake.as_ref()
             {
-                let _ = wake.try_send(IndexWriterMessage::Follow);
+                let _already_queued = wake.try_send(IndexWriterMessage::Follow);
             }
             let wait = limit
                 .and_then(crate::read::limit::ReadLimit::remaining)
@@ -968,7 +968,7 @@ impl WriterSender {
         let summarized = self
             .index
             .ask(|reply| IndexWriterMessage::Summarize(reply, Some(search)))?;
-        wait.recv().map_err(|_| StoreError::WriterGone)??;
+        wait.recv().map_err(|_cause| StoreError::WriterGone)??;
         Ok(summarized)
     }
 
@@ -1008,7 +1008,7 @@ impl WriterSender {
         let mut report = self.flush_at(Some(search))?;
         if let Err(error) = wait
             .recv()
-            .map_err(|_| StoreError::WriterGone)
+            .map_err(|_cause| StoreError::WriterGone)
             .and_then(|result| result)
         {
             report
@@ -1458,7 +1458,7 @@ impl IndexWriterThread {
                     });
                 }
                 for (reply, applied) in replies.into_iter().zip(applied) {
-                    let _ = reply.send(Ok(applied));
+                    let _receiver_gone = reply.send(Ok(applied));
                 }
             }
             Err(error) => {
@@ -1467,7 +1467,7 @@ impl IndexWriterThread {
                     .errors
                     .push(polylogue_model::Failure::new("composition", &error));
                 for reply in replies {
-                    let _ = reply.send(Err(error.for_group_member()));
+                    let _receiver_gone = reply.send(Err(error.for_group_member()));
                 }
             }
         }
@@ -1943,7 +1943,7 @@ impl IndexWriterThread {
                                 Some(error) => Err(error.for_group_member()),
                                 None => result,
                             };
-                            let _ = reply.send(result);
+                            let _receiver_gone = reply.send(result);
                         }));
                         continue;
                     }
@@ -1951,7 +1951,7 @@ impl IndexWriterThread {
                 } else {
                     publish_cache(None);
                 }
-                let _ = reply.send(result);
+                let _receiver_gone = reply.send(result);
             }
             let search_waited = search_waited
                 || !search_waits.is_empty()
@@ -2116,10 +2116,10 @@ impl IndexWriterThread {
                             Some(error) => Err(error.for_group_member()),
                             None => result,
                         };
-                        let _ = reply.send(result);
+                        let _receiver_gone = reply.send(result);
                     }));
                 } else {
-                    let _ = reply.send(result);
+                    let _receiver_gone = reply.send(result);
                 }
                 if self
                     .batch
@@ -2137,7 +2137,7 @@ impl IndexWriterThread {
                 self.copy_index_log();
             }
             for (again, reply) in agains.drain(..) {
-                let _ = reply.send(self.again(&again));
+                let _receiver_gone = reply.send(self.again(&again));
             }
             for (budget, reply) in recomputes.drain(..) {
                 let _doing = crate::activity::doing("recomputing an index group");
@@ -2145,7 +2145,7 @@ impl IndexWriterThread {
                 if let Err(error) = &result {
                     self.after_failed_unit(error, &[]);
                 }
-                let _ = reply.send(result);
+                let _receiver_gone = reply.send(result);
             }
             if let Some(counts) = counts_cache.drain(..).next_back()
                 && let Err(error) =
@@ -2196,7 +2196,7 @@ impl IndexWriterThread {
                 }
             }
             for reply in pending_counts.drain(..) {
-                let _ = reply.send(
+                let _receiver_gone = reply.send(
                     self.index
                         .scalar::<i64>(
                             "SELECT (SELECT count(*) FROM summary_pending)
@@ -2217,10 +2217,10 @@ impl IndexWriterThread {
                 self.request_summary(summary_thread::SummaryWaiter::Summarize(reply));
             }
             for (fact, reply) in coverage.drain(..) {
-                let _ = reply.send(self.write_file_walk(*fact));
+                let _receiver_gone = reply.send(self.write_file_walk(*fact));
             }
             for (sessions, reply) in live_clock.drain(..) {
-                let _ = reply.send(self.write_live_clock(&sessions));
+                let _receiver_gone = reply.send(self.write_live_clock(&sessions));
             }
             if !flushes.is_empty()
                 && let Err(error) = self.follow_archive_fully()
@@ -2243,7 +2243,7 @@ impl IndexWriterThread {
                     ));
                     continue;
                 }
-                let _ = reply.send(Ok(report));
+                let _receiver_gone = reply.send(Ok(report));
             }
             if stopping {
                 break;
@@ -2409,10 +2409,10 @@ impl IndexWriterThread {
         match boundary {
             Ok(Some(through)) => self.search.finish_through(through, reply),
             Ok(None) => {
-                let _ = reply.send(Ok(()));
+                let _receiver_gone = reply.send(Ok(()));
             }
             Err(error) => {
-                let _ = reply.send(Err(error));
+                let _receiver_gone = reply.send(Err(error));
             }
         }
     }
@@ -2508,18 +2508,18 @@ impl IndexWriterThread {
         match (prepared, waiting) {
             (Ok(()), waiting) => self.summaries.request(waiting),
             (Err(StoreError::WriterGone), summary_thread::SummaryWaiter::Summarize(reply)) => {
-                let _ = reply.send(Err(StoreError::WriterGone));
+                let _receiver_gone = reply.send(Err(StoreError::WriterGone));
             }
             (Err(e), summary_thread::SummaryWaiter::Summarize(reply)) => {
-                let _ = reply.send(Err(StoreError::Failed(polylogue_model::Failure::new(
-                    "summary", &e,
-                ))));
+                let _receiver_gone = reply.send(Err(StoreError::Failed(
+                    polylogue_model::Failure::new("summary", &e),
+                )));
             }
             (Err(e), summary_thread::SummaryWaiter::Flush(reply, mut report)) => {
                 report
                     .errors
                     .push(polylogue_model::Failure::new("summary", &e));
-                let _ = reply.send(Ok(*report));
+                let _receiver_gone = reply.send(Ok(*report));
             }
             (
                 Err(e),
@@ -2608,7 +2608,7 @@ impl IndexWriterThread {
                         // The export cursor must be synced before the next delivery.
                         let progress = self.published.clone();
                         open.owed.push(Box::new(move |lost| {
-                            let _ = reply.send(match lost {
+                            let _receiver_gone = reply.send(match lost {
                                 Some(error) => Err(error.for_group_member()),
                                 None => answer,
                             });
@@ -2617,7 +2617,7 @@ impl IndexWriterThread {
                     } else {
                         // Live appends request an immediate commit, but
                         // their workers only need the accepted checkpoint.
-                        let _ = reply.send(answer);
+                        let _receiver_gone = reply.send(answer);
                         self.published.wake();
                     }
                 }
@@ -2637,7 +2637,7 @@ impl IndexWriterThread {
                                 }
                             }
                         }
-                        let _ =
+                        let _receiver_gone =
                             reply.send(capture::stored_answer(stored, &positions, answer, atomic));
                     });
                     match &mut self.batch {

@@ -843,7 +843,7 @@ impl CodexConnection {
         // between.
         self.open.store(false, Ordering::Release);
         self.abandoned = true;
-        let _ = socket.get_ref().shutdown(std::net::Shutdown::Both);
+        let _cleanup = socket.get_ref().shutdown(std::net::Shutdown::Both);
         Err(match error {
             tungstenite::Error::Io(cause) => std::io::Error::new(
                 cause.kind(),
@@ -900,7 +900,7 @@ impl CodexConnection {
             let left = deadline.saturating_duration_since(Instant::now());
             // The request went out: without an answer it may have been
             // acted on.
-            let message = self.lines.recv_timeout(left).map_err(|_| {
+            let message = self.lines.recv_timeout(left).map_err(|_elapsed| {
                 std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     CodexUnsure(
@@ -966,8 +966,8 @@ impl Drop for CodexConnection {
         // A connection already closed, or dropped after a failed send,
         // writes nothing more.
         if self.open.swap(false, std::sync::atomic::Ordering::AcqRel) {
-            let _ = socket.close(None);
-            let _ = socket.flush();
+            let _cleanup = socket.close(None);
+            let _disconnected = socket.flush();
         }
     }
 }
@@ -1452,7 +1452,7 @@ fn run_codex(
     let mut pending = PendingLines::new("registry", "codex-status", status);
     loop {
         let lines = codex.read(clock.now());
-        let _ = pending.append(&spool, &boot, &lines);
+        let _retry_pending = pending.append(&spool, &boot, &lines);
         let deadline = Instant::now() + SAMPLE_OPEN_CALL;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -1461,7 +1461,7 @@ fn run_codex(
             }
             match codex.next_change(left, clock.now(), &stop) {
                 WaitOutcome::Arrived(line) => {
-                    let _ = pending.append(&spool, &boot, &[line]);
+                    let _retry_pending = pending.append(&spool, &boot, &[line]);
                 }
                 WaitOutcome::Stopped => return pending.append(&spool, &boot, &[]),
                 WaitOutcome::Quiet | WaitOutcome::Closed => {}
@@ -1550,14 +1550,15 @@ pub(crate) fn run(
             crate::daemon::service::acts::finish_ended(&daemon, now_ms, false);
         }
         if !due.is_empty() {
-            let _ = daemon.writer().live_clock(due);
+            let _progress = daemon.writer().live_clock(due);
         }
         if record {
             let mut process_lines = watcher.update_roots(&roots, now);
             process_lines.extend(watcher.sample(now, Instant::now()));
-            let _ = watcher.append_process(&paths.spool, &process_lines);
-            let _ = registry_lines.append(&paths.spool, &boot, &registry.read(now, identity));
-            let _ = git_lines.append(
+            let _retry_pending = watcher.append_process(&paths.spool, &process_lines);
+            let _retry_pending =
+                registry_lines.append(&paths.spool, &boot, &registry.read(now, identity));
+            let _retry_pending = git_lines.append(
                 &paths.spool,
                 &boot,
                 &commit_watcher.read(&edited_files, now),
@@ -1577,7 +1578,7 @@ pub(crate) fn run(
         };
         let gone = watcher.exited(&ready, clock.now());
         if record {
-            let _ = watcher.append_process(&paths.spool, &gone);
+            let _retry_pending = watcher.append_process(&paths.spool, &gone);
         }
         match stop.recv_timeout(if polled { Duration::ZERO } else { wake }) {
             Err(RecvTimeoutError::Timeout) => {}

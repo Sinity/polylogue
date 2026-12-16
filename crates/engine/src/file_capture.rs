@@ -81,7 +81,7 @@ impl CaptureWrite {
         let committed = self
             .reply
             .recv()
-            .map_err(|_| polylogue_store::StoreError::WriterGone)?
+            .map_err(|_cause| polylogue_store::StoreError::WriterGone)?
             .outcome
             .into_iter()
             .next()

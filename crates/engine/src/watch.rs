@@ -79,13 +79,13 @@ impl Roots {
                 let pending = changes.pending();
                 changes.record(result);
                 if !pending && changes.pending() {
-                    let _ = wake.send(LoopMsg::Changed);
+                    let _receiver_gone = wake.send(LoopMsg::Changed);
                 }
             }
             // notify's own watch on a directory this event reports created
             // is made only after this handler returns.
             #[cfg(feature = "faults")]
-            let _ = polylogue_store::fault::check("watch.event", &subject);
+            let _injected_fault = polylogue_store::fault::check("watch.event", &subject);
         })?;
         let mut roots = Self {
             watcher,
@@ -205,7 +205,7 @@ impl Roots {
             if !self.retry && wanted == self.active {
                 return Ok(true);
             }
-            let _ = polylogue_store::fault::check("watch.roots", "");
+            let _injected_fault = polylogue_store::fault::check("watch.roots", "");
             for (path, recursive) in &wanted {
                 if !self.retry && self.active.get(path) == Some(recursive) {
                     continue;

@@ -12,7 +12,7 @@ pub(super) fn execute(root: &Path, repetitions: u32, full_walk: bool) -> ExitCod
         args.push("--full-walk".into());
     }
     let mut run = Run::start("polylogue", "bench reads", &args);
-    let _ = run.step("reads", |run| {
+    let _recorded = run.step("reads", |run| {
         if !cfg!(target_os = "linux") {
             return Err("read measurements require Linux process RSS counters".into());
         }

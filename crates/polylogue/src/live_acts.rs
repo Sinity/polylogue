@@ -764,7 +764,7 @@ impl LiveActs {
                 .is_some_and(|(installed, from)| installed >= from)
         };
         if asks {
-            let _ = self.permission_hook.set(());
+            let _already_set = self.permission_hook.set(());
         }
         asks
     }
@@ -842,7 +842,7 @@ impl LiveActs {
                         id: id.into(),
                         written,
                     })
-                    .map_err(|_| polylogue_store::StoreError::WriterGone)
+                    .map_err(|_cause| polylogue_store::StoreError::WriterGone)
             })
             .unwrap_or(Err(polylogue_store::StoreError::Stopped))
     }

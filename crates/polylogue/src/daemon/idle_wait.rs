@@ -32,13 +32,13 @@ impl IdleWait {
     pub(crate) fn new(daemon: &Daemon, parts: CommittedParts) -> Self {
         let (stopping, stopped) = crossbeam_channel::bounded(1);
         let _stop_wake = daemon.archive.stop().on_cancel(move || {
-            let _ = stopping.try_send(());
+            let _already_queued = stopping.try_send(());
         });
         let (commit, committed) = crossbeam_channel::bounded(1);
         let commits = daemon
             .writer()
             .completion_commits_with_wake(parts, move || {
-                let _ = commit.try_send(());
+                let _already_queued = commit.try_send(());
             });
         Self {
             stopped,

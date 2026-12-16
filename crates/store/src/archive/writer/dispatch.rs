@@ -104,7 +104,7 @@ mod fixture {
         }
         pub fn release(mut self) {
             if let Some(sender) = self.release.take() {
-                let _ = sender.send(());
+                let _receiver_gone = sender.send(());
             }
         }
     }
@@ -117,16 +117,16 @@ mod fixture {
     impl DispatchPauses {
         pub(crate) fn reach(&self, id: &str, phase: DispatchStage) -> Result<()> {
             let pause = {
-                let mut pauses = self.0.lock().map_err(|_| StoreError::WriterGone)?;
+                let mut pauses = self.0.lock().map_err(|_poisoned| StoreError::WriterGone)?;
                 pauses
                     .iter()
                     .position(|pause| pause.id == id && pause.phase == phase)
                     .map(|at| pauses.remove(at))
             };
             if let Some(pause) = pause {
-                let _ = pause.reached.send(());
+                let _receiver_gone = pause.reached.send(());
                 // No registry lock is held while the writer is paused.
-                let _ = pause.release.recv();
+                let _disconnected = pause.release.recv();
             }
             Ok(())
         }

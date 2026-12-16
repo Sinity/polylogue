@@ -163,7 +163,7 @@ pub(crate) fn prefetch_ranking(call: &super::handler::Call<'_>, query: &str) {
         Some((provider, text))
     })();
     if let Some((provider, text)) = wanted {
-        let _ = daemon.warm.query_vector(&provider, &text);
+        let _warmup = daemon.warm.query_vector(&provider, &text);
     }
 }
 
@@ -1802,8 +1802,9 @@ fn read_page(
 fn read_position(reader: &Reader<'_>) -> Result<crate::protocol::query::Position, Failure> {
     let position = reader.read_position()?;
     let counter = |value: i64| {
-        u64::try_from(value)
-            .map_err(|_| Failure::new(polylogue_model::Code::Store, "a change counter is negative"))
+        u64::try_from(value).map_err(|_overflow| {
+            Failure::new(polylogue_model::Code::Store, "a change counter is negative")
+        })
     };
     Ok(crate::protocol::query::Position {
         cursor: position.to_string(),

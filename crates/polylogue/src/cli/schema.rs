@@ -17,9 +17,9 @@ pub fn diff(
 ) -> ExitCode {
     run(values, json, output, || {
         let read = |name, path: &str| -> Result<Inference, String> {
-            let file = File::open(path).map_err(|_| format!("cannot read {name} schema"))?;
+            let file = File::open(path).map_err(|_cause| format!("cannot read {name} schema"))?;
             serde_json::from_reader(BufReader::new(file))
-                .map_err(|_| format!("invalid {name} schema artifact"))
+                .map_err(|_parse_error| format!("invalid {name} schema artifact"))
         };
         let before = read("before", &arguments.before)?;
         let after = read("after", &arguments.after)?;

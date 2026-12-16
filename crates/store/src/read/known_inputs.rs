@@ -176,7 +176,7 @@ impl Reader<'_> {
             let input = row
                 .get_ref("input")?
                 .as_str()
-                .map_err(|_| StoreError::stored_data("invalid observation input"))?;
+                .map_err(|_parse_error| StoreError::stored_data("invalid observation input"))?;
             let Some(source) = inputs.get_mut(input) else {
                 continue;
             };
@@ -190,7 +190,7 @@ impl Reader<'_> {
             let observed = row
                 .get_ref("path_bytes")?
                 .as_blob()
-                .map_err(|_| StoreError::stored_data("invalid observation path"))?;
+                .map_err(|_parse_error| StoreError::stored_data("invalid observation path"))?;
             if path.is_some_and(|requested| requested != observed) {
                 continue;
             }

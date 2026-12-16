@@ -1,38 +1,41 @@
 mod bench;
 mod development;
 mod nix;
-mod prune;
 mod schema_history;
 mod selection;
 
 use clap::Parser;
+use devkit::cli::tools;
+const PROJECT: &str = "polylogue";
+
 use devkit::select::{Changes, Workspace};
 use devkit::{Nextest, Run, TestStatus};
 use selection::{AffectedTests, Base, Selection};
 use std::path::Path;
 use std::process::ExitCode;
 
-/// Clippy over every target.
-const CLIPPY: &[&str] = &[
-    "clippy",
-    "--locked",
-    "--workspace",
-    "--all-targets",
-    "--",
-    "-D",
-    "warnings",
-];
 /// Every test binary in the workspace.
 const BUILD_TESTS: &[&str] = &["test", "--no-run", "--locked", "--workspace", "--tests"];
-/// The xtask binary `cargo xtask` runs.
-const BUILD_XTASK: &[&str] = &["build", "--locked", "-p", "xtask"];
-
 #[derive(Parser)]
 #[command(name = "xtask", about = "Polylogue development checks")]
 enum Cli {
+    #[command(flatten)]
+    Tools(tools::Tools),
+    /// Type-check selected targets.
+    Compile {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Build selected targets.
+    Build {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Measure test coverage.
+    Coverage(devkit::coverage::Coverage),
     /// Formatting and Clippy of every target. Verify workspace-hack when the
     /// shared crates are unlinked.
-    Fast,
+    Lint,
     /// Every part of the hosted check in sequence: formatting, the
     /// workspace-hack verification when unlinked, the Nix checks, Clippy and
     /// the tests. With `--changed` or `--base` it runs the tests those changes
@@ -62,12 +65,6 @@ enum Cli {
         #[command(flatten)]
         selection: Box<Selection>,
     },
-    /// Build the full suite once for hosted test shards.
-    TestArchive { file: std::path::PathBuf },
-    /// Remove from the target directory every artifact that Clippy, the test
-    /// build and xtask's own build do not use:
-    /// master's saved build, before it is saved.
-    PruneBuild,
     /// Check that schema numbers move forward from `--base` to HEAD,
     /// or at every first-parent transition of a landing queue batch.
     SchemaHistory {
@@ -79,15 +76,8 @@ enum Cli {
     /// Representative measurements of the shipped binary: population
     /// inventory, nested samples, workloads, paired comparison, profiles.
     Bench(Box<bench::Bench>),
-    /// The coverage-guided fuzz targets in `fuzz/`: list them, run one from
-    /// its seeds for a time and memory budget, or replay one input.
-    #[command(subcommand)]
-    Fuzz(devkit::fuzz::Fuzz),
     #[command(flatten)]
     CommonLink(devkit::cli::CommonLink),
-    /// Write the browser extension's provider table
-    /// (`extension/src/background/providers.js`) from the origin registry.
-    ExtensionProviders,
     #[command(flatten)]
     Shared(devkit::cli::Command),
 }
@@ -121,7 +111,7 @@ fn workspace_hack_skip_reason(root: &Path) -> Option<&'static str> {
 }
 
 fn clippy(run: &mut Run) -> devkit::Result {
-    run.cargo("clippy", CLIPPY)
+    run.clippy(&[], &[])
 }
 
 fn build_tests(run: &mut Run) -> devkit::Result {
@@ -261,123 +251,40 @@ fn write_job_summary(run: &Run) {
 const SLOW_TEST: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn run(command: &str, args: &[String], steps: impl FnOnce(&mut Run) -> devkit::Result) -> ExitCode {
-    let compiler_cache = CompilerCache::start();
     let mut run = Run::start("polylogue", command, args);
-    let _ = steps(&mut run);
+    let result = steps(&mut run);
+    run.fail_with(&result);
     write_job_summary(&run);
-    if let Some(cache) = compiler_cache {
-        cache.report();
-    }
     run.finish()
 }
 
-/// The counters of the host's shared sccache server, when the development
-/// shell routes compilations through it. A run never starts or stops that
-/// server. The counters are the server's, so a run that overlaps other
-/// builds reports theirs too. A server that does not answer, or answers
-/// with fewer counts than at the start (it was restarted), is reported as
-/// a run the cache did not serve.
-struct CompilerCache {
-    before: Option<CacheCounts>,
-}
-
-#[derive(Clone, Copy, Default)]
-struct CacheCounts {
-    hits: u64,
-    misses: u64,
-    not_cacheable: u64,
-}
-
-impl CacheCounts {
-    /// The server's counters, or `None` when it does not answer.
-    fn read() -> Option<Self> {
-        let client = std::env::var_os("SCCACHE_CLIENT")
-            .filter(|client| !client.is_empty())
-            .unwrap_or_else(|| "sccache".into());
-        let output = std::process::Command::new(client)
-            .args(["--show-stats", "--stats-format", "json"])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .filter(|output| output.status.success())?;
-        let stats: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
-        let stats = &stats["stats"];
-        let total = |counts: &serde_json::Value| {
-            counts["counts"].as_object().map_or(0, |counts| {
-                counts.values().filter_map(|n| n.as_u64()).sum::<u64>()
-            })
-        };
-        Some(Self {
-            hits: total(&stats["cache_hits"]),
-            misses: total(&stats["cache_misses"]),
-            not_cacheable: stats["requests_not_cacheable"].as_u64().unwrap_or(0)
-                + stats["non_cacheable_compilations"].as_u64().unwrap_or(0),
-        })
-    }
-}
-
-impl CompilerCache {
-    fn start() -> Option<Self> {
-        let wrapper = std::env::var_os("RUSTC_WRAPPER")?;
-        if !wrapper.to_string_lossy().contains("sccache") {
-            return None;
-        }
-        Some(Self {
-            before: CacheCounts::read(),
-        })
-    }
-
-    fn report(self) {
-        let socket = std::env::var("SCCACHE_SERVER_UDS").unwrap_or_default();
-        let (Some(before), Some(after)) = (self.before, CacheCounts::read()) else {
-            eprintln!(
-                "compiler cache: the server at {socket} did not answer; this run compiled without it"
-            );
-            return;
-        };
-        if after.hits < before.hits
-            || after.misses < before.misses
-            || after.not_cacheable < before.not_cacheable
-        {
-            eprintln!(
-                "compiler cache: the server at {socket} restarted during this run; its counts are lost"
-            );
-            return;
-        }
-        eprintln!(
-            "compiler cache (the host's shared server): {} hits, {} misses, {} not cacheable",
-            after.hits - before.hits,
-            after.misses - before.misses,
-            after.not_cacheable - before.not_cacheable
-        );
-    }
-}
-
-/// The extension module is the registry example's output, written whole.
-fn extension_providers() -> Result<(), String> {
-    let output = devkit::cargo_command()
-        .args([
+fn generate(check: bool) -> Result<(), String> {
+    for (package, example, path) in [
+        (
+            "polylogue-sources",
+            "extension_providers",
+            "extension/src/background/providers.js",
+        ),
+        ("polylogue", "operations", "dev/operations.json"),
+    ] {
+        let data = tools::output(devkit::cargo_command().args([
             "run",
             "--locked",
             "--quiet",
             "-p",
-            "polylogue-sources",
+            package,
             "--example",
-            "extension_providers",
-        ])
-        .output()
-        .map_err(|error| format!("cargo run: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "the registry example failed ({}):\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        ));
+            example,
+        ]))?;
+        tools::generated(Path::new(path), &data, check)?;
     }
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../extension/src/background/providers.js");
-    std::fs::write(&path, &output.stdout).map_err(|error| format!("{}: {error}", path.display()))
+    let mut hakari = devkit::cargo_command();
+    hakari.args(["hakari", "generate"]);
+    if check {
+        hakari.arg("--diff");
+    }
+    tools::output(&mut hakari)?;
+    Ok(())
 }
 
 fn exit_code(result: Result<(), String>) -> ExitCode {
@@ -405,7 +312,7 @@ fn parse(args: Vec<String>) -> Result<Cli, clap::Error> {
 fn main() -> ExitCode {
     let cli = parse(std::env::args().collect()).unwrap_or_else(|error| error.exit());
     match cli {
-        Cli::Fast => run("fast", &[], |run| {
+        Cli::Lint => run("lint", &[], |run| {
             fmt_check(run)?;
             workspace_hack(run)?;
             clippy(run)
@@ -415,6 +322,17 @@ fn main() -> ExitCode {
             fmt_check(run)?;
             workspace_hack(run)?;
             nix::check(run)?;
+            run.step("schema history", |run| {
+                Ok(schema_history::check_head(&run.root)?)
+            })?;
+            for args in [&["ci"][..], &["run", "check"]] {
+                run.command(
+                    "extension",
+                    std::process::Command::new("npm")
+                        .args(["--prefix", "extension", "--cache", "extension/.npm-cache"])
+                        .args(args),
+                )?;
+            }
             // A diff confined to Nix sources has no Rust to build or test.
             let files = changes.as_ref().map(Changes::files);
             if !files.is_some_and(|files| {
@@ -438,20 +356,6 @@ fn main() -> ExitCode {
             )
         }),
         Cli::Test { no_run: true, .. } => run("test", &["--no-run".into()], build_tests),
-        Cli::TestArchive { file } => run("test archive", &[], |run| {
-            let mut cargo = devkit::cargo_command();
-            cargo
-                .args([
-                    "nextest",
-                    "archive",
-                    "--locked",
-                    "--workspace",
-                    "--tests",
-                    "--archive-file",
-                ])
-                .arg(&file);
-            run.command("archive test binaries", &mut cargo)
-        }),
         Cli::Test {
             base, selection, ..
         } => {
@@ -468,25 +372,15 @@ fn main() -> ExitCode {
                 exit_code(schema_history::check(&base.expect("required by clap")))
             }
         }
-        Cli::PruneBuild => run("prune-build", &[], |run| {
-            let target = run.target_dir()?;
-            run.step("prune", |run| {
-                Ok(prune::prune(
-                    &run.root,
-                    &target,
-                    &[CLIPPY, BUILD_TESTS, BUILD_XTASK],
-                )?)
-            })
-        }),
         Cli::Run(options) => exit_code(development::execute(options)),
         Cli::Bench(command) => bench::execute(*command),
-        Cli::Fuzz(command) => run("fuzz", &[], |run| {
-            run.step("fuzz", |run| {
-                devkit::fuzz::execute(run, &command).map_err(devkit::Failed::from)
-            })
-        }),
         Cli::CommonLink(command) => devkit::cli::common_link(command, &[]),
-        Cli::ExtensionProviders => exit_code(extension_providers()),
+        Cli::Tools(command) => tools::tools(PROJECT, command, &["modules", "services"], generate),
+        Cli::Compile { args } => tools::cargo(PROJECT, "compile", &args),
+        Cli::Build { args } => tools::cargo(PROJECT, "build", &args),
+        Cli::Coverage(options) => tools::recorded(PROJECT, "coverage", |run| {
+            devkit::coverage::execute(run, &options, &[])
+        }),
         Cli::Shared(command) => devkit::cli::execute("polylogue", command),
     }
 }

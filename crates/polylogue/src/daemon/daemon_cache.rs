@@ -137,7 +137,8 @@ pub struct DaemonCache {
 /// The cache lock guards only pointer swaps, never SQL or quantization, so
 /// a plain lock is held for microseconds.
 fn cache_lock<T>(lock: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, String> {
-    lock.lock().map_err(|_| "read cache poisoned".to_owned())
+    lock.lock()
+        .map_err(|_poisoned| "read cache poisoned".to_owned())
 }
 
 impl DaemonCache {
@@ -584,13 +585,13 @@ fn wait_for<T: Send + Sync + 'static>(
                 flight
                     .done
                     .wait_timeout(result, left)
-                    .map_err(|_| "read cache poisoned".to_owned())?
+                    .map_err(|_poisoned| "read cache poisoned".to_owned())?
                     .0
             }
             None => flight
                 .done
                 .wait(result)
-                .map_err(|_| "read cache poisoned".to_owned())?,
+                .map_err(|_poisoned| "read cache poisoned".to_owned())?,
         };
     }
 }

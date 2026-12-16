@@ -146,7 +146,7 @@ fn open(conn: &Connection, paths: &HomePaths) -> Result<(u32, hashed_blobs::Segm
             let number = segment_number(&name)
                 .ok_or_else(|| StoreError::stored(0, format!("segment name {name:?}")))?;
             let length = u64::try_from(row.get::<_, i64>(1)?)
-                .map_err(|_| StoreError::stored(1, "negative committed segment length"))?;
+                .map_err(|_overflow| StoreError::stored(1, "negative committed segment length"))?;
             segments.push((number, length));
         }
     }

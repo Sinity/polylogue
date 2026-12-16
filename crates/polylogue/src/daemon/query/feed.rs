@@ -135,7 +135,7 @@ pub(crate) fn prepare_with(
             None,
             |change| -> Result<std::ops::ControlFlow<()>, Failure> {
                 let change: Change =
-                    serde_json::from_value(change).map_err(|_| invalid_change())?;
+                    serde_json::from_value(change).map_err(|_parse_error| invalid_change())?;
                 check_change(&change, component, &target)?;
                 count = count
                     .checked_add(1)

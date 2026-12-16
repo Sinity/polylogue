@@ -115,7 +115,7 @@ impl Screen {
 }
 impl Drop for Screen {
     fn drop(&mut self) {
-        let _ = self.leave();
+        let _cleanup = self.leave();
     }
 }
 

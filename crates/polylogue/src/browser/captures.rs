@@ -257,8 +257,8 @@ pub(super) fn store(
     bytes: &[u8],
 ) -> Result<command_surface::Answer<serde_json::Value>, crate::daemon::Failure> {
     use polylogue_model::JsonExt as _;
-    let value: Value =
-        serde_json::from_slice(bytes).map_err(|_| Failure::refusal(Reason::CaptureNotJson {}))?;
+    let value: Value = serde_json::from_slice(bytes)
+        .map_err(|_cause| Failure::refusal(Reason::CaptureNotJson {}))?;
     if !value.is_object() {
         return Err(Failure::refusal(Reason::CaptureNotJson {}));
     }

@@ -665,3 +665,13 @@ fn git(root: &Path, args: &[&str]) {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn development_commands_have_the_shared_surface() {
+    use clap::CommandFactory;
+    let cli = crate::Cli::command();
+    for verb in devkit::cli::tools::VERBS {
+        assert!(cli.find_subcommand(verb).is_some(), "missing {verb}");
+    }
+    cli.debug_assert();
+}

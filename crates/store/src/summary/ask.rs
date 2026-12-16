@@ -23,7 +23,7 @@ impl SummaryRequest {
 
     pub(crate) fn answer(mut self, answer: Result<bool>) {
         if let Some(reply) = self.reply.take() {
-            let _ = reply.try_send(answer);
+            let _already_queued = reply.try_send(answer);
         }
     }
 }
@@ -33,7 +33,7 @@ impl Drop for SummaryRequest {
         // Cancellation listeners hold reply senders too, so dropping this
         // request alone would leave an undated read waiting.
         if let Some(reply) = self.reply.take() {
-            let _ = reply.try_send(Err(StoreError::WriterGone));
+            let _already_queued = reply.try_send(Err(StoreError::WriterGone));
         }
     }
 }
@@ -105,7 +105,7 @@ impl Answer {
         } = self;
         let wake = |reply: SyncSender<Result<bool>>| {
             move || {
-                let _ = reply.try_send(Err(StoreError::Stopped));
+                let _already_queued = reply.try_send(Err(StoreError::Stopped));
             }
         };
         let _stop = stop.on_cancel(wake(reply.clone()));

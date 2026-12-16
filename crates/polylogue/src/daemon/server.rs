@@ -185,13 +185,13 @@ impl Clients {
         // Stop receiving new input while complete queued requests can still
         // receive their refusal and an accepted write can send its stored result.
         for (_, stream) in self.open.locked().iter() {
-            let _ = stream.shutdown(Shutdown::Read);
+            let _disconnected = stream.shutdown(Shutdown::Read);
         }
         let open = self.wait_closed(self.open.locked(), deadline - HANG_UP_MARGIN);
         // Unresponsive peers cannot hold shutdown past the response window:
         // the hang-up ends blocked sends and cancels their reads.
         for (_, stream) in open.iter() {
-            let _ = stream.shutdown(Shutdown::Both);
+            let _disconnected = stream.shutdown(Shutdown::Both);
         }
         self.wait_closed(open, deadline).len()
     }
@@ -828,7 +828,7 @@ impl Server {
     /// Asks the listener to stop without waiting for it.
     pub(crate) fn request_stop(&mut self) {
         if let Some(mut stop) = self.stop.take() {
-            let _ = stop.write_all(&[1]);
+            let _disconnected = stop.write_all(&[1]);
         }
     }
 
@@ -841,7 +841,7 @@ impl Server {
         let result = self.thread.take().map_or(Ok(()), |thread| {
             thread
                 .join()
-                .map_err(|_| std::io::Error::other("socket listener panicked"))?
+                .map_err(|_panic| std::io::Error::other("socket listener panicked"))?
         });
         let cleanup =
             self.socket
@@ -975,7 +975,7 @@ fn listen(
         }
     }
     drop(accept);
-    let _ = stopped_sender.send(());
+    let _receiver_gone = stopped_sender.send(());
     let clients = &shared.clients;
     // The drain ends by the stop's one deadline, which the wait for running
     // requests shares (docs/operations.md); a listener stopped without the

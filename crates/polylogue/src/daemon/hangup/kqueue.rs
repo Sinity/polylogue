@@ -21,7 +21,7 @@ impl Queue {
     }
 
     pub(super) fn remove(&self, fd: &impl AsFd) {
-        let _ = self.change(fd, libc::EVFILT_WRITE, libc::EV_DELETE, 0);
+        let _cleanup = self.change(fd, libc::EVFILT_WRITE, libc::EV_DELETE, 0);
     }
 
     fn change(&self, fd: &impl AsFd, filter: i16, flags: u16, id: u64) -> std::io::Result<()> {

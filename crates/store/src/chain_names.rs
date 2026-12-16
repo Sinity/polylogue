@@ -42,7 +42,7 @@ impl ChainRows {
         let conn = archive.open_index_connection(&files.path)?;
         conn.pragma_update(None, "query_only", true)?;
         let cursor = i64::try_from(cursor)
-            .map_err(|_| StoreError::internal("a cursor exceeds SQLite's integer range"))?;
+            .map_err(|_overflow| StoreError::internal("a cursor exceeds SQLite's integer range"))?;
         let input_pk = conn
             .query_row(
                 concat!(
@@ -106,7 +106,8 @@ impl EarlierRows for ChainRows {
             statement_pk,
         )?;
         let position = |value: i64| {
-            u64::try_from(value).map_err(|_| StoreError::stored(0, "negative source position"))
+            u64::try_from(value)
+                .map_err(|_overflow| StoreError::stored(0, "negative source position"))
         };
         Ok(Some(MessageRow {
             offset: position(offset)?,

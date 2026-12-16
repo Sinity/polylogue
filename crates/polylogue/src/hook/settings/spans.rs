@@ -83,7 +83,7 @@ fn value(text: &str, at: &mut usize) -> io::Result<SpannedValue> {
                 let key_start = *at;
                 string(bytes, at)?;
                 let key: String = serde_json::from_str(&text[key_start..*at])
-                    .map_err(|_| malformed(key_start))?;
+                    .map_err(|_parse_error| malformed(key_start))?;
                 *at = skip_space(bytes, *at);
                 if bytes.get(*at) != Some(&b':') {
                     return Err(malformed(*at));

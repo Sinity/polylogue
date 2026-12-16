@@ -596,8 +596,9 @@ pub fn message_reference(id: &str) -> String {
 
 /// Whole objects leave revisions and positions for the Sinex reader to resolve.
 fn sinex_reference(text: &str) -> Result<Reference, ReferenceError> {
-    let parsed = references::Reference::parse(text)
-        .map_err(|_| ReferenceError::Invalid(text.into(), "not a shared Sinex reference"))?;
+    let parsed = references::Reference::parse(text).map_err(|_parse_error| {
+        ReferenceError::Invalid(text.into(), "not a shared Sinex reference")
+    })?;
     let references::Target::Object(object) = parsed.target() else {
         return Err(ReferenceError::Invalid(
             text.into(),

@@ -30,5 +30,5 @@ where
     let bytes = from.deserialize_str(Text)?;
     let length = bytes.len();
     T::try_from(bytes)
-        .map_err(|_| de::Error::custom(format!("{length} bytes do not fit the field")))
+        .map_err(|_overflow| de::Error::custom(format!("{length} bytes do not fit the field")))
 }

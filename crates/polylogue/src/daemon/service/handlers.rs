@@ -1168,7 +1168,7 @@ impl Operation for Reparse {
         let total = again(Again::Origin(origin.clone()))?;
         if let Ok(loop_tx) = d.loop_tx.lock() {
             // The loop's catch-up sweep parses the pending chains.
-            let _ = loop_tx.send(polylogue_engine::LoopMsg::WalkAgain);
+            let _receiver_gone = loop_tx.send(polylogue_engine::LoopMsg::WalkAgain);
         }
         again_stage(
             format!("parsing {origin} again"),

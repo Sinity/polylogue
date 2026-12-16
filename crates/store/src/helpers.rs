@@ -35,13 +35,13 @@ pub trait ResultExt<T> {
 }
 impl<T, E> ResultExt<T> for std::result::Result<T, E> {
     fn or_invalid(self, what: impl ToString) -> Result<T> {
-        self.map_err(|_| crate::StoreError::invalid(what))
+        self.map_err(|_parse_error| crate::StoreError::invalid(what))
     }
     fn or_internal(self, what: impl ToString) -> Result<T> {
-        self.map_err(|_| crate::StoreError::internal(what))
+        self.map_err(|_cause| crate::StoreError::internal(what))
     }
     fn or_stored(self, what: impl ToString) -> Result<T> {
-        self.map_err(|_| crate::StoreError::stored_data(what))
+        self.map_err(|_cause| crate::StoreError::stored_data(what))
     }
 }
 pub trait OptionExt<T> {

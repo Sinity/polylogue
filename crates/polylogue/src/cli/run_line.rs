@@ -1293,7 +1293,7 @@ impl picker::Source for Source {
                         .expect("confirmed picker transfer")
                         .page(&request, || send.is_closed())
                 })();
-                let _ = send.send(result);
+                let _receiver_gone = send.send(result);
             });
             return receive.await.map_err(Failure::internal)?;
         }

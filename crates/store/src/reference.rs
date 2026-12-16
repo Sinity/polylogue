@@ -126,8 +126,9 @@ impl<'a> ReferenceText<'a> {
             message,
             &hash,
             original_blocks.as_deref(),
-            usize::try_from(blocks)
-                .map_err(|_| crate::StoreError::stored(2, "invalid stored block count"))?,
+            usize::try_from(blocks).map_err(|_parse_error| {
+                crate::StoreError::stored(2, "invalid stored block count")
+            })?,
             true,
         )
     }
@@ -283,7 +284,7 @@ impl<'a> ReferenceText<'a> {
         let Some(text) = annotation.fact.text() else {
             return Ok(TextState::NotApplicable);
         };
-        let _ = visit(text)?;
+        let _flow = visit(text)?;
         Ok(TextState::Present)
     }
     fn range_text(
@@ -406,8 +407,9 @@ pub(crate) fn link_quote(
         return Ok(None);
     }
     let range = bounds.finish().map_err(span_error)?;
-    let span =
-        |position: u64| usize::try_from(position).map_err(|_| span_error(SpanError::Overflow));
+    let span = |position: u64| {
+        usize::try_from(position).map_err(|_overflow| span_error(SpanError::Overflow))
+    };
     Ok(polylogue_model::annotation::Quote::of(
         &text,
         span(range.start)?,

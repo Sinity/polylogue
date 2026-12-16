@@ -135,8 +135,8 @@ fn the_snapshot_lock_excludes_other_processes_and_releases_on_exit() {
     struct Child(std::process::Child);
     impl Drop for Child {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            let _reap = self.0.kill();
+            let _reap = self.0.wait();
         }
     }
     let dir = tempfile::tempdir().unwrap();

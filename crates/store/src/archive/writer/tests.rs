@@ -313,7 +313,7 @@ fn a_writer_that_panics_wakes_the_process_and_answers_with_its_failure() {
     let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
     let (woken, wait) = std::sync::mpsc::sync_channel(1);
     let _wake = archive.on_writer_failure(move || {
-        let _ = woken.try_send(());
+        let _already_queued = woken.try_send(());
     });
     let writer = Writer::start(&archive).unwrap();
     let sender = writer.sender();

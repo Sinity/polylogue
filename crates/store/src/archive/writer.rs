@@ -431,7 +431,7 @@ impl ArchiveWriter {
     pub fn stop(&mut self) {
         self.sender.close();
         for handle in self.handles.drain(..) {
-            let _ = handle.join();
+            let _thread_exit = handle.join();
         }
     }
 }
@@ -457,7 +457,7 @@ impl ArchiveSender {
             .as_ref()
             .ok_or_else(|| self.0.gone())?
             .send(message)
-            .map_err(|_| self.0.gone())
+            .map_err(|_cause| self.0.gone())
     }
 
     /// Store unattached bodies through the same queue as observations.
@@ -475,7 +475,7 @@ impl ArchiveSender {
         }
         let (reply, wait) = sync_channel(1);
         self.send_capture(Capture::Admit(captured::Submission::Blobs(files, reply)))?;
-        wait.recv().map_err(|_| self.0.gone())?
+        wait.recv().map_err(|_cause| self.0.gone())?
     }
 
     fn signal(&self, queue: Queue) -> &Mutex<Option<SyncSender<Signal>>> {
@@ -497,7 +497,7 @@ impl ArchiveSender {
     /// queue at each one.
     fn wake(&self, queue: Queue) {
         if let Some(wake) = self.signal(queue).locked().as_ref() {
-            let _ = wake.try_send(Signal::Wake);
+            let _already_queued = wake.try_send(Signal::Wake);
         }
     }
 
@@ -508,11 +508,11 @@ impl ArchiveSender {
         self.0.users.close();
         self.0.query_queue.close();
         if let Some(sender) = self.0.capture.locked().take() {
-            let _ = sender.send(Capture::Stop);
+            let _receiver_gone = sender.send(Capture::Stop);
         }
         for queue in [Queue::Authored, Queue::Queries] {
             if let Some(sender) = self.signal(queue).locked().take() {
-                let _ = sender.send(Signal::Stop);
+                let _receiver_gone = sender.send(Signal::Stop);
             }
         }
     }
@@ -520,7 +520,7 @@ impl ArchiveSender {
     fn send_user(&self, queue: Queue, message: UserMsg) -> Result<()> {
         self.queue(queue)
             .push_wait(message)
-            .map_err(|_| self.0.gone())?;
+            .map_err(|_cause| self.0.gone())?;
         self.wake(queue);
         Ok(())
     }
@@ -541,9 +541,9 @@ impl ArchiveSender {
                 .as_ref()
                 .ok_or_else(|| self.0.gone())?
                 .send(Signal::Restored(Box::new(group), reply))
-                .map_err(|_| self.0.gone()),
+                .map_err(|_cause| self.0.gone()),
         }?;
-        wait.recv().map_err(|_| self.0.gone())?
+        wait.recv().map_err(|_cause| self.0.gone())?
     }
 
     /// Records container entries no stored input carries: the refused
@@ -557,7 +557,7 @@ impl ArchiveSender {
     pub fn flush(&self) -> Result<()> {
         let (reply, wait) = sync_channel(1);
         self.send_capture(Capture::Flush(reply))?;
-        wait.recv().map_err(|_| self.0.gone())
+        wait.recv().map_err(|_cause| self.0.gone())
     }
 
     /// Writes one user request once its request ID, and waits for its
@@ -592,7 +592,7 @@ impl ArchiveSender {
         let (reply, wait) = sync_channel(1);
         slot.push(UserMsg::Request(Box::new(submission), step, reply))?;
         self.wake(Queue::Authored);
-        wait.recv().map_err(|_| self.0.gone())?
+        wait.recv().map_err(|_cause| self.0.gone())?
     }
 
     /// [`Self::submit`] with no limit, answering only the outcome.
@@ -650,7 +650,7 @@ impl ArchiveSender {
                 None,
                 reply,
             ))
-            .map_err(|_| self.0.gone())?;
+            .map_err(|_cause| self.0.gone())?;
         pending.push(request);
         drop(pending);
         self.wake(Queue::Authored);
@@ -708,7 +708,7 @@ impl ArchiveSender {
             Queue::Authored,
             UserMsg::Consume(Box::new(request), parent, reply),
         )?;
-        wait.recv().map_err(|_| self.0.gone())?
+        wait.recv().map_err(|_cause| self.0.gone())?
     }
 
     pub fn pending_mail(
@@ -786,9 +786,9 @@ impl ArchiveSender {
         self.0
             .query_queue
             .push_unbounded(UserMsg::PreparedObjects(Box::new(prepared), reply))
-            .map_err(|_| self.0.gone())?;
+            .map_err(|_cause| self.0.gone())?;
         self.wake(Queue::Queries);
-        wait.recv().map_err(|_| self.0.gone())?
+        wait.recv().map_err(|_cause| self.0.gone())?
     }
 }
 
@@ -870,7 +870,7 @@ impl WriterThread {
                 }
                 Capture::Commit(group, reply) => self.restore(*group, reply),
                 Capture::Flush(reply) => {
-                    let _ = reply.send(());
+                    let _receiver_gone = reply.send(());
                 }
                 Capture::Stop => {
                     segments.close();
@@ -941,7 +941,7 @@ impl WriterThread {
                     outcome: Outcome::Restored(committed.outcome),
                 }),
         };
-        let _ = reply.send(result);
+        let _receiver_gone = reply.send(result);
     }
 
     /// Records container entries no stored input carries, in one commit.
@@ -1038,7 +1038,7 @@ impl WriterThread {
                     let result = self
                         .check_user_parent(&request.id, parent.as_deref())
                         .and_then(|()| self.consume(*request));
-                    let _ = reply.send(result);
+                    let _receiver_gone = reply.send(result);
                 }
                 UserMsg::Request(submission, step, reply) => {
                     let CheckedRequest {
@@ -1086,25 +1086,25 @@ impl WriterThread {
                     let result = self
                         .check_user_parent(&object.id.to_string(), parent.as_deref())
                         .and_then(|()| self.write_query_object(&object));
-                    let _ = reply.send(result);
+                    let _receiver_gone = reply.send(result);
                 }
                 UserMsg::QueryRun(object, run, parent, reply) => {
                     if let Err(error) = self.check_user_parent(run.id.as_str(), parent.as_deref()) {
-                        let _ = reply.send(Err(error));
+                        let _receiver_gone = reply.send(Err(error));
                         continue;
                     }
                     let result = self.write_query_run(object.as_deref(), &run, None);
                     if let Err(error) = &result {
                         self.failed(format_args!("query run {}", run.id), error);
                     }
-                    let _ = reply.send(result);
+                    let _receiver_gone = reply.send(result);
                 }
                 UserMsg::QueryRunOutcome(outcome, reply) => {
                     let result = self.write_query_run_outcome(&outcome);
                     if let Err(error) = &result {
                         self.failed(format_args!("query run outcome {}", outcome.run), error);
                     }
-                    let _ = reply.send(result);
+                    let _receiver_gone = reply.send(result);
                 }
                 UserMsg::History(history, reply) => {
                     let result = self
@@ -1119,10 +1119,10 @@ impl WriterThread {
                     if let Err(error) = &result {
                         self.failed(format_args!("query history {}", history.run.id), error);
                     }
-                    let _ = reply.send(result);
+                    let _receiver_gone = reply.send(result);
                 }
                 UserMsg::PreparedObjects(prepared, reply) => {
-                    let _ = reply.send(self.write_prepared_objects(*prepared));
+                    let _receiver_gone = reply.send(self.write_prepared_objects(*prepared));
                 }
             }
         }

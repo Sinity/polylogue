@@ -438,7 +438,7 @@ fn a_reconnect_between_showing_and_answering_answers_nothing_else() {
         hosted.send(&"x".repeat(8 << 20), "lost", None),
         Err(SendFailure::Unknown(_))
     ));
-    let _ = hosted.interrupt(None);
+    let _cleanup = hosted.interrupt(None);
     let answered = hosted.answer(&shown, true, None);
     assert!(
         matches!(answered, Err(SendFailure::NotSent(_))),

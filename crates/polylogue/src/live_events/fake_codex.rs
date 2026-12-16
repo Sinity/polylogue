@@ -77,7 +77,7 @@ impl FakeCodex {
     /// Closes every connection, as an app-server that went away does.
     pub(crate) fn close_connections(&self) {
         for stream in polylogue_model::unpoisoned(self.streams.lock()).drain(..) {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
+            let _disconnected = stream.shutdown(std::net::Shutdown::Both);
         }
     }
 }
@@ -87,7 +87,7 @@ impl Drop for FakeCodex {
         self.stopping.store(true, Ordering::Release);
         self.close_connections();
         // Wakes the accept loop so it sees the stop.
-        let _ = UnixStream::connect(&self.socket);
+        let _disconnected = UnixStream::connect(&self.socket);
     }
 }
 
@@ -107,7 +107,8 @@ fn serve(stream: UnixStream, handler: &Handler, notifications: &[Value]) {
         };
         if request["method"] == "initialized" {
             for notification in notifications {
-                let _ = websocket.send(tungstenite::Message::text(notification.to_string()));
+                let _receiver_gone =
+                    websocket.send(tungstenite::Message::text(notification.to_string()));
             }
             continue;
         }
@@ -133,7 +134,7 @@ fn serve(stream: UnixStream, handler: &Handler, notifications: &[Value]) {
             }
         }
         if reply.close {
-            let _ = websocket.get_mut().shutdown(std::net::Shutdown::Both);
+            let _disconnected = websocket.get_mut().shutdown(std::net::Shutdown::Both);
             return;
         }
     }
@@ -191,10 +192,11 @@ impl StallingServer {
                 let method = request["method"].as_str().unwrap_or_default().to_owned();
                 if method == "initialize" {
                     let answer = json!({"jsonrpc": "2.0", "id": request["id"], "result": {}});
-                    let _ = websocket.send(tungstenite::Message::text(answer.to_string()));
+                    let _receiver_gone =
+                        websocket.send(tungstenite::Message::text(answer.to_string()));
                     continue;
                 }
-                let _ = seen.send(method.clone());
+                let _receiver_gone = seen.send(method.clone());
                 if method == "initialized" && resumed.recv().is_err() {
                     return;
                 }
@@ -204,7 +206,7 @@ impl StallingServer {
     }
 
     pub(crate) fn resume(&self) {
-        let _ = self.resume.send(());
+        let _receiver_gone = self.resume.send(());
     }
 }
 
@@ -254,14 +256,14 @@ impl ScriptedServer {
                         let Ok(message) = serde_json::from_str::<Value>(text.as_str()) else {
                             continue;
                         };
-                        let _ = seen.send((number, message.clone()));
+                        let _receiver_gone = seen.send((number, message.clone()));
                         let method = message["method"].as_str().unwrap_or_default();
                         if method == "initialized" {
                             for notification in &script.notifications {
-                                let _ = websocket
+                                let _receiver_gone = websocket
                                     .send(tungstenite::Message::text(notification.to_string()));
                             }
-                            let _ = websocket.get_mut().write_all(&script.raw);
+                            let _disconnected = websocket.get_mut().write_all(&script.raw);
                             continue;
                         }
                         if method.is_empty() || message.get("id").is_none() {
@@ -274,7 +276,8 @@ impl ScriptedServer {
                         };
                         let answer =
                             json!({"jsonrpc": "2.0", "id": message["id"], "result": result});
-                        let _ = websocket.send(tungstenite::Message::text(answer.to_string()));
+                        let _receiver_gone =
+                            websocket.send(tungstenite::Message::text(answer.to_string()));
                         if script.stall_after == Some(method) {
                             // Holds the connection open and reads nothing.
                             loop {
@@ -282,7 +285,7 @@ impl ScriptedServer {
                             }
                         }
                     }
-                    let _ = seen.send((number, Value::Null));
+                    let _receiver_gone = seen.send((number, Value::Null));
                 });
             }
         });

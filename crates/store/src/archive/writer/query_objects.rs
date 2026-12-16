@@ -61,7 +61,7 @@ impl HistorySlot {
                 reply,
             ))?;
             self.writer.wake(super::Queue::Queries);
-            wait.recv().map_err(|_| self.writer.0.gone())?
+            wait.recv().map_err(|_cause| self.writer.0.gone())?
         })
     }
 }
@@ -92,7 +92,7 @@ impl ArchiveSender {
                 super::Queue::Queries,
                 UserMsg::QueryObject(Box::new(object), parent, reply),
             )?;
-            wait.recv().map_err(|_| self.0.gone())?
+            wait.recv().map_err(|_cause| self.0.gone())?
         })
     }
 
@@ -109,7 +109,7 @@ impl ArchiveSender {
                 super::Queue::Queries,
                 UserMsg::QueryRun(object.map(Box::new), Box::new(run), parent, reply),
             )?;
-            wait.recv().map_err(|_| self.0.gone())?
+            wait.recv().map_err(|_cause| self.0.gone())?
         })
     }
 

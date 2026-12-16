@@ -132,9 +132,9 @@ impl Drop for WatchedConnection {
 
 impl Drop for Watcher {
     fn drop(&mut self) {
-        let _ = self.stop.shutdown(std::net::Shutdown::Write);
+        let _flow = self.stop.shutdown(std::net::Shutdown::Write);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            let _thread_exit = thread.join();
         }
     }
 }

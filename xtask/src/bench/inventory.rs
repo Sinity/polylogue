@@ -396,7 +396,9 @@ pub fn list(
             let resolved = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
             resolved
                 .strip_prefix(&root)
-                .map_err(|_| format!("discovery named {}, outside the population", path.display()))?
+                .map_err(|_cause| {
+                    format!("discovery named {}, outside the population", path.display())
+                })?
                 .to_string_lossy()
                 .into_owned()
         };
@@ -613,7 +615,7 @@ pub fn read_message_counts(path: &Path) -> Result<BTreeMap<(String, String), u64
         let messages: u64 = messages
             .trim()
             .parse()
-            .map_err(|_| format!("not a count: {line}"))?;
+            .map_err(|_cause| format!("not a count: {line}"))?;
         let native = native.split('~').next().unwrap_or(native);
         *counts
             .entry((origin.to_owned(), native.to_owned()))

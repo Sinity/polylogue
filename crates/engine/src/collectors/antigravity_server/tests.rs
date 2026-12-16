@@ -448,7 +448,7 @@ fn an_unresponsive_server_times_out_once_for_the_whole_conversion_pass() {
         drop(request);
         let (_socket, _) = listener.accept().unwrap();
         // The production client must end this stalled conversion by its own timeout.
-        let _ = wait.recv();
+        let _disconnected = wait.recv();
         listener.set_nonblocking(true).unwrap();
         assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
     });
@@ -461,10 +461,10 @@ fn an_unresponsive_server_times_out_once_for_the_whole_conversion_pass() {
     let watchdog = stop.clone();
     thread::spawn(move || {
         thread::sleep(Duration::from_secs(20));
-        let _ = watchdog.send(());
+        let _receiver_gone = watchdog.send(());
     });
     let errors = collect(&paths, &spool, &[client]);
-    let _ = stop.send(());
+    let _receiver_gone = stop.send(());
     task.join().unwrap();
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(

@@ -120,7 +120,7 @@ impl SummaryThread {
                         requests,
                         Some(&mut |requests| {
                             if oversized.send(requests).is_ok() {
-                                let _ = wake_background.send(SummaryWaiter::Requested);
+                                let _receiver_gone = wake_background.send(SummaryWaiter::Requested);
                             }
                         }),
                     );
@@ -144,14 +144,14 @@ impl SummaryThread {
         };
         match refused {
             Some(SummaryWaiter::Summarize(reply)) => {
-                let _ = reply.send(Err(StoreError::WriterGone));
+                let _receiver_gone = reply.send(Err(StoreError::WriterGone));
             }
             Some(SummaryWaiter::Flush(reply, mut report)) => {
                 report.errors.push(polylogue_model::Failure::new(
                     "summary",
                     &StoreError::WriterGone,
                 ));
-                let _ = reply.send(Ok(*report));
+                let _receiver_gone = reply.send(Ok(*report));
             }
             Some(SummaryWaiter::Nobody | SummaryWaiter::Requested) | None => {}
         }
@@ -168,7 +168,7 @@ impl SummaryThread {
             interrupt.interrupt();
         }
         for handle in self.handles.drain(..) {
-            let _ = handle.join();
+            let _thread_exit = handle.join();
         }
     }
 }
@@ -237,7 +237,7 @@ impl Worker {
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(()),
                 }
             } else {
-                requests.recv().map_err(|_| ())
+                requests.recv().map_err(|_cause| ())
             };
             let Ok(first) = next else { break };
             let waiting: Vec<_> = std::iter::once(first).chain(requests.try_iter()).collect();
@@ -263,7 +263,7 @@ impl Worker {
             for waiting in waiting {
                 match waiting {
                     SummaryWaiter::Summarize(reply) => {
-                        let _ = reply.send(match &result {
+                        let _receiver_gone = reply.send(match &result {
                             Ok(n) => Ok(*n),
                             Err(StoreError::WriterGone) => Err(StoreError::WriterGone),
                             Err(e) => Err(StoreError::Failed(polylogue_model::Failure::new(
@@ -278,7 +278,7 @@ impl Worker {
                                 .errors
                                 .push(polylogue_model::Failure::new("summary", e));
                         }
-                        let _ = reply.send(Ok(*report));
+                        let _receiver_gone = reply.send(Ok(*report));
                     }
                     SummaryWaiter::Requested => {}
                     SummaryWaiter::Nobody => {
@@ -335,7 +335,7 @@ impl Worker {
         }
         let pass = self.new_pass();
         let conn = self.conn.as_ref().expect("opened above");
-        let _ = pass.answer(
+        let _receiver_gone = pass.answer(
             conn,
             &mut |write| {
                 #[cfg(any(test, feature = "fixture"))]

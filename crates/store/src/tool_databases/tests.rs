@@ -144,7 +144,7 @@ impl Test {
         for suffix in ["", "-journal"] {
             let mut name = path.as_os_str().to_owned();
             name.push(suffix);
-            let _ = fs::remove_file(PathBuf::from(name));
+            let _cleanup = fs::remove_file(PathBuf::from(name));
         }
     }
     /// Whether the comparison cache holds an entry for the input.

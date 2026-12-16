@@ -101,7 +101,7 @@ fn bytes(
         return Err(Reason::AttachmentReadFormat {}.into());
     }
     let index = |value: u64, field: &str| {
-        usize::try_from(value).map_err(|_| {
+        usize::try_from(value).map_err(|_cause| {
             Failure::refusal(Reason::TooLarge {
                 field: field.into(),
             })

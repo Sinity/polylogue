@@ -1142,7 +1142,7 @@ pub(crate) fn event_parses(conn: &Connection, event_pk: i64) -> Result<Vec<Event
                 value
                     .map(u64::try_from)
                     .transpose()
-                    .map_err(|_| StoreError::stored(3, "negative event source coordinate"))
+                    .map_err(|_overflow| StoreError::stored(3, "negative event source coordinate"))
             };
             let start = coordinate(statement.start)?;
             let end = match (start, coordinate(statement.length)?) {

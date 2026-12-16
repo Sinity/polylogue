@@ -109,7 +109,7 @@ fn unreadable_reason(error: &EngineError) -> String {
 /// Whether a record refers to a local file by a relative path.
 fn has_relative_reference(references: LocalReferences, value: &Json) -> bool {
     let mut relative = false;
-    let _ = (references.each)(value, &mut |raw| {
+    let _flow = (references.each)(value, &mut |raw| {
         relative |= !Path::new(raw.strip_prefix("file://").unwrap_or(raw)).is_absolute();
         Ok(())
     });

@@ -75,7 +75,7 @@ impl LogCopier {
     pub(super) fn stop(&mut self) {
         self.start.take();
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            let _thread_exit = handle.join();
         }
     }
 }
@@ -96,7 +96,7 @@ struct Done<'q> {
 
 impl Drop for Done<'_> {
     fn drop(&mut self) {
-        let _ = self.queue.send(IndexWriterMessage::LogCopied(
+        let _receiver_gone = self.queue.send(IndexWriterMessage::LogCopied(
             self.copied.unwrap_or_default(),
             self.started.elapsed(),
         ));

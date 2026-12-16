@@ -484,8 +484,8 @@ fn image_source(
     {
         return Err("source_type_mismatch");
     }
-    let bytes =
-        crate::inline_bytes::decode_bytes(image.str("data")).map_err(|_| "invalid_source_bytes")?;
+    let bytes = crate::inline_bytes::decode_bytes(image.str("data"))
+        .map_err(|_parse_error| "invalid_source_bytes")?;
     verify_source_bytes(response, &bytes, false)?;
     let inline = inline_image_type(mime).then_some(mime);
     let attachment = source_attachment(response, bytes, inline, sink);

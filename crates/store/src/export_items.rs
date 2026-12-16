@@ -387,9 +387,9 @@ impl Drop for ExportItems {
     fn drop(&mut self) {
         if self.kept {
             if self.scan_group.is_some() {
-                let _ = self.rollback_scan();
+                let _cleanup = self.rollback_scan();
             }
-            let _ = self.checkpoint();
+            let _cleanup = self.checkpoint();
         }
     }
 }

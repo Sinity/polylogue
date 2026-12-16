@@ -179,7 +179,7 @@ pub(crate) fn publish_mcp_link(path: &Path, target: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(target, &temporary)?;
     let result = std::fs::rename(&temporary, path);
     if result.is_err() {
-        let _ = std::fs::remove_file(temporary);
+        let _cleanup = std::fs::remove_file(temporary);
     }
     result
 }
@@ -200,7 +200,7 @@ pub(crate) fn bind(path: &Path) -> io::Result<UnixListener> {
         Ok(listener)
     });
     if result.is_err() {
-        let _ = std::fs::remove_file(&private);
+        let _cleanup = std::fs::remove_file(&private);
     }
     result
 }

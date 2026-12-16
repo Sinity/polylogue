@@ -316,7 +316,7 @@ fn ordinary_session_reads_keep_message_and_span_revisions_at_two_positions() {
 
         // A later withdrawal must not erase either past revision, and both
         // revisions remain addressable through the ordinary annotation query.
-        let _ = crate::test_answers::step(Call::new("rows", json!({"selection":"annotation:message-original","steps":[{"verb":"withdraw","reason":"no longer current"}]})).answer(&d.daemon));
+        let _receiver_gone = crate::test_answers::step(Call::new("rows", json!({"selection":"annotation:message-original","steps":[{"verb":"withdraw","reason":"no longer current"}]})).answer(&d.daemon));
         assert_eq!(
             annotations(&read(&d.daemon, target, false), "claude-code:u1").len(),
             1
@@ -365,7 +365,7 @@ fn historical_session_continuations_keep_the_position_after_new_revisions_and_re
         .next
         .clone()
         .expect("the small page continues");
-    let _ = crate::test_answers::step(Call::new("rows", json!({"selection":"annotation:paged-note","steps":[{"verb":"edit","text":"a later paged note"}]})).answer(&d.daemon));
+    let _receiver_gone = crate::test_answers::step(Call::new("rows", json!({"selection":"annotation:paged-note","steps":[{"verb":"edit","text":"a later paged note"}]})).answer(&d.daemon));
     d.restart();
     d.pause_notices();
     let mut next = Some(resume);
@@ -542,9 +542,9 @@ fn ordinary_session_annotation_times_keep_old_new_withdrawn_and_expired_versions
             .unwrap();
 
         for (root, text) in [("time-message", "new message"), ("time-span", "new span")] {
-            let _ = crate::test_answers::step(Call::new("rows", json!({"selection":format!("annotation:{root}@{root}"),"steps":[{"verb":"edit","text":text}]})).at(second).answer(&d.daemon));
+            let _receiver_gone = crate::test_answers::step(Call::new("rows", json!({"selection":format!("annotation:{root}@{root}"),"steps":[{"verb":"edit","text":text}]})).at(second).answer(&d.daemon));
         }
-        let _ = crate::test_answers::step(Call::new("rows", json!({"selection":"annotation:time-message","steps":[{"verb":"withdraw","reason":"no longer current"}]})).at(withdrawn).answer(&d.daemon));
+        let _receiver_gone = crate::test_answers::step(Call::new("rows", json!({"selection":"annotation:time-message","steps":[{"verb":"withdraw","reason":"no longer current"}]})).at(withdrawn).answer(&d.daemon));
         // Current reads still expose unknown authored time, and apply current expiry.
         assert_eq!(
             annotations(&read(&d.daemon, target, false), "claude-code:u1")[0].value,
@@ -687,7 +687,7 @@ fn session_annotation_time_continuations_freeze_relative_time_through_edit_and_r
         .next
         .clone()
         .expect("the small page continues");
-    let _ = crate::test_answers::step(Call::new("rows", json!({"selection":"annotation:time-page","steps":[{"verb":"edit","text":"a later timed note"}]})).answer(&d.daemon));
+    let _receiver_gone = crate::test_answers::step(Call::new("rows", json!({"selection":"annotation:time-page","steps":[{"verb":"edit","text":"a later timed note"}]})).answer(&d.daemon));
     clock.store(time("2026-11-22T12:00:00Z").unix_ms(), Ordering::SeqCst);
     d.restart();
     d.pause_notices();
@@ -849,7 +849,7 @@ fn historical_context_pages_bind_the_message_and_cutoff_through_append_and_reope
                 "the read cursor belongs to another reading: the reading options differ"
             );
         }
-        let _ = crate::test_answers::step(Call::new("rows", json!({"selection":"annotation:context-note","steps":[{"verb":"edit","text":"a later context note"}]})).at(now).answer(&d.daemon));
+        let _receiver_gone = crate::test_answers::step(Call::new("rows", json!({"selection":"annotation:context-note","steps":[{"verb":"edit","text":"a later context note"}]})).at(now).answer(&d.daemon));
         std::fs::OpenOptions::new()
             .append(true)
             .open(&path)

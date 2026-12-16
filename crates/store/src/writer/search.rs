@@ -47,13 +47,13 @@ pub(super) fn answer_settle(
 ) {
     match open {
         Some(owed) if result.is_ok() => owed.push(Box::new(move |lost| {
-            let _ = reply.send(match lost {
+            let _receiver_gone = reply.send(match lost {
                 Some(error) => Err(error.for_group_member()),
                 None => result,
             });
         })),
         _ => {
-            let _ = reply.send(result);
+            let _receiver_gone = reply.send(result);
         }
     }
 }
@@ -131,7 +131,7 @@ impl SearchWaitReply {
             left.1 = Some(error);
         }
         if left.0 == 0 {
-            let _ = self.reply.send(match left.1.take() {
+            let _receiver_gone = self.reply.send(match left.1.take() {
                 Some(error) => Err(error),
                 None => Ok(()),
             });
@@ -206,7 +206,7 @@ impl Search {
     pub(super) fn wake(&self) {
         for file in &self.files {
             if let Some(w) = &file.wake {
-                let _ = w.try_send(());
+                let _already_queued = w.try_send(());
             }
         }
     }
@@ -237,7 +237,7 @@ impl Search {
         }
         for file in &mut self.files {
             if let Some(h) = file.handle.take() {
-                let _ = h.join();
+                let _thread_exit = h.join();
             }
         }
     }
@@ -449,7 +449,7 @@ impl Worker {
         let answer = self.settling.pop_front().expect("checked above");
         answer
             .recv()
-            .map_err(|_| StoreError::WriterGone)
+            .map_err(|_cause| StoreError::WriterGone)
             .and_then(|settled| settled.map(|_| ()))
     }
 
@@ -500,7 +500,7 @@ impl Worker {
         let (reply, answer) = sync_channel(1);
         self.queue
             .send(IndexWriterMessage::SearchSettle(Box::new(written), reply))
-            .map_err(|_| StoreError::WriterGone)?;
+            .map_err(|_cause| StoreError::WriterGone)?;
         self.settling.push_back(answer);
         // A later commit that overtook this read leaves its queue row for
         // ordinary catch-up. It cannot keep the older request here.

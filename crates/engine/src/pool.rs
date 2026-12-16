@@ -108,7 +108,7 @@ impl Work<Context> for Named {
 
     fn set_aside(&mut self, keep: bool) {
         // A test records that a task made room.
-        let _ = polylogue_store::fault::check("pool.give_way", "");
+        let _injected_fault = polylogue_store::fault::check("pool.give_way", "");
         self.work.set_aside(keep);
     }
 
@@ -143,7 +143,7 @@ impl Pool {
             context,
             move |work| polylogue_store::cancellation::under(&under, work),
             move || {
-                let _ = answered.try_send(());
+                let _already_queued = answered.try_send(());
             },
         );
         let stop_wake = {

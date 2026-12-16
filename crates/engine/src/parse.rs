@@ -254,7 +254,7 @@ impl Pending {
             let subject = self.subject().into_owned();
             let sidecar = self.sidecar.clone();
             move |panic| {
-                let _ = parsed.send(Outcome::Lost {
+                let _receiver_gone = parsed.send(Outcome::Lost {
                     input,
                     chain,
                     sidecar,
@@ -455,7 +455,7 @@ struct Refusal(polylogue_store::StoreError);
 fn admitted(answer: Parts, chain: &mut Pending) -> Result<(), Refusal> {
     let checkpoint = answer
         .recv()
-        .map_err(|_| Refusal(polylogue_store::StoreError::WriterGone))?
+        .map_err(|_cause| Refusal(polylogue_store::StoreError::WriterGone))?
         .map_err(Refusal)?;
     chain.checkpoint = Some(checkpoint);
     Ok(())
@@ -1141,7 +1141,7 @@ impl Work<Context> for ParseTask {
         let Self { parse, parsed } = *self;
         let done = parse.finish(cut);
         Box::new(move || {
-            let _ = parsed.send(Outcome::Parsed(Box::new(done)));
+            let _receiver_gone = parsed.send(Outcome::Parsed(Box::new(done)));
         })
     }
 }

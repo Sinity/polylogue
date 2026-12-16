@@ -187,7 +187,7 @@ impl Tasks {
             }),
             lost: Box::new(move |_| {
                 // A reply that panicked had counted already.
-                let _ = lost.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst);
+                let _first_loss = lost.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst);
             }),
         }
     }

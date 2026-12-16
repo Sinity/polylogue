@@ -835,7 +835,7 @@ fn watch_status(
             },
         };
         print!("\x1b[H\x1b[2J{frame}");
-        let _ = std::io::Write::flush(&mut std::io::stdout());
+        let _disconnected = std::io::Write::flush(&mut std::io::stdout());
         std::thread::sleep(std::time::Duration::from_secs(2));
         answer = match crate::client::call_ready(&daemon, &values.request) {
             Ok(answer) => answer,

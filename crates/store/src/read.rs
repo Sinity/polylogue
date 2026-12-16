@@ -117,7 +117,7 @@ fn version_commit(conn: &Connection, pk: MessagePk, hash: &[u8]) -> Result<Optio
         rusqlite::params![pk, hash],
     )? {
         let end = u64::try_from(parse.source_end)
-            .map_err(|_| StoreError::stored(0, "negative message source endpoint"))?;
+            .map_err(|_overflow| StoreError::stored(0, "negative message source endpoint"))?;
         let commit = crate::source::committed_through(conn, &parse.input, parse.chain, end)?;
         latest = latest.max(commit);
     }
@@ -773,7 +773,7 @@ impl ReadPool {
         match crate::sql_views::create(&conn) {
             Ok(()) => conn.execute_batch("COMMIT")?,
             Err(error) => {
-                let _ = conn.execute_batch("ROLLBACK");
+                let _cleanup = conn.execute_batch("ROLLBACK");
                 return Err(error.into());
             }
         }
@@ -893,7 +893,7 @@ impl ReadPool {
             .as_ref()
             .map(|limit| limit.cancellation.on_cancel(wake()));
         let idle = {
-            let mut state = self.state.lock().map_err(|_| pool_poisoned())?;
+            let mut state = self.state.lock().map_err(|_poisoned| pool_poisoned())?;
             loop {
                 stop.check()?;
                 scope.check()?;
@@ -935,10 +935,13 @@ impl ReadPool {
                     Some(left) => {
                         self.available
                             .wait_timeout(state, left)
-                            .map_err(|_| pool_poisoned())?
+                            .map_err(|_poisoned| pool_poisoned())?
                             .0
                     }
-                    None => self.available.wait(state).map_err(|_| pool_poisoned())?,
+                    None => self
+                        .available
+                        .wait(state)
+                        .map_err(|_poisoned| pool_poisoned())?,
                 };
                 #[cfg(test)]
                 {
@@ -982,7 +985,7 @@ impl ReadPool {
             },
         };
         reader.prepare(&conn)?;
-        let mut state = self.state.lock().map_err(|_| pool_poisoned())?;
+        let mut state = self.state.lock().map_err(|_poisoned| pool_poisoned())?;
         if state.closed {
             return Err(StoreError::ReadPoolClosed);
         }
@@ -1182,7 +1185,7 @@ impl Reader<'_> {
         writable: bool,
     ) -> Result<std::cell::RefMut<'_, crate::vectors::Vectors>> {
         self.conn()?;
-        let mut vectors = self.vectors.try_borrow_mut().map_err(|_| {
+        let mut vectors = self.vectors.try_borrow_mut().map_err(|_cause| {
             StoreError::internal("this reader already has an embeddings database guard")
         })?;
         if vectors.as_ref().is_some_and(|v| writable && !v.writable()) {
@@ -1221,7 +1224,7 @@ impl Reader<'_> {
                 }
                 let reopened = self.open()?;
                 self.prepare(&reopened.0)?;
-                let _ = latest.next.set(StartedRead::new(reopened));
+                let _already_set = latest.next.set(StartedRead::new(reopened));
             }
         }
         loop {
@@ -1313,7 +1316,13 @@ impl Reader<'_> {
     fn open_snapshot(&self, conn: &Connection, identity: (u64, u64)) -> Result<bool> {
         // An unused slot holds no read and no lock. Start the read on
         // both databases and check them at the first database access.
-        if self.pool.state.lock().map_err(|_| pool_poisoned())?.closed {
+        if self
+            .pool
+            .state
+            .lock()
+            .map_err(|_poisoned| pool_poisoned())?
+            .closed
+        {
             return Err(StoreError::ReadPoolClosed);
         }
         let waiting = std::time::Instant::now();
@@ -1330,7 +1339,11 @@ impl Reader<'_> {
             if let Some(limit) = &self.limit {
                 limit.check()?;
             }
-            let state = self.pool.state.lock().map_err(|_| pool_poisoned())?;
+            let state = self
+                .pool
+                .state
+                .lock()
+                .map_err(|_poisoned| pool_poisoned())?;
             if state.closed {
                 return Err(StoreError::ReadPoolClosed);
             }
@@ -1345,13 +1358,19 @@ impl Reader<'_> {
                 self.pool
                     .available
                     .wait_timeout(state, std::time::Duration::from_millis(5))
-                    .map_err(|_| pool_poisoned())?,
+                    .map_err(|_poisoned| pool_poisoned())?,
             );
             Ok(())
         })?;
         // This closed check under the lock is the read's start. Closing
         // before it refuses; a read that started here may finish afterward.
-        if self.pool.state.lock().map_err(|_| pool_poisoned())?.closed {
+        if self
+            .pool
+            .state
+            .lock()
+            .map_err(|_poisoned| pool_poisoned())?
+            .closed
+        {
             return Err(StoreError::ReadPoolClosed);
         }
         if self.pool.index_identity()? != identity {
@@ -1435,8 +1454,9 @@ impl Reader<'_> {
             .conn()?
             .scalar("SELECT value FROM inputs.meta WHERE key = 'cursor_key'", [])?;
         let mut key = [0; 32];
-        hex::decode_to_slice(secret, &mut key)
-            .map_err(|_| StoreError::stored_data("the archive has an invalid cursor key"))?;
+        hex::decode_to_slice(secret, &mut key).map_err(|_parse_error| {
+            StoreError::stored_data("the archive has an invalid cursor key")
+        })?;
         Ok(key)
     }
 
@@ -1811,7 +1831,7 @@ impl Reader<'_> {
                 .attrs_json
                 .map(|attrs| serde_json::from_str(&attrs))
                 .transpose()
-                .map_err(|_| unreadable("unparseable attributes"))?;
+                .map_err(|_parse_error| unreadable("unparseable attributes"))?;
             let Json((at, accuracy)) = row.at_time;
             let message = Message {
                 id: row.id,
@@ -1852,7 +1872,7 @@ impl Reader<'_> {
                     .and_then(|a| a.get("production"))
                     .map(|p| serde_json::from_value(p.clone()))
                     .transpose()
-                    .map_err(|_| unreadable("an unparseable production record"))?
+                    .map_err(|_parse_error| unreadable("an unparseable production record"))?
                     .unwrap_or_default(),
             };
             Ok(visit(pk, message, None))
@@ -1870,7 +1890,7 @@ impl Reader<'_> {
             .map(|row| (row.name, row.n))
             .collect();
         let mut faults = BTreeMap::new();
-        let _ = conn.each(&NamedCount::FAULTS, [], |row| {
+        let _flow = conn.each(&NamedCount::FAULTS, [], |row| {
             use std::ops::ControlFlow::Continue;
 
             fields -= 1;

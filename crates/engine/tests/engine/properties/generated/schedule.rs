@@ -281,7 +281,7 @@ impl Delivery<'_> {
             ScheduleStep::Interrupted { at } => {
                 fault::arm(at.point(), "", Action::Fail, 0, 1);
                 // Whatever the store reports, the process is gone after it.
-                let _ = self.engine().run_until_idle();
+                let _outcome = self.engine().run_until_idle();
                 self.engine = None;
                 self.disarm();
             }
@@ -498,7 +498,7 @@ impl Delivery<'_> {
         }
         if interrupted {
             fault::arm("export.delivery", "", Action::Fail, 1, 1);
-            let _ = self.engine().import(&[path]);
+            let _outcome = self.engine().import(&[path]);
             self.engine = None;
             self.disarm();
         } else {

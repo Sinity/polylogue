@@ -28,8 +28,8 @@ fn background<T: Send + 'static>(
     polylogue_model::spawn_named("polylogue-new-index", move || {
         let result =
             polylogue_model::caught(work).unwrap_or_else(|panic| Err(EngineError::internal(panic)));
-        let _ = reply.send(result);
-        let _ = wake.try_send(());
+        let _receiver_gone = reply.send(result);
+        let _already_queued = wake.try_send(());
     })?;
     Ok(ready)
 }
@@ -88,7 +88,7 @@ impl NewIndex {
 
     fn answer(&mut self, result: Result<Position, EngineError>) {
         if let Some(reply) = self.reply.take() {
-            let _ = reply.send(result);
+            let _receiver_gone = reply.send(result);
         }
     }
 
@@ -229,7 +229,7 @@ impl Engine {
 
     pub(super) fn build_new_index(&mut self, serving: ServingWriter, parent: Parent, reply: Reply) {
         if self.new_index.is_some() {
-            let _ = reply.send(Err(StoreError::Invalid(
+            let _receiver_gone = reply.send(Err(StoreError::Invalid(
                 "an index rebuild is already running".into(),
             )
             .into()));
@@ -255,7 +255,7 @@ impl Engine {
                 });
             }
             Err(error) => {
-                let _ = reply.send(Err(error));
+                let _receiver_gone = reply.send(Err(error));
             }
         }
     }

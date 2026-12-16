@@ -274,7 +274,7 @@ pub(crate) fn index_position(index: &Connection) -> Result<Position> {
     let commit = |key: &str| -> Result<u64> {
         crate::meta_get(index, key)?
             .map(|kept| {
-                kept.parse().map_err(|_| {
+                kept.parse().map_err(|_parse_error| {
                     StoreError::stored_data(format!("the index's {key} is not a number"))
                 })
             })

@@ -265,7 +265,7 @@ fn session(
             .issues
             .iter()
             .enumerate()
-            .skip(usize::try_from(from).map_err(|_| stale_record())?)
+            .skip(usize::try_from(from).map_err(|_cause| stale_record())?)
         {
             if !visit(
                 SelectedRecord::LinkIssue {
@@ -276,7 +276,7 @@ fn session(
                 locator(
                     LinkIssue,
                     u64::try_from(ordinal)
-                        .map_err(|_| Error::internal("a record count exceeds 2^64"))?,
+                        .map_err(|_cause| Error::internal("a record count exceeds 2^64"))?,
                 ),
             )? {
                 return Ok(false);
@@ -493,12 +493,12 @@ pub(super) fn families(
             let selected = reader.select_messages(id, inherited)?;
             let issues = if inherited {
                 u64::try_from(selected.parents().issues.len())
-                    .map_err(|_| Error::internal("a parent issue count exceeds 2^64"))?
+                    .map_err(|_cause| Error::internal("a parent issue count exceeds 2^64"))?
             } else {
                 0
             };
             let messages = u64::try_from(selected.len()?)
-                .map_err(|_| Error::internal("a message count exceeds 2^64"))?;
+                .map_err(|_cause| Error::internal("a message count exceeds 2^64"))?;
             vec![
                 (Session, 1),
                 (LinkIssue, issues),

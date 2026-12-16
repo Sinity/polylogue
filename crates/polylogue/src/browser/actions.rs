@@ -148,7 +148,7 @@ pub fn new_action(
         check_file_name(&file.name)?;
     }
     let request = serde_json::to_value(req)
-        .map_err(|_| ChatActionRefusal(polylogue_model::Code::InvalidAction))?;
+        .map_err(|_parse_error| ChatActionRefusal(polylogue_model::Code::InvalidAction))?;
     let mut hashed = request.clone();
     // A file's name and media type are what the provider is handed with its
     // bytes, so they are part of what the request asks for.
@@ -162,7 +162,7 @@ pub fn new_action(
     );
     let request_hash = BlobHash(
         *canonical_json::canonical_hash("polylogue-browser-action", &hashed)
-            .map_err(|_| ChatActionRefusal(polylogue_model::Code::InvalidAction))?
+            .map_err(|_parse_error| ChatActionRefusal(polylogue_model::Code::InvalidAction))?
             .as_bytes(),
     );
     Ok(NewChatAction {

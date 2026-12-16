@@ -201,11 +201,11 @@ fn a_file_written_in_a_new_directory_before_notify_watches_it_is_reported() {
     let (step, steps) = crossbeam_channel::unbounded();
     let watching = step.clone();
     roots.watching_directory = Some(Box::new(move || {
-        let _ = watching.send("watching");
+        let _receiver_gone = watching.send("watching");
     }));
     let taking = std::thread::spawn(move || {
         let changes = roots.take();
-        let _ = step.send("taken");
+        let _receiver_gone = step.send("taken");
         (roots, changes)
     });
     let look_then_write = || {
@@ -235,7 +235,7 @@ fn a_file_written_in_a_new_directory_before_notify_watches_it_is_reported() {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let mut reported = BTreeSet::new();
     while !reported.contains(&file) && std::time::Instant::now() < deadline {
-        let _ = rx.recv_timeout(Duration::from_millis(100));
+        let _timed_out = rx.recv_timeout(Duration::from_millis(100));
         reported.extend(roots.take().paths);
     }
     assert!(reported.contains(&file), "{reported:?}");

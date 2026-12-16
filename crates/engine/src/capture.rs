@@ -126,7 +126,7 @@ impl Queued {
                 self.path().to_path_buf(),
             );
             move |panic: Option<String>| {
-                let _ = captured.send(Captured::Cut { input, path, panic });
+                let _receiver_gone = captured.send(Captured::Cut { input, path, panic });
             }
         };
         match self {
@@ -139,7 +139,7 @@ impl Queued {
                 work: Box::new(crate::file_capture::FileWork::giving(
                     *file,
                     move |stored| {
-                        let _ = captured.send(Captured::File(Box::new(stored)));
+                        let _receiver_gone = captured.send(Captured::File(Box::new(stored)));
                     },
                 )),
                 lost: Box::new(move |panic| cut(Some(panic))),
@@ -287,7 +287,7 @@ impl crate::pool::Work<crate::pool::Context> for CompareWork {
         let captured = self.captured.clone();
         match self.compared.take() {
             Some(compared) => Box::new(move || {
-                let _ = captured.send(Captured::Compared(Box::new(compared)));
+                let _receiver_gone = captured.send(Captured::Compared(Box::new(compared)));
             }),
             None => {
                 let tell = self.cut.take();
@@ -389,7 +389,7 @@ impl crate::pool::Work<crate::pool::Context> for RolloutWork {
         match self.stored.take() {
             Some(mut stored) => Box::new(move || {
                 stored.answered();
-                let _ = captured.send(Captured::Rollout(stored));
+                let _receiver_gone = captured.send(Captured::Rollout(stored));
             }),
             None => {
                 let tell = self.cut.take();

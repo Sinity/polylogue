@@ -883,7 +883,7 @@ fn a_start_retried_after_a_crash_before_its_answer_submits_no_second_turn() {
     let mut first = start_in_background(&env, root.path(), "morrow-start");
     wait_for("the first turn", || first_turns(root.path()) == 1);
     kill_daemon(&mut daemon);
-    let _ = first.wait();
+    let _reap = first.wait();
     let _daemon = start_daemon_with(&env, env.command());
 
     let retried = cli(

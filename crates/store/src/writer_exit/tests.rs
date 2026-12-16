@@ -6,7 +6,7 @@ fn the_first_failure_is_kept_and_wakes_once_registered() {
     let exits = WriterExits::default();
     let (woken, wait) = std::sync::mpsc::sync_channel(4);
     let _wake = exits.on_failure(move || {
-        let _ = woken.try_send(());
+        let _already_queued = woken.try_send(());
     });
     exits.record("one", Failure::bug("", "first"));
     exits.record("two", Failure::bug("", "second"));

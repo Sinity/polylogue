@@ -116,7 +116,7 @@ fn unchanged_import_returns_while_unrelated_derivation_is_held_and_wakes_it() {
         )
         .unwrap();
     let pending = details_pending(&home);
-    let _ = returned.send(());
+    let _receiver_gone = returned.send(());
     assert!(
         held.join().unwrap(),
         "unchanged import waited for derivation"

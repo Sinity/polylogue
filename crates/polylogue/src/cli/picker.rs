@@ -233,7 +233,7 @@ impl<T: Send + 'static> PickerWork<T> {
     ) -> Self {
         let (send, reply) = mpsc::channel();
         let task = runtime.spawn(async move {
-            let _ = send.send(work.await);
+            let _receiver_gone = send.send(work.await);
         });
         Self { task, reply }
     }
@@ -734,7 +734,7 @@ fn start_overview<S: Source>(
         };
         tokio::time::timeout(PREVIEW_DEADLINE, source.preview(request))
             .await
-            .map_err(|_| {
+            .map_err(|_cause| {
                 Failure::deadline_exceeded(format!(
                     "overview exceeded its {} ms deadline",
                     PREVIEW_DEADLINE.as_millis()

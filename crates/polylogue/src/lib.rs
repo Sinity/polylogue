@@ -288,3 +288,8 @@ fn hook_startup_error(error: impl std::fmt::Display) -> ExitCode {
 
 #[cfg(test)]
 mod tests;
+
+/// Operation schemas for the generated protocol reference.
+pub fn operation_table() -> serde_json::Result<String> {
+    serde_json::to_string_pretty(commands::declarations().descriptions())
+}

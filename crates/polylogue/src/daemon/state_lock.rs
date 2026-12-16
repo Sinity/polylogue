@@ -44,7 +44,7 @@ pub(crate) fn take(state: &Path, archive: &Path) -> std::io::Result<StateLock> {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
             let mut recorded = Vec::new();
-            let _ = file.read_to_end(&mut recorded);
+            let _disconnected = file.read_to_end(&mut recorded);
             let mut lines = recorded.split(|byte| *byte == b'\n');
             let pid = lines
                 .next()

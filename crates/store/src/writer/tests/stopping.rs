@@ -268,8 +268,8 @@ fn a_diagnosed_member_does_not_keep_other_replays_running_during_stop() {
             let (entered, held) = sync_channel(1);
             let (release, resumed) = sync_channel(1);
             gate.release = InFlight::new(move || {
-                let _ = entered.send(());
-                let _ = resumed.recv();
+                let _receiver_gone = entered.send(());
+                let _disconnected = resumed.recv();
             });
             w.writer.send(gate).unwrap();
             held.recv_timeout(std::time::Duration::from_secs(5))

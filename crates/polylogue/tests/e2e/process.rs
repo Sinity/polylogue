@@ -38,7 +38,7 @@ impl Fixture {
                     .find(|p| p.is_file())
                 {
                     // Another process of the same fixture may have linked it.
-                    let _ = std::os::unix::fs::symlink(program, directory.join(tool));
+                    let _thread_exit = std::os::unix::fs::symlink(program, directory.join(tool));
                 }
             }
         }

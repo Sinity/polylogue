@@ -57,7 +57,7 @@ pub(super) async fn answer(
     };
     let answer: command_surface::Answer<crate::protocol::complete::Answer> =
         serde_json::from_value(structured.clone())
-            .map_err(|_| McpError::internal_error("invalid completion answer", None))?;
+            .map_err(|_parse_error| McpError::internal_error("invalid completion answer", None))?;
     let completions = crate::protocol::into_value(answer).map_err(|failure| {
         let mismatch =
             failure.code.as_deref() == Some(polylogue_model::Code::DaemonProtocolMismatch.as_str());

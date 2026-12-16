@@ -156,7 +156,7 @@ impl Drop for SyntheticProvider {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
         if let Some(server) = self.server.take() {
-            let _ = server.join();
+            let _thread_exit = server.join();
         }
     }
 }
@@ -278,7 +278,7 @@ impl Drop for VectorLoad {
     fn drop(&mut self) {
         if let Some(thread) = self.0.take() {
             polylogue_store::fault::release();
-            let _ = thread.join();
+            let _thread_exit = thread.join();
             polylogue_store::fault::clear();
         }
     }

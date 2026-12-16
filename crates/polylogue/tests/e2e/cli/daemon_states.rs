@@ -290,8 +290,8 @@ impl Downgrading {
                         }
                         line.clear();
                     }
-                    let _ = upstream.shutdown(std::net::Shutdown::Write);
-                    let _ = copier.join();
+                    let _disconnected = upstream.shutdown(std::net::Shutdown::Write);
+                    let _thread_exit = copier.join();
                 });
             }
         });

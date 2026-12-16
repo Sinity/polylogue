@@ -172,7 +172,7 @@ impl Databases {
                         if notify.send(stored).is_ok()
                             && let Some(wake) = &wake
                         {
-                            let _ = wake.send(LoopMsg::Changed);
+                            let _receiver_gone = wake.send(LoopMsg::Changed);
                         }
                     }
                     Ok(None) => {}
@@ -186,9 +186,9 @@ impl Databases {
                     }
                 }
             }
-            let _ = tx.send((reader, completed));
+            let _receiver_gone = tx.send((reader, completed));
             if let Some(wake) = wake {
-                let _ = wake.send(LoopMsg::Changed);
+                let _receiver_gone = wake.send(LoopMsg::Changed);
             }
         })?;
         self.worker = Some(Worker {
@@ -204,7 +204,10 @@ impl Databases {
             return DatabaseCaptureResult::default();
         };
         let result = if wait {
-            worker.result.recv().map_err(|_| TryRecvError::Disconnected)
+            worker
+                .result
+                .recv()
+                .map_err(|_disconnected| TryRecvError::Disconnected)
         } else {
             worker.result.try_recv()
         };
@@ -216,7 +219,7 @@ impl Databases {
         let mut completed = match result {
             Ok((reader, completed)) => {
                 let worker = self.worker.take().expect("active worker");
-                let _ = worker.thread.join();
+                let _thread_exit = worker.thread.join();
                 self.reader = Some(reader);
                 DatabaseCaptureResult {
                     finished: true,
@@ -230,7 +233,7 @@ impl Databases {
             },
             Err(TryRecvError::Disconnected) => {
                 let worker = self.worker.take().expect("active worker");
-                let _ = worker.thread.join();
+                let _thread_exit = worker.thread.join();
                 DatabaseCaptureResult {
                     finished: true,
                     errors: vec![polylogue_model::Failure::bug(
@@ -373,7 +376,7 @@ impl<'a> InputWriter<'a> {
         };
         let results = ack
             .recv()
-            .map_err(|_| polylogue_store::StoreError::WriterGone)?;
+            .map_err(|_cause| polylogue_store::StoreError::WriterGone)?;
         let mut input = None;
         for result in results.outcome {
             input = Some(result?);

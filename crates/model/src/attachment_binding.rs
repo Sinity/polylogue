@@ -121,9 +121,9 @@ pub(crate) fn validate_record(
         let position = record
             .block_ordinals
             .binary_search(&binding.block)
-            .map_err(|_| BundleError::InvalidAttachmentBinding)?;
+            .map_err(|_parse_error| BundleError::InvalidAttachmentBinding)?;
         let index = usize::try_from(binding.attachment)
-            .map_err(|_| BundleError::InvalidAttachmentBinding)?;
+            .map_err(|_parse_error| BundleError::InvalidAttachmentBinding)?;
         let attachment = record
             .message
             .blocks

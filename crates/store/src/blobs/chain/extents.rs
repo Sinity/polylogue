@@ -148,7 +148,7 @@ impl ExtentList {
         let mut slot = self
             .snapshot
             .lock()
-            .map_err(|_| crate::StoreError::internal("stored extents lock poisoned"))?;
+            .map_err(|_poisoned| crate::StoreError::internal("stored extents lock poisoned"))?;
         let conn = match slot.take() {
             Some(snapshot) => snapshot.conn,
             None => open(&self.catalog)?,
@@ -163,7 +163,7 @@ impl ExtentList {
         let mut slot = self
             .snapshot
             .lock()
-            .map_err(|_| crate::StoreError::internal("stored extents lock poisoned"))?;
+            .map_err(|_poisoned| crate::StoreError::internal("stored extents lock poisoned"))?;
         if let Some(snapshot) = slot.as_ref()
             && let Some(row) = predecessor(&snapshot.page, at)
             && row.covers(at)
@@ -176,7 +176,7 @@ impl ExtentList {
         }
         let snapshot = slot.as_mut().expect("opened above");
         snapshot.page.clear();
-        let _ = snapshot.conn.each(
+        let _flow = snapshot.conn.each(
             &ExtentRow::PAGE,
             params![self.input, self.chain, at as i64, end as i64, BATCH],
             |row| {
@@ -277,7 +277,7 @@ fn check(
     let mut single = None;
     let mut count = 0u64;
     let mut previous_end = None;
-    let _ = conn.each(
+    let _flow = conn.each(
         &ExtentRow::RANGE,
         params![input, chain, length as i64, start as i64, listing.is_some()],
         |ExtentRow {

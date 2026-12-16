@@ -39,7 +39,7 @@ struct Running {
 impl Drop for Running {
     fn drop(&mut self) {
         // After the result was received this returns as soon as the job ends.
-        let _ = self.result.recv();
+        let _disconnected = self.result.recv();
     }
 }
 
@@ -67,7 +67,7 @@ impl FoldWorkers {
                     work.run(read, states.as_deref())
                 })
             });
-            let _ = done.send(outcome);
+            let _receiver_gone = done.send(outcome);
         });
         (self.submit)(job).then(|| Running {
             fold: fold.clone(),

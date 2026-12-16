@@ -634,7 +634,7 @@ browser!(
             .paths
             .runtime_dir(&call.daemon.archive.root);
         let url = crate::web::access::reader_url_in(&directory)
-            .map_err(|_| Failure::refusal(polylogue_model::Reason::ReaderNotRunning {}))?;
+            .map_err(|_cause| Failure::refusal(polylogue_model::Reason::ReaderNotRunning {}))?;
         Answer::ok(protocol::ReaderAddress { url })
     }
 );

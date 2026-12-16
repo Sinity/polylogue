@@ -68,7 +68,7 @@ impl ArchiveSender {
     pub fn commit_groups(&self, units: Vec<Vec<PreparedBatch>>) -> Result<StoredGroup> {
         self.enqueue_originals(units, true)?
             .recv()
-            .map_err(|_| self.0.gone())
+            .map_err(|_cause| self.0.gone())
     }
 
     /// Queue a path-only observation. A refusal is reported at the next flush.
@@ -108,7 +108,7 @@ impl ArchiveSender {
         }
         let (reply, wait) = sync_channel(1);
         if units.is_empty() {
-            let _ = reply.send(Committed {
+            let _receiver_gone = reply.send(Committed {
                 position: self.committed_position(),
                 outcome: Vec::new(),
             });
@@ -204,7 +204,7 @@ impl WriterThread {
             match job {
                 Submission::Blobs(files, reply) => {
                     drop(files);
-                    let _ = reply.send(error.map_or(Ok(()), Err));
+                    let _receiver_gone = reply.send(error.map_or(Ok(()), Err));
                 }
                 Submission::Originals { units, reply, .. } => {
                     let count = units.iter().map(Vec::len).sum();
@@ -215,7 +215,7 @@ impl WriterThread {
                     // Release encodings and memory charges before the result.
                     drop(units);
                     if let Some(reply) = reply {
-                        let _ = reply.send(Committed {
+                        let _receiver_gone = reply.send(Committed {
                             position,
                             outcome: stored,
                         });

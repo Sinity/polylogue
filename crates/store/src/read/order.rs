@@ -22,7 +22,8 @@ macro_rules! record_ranks {
 pub(super) use record_ranks;
 
 pub(super) fn checked(value: i64) -> Result<u64> {
-    u64::try_from(value).map_err(|_| StoreError::stored(0, "negative message snapshot ordinal"))
+    u64::try_from(value)
+        .map_err(|_overflow| StoreError::stored(0, "negative message snapshot ordinal"))
 }
 
 row! {
@@ -93,18 +94,19 @@ impl Reader<'_> {
             },
         )
         .or_stored("a message range has message membership")?;
-        let from = i64::try_from(from)
-            .map_err(|_| StoreError::stored_data("range ordinal exceeds SQLite's integer range"))?;
+        let from = i64::try_from(from).map_err(|_overflow| {
+            StoreError::stored_data("range ordinal exceeds SQLite's integer range")
+        })?;
         let statement = Statement::<RangeMember>::built(format!(
             "SELECT m.id FROM message m WHERE m.pk IN ({members}) AND m.duplicate_of IS NULL
              ORDER BY m.session_order,m.id LIMIT -1 OFFSET {from}"
         ));
-        let _ = self
-            .conn()?
-            .each(&statement, rusqlite::params_from_iter(&params), |member| {
-                self.check()?;
-                visit(member.id)
-            })?;
+        let _flow =
+            self.conn()?
+                .each(&statement, rusqlite::params_from_iter(&params), |member| {
+                    self.check()?;
+                    visit(member.id)
+                })?;
         self.check()
     }
 }

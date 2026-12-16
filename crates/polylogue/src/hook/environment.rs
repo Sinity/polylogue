@@ -133,7 +133,7 @@ fn git_status(cwd: &Path, deadline: Instant) -> Result<Vec<u8>, String> {
             Ok(Some(status)) if status.success() => {
                 return reader
                     .join()
-                    .map_err(|_| "repository state: the output reader panicked".to_owned())?
+                    .map_err(|_panic| "repository state: the output reader panicked".to_owned())?
                     .map_err(|error| format!("repository state: {error}"));
             }
             Ok(Some(status)) => {
@@ -141,8 +141,8 @@ fn git_status(cwd: &Path, deadline: Instant) -> Result<Vec<u8>, String> {
             }
             Ok(None) if Instant::now() >= deadline => {
                 // Killing git closes its output, which ends the reader.
-                let _ = child.kill();
-                let _ = child.wait();
+                let _reap = child.kill();
+                let _reap = child.wait();
                 return Err("repository state: git did not answer before the deadline".into());
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(1)),
@@ -228,7 +228,7 @@ fn git_identity(
     if known.as_ref() != Some(&next)
         && let Some(path) = cache
     {
-        let _ = save_roots(&path, &next);
+        let _optional_cache = save_roots(&path, &next);
     }
     if identity.root_commits.is_empty() {
         return Err("git identity: history reaches no root commit".to_owned());

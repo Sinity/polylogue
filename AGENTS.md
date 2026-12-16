@@ -74,11 +74,10 @@ property tests where they establish a guarantee. Do not assert a mock's
 value, restate a helper, pin accidental SQL text or loosen expectations
 merely to pass. A removed mechanism needs no test that its spelling is gone.
 Measure performance on comparable inputs, cache state and resource limits;
-use `cargo xtask bench pair` when applicable. Report useful time, CPU, memory
+use paired benchmarks when applicable. Report useful time, CPU, memory
 and write-volume evidence rather than benchmark-specific fast paths.
 
-Before releasing any schema or index upgrade, run `cargo xtask bench reparse
---upgrade` (the `measure` operation) on a copy of a representative real
+Before releasing any schema or index upgrade, measure the upgrade on a copy of a representative real
 archive. When it makes a large part of an
 installed index (or archive) be computed again, also time the actual upgrade
 from the previous release and a fresh index build, check the results and the common reads, and compare with
@@ -88,25 +87,14 @@ held while it misses them. See
 
 ## Development and delivery
 
-[Development](docs/development.md) owns commands and local overrides. On the
-workstation run every Cargo or xtask build, check and test as a declared
-operation: `agentctl job start --project <checkout> compile -- -p <package>
---tests`, `focused -- -p <package> --lib -E 'test(<name>)'` or `check`.
-Cargo started from an agent shell has no memory ceiling and has caused a
-host OOM. Plain `cargo xtask` in `nix develop` is for cloud sessions.
-Select packages and targets for the actual affected work; run `cargo hakari generate` after dependency or
-feature changes. Test the real client/daemon on a reusable scratch archive
-when relevant, and retire disposable run data.
+[Development](docs/development.md) owns commands, environments and local overrides.
+Select packages and targets for the affected work. Verify actual behavior
+through the relevant clients and retire disposable run data.
 
 Branch from `origin/master`; stage explicit paths, preserve others' changes
 (the repository's worktrees share a stash), and explain why in commits.
-Master requires `quick` and the landing queue's `check`. A pull request's
-`quick` runs no tests (check.yml skips them); test evidence for a head comes
-from `gh workflow run check.yml --ref <branch> -f rev=<sha>` or the `check`
-operation. The queue tests the combined staging tree and lands ready PRs.
-It runs as the `land_queue` operation; never start `cargo xtask land
---queue` by hand, and don't rebase solely to refresh a ready branch. Leave
-unfinished work as a draft PR, which the queue skips. Keep hooks and
+Master requires a signed local check of the exact commit. Use the landing
+queue for ready pull requests. Leave unfinished work as a draft PR, which the queue skips. Keep hooks and
 protection; fix a broken default branch. One PR can deliver many related
 changes. Its description gives the outcome, why, verification and material
 limits. An index that has caught up locally does not mean the provider's
@@ -123,11 +111,9 @@ decisions govern privacy, spending, publication audience and product intent.
 
 Share code in polylogue-sinex-common only for genuinely common mechanics.
 Follow its [dependency guide](https://github.com/Sinity/polylogue-sinex-common#depending-on-this-repository).
-Develop the complete change against local common with
-`cargo xtask link-common [<path>]`; unlink before committing Cargo.lock.
-Common's product checks verify the callers; land common first, then adopt
-the exact published pin with the converted callers. Reuse the lock-update
-branch where useful, not a separate PR for every caller.
+Verify both products against the shared change. Land common first, then
+publish its exact master pin with the caller changes. Keep local links
+out of committed locks.
 
 In cloud sessions include the common repository and source
 `"${CLOUD_PREFIX:-../.cloud}/env.sh"` in command shells when present;

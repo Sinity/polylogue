@@ -34,7 +34,7 @@ pub fn new_job(
                         .and_then(|d| d.to_zoned(jiff::tz::TimeZone::UTC))
                         .map(|z| z.timestamp())
                 })
-                .map_err(|_| ChatActionRefusal(polylogue_model::Code::SinceIsADateOrTime))?;
+                .map_err(|_cause| ChatActionRefusal(polylogue_model::Code::SinceIsADateOrTime))?;
             Ok(at.as_millisecond())
         })
         .transpose()?;

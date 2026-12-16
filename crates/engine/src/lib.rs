@@ -272,7 +272,7 @@ impl Config {
             .into());
         }
         let overflow = || polylogue_store::StoreError::internal("reader slot count overflow");
-        let workers = u64::try_from(self.workers).map_err(|_| overflow())?;
+        let workers = u64::try_from(self.workers).map_err(|_overflow| overflow())?;
         let slots = workers.checked_add(1).ok_or_else(overflow)?;
         let chains = workers
             .checked_mul(Self::CHAIN_BYTES_PER_WORKER)

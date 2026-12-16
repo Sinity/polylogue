@@ -778,7 +778,7 @@ impl Reader<'_> {
         Ok((
             candidates,
             u64::try_from(inspect_count)
-                .map_err(|_| crate::StoreError::stored(0, "negative inspection count"))?,
+                .map_err(|_overflow| crate::StoreError::stored(0, "negative inspection count"))?,
         ))
     }
 

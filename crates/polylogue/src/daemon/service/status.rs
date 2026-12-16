@@ -78,11 +78,11 @@ impl Snapshot {
             Err(error) => (Err(error), Vec::new()),
         };
         let files = reader.file_counts(&contracts).map_err(text);
-        let _ = reader.restart();
+        let _refresh = reader.restart();
         let missing_context = crate::hook::missing_context(reader).ok();
-        let _ = reader.restart();
+        let _refresh = reader.restart();
         let store = reader.status(&contracts).map_err(text);
-        let _ = reader.restart();
+        let _refresh = reader.restart();
         let notices = serde_json::from_value(crate::notices::recent(reader, now))
             .map_err(|problem| problem.to_string());
         let running = reader.running_candidates(now).map_err(text);
@@ -93,7 +93,7 @@ impl Snapshot {
             &mut d.status_snapshot.quota.locked(),
         )
         .map_err(text);
-        let _ = reader.restart();
+        let _refresh = reader.restart();
         let previous = match d.status_snapshot.latest() {
             LatestSnapshot::Read(previous)
                 if previous.unpriced_models.is_ok()
@@ -111,7 +111,7 @@ impl Snapshot {
                     now - crate::protocol::status::UNPRICED_WINDOW_MS,
                 )
                 .map_err(text);
-                let _ = reader.restart();
+                let _refresh = reader.restart();
                 (models, std::time::Instant::now())
             }
         };
@@ -1002,7 +1002,7 @@ fn pending_writes(d: &Daemon) -> crate::protocol::status::PendingWrites {
         })
         .count() as u64;
     // A test waits here for a status reply about to wait on the spool.
-    let _ = polylogue_store::fault::check("status.live_spool", "");
+    let _injected_fault = polylogue_store::fault::check("status.live_spool", "");
     let spool = d.live_spool.locked().summary();
     let (live_event_lines, spool_error) = (spool.lines, spool.error);
     crate::protocol::status::PendingWrites {

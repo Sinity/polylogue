@@ -799,7 +799,7 @@ impl Reader<'_> {
             }
         })?;
         if !batch.is_empty() {
-            let _ = flush(&mut batch)?;
+            let _flow = flush(&mut batch)?;
         }
         Ok(())
     }
@@ -870,7 +870,7 @@ impl Reader<'_> {
         while let Some(row) = rows.next()? {
             self.conn()?;
             let id: String = row.get(0)?;
-            let session = SessionId::parse(&id).map_err(|_| {
+            let session = SessionId::parse(&id).map_err(|_parse_error| {
                 StoreError::internal("a message membership has an invalid session identity")
             })?;
             if visit(session)?.is_break() {

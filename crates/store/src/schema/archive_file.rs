@@ -143,7 +143,7 @@ pub(crate) const RESERVED_PAGE_BYTES: i32 = 8;
 #[allow(unsafe_code)]
 fn reserve_page_bytes(conn: &Connection, schema: &str) -> Result<()> {
     let name = std::ffi::CString::new(schema)
-        .map_err(|_| StoreError::internal("a schema name holds a NUL byte"))?;
+        .map_err(|_cause| StoreError::internal("a schema name holds a NUL byte"))?;
     let mut reserve: std::ffi::c_int = RESERVED_PAGE_BYTES;
     // SAFETY: the handle is this live connection's; the file control reads
     // and writes one int through the pointer, which outlives the call.

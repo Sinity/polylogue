@@ -44,7 +44,7 @@ fn large_original_child() {
     if point != "staging" {
         fault::arm(&point, "", Action::StopProcess, 0, 1);
     }
-    let _ = engine.import_with_options(&[base.join("large.jsonl")], &options());
+    let _thread_exit = engine.import_with_options(&[base.join("large.jsonl")], &options());
     // Killed by the parent before this.
     std::process::exit(88);
 }

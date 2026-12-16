@@ -154,7 +154,7 @@ pub fn recorded(conn: &rusqlite::Connection, input: &str) -> Result<Chains> {
     let mut chains = Chains::default();
     for row in conn.all(&ChainRow::OF_INPUT, [input])? {
         let agrees_to = u64::try_from(row.agrees_to)
-            .map_err(|_| crate::StoreError::stored(2, "negative chain agreement"))?;
+            .map_err(|_overflow| crate::StoreError::stored(2, "negative chain agreement"))?;
         chains.0.insert(
             row.number,
             Agreement {

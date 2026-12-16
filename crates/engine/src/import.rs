@@ -204,7 +204,7 @@ impl FileImport {
         let accepted = self.accept(paths, options, check, |group| {
             // The producer still owns a committed receipt even if the
             // scheduler stops before it can use a notice.
-            let _ = inbox.send(LoopMsg::Received(group));
+            let _receiver_gone = inbox.send(LoopMsg::Received(group));
             Ok(())
         });
         let work = match &accepted {
@@ -214,7 +214,7 @@ impl FileImport {
                 ..Report::default()
             },
         };
-        let _ = inbox.send(LoopMsg::ImportWork(Box::new(work)));
+        let _receiver_gone = inbox.send(LoopMsg::ImportWork(Box::new(work)));
         accepted
     }
 

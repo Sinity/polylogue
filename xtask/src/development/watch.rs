@@ -101,7 +101,7 @@ impl SourceWatch {
                 }
             };
             if needed {
-                let _ = changed.try_send(());
+                let _already_queued = changed.try_send(());
             }
         })
         .map_err(|e| format!("watching development sources: {e}"))?;
@@ -122,7 +122,7 @@ impl SourceWatch {
     }
 
     pub(super) fn take_pending(&self) {
-        let _ = self.changes.try_recv();
+        let _disconnected = self.changes.try_recv();
     }
 
     pub(super) fn fingerprint(&mut self) -> Result<blake3::Hash, String> {
@@ -133,7 +133,7 @@ impl SourceWatch {
             if directories.contains(path) {
                 true
             } else {
-                let _ = self.watcher.unwatch(path);
+                let _cleanup = self.watcher.unwatch(path);
                 false
             }
         });
@@ -172,7 +172,7 @@ impl SourceWatch {
             let identity = (meta.dev(), meta.ino());
             if self.watched.get(&path) != Some(&identity) {
                 if self.watched.remove(&path).is_some() {
-                    let _ = self.watcher.unwatch(&path);
+                    let _cleanup = self.watcher.unwatch(&path);
                 }
                 // Watch the parent before enumerating its children. A child
                 // added while we register these watches sends another notice.

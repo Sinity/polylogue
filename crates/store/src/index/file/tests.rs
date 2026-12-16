@@ -384,7 +384,7 @@ fn invalid_search_files_queue_the_search_group_and_keep_the_index() {
         match damage {
             "missing" => {
                 for suffix in ["", "-wal", "-shm"] {
-                    let _ = std::fs::remove_file(with_suffix(&file, suffix));
+                    let _cleanup = std::fs::remove_file(with_suffix(&file, suffix));
                 }
             }
             _ => {

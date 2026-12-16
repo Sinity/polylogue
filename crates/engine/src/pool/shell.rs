@@ -333,10 +333,10 @@ impl<C: Send + Sync + 'static> Shell<C> {
                         }
                     }
                     for worker in workers {
-                        let _ = worker.join();
+                        let _thread_exit = worker.join();
                     }
                     drop(reply);
-                    let _ = replies.join();
+                    let _thread_exit = replies.join();
                     return Err(Refused::Threads(error));
                 }
             }
@@ -464,10 +464,10 @@ impl<C: Send + Sync + 'static> Shell<C> {
         } = threads
         {
             for worker in workers {
-                let _ = worker.join();
+                let _thread_exit = worker.join();
             }
             drop(reply);
-            let _ = replies.join();
+            let _thread_exit = replies.join();
         }
     }
 
@@ -516,7 +516,7 @@ impl<C: Send + Sync + 'static> Shell<C> {
                 .map(|panic| panic_text(&panic))
         });
         if let Some(panic) = panic {
-            let _ = catch_unwind(AssertUnwindSafe(|| lost(panic)));
+            let _panic = catch_unwind(AssertUnwindSafe(|| lost(panic)));
         }
         let mut state = self.state();
         state.unanswered -= 1;
@@ -611,7 +611,7 @@ fn work<C: Send + Sync + 'static>(
                 {
                     state.idle.retain(|&worker| worker != me);
                     drop(state);
-                    let _ = catch_unwind(AssertUnwindSafe(job));
+                    let _panic = catch_unwind(AssertUnwindSafe(job));
                     state = shell.state();
                     state.policy.returned();
                     continue;

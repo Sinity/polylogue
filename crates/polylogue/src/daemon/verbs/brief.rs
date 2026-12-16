@@ -45,7 +45,7 @@ impl Verb for Brief {
             .transpose()?;
         let budget = match step.budget {
             ReadBudget::Tokens(tokens) => {
-                TokenBudget::Tokens(u32::try_from(tokens).map_err(|_| {
+                TokenBudget::Tokens(u32::try_from(tokens).map_err(|_cause| {
                     Failure::refusal(Reason::BudgetTooLarge {
                         most: u64::from(u32::MAX),
                     })

@@ -351,7 +351,7 @@ impl PreparedPart {
             };
         order
             .map(|order| {
-                i64::try_from(order).map_err(|_| {
+                i64::try_from(order).map_err(|_cause| {
                     StoreError::Invalid(
                         "message reading order is outside the stored integer range".into(),
                     )

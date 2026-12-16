@@ -99,7 +99,7 @@ impl ComposeThread {
                     crate::log!(warning, "composition: {error}");
                 }
                 for reply in waiting {
-                    let _ = reply.send(match &result {
+                    let _receiver_gone = reply.send(match &result {
                         Ok(round) => Ok(*round),
                         Err(StoreError::WriterGone) => Err(StoreError::WriterGone),
                         Err(error) => Err(StoreError::Failed(polylogue_model::Failure::new(
@@ -124,7 +124,7 @@ impl ComposeThread {
     /// Asks for a round: a commit left a session marked.
     pub(super) fn wake(&self) {
         if let Some(wake) = &self.wake {
-            let _ = wake.send(None);
+            let _receiver_gone = wake.send(None);
         }
     }
 
@@ -135,11 +135,11 @@ impl ComposeThread {
                 if let Err(refused) = wake.send(Some(reply))
                     && let Some(reply) = refused.0
                 {
-                    let _ = reply.send(Err(StoreError::WriterGone));
+                    let _receiver_gone = reply.send(Err(StoreError::WriterGone));
                 }
             }
             None => {
-                let _ = reply.send(Err(StoreError::WriterGone));
+                let _receiver_gone = reply.send(Err(StoreError::WriterGone));
             }
         }
     }
@@ -151,7 +151,7 @@ impl ComposeThread {
             interrupt.interrupt();
         }
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            let _thread_exit = handle.join();
         }
     }
 }
@@ -192,7 +192,7 @@ struct Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let _ = self.result.recv();
+        let _disconnected = self.result.recv();
     }
 }
 
@@ -325,7 +325,7 @@ impl Worker {
         }
         round.failed = self.failed.len();
         for reply in replies {
-            reply.recv().map_err(|_| StoreError::WriterGone)??;
+            reply.recv().map_err(|_cause| StoreError::WriterGone)??;
         }
         Ok(round)
     }
@@ -339,7 +339,7 @@ impl Worker {
         let (reply, wait) = sync_channel(1);
         self.queue
             .send(IndexWriterMessage::ComposeWrite(Box::new(rows), reply))
-            .map_err(|_| StoreError::WriterGone)?;
+            .map_err(|_cause| StoreError::WriterGone)?;
         Ok(wait)
     }
 
@@ -365,7 +365,7 @@ impl Worker {
                 let snapshot = read.unchecked_transaction()?;
                 composed(&ComposeInput::of_names(&snapshot, names)?)
             });
-            let _ = done.send(outcome);
+            let _receiver_gone = done.send(outcome);
         });
         (lent.submit)(job).then_some(Running { result })
     }

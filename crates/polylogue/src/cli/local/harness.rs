@@ -376,7 +376,7 @@ pub(super) fn install(
                 if target.role == Role::Skill
                     && let Some(directory) = target.path.parent()
                 {
-                    let _ = std::fs::remove_dir(directory);
+                    let _cleanup = std::fs::remove_dir(directory);
                 }
             }
         }

@@ -10,9 +10,14 @@
     url = "github:nix-community/home-manager/2c0350c759688177331b8f5242311fae8877bdb3";
     inputs.nixpkgs.follows = "nixpkgs";
   };
+  inputs.common = {
+    url = "github:Sinity/polylogue-sinex-common";
+    flake = false;
+  };
   outputs =
     {
       self,
+      common,
       nixpkgs,
       rust-overlay,
       crane,
@@ -29,6 +34,25 @@
         inherit pkgs toolchain crane;
         source = self.outPath;
         revision = self.rev or self.dirtyRev or "unavailable";
+      };
+      shells = import (common + "/dev/mkRustDevShell.nix") {
+        inherit pkgs toolchain;
+        packages = [
+          pkgs.perf
+          pkgs.samply
+          pkgs.sqlite-analyzer
+          pkgs.gcc
+          pkgs.cargo-hakari
+          pkgs.nodejs_22
+          pkgs.python3
+          pkgs.zip
+          pkgs.zstd
+          pkgs.dbus
+          pkgs.sqlite
+          pkgs.zsh
+          pkgs.fish
+          pkgs.jq
+        ];
       };
     in
     {
@@ -57,7 +81,8 @@
         };
         quick = pkgs.linkFarm "polylogue-quick-checks" (
           pkgs.lib.mapAttrsToList (name: path: { inherit name path; }) {
-            inherit (build.checks) compiler-cache nix-fmt settings;
+            inherit (build.checks) nix-fmt settings;
+            inherit (shells) compiler-cache;
             inherit modules;
           }
         );
@@ -92,9 +117,6 @@
       overlays.default = final: _: {
         inherit (self.packages.${final.stdenv.hostPlatform.system}) polylogue polylogue-extension;
       };
-      devShells.${system} = {
-        default = build.devShell;
-        format = build.formatShell;
-      };
+      devShells.${system} = { inherit (shells) default format; };
     };
 }

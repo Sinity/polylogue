@@ -363,8 +363,8 @@ impl Served {
 impl Drop for Served {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _reap = child.kill();
+            let _reap = child.wait();
         }
     }
 }
@@ -598,7 +598,7 @@ impl Unit {
         let log_start = log_length(log);
         let out = command.output().map_err(|e| format!("systemd-run: {e}"))?;
         if !out.status.success() {
-            let _ = systemctl(&["reset-failed", name]);
+            let _cleanup = systemctl(&["reset-failed", name]);
             return Err(format!(
                 "systemd-run could not start {name}: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
@@ -662,7 +662,7 @@ impl Unit {
 
     /// Sends `signal` (`SIGKILL`, `SIGTERM`) to every process of the unit.
     pub fn kill(&self, signal: &str) {
-        let _ = systemctl(&["kill", &format!("--signal={signal}"), &self.name]);
+        let _cleanup = systemctl(&["kill", &format!("--signal={signal}"), &self.name]);
     }
 
     /// Waits until the main process has exited, up to `limit`.
@@ -699,8 +699,8 @@ impl Unit {
 
     fn unload(&mut self) {
         if !self.stopped {
-            let _ = systemctl(&["stop", &self.name]);
-            let _ = systemctl(&["reset-failed", &self.name]);
+            let _cleanup = systemctl(&["stop", &self.name]);
+            let _cleanup = systemctl(&["reset-failed", &self.name]);
             self.stopped = true;
         }
     }

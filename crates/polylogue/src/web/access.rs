@@ -109,7 +109,7 @@ pub(crate) fn reader_url_in(dir: &Path) -> io::Result<String> {
     let port = fs::read_to_string(dir.join("port"))?
         .trim()
         .parse::<u16>()
-        .map_err(|_| io::Error::other("the reader port file is unreadable"))?;
+        .map_err(|_cause| io::Error::other("the reader port file is unreadable"))?;
     let origin = fs::read_to_string(dir.join("origin"))?;
     let Some(me) = my_uid() else {
         return Err(io::Error::other("cannot read this uid"));

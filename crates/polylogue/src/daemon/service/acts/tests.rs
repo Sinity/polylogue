@@ -2284,7 +2284,7 @@ fn inbox_fixture(
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let mut text = String::new();
-            let _ = stream.unwrap().read_to_string(&mut text);
+            let _receiver_gone = stream.unwrap().read_to_string(&mut text);
             if lines.send(text).is_err() {
                 return;
             }
@@ -3203,7 +3203,7 @@ fn a_sync_failure_in_a_report_accepted_at_stop_overrides_clean_exit() {
             }));
         })
     });
-    let _ = d.stop();
+    let _cleanup = d.stop();
     fault::clear();
     let failure = polylogue_store::storage_failure::recorded().expect("failed final sync");
     assert!(failure.path.ends_with("archive/authored.db-wal"));

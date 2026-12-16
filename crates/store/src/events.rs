@@ -121,7 +121,7 @@ impl Reader<'_> {
         let through = end
             .map(u64::try_from)
             .transpose()
-            .map_err(|_| StoreError::stored(5, "negative event source coordinate"))?;
+            .map_err(|_overflow| StoreError::stored(5, "negative event source coordinate"))?;
         let parses = crate::writer::session_rows::event_parses(self.conn()?, pk)?;
         let selected = parses
             .iter()

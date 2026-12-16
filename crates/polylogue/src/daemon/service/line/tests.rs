@@ -2183,7 +2183,7 @@ fn cancelling_a_listing_waiting_across_an_index_replacement_wakes_it() {
         let _stop = CancelOnDrop::new(limit.cancellation.clone());
         let daemon = &d.daemon;
         scope.spawn(move || {
-            let _ = send.send(request.answer(daemon));
+            let _receiver_gone = send.send(request.answer(daemon));
         });
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while limit.stage() != Some("listing wait") {

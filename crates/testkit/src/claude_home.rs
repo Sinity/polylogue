@@ -135,7 +135,7 @@ pub fn delete_index(root: &Path) {
     for suffix in ["", "-wal", "-shm"] {
         let mut path = index.clone().into_os_string();
         path.push(suffix);
-        let _ = fs::remove_file(path);
+        let _cleanup = fs::remove_file(path);
     }
 }
 

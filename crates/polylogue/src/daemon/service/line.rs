@@ -1088,8 +1088,9 @@ fn chosen(
         return Err(invalid());
     };
     let request: command_surface::RunnableRequest =
-        serde_json::from_value(request).map_err(|_| invalid())?;
-    let original: Rows = serde_json::from_value(request.arguments).map_err(|_| invalid())?;
+        serde_json::from_value(request).map_err(|_parse_error| invalid())?;
+    let original: Rows =
+        serde_json::from_value(request.arguments).map_err(|_parse_error| invalid())?;
     if !picking(&original) {
         return Err(invalid());
     }

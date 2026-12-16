@@ -109,7 +109,7 @@ impl Drop for Running {
         // alone cannot wake it, and the loop joins all its workers.
         fault::release();
         if let Some(looping) = self.looping.take() {
-            let _ = looping.join();
+            let _thread_exit = looping.join();
         }
     }
 }

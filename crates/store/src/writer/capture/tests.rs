@@ -160,8 +160,8 @@ fn open_releases_encoded_preparations_after_process_death() {
             if child.try_wait().unwrap().is_some()
                 || started.elapsed() > std::time::Duration::from_secs(30)
             {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _reap = child.kill();
+                let _reap = child.wait();
                 panic!("preparation child did not signal that its bytes were prepared");
             }
             std::thread::sleep(std::time::Duration::from_millis(10));

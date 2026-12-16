@@ -841,7 +841,7 @@ fn parse_random_seed(operand: &Expression, at: usize) -> Result<Option<u64>, Que
             let text = literal_expression(v)?
                 .text()
                 .ok_or_else(|| not_built("this random seed"))?;
-            text.parse().map_err(|_| QueryError::BadValue {
+            text.parse().map_err(|_parse_error| QueryError::BadValue {
                 field: "random".into(),
                 value: text.to_string(),
                 position: at,

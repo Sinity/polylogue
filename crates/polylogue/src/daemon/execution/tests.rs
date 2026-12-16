@@ -614,7 +614,7 @@ fn a_query_that_expires_waiting_for_a_reader_is_not_offered_without_a_deadline()
                     .checkout(polylogue_store::ConnectionClass::Interactive, &limit)
                     .unwrap();
                 taken.send(()).unwrap();
-                let _ = released.recv();
+                let _disconnected = released.recv();
             });
             release
         })

@@ -83,12 +83,12 @@ impl StatusWorker {
     pub(crate) fn shutdown(&mut self) -> std::io::Result<()> {
         self.stop.store(true, Ordering::Release);
         if let Some(wake) = &self.wake {
-            let _ = wake.try_send(());
+            let _already_queued = wake.try_send(());
         }
         if let Some(thread) = self.thread.take() {
             thread
                 .join()
-                .map_err(|_| std::io::Error::other("status worker panicked"))?;
+                .map_err(|_panic| std::io::Error::other("status worker panicked"))?;
             if !self.expected_exit.load(Ordering::Acquire) {
                 return Err(std::io::Error::other(TERMINATED));
             }

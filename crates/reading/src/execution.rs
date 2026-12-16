@@ -70,7 +70,7 @@ pub fn finish<T>(
                 .and_then(|committed| {
                     committed
                         .recv()
-                        .map_err(|_| polylogue_store::StoreError::WriterGone)?
+                        .map_err(|_cause| polylogue_store::StoreError::WriterGone)?
                 })
         },
     );

@@ -45,7 +45,7 @@ fn raise_commit_number(tx: &Connection, schema: &str) -> Result<u64> {
         )
         .optional()?;
     let current: u64 = match current {
-        Some(value) => value.parse().map_err(|_| {
+        Some(value) => value.parse().map_err(|_parse_error| {
             StoreError::stored_data(format!("{schema}.meta commit_number is not a number"))
         })?,
         None => 0,
@@ -211,7 +211,7 @@ impl Drop for ArchiveLock {
         let _file = self.state.owner.locked().take();
         self.stop.cancel();
         // Nothing can renew a scope after this owner's lock is released.
-        let _ = self.state.scope.begin_reset();
+        let _cleanup = self.state.scope.begin_reset();
         drop(self.state.index.take_prepared_index());
     }
 }
@@ -557,7 +557,7 @@ fn clear_directory(dir: &Path) -> Result<()> {
 /// created in it inherit the flag (SQLite and blob files fragment badly
 /// under copy-on-write). Best effort: other filesystems ignore it.
 pub(crate) fn no_cow(dir: &Path) {
-    let _ = std::process::Command::new("chattr")
+    let _optional_tuning = std::process::Command::new("chattr")
         .arg("+C")
         .arg(dir)
         .stdout(std::process::Stdio::null())

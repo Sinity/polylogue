@@ -365,7 +365,7 @@ impl Bundle {
                 let name = entry
                     .file_name()
                     .into_string()
-                    .map_err(|_| "invalid blob name")?;
+                    .map_err(|_parse_error| "invalid blob name")?;
                 let reference = format!("blob:{name}");
                 if !entry.file_type().map_err(string)?.is_file()
                     || self
@@ -772,7 +772,7 @@ fn check_destination(path: &Path) -> std::result::Result<(), String> {
             }
             let file = File::open(path.join("manifest.json"))
                 .or_else(|_| File::open(path.join("records.jsonl")))
-                .map_err(|_| "destination is not a current bundle directory".to_owned())?;
+                .map_err(|_cause| "destination is not a current bundle directory".to_owned())?;
             polylogue_sources::polylogue_bundle::manifest(file)
                 .ok_or_else(|| "destination has no manifest".to_owned())?
                 .map(|_| ())

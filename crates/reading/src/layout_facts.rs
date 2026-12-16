@@ -47,9 +47,9 @@ pub(super) fn annotations(
         Ok(ControlFlow::Continue(()))
     };
     if let polylogue_model::Reference::Message(message) = reference {
-        let _ = reader.visit_message_annotation_references_at(message, bound, &mut visit)?;
+        let _flow = reader.visit_message_annotation_references_at(message, bound, &mut visit)?;
     } else {
-        let _ = reader.visit_annotation_references_linked_at(
+        let _flow = reader.visit_annotation_references_linked_at(
             reference,
             &[polylogue_model::annotation::LinkRole::About],
             bound,

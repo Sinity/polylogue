@@ -116,7 +116,7 @@ impl TryFrom<String> for Effective {
     fn try_from(text: String) -> Result<Self, String> {
         let date: jiff::civil::Date = text
             .parse()
-            .map_err(|_| format!("effective date {text:?} is not a YYYY-MM-DD day"))?;
+            .map_err(|_cause| format!("effective date {text:?} is not a YYYY-MM-DD day"))?;
         let start = date
             .to_zoned(jiff::tz::TimeZone::UTC)
             .map_err(|error| format!("effective date {text:?}: {error}"))?;

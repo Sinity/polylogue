@@ -297,7 +297,7 @@ impl Callback {
                                 return (axum::http::StatusCode::BAD_REQUEST, "This is not the Drive authorization in progress.");
                             };
                             let good = result.is_ok();
-                            let _ = send.try_send(result);
+                            let _already_queued = send.try_send(result);
                             (if good { axum::http::StatusCode::OK } else { axum::http::StatusCode::BAD_REQUEST },
                                 if good { "Drive authorization received. You may close this window." } else { "Drive authorization was refused. Return to your terminal." })
                         }
@@ -309,7 +309,7 @@ impl Callback {
                 })
             };
             if let Err(error) = serve() {
-                let _ = report_failure.try_send(Err(error));
+                let _already_queued = report_failure.try_send(Err(error));
             }
         })?;
         Ok(Self {
@@ -333,17 +333,17 @@ impl Callback {
             None => self
                 .reply
                 .recv()
-                .map_err(|_| io::Error::other("Drive consent listener stopped"))?,
+                .map_err(|_disconnected| io::Error::other("Drive consent listener stopped"))?,
         }
     }
 }
 impl Drop for Callback {
     fn drop(&mut self) {
         if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
+            let _receiver_gone = stop.send(());
         }
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            let _thread_exit = worker.join();
         }
     }
 }

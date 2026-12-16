@@ -290,7 +290,7 @@ pub fn run(config: &polylogue_engine::Config, socket: std::path::PathBuf) -> Exi
         Ok(host) => Arc::new(host),
         Err(error) => {
             let answer: Answer<Value> = crate::daemon::Failure::io(&error).answer();
-            let _ = write_message(
+            let _disconnected = write_message(
                 &mut io::stdout().lock(),
                 &json!({"version": 2, "type": "answer", "answer": answer}),
             );

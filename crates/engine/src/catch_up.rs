@@ -479,7 +479,7 @@ impl CatchUp {
             if !current {
                 work.after = Some(chain.walked);
                 work.plan.clear();
-                let _ = self.wake.try_send(());
+                let _already_queued = self.wake.try_send(());
                 continue;
             }
             let chain = work.plan.pop_front().expect("ready chain");

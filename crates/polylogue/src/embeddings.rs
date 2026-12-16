@@ -316,7 +316,7 @@ impl Provider {
             Some(Value::NonnegativeNumber(value)) => {
                 i64::try_from(value.pico_usd_per_token().saturating_mul(1_000))
                     .map(Amount)
-                    .map_err(|_| "embed.monthly_limit_usd is out of range".to_owned())?
+                    .map_err(|_overflow| "embed.monthly_limit_usd is out of range".to_owned())?
             }
             _ => return Err("the typed settings snapshot lacks embed.monthly_limit_usd".into()),
         };
@@ -697,7 +697,8 @@ fn batch_vectors(response: &Value, inputs: usize) -> Result<Vec<Vec<f32>>, Embed
         let index = item
             .u64("index")
             .ok_or_else(|| invalid("missing or invalid input index"))?;
-        let index = usize::try_from(index).map_err(|_| invalid("input index is out of range"))?;
+        let index = usize::try_from(index)
+            .map_err(|_parse_error| invalid("input index is out of range"))?;
         let slot = out
             .get_mut(index)
             .ok_or_else(|| invalid("input index is out of range"))?;

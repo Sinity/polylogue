@@ -10,7 +10,7 @@ pub(crate) fn decode_bytes(data: Option<&str>) -> Result<Vec<u8>, AttachmentFail
     let data = data.ok_or(AttachmentFailure::InvalidBase64)?;
     base64::engine::general_purpose::STANDARD
         .decode(data)
-        .map_err(|_| AttachmentFailure::InvalidBase64)
+        .map_err(|_parse_error| AttachmentFailure::InvalidBase64)
 }
 
 /// Anthropic image and document blocks state inline bytes in a base64 source.
@@ -30,7 +30,7 @@ pub(crate) fn decode_wrapped(data: Option<&str>) -> Result<Vec<u8>, AttachmentFa
         .or_else(|_| STANDARD_NO_PAD.decode(&data))
         .or_else(|_| URL_SAFE.decode(&data))
         .or_else(|_| URL_SAFE_NO_PAD.decode(&data))
-        .map_err(|_| AttachmentFailure::InvalidBase64)
+        .map_err(|_parse_error| AttachmentFailure::InvalidBase64)
 }
 
 /// A claimed inline value becomes a blob only after its bytes decode.

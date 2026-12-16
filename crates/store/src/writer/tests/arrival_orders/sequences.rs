@@ -1921,8 +1921,8 @@ fn fifty_disjoint_replacements_reduce_only_the_changed_messages() {
     let (entered, inside) = sync_channel(1);
     let (open, wait) = sync_channel::<()>(1);
     gate.release = InFlight::new(move || {
-        let _ = entered.send(());
-        let _ = wait.recv();
+        let _receiver_gone = entered.send(());
+        let _disconnected = wait.recv();
     });
     w.writer.send(gate).unwrap();
     inside.recv().unwrap();

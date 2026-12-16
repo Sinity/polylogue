@@ -56,7 +56,7 @@ fn parse_id(name: &str) -> Result<QueryId, QueryError> {
     }
     polylogue_model::BlobHash::parse(name)
         .map(|hash| QueryId(hash.0))
-        .map_err(|_| QueryError::invalid("invalid question identity"))
+        .map_err(|_parse_error| QueryError::invalid("invalid question identity"))
 }
 /// Parse the `query:<hash>` reference carried by saved figure denominators.
 pub fn query_id_from_reference(reference: &str) -> Result<QueryId, QueryError> {

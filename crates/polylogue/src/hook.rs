@@ -241,7 +241,7 @@ impl EmissionRecorder<'_> {
 
 fn request_id(at: jiff::Timestamp) -> std::io::Result<String> {
     let ns = at.as_nanosecond();
-    let seconds = u64::try_from(ns.div_euclid(1_000_000_000)).map_err(|_| {
+    let seconds = u64::try_from(ns.div_euclid(1_000_000_000)).map_err(|_cause| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "hook clock precedes the UUID epoch",
@@ -589,7 +589,7 @@ fn spool_error(what: &str, error: &std::io::Error) {
     if let Ok(socket) = std::os::unix::net::UnixDatagram::unbound()
         && socket.set_nonblocking(true).is_ok()
     {
-        let _ = socket.send_to(
+        let _receiver_gone = socket.send_to(
             format!("PRIORITY=3\nSYSLOG_IDENTIFIER=polylogue-hook\nMESSAGE={message}\n").as_bytes(),
             "/run/systemd/journal/socket",
         );
@@ -1126,7 +1126,7 @@ fn run_event(
     {
         // This hook cannot infer inclusion from its own output. Wait for
         // the daemon to publish any new independent transcript evidence.
-        let _ = ask_daemon(
+        let _delivery = ask_daemon(
             startup,
             "internal mail-claim",
             json!({"session":session,"observe_only":true}),

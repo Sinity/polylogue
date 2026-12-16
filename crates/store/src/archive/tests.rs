@@ -106,7 +106,7 @@ fn each_archive_file_absent_is_refused_unless_never_recorded() {
         let paths = crate::paths::HomePaths::of(&root);
         drop(Archive::open_or_create(&root).unwrap());
         for suffix in ["", "-wal", "-shm"] {
-            let _ = fs::remove_file(crate::index::file::with_suffix(
+            let _cleanup = fs::remove_file(crate::index::file::with_suffix(
                 &schema.path(&paths),
                 suffix,
             ));
@@ -220,7 +220,7 @@ fn a_segment_log_without_its_record_is_refused_and_left_as_it_is() {
         let (_archive, _lock) = Archive::open_or_create(&root).unwrap();
     }
     for suffix in ["", "-wal", "-shm"] {
-        let _ = fs::remove_file(crate::index::file::with_suffix(&paths.inputs_db(), suffix));
+        let _cleanup = fs::remove_file(crate::index::file::with_suffix(&paths.inputs_db(), suffix));
     }
     let segment = paths.segment(1);
     fs::write(&segment, b"synthetic stored bytes").unwrap();

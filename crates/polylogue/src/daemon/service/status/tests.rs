@@ -288,7 +288,7 @@ fn a_current_status_does_not_inherit_a_replaced_scope_read() {
                         old.check()
                     } else {
                         retrying.send(()).unwrap();
-                        let _ = released.recv();
+                        let _disconnected = released.recv();
                         Ok(())
                     }
                 },
@@ -299,7 +299,7 @@ fn a_current_status_does_not_inherit_a_replaced_scope_read() {
     let reply = answer(d, None, false, false);
     stop.store(true, Ordering::Release);
     drop(release);
-    let _ = wake.try_send(());
+    let _already_queued = wake.try_send(());
     assert!(worker.join().unwrap());
     reached.unwrap();
 
@@ -325,7 +325,7 @@ fn cancelling_a_sleeping_status_wait_wakes_it() {
         let (send, receive) = std::sync::mpsc::sync_channel(1);
         let _stop = CancelOnDrop::new(limit.cancellation.clone());
         scope.spawn(move || {
-            let _ = send.send(request.answer(d));
+            let _receiver_gone = send.send(request.answer(d));
         });
         status_is_waiting(&limit);
         limit.cancellation.cancel();
@@ -595,7 +595,7 @@ fn status_answers_within_its_default_deadline_while_a_pass_ingests_a_large_corpu
                     .unwrap();
                 reader.query("SELECT 1 AS n", &[]).unwrap();
                 held.send(()).unwrap();
-                let _ = released.recv();
+                let _disconnected = released.recv();
             });
             (release, thread)
         })
@@ -654,7 +654,7 @@ fn status_answers_while_every_reader_is_held() {
                     .checkout(polylogue_store::ConnectionClass::Interactive, &limit)
                     .unwrap();
                 taken.send(()).unwrap();
-                let _ = released.recv();
+                let _disconnected = released.recv();
             });
             release
         })
@@ -812,7 +812,7 @@ fn lasting_worker_failure_is_a_status_problem() {
             );
         }
         stop.store(true, Ordering::Release);
-        let _ = wake.try_send(());
+        let _already_queued = wake.try_send(());
         assert!(thread.join().unwrap());
     }
 }

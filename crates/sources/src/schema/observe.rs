@@ -536,7 +536,7 @@ impl<R: BufRead> Parser<R> {
                         *item = self.byte()?;
                     }
                     std::str::from_utf8(&bytes[..length])
-                        .map_err(|_| invalid())?
+                        .map_err(|_parse_error| invalid())?
                         .chars()
                         .next()
                         .expect("character")

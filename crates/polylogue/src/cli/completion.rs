@@ -42,7 +42,7 @@ impl Context {
 static INVOCATION: OnceLock<Context> = OnceLock::new();
 /// Main supplies its one captured process/configuration boundary.
 pub fn capture(context: Context) {
-    let _ = INVOCATION.set(context);
+    let _already_set = INVOCATION.set(context);
 }
 
 pub struct Query;

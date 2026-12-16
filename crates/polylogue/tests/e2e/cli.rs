@@ -141,8 +141,8 @@ pub(super) struct Daemon(pub(super) Child);
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _reap = self.0.kill();
+        let _reap = self.0.wait();
     }
 }
 
@@ -1363,8 +1363,8 @@ fn choose_output(env: &crate::Fixture, args: &[&str], keys: &[u8], capture: bool
     impl Drop for Client {
         fn drop(&mut self) {
             if let Some(child) = self.0.as_mut() {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _reap = child.kill();
+                let _reap = child.wait();
             }
         }
     }
@@ -1418,7 +1418,7 @@ fn choose_output(env: &crate::Fixture, args: &[&str], keys: &[u8], capture: bool
                 break;
             }
             bytes.extend_from_slice(&buffer[..count]);
-            let _ = send.send(buffer[..count].to_vec());
+            let _receiver_gone = send.send(buffer[..count].to_vec());
         }
         bytes
     });
@@ -1432,7 +1432,7 @@ fn choose_output(env: &crate::Fixture, args: &[&str], keys: &[u8], capture: bool
             Ok(bytes) => shown.extend(bytes),
             Err(error) => {
                 let mut child = client.0.take().unwrap();
-                let _ = child.kill();
+                let _reap = child.kill();
                 let output = child.wait_with_output().unwrap();
                 panic!(
                     "picker ended before its candidates: {error}; shown={}; child={output:?}",

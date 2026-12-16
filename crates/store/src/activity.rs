@@ -311,7 +311,8 @@ fn begin(what: &'static str, subject: Option<Cow<'static, str>>) -> ActivityGuar
 
 /// Records that the current thread made progress in what it is doing.
 pub fn progressed() {
-    let _ = RECORD.try_with(|record| record.state.locked().last_progress = Instant::now());
+    let _thread_exit =
+        RECORD.try_with(|record| record.state.locked().last_progress = Instant::now());
 }
 
 /// Every other thread that is doing something or running a statement for
@@ -530,7 +531,7 @@ unsafe extern "C" fn traced(
     stmt: *mut std::ffi::c_void,
     detail: *mut std::ffi::c_void,
 ) -> std::ffi::c_int {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let _panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: `state` is the connection's trace state and its
         // callbacks run on the one thread using the connection.
         let state = unsafe { &mut *state.cast::<ConnectionTrace>() };
@@ -558,7 +559,7 @@ fn statement_started(state: &mut ConnectionTrace, stmt: *mut ffi::sqlite3_stmt) 
     };
     let key = stmt as usize;
     let connection = Connection::NAMES[state.connection as usize];
-    let _ = RECORD.try_with(|record| {
+    let _thread_exit = RECORD.try_with(|record| {
         let mut state = record.state.locked();
         // A trigger's subprogram reports its statement again.
         if state.statements.iter().any(|running| running.key == key) {

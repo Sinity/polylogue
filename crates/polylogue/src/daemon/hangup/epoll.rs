@@ -24,7 +24,7 @@ impl Queue {
     }
 
     pub(super) fn remove(&self, fd: &impl AsFd) {
-        let _ = epoll::delete(&self.0, fd);
+        let _cleanup = epoll::delete(&self.0, fd);
     }
 
     pub(super) fn wait(&self, events: &mut Vec<Event>) -> std::io::Result<()> {

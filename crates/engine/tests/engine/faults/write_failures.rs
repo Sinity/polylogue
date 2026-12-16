@@ -493,7 +493,7 @@ fn check_restarts(include: fn(&str) -> bool, expected: &[&str]) {
         }
         assert!(libc::WIFSTOPPED(status), "{point}: {status}");
         child.kill().unwrap();
-        let _ = child.wait();
+        let _reap = child.wait();
         reached.push(point);
         let (mut engine, _lock) = w.engine(512);
         run_kill_scenario(&mut engine, &export);

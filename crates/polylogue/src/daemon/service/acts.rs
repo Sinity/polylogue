@@ -158,7 +158,7 @@ pub(super) fn author(
             .archive()
             .accept_delivery(request)?
             .recv()
-            .map_err(|_| polylogue_store::StoreError::WriterGone)??
+            .map_err(|_cause| polylogue_store::StoreError::WriterGone)??
             .outcome
             .outcome)
     } else {
@@ -185,7 +185,7 @@ fn record_outcome(
         .archive()
         .accept_delivery(outcome_request(invocation, delivery, facts))?
         .recv()
-        .map_err(|_| polylogue_store::StoreError::WriterGone)??;
+        .map_err(|_cause| polylogue_store::StoreError::WriterGone)??;
     Ok(())
 }
 
@@ -1615,7 +1615,7 @@ fn claim(call: &Call<'_>, arguments: Claim) -> Result<Answer<ClaimedDeliveries>,
     let session = &arguments.session;
     if arguments.observe_only {
         if let Some(done) = observe(d, now(d), Scope::Hook(session.clone())) {
-            let _ = done.recv_timeout(Duration::from_millis(500));
+            let _timed_out = done.recv_timeout(Duration::from_millis(500));
         }
         return Ok(Answer::ok(ClaimedDeliveries { deliveries: vec![] }));
     }
@@ -1635,7 +1635,7 @@ fn claim(call: &Call<'_>, arguments: Claim) -> Result<Answer<ClaimedDeliveries>,
     let taken =
         consume(d, call.invocation, call.request_id, session, action).inspect_err(|error| {
             d.acts.mailbox_failed("claim mail", &error.message);
-            let _ = d.acts.hand_to_hook(session);
+            let _delivery = d.acts.hand_to_hook(session);
         })?;
     if let Some(anchor) = anchor
         && !taken.changed.is_empty()
@@ -1691,7 +1691,7 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, starting: bool) {
             .mailbox_failed("settle pending deliveries", &error.message);
     }
     if !starting && let Some(done) = observe(d, now, Scope::Refresh) {
-        let _ = done.recv();
+        let _disconnected = done.recv();
     }
 }
 
@@ -1737,7 +1737,7 @@ fn finish_pending(
     if starting {
         for (session, ids) in sessions {
             if !ids.is_empty() {
-                let _ = d.acts.hand_to_hook(&session);
+                let _delivery = d.acts.hand_to_hook(&session);
             }
         }
         return Ok(());
@@ -1804,7 +1804,7 @@ fn finish_pending(
             Some(state) => stopped.push((id, state, pending)),
             None => {
                 if !pending.is_empty() {
-                    let _ = d.acts.hand_to_hook(&id);
+                    let _delivery = d.acts.hand_to_hook(&id);
                 }
             }
         }
@@ -1825,10 +1825,10 @@ fn finish_pending(
             Mailbox::Close { expected, reason },
         )
         .inspect_err(|_| {
-            let _ = d.acts.hand_to_hook(&session);
+            let _delivery = d.acts.hand_to_hook(&session);
         })?;
         if closed.still_pending {
-            let _ = d.acts.hand_to_hook(&session);
+            let _delivery = d.acts.hand_to_hook(&session);
         }
     }
     Ok(())
@@ -2027,7 +2027,8 @@ impl Observer {
                 true
             });
             if open.is_empty() {
-                let _ = crate::mailbox::lower(&crate::mailbox::observing(d.acts.mail()), session);
+                let _delivery =
+                    crate::mailbox::lower(&crate::mailbox::observing(d.acts.mail()), session);
             }
             !open.is_empty()
         });
@@ -2449,7 +2450,7 @@ pub(crate) fn run_reports(
                 anchor,
             }) => observer.add(&daemon, session, ids, channel, anchor),
             Report::Observe(Observation::Check { now, scope, done }) => {
-                let _ = done.send(observer.check(&daemon, now, scope));
+                let _receiver_gone = done.send(observer.check(&daemon, now, scope));
             }
             Report::Sent { delivery, sent } => record_sent(&daemon, &delivery, sent),
             Report::Failed { delivery, detail } => {
@@ -2718,7 +2719,7 @@ fn resume_once(
         Err(error) => {
             let problem = format!("{} in {}: {error}", run.argv[0], run.cwd.display());
             if let Some(started) = started {
-                let _ = started.send(Err(problem));
+                let _receiver_gone = started.send(Err(problem));
             } else {
                 record(DeliveryFacts::not_sent(
                     NotSentReason::Failed { message: problem },
@@ -2743,7 +2744,7 @@ fn resume_once(
         d.acts.delivery_write_failed(&run.delivery, &error.message);
     }
     if let Some(started) = started {
-        let _ = started.send(Ok(()));
+        let _receiver_gone = started.send(Ok(()));
     }
     Some(child)
 }

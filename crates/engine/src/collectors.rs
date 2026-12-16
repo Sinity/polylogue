@@ -119,7 +119,7 @@ impl Drop for Collectors {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         for (_, task) in self.tasks.drain() {
-            let _ = task.join();
+            let _thread_exit = task.join();
         }
     }
 }

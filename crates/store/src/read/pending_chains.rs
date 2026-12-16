@@ -308,10 +308,12 @@ impl Reader<'_> {
         if after >= through {
             return Ok(Vec::new());
         }
-        let after = i64::try_from(after)
-            .map_err(|_| StoreError::internal("inputs commit exceeds SQLite's integer range"))?;
-        let through = i64::try_from(through)
-            .map_err(|_| StoreError::internal("inputs commit exceeds SQLite's integer range"))?;
+        let after = i64::try_from(after).map_err(|_overflow| {
+            StoreError::internal("inputs commit exceeds SQLite's integer range")
+        })?;
+        let through = i64::try_from(through).map_err(|_overflow| {
+            StoreError::internal("inputs commit exceeds SQLite's integer range")
+        })?;
         let token = self.scope_token();
         let inputs = self.conn()?.values(
             "WITH touched AS (
@@ -402,8 +404,9 @@ impl Reader<'_> {
             return Ok(Vec::new());
         }
         let token = self.scope_token();
-        let through = i64::try_from(through)
-            .map_err(|_| StoreError::internal("inputs commit exceeds SQLite's integer range"))?;
+        let through = i64::try_from(through).map_err(|_overflow| {
+            StoreError::internal("inputs commit exceeds SQLite's integer range")
+        })?;
         let mut chains = self
             .chain_rows(selected, through)?
             .into_iter()

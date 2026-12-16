@@ -320,7 +320,7 @@ impl Catalog {
                 Ok(())
             }
             Err(error) => {
-                let _ = self.conn.execute_batch("ROLLBACK");
+                let _cleanup = self.conn.execute_batch("ROLLBACK");
                 Err(error)
             }
         }
@@ -525,7 +525,7 @@ impl Catalog {
         match result {
             Ok(()) => Ok(self.conn.execute_batch("COMMIT")?),
             Err(error) => {
-                let _ = self.conn.execute_batch("ROLLBACK");
+                let _cleanup = self.conn.execute_batch("ROLLBACK");
                 Err(error)
             }
         }

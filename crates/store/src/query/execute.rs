@@ -1258,7 +1258,7 @@ pub fn shape_value(
     match kind {
         ColKind::Json => {
             if let Some(text) = v.as_str() {
-                *v = serde_json::from_str(text).map_err(|_| {
+                *v = serde_json::from_str(text).map_err(|_cause| {
                     StoreError::selection(polylogue_model::Code::Store, "invalid stored JSON value")
                 })?;
             }

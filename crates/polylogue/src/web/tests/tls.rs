@@ -103,7 +103,7 @@ async fn exchange(
     stream.write_all(request.as_bytes()).await?;
     let mut response = Vec::new();
     // The server may close without close_notify; what arrived is the answer.
-    let _ = stream.read_to_end(&mut response).await;
+    let _disconnected = stream.read_to_end(&mut response).await;
     Ok((presented, String::from_utf8_lossy(&response).into_owned()))
 }
 
@@ -127,7 +127,7 @@ fn the_listener_serves_tls_and_answers_plain_http_with_nothing_useful() {
         .unwrap();
     write!(plain, "{}", get_asset(port)).unwrap();
     let mut answer = Vec::new();
-    let _ = plain.read_to_end(&mut answer);
+    let _disconnected = plain.read_to_end(&mut answer);
     assert!(
         !answer.starts_with(b"HTTP/"),
         "plain HTTP got {:?}",

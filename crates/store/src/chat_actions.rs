@@ -131,7 +131,7 @@ pub(crate) fn read(conn: &Connection, id: &str) -> Result<Option<ChatAction>> {
                 id,
                 blob: BlobHash(
                     blob.try_into()
-                        .map_err(|_| StoreError::stored(1, "invalid attachment blob"))?,
+                        .map_err(|_parse_error| StoreError::stored(1, "invalid attachment blob"))?,
                 ),
                 name,
                 media_type,
@@ -164,7 +164,7 @@ pub(crate) fn read(conn: &Connection, id: &str) -> Result<Option<ChatAction>> {
         request_key,
         request_hash: BlobHash(
             hash.try_into()
-                .map_err(|_| StoreError::stored(1, "invalid request hash"))?,
+                .map_err(|_parse_error| StoreError::stored(1, "invalid request hash"))?,
         ),
         request: serde_json::from_str(&request)?,
         stage_only,

@@ -71,10 +71,10 @@ impl Reader<'_> {
         length: u64,
         mut visit: impl FnMut(RevisionPoint) -> Result<bool>,
     ) -> Result<()> {
-        let sql_length = i64::try_from(length).map_err(|_| {
+        let sql_length = i64::try_from(length).map_err(|_cause| {
             StoreError::stored_data("revision length exceeds archive address space")
         })?;
-        let _ = self.conn()?.each(
+        let _flow = self.conn()?.each(
             &ChainAtLength::LATEST,
             params![input, sql_length],
             |point| {

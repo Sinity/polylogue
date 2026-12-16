@@ -655,7 +655,7 @@ pub(super) fn runs(
         let back: usize = match rest.strip_prefix(':') {
             Some(n) => n
                 .parse()
-                .map_err(|_| Reason::CompactionCount { text: n.to_owned() })?,
+                .map_err(|_cause| Reason::CompactionCount { text: n.to_owned() })?,
             None if rest.is_empty() => 1,
             None => {
                 return Err(Reason::DiffTarget {}.into());

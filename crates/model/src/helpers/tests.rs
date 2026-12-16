@@ -4,14 +4,14 @@ use serde_json::json;
 #[test]
 fn poisoned_locks_keep_their_values() {
     let mutex = Mutex::new(0);
-    let _ = std::panic::catch_unwind(|| {
+    let _panic = std::panic::catch_unwind(|| {
         let mut value = mutex.lock().unwrap();
         *value = 7;
         panic!("poison");
     });
     assert_eq!(*mutex.locked(), 7);
     let lock = RwLock::new(0);
-    let _ = std::panic::catch_unwind(|| {
+    let _panic = std::panic::catch_unwind(|| {
         let mut value = lock.write().unwrap();
         *value = 9;
         panic!("poison");
@@ -56,7 +56,7 @@ fn large_numbers_in_opaque_json_are_lossless() {
 #[test]
 fn poisoned_condition_wait_keeps_the_stored_value() {
     let mutex = Mutex::new(0);
-    let _ = std::panic::catch_unwind(|| {
+    let _panic = std::panic::catch_unwind(|| {
         let mut value = mutex.lock().unwrap();
         *value = 7;
         panic!("poison");

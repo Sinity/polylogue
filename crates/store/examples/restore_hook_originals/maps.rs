@@ -213,7 +213,7 @@ pub fn originals(dir: &Path) -> Result<impl Iterator<Item = Result<HookOriginal>
             let hash = BlobHash(
                 hash.decode()?
                     .try_into()
-                    .map_err(|_| "invalid extent hash width")?,
+                    .map_err(|_parse_error| "invalid extent hash width")?,
             );
             if input <= last
                 || input != chain_input

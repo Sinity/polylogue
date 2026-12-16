@@ -78,7 +78,7 @@ impl Runtime {
         if let Some(worker) = self.notice_worker.take() {
             worker
                 .join()
-                .map_err(|_| std::io::Error::other("signal worker panicked"))??;
+                .map_err(|_panic| std::io::Error::other("signal worker panicked"))??;
         }
         Ok(())
     }
@@ -154,7 +154,7 @@ impl Runtime {
         }
         self.status_worker.take();
         if let Some(stop) = self.live_events_stop.take() {
-            let _ = stop.send(());
+            let _receiver_gone = stop.send(());
         }
         if let Some(worker) = self.live_events.take() {
             steps.next("live event worker");
@@ -432,7 +432,7 @@ pub(crate) fn start_owned(
         );
         let started = ready.clone();
         let result = engine.run(tx, rx, &status, lifetime, || {
-            let _ = started.send(Ok(()));
+            let _receiver_gone = started.send(Ok(()));
         });
         let result = match result {
             Ok(summary) => {
@@ -445,7 +445,7 @@ pub(crate) fn start_owned(
                 Ok(())
             }
             Err(error) => {
-                let _ = ready.try_send(Err(error.to_string()));
+                let _already_queued = ready.try_send(Err(error.to_string()));
                 Err(std::io::Error::other(error.to_string()))
             }
         };
@@ -453,7 +453,7 @@ pub(crate) fn start_owned(
         (result, engine)
     })?);
     wait.recv()
-        .map_err(|_| std::io::Error::other("loop thread exited during startup"))?
+        .map_err(|_cause| std::io::Error::other("loop thread exited during startup"))?
         .map_err(std::io::Error::other)?;
     steps.next("starting the signal and live event workers");
     runtime.start_notices()?;
@@ -500,7 +500,7 @@ fn prepare_reads(daemon: &Daemon) {
             &daemon.config.embedding_credentials,
         )
     {
-        let _ = daemon.warm.vectors(&reader, &provider);
+        let _flow = daemon.warm.vectors(&reader, &provider);
     }
     crate::daemon::resident::run(daemon);
 }

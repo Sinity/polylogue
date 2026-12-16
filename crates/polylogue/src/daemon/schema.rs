@@ -225,20 +225,20 @@ fn observe_input(
         if stored.format == polylogue_sources::browser_capture::ORIGIN {
             return Err("browser_capture_format");
         }
-        gate.idle().map_err(|_| "input_read")?;
+        gate.idle().map_err(|_elapsed| "input_read")?;
         // Check the chain's extents and take a read-only blob handle, then
         // release the SQL reader before reading any payload bytes. The chain
         // reads its extents in its own transaction, which it ends whenever
         // the read waits for foreground work.
         let bytes = {
-            let reader = pool.reader().map_err(|_| "input_read")?;
+            let reader = pool.reader().map_err(|_cause| "input_read")?;
             let chain = reader
                 .stored_chain(&stored.input, stored.chain, stored.length)
-                .map_err(|_| "stored_bytes_unavailable")?;
+                .map_err(|_disconnected| "stored_bytes_unavailable")?;
             let blobs = Arc::new(
                 reader
                     .blob_reader()
-                    .map_err(|_| "stored_bytes_unavailable")?,
+                    .map_err(|_disconnected| "stored_bytes_unavailable")?,
             );
             chain.reader(blobs)
         };
@@ -256,8 +256,8 @@ fn observe_input(
             // their observation path ends in .zst. Only an origin declared as
             // another's compressed form is decompressed; framing never
             // follows the filename alone.
-            let decoded =
-                zstd::stream::read::Decoder::new(bytes).map_err(|_| "unreadable_input")?;
+            let decoded = zstd::stream::read::Decoder::new(bytes)
+                .map_err(|_decode_error| "unreadable_input")?;
             observe_bytes(
                 &mut one,
                 BufReader::new(decoded),
@@ -296,14 +296,14 @@ fn observe_bytes(
             Parse::CaptureLog(_) => return Err("browser_capture_format"),
             Parse::Document(_) | Parse::Export(_) => {
                 loop {
-                    let buf = bytes.fill_buf().map_err(|_| "input_read")?;
+                    let buf = bytes.fill_buf().map_err(|_cause| "input_read")?;
                     let spaces = buf.iter().take_while(|b| b.is_ascii_whitespace()).count();
                     if spaces == 0 {
                         break;
                     }
                     bytes.consume(spaces);
                 }
-                if bytes.fill_buf().map_err(|_| "input_read")?.first() == Some(&b'[') {
+                if bytes.fill_buf().map_err(|_cause| "input_read")?.first() == Some(&b'[') {
                     Framing::Array
                 } else {
                     Framing::Json
@@ -313,7 +313,7 @@ fn observe_bytes(
     };
     observer
         .read(bytes, framing)
-        .map_err(|_| "unreadable_input")
+        .map_err(|_cause| "unreadable_input")
 }
 
 pub(super) fn unread(

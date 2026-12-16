@@ -82,9 +82,9 @@ impl Fixture {
         let task = tokio::spawn(async move {
             release.acquire().await.unwrap().forget();
             emit(&events, json!({"completed":kind,"name":name}));
-            let _ = send.send(());
+            let _receiver_gone = send.send(());
         });
-        let _ = receive.await;
+        let _thread_exit = receive.await;
         task.abort();
     }
 }
@@ -311,7 +311,7 @@ impl Terminal {
             std::thread::spawn(move || {
                 let mut bytes = vec![];
                 reader.read_to_end(&mut bytes).unwrap();
-                let _ = send_output.send(bytes);
+                let _receiver_gone = send_output.send(bytes);
             });
         }
         let (socket, _) = listener.accept().unwrap();
@@ -395,8 +395,8 @@ impl Terminal {
 }
 impl Drop for Terminal {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _reap = self.child.kill();
+        let _reap = self.child.wait();
     }
 }
 

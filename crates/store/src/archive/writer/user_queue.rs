@@ -36,7 +36,10 @@ impl UserQueue {
                 queue.available.notify_all();
             })
         });
-        let mut state = self.state.lock().map_err(|_| StoreError::WriterGone)?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_poisoned| StoreError::WriterGone)?;
         loop {
             if let Some(limit) = limit {
                 limit.check()?;
@@ -59,13 +62,13 @@ impl UserQueue {
                 Some(left) => {
                     self.available
                         .wait_timeout(state, left)
-                        .map_err(|_| StoreError::WriterGone)?
+                        .map_err(|_cause| StoreError::WriterGone)?
                         .0
                 }
                 None => self
                     .available
                     .wait(state)
-                    .map_err(|_| StoreError::WriterGone)?,
+                    .map_err(|_cause| StoreError::WriterGone)?,
             };
             #[cfg(test)]
             {
@@ -75,7 +78,7 @@ impl UserQueue {
     }
 
     pub(super) fn try_push(&self, message: UserMsg) -> std::result::Result<(), Option<UserMsg>> {
-        let mut state = self.state.lock().map_err(|_| None)?;
+        let mut state = self.state.lock().map_err(|_poisoned| None)?;
         if state.closed {
             return Err(None);
         }
@@ -89,7 +92,10 @@ impl UserQueue {
     }
 
     pub(super) fn push_wait(&self, message: UserMsg) -> Result<()> {
-        let mut state = self.state.lock().map_err(|_| StoreError::WriterGone)?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_poisoned| StoreError::WriterGone)?;
         loop {
             if state.closed {
                 return Err(StoreError::WriterGone);
@@ -101,14 +107,17 @@ impl UserQueue {
             state = self
                 .available
                 .wait(state)
-                .map_err(|_| StoreError::WriterGone)?;
+                .map_err(|_cause| StoreError::WriterGone)?;
         }
     }
 
     /// Queues `message` whatever the queue holds: a delivery record is
     /// accepted without waiting for room.
     pub(super) fn push_unbounded(&self, message: UserMsg) -> Result<()> {
-        let mut state = self.state.lock().map_err(|_| StoreError::WriterGone)?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_poisoned| StoreError::WriterGone)?;
         if state.closed {
             return Err(StoreError::WriterGone);
         }
@@ -154,7 +163,10 @@ mod tests;
 impl QueueSlot {
     pub(super) fn push(mut self, message: UserMsg) -> Result<()> {
         let queue = self.queue.take().expect("an unconsumed reservation");
-        let mut state = queue.state.lock().map_err(|_| StoreError::WriterGone)?;
+        let mut state = queue
+            .state
+            .lock()
+            .map_err(|_poisoned| StoreError::WriterGone)?;
         state.reserved -= 1;
         queue.available.notify_all();
         if state.closed {

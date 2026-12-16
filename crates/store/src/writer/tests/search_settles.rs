@@ -134,7 +134,7 @@ impl Settles {
         let event = self.event.clone();
         std::thread::spawn(move || {
             let held = fault::wait_held_within(Duration::from_secs(60));
-            let _ = event.send(held.then_some(Event::Waiting));
+            let _receiver_gone = event.send(held.then_some(Event::Waiting));
         });
         fault::ReleaseOnDrop
     }
@@ -553,7 +553,7 @@ impl GatedParse {
         let submitter = std::thread::current().id();
         parse.release = InFlight::new(move || {
             if std::thread::current().id() != submitter && enter.send(()).is_ok() {
-                let _ = resume.recv();
+                let _disconnected = resume.recv();
             }
         });
         let accepted = w

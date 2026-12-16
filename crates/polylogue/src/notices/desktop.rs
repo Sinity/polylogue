@@ -59,7 +59,7 @@ fn recover(
         {
             requests
                 .send(NotificationRequest::Deliver(Box::new(metadata.notice)))
-                .map_err(|_| polylogue_store::StoreError::WriterGone)?;
+                .map_err(|_cause| polylogue_store::StoreError::WriterGone)?;
         }
         Ok(())
     })
@@ -98,7 +98,7 @@ pub(super) async fn run(d: Arc<Daemon>, stop: CancellationToken) -> Result<(), H
     });
     let result = drive(&d, &stop, &mut changes).await;
     done.store(true, std::sync::atomic::Ordering::Release);
-    let _ = wake.try_send(());
+    let _already_queued = wake.try_send(());
     let joined = bridge
         .await
         .map_err(|error| HeldNoticeBody::from(format!("signal commit bridge: {error}")));
@@ -188,7 +188,7 @@ async fn drive(
                     break;
                 };
                 match persist_update(d,&update) {
-                    Ok(())=>{let _=update.persisted.send(());}
+                    Ok(())=>{let _cleanup =update.persisted.send(());}
                     Err(error) if error.during_stop(d)=>break,
                     Err(error)=>{failure=Some(error);break;}
                 }
@@ -234,7 +234,7 @@ async fn drain_worker(
     while let Some(update) = returned.recv().await {
         match persist_update(d, &update) {
             Ok(()) => {
-                let _ = update.persisted.send(());
+                let _receiver_gone = update.persisted.send(());
             }
             Err(error) if error.during_stop(d) => {}
             Err(error) => {

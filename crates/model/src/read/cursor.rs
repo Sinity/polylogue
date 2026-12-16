@@ -381,11 +381,11 @@ impl CursorSeal {
         let sealed: SealedCursorBody<serde_json::Value> =
             query_language::cursor::CursorSeal::new(self.key)
                 .open_in(domain, &SealedCursor::from_wire(text))
-                .map_err(|_| CursorError::Invalid)?;
+                .map_err(|_parse_error| CursorError::Invalid)?;
         if sealed.index_instance != self.index_instance {
             return Err(CursorError::Stale);
         }
-        serde_json::from_value(sealed.cursor).map_err(|_| CursorError::EarlierBuild)
+        serde_json::from_value(sealed.cursor).map_err(|_cause| CursorError::EarlierBuild)
     }
 }
 

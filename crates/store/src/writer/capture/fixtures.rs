@@ -63,7 +63,7 @@ impl WriterSender {
                     waits: Waits::Nobody,
                     reply: Reply::Nobody,
                 }))
-                .map_err(|_| StoreError::WriterGone);
+                .map_err(|_cause| StoreError::WriterGone);
         }
         self.stage_readings(
             vec![PreparedBatch::new(batch, Vec::new())],
@@ -78,7 +78,7 @@ impl WriterSender {
     pub fn store_group(&self, group: Vec<PreparedBatch>) -> Result<Vec<Result<Committed>>> {
         self.enqueue_group(group, Waits::Reader)?
             .recv()
-            .map_err(|_| StoreError::WriterGone)
+            .map_err(|_cause| StoreError::WriterGone)
     }
 
     /// Return a receiver for the index outcome once the originals are synced.
@@ -151,7 +151,7 @@ impl WriterSender {
                 if stored.iter().any(Result::is_ok) {
                     self.followed(position, None)?;
                 }
-                let _ = reply.send(stored_answer(stored, &[], Vec::new(), atomic));
+                let _receiver_gone = reply.send(stored_answer(stored, &[], Vec::new(), atomic));
                 return Ok(());
             }
             Reply::Stored {
@@ -180,7 +180,7 @@ impl WriterSender {
                 waits,
                 reply,
             }))
-            .map_err(|_| StoreError::WriterGone)
+            .map_err(|_cause| StoreError::WriterGone)
     }
 
     /// Stores one import's bytes: a batch with an observation and no parsed

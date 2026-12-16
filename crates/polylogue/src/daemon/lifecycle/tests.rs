@@ -99,8 +99,8 @@ fn notifications_go_to_the_captured_socket() {
 struct Process(Child);
 impl Drop for Process {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _reap = self.0.kill();
+        let _reap = self.0.wait();
     }
 }
 /// Where the daemon `spawn` starts for `root` answers: the runtime

@@ -325,7 +325,7 @@ impl Engine {
     fn end_tasks(&mut self, report: &mut Report) {
         self.pool.end_tasks();
         // Their results are taken so that what they stored is counted.
-        let _ = self.step_as(report, false, true);
+        let _progress = self.step_as(report, false, true);
         self.commit(report);
     }
 
@@ -451,7 +451,7 @@ impl Engine {
         let stop = self.archive.stop().clone();
         let wake = tx.clone();
         let _stop_wake = stop.on_cancel(move || {
-            let _ = wake.send(LoopMsg::Stop);
+            let _receiver_gone = wake.send(LoopMsg::Stop);
         });
         // Watching a large tree of sources takes seconds, and requests need
         // none of it: the daemon serves first. The first walk runs after the
@@ -585,7 +585,7 @@ impl Engine {
                     summaries = Some(self.writer.completion_commits_with_wake(
                         polylogue_store::completion::CommittedParts::CONTENT,
                         move || {
-                            let _ = wake.try_send(LoopMsg::Changed);
+                            let _already_queued = wake.try_send(LoopMsg::Changed);
                         },
                     ));
                     // The last summary may have committed before the
@@ -644,7 +644,7 @@ impl Engine {
                 Woke::Message(message) => {
                     if let Some(subscription) = &summaries {
                         // Taking the subscription's cue arms it again.
-                        let _ = subscription.try_recv();
+                        let _disconnected = subscription.try_recv();
                     }
                     working |= self.answer(message, status, &mut summary, &mut report);
                 }
@@ -747,7 +747,7 @@ impl Engine {
                     .as_ref()
                     .map_or(Ok(()), |parent| parent.check())
                     .and_then(|()| self.store_assistant(*frame, author));
-                let _ = reply.send(outcome);
+                let _receiver_gone = reply.send(outcome);
                 true
             }
             LoopMsg::Received(group) => {

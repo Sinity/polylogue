@@ -434,7 +434,7 @@ pub fn run(
     written_back();
     let during = unit.accounting().since(before);
     stop.store(true, Ordering::Relaxed);
-    let _ = poller.join();
+    let _thread_exit = poller.join();
     let after_append = run.client.status().unwrap_or_default();
     unit.finish(pid, Duration::from_secs(600));
     let delays = readable_after(&writes, &polls.lock().expect("polls"));

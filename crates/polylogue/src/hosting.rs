@@ -192,8 +192,8 @@ impl CreatedStdio {
 
 /// Removes a host's record and socket.
 pub(crate) fn remove(dir: &Path, key: &str) {
-    let _ = std::fs::remove_file(record_path(dir, key));
-    let _ = std::fs::remove_file(socket_path(dir, key));
+    let _cleanup = std::fs::remove_file(record_path(dir, key));
+    let _cleanup = std::fs::remove_file(socket_path(dir, key));
 }
 
 /// The command line `polylogue internal host` runs for a harness, from its
@@ -267,7 +267,7 @@ fn status_line(
     }
     let line =
         crate::live_events::line("registry", event, session, jiff::Timestamp::now(), payload);
-    let _ = relay.spool.append(spool, &relay.boot, &[line]);
+    let _retry_pending = relay.spool.append(spool, &relay.boot, &[line]);
 }
 
 /// Writes out the spool's pending lines, adding none.
@@ -283,7 +283,7 @@ fn retry_status(relay: &mut Status, config: &HostConfig) {
     if relay.stopping.load(Ordering::Acquire) {
         return;
     }
-    let _ = flush_spool(relay, config);
+    let _retry_pending = flush_spool(relay, config);
 }
 
 /// Reads the end of standard error without storing an unbounded line or stream.
@@ -407,7 +407,7 @@ pub fn serve(config: &HostConfig) -> std::io::Result<()> {
         Err(error) => format!("waiting for the harness failed: {error}"),
     };
     // A harness can exit before the starter connects to the published socket.
-    let _ = first_connection.recv_timeout(HOST_WAIT);
+    let _timed_out = first_connection.recv_timeout(HOST_WAIT);
     {
         // Status production and this stop decision share the append owner's lock.
         // A client may still be writing a pipe held open by an agent descendant.
@@ -415,7 +415,7 @@ pub fn serve(config: &HostConfig) -> std::io::Result<()> {
         stopping.store(true, Ordering::Release);
     }
     // Wakes the accept loop so it sees it should stop.
-    let _ = crate::socket::connect_within(&config.socket, HOST_WAIT);
+    let _disconnected = crate::socket::connect_within(&config.socket, HOST_WAIT);
     let mut failure = accept
         .join()
         .err()

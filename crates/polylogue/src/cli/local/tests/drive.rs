@@ -175,7 +175,7 @@ impl Provider {
         }
     }
     fn stop(&mut self) {
-        let _ = ureq::get(&format!("{}/stop", self.base)).call();
+        let _cleanup = ureq::get(&format!("{}/stop", self.base)).call();
     }
     fn finish(mut self) -> Vec<Request> {
         self.stop();
@@ -187,7 +187,7 @@ impl Drop for Provider {
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
             self.stop();
-            let _ = worker.join();
+            let _thread_exit = worker.join();
         }
     }
 }

@@ -40,7 +40,7 @@ impl Commits {
         let _wake = limit.as_ref().map(|limit| {
             let wake = subscription.wake_handle();
             limit.cancellation.on_cancel(move || {
-                let _ = wake.try_send(());
+                let _already_queued = wake.try_send(());
             })
         });
         Self {
@@ -82,10 +82,10 @@ impl Commits {
         ReadLimit::set_stage(stage);
         match left {
             Some(left) => {
-                let _ = self.subscription.recv_timeout(left);
+                let _timed_out = self.subscription.recv_timeout(left);
             }
             None => {
-                let _ = self.subscription.recv();
+                let _disconnected = self.subscription.recv();
             }
         }
     }

@@ -18,10 +18,10 @@ thread_local! {
 }
 
 fn add(bytes: isize) {
-    let _ = LIVE.try_with(|live| {
+    let _thread_teardown = LIVE.try_with(|live| {
         let now = live.get() + bytes;
         live.set(now);
-        let _ = PEAK.try_with(|peak| peak.set(peak.get().max(now)));
+        let _thread_teardown = PEAK.try_with(|peak| peak.set(peak.get().max(now)));
     });
 }
 

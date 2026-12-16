@@ -17,8 +17,8 @@ fn recorder(wait: Duration) -> (String, std::thread::JoinHandle<bool>) {
                     peer.set_nonblocking(false).unwrap();
                     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                     let mut head = [0u8; 4096];
-                    let _ = peer.read(&mut head);
-                    let _ = peer.write_all(
+                    let _disconnected = peer.read(&mut head);
+                    let _disconnected = peer.write_all(
                         b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
                     );
                     return true;
@@ -49,7 +49,7 @@ fn send_through(kind: &ProviderKind, proxy: &str, target: &str) {
             .proxy(reqwest::Proxy::all(proxy).unwrap())
             .timeout(Duration::from_secs(5));
         let client = client_for(kind, builder).build().unwrap();
-        let _ = client.post(format!("{target}/embeddings")).send().await;
+        let _receiver_gone = client.post(format!("{target}/embeddings")).send().await;
     });
 }
 

@@ -251,7 +251,7 @@ fn run(selection: input::Selection) -> (serde_json::Value, bool) {
             }
         }
         for worker in workers {
-            let _ = worker.join(); // Missing outcomes below make the run incomplete.
+            let _thread_exit = worker.join(); // Missing outcomes below make the run incomplete.
         }
         error
     });
@@ -328,7 +328,7 @@ fn command(
     let selection = match input::selection(args) {
         Ok(selection) => selection,
         Err(error) => {
-            let _ = writeln!(errors, "scan: {error}");
+            let _diagnostic = writeln!(errors, "scan: {error}");
             return ExitCode::from(2);
         }
     };

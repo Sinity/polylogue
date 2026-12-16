@@ -127,7 +127,7 @@ pub fn recognize(_: &Path, head: &crate::document::Head<'_>) -> bool {
         }
     }
     let (mut tag, mut format) = (false, false);
-    let _ = serde::Deserializer::deserialize_map(
+    let _partial_header = serde::Deserializer::deserialize_map(
         &mut serde_json::Deserializer::from_slice(head),
         Header(&mut tag, &mut format),
     );

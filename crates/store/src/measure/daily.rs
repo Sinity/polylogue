@@ -234,7 +234,7 @@ pub fn daily(
                     })?);
                 }
                 sum.map(|n| {
-                    i64::try_from(n).map_err(|_| {
+                    i64::try_from(n).map_err(|_cause| {
                         crate::StoreError::stored_data("daily recorded token sum exceeds i64")
                     })
                 })

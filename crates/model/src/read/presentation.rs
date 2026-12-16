@@ -175,13 +175,16 @@ impl PresentationMap {
             } else {
                 &alternate.text
             };
-            let start = usize::try_from(patch.start)
-                .map_err(|_| ReadError::invalid("alternate range exceeds address space"))?;
+            let start = usize::try_from(patch.start).map_err(|_parse_error| {
+                ReadError::invalid("alternate range exceeds address space")
+            })?;
             let end = patch
                 .end
                 .map(usize::try_from)
                 .transpose()
-                .map_err(|_| ReadError::invalid("alternate range exceeds address space"))?
+                .map_err(|_parse_error| {
+                    ReadError::invalid("alternate range exceeds address space")
+                })?
                 .unwrap_or(original.len());
             if original.get(start..end).is_none() {
                 return Err(ReadError::invalid(

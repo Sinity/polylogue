@@ -78,17 +78,17 @@ impl Inputs {
         let watchdog = env
             .text("WATCHDOG_USEC")?
             .map(|value| {
-                value
-                    .parse::<u64>()
-                    .map_err(|_| Error::Invalid("WATCHDOG_USEC must be an unsigned integer".into()))
+                value.parse::<u64>().map_err(|_parse_error| {
+                    Error::Invalid("WATCHDOG_USEC must be an unsigned integer".into())
+                })
             })
             .transpose()?;
         let watchdog_owner = env
             .text("WATCHDOG_PID")?
             .map(|value| {
-                value
-                    .parse::<u32>()
-                    .map_err(|_| Error::Invalid("WATCHDOG_PID must be a process ID".into()))
+                value.parse::<u32>().map_err(|_parse_error| {
+                    Error::Invalid("WATCHDOG_PID must be a process ID".into())
+                })
             })
             .transpose()?;
         let watchdog = watchdog
@@ -159,7 +159,7 @@ impl Notifications {
     /// Sends a status report. Readiness and the watchdog are the sends whose
     /// failure stops the daemon; a lost report is replaced by the next.
     fn report(&self, message: &str) {
-        let _ = self.send(message.as_bytes());
+        let _receiver_gone = self.send(message.as_bytes());
     }
 }
 
@@ -500,7 +500,7 @@ impl Supervisor {
                     result
                 }
                 Err(error) => {
-                    let _ = ready.send(Err(error));
+                    let _receiver_gone = ready.send(Err(error));
                     Ok(())
                 }
             }
@@ -514,7 +514,7 @@ impl Supervisor {
             }),
             result => {
                 drop(started);
-                let _ = thread.join();
+                let _thread_exit = thread.join();
                 match result {
                     Ok(Err(error)) => Err(error),
                     _ => Err(io::Error::other("signal supervisor did not start")),
@@ -553,7 +553,7 @@ impl Supervisor {
         self.thread.take().map_or(Ok(()), |thread| {
             thread
                 .join()
-                .map_err(|_| io::Error::other("signal supervisor panicked"))?
+                .map_err(|_panic| io::Error::other("signal supervisor panicked"))?
         })
     }
 }
@@ -666,7 +666,7 @@ async fn supervise(
             _ = reports.tick() => log_slow_stage(LifecycleStage::Stopping, &steps),
         }
     };
-    result.map_err(|_| io::Error::other("daemon shutdown panicked"))??;
+    result.map_err(|_panic| io::Error::other("daemon shutdown panicked"))??;
     match stop {
         Stop::Failed(error) => Err(error),
         Stop::Signal(_) | Stop::Listener | Stop::Idle => Ok(()),

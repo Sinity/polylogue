@@ -36,7 +36,7 @@ impl Reader<'_> {
                 revision,
                 chain,
                 length: u64::try_from(length)
-                    .map_err(|_| crate::StoreError::stored(0, "negative input length"))?,
+                    .map_err(|_overflow| crate::StoreError::stored(0, "negative input length"))?,
                 path: String::from_utf8_lossy(&path).into_owned(),
             })
         })
@@ -84,11 +84,9 @@ impl Reader<'_> {
           WHERE (?1 IS NULL OR i.origin=?1))";
         let unknown_time_inputs = if after.is_none() {
             let count: i64 = conn.scalar(&format!("{base} SELECT count(*) FROM selected WHERE number IS NOT NULL AND observed_at IS NULL"), params![origin, revision])?;
-            Some(
-                u64::try_from(count).map_err(|_| {
-                    crate::StoreError::stored(0, "negative unknown-time input count")
-                })?,
-            )
+            Some(u64::try_from(count).map_err(|_cause| {
+                crate::StoreError::stored(0, "negative unknown-time input count")
+            })?)
         } else {
             None
         };
@@ -120,8 +118,9 @@ impl Reader<'_> {
                     format: row.get(1)?,
                     revision: number,
                     chain: row.get(3)?,
-                    length: u64::try_from(length)
-                        .map_err(|_| crate::StoreError::stored(0, "negative input length"))?,
+                    length: u64::try_from(length).map_err(|_overflow| {
+                        crate::StoreError::stored(0, "negative input length")
+                    })?,
                     path: String::from_utf8_lossy(&row.get::<_, Vec<u8>>(5)?).into_owned(),
                 });
             } else {

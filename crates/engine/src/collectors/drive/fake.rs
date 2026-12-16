@@ -208,12 +208,12 @@ fn serve(mut stream: std::net::TcpStream, state: &Mutex<State>) {
             None => answer(&state, &target),
         }
     };
-    let _ = write!(
+    let _disconnected = write!(
         stream,
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         reply.len()
     );
-    let _ = stream.write_all(&reply);
+    let _disconnected = stream.write_all(&reply);
 }
 
 fn answer(state: &State, target: &str) -> (&'static str, Vec<u8>) {

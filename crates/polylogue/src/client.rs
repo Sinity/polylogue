@@ -124,7 +124,7 @@ pub fn remember_this_process(environment: &crate::config::EnvSnapshot) {
     let variable = |name: &str| environment.get_os(name).map(Into::into);
     let mut caller = command_surface::gather_current(variable);
     crate::hook::hermes_session(&mut caller, variable);
-    let _ = THIS_PROCESS.set(caller);
+    let _already_set = THIS_PROCESS.set(caller);
 }
 
 /// The facts about this process every request it sends carries.
@@ -250,10 +250,10 @@ impl Connection {
     pub(crate) fn hang_up(&self) {
         self.done.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some((_, signal)) = self.woken.get() {
-            let _ = signal.shutdown(std::net::Shutdown::Write);
+            let _disconnected = signal.shutdown(std::net::Shutdown::Write);
         }
         if let Some((connection, _)) = self.socket.get() {
-            let _ = connection.shutdown(std::net::Shutdown::Both);
+            let _disconnected = connection.shutdown(std::net::Shutdown::Both);
         }
     }
 
@@ -265,7 +265,7 @@ impl Connection {
     fn wake(&self) -> io::Result<std::os::fd::BorrowedFd<'_>> {
         use std::os::fd::AsFd as _;
         if self.woken.get().is_none() {
-            let _ = self.woken.set(UnixStream::pair()?);
+            let _already_set = self.woken.set(UnixStream::pair()?);
         }
         Ok(self.woken.get().expect("set above").0.as_fd())
     }
@@ -273,9 +273,9 @@ impl Connection {
     fn watch(&self, connection: &UnixStream, until: Option<Instant>) -> io::Result<()> {
         self.socket
             .set((connection.try_clone()?, until))
-            .map_err(|_| io::Error::other("the exchange already has a socket"))?;
+            .map_err(|_cause| io::Error::other("the exchange already has a socket"))?;
         if self.hung_up() {
-            let _ = connection.shutdown(std::net::Shutdown::Both);
+            let _disconnected = connection.shutdown(std::net::Shutdown::Both);
         }
         Ok(())
     }

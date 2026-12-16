@@ -403,7 +403,7 @@ fn model_span(
                     let next = u64::from_le_bytes(
                         next.as_slice()
                             .try_into()
-                            .map_err(|_| "invalid OpenTelemetry message occurrence")?,
+                            .map_err(|_parse_error| "invalid OpenTelemetry message occurrence")?,
                     );
                     number = number.max(next);
                 }
