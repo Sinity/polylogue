@@ -202,6 +202,10 @@ fn edit(
     } else {
         print_notes(&notes)
     };
+    let original = is_page
+        .then(|| polylogue_model::markdown::parse_working_copy(&before))
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let path = dir.path().join("edit.md");
     let result = (|| {
@@ -220,12 +224,18 @@ fn edit(
                         continue;
                     }
                 };
-                changed.extend(copy.blocks.into_iter().filter_map(|b| match b.body {
-                    BlockBody::Text {
-                        annotation, text, ..
-                    } => Some((annotation, text)),
-                    _ => None,
-                }));
+                let original = original.as_ref().expect("page was checked out");
+                changed.extend(
+                    copy.blocks
+                        .into_iter()
+                        .filter(|block| !original.blocks.contains(block))
+                        .filter_map(|b| match b.body {
+                            BlockBody::Text {
+                                annotation, text, ..
+                            } => Some((annotation, text)),
+                            _ => None,
+                        }),
+                );
                 req.arguments["steps"][0]["text"] = json!(edited);
             } else {
                 changed = match changes(&notes, &edited) {
@@ -272,7 +282,7 @@ fn edit(
                     ) =>
                 {
                     eprintln!("{}", polylogue_render::terminal::escape(&error.message));
-                    if !is_page && error.code.as_deref() == Some("conflict") {
+                    if !changed.is_empty() && error.code.as_deref() == Some("conflict") {
                         // A wholly stale write commits no receipt. Read the roots
                         // again, preserving each proposed body until the editor
                         // explicitly changes it against the new revision.
@@ -300,6 +310,8 @@ fn edit(
                             });
                         }
                         notes = retry(changed, &refused)?;
+                        is_page = false;
+                        req.arguments["steps"][0] = json!({"verb":"edit"});
                         before = print_notes(&notes);
                     } else {
                         before = edited;

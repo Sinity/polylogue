@@ -135,3 +135,62 @@ fn editor_reopens_with_refusals_and_writes_nothing_unchanged() {
         );
     }
 }
+
+#[test]
+fn edit_opens_editor_and_reopens_only_the_refused_page_note() {
+    use crate::test_daemon::Call;
+    for insert in [false, true] {
+        let test = crate::test_daemon::start("review");
+        let client =
+            crate::config::Startup::for_test(test.config.clone(), &test.dir.path().join("archive"))
+                .client;
+        let apply = |step: serde_json::Value| {
+            crate::test_answers::step(
+                Call::new("rows", json!({"selection":"page:plan","steps":[step]}))
+                    .answer(&test.daemon),
+            )
+        };
+        apply(json!({"verb":"note","text":"Plan","as":"page"}));
+        apply(json!({"verb":"note","text":"draft","section":"Steps"}));
+        let req = RunnableRequest::new(
+            "rows",
+            json!({"selection":"page:plan","steps":[{"verb":"edit"}]}),
+            "edit-plan",
+        );
+        let mut opens = 0;
+        edit(req, &client, |_, before| {
+            opens += 1;
+            match opens {
+                1 => {
+                    apply(json!({"verb":"edit","text":before.replace("draft","concurrent")}));
+                    let mut proposal = before.replace("draft", "proposal");
+                    if insert {
+                        proposal = proposal.replace("## Steps\n", "## Steps\n\nInserted once\n");
+                    }
+                    Ok(proposal)
+                }
+                2 => {
+                    assert!(
+                        before.contains("refused") && before.contains("proposal"),
+                        "{before}"
+                    );
+                    assert!(!before.contains("Inserted once"));
+                    Ok(before.replace("proposal", "resolved"))
+                }
+                _ => panic!("unexpected retry {before}"),
+            }
+        })
+        .unwrap();
+        assert_eq!(opens, 2);
+        let StepAnswer::Read(result) = apply(json!({"verb":"read"})) else {
+            panic!("expected a page")
+        };
+        let current = crate::cli::print::read(&result, command_surface::Via::Cli);
+        assert!(current.contains("resolved"), "{current}");
+        assert_eq!(
+            current.matches("Inserted once").count(),
+            usize::from(insert),
+            "{current}"
+        );
+    }
+}
