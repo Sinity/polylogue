@@ -15,6 +15,10 @@ fn every_field_runs_as_a_column_on_an_empty_index() {
     let fixture = WriterArchive::new();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
+    let prices = polylogue_model::Catalog::builtin_shared()
+        .price_rows()
+        .count();
+    assert!(prices > 0);
     let mut failed = Vec::new();
     let mut ran = 0;
     for field in FIELDS.iter() {
@@ -34,10 +38,15 @@ fn every_field_runs_as_a_column_on_an_empty_index() {
                 continue;
             }
         };
+        // The price catalog exists independently of captured sessions.
+        let expected = match field.unit {
+            polylogue_query::units::Unit::Prices => prices,
+            _ => 0,
+        };
         match reader.query_rows(&program) {
-            Ok(rows) if rows.is_empty() => ran += 1,
+            Ok(rows) if rows.len() == expected => ran += 1,
             Ok(rows) => failed.push(format!(
-                "{unit}.{}: {} rows on an empty index",
+                "{unit}.{}: {} rows on an empty index, expected {expected}",
                 field.name,
                 rows.len()
             )),

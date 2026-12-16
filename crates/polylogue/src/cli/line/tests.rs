@@ -517,7 +517,7 @@ fn a_write_without_rows_suggests_no_line() {
 
 #[test]
 fn an_unbuilt_unit_name_is_refused_instead_of_searched() {
-    assert_eq!(parsed(&["prices"]).first, FirstWord::QueryText);
+    assert_eq!(parsed(&["prices"]).first, FirstWord::Unit);
     for unit in ["pastes", "attachments", "commits"] {
         let error = refused(&[unit]);
         assert_eq!(error.code, Code::NotBuilt, "{unit}");
