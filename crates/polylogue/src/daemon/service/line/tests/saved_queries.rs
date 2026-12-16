@@ -30,6 +30,7 @@ fn save(d: &TestDaemon, id: &str, selection: &str, name: Option<&str>, watch: bo
         d,
         id,
         json!({
+            "all":true,
             "selection":selection,
             "steps":[{"verb":"save","name":name,"watch":watch}]
         }),

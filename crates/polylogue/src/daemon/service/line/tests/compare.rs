@@ -11,7 +11,7 @@ fn blind_compare_shows_labels_and_maps_a_judgment_to_the_kept_rows() {
     let StepAnswer::Saved(kept) = step(line(
         &d,
         "population",
-        json!({"selection":"sessions","steps":[{"verb":"save"}]}),
+        json!({"selection":"sessions","all":true,"steps":[{"verb":"save"}]}),
     )) else {
         panic!("expected saved sessions")
     };

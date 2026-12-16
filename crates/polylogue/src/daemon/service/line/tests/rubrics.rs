@@ -6,7 +6,7 @@ fn population(d: &TestDaemon) -> String {
     let StepAnswer::Saved(kept) = step(line(
         d,
         "keep",
-        json!({"selection":"sessions","steps":[{"verb":"save"}]}),
+        json!({"selection":"sessions","all":true,"steps":[{"verb":"save"}]}),
     )) else {
         panic!("expected saved population")
     };
