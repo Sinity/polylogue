@@ -66,22 +66,29 @@ impl Reader<'_> {
                 }
                 *counts.entry(value).or_default() += n;
             }
-        } else if field == "project" {
-            // A single tag can cover several sessions, and a session can
-            // receive the same project through independent annotations.
+        } else if matches!(field, "project" | "tag") {
             let current = crate::annotations::sql::current_annotation("n");
+            // Tags count annotations. Projects count distinct sessions linked
+            // to a tag, including continuations folded in a default listing.
+            let population = if field == "project" {
+                "SELECT substr(tag,9) AS value, count(DISTINCT l.ref) FROM tags
+                 JOIN authored.annotation_link l ON l.annotation=tags.id
+                 WHERE l.role='about' AND l.ref LIKE 'session:%' AND tag LIKE 'project:_%'
+                   AND substr(tag,9)>=?1 AND substr(tag,9)<coalesce(?2,X'') GROUP BY value"
+            } else {
+                "SELECT value, count(*) FROM (
+                     SELECT tag AS value FROM tags
+                     UNION ALL SELECT key FROM tags WHERE key IS NOT NULL AND key<>tag)
+                 WHERE value>=?1 AND value<coalesce(?2,X'') GROUP BY value"
+            };
             let mut statement = conn.prepare(&format!(
                 "WITH tags AS (
-                    SELECT l.ref, CASE
+                    SELECT n.id, n.key, CASE
                         WHEN n.key IS NULL THEN json_extract(n.value,'$.value')
                         WHEN json_extract(n.value,'$.value') IS NULL THEN n.key
                         ELSE n.key || ':' || json_extract(n.value,'$.value') END AS tag
-                    FROM authored.annotation n JOIN authored.annotation_link l ON l.annotation=n.id
-                    WHERE n.kind='tag' AND {current} AND l.role='about' AND l.ref LIKE 'session:%'
-                )
-                SELECT substr(tag,9) AS project, count(DISTINCT ref) FROM tags
-                WHERE tag LIKE 'project:_%' AND substr(tag,9)>=?1 AND substr(tag,9)<coalesce(?2,X'')
-                GROUP BY project"
+                    FROM authored.annotation n WHERE n.kind='tag' AND {current}
+                ) {population}"
             ))?;
             let mut rows = statement.query(params![prefix, upper])?;
             while let Some(row) = rows.next()? {
@@ -94,21 +101,6 @@ impl Reader<'_> {
                 "SELECT server, sum(count) FROM (
                     SELECT {server} AS server, count FROM session_field_count WHERE field='tool'
                  ) WHERE server <> '' AND server >= ?1 AND server < coalesce(?2, X'') GROUP BY server"
-            ))?;
-            let mut rows = statement.query(params![prefix, upper])?;
-            while let Some(row) = rows.next()? {
-                self.check()?;
-                counts.insert(row.get(0)?, row.get::<_, i64>(1)? as u64);
-            }
-        } else if field == "tag" {
-            let current = crate::annotations::sql::current_annotation("n");
-            let mut statement = conn.prepare(&format!(
-                "SELECT value, count(*) FROM (
-                   SELECT n.key AS value FROM authored.annotation n WHERE n.kind='tag' AND {current}
-                   UNION ALL
-                   SELECT n.key || ':' || json_extract(n.value, '$.value') FROM authored.annotation n
-                   WHERE n.kind='tag' AND json_extract(n.value, '$.value') IS NOT NULL AND {current})
-                 WHERE value >= ?1 AND value < coalesce(?2, X'') GROUP BY value"
             ))?;
             let mut rows = statement.query(params![prefix, upper])?;
             while let Some(row) = rows.next()? {

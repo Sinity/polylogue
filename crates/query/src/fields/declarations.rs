@@ -683,7 +683,7 @@ macro_rules! polylogue_field_declarations {
                         "(SELECT x.model FROM message x WHERE x.session_pk = {s}.pk AND x.model IS NOT NULL GROUP BY x.model ORDER BY count(*) DESC LIMIT 1)",
                     ),
             SessionsProject = sp(Sessions, "project", "the name in a project:NAME session tag")
-                => Rule::NONE.custom(custom::tag),
+                => Rule::NONE.custom(custom::project),
             SessionsTag = sp(
                     Sessions,
                     "tag",

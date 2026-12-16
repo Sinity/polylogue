@@ -730,16 +730,23 @@ pub(crate) fn tool_call_outcome(
     }
 }
 
+pub(crate) fn project(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    tag_with_prefix(c, x, "project:")
+}
+
 pub(crate) fn tag(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    tag_with_prefix(c, x, "")
+}
+
+fn tag_with_prefix(
+    c: &mut Compiler<'_>,
+    x: &Call<'_, '_, '_>,
+    prefix: &str,
+) -> Result<String, QueryError> {
     let s = x.s();
     let mut parts = vec![];
     for v in x.values() {
-        let value = if x.name == "project" {
-            format!("project:{v}")
-        } else {
-            v.to_string()
-        };
-        let p = c.text_param(&value.to_lowercase());
+        let p = c.text_param(&format!("{prefix}{v}").to_lowercase());
         parts.push(format!(
             "EXISTS (SELECT 1 FROM authored.annotation tn JOIN authored.annotation_link tt ON tt.annotation = tn.id AND tt.role = 'about' \
              WHERE tn.kind = 'tag' AND tt.ref = 'session:' || {s}.id AND {} \

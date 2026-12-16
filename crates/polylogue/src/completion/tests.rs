@@ -445,7 +445,7 @@ fn projects_count_current_tags_and_servers_count_calls_across_tools() {
     assert!(
         projects
             .iter()
-            .any(|item| item.value == "morrow" && item.help == "2 occurrences"),
+            .any(|item| item.value == "morrow" && item.help == "2 tagged sessions"),
         "{projects:?}"
     );
     let project = "tag:project:mo";
