@@ -1238,6 +1238,7 @@ impl<'c> CompositionWork<'_, 'c> {
 }
 
 /// What a call's pairing with its result sets on its row.
+#[derive(Debug)]
 struct Pairing {
     /// The result's message and its block's position, one fact: a call has
     /// both or neither.

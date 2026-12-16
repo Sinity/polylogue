@@ -166,3 +166,22 @@ fn the_writer_keeps_its_page_cache_across_the_truncation() {
     scan(&writer);
     assert!(cache_misses(&writer) > 100);
 }
+
+#[test]
+fn an_open_write_allows_the_committed_prefix_to_be_copied() {
+    let (_dir, writer, reader, copier) = connections();
+    write(&writer, 10);
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    write(&writer, 5);
+    let prefix = copy(&copier, Duration::ZERO).unwrap();
+    assert!(prefix.whole(), "{prefix:?}");
+    let count = || {
+        reader
+            .query_row("SELECT count(*) FROM t", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(count(), 10);
+    writer.execute_batch("COMMIT").unwrap();
+    assert_eq!(count(), 15);
+    assert!(copy(&copier, Duration::ZERO).unwrap().whole());
+}

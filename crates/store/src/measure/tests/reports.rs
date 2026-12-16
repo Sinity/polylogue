@@ -211,7 +211,8 @@ fn current_quota_skips_unrelated_recent_events_and_settled_sessions() {
         .unwrap();
     reader.read_position().unwrap();
     let start = limit.sqlite_steps();
-    let windows = quota::current_cached(&reader, T0 + 1, KNOWN, &mut Default::default()).unwrap();
+    let mut cache = quota::CurrentQuotaSamples::default();
+    let windows = quota::current_cached(&reader, T0 + 1, KNOWN, &mut cache).unwrap();
     let steps = limit.sqlite_steps() - start;
     assert_eq!(windows.len(), 2);
     for (window, expected) in windows.iter().zip([17.0, 42.0]) {
@@ -220,6 +221,21 @@ fn current_quota_skips_unrelated_recent_events_and_settled_sessions() {
         );
     }
     assert!(steps <= 1000, "current quota took {steps} SQLite steps");
+    assert_eq!(
+        quota::current_cached(&reader, T0 + 1, KNOWN, &mut cache).unwrap(),
+        windows
+    );
+    let later = T0 + 8 * DAY;
+    let expired = quota::current_cached(&reader, later, KNOWN, &mut cache).unwrap();
+    assert!(
+        expired
+            .iter()
+            .all(|w| matches!(w.state, quota::CurrentUse::NotMeasured { .. }))
+    );
+    assert_eq!(
+        quota::current_cached(&reader, T0 + 1, KNOWN, &mut cache).unwrap(),
+        windows
+    );
 }
 
 #[test]

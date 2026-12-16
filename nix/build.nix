@@ -60,6 +60,23 @@ let
       doCheck = false;
     }
   );
+  # The store tests require the latest numbered snapshot to match the
+  # compiled declarations. Publish exactly those numbers for release tools.
+  snapshots = ../crates/store/src/schema/snapshots;
+  latest = lib.last (
+    lib.naturalSort (
+      lib.filter (s: builtins.match "[0-9]+" s != null) (builtins.attrNames (builtins.readDir snapshots))
+    )
+  );
+  numbers = builtins.fromJSON (builtins.readFile (snapshots + "/${latest}/numbers.json"));
+  formats = pkgs.writeText "polylogue-formats.json" (
+    builtins.toJSON {
+      durable = numbers.formats;
+      rebuild = builtins.listToAttrs (
+        map (pair: lib.nameValuePair (builtins.head pair) (builtins.elemAt pair 1)) numbers.rules
+      );
+    }
+  );
   # The binary runs the git it finds on PATH. The system-service wrapper
   # provides a fallback (lib/settings.nix).
   polylogue = craneLib.buildPackage (
@@ -71,6 +88,9 @@ let
       cargoExtraArgs = packageArgs;
       cargoBuildCommand = "cargoWithProfile rustc";
       cargoBuildExtraArgs = "--bin polylogue -- -C link-arg=-Wl,--build-id=sha1";
+      postInstall = ''
+        install -Dm444 ${formats} "$out/share/polylogue/formats.json"
+      '';
       separateDebugInfo = true;
       # The standard strip hook can run before the debug output is extracted.
       # Strip the runtime only after the fixup hooks have populated that output.
@@ -121,6 +141,14 @@ let
       touch "$out"
     '';
     settings = import ./checks/settings.nix { inherit pkgs; };
+    formats = pkgs.runCommand "polylogue-release-formats" { } ''
+      ${pkgs.jq}/bin/jq -e --slurpfile snapshot ${snapshots}/${latest}/numbers.json '
+        (.durable == $snapshot[0].formats) and
+        (.rebuild == ($snapshot[0].rules | map({key: .[0], value: .[1]}) | from_entries)) and
+        (all(.durable[], .rebuild[]; type == "number" and . > 0))
+      ' ${formats}
+      cp ${formats} "$out"
+    '';
     inherit polylogue;
     fmt = craneLib.cargoFmt {
       inherit (common) src pname version;

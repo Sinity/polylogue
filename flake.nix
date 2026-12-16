@@ -59,6 +59,7 @@
           pkgs.lib.mapAttrsToList (name: path: { inherit name path; }) {
             inherit (build.checks) compiler-cache nix-fmt settings;
             inherit modules;
+            formats = build.checks.formats;
           }
         );
         services = import ./nix/checks/services.nix {
