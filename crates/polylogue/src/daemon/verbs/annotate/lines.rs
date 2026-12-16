@@ -1,8 +1,8 @@
 //! New statements, with authorship supplied only by the accepting channel.
 use super::*;
-use crate::protocol::{line::LineRefusal, steps::AnnotateStep};
+use crate::protocol::{line::LineRefusal, steps::ImportLinesStep};
 
-pub(crate) struct Annotate;
+pub(crate) struct ImportLines;
 
 #[derive(Default)]
 struct Batch {
@@ -35,12 +35,12 @@ fn parse(input: &str) -> Batch {
     batch
 }
 
-impl Verb for Annotate {
-    type Step = AnnotateStep;
-    const NAME: &'static str = "annotate";
+impl Verb for ImportLines {
+    type Step = ImportLinesStep;
+    const NAME: &'static str = "import_lines";
     const ROWS: RowRule = RowRule::Any;
     const ACCESS: ToolAccess = ToolAccess::Write;
-    fn run(step: AnnotateStep, _: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
+    fn run(step: ImportLinesStep, _: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         let Batch {
             annotations,
             accepted,
@@ -71,7 +71,7 @@ impl Verb for Annotate {
         });
         Ok(done)
     }
-    fn would(step: &AnnotateStep, _: &Selection, _: &Call<'_>) -> Result<String, Failure> {
+    fn would(step: &ImportLinesStep, _: &Selection, _: &Call<'_>) -> Result<String, Failure> {
         let batch = parse(&step.lines);
         Ok(format!(
             "would submit {} annotation lines in one request, refusing {} invalid lines",

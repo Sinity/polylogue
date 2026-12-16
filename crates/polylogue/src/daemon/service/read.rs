@@ -17,7 +17,7 @@ impl ReadServices for Daemon {
         operation: &Arc<Context>,
         check: &polylogue_model::annotation::values::Check,
     ) -> ClaimCheck {
-        evaluate(reader, operation, check).unwrap_or(ClaimCheck::Unknown)
+        evaluate(reader, operation, check).unwrap_or_else(|reason| ClaimCheck::Unknown { reason })
     }
     fn requests(&self) -> &polylogue_model::user::RequestMetadata {
         &self.config.requests
@@ -112,54 +112,57 @@ fn evaluate(
     reader: &Reader<'_>,
     operation: &Arc<Context>,
     check: &polylogue_model::annotation::values::Check,
-) -> Option<ClaimCheck> {
+) -> Result<ClaimCheck, String> {
     use crate::daemon::query::{self, QueryRequest};
-    use query_language::number::Decimal;
+    use polylogue_model::annotation::values::Expectation;
     let mut ask = QueryRequest::new(&check.query, Arc::clone(operation));
     ask.page_size = Some(8);
-    let parts: Vec<_> = check.expect.split_whitespace().collect();
-    let answer = if parts.first() == Some(&"count") {
+    let expectation = check.expectation()?;
+    let answer = if matches!(expectation, Expectation::Count(_)) {
         query::run(reader, ask)
     } else {
         query::page(reader, ask)
     }
-    .ok()?;
+    .map_err(|failure| failure.error.message)?;
     if matches!(answer.outcome, query::Outcome::Incomplete) {
-        return None;
+        return Err("query incomplete".into());
     }
-    let rows = answer.value.into_rows().ok()?;
-    if !rows.incomplete.is_empty() || rows.unknown.values().any(|n| *n > 0) {
-        return None;
+    let rows = answer
+        .value
+        .into_rows()
+        .map_err(|_| "check did not return rows")?;
+    if !rows.incomplete.is_empty() {
+        return Err("incomplete index".into());
     }
-    let holds = match parts.as_slice() {
-        ["rows"] => !rows.rows.is_empty(),
-        ["no_rows"] => rows.rows.is_empty(),
-        [kind, op, bound] => {
-            let observed = match *kind {
-                "count" if rows.count_exact != Some(false) => rows.count?.to_string(),
-                "agg"
-                    if rows.shape == polylogue_query::Shape::Summary
-                        && rows.rows.len() == 1
-                        && rows.rows[0].len() == 1 =>
-                {
-                    rows.rows[0].values().next()?.as_number()?.to_string()
-                }
-                _ => return None,
-            };
-            let order = Decimal::parse(&observed)?.cmp(&Decimal::parse(bound)?);
-            match *op {
-                "=" | "==" => order.is_eq(),
-                "!=" => !order.is_eq(),
-                "<" => order.is_lt(),
-                "<=" => !order.is_gt(),
-                ">" => order.is_gt(),
-                ">=" => !order.is_lt(),
-                _ => return None,
-            }
+    if rows.unknown.values().any(|n| *n > 0) {
+        return Err("unknown values in query".into());
+    }
+    let holds = match expectation {
+        Expectation::Rows(want) => rows.rows.is_empty() != want,
+        Expectation::Count(test) => {
+            let count = rows
+                .count
+                .filter(|_| rows.count_exact != Some(false))
+                .ok_or("exact count unavailable")?;
+            test.holds(&count.into())
         }
-        _ => return None,
+        Expectation::Aggregate(test) => {
+            if rows.shape != polylogue_query::Shape::Summary
+                || rows.rows.len() != 1
+                || rows.rows[0].len() != 1
+            {
+                return Err("expected one aggregate value".into());
+            }
+            test.holds(
+                rows.rows[0]
+                    .values()
+                    .next()
+                    .and_then(|v| v.as_number())
+                    .ok_or("aggregate is not numeric")?,
+            )
+        }
     };
-    Some(if holds {
+    Ok(if holds {
         ClaimCheck::Holds
     } else {
         ClaimCheck::Fails {

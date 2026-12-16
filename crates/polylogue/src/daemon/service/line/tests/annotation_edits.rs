@@ -236,7 +236,7 @@ fn annotation_lines_isolate_bad_input_and_undo_once() {
         r#"{"kind":"outcome","value":"invalid","links":[{"role":"about","reference":"session:claude-code:s1"}]}"#,
         r#"{"kind":"finding","value":"second","links":[{"role":"about","reference":"session:claude-code:s2"}]}"#,
     ].join("\n");
-    let request = json!({"steps":[{"verb":"annotate","lines":input}]});
+    let request = json!({"steps":[{"verb":"import_lines","lines":input}]});
     for repeat in [false, true] {
         let result = steps(&d, "import-lines", request.clone());
         let outcome = &result[0]["outcome"];

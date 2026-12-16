@@ -800,17 +800,44 @@ pub fn decode(
     })();
     decoded.map_err(invalid)
 }
+
+pub enum Expectation {
+    Rows(bool),
+    Count(Comparison),
+    Aggregate(Comparison),
+}
+pub struct Comparison {
+    bound: serde_json::Number,
+    matches: fn(std::cmp::Ordering) -> bool,
+}
+impl Comparison {
+    pub fn holds(&self, observed: &serde_json::Number) -> bool {
+        (self.matches)(number::compare(observed, &self.bound))
+    }
+}
 impl Check {
     pub fn validate(&self) -> Result<(), String> {
+        self.expectation().map(drop)
+    }
+    pub fn expectation(&self) -> Result<Expectation, String> {
+        use std::cmp::Ordering;
         if self.query.is_empty() {
             return Err("check query cannot be empty".into());
         }
         let parts: Vec<_> = self.expect.split_whitespace().collect();
         match parts.as_slice() {
-            ["rows" | "no_rows"] => Ok(()),
-            [mode @ ("count" | "agg"), operator, bound]
-                if matches!(*operator, "=" | "==" | "!=" | "<" | "<=" | ">" | ">=") =>
-            {
+            ["rows"] => Ok(Expectation::Rows(true)),
+            ["no_rows"] => Ok(Expectation::Rows(false)),
+            [mode @ ("count" | "agg"), operator, bound] => {
+                let matches: fn(Ordering) -> bool = match *operator {
+                    "=" | "==" => Ordering::is_eq,
+                    "!=" => Ordering::is_ne,
+                    "<" => Ordering::is_lt,
+                    "<=" => Ordering::is_le,
+                    ">" => Ordering::is_gt,
+                    ">=" => Ordering::is_ge,
+                    _ => return Err("unknown comparison operator".into()),
+                };
                 let bound: serde_json::Number = serde_json::from_str(bound)
                     .map_err(|_| "check expectation needs a JSON number")?;
                 if *mode == "count"
@@ -818,7 +845,12 @@ impl Check {
                 {
                     return Err("count expectation needs a nonnegative whole number".into());
                 }
-                Ok(())
+                let comparison = Comparison { bound, matches };
+                Ok(if *mode == "count" {
+                    Expectation::Count(comparison)
+                } else {
+                    Expectation::Aggregate(comparison)
+                })
             }
             _ => Err("check expectation must be rows, no_rows, count OP N or agg OP N".into()),
         }

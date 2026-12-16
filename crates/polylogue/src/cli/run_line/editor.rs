@@ -153,11 +153,19 @@ fn outcome(line: &LineAnswer) -> Result<&StepOutcome, String> {
         .ok_or_else(|| "missing step reply".into())
 }
 
-pub(super) fn run(mut req: RunnableRequest, client: &crate::config::Client) -> Result<(), String> {
+pub(super) fn run(req: RunnableRequest, client: &crate::config::Client) -> Result<(), String> {
     let editor = client
         .editor
         .as_deref()
         .ok_or("set VISUAL or EDITOR to edit notes")?;
+    edit(req, client, |path, before| open(editor, path, before))
+}
+
+fn edit(
+    mut req: RunnableRequest,
+    client: &crate::config::Client,
+    mut edit_file: impl FnMut(&std::path::Path, &str) -> Result<String, String>,
+) -> Result<(), String> {
     let daemon = crate::client::Address::of(&client.paths, &client.archive);
     let is_page = req.arguments["selection"]
         .as_str()
@@ -198,17 +206,27 @@ pub(super) fn run(mut req: RunnableRequest, client: &crate::config::Client) -> R
     let path = dir.path().join("edit.md");
     let result = (|| {
         loop {
-            let edited = open(editor, &path, &before)?;
+            let edited = edit_file(&path, &before)?;
             if edited == before {
                 return Ok(());
             }
             let mut changed = Vec::new();
             if is_page {
-                polylogue_model::markdown::parse_working_copy(&edited)
-                    .map_err(|e| e.to_string())?;
+                if let Err(error) = polylogue_model::markdown::parse_working_copy(&edited) {
+                    eprintln!("{}", polylogue_render::terminal::escape(&error.to_string()));
+                    before = edited;
+                    continue;
+                }
                 req.arguments["steps"][0]["text"] = json!(edited);
             } else {
-                changed = changes(&notes, &edited)?;
+                changed = match changes(&notes, &edited) {
+                    Ok(changes) => changes,
+                    Err(error) => {
+                        eprintln!("{}", polylogue_render::terminal::escape(&error));
+                        before = edited;
+                        continue;
+                    }
+                };
                 if changed.is_empty() {
                     return Ok(());
                 }
@@ -241,7 +259,38 @@ pub(super) fn run(mut req: RunnableRequest, client: &crate::config::Client) -> R
                     ) =>
                 {
                     eprintln!("{}", polylogue_render::terminal::escape(&error.message));
-                    before = edited;
+                    if !is_page && error.code.as_deref() == Some("conflict") {
+                        // A wholly stale write commits no receipt. Read the roots
+                        // again, preserving each proposed body until the editor
+                        // explicitly changes it against the new revision.
+                        let mut refused = Vec::new();
+                        for (base, _) in &changed {
+                            let Ok(Reference::Annotation(old)) = Reference::parse(base) else {
+                                return Err("expected an annotation".into());
+                            };
+                            let mut current = read.clone();
+                            current.request_id = polylogue_store::user_writes::new_request_id();
+                            current.arguments = json!({"selection":format!("annotation:{}",old.root),"steps":read.arguments["steps"]});
+                            let line = exchange(&daemon, &current)?;
+                            let StepOutcome::Done {
+                                reply: StepAnswer::Read(page),
+                                ..
+                            } = outcome(&line)?
+                            else {
+                                return Err("cannot read current revision".into());
+                            };
+                            let heads =
+                                checkout(page)?.into_iter().filter_map(|b| b.slot).collect();
+                            refused.push(StaleBase {
+                                reference: base.clone(),
+                                current: heads,
+                            });
+                        }
+                        notes = retry(changed, &refused)?;
+                        before = print_notes(&notes);
+                    } else {
+                        before = edited;
+                    }
                 }
                 _ => return Err("some edits were refused".to_string()),
             }

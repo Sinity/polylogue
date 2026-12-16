@@ -325,7 +325,7 @@ pub(crate) fn run(mut parsed: ParsedLine, client: &crate::config::Client) -> Exi
         && !json
         && !parsed.line.dry_run
         && !parsed.line.explain
-        && matches!(parsed.steps.as_slice(), [step] if step.verb=="edit" && step.step["text"].is_null() && step.step["replacements"].is_null() && step.step["key"].is_null())
+        && matches!(parsed.steps.as_slice(), [step] if step.opens_editor)
     {
         return match editor::run(request, client) {
             Ok(()) => ExitCode::SUCCESS,

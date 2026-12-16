@@ -208,7 +208,9 @@ pub trait ReadServices {
         _operation: &Arc<Context>,
         _check: &polylogue_model::annotation::values::Check,
     ) -> ClaimCheck {
-        ClaimCheck::Unknown
+        ClaimCheck::Unknown {
+            reason: "check evaluation unavailable".into(),
+        }
     }
     fn requests(&self) -> &polylogue_model::user::RequestMetadata;
     /// What this reader's snapshot is missing.

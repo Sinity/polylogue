@@ -687,11 +687,11 @@ fn check(rows: &Rows, given: &LineSubject) -> Result<(), Failure> {
     if rows
         .steps
         .iter()
-        .any(|step| matches!(step, Step::Annotate(_)))
+        .any(|step| matches!(step, Step::ImportLines(_)))
     {
         if *given != LineSubject::None || rows.steps.len() != 1 {
             return Err(Failure::bad_request(
-                "annotate takes its targets from its lines and runs alone",
+                "import_lines takes its targets from its lines and runs alone",
             ));
         }
         return Ok(());
@@ -793,7 +793,7 @@ fn prepare<'a>(
         };
         // The accepted identity must bind even malformed lines, but their
         // contents must never enter the archive. The step holds only valid facts.
-        if let [Step::Annotate(input)] = rows.steps.as_slice() {
+        if let [Step::ImportLines(input)] = rows.steps.as_slice() {
             request.arguments["steps"][0]["lines"] = serde_json::Value::String(
                 polylogue_model::BlobHash::of(input.lines.as_bytes()).to_string(),
             );

@@ -77,8 +77,12 @@ pub(super) fn check_claims(
             .filter(|v| !v.is_null())
         {
             None => ClaimCheck::Unchecked,
-            Some(value) => serde_json::from_value(value.clone())
-                .map_or(ClaimCheck::Unknown, |check| evaluate(&check)),
+            Some(value) => serde_json::from_value(value.clone()).map_or(
+                ClaimCheck::Unknown {
+                    reason: "malformed check".into(),
+                },
+                |check| evaluate(&check),
+            ),
         };
         facts.checks.insert(note.id.clone(), result);
     }

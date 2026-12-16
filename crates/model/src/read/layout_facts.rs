@@ -179,7 +179,9 @@ pub struct AttachmentFacts {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ClaimCheck {
     Unchecked,
-    Unknown,
+    Unknown {
+        reason: String,
+    },
     Holds,
     Fails {
         rows: Vec<serde_json::Map<String, serde_json::Value>>,

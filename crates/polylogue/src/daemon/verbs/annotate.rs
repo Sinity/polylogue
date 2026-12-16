@@ -17,7 +17,7 @@ use polylogue_model::{Reference, RevisionReference, Timestamp};
 use serde_json::Value;
 
 mod lines;
-pub(crate) use lines::Annotate;
+pub(crate) use lines::ImportLines;
 
 pub(crate) struct Note;
 impl Verb for Note {

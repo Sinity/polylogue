@@ -152,10 +152,10 @@ pub struct NoteStep {
     pub brief: Option<String>,
 }
 
-/// `annotate LINES`: import newline-delimited annotation statements as one write.
+/// `import_lines LINES`: import newline-delimited annotation statements as one write.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct AnnotateStep {
+pub struct ImportLinesStep {
     /// JSON lines, or - for standard input. Each line supplies kind, links and optional key, value and valid_until.
     #[schemars(extend("argument_form" = "positional"))]
     pub lines: String,

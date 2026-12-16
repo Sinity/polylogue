@@ -42,6 +42,7 @@ pub(crate) enum SelectionWord {
 }
 #[derive(Debug)]
 pub(crate) struct ParsedStep {
+    pub opens_editor: bool,
     pub verb: &'static str,
     pub step: Value,
     pub to: Option<Destination>,
@@ -730,6 +731,7 @@ pub(crate) fn parse(args: &[String], terminal: bool) -> Result<ParsedLine, Refus
         let follow = matches!(&typed, crate::protocol::line::Step::Read(read) if read.follow);
         parsed.steps.push(ParsedStep {
             verb: typed.verb(),
+            opens_editor:matches!(&typed,crate::protocol::line::Step::Edit(edit) if edit == &Default::default()),
             follow,
             step,
             to,
@@ -746,7 +748,7 @@ pub(crate) fn parse(args: &[String], terminal: bool) -> Result<ParsedLine, Refus
     if parsed.first == FirstWord::Verb
         && !matches!(
             parsed.steps.first().map(|step| step.verb),
-            Some("read" | "resume" | "brief" | "annotate")
+            Some("read" | "resume" | "brief" | "import_lines")
         )
     {
         let verb = parsed.steps.first().unwrap().verb;
