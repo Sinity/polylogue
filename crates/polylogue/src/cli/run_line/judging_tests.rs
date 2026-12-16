@@ -36,6 +36,8 @@ fn picker_judges_the_listed_revision_through_the_daemon() {
         spool: Arc::default(),
         gather: Arc::default(),
     };
+    // The socket peer may be a script. The judged field counts only the operator.
+    let judgments = format!(r#"annotations where kind:judgment about:"{reference}""#);
     for (action, state) in [
         ("accept", "accepted"),
         ("reject", "rejected"),
@@ -45,9 +47,11 @@ fn picker_judges_the_listed_revision_through_the_daemon() {
         assert!(reply.contains("undo"), "{reply}");
         let listed = Call::new(
             "rows",
-            json!({"selection":format!("{selection} judged:{state}")}),
+            json!({"selection":format!("{judgments} key:{state}")}),
         )
         .answer(&d.daemon);
+        let current = Call::new("rows", json!({"selection":judgments})).answer(&d.daemon);
+        assert_eq!(current.value().unwrap()["reply"]["count"], 1, "{current:?}");
         assert_eq!(listed.value().unwrap()["reply"]["count"], 1, "{listed:?}");
     }
 }
