@@ -1,4 +1,5 @@
 use super::*;
+use polylogue_model::BlobHash;
 use serde_json::json;
 
 /// The rule as a file found at a location meets it: its first bytes alone.
@@ -167,4 +168,50 @@ fn repeated_content_has_separate_ids_across_export_items() {
     for pair in rows.windows(2) {
         assert_eq!(pair[1].message.parent.as_ref(), Some(&pair[0].message.id));
     }
+}
+
+#[test]
+fn a_null_legacy_call_is_no_call() {
+    let step = parse(json!([
+        {"role": "assistant", "content": null, "function_call": null,
+         "tool_calls": [{"id": "c1", "type": "function",
+                         "function": {"name": "weather", "arguments": "{}"}}]}
+    ]));
+    let calls: Vec<_> = step.output.messages[0]
+        .message
+        .blocks
+        .iter()
+        .filter(|b| matches!(b, Block::ToolCall { .. }))
+        .collect();
+    assert_eq!(calls.len(), 1);
+}
+
+#[test]
+fn inline_images_keep_their_bytes_also_in_tool_results() {
+    let png = "data:image/png;base64,aGVsbG8=";
+    let step = parse(json!([
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": png}},
+                                      {"type": "image_url", "image_url": {"url": "data:image/png;base64,!!"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": [
+            {"type": "text", "text": "chart"},
+            {"type": "image_url", "image_url": {"url": png}}]}
+    ]));
+    let user = &step.output.messages[0].message;
+    assert!(matches!(&user.blocks[0], Block::Image(a)
+        if a.blob == Some(BlobHash::of(b"hello")) && a.size == Some(5)
+            && a.media_type.as_deref() == Some("image/png") && a.url.is_none()));
+    assert!(matches!(&user.blocks[1], Block::Image(a)
+        if a.blob.is_none() && a.failure == Some(polylogue_model::AttachmentFailure::InvalidBase64)));
+    let Block::ToolResult {
+        output,
+        attachments,
+        ..
+    } = &step.output.messages[1].message.blocks[0]
+    else {
+        panic!("a tool result")
+    };
+    assert_eq!(output.as_deref(), Some("chart"));
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0].blob, Some(BlobHash::of(b"hello")));
+    assert!(step.output.blobs.iter().all(|b| b.bytes == b"hello"));
 }

@@ -38,8 +38,9 @@ pub trait Parser {
 
     /// Called when no complete record remains. Sends anything still open
     /// (a message whose continuation may arrive later) as an upsert, and
-    /// keeps it open in the parser state.
-    fn flush(&self, _parser_state: &mut Self::ParserState, _out: &mut Output) {}
+    /// keeps it open in the parser state. `finished` says the input will
+    /// not grow, so nothing still waiting for a later record will get one.
+    fn flush(&self, _parser_state: &mut Self::ParserState, _out: &mut Output, _finished: bool) {}
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -153,7 +154,7 @@ pub(crate) fn run_to<P: Parser>(
             ),
         }
     }
-    parser.flush(parser_state, &mut output);
+    parser.flush(parser_state, &mut output, finished);
     let counts = sink.finish()?;
     Ok(ParseStep::whole(output, counts, consumed as u64))
 }
@@ -195,6 +196,13 @@ impl<P: Parser + Send> IncrementalParser for P {
 /// them and records each outcome in the shared record counts.
 pub trait DocumentParser {
     fn document(&self, bytes: &[u8], out: &mut Output, records: &mut Records);
+
+    /// Whether the parser is given the document without a leading byte
+    /// order mark. A parser of files whose bytes are content rather than
+    /// text to decode takes them as stored.
+    fn strips_byte_order_mark(&self) -> bool {
+        true
+    }
 }
 
 /// Parses a complete document. Each step covers the whole input, so there
@@ -205,11 +213,12 @@ pub(crate) fn run_document<D: DocumentParser + ?Sized>(
 ) -> Result<ParseStep, ParseError> {
     let mut output = Output::default();
     let mut sink = Records::default();
-    parser.document(
-        crate::document::after_byte_order_mark(bytes),
-        &mut output,
-        &mut sink,
-    );
+    let body = if parser.strips_byte_order_mark() {
+        crate::document::after_byte_order_mark(bytes)
+    } else {
+        bytes
+    };
+    parser.document(body, &mut output, &mut sink);
     // Document parsers emit messages in reading order, not at byte offsets.
     for row in &mut output.messages {
         row.offset = 0;
@@ -312,7 +321,17 @@ impl Parse {
     ) -> Result<(Vec<ParseStep>, Json), ParseError> {
         match self {
             Parse::CaptureLog(parser) => {
-                Ok((capture_steps(&**parser, bytes, base, finished)?, Json::Null))
+                let rest = parser_state
+                    .filter(|state| !state.is_null())
+                    .map(|state| serde_json::from_value(state.clone()))
+                    .transpose()
+                    .map_err(ParseError::ParserState)?;
+                let (steps, rest) = capture_steps(&**parser, bytes, base, finished, rest)?;
+                let state = match rest {
+                    Some(rest) => serde_json::to_value(rest).map_err(ParseError::ParserState)?,
+                    None => Json::Null,
+                };
+                Ok((steps, state))
             }
             _ => self
                 .step_to(parser_state, bytes, base, finished)
@@ -321,18 +340,57 @@ impl Parse {
     }
 }
 
+/// What follows once a capture log's bytes are no longer read as frames.
+/// The parser state carries it, so a later range reads the rest as a read
+/// of the whole input would.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CaptureRest {
+    /// An unframed capture was read: whitespace may follow it; anything
+    /// else is one unreadable record.
+    AfterCapture,
+    /// The rest was counted as one unreadable record when the damage was
+    /// found; later bytes belong to that record.
+    Damaged,
+}
+
 /// The captures in `bytes`, one step each. A frame whose bytes fail its
 /// digest is counted unreadable and the next frame read; a header that does
-/// not decode ends the framing, so the rest is counted unreadable; at the
-/// end of an input that will not grow, an incomplete last frame is counted
-/// unreadable. The captures before any of these stay.
+/// not decode ends the framing, so the rest is one unreadable record, however
+/// the input is divided into ranges; at the end of an input that will not
+/// grow, an incomplete last frame is counted unreadable. The captures before
+/// any of these stay. An unframed file (an imported capture) is one JSON
+/// object, optionally followed by whitespace; other bytes after it are one
+/// unreadable record.
 fn capture_steps(
     parser: &dyn DocumentParser,
     bytes: &[u8],
     base: u64,
     finished: bool,
-) -> Result<Vec<ParseStep>, ParseError> {
+    rest: Option<CaptureRest>,
+) -> Result<(Vec<ParseStep>, Option<CaptureRest>), ParseError> {
     use polylogue_model::capture_log::{HEADER_LEN, Header, MAGIC};
+    match rest {
+        Some(CaptureRest::AfterCapture) => {
+            let (spaces, damage) = after_capture(bytes)?;
+            let mut read = empty_steps()?;
+            read[0].consumed = spaces as u64;
+            return Ok(match damage {
+                Some(damage) if spaces == 0 => (vec![damage], Some(CaptureRest::Damaged)),
+                Some(damage) => {
+                    read.push(damage);
+                    (read, Some(CaptureRest::Damaged))
+                }
+                None => (read, rest),
+            });
+        }
+        Some(CaptureRest::Damaged) => {
+            let mut read = empty_steps()?;
+            read[0].consumed = bytes.len() as u64;
+            return Ok((read, rest));
+        }
+        None => {}
+    }
     let mut position = 0usize;
     // At the end of an input that will not grow, a capture still being
     // written never completes: it is one unreadable record.
@@ -340,29 +398,14 @@ fn capture_steps(
         if MAGIC.starts_with(bytes) && bytes.len() < MAGIC.len() {
             if finished && !bytes.is_empty() {
                 let reason = "the capture log ends inside its first line";
-                return Ok(vec![unreadable_capture(reason, 0, bytes.len())?]);
+                return Ok((vec![unreadable_capture(reason, 0, bytes.len())?], None));
             }
-            return empty_steps();
+            return Ok((empty_steps()?, None));
         }
         if bytes.starts_with(MAGIC) {
             position = MAGIC.len();
         } else {
-            // An unframed file (an imported capture) is one capture.
-            match serde_json::from_slice::<serde::de::IgnoredAny>(
-                crate::document::after_byte_order_mark(bytes),
-            ) {
-                Err(error) if error.is_eof() => {
-                    if finished && !bytes.is_empty() {
-                        let reason = "the capture ends inside its JSON";
-                        return Ok(vec![unreadable_capture(reason, 0, bytes.len())?]);
-                    }
-                    return empty_steps();
-                }
-                _ => {}
-            }
-            let mut step = run_document(parser, bytes)?;
-            mark_whole_capture(&mut step, 0, bytes.len() as u64);
-            return Ok(vec![step]);
+            return unframed_capture(parser, bytes, finished);
         }
     }
     let mut steps = Vec::new();
@@ -380,7 +423,7 @@ fn capture_steps(
             Err(reason) => {
                 let start = start_of(&steps, header_start);
                 steps.push(unreadable_capture(&reason, start, bytes.len())?);
-                return Ok(steps);
+                return Ok((steps, Some(CaptureRest::Damaged)));
             }
         };
         position += HEADER_LEN;
@@ -419,11 +462,82 @@ fn capture_steps(
             let mut read = empty_steps()?;
             read[0].start = base;
             read[0].consumed = position as u64;
-            return Ok(read);
+            return Ok((read, None));
         }
-        return empty_steps();
+        return Ok((empty_steps()?, None));
     }
-    Ok(steps)
+    Ok((steps, None))
+}
+
+/// An unframed capture: the JSON object at the start of the input, read once
+/// it is complete, then what follows it ([`after_capture`]). A start that is
+/// no JSON object is read whole once the input will not grow.
+fn unframed_capture(
+    parser: &dyn DocumentParser,
+    bytes: &[u8],
+    finished: bool,
+) -> Result<(Vec<ParseStep>, Option<CaptureRest>), ParseError> {
+    let body = crate::document::after_byte_order_mark(bytes);
+    let bom = bytes.len() - body.len();
+    let object = body.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{');
+    let mut values =
+        serde_json::Deserializer::from_slice(body).into_iter::<serde::de::IgnoredAny>();
+    let end = match values.next() {
+        Some(Ok(_)) if object => bom + values.byte_offset(),
+        Some(Err(error)) if error.is_eof() => {
+            if finished && !bytes.is_empty() {
+                let reason = "the capture ends inside its JSON";
+                return Ok((vec![unreadable_capture(reason, 0, bytes.len())?], None));
+            }
+            return Ok((empty_steps()?, None));
+        }
+        None => {
+            if finished && !bytes.is_empty() {
+                let reason = "the capture ends inside its JSON";
+                return Ok((vec![unreadable_capture(reason, 0, bytes.len())?], None));
+            }
+            return Ok((empty_steps()?, None));
+        }
+        // Malformed, or a value that is no capture: the document reader
+        // reports it, and the rest belongs to that record.
+        _ => {
+            if !object && !finished {
+                return Ok((empty_steps()?, None));
+            }
+            let mut step = run_document(parser, bytes)?;
+            mark_whole_capture(&mut step, 0, bytes.len() as u64);
+            return Ok((vec![step], Some(CaptureRest::Damaged)));
+        }
+    };
+    let mut step = run_document(parser, &bytes[..end])?;
+    mark_whole_capture(&mut step, 0, end as u64);
+    let (spaces, damage) = after_capture(&bytes[end..])?;
+    step.consumed = (end + spaces) as u64;
+    let mut steps = vec![step];
+    if let Some(mut damage) = damage {
+        damage.start += end as u64;
+        damage.consumed += end as u64;
+        steps.push(damage);
+        return Ok((steps, Some(CaptureRest::Damaged)));
+    }
+    Ok((steps, Some(CaptureRest::AfterCapture)))
+}
+
+/// The bytes after an unframed capture: the whitespace that leads them,
+/// which holds no record, and anything else as one unreadable record up to
+/// the end of the input (later bytes belong to it).
+fn after_capture(bytes: &[u8]) -> Result<(usize, Option<ParseStep>), ParseError> {
+    match bytes.iter().position(|b| !b.is_ascii_whitespace()) {
+        None => Ok((bytes.len(), None)),
+        Some(at) => Ok((
+            at,
+            Some(unreadable_capture(
+                "bytes follow the capture",
+                at as u64,
+                bytes.len(),
+            )?),
+        )),
+    }
 }
 
 /// A step over capture-log bytes that hold no readable capture: one record,

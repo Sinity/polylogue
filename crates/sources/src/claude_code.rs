@@ -17,7 +17,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 4);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 6);
 pub const ORIGIN: &str = "claude-code";
 
 pub mod blocks;
@@ -171,9 +171,93 @@ pub(crate) struct ParserState {
     /// a program supplied (`claude -p`, or a prompt on the command line).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     queued_prompt: bool,
+    /// The file's first record has been read. Its byte offset cannot say
+    /// so: a byte order mark or blank lines may come before it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    started: bool,
+    /// The prompt each session's records belong to (`promptId`), by native
+    /// session ID. Records after a prompt that carry no key of their own
+    /// (the responses and tool results) belong to it until the next one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    prompts: BTreeMap<String, String>,
+    /// Tool calls without a result yet, by the UUID of the record holding
+    /// them. A result record names that record (`sourceToolAssistantUUID`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    open_calls: BTreeMap<String, Vec<String>>,
 }
 
 impl ParserState {
+    /// The prompt a record belongs to: its own `promptId`, else the
+    /// session's latest.
+    fn prompt(&mut self, session: &str, v: &Json) -> Option<String> {
+        match v.str("promptId").filter(|s| !s.is_empty()) {
+            Some(prompt) => {
+                self.prompts.insert(session.to_owned(), prompt.to_owned());
+                Some(prompt.to_owned())
+            }
+            None => self.prompts.get(session).cloned(),
+        }
+    }
+
+    /// Keeps the calls an assistant record opens and closes the ones a
+    /// result answers. A result without a call ID takes the call of the
+    /// record it names in `sourceToolAssistantUUID` when that record holds
+    /// exactly one open call. Returns the open calls of the named record as
+    /// they were before this record answered any.
+    fn pair_calls(&mut self, v: &Json, role: Role, blocks: &mut [Block]) -> Vec<String> {
+        let source = v
+            .str("sourceToolAssistantUUID")
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let before = source
+            .as_ref()
+            .and_then(|uuid| self.open_calls.get(uuid).cloned())
+            .unwrap_or_default();
+        if role == Role::Assistant {
+            let calls: Vec<String> = blocks
+                .iter()
+                .filter_map(|block| match block {
+                    Block::ToolCall {
+                        call_id: Some(id), ..
+                    } if !id.is_empty() => Some(id.clone()),
+                    _ => None,
+                })
+                .collect();
+            if let Some(uuid) = v.str("uuid").filter(|s| !s.is_empty())
+                && !calls.is_empty()
+            {
+                self.open_calls.insert(uuid.to_owned(), calls);
+            }
+            return before;
+        }
+        let mut unkeyed = 0;
+        for block in blocks.iter_mut() {
+            if let Block::ToolResult { call_id, .. } = block {
+                match call_id {
+                    Some(id) => self.close_call(id),
+                    None => unkeyed += 1,
+                }
+            }
+        }
+        if unkeyed == 1
+            && let [only] = before.as_slice()
+            && let Some(Block::ToolResult { call_id, .. }) = blocks
+                .iter_mut()
+                .find(|block| matches!(block, Block::ToolResult { call_id: None, .. }))
+        {
+            *call_id = Some(only.clone());
+            self.close_call(only);
+        }
+        before
+    }
+
+    fn close_call(&mut self, id: &str) {
+        self.open_calls.retain(|_, calls| {
+            calls.retain(|call| call != id);
+            !calls.is_empty()
+        });
+    }
+
     fn record_tasks(&mut self, session: &SessionId, blocks: &[Block]) {
         let native = session.native().as_str();
         for block in blocks {
@@ -235,6 +319,20 @@ struct Decoded<'a> {
     session: &'a RecordSession,
 }
 
+/// The kind of an agent file's session, from the name Claude Code gives the
+/// agent: the call that compacted the parent's history runs as
+/// `acompact-…`, the call suggesting the operator's next prompt as
+/// `aprompt_suggestion-…`.
+fn agent_kind(native: &str) -> SessionKind {
+    if native.starts_with("agent-acompact") {
+        SessionKind::Compaction
+    } else if native.starts_with("agent-aprompt_suggestion") {
+        SessionKind::Suggestion
+    } else {
+        SessionKind::Subagent
+    }
+}
+
 impl ClaudeCode {
     fn record_session(&self, parser_state: &ParserState, v: &Json) -> RecordSession {
         match &self.file {
@@ -244,13 +342,7 @@ impl ClaudeCode {
                     .filter(|s| !s.is_empty())
                     .map(|a| format!("agent-{a}"))
                     .unwrap_or_else(|| stem.clone());
-                // The call that compacted the parent's history runs as an
-                // agent named `acompact-…`.
-                let kind = if native.starts_with("agent-acompact") {
-                    SessionKind::Compaction
-                } else {
-                    SessionKind::Subagent
-                };
+                let kind = agent_kind(&native);
                 RecordSession {
                     native,
                     kind,
@@ -353,8 +445,8 @@ impl ClaudeCode {
         if fork.is_none() {
             let copied_into = match (&self.file, record_session.kind) {
                 (File::Main { stem }, SessionKind::Main) => session_id(stem),
-                (File::Subagent { stem }, SessionKind::Subagent)
-                    if !stem.starts_with("agent-acompact") =>
+                (File::Subagent { stem }, SessionKind::Subagent | SessionKind::Suggestion)
+                    if agent_kind(stem) != SessionKind::Compaction =>
                 {
                     session_id(stem)
                 }
@@ -418,10 +510,7 @@ impl ClaudeCode {
         let (stem, kind) = match &self.file {
             File::Main { stem } => (stem, SessionKind::Main),
             File::Journal { session, .. } => (session, SessionKind::Main),
-            File::Subagent { stem } if stem.starts_with("agent-acompact") => {
-                (stem, SessionKind::Compaction)
-            }
-            File::Subagent { stem } => (stem, SessionKind::Subagent),
+            File::Subagent { stem } => (stem, agent_kind(stem)),
         };
         let id = session_id(stem)?;
         let mut s = Session::new(id.clone(), kind);
@@ -543,8 +632,20 @@ impl ClaudeCode {
         out: &mut Output,
         records: &mut Records,
     ) -> RecordOutcome {
-        let Decoded { record, .. } = decoded;
-        let pending = parser_state.pending_boundary.take();
+        let Decoded {
+            record,
+            session: record_session,
+            ..
+        } = decoded;
+        let mut pending = parser_state.pending_boundary.take();
+        // A summary completes only its own session's boundary; another
+        // session's boundary is sent as it is.
+        if let Some(mut other) = pending.take_if(|b| {
+            b.session.as_ref().map(|s| s.native().as_str()) != Some(record_session.native.as_str())
+        }) {
+            other.range = other.range.map(|(start, _)| (start, range(record).1));
+            out.push_event(other);
+        }
         let own = if pending.is_none() {
             if self.event(parser_state, decoded, "compaction", out) != RecordOutcome::Used {
                 return RecordOutcome::unreadable("compaction has no session");
@@ -563,6 +664,121 @@ impl ClaudeCode {
             out.push_event(boundary);
         }
         outcome
+    }
+
+    /// An attachment record: an event with the whole record. Each MCP
+    /// server it reports as failed is an event of its own, and the text the
+    /// harness rendered from it for the model (`rendered[].content`) is
+    /// context the model saw, as a hook's additional context is.
+    fn attachment(
+        &self,
+        parser_state: &mut ParserState,
+        decoded: Decoded<'_>,
+        out: &mut Output,
+    ) -> RecordOutcome {
+        let Decoded {
+            record,
+            value: v,
+            session: record_session,
+        } = decoded;
+        let outcome = self.event(parser_state, decoded, "attachment", out);
+        if outcome != RecordOutcome::Used {
+            return outcome;
+        }
+        let Some(session) = self.session(parser_state, v, record_session, out) else {
+            return RecordOutcome::unreadable("session ID is empty");
+        };
+        let (at, time_accuracy) = crate::time::parts(v.get("timestamp").and_then(time::rfc3339));
+        let mut invalid = None;
+        if let Some(failed) = v.get("attachment").and_then(|a| a.get("failedMcpServers")) {
+            match failed.as_array() {
+                Some(failed) => {
+                    for server in failed {
+                        let Some(name) = server.str("name").filter(|s| !s.is_empty()) else {
+                            invalid = Some("a failed MCP server has no name");
+                            continue;
+                        };
+                        out.push_event(Event {
+                            session: Some(session.clone()),
+                            kind: "mcp_server_failed".into(),
+                            at,
+                            at_quality: time_accuracy.quality,
+                            at_precision: time_accuracy.precision,
+                            at_until: time_accuracy.until,
+                            after: parser_state.last.clone(),
+                            range: Some(range(record)),
+                            data: serde_json::json!({
+                                "name": name,
+                                "error": server.get("error"),
+                                "code": server.get("errorCode"),
+                            }),
+                        });
+                    }
+                }
+                None => invalid = Some("failedMcpServers is not an array"),
+            }
+        }
+        let mut blocks = Vec::new();
+        if let Some(rendered) = v.get("rendered") {
+            match rendered.as_array() {
+                Some(rendered) => {
+                    for part in rendered {
+                        match part.get("content") {
+                            Some(Json::String(text)) if !text.is_empty() => {
+                                blocks.push(Block::Text { text: text.clone() })
+                            }
+                            Some(Json::String(_)) | None => {}
+                            Some(_) => invalid = Some("rendered content is not text"),
+                        }
+                    }
+                }
+                None => invalid = Some("rendered is not an array"),
+            }
+        }
+        if !blocks.is_empty() {
+            let (id, id_kind) = match v.str("uuid").filter(|s| !s.is_empty()) {
+                Some(uuid) => (message_id(uuid), IdKind::Native),
+                None => (
+                    crate::content_ids::named(&session, Role::System, &blocks, record.offset),
+                    IdKind::Content,
+                ),
+            };
+            let Some(id) = id else {
+                return RecordOutcome::unreadable("message ID is empty");
+            };
+            out.messages.push(MessageRow {
+                response: None,
+                page_text: false,
+                offset: record.offset,
+                end: range(record).1,
+                id_kind,
+                message: Message {
+                    id: id.clone(),
+                    session,
+                    parent: written_parent(v),
+                    role: Role::System,
+                    at,
+                    at_quality: time_accuracy.quality,
+                    at_precision: time_accuracy.precision,
+                    at_until: time_accuracy.until,
+                    model: None,
+                    prompt_kind: Some(PromptKind::InjectedContext),
+                    blocks,
+                    usage: Usage::default(),
+                    stop_reason: None,
+                    reported_cost_usd: None,
+                    duration_ms: None,
+                    attrs: Default::default(),
+                    production: Production::default(),
+                },
+                attributes: Default::default(),
+            });
+            parser_state.last = Some(id);
+        }
+        match invalid {
+            Some(reason) => RecordOutcome::unreadable(reason),
+            None => outcome,
+        }
     }
 
     fn hook_summary(
@@ -742,12 +958,14 @@ impl ClaudeCode {
             // opening prompt, a fork's boilerplate and directive, and later
             // messages that agent sends. A record copied from the parent
             // keeps the parent's writer.
-            let own_subagent = session_kind == SessionKind::Subagent
+            let spawned = matches!(
+                session_kind,
+                SessionKind::Subagent | SessionKind::Suggestion
+            );
+            let own_subagent = spawned
                 && matches!(&self.file, File::Subagent { stem } if stem == session.native().as_str());
             let delegated = !copied
-                && (sidechain_start
-                    || session_kind == SessionKind::Subagent
-                        && (written_parent(v).is_none() || own_subagent));
+                && (sidechain_start || spawned && (written_parent(v).is_none() || own_subagent));
             prompt_kind(
                 v,
                 content,
@@ -770,11 +988,21 @@ impl ClaudeCode {
         let cost = v.get("costUSD").and_then(Json::as_number).cloned();
         let duration = v.u64("durationMs");
         let production = production(v, msg);
-        let attrs = message_attrs(v, msg, &blocks);
+        let source_calls = parser_state.pair_calls(v, role, &mut blocks);
+        let mut attrs = message_attrs(v, msg, &blocks);
+        if let Some(prompt) = parser_state.prompt(session.native().as_str(), v) {
+            attrs.insert("prompt_id".into(), Json::String(prompt));
+        }
         // An agent call's result names the agent it started: the parent's
         // side of the spawn link, with the call. Agents started in parallel
-        // each bind to the call whose result metadata names them.
+        // each bind to the call whose result metadata names them; an agent
+        // no result claims binds to the call of the message the record
+        // answers, when that message held one open call.
         for (agent, call) in blocks::started_agents(v, content) {
+            let call = call.or_else(|| match source_calls.as_slice() {
+                [only] => Some(only.clone()),
+                _ => None,
+            });
             if let Some(child) = session_id(&format!("agent-{agent}"))
                 && child != session
             {
@@ -1132,8 +1360,13 @@ fn context_boundary(kind: &str, value: &Json) -> Json {
 
 fn message_attrs(record: &Json, message: &Json, blocks: &[Block]) -> serde_json::Map<String, Json> {
     let mut attrs = crate::fields::attributes(record, &fields::MESSAGE_FIELDS);
-    if let Some(source) = record.str("promptSource").filter(|s| !s.is_empty()) {
-        attrs.insert("prompt_source".into(), Json::String(source.to_owned()));
+    for (field, attr) in [
+        ("promptSource", "prompt_source"),
+        ("entrypoint", "entrypoint"),
+    ] {
+        if let Some(value) = record.str(field).filter(|s| !s.is_empty()) {
+            attrs.insert(attr.into(), Json::String(value.to_owned()));
+        }
     }
     if let Some(usage) = message.object("usage") {
         let details: serde_json::Map<String, Json> = usage
@@ -1328,7 +1561,11 @@ impl Parser for ClaudeCode {
     type ParserState = ParserState;
 
     /// Session facts go out in the order of their native IDs.
-    fn flush(&self, _: &mut ParserState, out: &mut Output) {
+    fn flush(&self, parser_state: &mut ParserState, out: &mut Output, finished: bool) {
+        // No summary follows a boundary at the end of a finished input.
+        if finished && let Some(boundary) = parser_state.pending_boundary.take() {
+            out.push_event(boundary);
+        }
         out.sessions
             .sort_by(|a, b| a.id.native().as_str().cmp(b.id.native().as_str()));
     }
@@ -1356,13 +1593,14 @@ impl Parser for ClaudeCode {
         out: &mut Output,
         records: &mut Records,
     ) -> RecordOutcome {
+        let first = !std::mem::replace(&mut parser_state.started, true);
         if !v.is_object() {
             return RecordOutcome::unreadable("record is not a JSON object");
         }
         let Some(ty) = v.str("type").filter(|s| !s.is_empty()) else {
             return RecordOutcome::skipped("no type field");
         };
-        if record.offset == 0 {
+        if first {
             parser_state.queued_prompt =
                 ty == "queue-operation" && v.str("operation") == Some("enqueue");
         }
@@ -1386,7 +1624,8 @@ impl Parser for ClaudeCode {
             || (ty == "summary" && v.get("message").is_some())
             || hook
                 .as_ref()
-                .is_some_and(|summary| !summary.blocks.is_empty());
+                .is_some_and(|summary| !summary.blocks.is_empty())
+            || ty == "attachment" && renders_context(v);
         if !message_record {
             alias_row(record, v, out);
         }
@@ -1439,7 +1678,7 @@ impl Parser for ClaudeCode {
                 Some(sub) => self.event(parser_state, decoded, &sub.replace('-', "_"), out),
                 None => RecordOutcome::skipped("system record without a subtype"),
             },
-            "attachment" => self.event(parser_state, decoded, "attachment", out),
+            "attachment" => self.attachment(parser_state, decoded, out),
             "pr-link"
             | "permission-mode"
             | "last-prompt"
@@ -1762,6 +2001,18 @@ fn embedded_record(embedded: &Json, data: &Json) -> Json {
         }
     }
     embedded
+}
+
+/// Whether an attachment record carries text rendered for the model, which
+/// makes it a message.
+fn renders_context(v: &Json) -> bool {
+    v.get("rendered")
+        .and_then(Json::as_array)
+        .is_some_and(|parts| {
+            parts
+                .iter()
+                .any(|p| p.str("content").is_some_and(|t| !t.is_empty()))
+        })
 }
 
 /// The alias row of a record that is not a message: a child naming it as its

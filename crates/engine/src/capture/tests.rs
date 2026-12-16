@@ -55,7 +55,7 @@ fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
     );
     let length = bytes.len() as u64;
     let digest = polylogue_model::BlobHash::of(bytes.as_bytes());
-    let session = polylogue_model::SessionId::parse("gemini-cli:side-recording").unwrap();
+    let session = polylogue_model::SessionId::parse("gemini-cli:side-recording/u1").unwrap();
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, bytes).unwrap();
 

@@ -637,3 +637,24 @@ fn a_listing_entry_marked_removed_states_its_session_gone() {
         step.counts.unread_fields
     );
 }
+
+#[test]
+fn an_empty_part_keeps_its_thought_signature_in_place() {
+    let bytes = prompt(vec![
+        json!({"role": "user", "text": "q"}),
+        json!({"role": "model", "text": "answer", "parts": [
+            {"text": "answer"},
+            {"text": "", "thoughtSignature": "c2lnbmF0dXJl"},
+            {"text": " more"}
+        ]}),
+    ]);
+    let step = parse("p", &bytes);
+    let m = &step.output.messages[2].message;
+    assert_eq!(m.blocks.len(), 3, "{:?}", m.blocks);
+    assert!(matches!(&m.blocks[0], Block::Text { text } if text == "answer"));
+    assert!(matches!(
+        &m.blocks[1],
+        Block::Thinking { text: None, summary: None, signature: Some(s), .. } if s == "c2lnbmF0dXJl"
+    ));
+    assert!(matches!(&m.blocks[2], Block::Text { text } if text == " more"));
+}

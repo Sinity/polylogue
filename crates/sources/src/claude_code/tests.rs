@@ -1683,3 +1683,295 @@ fn the_prompt_a_session_was_started_with_has_an_unknown_writer() {
     );
     assert_eq!(prompt_writers(&parser, &[first(None)]), [prose("p1")]);
 }
+
+/// Equivalent encodings of a file start the same session: a byte order
+/// mark or blank lines ahead of the first record, read at once or with the
+/// first read holding only them, leave the queued prompt's writer unknown.
+#[test]
+fn a_byte_order_mark_or_leading_blank_line_keeps_the_queued_prompt() {
+    use crate::parse::IncrementalParser;
+    use polylogue_model::WrittenBy;
+    let records = [
+        json!({"type":"queue-operation","operation":"enqueue","sessionId":"s1",
+               "timestamp":"2026-01-01T00:00:00Z","content":"Classify this title."}),
+        json!({"type":"user","uuid":"p1","sessionId":"s1","parentUuid":null,
+               "message":{"role":"user","content":"Classify this title."}}),
+    ];
+    let body = jsonl(&records);
+    let parser = main_file("s1");
+    for prefix in [&b"\xEF\xBB\xBF"[..], b"\n", b"\xEF\xBB\xBF\r\n\n"] {
+        let mut whole = prefix.to_vec();
+        whole.extend(&body);
+        for cut in [0, prefix.len()] {
+            let mut steps = Vec::new();
+            let (first, state) = parser.step(None, &whole[..cut], 0, false).unwrap();
+            let consumed = first.consumed;
+            steps.push(first);
+            let (second, _) = parser
+                .step(Some(&state), &whole[consumed as usize..], consumed, true)
+                .unwrap();
+            steps.push(second);
+            let writers: Vec<_> = final_messages(&steps)
+                .iter()
+                .filter(|m| m.role == Role::User)
+                .map(WrittenBy::of)
+                .collect();
+            assert_eq!(writers, [WrittenBy::Unknown], "prefix {prefix:?} cut {cut}");
+        }
+    }
+}
+
+/// A finished input that ends in a compaction boundary keeps the boundary:
+/// no summary will follow it. A live file still waits for one.
+#[test]
+fn a_finished_input_ending_in_a_compaction_keeps_the_boundary() {
+    use crate::parse::IncrementalParser;
+    let input = jsonl(&[
+        json!({"type":"user","uuid":"first","sessionId":"s1","message":{"content":"original"}}),
+        json!({"type":"system","subtype":"compact_boundary","uuid":"boundary","sessionId":"s1",
+               "logicalParentUuid":"first","compactMetadata":{"trigger":"manual","preTokens":90000}}),
+    ]);
+    let boundaries = |finished| {
+        let (step, _) = main_file("s1").step(None, &input, 0, finished).unwrap();
+        step.output
+            .events
+            .iter()
+            .filter(|row| row.event.kind == "compaction")
+            .map(|row| row.event.range)
+            .collect::<Vec<_>>()
+    };
+    assert!(boundaries(false).is_empty());
+    let boundary_start = input[..input.len() - 1]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .unwrap() as u64
+        + 1;
+    assert_eq!(
+        boundaries(true),
+        [Some((boundary_start, input.len() as u64 - 1))]
+    );
+}
+
+/// A compaction summary of another session does not complete the pending
+/// boundary: the boundary is sent as it is and the summary is a boundary of
+/// its own session.
+#[test]
+fn a_summary_of_another_session_does_not_take_the_pending_boundary() {
+    let input = jsonl(&[
+        json!({"type":"user","uuid":"first","sessionId":"s1","message":{"content":"original"}}),
+        json!({"type":"system","subtype":"compact_boundary","uuid":"boundary","sessionId":"s1",
+               "logicalParentUuid":"first","compactMetadata":{"trigger":"manual","preTokens":90000}}),
+        json!({"type":"user","uuid":"summary","sessionId":"s2","isCompactSummary":true,
+               "message":{"content":"Another session's context."}}),
+    ]);
+    let step = run(&main_file("s1"), &mut ParserState::default(), &input, 0).unwrap();
+    let mut by_session: Vec<_> = step
+        .output
+        .events
+        .iter()
+        .filter(|row| row.event.kind == "compaction")
+        .map(|row| {
+            let data: polylogue_model::CompactionBoundary =
+                serde_json::from_value(row.event.data.clone()).unwrap();
+            (
+                row.event
+                    .session
+                    .as_ref()
+                    .map(|s| s.native().as_str().to_owned()),
+                data.summary.map(|m| m.native().as_str().to_owned()),
+            )
+        })
+        .collect();
+    by_session.sort();
+    assert_eq!(
+        by_session,
+        [
+            (Some("s1".to_owned()), None),
+            (Some("s2".to_owned()), Some("summary".to_owned())),
+        ]
+    );
+}
+
+#[test]
+fn records_of_one_prompt_share_a_turn() {
+    let records = vec![
+        json!({"type":"user","uuid":"u1","sessionId":"s1","promptId":"p1",
+               "message":{"role":"user","content":"first"}}),
+        assistant("a1", "m1", json!({"type":"text","text":"one"})),
+        json!({"type":"user","uuid":"u2","sessionId":"s1","promptId":"p2",
+               "message":{"role":"user","content":"second"}}),
+        assistant("a2", "m2", json!({"type":"text","text":"two"})),
+    ];
+    // Read whole and with a checkpoint between every record.
+    let bytes = jsonl(&records);
+    let mut whole_state = ParserState::default();
+    let whole = run(&main_file("s1"), &mut whole_state, &bytes, 0)
+        .unwrap()
+        .output;
+    let turns = |messages: Vec<&Message>| -> Vec<(String, Option<String>)> {
+        messages
+            .into_iter()
+            .map(|m| {
+                (
+                    m.id.native().to_string(),
+                    m.attrs
+                        .get("prompt_id")
+                        .and_then(Json::as_str)
+                        .map(str::to_owned),
+                )
+            })
+            .collect()
+    };
+    let expected = vec![
+        ("u1".to_owned(), Some("p1".to_owned())),
+        ("a1".to_owned(), Some("p1".to_owned())),
+        ("u2".to_owned(), Some("p2".to_owned())),
+        ("a2".to_owned(), Some("p2".to_owned())),
+    ];
+    assert_eq!(
+        turns(whole.messages.iter().map(|r| &r.message).collect()),
+        expected
+    );
+    let mut split = Vec::new();
+    let mut offset = 0;
+    let mut state = ParserState::default();
+    for record in &records {
+        let line = jsonl(std::slice::from_ref(record));
+        state = serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+        let step = run(&main_file("s1"), &mut state, &line, offset as u64).unwrap();
+        split.extend(step.output.messages.into_iter().map(|r| r.message));
+        offset += line.len();
+    }
+    assert_eq!(turns(split.iter().collect()), expected);
+}
+
+#[test]
+fn tool_result_pairs_through_source_tool_assistant_uuid() {
+    let records = vec![
+        assistant(
+            "a1",
+            "m1",
+            json!({"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"true"}}),
+        ),
+        // The result block carries no call ID; the record names the
+        // assistant record that holds the call.
+        json!({"type":"user","uuid":"u1","sessionId":"s1","parentUuid":"a1",
+               "sourceToolAssistantUUID":"a1",
+               "message":{"role":"user","content":[
+                   {"type":"tool_result","content":"done"}]}}),
+    ];
+    let mut parser_state = ParserState::default();
+    let out = run(&main_file("s1"), &mut parser_state, &jsonl(&records), 0)
+        .unwrap()
+        .output;
+    let call = out.messages[1].message.blocks.iter().find_map(|b| match b {
+        Block::ToolResult { call_id, .. } => Some(call_id.clone()),
+        _ => None,
+    });
+    assert_eq!(call, Some(Some("toolu_1".to_owned())));
+    assert!(parser_state.open_calls.is_empty());
+}
+
+#[test]
+fn an_unclaimed_agent_result_links_the_call_of_the_record_it_answers() {
+    let records = vec![
+        assistant(
+            "a1",
+            "m1",
+            json!({"type":"tool_use","id":"toolu_7","name":"Agent","input":{"prompt":"go"}}),
+        ),
+        // The metadata names the agent but no call; the result block has no
+        // call ID either.
+        json!({"type":"user","uuid":"u1","sessionId":"s1","parentUuid":"a1",
+               "sourceToolAssistantUUID":"a1",
+               "toolUseResult":{"agentId":"c3","status":"completed"},
+               "message":{"role":"user","content":[
+                   {"type":"tool_result","content":"finished"}]}}),
+    ];
+    let mut parser_state = ParserState::default();
+    let out = run(&main_file("s1"), &mut parser_state, &jsonl(&records), 0)
+        .unwrap()
+        .output;
+    let link = out
+        .links
+        .iter()
+        .find(|l| l.evidence == "toolUseResult.agentId")
+        .unwrap();
+    assert_eq!(link.child.native().as_str(), "agent-c3");
+    assert_eq!(link.call_id.as_deref(), Some("toolu_7"));
+}
+
+#[test]
+fn a_result_naming_a_record_with_two_open_calls_stays_unpaired() {
+    let records = vec![
+        json!({"type":"assistant","uuid":"a1","sessionId":"s1",
+               "message":{"id":"m1","role":"assistant","content":[
+                   {"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"a"}},
+                   {"type":"tool_use","id":"toolu_2","name":"Bash","input":{"command":"b"}}]}}),
+        json!({"type":"user","uuid":"u1","sessionId":"s1","sourceToolAssistantUUID":"a1",
+               "message":{"role":"user","content":[{"type":"tool_result","content":"?"}]}}),
+    ];
+    let mut parser_state = ParserState::default();
+    let out = run(&main_file("s1"), &mut parser_state, &jsonl(&records), 0)
+        .unwrap()
+        .output;
+    assert!(
+        out.messages[1]
+            .message
+            .blocks
+            .iter()
+            .any(|b| matches!(b, Block::ToolResult { call_id: None, .. }))
+    );
+}
+
+#[test]
+fn a_prompt_suggestion_agent_is_its_own_kind() {
+    let parser = ClaudeCode {
+        file: File::Subagent {
+            stem: "agent-aprompt_suggestion-5fb526".into(),
+        },
+    };
+    let records = vec![json!({"type":"user","uuid":"u1","sessionId":"s1",
+        "isSidechain":true,"agentId":"aprompt_suggestion-5fb526",
+        "message":{"role":"user","content":"[SUGGESTION MODE: Suggest what the user might type next.]"}})];
+    let mut parser_state = ParserState::default();
+    let out = run(&parser, &mut parser_state, &jsonl(&records), 0)
+        .unwrap()
+        .output;
+    assert!(
+        out.sessions
+            .iter()
+            .filter(|s| s.id.native().as_str() == "agent-aprompt_suggestion-5fb526")
+            .all(|s| s.kind == SessionKind::Suggestion)
+    );
+    assert_eq!(out.messages[0].message.prompt_kind, Some(PromptKind::Model));
+}
+
+#[test]
+fn each_failed_mcp_server_is_an_event_and_rendered_text_is_context() {
+    let records = vec![json!({"type":"attachment","uuid":"t1","sessionId":"s1",
+        "attachment":{"type":"deferred_tools_delta","failedMcpServers":[
+            {"name":"notes"},
+            {"name":"search","errorCode":"CONNECTION_CLOSED","error":"Connection closed"}]},
+        "rendered":[{"content":"Context for the model."}],"renderedRole":"system"})];
+    let mut parser_state = ParserState::default();
+    let out = run(&main_file("s1"), &mut parser_state, &jsonl(&records), 0)
+        .unwrap()
+        .output;
+    let failed: Vec<&Json> = out
+        .events
+        .iter()
+        .filter(|e| e.event.kind == "mcp_server_failed")
+        .map(|e| &e.event.data)
+        .collect();
+    assert_eq!(
+        failed,
+        vec![
+            &json!({"name":"notes","error":null,"code":null}),
+            &json!({"name":"search","error":"Connection closed","code":"CONNECTION_CLOSED"}),
+        ]
+    );
+    let context = &out.messages[0].message;
+    assert_eq!(context.prompt_kind, Some(PromptKind::InjectedContext));
+    assert_eq!(context.role, Role::System);
+}

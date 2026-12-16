@@ -338,3 +338,47 @@ fn tags_are_named_up_to_any_whitespace() {
         assert_eq!(html_text(&format!("one{tag}two")), "one\ntwo", "{tag:?}");
     }
 }
+
+#[test]
+fn every_break_spelling_separates_prompt_date_and_reply() {
+    for br in ["<br>", "<br/>", "<br />", "<BR>", "<Br >"] {
+        let html = cell(
+            &format!("Prompted question{br}Jan 1, 2026, 12:00:00 AM UTC{br}<p>the reply</p>"),
+            None,
+        );
+        let activity = entry(&html).unwrap();
+        assert_eq!(activity.prompt, "question", "{br}");
+        assert_eq!(activity.response, "the reply", "{br}");
+        assert_eq!(activity.at.unwrap().unix_ms(), 1_767_225_600_000, "{br}");
+    }
+}
+
+#[test]
+fn an_explicit_numeric_offset_resolves_the_instant() {
+    // 2025-12-31T18:30:00Z
+    for text in [
+        "Jan 1, 2026, 12:00:00 AM GMT+05:30",
+        "Jan 1, 2026, 12:00:00 AM GMT+5:30",
+        "Jan 1, 2026, 12:00:00 AM UTC+0530",
+    ] {
+        assert_eq!(
+            parse_time(text).unwrap().unix_ms(),
+            1_767_205_800_000,
+            "{text}"
+        );
+    }
+    assert_eq!(
+        parse_time("Jan 1, 2026, 12:00:00 AM GMT-8")
+            .unwrap()
+            .unix_ms(),
+        1_767_254_400_000
+    );
+    for text in [
+        "Jan 1, 2026, 12:00:00 AM GMT+15",
+        "Jan 1, 2026, 12:00:00 AM GMT+05:60",
+        "Jan 1, 2026, 12:00:00 AM GMT+",
+        "Jan 1, 2026, 12:00:00 AM GMT05:30",
+    ] {
+        assert!(parse_time(text).is_none(), "{text}");
+    }
+}

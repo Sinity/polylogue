@@ -10,7 +10,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("otel-genai", 2);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("otel-genai", 3);
 
 mod spans;
 mod stream;
@@ -183,7 +183,11 @@ impl ExportParser for OtelGenAi {
         sink: &mut Sink<'_>,
         first_sessions: &mut dyn ExportState,
     ) -> Result<(), String> {
-        let value: Json = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let Ok(value) = serde_json::from_slice::<Json>(bytes) else {
+            sink.records
+                .record("span", &RecordOutcome::unreadable("span cannot be decoded"));
+            return Ok(());
+        };
         let value = &value;
         let span = span(value);
         let op = span

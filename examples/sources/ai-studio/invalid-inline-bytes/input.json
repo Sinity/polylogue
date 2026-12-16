@@ -1,0 +1,4 @@
+{"chunkedPrompt":{"chunks":[
+ {"role":"user","text":"Two pictures.","createTime":"2025-02-02T09:00:00Z"},
+ {"role":"user","inlineImage":{"mimeType":"image/png","data":"not base64!"},"createTime":"2025-02-02T09:00:01Z"},
+ {"role":"user","inlineImage":{"mimeType":"image/png","data":"aGk="},"createTime":"2025-02-02T09:00:02Z"}]}}

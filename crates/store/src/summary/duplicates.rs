@@ -1,9 +1,17 @@
 //! Turns a session holds twice under different message IDs, because two
-//! inputs describe the same conversation without a shared turn ID: a
-//! browser capture read from the page text (the Gemini app) and an export
-//! (Gemini's Takeout activity). Both stay stored; the session shows each
-//! such turn once, from the export, and the capture's messages name the
-//! export message they repeat (`duplicate_of`) and why (`duplicate_reason`).
+//! inputs describe the same conversation without a shared turn ID: Gemini
+//! turns from a browser capture and from the Takeout activity export, or
+//! from a capture read through the page's data calls and one read from the
+//! page text. Both stay stored; the session shows each such turn once, from
+//! the input that records more of it, and the other input's messages name
+//! the shown message (`duplicate_of`) and why (`duplicate_reason`).
+//!
+//! Fidelity, highest first: the provider's own record of the session (a live
+//! file), a capture through the page's data calls (exact times, Markdown,
+//! thinking, model and provider IDs), the export (times and line breaks), a
+//! capture of the page text (neither). Each capture's turns pair with the
+//! shown turns of each higher class, the highest first; the export's turns
+//! pair only with a data-call capture's.
 //!
 //! A Gemini turn is a prompt and the replies after it, in one input's order. Two
 //! turns are the same only when all of these hold: the prompt's text, with
@@ -22,19 +30,42 @@ use std::collections::HashMap;
 
 /// The format of browser captures (`input_key.origin`).
 const CAPTURE: &str = "browser-capture";
+/// The route of a capture's message read from the page text.
+const PAGE_TEXT: &str = "page_text";
+/// The route of an export's message.
+const EXPORT: &str = "export";
 const HERMES_SNAPSHOT: &str = "hermes-snapshot";
 const HERMES_DATABASE: &str = "hermes";
 
-/// Why the export's message is the one shown.
-const REASON: &str =
+/// Why the export's message is shown over a page-text capture's.
+const EXPORT_OVER_PAGE_TEXT: &str =
     "the export records the turn's time and line breaks; the page capture has neither";
+/// Why a data-call capture's message is shown over the export's.
+const DATA_OVER_EXPORT: &str = "the capture through the page's data records the turn's exact time, Markdown and thinking; the export does not";
+/// Why a data-call capture's message is shown over a page-text capture's.
+const DATA_OVER_PAGE_TEXT: &str = "the capture through the page's data records the turn's time, Markdown and thinking; the page text has none of them";
+/// Why another route's message is shown over a capture's.
+const RECORD_OVER_CAPTURE: &str = "the source's own record holds the turn; the capture repeats it";
 const HERMES_REASON: &str = "the Hermes state database records the same message";
 
+/// Where a turn was read from, highest fidelity first.
 #[derive(Clone, Copy, PartialEq)]
-enum Arrival {
-    Capture,
+enum Class {
+    Record,
+    Data,
     Export,
+    PageText,
 }
+
+/// Lower class, higher class, and why the higher one is shown; the
+/// highest shown class pairs first.
+const PAIRINGS: [(Class, Class, &str); 5] = [
+    (Class::Data, Class::Record, RECORD_OVER_CAPTURE),
+    (Class::PageText, Class::Record, RECORD_OVER_CAPTURE),
+    (Class::Export, Class::Data, DATA_OVER_EXPORT),
+    (Class::PageText, Class::Data, DATA_OVER_PAGE_TEXT),
+    (Class::PageText, Class::Export, EXPORT_OVER_PAGE_TEXT),
+];
 
 struct Turn {
     prompt_pk: i64,
@@ -49,17 +80,20 @@ struct Reply {
     role: String,
 }
 
+/// A repeated message's shown message and why that one is shown.
+type Mark = (String, &'static str);
+
 /// The session's messages whose repeat mark changes, each with the message
-/// it now repeats (`None`: shown).
-pub(super) fn compute(conn: &Connection, session_pk: i64) -> Result<Vec<(i64, Option<String>)>> {
-    let marked: HashMap<i64, String> = conn
+/// it now repeats and why (`None`: shown).
+pub(super) fn compute(conn: &Connection, session_pk: i64) -> Result<Vec<(i64, Option<Mark>)>> {
+    let marked: HashMap<i64, (String, Option<String>)> = conn
         .prepare_cached(
-            "SELECT pk, duplicate_of FROM message INDEXED BY message_marked WHERE session_pk = ?1 AND duplicate_of IS NOT NULL",
+            "SELECT pk, duplicate_of, duplicate_reason FROM message INDEXED BY message_marked WHERE session_pk = ?1 AND duplicate_of IS NOT NULL",
         )?
-        .query_map([session_pk], |r| <(_, _)>::try_from(r))?
+        .query_map([session_pk], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
         .collect::<rusqlite::Result<_>>()?;
     let wanted = repeated(conn, session_pk)?;
-    let mut changed: Vec<(i64, Option<String>)> = marked
+    let mut changed: Vec<(i64, Option<Mark>)> = marked
         .keys()
         .filter(|pk| !wanted.contains_key(pk))
         .map(|pk| (*pk, None))
@@ -67,28 +101,30 @@ pub(super) fn compute(conn: &Connection, session_pk: i64) -> Result<Vec<(i64, Op
     changed.extend(
         wanted
             .into_iter()
-            .filter(|(pk, of)| marked.get(pk) != Some(of))
-            .map(|(pk, of)| (pk, Some(of))),
+            .filter(|(pk, (of, why))| {
+                marked
+                    .get(pk)
+                    .is_none_or(|(was, reason)| was != of || reason.as_deref() != Some(why))
+            })
+            .map(|(pk, mark)| (pk, Some(mark))),
     );
     changed.sort_unstable();
     Ok(changed)
 }
 
-pub(super) fn apply(tx: &Connection, marks: &[(i64, Option<String>)]) -> Result<()> {
+pub(super) fn apply(tx: &Connection, marks: &[(i64, Option<Mark>)]) -> Result<()> {
     let mut mark = tx.prepare_cached(
-        "UPDATE message SET duplicate_of = ?2, duplicate_reason = CASE
-           WHEN ?2 IS NULL THEN NULL
-           WHEN (SELECT origin FROM session WHERE pk=message.session_pk) = ?3 THEN ?4
-           ELSE ?5 END WHERE pk = ?1",
+        "UPDATE message SET duplicate_of = ?2, duplicate_reason = ?3 WHERE pk = ?1",
     )?;
     for (pk, of) in marks {
-        mark.execute(params![pk, of, HERMES_DATABASE, HERMES_REASON, REASON])?;
+        let (of, why) = of.as_ref().map(|(of, why)| (of.as_str(), *why)).unzip();
+        mark.execute(params![pk, of, why])?;
     }
     Ok(())
 }
 
 /// Each repeated message of the session, with the message it repeats.
-fn repeated(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, String>> {
+fn repeated(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, Mark>> {
     let mut wanted = HashMap::new();
     // Through the inputs parsed into the session, not its messages: a
     // session without a capture input costs one look at its few inputs.
@@ -104,7 +140,12 @@ fn repeated(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, String>> 
         )?
         .query_row(params![session_pk, CAPTURE, HERMES_SNAPSHOT], |r| r.get(0))?;
     match origin.as_deref() {
-        Some(HERMES_SNAPSHOT) => return hermes(conn, session_pk),
+        Some(HERMES_SNAPSHOT) => {
+            return Ok(hermes(conn, session_pk)?
+                .into_iter()
+                .map(|(pk, of)| (pk, (of, HERMES_REASON)))
+                .collect());
+        }
         Some(CAPTURE) => {}
         _ => return Ok(wanted),
     }
@@ -115,58 +156,75 @@ fn repeated(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, String>> 
         .query_map([session_pk], |r| <(i64, String, String)>::try_from(r))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut candidates = conn.prepare_cached(
-        "SELECT count(*), coalesce(sum(r.origin = ?2), 0)
+        "SELECT count(*), coalesce(sum(r.origin = ?2 AND s.route != ?3), 0),
+                coalesce(sum(r.origin = ?2 AND s.route = ?3), 0),
+                coalesce(sum(r.origin != ?2 AND s.route = ?4), 0)
          FROM message_parse s JOIN input_key r ON r.pk = s.input_pk WHERE s.message_pk = ?1",
     )?;
-    let mut captured = Vec::new();
-    let mut exported = Vec::new();
-    // A message both arrivals already share ends the turn it would extend.
-    let mut open: [Option<usize>; 2] = [None, None];
+    // Turns of each class, in `Class` order.
+    let mut turns: [Vec<Turn>; 4] = Default::default();
+    // A message several classes already share ends the turn it would extend.
+    let mut open: [Option<usize>; 4] = [None; 4];
     for (pk, id, role) in messages {
-        let (sources, from_capture): (i64, i64) =
-            candidates.query_row(params![pk, CAPTURE], |r| <(i64, i64)>::try_from(r))?;
-        // A message no parse states is not a turn of either arrival.
+        let (sources, data, page, export): (i64, i64, i64, i64) = candidates
+            .query_row(params![pk, CAPTURE, PAGE_TEXT, EXPORT], |r| {
+                <(i64, i64, i64, i64)>::try_from(r)
+            })?;
+        // A message no parse states is not a turn of any class.
         if sources == 0 {
             continue;
         }
-        let arrival = match from_capture {
-            0 => Arrival::Export,
-            n if n == sources => Arrival::Capture,
+        let class = match (data, page) {
+            (0, 0) if export == sources => Class::Export,
+            (0, 0) => Class::Record,
+            (n, 0) if n == sources => Class::Data,
+            (0, n) if n == sources => Class::PageText,
             _ => {
-                open = [None, None];
+                open = [None; 4];
                 continue;
             }
         };
-        let (turns, slot) = match arrival {
-            Arrival::Capture => (&mut captured, 0),
-            Arrival::Export => (&mut exported, 1),
-        };
+        let slot = class as usize;
+        let list = &mut turns[slot];
         if role == "user" {
-            turns.push(Turn {
+            list.push(Turn {
                 key: prompt_key(conn, pk)?,
                 prompt_pk: pk,
                 prompt_id: id,
                 replies: Vec::new(),
             });
-            open[slot] = Some(turns.len() - 1);
+            open[slot] = Some(list.len() - 1);
         } else if let Some(turn) = open[slot] {
-            turns[turn].replies.push(Reply { pk, id, role });
+            list[turn].replies.push(Reply { pk, id, role });
         }
     }
-    for (c, e) in paired(&captured, &exported) {
-        let (c, e) = (&captured[c], &exported[e]);
-        let same_shape = c.replies.len() == e.replies.len()
-            && c.replies
+    for (lower, higher, why) in PAIRINGS {
+        // Only turns still shown take part: a turn already repeating a
+        // higher class is not shown, and its own repeat names that one.
+        let shown = |class: Class| -> Vec<&Turn> {
+            turns[class as usize]
                 .iter()
-                .zip(&e.replies)
-                .all(|(a, b)| a.role == b.role);
-        if !same_shape {
-            continue;
+                .filter(|t| !wanted.contains_key(&t.prompt_pk))
+                .collect()
+        };
+        let (low, high) = (shown(lower), shown(higher));
+        let mut marks = Vec::new();
+        for (l, h) in paired(&low, &high) {
+            let (l, h) = (low[l], high[h]);
+            let same_shape = l.replies.len() == h.replies.len()
+                && l.replies
+                    .iter()
+                    .zip(&h.replies)
+                    .all(|(a, b)| a.role == b.role);
+            if !same_shape {
+                continue;
+            }
+            marks.push((l.prompt_pk, (h.prompt_id.clone(), why)));
+            for (a, b) in l.replies.iter().zip(&h.replies) {
+                marks.push((a.pk, (b.id.clone(), why)));
+            }
         }
-        wanted.insert(c.prompt_pk, e.prompt_id.clone());
-        for (a, b) in c.replies.iter().zip(&e.replies) {
-            wanted.insert(a.pk, b.id.clone());
-        }
+        wanted.extend(marks);
     }
     Ok(wanted)
 }
@@ -283,10 +341,10 @@ fn prompt_key(conn: &Connection, message_pk: i64) -> Result<String> {
     Ok(text.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
-/// Capture and export turns whose prompt text occurs once in each input,
+/// Turns of two classes whose prompt text occurs once in each input,
 /// keeping the longest set of pairs in the same order in both.
-fn paired(captured: &[Turn], exported: &[Turn]) -> Vec<(usize, usize)> {
-    fn once(turns: &[Turn]) -> HashMap<&str, Option<usize>> {
+fn paired(captured: &[&Turn], exported: &[&Turn]) -> Vec<(usize, usize)> {
+    fn once<'a>(turns: &[&'a Turn]) -> HashMap<&'a str, Option<usize>> {
         let mut seen: HashMap<&str, Option<usize>> = HashMap::new();
         for (i, turn) in turns.iter().enumerate() {
             if turn.key.is_empty() {

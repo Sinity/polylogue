@@ -9,7 +9,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("openai-chat", 1);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("openai-chat", 3);
 
 use crate::document::first_byte;
 use crate::document::{Sink, first_key, message_id, session_id};
@@ -167,7 +167,7 @@ impl ExportParser for OpenAiChat {
                 return Ok(());
             }
         };
-        let mut blocks = blocks(m, role);
+        let mut blocks = blocks(m, role, &mut sink.out.blobs);
         if blocks.is_empty() {
             sink.records
                 .record(&kind, &RecordOutcome::skipped("a message with no content"));
@@ -261,8 +261,13 @@ impl OpenAiChat {
     }
 }
 
-/// The blocks of one chat message.
-pub(crate) fn blocks(m: &Json, role: Role) -> Vec<Block> {
+/// The blocks of one chat message. Inline image bytes (`data:` URLs) go to
+/// `blobs`.
+pub(crate) fn blocks(
+    m: &Json,
+    role: Role,
+    blobs: &mut Vec<crate::parse::ExtractedBlob>,
+) -> Vec<Block> {
     let mut blocks = Vec::new();
     for key in ["reasoning_content", "reasoning"] {
         if let Some(text) = m.str(key).filter(|s| !s.is_empty()) {
@@ -294,15 +299,13 @@ pub(crate) fn blocks(m: &Json, role: Role) -> Vec<Block> {
                             });
                         }
                     }
-                    Some("image_url") => content.push(Block::Image(Attachment {
-                        url: p
+                    Some("image_url") => {
+                        let url = p
                             .pointer("/image_url/url")
-                            .and_then(Json::as_str)
-                            .filter(|u| !u.starts_with("data:"))
-                            .map(str::to_owned),
-                        direction,
-                        ..Attachment::default()
-                    })),
+                            .or_else(|| p.get("image_url"))
+                            .and_then(Json::as_str);
+                        content.push(Block::Image(image(url, direction, blobs)));
+                    }
                     Some(other) => content.push(Block::Other {
                         type_name: other.to_owned(),
                         data: p.clone(),
@@ -314,21 +317,28 @@ pub(crate) fn blocks(m: &Json, role: Role) -> Vec<Block> {
         _ => {}
     }
     if let Some(call_id) = m.str("tool_call_id").filter(|s| !s.is_empty()) {
+        // A tool's answer: its text is the output, its images and files the
+        // result's attachments, and any other part its data.
+        let mut attachments = Vec::new();
+        let mut texts = Vec::new();
+        let mut other = Vec::new();
+        for block in content {
+            match block {
+                Block::Text { text } => texts.push(text),
+                Block::Image(a) | Block::File(a) => attachments.push(a),
+                Block::Other { data, .. } => other.push(data),
+                _ => {}
+            }
+        }
         blocks.push(Block::ToolResult {
             reported_duration_ms: None,
             call_id: Some(call_id.to_owned()),
             outcome: ToolOutcome::Unknown {
                 reason: polylogue_model::UnknownReason::StatusFieldUnreadable,
             },
-            output: Some(
-                content
-                    .iter()
-                    .filter_map(Block::text)
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            ),
-            data: None,
-            attachments: Vec::new(),
+            output: Some(texts.join("\n")),
+            data: (!other.is_empty()).then_some(Json::Array(other)),
+            attachments,
         });
     } else {
         blocks.extend(content);
@@ -340,9 +350,20 @@ pub(crate) fn blocks(m: &Json, role: Role) -> Vec<Block> {
         });
     }
     let calls = m.array("tool_calls").cloned().unwrap_or_default();
+    // The older single call; `null` states that there is none.
     let older = m
         .get("function_call")
+        .filter(|f| f.is_object())
         .map(|f| serde_json::json!({"function": f}));
+    if let Some(malformed) = m
+        .get("function_call")
+        .filter(|f| !f.is_null() && !f.is_object())
+    {
+        blocks.push(Block::Other {
+            type_name: "function_call".into(),
+            data: malformed.clone(),
+        });
+    }
     for call in calls.iter().chain(older.iter()) {
         let function = call.get("function").cloned().unwrap_or(Json::Null);
         let input = function
@@ -365,6 +386,35 @@ pub(crate) fn blocks(m: &Json, role: Role) -> Vec<Block> {
         });
     }
     blocks
+}
+
+/// An image a message gives by URL. A `data:` URL carries the bytes
+/// themselves: they are decoded into a blob, or the attachment says why
+/// they could not be; any other URL is kept as the image's address.
+fn image(
+    url: Option<&str>,
+    direction: AttachmentDirection,
+    blobs: &mut Vec<crate::parse::ExtractedBlob>,
+) -> Attachment {
+    let mut attachment = Attachment {
+        direction,
+        ..Attachment::default()
+    };
+    match url.and_then(|u| u.strip_prefix("data:")) {
+        Some(data) => {
+            let (header, payload) = data.split_once(',').unwrap_or((data, ""));
+            let mut params = header.split(';');
+            attachment.media_type = params.next().filter(|m| !m.is_empty()).map(str::to_owned);
+            let decoded = if params.any(|p| p == "base64") {
+                crate::inline_bytes::decode_bytes(Some(payload))
+            } else {
+                Err(polylogue_model::AttachmentFailure::InvalidBase64)
+            };
+            crate::inline_bytes::attach(&mut attachment, decoded, blobs);
+        }
+        None => attachment.url = url.filter(|u| !u.is_empty()).map(str::to_owned),
+    }
+    attachment
 }
 
 #[cfg(test)]

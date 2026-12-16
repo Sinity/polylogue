@@ -1,0 +1,3 @@
+{"sessions":[{"id":"claude-ai:inline-bytes-fixture","kind":"main","title":"Synthetic inline bytes","messages":[{"id":"claude-ai:message-1","role":"user","at":"2026-01-01T00:01:00Z","parent":null,"text":"Two pictures."}]}],
+ "attachments":[{"name":null,"media_type":"image/png","stored_size":null,"failure":"invalid_base64"},{"name":null,"media_type":"image/png","stored_size":2,"failure":null}],
+ "counts":{"records":2,"used":{"conversation":1,"human":1},"skipped":{},"unreadable":{}}}

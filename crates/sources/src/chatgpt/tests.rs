@@ -446,40 +446,64 @@ fn project_gpt_and_template_facts_keep_their_conversation_urls() {
 }
 
 #[test]
-fn research_task_fields_are_message_facts_and_keep_the_original_metadata() {
+fn async_task_fields_are_message_facts_and_keep_the_original_metadata() {
+    let request = msg("request", "user", 0.5, text(&["Compare the records"]));
     let mut research = msg("research", "assistant", 1.0, text(&["Research started"]));
     research["metadata"] = json!({"async_task_id":"task-opaque",
         "async_task_title":"Compare the records", "async_task_type":"deep_research",
+        "async_task_original_message_id":"request",
         "future_task_field":{"value":7}});
     let mut partial = msg("partial", "assistant", 2.0, text(&["Still running"]));
     partial["metadata"] = json!({"async_task_id":"", "async_task_title":"Known title"});
+    // A result whose request is in another export keeps the request's ID and
+    // gains no kind the source does not state.
+    let mut report = msg("report", "assistant", 3.0, text(&["The report"]));
+    report["metadata"] = json!({"is_async_task_result_message":true,
+        "async_task_id":"task-two", "async_task_original_message_id":"elsewhere",
+        "async_task_conversation_id":"other-chat",
+        "async_task_created_at":"2026-01-01T00:00:00Z"});
+    let mut plain = msg("plain", "assistant", 4.0, text(&["Ordinary"]));
+    plain["metadata"] = json!({"is_async_task_result_message":false});
     let step = export(&[conv(
         "research-chat",
-        "n2",
-        vec![node("n1", None, research), node("n2", Some("n1"), partial)],
+        "n4",
+        vec![
+            node("n0", None, request),
+            node("n1", Some("n0"), research),
+            node("n2", Some("n1"), partial),
+            node("n3", Some("n2"), report),
+            node("n4", Some("n3"), plain),
+        ],
     )]);
     let rows = &step.output.messages;
     let tasks: Vec<_> = rows
         .iter()
         .flat_map(|row| row.message.blocks.iter())
         .filter_map(|block| match block {
-            Block::Other { type_name, data } if type_name == "research_task" => Some(data),
+            Block::Other { type_name, data } if type_name == "async_task" => Some(data),
+            Block::Other { type_name, .. } if type_name == "research_task" => {
+                panic!("an asynchronous task is not research unless its source says so")
+            }
             _ => None,
         })
         .collect();
     assert_eq!(
         tasks,
         [
-            &json!({"id":"task-opaque", "title":"Compare the records", "kind":"deep_research"}),
+            &json!({"id":"task-opaque", "title":"Compare the records", "kind":"deep_research",
+                "request":"chatgpt:request"}),
             &json!({"title":"Known title"}),
+            &json!({"id":"task-two", "request":"chatgpt:elsewhere",
+                "conversation":"other-chat", "created_at":"2026-01-01T00:00:00Z",
+                "result":true}),
         ]
     );
     assert_eq!(
-        rows[0].message.attrs["metadata"]["future_task_field"],
+        rows[1].message.attrs["metadata"]["future_task_field"],
         json!({"value":7})
     );
     assert!(
-        matches!(&rows[0].message.blocks[0], Block::Text { text } if text == "Research started")
+        matches!(&rows[1].message.blocks[0], Block::Text { text } if text == "Research started")
     );
 }
 
@@ -958,5 +982,83 @@ fn a_thought_keeps_its_summary_apart_from_its_content() {
                 redacted: false,
             },
         ]
+    );
+}
+
+fn result_blocks(step: &crate::parse::ParseStep) -> Vec<&Block> {
+    step.output
+        .messages
+        .iter()
+        .flat_map(|r| &r.message.blocks)
+        .filter(|b| matches!(b, Block::ToolResult { .. }))
+        .collect()
+}
+
+#[test]
+fn a_result_whose_call_is_missing_answers_no_message_that_made_no_call() {
+    // A user question, then an ordinary assistant notice: neither is a call.
+    let mut result = msg("r", "tool", 3.0, text(&["output"]));
+    result["author"]["name"] = json!("python");
+    for parent in ["n-q", "n-notice"] {
+        let c = conv(
+            "c-missing",
+            "n-r",
+            vec![
+                node("n-q", None, msg("q", "user", 1.0, text(&["question"]))),
+                node(
+                    "n-notice",
+                    Some("n-q"),
+                    msg("notice", "assistant", 2.0, text(&["working"])),
+                ),
+                node("n-r", Some(parent), result.clone()),
+            ],
+        );
+        let step = export(&[c]);
+        let [Block::ToolResult { call_id, .. }] = result_blocks(&step).as_slice() else {
+            panic!("one result")
+        };
+        assert_eq!(call_id.as_deref(), None, "result under {parent}");
+    }
+}
+
+#[test]
+fn a_tool_results_transcripts_and_unfamiliar_parts_are_kept() {
+    let mut call = msg("call", "assistant", 2.0, text(&["speak"]));
+    call["recipient"] = json!("voice");
+    let mut result = msg(
+        "r",
+        "tool",
+        3.0,
+        json!({"content_type": "multimodal_text", "parts": [
+            {"content_type": "audio_transcription", "text": "answer"},
+            {"content_type": "future_part", "value": 1}]}),
+    );
+    result["author"]["name"] = json!("voice");
+    let c = conv(
+        "c-parts",
+        "n-r",
+        vec![
+            node("n-call", None, call),
+            node("n-r", Some("n-call"), result),
+        ],
+    );
+    let step = export(&[c]);
+    let [
+        Block::ToolResult {
+            call_id,
+            output,
+            data,
+            ..
+        },
+    ] = result_blocks(&step).as_slice()
+    else {
+        panic!("one result")
+    };
+    assert_eq!(call_id.as_deref(), Some("call"));
+    assert_eq!(output.as_deref(), Some("answer"));
+    assert_eq!(
+        data.as_ref()
+            .and_then(|d| d.pointer("/parts/1/content_type")),
+        Some(&json!("future_part"))
     );
 }

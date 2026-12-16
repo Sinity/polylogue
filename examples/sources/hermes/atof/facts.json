@@ -2,12 +2,12 @@
   "sessions": [],
   "events": [
     {
-      "session": null,
+      "session": "hermes:run-alpha@profile-default",
       "kind": "hermes_tool_start",
       "at": "2026-01-02T03:04:05Z"
     },
     {
-      "session": null,
+      "session": "hermes:run-alpha@profile-default",
       "kind": "hermes_tool_end",
       "at": "2026-01-02T03:04:06Z"
     },

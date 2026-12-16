@@ -1,0 +1,1 @@
+{"type":"user","uuid":"u1","sessionId":"s9","timestamp":"2025-08-01T09:00:00Z","message":{"role":"user","content":[{"type":"text","text":"Two pictures."},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"not base64!"}},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGk="}}]}}

@@ -378,7 +378,9 @@ pub(crate) fn scan_with_known(
                 base
             };
             if !areas.keys().any(|area| root.starts_with(area)) {
-                areas.entry(root).or_insert(None);
+                let own = (root == config.state_dir())
+                    .then_some(&polylogue_sources::locations::OWN_STATE);
+                areas.entry(root).or_insert(own);
             }
         }
     }

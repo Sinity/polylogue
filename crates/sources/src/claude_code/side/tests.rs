@@ -143,7 +143,13 @@ fn tool_results_and_file_snapshots_cite_their_bytes() {
         "/h/.claude/projects/p/s1/tool-results/toolu_9.txt",
         b"big output",
     );
+    assert_eq!(out.events[0].event.kind, "tool_output_file");
     assert_eq!(out.events[0].event.data["ref"], "toolu_9");
+    assert_eq!(out.events[0].event.data["call_id"], "toolu_9");
+    assert_eq!(out.events[0].event.data["file"], "toolu_9.txt");
+    // A background task's output names no call.
+    let out = doc("/h/.claude/projects/p/s1/tool-results/b6pq.txt", b"log");
+    assert_eq!(out.events[0].event.data["call_id"], serde_json::Value::Null);
     let out = doc("/h/.claude/file-history/s1/ab12@v3", b"old text");
     assert_eq!(out.events[0].event.data["path_hash"], "ab12");
     assert_eq!(out.events[0].event.data["version"], "3");
@@ -226,4 +232,27 @@ fn history_lines_that_are_not_prompts_with_readable_sessions_are_unreadable() {
     assert_eq!(step.counts.unreadable.values().sum::<u64>(), 2);
     assert_eq!(step.counts.skipped.values().sum::<u64>(), 1);
     assert!(step.output.events.is_empty());
+}
+
+/// A byte order mark is part of the stored file: the event cites every
+/// byte, and a snapshot's or tool result's size is the file's size.
+#[test]
+fn a_byte_order_mark_is_inside_the_cited_range_and_size() {
+    for (path, body) in [
+        ("/h/.claude/todos/s1-agent-s1.json", &b"{}"[..]),
+        ("/h/.claude/file-history/s1/ab12@v3", b"old text"),
+        (
+            "/h/.claude/projects/p/s1/tool-results/toolu_9.txt",
+            b"output",
+        ),
+    ] {
+        let mut bytes = b"\xEF\xBB\xBF".to_vec();
+        bytes.extend(body);
+        let step = run_document(&SideFile { side: side(path) }, &bytes).unwrap();
+        let event = &step.output.events[0].event;
+        assert_eq!(event.range, Some((0, bytes.len() as u64)), "{path}");
+        if let Some(size) = event.data.get("size") {
+            assert_eq!(size, &serde_json::json!(bytes.len()), "{path}");
+        }
+    }
 }

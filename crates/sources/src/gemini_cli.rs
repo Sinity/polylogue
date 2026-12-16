@@ -10,7 +10,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("gemini-cli", 3);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("gemini-cli", 4);
 
 mod jsonl;
 mod tool_output;
@@ -76,6 +76,8 @@ pub(crate) struct GeminiCli {
     state: SessionState,
     jsonl: bool,
     recording: Option<jsonl::Recording>,
+    /// The ID of the document's first message, which names a subagent chat.
+    first_message: Option<String>,
 }
 
 #[derive(Default)]
@@ -174,12 +176,20 @@ impl ExportParser for GeminiCli {
         item: &mut dyn ItemSink,
     ) -> Result<ScanStats, ScanError> {
         self.state = SessionState::default();
+        self.first_message = None;
         if self.jsonl {
             let (recording, stats) = jsonl::scan(reader, item)?;
+            self.first_message = recording.first_message.clone();
             self.recording = Some(recording);
             return Ok(stats);
         }
+        let first_message = &mut self.first_message;
         let (metadata, stats) = crate::export::scan_nested(reader, &["messages"], |range, raw| {
+            if first_message.is_none() {
+                *first_message = serde_json::from_str::<Json>(raw.get())
+                    .ok()
+                    .and_then(|m| m.str("id").filter(|id| !id.is_empty()).map(str::to_owned));
+            }
             item.push(
                 range,
                 crate::export::ItemOrder {
@@ -204,6 +214,7 @@ impl ExportParser for GeminiCli {
                 mut records,
                 project_range,
                 kind_range,
+                first_message: _,
             } = recording;
             if let Some(doc) = metadata {
                 self.start_session(&doc, &mut Sink::new(&mut output, &mut records));
@@ -340,11 +351,12 @@ impl GeminiCli {
                 .records
                 .record("session", &RecordOutcome::unreadable("not an object"));
         }
-        let Some(sid) = doc
-            .str("sessionId")
-            .filter(|s| !s.is_empty())
-            .and_then(|s| session_id(ORIGIN, s))
-        else {
+        let Some(stated_id) = doc.str("sessionId").filter(|s| !s.is_empty()) else {
+            return sink
+                .records
+                .record("session", &RecordOutcome::unreadable("no sessionId"));
+        };
+        let Some(parent) = session_id(ORIGIN, stated_id) else {
             return sink
                 .records
                 .record("session", &RecordOutcome::unreadable("no sessionId"));
@@ -355,6 +367,34 @@ impl GeminiCli {
         let kind = match stated_kind {
             Some("subagent") => SessionKind::Subagent,
             _ => SessionKind::Main,
+        };
+        // A subagent chat carries its parent's sessionId. It is its own
+        // session, named by its first message, spawned by the parent. Main
+        // documents sharing a sessionId are segments of one resumed session.
+        let sid = if kind == SessionKind::Subagent {
+            let Some(sid) = self
+                .first_message
+                .as_deref()
+                .and_then(|first| session_id(ORIGIN, &format!("{stated_id}/{first}")))
+            else {
+                return sink.records.record(
+                    "session",
+                    &RecordOutcome::skipped("subagent chat with no message yet"),
+                );
+            };
+            sink.out.links.push(polylogue_model::Link {
+                kind: polylogue_model::LinkKind::Spawn,
+                copies_prefix: false,
+                reason: None,
+                parent,
+                child: sid.clone(),
+                branch_point: None,
+                call_id: None,
+                evidence: "subagent_document".into(),
+            });
+            sid
+        } else {
+            parent
         };
         if let Some(unknown) = stated_kind.filter(|kind| !matches!(*kind, "main" | "subagent")) {
             let (at, time_accuracy) = crate::time::parts(None);

@@ -61,7 +61,15 @@ pub(crate) fn capture(raw: &Json, native: Option<&str>, sink: &mut Sink<'_>) {
         );
         return;
     };
-    for at in turns.iter().filter_map(|turn| time(turn.get(4))) {
+    // Turns of another conversation are refused below and must not move
+    // this conversation's start or choose its shown path.
+    let owned =
+        |turn: &&Json| turn.pointer("/0/0").and_then(Json::as_str) == Some(conversation.as_str());
+    for at in turns
+        .iter()
+        .filter(owned)
+        .filter_map(|turn| time(turn.get(4)))
+    {
         session
             .offer_start(at.timestamp(), at.accuracy())
             .expect("decoded source time is valid");
@@ -70,7 +78,7 @@ pub(crate) fn capture(raw: &Json, native: Option<&str>, sink: &mut Sink<'_>) {
     sink.records.record("conversation", &RecordOutcome::Used);
     // Oldest first, so positions follow the conversation.
     for turn in turns.iter().rev() {
-        if turn.pointer("/0/0").and_then(Json::as_str) != Some(conversation.as_str()) {
+        if !owned(&turn) {
             sink.records.record(
                 "turn",
                 &RecordOutcome::unreadable("turn of another conversation"),
@@ -86,7 +94,8 @@ pub(crate) fn capture(raw: &Json, native: Option<&str>, sink: &mut Sink<'_>) {
     }
     // The newest turn's chosen reply ends the conversation's shown path.
     if let Some(leaf) = turns
-        .first()
+        .iter()
+        .find(owned)
         .and_then(|turn| turn.pointer("/3/3"))
         .and_then(Json::as_str)
         .and_then(|id| message_id(ORIGIN, id))

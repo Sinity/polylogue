@@ -91,7 +91,17 @@ pub fn metadata(
         })
         .map(|_| ());
     }
-    let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::new(reader));
+    // The names sidecar is read like every other input: after a UTF-8
+    // byte-order mark.
+    let mut reader = reader;
+    let mut head = Vec::new();
+    (&mut reader)
+        .take(crate::document::BYTE_ORDER_MARK.len() as u64)
+        .read_to_end(&mut head)
+        .map_err(|e| ScanError::Input(serde_json::Error::io(e)))?;
+    let reader = std::io::Cursor::new(crate::document::after_byte_order_mark(&head).to_vec())
+        .chain(std::io::BufReader::new(reader));
+    let mut de = serde_json::Deserializer::from_reader(reader);
     de.deserialize_map(Names(&mut emit))
         .map_err(ScanError::Malformed)?;
     de.end().map_err(ScanError::Malformed)?;

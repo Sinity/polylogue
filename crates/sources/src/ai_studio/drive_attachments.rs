@@ -112,6 +112,22 @@ impl AssetBody {
     }
 }
 
+/// How a prompt's attachments find their bodies: captured beside the Drive
+/// revision, or in the Takeout container that held the prompt.
+pub const RULE: crate::origin::PromptAttachments = crate::origin::PromptAttachments {
+    body_origin: ORIGIN,
+    prompt_id,
+    body_prefix: asset_prefix,
+    body: |path| {
+        AssetBody::from_path(path).map(|body| crate::origin::AttachmentBody {
+            hash: body.hash,
+            size: body.size,
+            mime: body.mime,
+        })
+    },
+    container_members: "Takeout/Drive/Google AI Studio/*",
+};
+
 pub fn recognize(path: &Path, _: &crate::document::Head<'_>) -> bool {
     AssetBody::from_path(path).is_some()
 }

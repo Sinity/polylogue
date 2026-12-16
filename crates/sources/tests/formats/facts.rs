@@ -48,7 +48,29 @@ fn parser_outputs_match_the_hand_written_facts() {
                 continue;
             }
         };
-        let mut parsed = projection(&step.output, &origin, facts.get("events").is_some());
+        // Message attributes are compared only for the names the facts list.
+        let attributes: Vec<String> = facts
+            .get("message_attributes")
+            .and_then(Value::as_array)
+            .map(|names| {
+                names
+                    .iter()
+                    .filter_map(|n| n.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut parsed = projection(
+            &step.output,
+            &origin,
+            facts.get("events").is_some(),
+            &attributes,
+        );
+        if let Some(names) = facts.get("message_attributes") {
+            parsed["message_attributes"] = names.clone();
+        }
+        if facts.get("attachments").is_some() {
+            parsed["attachments"] = attachments(&step.output);
+        }
         if facts.get("counts").is_some() {
             parsed["counts"] = json!({
                 "records": step.counts.records,
@@ -73,7 +95,7 @@ fn parser_outputs_match_the_hand_written_facts() {
 
 /// The parse in the shape of `facts.json`. Events are part of it only when
 /// the facts list them.
-fn projection(output: &Output, origin: &str, with_events: bool) -> Value {
+fn projection(output: &Output, origin: &str, with_events: bool, attributes: &[String]) -> Value {
     let mut sessions: BTreeMap<String, Session> = BTreeMap::new();
     for session in &output.sessions {
         sessions
@@ -129,7 +151,7 @@ fn projection(output: &Output, origin: &str, with_events: bool) -> Value {
             .collect();
         value.insert(
             "messages".into(),
-            Value::Array(session_messages(rows, &ended)),
+            Value::Array(session_messages(rows, &ended, attributes)),
         );
         session_values.push(Value::Object(value));
     }
@@ -200,12 +222,33 @@ fn projection(output: &Output, origin: &str, with_events: bool) -> Value {
     Value::Object(facts)
 }
 
+/// Every message attachment in source order: its name, media type, the size
+/// of the stored bytes and why a recorded byte claim could not be read.
+/// Part of the parse only when the facts list attachments.
+fn attachments(output: &Output) -> Value {
+    output
+        .messages
+        .iter()
+        .flat_map(|row| &row.message.blocks)
+        .flat_map(Block::attachments)
+        .map(|attachment| {
+            json!({
+                "name": attachment.name,
+                "media_type": attachment.media_type,
+                "stored_size": attachment.blob.and(attachment.size),
+                "failure": attachment.failure.map(|failure| failure.as_str()),
+            })
+        })
+        .collect()
+}
+
 /// One session's messages, with each call's result found by its call ID
 /// among all the session's results. A call that ran on after its result was
 /// written (a background task) shows the outcome it ended with.
 fn session_messages(
     rows: &[(&polylogue_model::MessageRow, bool)],
     ended: &BTreeMap<&str, &polylogue_model::ToolOutcome>,
+    attributes: &[String],
 ) -> Vec<Value> {
     let mut results: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
     let mut call_ids = Vec::new();
@@ -261,6 +304,13 @@ fn session_messages(
                 },
             );
             value.insert("text".into(), json!(joined_text(&message.blocks)));
+            if !attributes.is_empty() {
+                let listed: Map<String, Value> = attributes
+                    .iter()
+                    .filter_map(|name| Some((name.clone(), message.attrs.get(name)?.clone())))
+                    .collect();
+                value.insert("attributes".into(), Value::Object(listed));
+            }
             let thinking: Vec<&str> = message
                 .blocks
                 .iter()

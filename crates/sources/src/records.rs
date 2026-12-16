@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 /// A parse step's record counts. Parsers supply record outcomes and field
 /// declarations; only the framework can finish and expose the counts.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Records {
     counts: RecordCounts,
     /// Line inputs count their records while splitting them. Document parsers discover
@@ -21,7 +21,7 @@ pub struct Records {
 }
 
 /// The public part of a wire key common to all paths of a record.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Scope {
     kind: Cow<'static, str>,
     table: Option<String>,

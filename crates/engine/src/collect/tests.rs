@@ -925,3 +925,129 @@ fn reconciliation_reuses_classification_for_unchanged_known_files() {
     assert!(!third.found.iter().any(|f| f.path == tracked));
     assert!(third.found.iter().any(|f| f.path == added));
 }
+
+/// A declared file that cannot be read is reported under its own path, its
+/// root's other files continue, and a declined file repaired in place
+/// becomes collected and readable on the next pass of the same engine
+/// (docs/capture.md, Every file in one class).
+#[test]
+fn an_unreadable_declared_file_is_isolated_and_a_repaired_one_becomes_collected() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    let w = polylogue_testkit::ClaudeHome::new();
+    std::fs::create_dir_all(w.file("x").parent().unwrap()).unwrap();
+    w.append(
+        "5f0c1d2e-0000-4000-8000-00000000000a.jsonl",
+        &polylogue_testkit::claude_user("u1", "valid-one", "readable neighbour"),
+    );
+    let broken = w.file("5f0c1d2e-0000-4000-8000-00000000000b.jsonl");
+    std::fs::write(&broken, b"not json\n").unwrap();
+    let locked = w.file("5f0c1d2e-0000-4000-8000-00000000000c.jsonl");
+    std::fs::write(&locked, polylogue_testkit::claude_user("u3", "locked", "x")).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Opening a mode-0 file succeeds only for a privileged user.
+    let enforced = std::fs::File::open(&locked).is_err();
+    let (mut e, _lock) = crate::import::tests::engine(&w, 64);
+    e.run_until_idle().unwrap();
+    assert_eq!(w.texts("valid-one"), ["readable neighbour"]);
+    let classes = |scan: &Scan| {
+        let mut rows: Vec<_> = coverage(scan)
+            .into_iter()
+            .filter(|row| row.pattern == "projects/*/*.jsonl")
+            .map(|row| (row.class, row.reason, row.files))
+            .collect();
+        rows.sort();
+        rows
+    };
+    let scan = scan_with_file_counts(&e.config);
+    if enforced {
+        assert!(scan.unreadable.contains(&locked), "{:?}", scan.unreadable);
+        assert!(
+            scan.errors
+                .iter()
+                .any(|failure| failure.subject == locked.display().to_string()),
+            "{:?}",
+            scan.errors
+        );
+        assert!(classes(&scan).contains(&(
+            Class::Declined,
+            Some("could not read the input to identify its format".to_owned()),
+            1
+        )));
+        // Only the root holding the unreadable file is incomplete.
+        let incomplete: Vec<_> = scan
+            .roots
+            .iter()
+            .filter(|root| root.status == Accessibility::Incomplete)
+            .map(|root| PathBuf::from(std::ffi::OsStr::from_bytes(&root.path_bytes)))
+            .collect();
+        assert_eq!(incomplete.len(), 1, "{incomplete:?}");
+        assert!(locked.starts_with(&incomplete[0]));
+    }
+    assert!(classes(&scan).contains(&(
+        Class::Declined,
+        Some("content does not match the claude-code format".to_owned()),
+        1
+    )));
+    // Repaired in place: the same engine collects it and reads its session.
+    std::fs::write(
+        &broken,
+        polylogue_testkit::claude_user("u2", "repaired", "now readable"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+    e.run_until_idle().unwrap();
+    assert_eq!(w.texts("repaired"), ["now readable"]);
+    let scan = scan_with_file_counts(&e.config);
+    assert_eq!(classes(&scan), [(Class::Collected, None, 3)]);
+}
+
+#[test]
+fn polylogue_own_and_earlier_state_files_are_ignored_and_an_unmatched_spool_stays_unrecognized() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    let mut config = crate::test_config();
+    config.home = home.home.clone();
+    config.tool_dirs.clear();
+    let state = config.state_dir();
+    let write = |relative: &str, body: &[u8]| {
+        let path = state.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, body).unwrap();
+    };
+    write("hooks/4104.ndjson", b"{\"event\":\"x\"}\n");
+    // What the daemon, the browser host and the Drive collector keep.
+    write("daemon.lock", b"");
+    write("browser-capture/chatgpt/c1.lock", b"");
+    write("drive/token.json", b"{}");
+    write("drive/ai-studio/.pending/p1.json", b"{}");
+    // What an earlier Polylogue left behind.
+    write("index.sqlite", b"x");
+    write("runs.json", b"[]");
+    write("mcp-call-log/a1/1.json", b"{}");
+    write("backup-attestations/k/1.key", b"k");
+    write("hooks/.writers/12", b"");
+    // A spool whose name no declared pattern knows stays visible.
+    write("hooks/4105.jsonl", b"{}\n");
+    write("new-spool/a.jsonl", b"{}\n");
+    let scan = scan_with_file_counts(&config);
+    let rows: Vec<_> = coverage(&scan)
+        .into_iter()
+        .filter(|row| row.root == state)
+        .map(|row| (row.class, row.pattern, row.files))
+        .collect();
+    let unrecognized: Vec<_> = rows
+        .iter()
+        .filter(|(class, ..)| *class == Class::Unrecognized)
+        .map(|(_, pattern, files)| (pattern.as_str(), *files))
+        .collect();
+    assert_eq!(
+        unrecognized,
+        [("hooks/**/*.jsonl", 1), ("new-spool/**/*.jsonl", 1)]
+    );
+    let ignored: u64 = rows
+        .iter()
+        .filter(|(class, ..)| *class == Class::Ignored)
+        .map(|(_, _, files)| *files)
+        .sum();
+    assert_eq!(ignored, 9);
+}
