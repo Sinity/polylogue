@@ -600,9 +600,9 @@ pub fn markdown_blocks(source: &str) -> Vec<Block> {
 /// Normalize a file stem or wiki title to a Page name.
 pub fn page_name(title: &str) -> String {
     title
-        .split(|c: char| !c.is_ascii_alphanumeric())
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
-        .map(str::to_ascii_lowercase)
+        .map(str::to_lowercase)
         .collect::<Vec<_>>()
         .join("-")
 }

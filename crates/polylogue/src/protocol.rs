@@ -108,6 +108,7 @@ pub mod import {
     #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
     #[serde(deny_unknown_fields)]
     pub struct Arguments {
+        /// A single .md or .markdown file creates or checks in a Page unless --origin selects a provider format.
         /// Files or directories on the daemon host (relative paths need the caller's working directory), or one web chat's name (chatgpt, claude-ai, gemini, grok) to import its history through the browser extension; a file named like one is ./chatgpt
         #[serde(default)]
         #[schemars(extend("argument_form" = "words"))]

@@ -241,6 +241,10 @@ fn copy() -> WorkingCopy {
                     text: "> quoted".into(),
                 },
             },
+            Block {
+                slot: Some("s5@s5".into()),
+                body:BlockBody::Excerpt{text:"夏\nÅ".into()},
+            },
         ],
     }
 }
@@ -287,4 +291,18 @@ fn text_without_a_slot_comment_is_new_and_a_bad_header_is_refused() {
         parse_working_copy("---\npage: x\nshape: y\n---\n"),
         Err(TextError::WorkingCopy { line: 3, .. })
     ));
+}
+
+#[test]
+fn wiki_titles_keep_distinct_letters_and_skip_examples() {
+    let text = "[[Łódź]] [[東京|Tokyo]] and `[[Łódź]]`\n\n```\n[[東京]]\n```";
+    assert_eq!(
+        wiki_links(text),
+        "[Łódź](page:łódź) [Tokyo](page:東京) and `[[Łódź]]`\n\n```\n[[東京]]\n```"
+    );
+    for title in ["Łódź", "東京"] {
+        let name = page_name(title);
+        assert!(crate::annotation::values::valid_page_name(&name));
+        assert!(crate::Reference::parse(&format!("page:{name}")).is_ok());
+    }
 }

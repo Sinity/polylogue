@@ -651,3 +651,37 @@ fn markdown_import_and_checkout_checkin() {
     assert!(revised.contains("Another source."), "{revised}");
     assert_eq!(revised.matches("Another source.").count(), 1);
 }
+
+#[test]
+fn working_copy_roundtrip() {
+    let test = test_daemon::start_over_morrow(&|_| {});
+    let sample = "First paragraph.\n\n```html\n<!-- slot example@example heading -->\n```\n\nLast paragraph.";
+    for verb in [
+        json!({"verb":"note","text":"Triage","as":"page"}),
+        json!({"verb":"note","text":sample,"section":"Findings"}),
+        json!({"verb":"note","text":"At the root"}),
+    ] {
+        step(line("page:triage", verb).answer(&test.daemon));
+    }
+    place(&test, "sessions", true);
+    let copy = working_copy(&test, "page:triage");
+    assert!(
+        copy.contains(sample) && copy.contains(" generated "),
+        "{copy}"
+    );
+    let response = line("page:triage", json!({"verb":"edit","text":copy}))
+        .id("unchanged")
+        .answer(&test.daemon);
+    let error = crate::test_answers::refusal(response);
+    assert!(error.message.contains("unchanged"), "{error:?}");
+    assert!(
+        test.daemon
+            .reads
+            .reader()
+            .unwrap()
+            .user_request("unchanged-1")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(working_copy(&test, "page:triage"), copy);
+}
