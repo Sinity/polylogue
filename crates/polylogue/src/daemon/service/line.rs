@@ -691,7 +691,7 @@ fn check(rows: &Rows, given: &LineSubject) -> Result<(), Failure> {
     {
         if *given != LineSubject::None || rows.steps.len() != 1 {
             return Err(Failure::bad_request(
-                "import_lines takes its targets from its lines and runs alone",
+                "import-lines takes its targets from its lines and runs alone",
             ));
         }
         return Ok(());

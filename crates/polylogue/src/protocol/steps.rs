@@ -152,7 +152,7 @@ pub struct NoteStep {
     pub brief: Option<String>,
 }
 
-/// `import_lines LINES`: import newline-delimited annotation statements as one write.
+/// `import-lines LINES`: import newline-delimited annotation statements as one write.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImportLinesStep {

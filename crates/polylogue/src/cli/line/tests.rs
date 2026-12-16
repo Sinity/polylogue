@@ -665,7 +665,7 @@ fn empty_standard_input_is_refused_rather_than_read_as_the_usual_rows() {
 
 #[test]
 fn annotation_lines_take_targets_from_standard_input() {
-    let input = parsed(&["import_lines", "-"]);
+    let input = parsed(&["import-lines", "-"]);
     assert!(input.selection.is_none());
     assert_eq!(input.steps[0].stdin.as_deref(), Some("lines"));
 }
