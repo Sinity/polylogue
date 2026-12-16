@@ -501,3 +501,33 @@ fn known_usage_is_a_lower_bound_when_response_boundaries_are_unknown() {
     assert_eq!(segment.responses["api_nusd"].unknown_items, 0);
     assert!(segment.responses["api_nusd"].lower_bound);
 }
+
+#[test]
+fn cycle_credits_count_observed_drops_across_sources_without_crossing_plans() {
+    let mut f = WriterArchive::new();
+    setting_at(&f, START, &plan("first", None));
+    setting_at(&f, START + 5 * DAY, &plan("second", None));
+    let s = "codex:balances";
+    let mut report = event(s, polylogue_model::reports::QUOTA_REPORT, START + DAY, None);
+    report.data = json!({"report_id":"drop","sample":{"credits":"7"},"measured_at":null});
+    f.events = vec![report];
+    f.write_session(
+        session(s),
+        [(0, "10"), (2, "20"), (3, "18"), (5, "4"), (6, "3")]
+            .into_iter()
+            .map(|(day, balance)| {
+                let mut m = observed(s, &format!("d{day}"), Some(START + day * DAY), Some(1));
+                m.production.quota = Some(polylogue_model::QuotaSample {
+                    credits: Some(balance.into()),
+                    ..Default::default()
+                });
+                m
+            })
+            .collect(),
+    );
+    let pool = f.reads().unwrap();
+    let r = pool.reader().unwrap();
+    let x = outlook(&r, &Selection::default(), START + 6 * DAY, "example").unwrap();
+    assert_eq!(x.segments[0].observed_credits_used, Some(5.0));
+    assert_eq!(x.segments[1].observed_credits_used, None);
+}
