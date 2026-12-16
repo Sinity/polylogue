@@ -520,7 +520,7 @@ impl crate::Reader<'_> {
                 })
                 .transpose()?;
             kept.push(SavedResultSummary {
-                registration,
+                registration: registration.map(Box::new),
                 result: Reference::Result {
                     id: row.id.clone(),
                     row: None,

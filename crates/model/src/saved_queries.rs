@@ -82,7 +82,7 @@ pub struct SavedRevision {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct SavedResultSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub registration: Option<Registration>,
+    pub registration: Option<Box<Registration>>,
     pub result: String,
     pub rows: u64,
     pub at: crate::Timestamp,

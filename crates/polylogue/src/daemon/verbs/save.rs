@@ -128,7 +128,7 @@ fn reply(
         let mut report = result
             .save
             .expect("Save transaction returns its resolved outcomes");
-        report.saved_rows.registration = registration;
+        report.saved_rows.registration = registration.map(Box::new);
         report.repeat |= result.outcome.repeat;
         StepAnswer::Saved(report)
     })
