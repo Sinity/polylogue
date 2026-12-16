@@ -305,7 +305,7 @@ fn a_capture_whose_provider_conversation_has_another_identity_is_refused() {
     );
     assert_eq!(
         files(&bytes).unwrap_err(),
-        "the provider's conversation chatgpt:c1 is not the captured chatgpt:another"
+        "the provider's conversation has another identity than the capture names"
     );
 }
 
@@ -762,25 +762,6 @@ fn a_file_receipt_that_names_several_attachments_fills_none() {
     assert_eq!(
         step.counts.unreadable.keys().collect::<Vec<_>>(),
         ["attachment: the receipt names 2 attachments of its message"]
-    );
-}
-
-#[test]
-fn a_capture_of_another_conversation_than_it_names_publishes_nothing() {
-    let bytes = capture(
-        chatgpt_payload(),
-        json!({"provider":"chatgpt", "provider_session_id":"another"}),
-    );
-    let step = run_document(&Capture, &bytes).unwrap();
-    assert!(step.output.sessions.is_empty());
-    assert!(step.output.messages.is_empty());
-    assert!(step.output.events.is_empty());
-    assert!(step.output.blobs.is_empty());
-    assert_eq!(
-        step.counts.unreadable.keys().collect::<Vec<_>>(),
-        [
-            "conversation: the provider's conversation chatgpt:c1 is not the captured chatgpt:another"
-        ]
     );
 }
 

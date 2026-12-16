@@ -457,11 +457,6 @@ impl DocumentParser for Capture {
         let first_message = sink.out.messages.len();
         let first_session = sink.out.sessions.len();
         let mut elsewhere = false;
-        // What the counts and rows were before the provider's conversation
-        // was read, to take it back when it is another conversation.
-        let counted = native
-            .is_some()
-            .then(|| (sink.records.clone(), lengths(sink.out)));
         sink.records
             .set_wire_origin(native.map(NativeShape::origin));
         // An observation names the conversation its receipt acknowledges;
@@ -549,28 +544,6 @@ impl DocumentParser for Capture {
             }
         }
         sink.records.set_wire_origin(None);
-        // The provider's JSON is of another conversation than the capture
-        // names (a stale response): none of it, nor the capture's own facts
-        // about the conversation it names, is this conversation's.
-        if let (Some(shape), Some((records, lengths))) = (native, counted)
-            && let Some(declared) = capture
-                .pointer("/session/provider_session_id")
-                .and_then(Json::as_str)
-                .and_then(|id| session_id(shape.origin(), id))
-            && let Some(found) = sink.out.sessions[first_session..]
-                .iter()
-                .find(|s| s.id != declared)
-        {
-            let reason = format!(
-                "the provider's conversation {} is not the captured {declared}",
-                found.id
-            );
-            *sink.records = records;
-            truncate(sink.out, lengths);
-            return sink
-                .records
-                .record("conversation", &RecordOutcome::unreadable(reason));
-        }
         let session = sink.out.sessions.last().map(|s| s.id.clone()).or_else(|| {
             let native = capture.pointer("/session/provider_session_id")?.as_str()?;
             session_id(origin, native)
@@ -1024,65 +997,6 @@ fn attach_files(capture: &Json, origin: &str, first_message: usize, sink: &mut S
             row.message.blocks.extend(attachment(a, direction, stored));
         }
     }
-}
-
-/// The number of each kind of row in `out`.
-fn lengths(out: &Output) -> [usize; 11] {
-    let Output {
-        sessions,
-        messages,
-        documents,
-        fragments,
-        events,
-        links,
-        aliases,
-        copies,
-        background,
-        blobs,
-        repo_lookups,
-    } = out;
-    [
-        sessions.len(),
-        messages.len(),
-        documents.len(),
-        fragments.len(),
-        events.len(),
-        links.len(),
-        aliases.len(),
-        copies.len(),
-        background.len(),
-        blobs.len(),
-        repo_lookups.len(),
-    ]
-}
-
-/// Drops the rows added to `out` since it had `lengths` rows of each kind.
-fn truncate(out: &mut Output, lengths: [usize; 11]) {
-    let Output {
-        sessions,
-        messages,
-        documents,
-        fragments,
-        events,
-        links,
-        aliases,
-        copies,
-        background,
-        blobs,
-        repo_lookups,
-    } = out;
-    let [s, m, d, f, e, l, a, c, b, x, r] = lengths;
-    sessions.truncate(s);
-    messages.truncate(m);
-    documents.truncate(d);
-    fragments.truncate(f);
-    events.truncate(e);
-    links.truncate(l);
-    aliases.truncate(a);
-    copies.truncate(c);
-    background.truncate(b);
-    blobs.truncate(x);
-    repo_lookups.truncate(r);
 }
 
 /// A provider file ID without the pointer scheme a receipt or export may
