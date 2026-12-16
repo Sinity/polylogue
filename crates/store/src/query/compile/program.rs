@@ -7,6 +7,10 @@ use polylogue_query::filter::{Filter, SpecialCondition, Test};
 /// The activity of a logical session, stored on its root (`lineage.rs`).
 const LOGICAL_ACTIVITY: &str = "{s}.logical_active_at";
 
+// Accepted references name physical roots. Keep the scope of the displayed
+// activity in the native path so hydration need not replay the selection.
+const LOGICAL_ACTIVITY_PATH: &str = "logical.last_active";
+
 /// One selection's SQL while it is lowered: its rows, conditions and stages.
 struct SelectionSql<'s> {
     scope: RowContext,
@@ -502,7 +506,15 @@ impl<'a> Compiler<'a> {
                     | Unit::Deliveries
             )
         {
-            self.current_fields = Some(cols.iter().map(|col| col.4.clone()).collect());
+            let mut paths: Vec<_> = cols.iter().map(|col| col.4.clone()).collect();
+            if self.is_logical(scope) {
+                for (column, path) in cols.iter().zip(&mut paths) {
+                    if column.0 == "last_active" && column.1 == scope.a.expand(LOGICAL_ACTIVITY) {
+                        *path = LOGICAL_ACTIVITY_PATH.to_owned();
+                    }
+                }
+            }
+            self.current_fields = Some(paths);
         }
         let keyed = parts.purpose.answer && parts.measure.is_none();
         if ranking.is_some() {
@@ -1175,6 +1187,14 @@ pub(crate) fn native_projection(
         .is_some_and(|field| !field.starts_with('+'))
     {
         cols.clear();
+    }
+    if unit == Unit::Sessions {
+        for (column, path) in cols.iter_mut().zip(paths) {
+            if column.0 == "last_active" && path == LOGICAL_ACTIVITY_PATH {
+                column.1 = scope.a.expand(LOGICAL_ACTIVITY);
+                column.4 = path.clone();
+            }
+        }
     }
     for field in paths.iter().skip(cols.len()) {
         cols.push(compiler.output_field(&scope, field)?);

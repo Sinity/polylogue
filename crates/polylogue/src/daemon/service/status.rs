@@ -171,14 +171,17 @@ pub(crate) struct StatusSnapshot {
     read_end: std::sync::Mutex<Option<(std::time::Instant, std::time::Duration)>>,
 }
 
-/// Whether `missing` names stored files still being read
+/// Whether stored files are still being read or their rows still being composed
 /// ([`StatusSnapshot::catching_up`]).
 fn shows_catch_up(missing: &[Missing]) -> bool {
     use polylogue_model::missing::MissingKind;
     missing.iter().any(|item| {
         matches!(
             item.kind,
-            MissingKind::FilesNotRead | MissingKind::FilesReadAgain | MissingKind::IndexBuilding
+            MissingKind::FilesNotRead
+                | MissingKind::FilesReadAgain
+                | MissingKind::Composition
+                | MissingKind::IndexBuilding
         )
     })
 }
