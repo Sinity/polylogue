@@ -359,12 +359,17 @@ impl WriterArchive {
     pub(crate) fn with_memory_budget(budget: crate::archive::MemoryBudget) -> Self {
         let dir = tempfile::tempdir().expect("temporary directory");
         let root = dir.path().join("archive");
-        Self::open(
+        let archive = Self::open(
             dir,
             &root,
             polylogue_model::Catalog::builtin_shared(),
             budget,
-        )
+        );
+        // A serving index, as after a daemon's first catch-up: it keeps
+        // every derived column as each write changes it.
+        archive.writer.index_filled();
+        archive.writer.flush().expect("flush the filled index");
+        archive
     }
 
     /// An archive at `root`, for a test that serves it once this value is
@@ -700,6 +705,50 @@ impl WriterArchive {
         }
         .expect("flush");
         assert!(report.errors.is_empty(), "{report:?}");
+        self.assert_statements_apart();
+    }
+
+    /// Each statement's stored `apart` is what its message row says now:
+    /// composition finds a session's parent readers by it alone.
+    fn assert_statements_apart(&self) {
+        let index = rusqlite::Connection::open(self.archive.paths.index_db()).unwrap();
+        // A fill from empty sets `apart` at its end.
+        let filling: bool = index
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE key='index_start')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if filling {
+            return;
+        }
+        let wrong: Vec<(String, String, Option<i64>, Option<i64>)> = index
+            .prepare(
+                "SELECT p.session_id, p.message_id, p.apart, expected FROM (
+                   SELECT p.pk,
+                     CASE WHEN m.pk IS NULL THEN 2
+                          WHEN m.session_pk IS NOT shown.pk THEN 2
+                          WHEN p.hash <> selected.hash THEN 1 END AS expected
+                   FROM message_parse p
+                   LEFT JOIN message m ON m.pk=p.message_pk
+                   LEFT JOIN message_parse selected ON selected.pk=m.statement_pk
+                   LEFT JOIN session shown ON shown.id=coalesce(
+                     (SELECT b.session_id FROM session_binding b WHERE b.alias=p.session_id),
+                     p.session_id)
+                 ) e JOIN message_parse p ON p.pk=e.pk WHERE p.apart IS NOT e.expected",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                <(String, String, Option<i64>, Option<i64>)>::try_from(r)
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            wrong.is_empty(),
+            "statements whose apart is stale: {wrong:?}"
+        );
     }
 
     /// Parses the whole stored chain of `input` again into `s` and

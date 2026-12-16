@@ -83,14 +83,18 @@ fn the_sessions_an_input_states_are_found_by_the_inputs_key() {
 #[test]
 fn statements_named_by_a_message_id_are_found_by_it() {
     for sql in [
-        "SELECT * FROM message_parse WHERE message_id='x' AND hash=X'00'",
-        "SELECT DISTINCT input_pk FROM message_parse WHERE message_id='x'",
-        "SELECT * FROM current_message_parse WHERE message_id='x'",
+        "SELECT * FROM message_parse WHERE pl_id_key(message_id)=pl_id_key('x')
+         AND message_id='x' AND hash=X'00'",
+        "SELECT DISTINCT input_pk FROM message_parse
+         WHERE pl_id_key(message_id)=pl_id_key('x') AND message_id='x'",
+        "SELECT * FROM current_message_parse
+         WHERE pl_id_key(message_id)=pl_id_key('x') AND message_id='x'",
         "SELECT count(*) FROM message_parse source JOIN input_key r ON r.pk=source.input_pk
-         WHERE source.message_id='x'",
-        "SELECT DISTINCT session.id FROM message_parse source
-         JOIN session_name stated ON stated.stated_id=source.session_id
-         JOIN session ON session.pk=stated.session_pk WHERE source.message_id='x'",
+         WHERE pl_id_key(source.message_id)=pl_id_key('x') AND source.message_id='x'",
+        crate::query::references::message_sessions("x")
+            .0
+            .replace("?1", "'x'")
+            .as_str(),
     ] {
         searches_only(sql);
     }
@@ -166,4 +170,36 @@ fn the_writer_finds_statements_by_chain_session_and_stated_id() {
             "{plan:#?}"
         );
     }
+}
+
+/// A session's repository is looked up by its directories: the stored
+/// statements of those directories are found through `repository_path`
+/// before they are ranked, in the summary and in the repositories facet.
+#[test]
+fn repository_lookups_seek_the_directories_above_a_path() {
+    let summary = plan(&format!(
+        "SELECT remote FROM ({}) ORDER BY length(path) DESC LIMIT 1",
+        crate::repo_lookup::shown("pl_directories_above('/a/b/c')")
+    ));
+    assert!(
+        summary
+            .iter()
+            .any(|step| step.contains("USING INDEX repository_path (path=?)")),
+        "{summary:#?}"
+    );
+    assert!(
+        !summary.iter().any(|step| step.starts_with("SCAN r")),
+        "{summary:#?}"
+    );
+    let facet = plan(&crate::measure::facets::repositories());
+    assert!(
+        facet
+            .iter()
+            .any(|step| step.contains("USING INDEX repository_path (path=?)")),
+        "{facet:#?}"
+    );
+    assert!(
+        !facet.iter().any(|step| step.starts_with("SCAN r")),
+        "{facet:#?}"
+    );
 }

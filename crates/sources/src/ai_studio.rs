@@ -15,14 +15,14 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("ai-studio", 4);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("ai-studio", 5);
 
 use crate::document::first_byte;
 use crate::document::{Sink, first_key, message_id, session_id, time_of};
 use crate::export::{ExportParser, ExportState, ItemSink, ScanError, ScanStats};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
-use crate::parse::{MessageRow, Output, Parse};
+use crate::parse::{Output, Parse};
 use crate::{RecordOutcome, Records};
 use polylogue_model::{
     Attachment, AttachmentDirection, Block, ErrorReason, Event, IdKind, Json, Link, LinkKind,
@@ -289,10 +289,6 @@ static CHUNK_FIELDS: Fields = Fields::new(
 );
 
 impl ExportParser for AiStudio {
-    fn message_range(&self, message: &Message) -> Option<std::ops::Range<u64>> {
-        (message.role == Role::System).then_some(0..self.state.length)
-    }
-
     fn scan(
         &mut self,
         _input: &str,
@@ -436,7 +432,13 @@ impl AiStudio {
                     .and_then(|id| message_id(ORIGIN, &message_key(&self.native, "id", id)))
                     .or_else(|| self.state.previous.clone());
                 self.state.previous = Some(message.id.clone());
-                sink.push_message(id_kind, message);
+                // A system instruction is the whole prompt's, wherever it
+                // is stated.
+                if message.role == Role::System {
+                    sink.push_message_at(0..self.state.length, id_kind, message);
+                } else {
+                    sink.push_message(id_kind, message);
+                }
                 sink.records.record(&kind, &RecordOutcome::Used);
             }
             Err(d) => {
@@ -482,33 +484,28 @@ impl AiStudio {
                 data,
             }
         };
-        sink.out.push_event(whole_prompt(
+        sink.push_event(whole_prompt(
             "run_settings",
             doc.get("runSettings").cloned().unwrap_or(Json::Null),
         ));
         let mut attrs = crate::fields::attributes(&doc, &DOCUMENT_FIELDS);
         attrs.remove("runSettings");
         if !attrs.is_empty() {
-            sink.out
-                .push_event(whole_prompt("prompt_metadata", Json::Object(attrs)));
+            sink.push_event(whole_prompt("prompt_metadata", Json::Object(attrs)));
         }
         if let Some(text) = system_text(doc.get("systemInstruction")) {
             let id = message_id(ORIGIN, &message_key(&self.native, "system", ""))
                 .ok_or("unusable system id")?;
-            sink.out.messages.push(MessageRow {
-                response: None,
-                page_text: false,
-                id_kind: polylogue_model::IdKind::Native,
-                offset: 0,
-                end: self.state.length,
-                message: plain(
+            sink.push_message_at(
+                0..self.state.length,
+                IdKind::Scoped,
+                plain(
                     id.clone(),
                     sid.clone(),
                     Role::System,
                     vec![Block::Text { text }],
                 ),
-                attributes: Default::default(),
-            });
+            );
             self.state.previous = Some(id);
         }
         sink.records.record("prompt", &RecordOutcome::Used);
@@ -586,7 +583,7 @@ impl AiStudio {
         let (id, id_kind) = match chunk.str("id").filter(|s| !s.is_empty()) {
             Some(id) => (
                 message_id(ORIGIN, &message_key(&self.native, "id", id)),
-                IdKind::Native,
+                IdKind::Scoped,
             ),
             None => {
                 self.state.named += 1;
@@ -760,8 +757,13 @@ impl AiStudio {
 }
 
 // Lengths keep file names and native IDs containing separators unambiguous.
+// The key starts with the prompt's session, so it is a scoped ID
+// (`IdKind::Scoped`): a copy's chunk is shown under the recording prompt.
 fn message_key(prompt: &str, kind: &str, value: &str) -> String {
-    format!("{}:{prompt}#{kind}:{}:{value}", prompt.len(), value.len())
+    let session = IdKind::Scoped
+        .session_prefix(prompt)
+        .expect("a scoped ID has a session prefix");
+    format!("{session}{kind}:{}:{value}", value.len())
 }
 
 fn plain(

@@ -200,7 +200,7 @@ fn current_quota_skips_unrelated_recent_events_and_settled_sessions() {
         )],
     );
     // With statistics the time indexes can look cheaper for both reads.
-    rusqlite::Connection::open(fixture.archive.paths().index_db())
+    crate::archive::open_write(&fixture.archive.paths().index_db(), 16)
         .unwrap()
         .execute_batch("ANALYZE")
         .unwrap();

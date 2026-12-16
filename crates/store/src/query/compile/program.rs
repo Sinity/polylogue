@@ -4,6 +4,9 @@
 use super::*;
 use polylogue_query::filter::{Filter, SpecialCondition, Test};
 
+/// The activity of a logical session, stored on its root (`lineage.rs`).
+const LOGICAL_ACTIVITY: &str = "{s}.logical_active_at";
+
 /// One selection's SQL while it is lowered: its rows, conditions and stages.
 struct SelectionSql<'s> {
     scope: RowContext,
@@ -47,6 +50,9 @@ impl<'a> Compiler<'a> {
         let defaults: Vec<_> = parts.applied.iter().map(|(id, _)| *id).collect();
         if defaults.contains(&units::DefaultId::LogicalSessions) {
             let filtered = parts.where_sql.len() > parts.defaults_only.len();
+            self.logical_sessions
+                .borrow_mut()
+                .push(parts.scope.a.s.clone());
             self.merge_into_logical_sessions(
                 &parts.scope,
                 parts.ranking.as_ref(),
@@ -258,6 +264,15 @@ impl<'a> Compiler<'a> {
                         }
                         _ => None,
                     };
+                    // A logical session's `last_active` is shown, and so
+                    // sorted, as the activity of the whole logical session.
+                    if let Some(direction) = unit_order
+                        && self.is_logical(&scope)
+                    {
+                        let time = self.row_time(&scope);
+                        order[0] = format!("({time}) IS NULL");
+                        order[1] = format!("({time}){direction}");
+                    }
                     if let Some(direction) = unit_order
                         && spec.session_order
                     {
@@ -691,10 +706,7 @@ impl<'a> Compiler<'a> {
     fn selected_columns(&self, scope: &RowContext, pk: &str, cols: &[RowColumn]) -> Vec<String> {
         [
             format!("{pk} AS _pk"),
-            format!(
-                "{} AS _recency",
-                scope.a.expand(units::spec(scope.unit).time)
-            ),
+            format!("{} AS _recency", self.row_time(scope)),
         ]
         .into_iter()
         .chain(
@@ -781,6 +793,11 @@ impl<'a> Compiler<'a> {
     ) -> Result<(String, Vec<RowColumn>, Vec<RelationColumn>), QueryError> {
         let (pk, mut cols) =
             row_columns(scope.unit, &scope.a, self.opts.clock.now.as_millisecond());
+        if self.is_logical(scope) {
+            for column in cols.iter_mut().filter(|column| column.0 == "last_active") {
+                column.1 = scope.a.expand(LOGICAL_ACTIVITY);
+            }
+        }
         if let FieldSelection::Fields(fields) = &selection.field_selection {
             cols.clear();
             for field in fields {
@@ -1016,6 +1033,7 @@ impl<'a> Compiler<'a> {
         filtered: bool,
     ) {
         if defaults.contains(&units::DefaultId::LogicalSessions) {
+            self.logical_sessions.borrow_mut().push(scope.a.s.clone());
             self.merge_into_logical_sessions(scope, None, defaults, conditions, filtered);
         }
     }
@@ -1032,6 +1050,21 @@ impl<'a> Compiler<'a> {
             .collect()
     }
 
+    /// Whether `scope`'s rows are logical sessions.
+    fn is_logical(&self, scope: &RowContext) -> bool {
+        scope.unit == Unit::Sessions && self.logical_sessions.borrow().contains(&scope.a.s)
+    }
+
+    /// The time `scope`'s rows are ordered and shown by: a logical
+    /// session's is the latest activity of any of its sessions.
+    pub(super) fn row_time(&self, scope: &RowContext) -> String {
+        if self.is_logical(scope) {
+            scope.a.expand(LOGICAL_ACTIVITY)
+        } else {
+            scope.a.expand(units::spec(scope.unit).time)
+        }
+    }
+
     /// The order of `scope`'s rows: by `ranking`, lower first, ties going
     /// to the more recent row (a text ranking's chosen hit), then identity;
     /// without one, the unit's own order.
@@ -1044,7 +1077,7 @@ impl<'a> Compiler<'a> {
         let spec = units::spec(scope.unit);
         let time = ranking
             .and_then(Ranking::hit)
-            .map_or_else(|| a.expand(spec.time), |source| source.at.clone());
+            .map_or_else(|| self.row_time(scope), |source| source.at.clone());
         if let Some(rank) = ranking.map(|ranking| ranking.expression().to_owned()) {
             // Equal ranks at equal times still need one order, or a page
             // continuing after one of them would skip the others.

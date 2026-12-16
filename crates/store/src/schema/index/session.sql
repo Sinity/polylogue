@@ -2,7 +2,7 @@
 -- from the parses present (writer/compose.rs, writer/session_rows.rs).
 
 -- One session as readers see it. The columns after `harness_version` up to
--- `error_count` and `prompt_title`, `repo`, `repo_root`, `last_active_*` are
+-- `error_count` and `prompt_title`, `repo`, `repo_root`, `last_active_*`, `logical_active_*` are
 -- written by session summaries; the `live_*` columns by the live group.
 CREATE TABLE session (
   pk                INTEGER PRIMARY KEY AUTOINCREMENT, -- never reused: threads keep a session's state in memory under it
@@ -22,6 +22,9 @@ CREATE TABLE session (
   last_active_at    INTEGER,
   last_active_until INTEGER,
   last_active_precision TEXT,
+  logical_active_at INTEGER,                 -- last_active of the latest session in its logical session, on a root;
+  logical_active_until INTEGER,              -- its own last_active on any other session (lineage.rs)
+  logical_active_precision TEXT,
   cwd               TEXT,
   repo              TEXT,
   mode              TEXT,
@@ -53,7 +56,9 @@ CREATE TABLE session (
   CHECK ((started_at IS NULL) = (started_precision IS NULL)),
   CHECK (started_until IS NULL OR started_until > started_at),
   CHECK ((last_active_at IS NULL) = (last_active_precision IS NULL)),
-  CHECK (last_active_until IS NULL OR last_active_until > last_active_at)
+  CHECK (last_active_until IS NULL OR last_active_until > last_active_at),
+  CHECK ((logical_active_at IS NULL) = (logical_active_precision IS NULL)),
+  CHECK (logical_active_until IS NULL OR logical_active_until > logical_active_at)
 ) STRICT;
 CREATE INDEX session_started ON session(started_at);
 CREATE INDEX session_commit_number ON session(commit_number);
@@ -64,6 +69,8 @@ CREATE INDEX session_repo_root ON session(repo_root) WHERE repo_root IS NOT NULL
 CREATE INDEX session_live_commit_number ON session(live_commit_number) WHERE live_commit_number IS NOT NULL;
 CREATE INDEX session_summary_commit_number ON session(summary_commit_number) WHERE summary_commit_number IS NOT NULL;
 CREATE INDEX session_last_active ON session(last_active_at, id);
+-- Logical listings order roots by the activity of their whole logical session.
+CREATE INDEX session_logical_active ON session(logical_active_at, id);
 -- Directory briefs break activity ties by typed session ID. The resident
 -- set and latest-session queries need the reverse ID order above.
 CREATE INDEX session_directory_recency ON session(last_active_at DESC, origin, id)
@@ -152,6 +159,28 @@ CREATE TRIGGER session_directory_removed AFTER DELETE ON session BEGIN
   DELETE FROM session_directory WHERE session_pk = OLD.pk;
 END;
 
+-- A stated session whose composed rows (session, message, message_route,
+-- block, tool_call, event, session_link and its transcript) may trail its
+-- statements since commit from_counter. The component is keyed by session:
+-- the writer marks every session, by its stated and shown IDs, that a
+-- deferred change can reach through aliases, shared message IDs, links,
+-- copied prefixes and call outcomes, and composing a marked session
+-- composes it whole. Reads of a marked session report it pending.
+-- marked_at is the last commit that marked it: a composition read at a
+-- snapshot applies only while the marks it read are unchanged.
+CREATE TABLE compose_pending (
+  session_id        TEXT PRIMARY KEY,
+  from_counter      INTEGER NOT NULL,
+  marked_at         INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+
+-- Content groups a withdrawn or replaced statement named while composition
+-- was deferred: stale block rows can still name them, so they are freed
+-- when composition applies, once nothing names them.
+CREATE TABLE compose_released (
+  content_group     INTEGER PRIMARY KEY
+) STRICT;
+
 -- A chain's statement keeps its own names, coordinates and body even
 -- when it stops supplying the displayed message. message_pk links every
 -- associated statement, including the selected one, to the displayed row.
@@ -181,9 +210,16 @@ CREATE TABLE message_parse (
   text_keys         TEXT NOT NULL DEFAULT '{}', -- local block positions to text keys
   block_shape       ANY NOT NULL DEFAULT 0,
   message_pk        INTEGER REFERENCES message(pk) ON DELETE SET NULL,
+  -- How the statement stands apart from its message's shown row: 2 when
+  -- that row is in a session other than the one the statement's session is
+  -- shown as, or there is none; 1 when it states other content than the
+  -- selected statement; NULL otherwise. Kept equal to the view
+  -- `statement_apart` by its triggers once the index has filled; a fill
+  -- from empty leaves it NULL and sets it in one pass at its end.
+  apart             INTEGER CHECK (apart IN (1, 2)),
   UNIQUE (input_pk, chain, message_id, session_id)
 ) STRICT;
-CREATE INDEX message_parse_id ON message_parse(message_id);
+CREATE INDEX message_parse_id ON message_parse(pl_id_key(message_id));
 CREATE INDEX message_parse_sparse ON message_parse(message_id) WHERE typeof(block_shape)='blob';
 CREATE UNIQUE INDEX message_parse_message ON message_parse(message_pk, pk);
 CREATE INDEX message_parse_session ON message_parse(session_id,input_pk,chain,position,record_position);
@@ -191,6 +227,8 @@ CREATE INDEX message_parse_source ON message_parse(input_pk, chain, source_start
 CREATE INDEX message_parse_group ON message_parse(content_group);
 CREATE INDEX message_parse_response ON message_parse(input_pk, chain, response_key) WHERE response_key IS NOT NULL;
 CREATE INDEX message_parse_content_name ON message_parse(input_pk, chain, content_name, source_start) WHERE content_name IS NOT NULL;
+-- The statements a change to their session's parent facts can reach.
+CREATE INDEX message_parse_apart ON message_parse(session_id, apart) WHERE apart IS NOT NULL;
 
 -- The selected source and each field donor must belong to this message
 -- at commit. The deferred pairs allow the owners to change places without
@@ -220,16 +258,16 @@ CREATE TABLE message (
   cache_read_tokens INTEGER,
   cache_write_tokens INTEGER,
   cache_write_5m_tokens INTEGER,
-  cache_write_1h_tokens INTEGER,
+  cache_write_long_tokens INTEGER,
   reasoning_tokens  INTEGER,
   speed             TEXT,
   service_tier      TEXT,
   provider_cost_nusd INTEGER,
-  cost_nusd         INTEGER,
   stop_reason       TEXT,
   duration_ms       INTEGER,
   words             INTEGER NOT NULL DEFAULT 0,
   original_blocks   TEXT,                    -- source count when some original blocks are absent
+  copy_of           TEXT,                    -- the ID its source stated, shown in the origin with other content
   FOREIGN KEY (pk, statement_pk) REFERENCES message_parse(message_pk, pk) DEFERRABLE INITIALLY DEFERRED,
   CHECK ((at IS NULL) = (at_precision IS NULL)),
   CHECK (at_until IS NULL OR at_until > at)
@@ -240,6 +278,7 @@ CREATE INDEX message_session ON message(session_pk, session_order, id);
 CREATE INDEX message_parent ON message(session_pk, parent_id) WHERE duplicate_of IS NULL;
 CREATE INDEX message_time ON message(at, session_order, id);
 CREATE INDEX message_period ON message(at_until - at) WHERE at_until IS NOT NULL;
+CREATE INDEX message_copy ON message(copy_of, session_pk) WHERE copy_of IS NOT NULL;
 CREATE INDEX message_marked ON message(session_pk) WHERE on_active_path IS NOT NULL OR duplicate_of IS NOT NULL;
 
 -- A field group taken from a statement other than the selected one.
@@ -273,10 +312,12 @@ CREATE TABLE block (
   url               TEXT,
   encrypted         INTEGER NOT NULL DEFAULT 0,
   other_type        TEXT,
-  source_position   TEXT                     -- original u64 position; NULL: the dense position the source implies
+  source_position   TEXT,                    -- original u64 position; NULL: the dense position the source implies
+  -- The search index its text belongs to: 1 prose, 2 tool output.
+  role              INTEGER GENERATED ALWAYS AS (iif(kind IN ('tool_call', 'tool_result'), 2, 1)) VIRTUAL
 ) STRICT;
 CREATE UNIQUE INDEX block_message ON block(message_pk, position);
-CREATE INDEX block_text ON block(text_id) WHERE text_id IS NOT NULL;
+CREATE INDEX block_text ON block(text_id, role) WHERE text_id IS NOT NULL;
 CREATE INDEX block_call ON block(session_pk, call_id) WHERE call_id IS NOT NULL;
 CREATE INDEX block_sparse_source_position ON block(message_pk, source_position)
   WHERE source_position IS NOT NULL AND source_position IS NOT CAST(position AS TEXT);
@@ -361,10 +402,12 @@ CREATE TABLE event_parse (
   data_length       INTEGER NOT NULL,
   UNIQUE (input_pk, chain, event_id)
 ) STRICT;
-CREATE INDEX event_parse_id ON event_parse(coalesce(shown_as,event_id));
+CREATE INDEX event_parse_id ON event_parse(pl_id_key(coalesce(shown_as,event_id)));
 CREATE INDEX event_parse_session ON event_parse(session_id) WHERE session_id IS NOT NULL;
 CREATE INDEX event_parse_source ON event_parse(input_pk, chain, source_start);
 CREATE INDEX event_parse_group ON event_parse(content_group);
+-- The events that follow a message: its composition places them.
+CREATE INDEX event_parse_after ON event_parse(after_message_id) WHERE after_message_id IS NOT NULL;
 
 -- Placement and fields indexed for the displayed event.
 CREATE TABLE event (
@@ -382,6 +425,8 @@ CREATE TABLE event (
   CHECK ((at IS NULL) = (at_precision IS NULL)),
   CHECK (at_until IS NULL OR at_until > at)
 ) STRICT;
+-- Composition reads an event's row by the ID it is shown as.
+CREATE INDEX event_id ON event(id);
 CREATE INDEX event_session_order ON event(session_pk, session_order, id) WHERE session_pk IS NOT NULL;
 CREATE INDEX event_path_marker ON event(session_pk) WHERE kind IN ('active_leaf', 'active_path_empty', 'active_path_unknown');
 CREATE INDEX event_session ON event(session_pk, position);
@@ -436,15 +481,97 @@ CREATE TABLE vanished_session (
 ) STRICT;
 CREATE INDEX vanished_session_commit_number ON vanished_session(commit_number);
 
--- Every session ID a session is shown as: its own, unless exactly one other
--- session records it as an alias, and each alias it alone records.
+-- The one rule binding a session ID to the session it is shown as: one row
+-- per claim another session records on an ID as its alias (a session
+-- recording its own ID claims nothing). A claim binds the ID to its
+-- claimant when no other session claims it; a contested ID binds to
+-- itself. An ID without a row is unclaimed and names itself. The view
+-- stays flat so that a seek by alias reads only that alias's claims
+-- (session_alias_name); the reverse direction takes a session's recorded
+-- aliases (session_alias_session) and tests each by this rule
+-- (`session_names!` in session_sql.rs).
+CREATE VIEW session_binding AS
+SELECT a.alias, a.session_id AS claimant,
+       CASE WHEN EXISTS (SELECT 1 FROM session_alias c
+                         WHERE c.alias = a.alias AND c.session_id <> a.session_id
+                           AND c.session_id <> c.alias)
+            THEN a.alias ELSE a.session_id END AS session_id
+FROM session_alias a WHERE a.session_id <> a.alias;
+
+-- What `message_parse.apart` holds for each statement, from the facts it
+-- follows: the statement's membership, session and content, its message's
+-- session and selected statement, and the binding of the statement's
+-- session. The triggers below keep the column equal to it, except while
+-- the index fills from empty (`meta.index_start`): composition then reads
+-- the view's joins, and the fill's end sets the column in one pass.
+CREATE VIEW statement_apart AS
+SELECT p.pk,
+       CASE WHEN m.pk IS NULL OR m.session_pk IS NOT (SELECT s.pk FROM session s WHERE s.id = coalesce(
+                 (SELECT b.session_id FROM session_binding b WHERE b.alias = p.session_id LIMIT 1),
+                 p.session_id))
+            THEN 2
+            WHEN p.hash IS NOT selected.hash THEN 1 END AS apart
+FROM message_parse p
+LEFT JOIN message m ON m.pk = p.message_pk
+LEFT JOIN message_parse selected ON selected.pk = m.statement_pk;
+CREATE TRIGGER message_parse_apart_added AFTER INSERT ON message_parse
+WHEN NOT EXISTS (SELECT 1 FROM meta WHERE key = 'index_start')
+BEGIN
+  UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = NEW.pk)
+  WHERE pk = NEW.pk;
+END;
+CREATE TRIGGER message_parse_apart AFTER UPDATE OF message_pk, session_id, hash ON message_parse
+WHEN NOT EXISTS (SELECT 1 FROM meta WHERE key = 'index_start')
+BEGIN
+  UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
+  WHERE pk = NEW.pk
+    AND apart IS NOT (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk);
+  UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
+  WHERE message_pk = NEW.message_pk AND OLD.hash IS NOT NEW.hash
+    AND NEW.pk = (SELECT statement_pk FROM message WHERE pk = NEW.message_pk)
+    AND apart IS NOT (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk);
+END;
+CREATE TRIGGER message_apart_added AFTER INSERT ON message
+WHEN NOT EXISTS (SELECT 1 FROM meta WHERE key = 'index_start')
+BEGIN
+  UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
+  WHERE message_pk = NEW.pk
+    AND apart IS NOT (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk);
+END;
+CREATE TRIGGER message_apart_moved AFTER UPDATE OF session_pk, statement_pk ON message
+WHEN NOT EXISTS (SELECT 1 FROM meta WHERE key = 'index_start')
+BEGIN
+  UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
+  WHERE message_pk = NEW.pk
+    AND apart IS NOT (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk);
+END;
+-- A binding follows the distinct pairs of an alias and its claimant.
+CREATE TRIGGER session_alias_apart_added AFTER INSERT ON session_alias
+WHEN NOT EXISTS (SELECT 1 FROM meta WHERE key = 'index_start')
+  AND (SELECT count(*) FROM session_alias WHERE alias = NEW.alias AND session_id = NEW.session_id) = 1
+BEGIN
+  UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
+  WHERE session_id = NEW.alias
+    AND apart IS NOT (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk);
+END;
+CREATE TRIGGER session_alias_apart_removed AFTER DELETE ON session_alias
+WHEN NOT EXISTS (SELECT 1 FROM meta WHERE key = 'index_start')
+  AND NOT EXISTS (SELECT 1 FROM session_alias WHERE alias = OLD.alias AND session_id = OLD.session_id)
+BEGIN
+  UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
+  WHERE session_id = OLD.alias
+    AND apart IS NOT (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk);
+END;
+
+-- Every session ID a session is shown as: its own unless it binds to
+-- another session, and each alias that binds to it (`session_binding`).
 CREATE VIEW session_name AS
 SELECT s.pk AS session_pk, s.id AS stated_id FROM session s
-WHERE (SELECT count(DISTINCT a.session_id) FROM session_alias a WHERE a.alias = s.id AND a.session_id <> s.id) <> 1
+WHERE NOT EXISTS (SELECT 1 FROM session_binding b WHERE b.alias = s.id AND b.session_id <> b.alias)
 UNION ALL
-SELECT s.pk, a.alias FROM session s JOIN session_alias a ON a.session_id = s.id AND a.alias <> s.id
-WHERE (SELECT count(DISTINCT b.session_id) FROM session_alias b WHERE b.alias = a.alias AND b.session_id <> b.alias) = 1
-GROUP BY s.pk, a.alias;
+SELECT s.pk, b.alias FROM session_binding b JOIN session s ON s.id = b.session_id
+WHERE b.session_id <> b.alias
+GROUP BY s.pk, b.alias;
 
 -- The message statements an input still holds: a content-named message a
 -- more recent parsed chain of its input (by latest revision) no longer

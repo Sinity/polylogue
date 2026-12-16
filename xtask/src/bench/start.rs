@@ -54,6 +54,7 @@ pub fn run(
     let mut run = Run::prepare(
         "start",
         None,
+        false,
         out.unwrap_or(&args.out),
         binary,
         limits,

@@ -1274,6 +1274,63 @@ fn a_content_named_message_a_rewrite_dropped_is_not_shown_whichever_chain_is_par
     assert_eq!(statements.len(), 3);
 }
 
+/// The same with another input still stating the dropped message, so it
+/// stays shown: the dropped chain's statement belongs to no row, whether it
+/// arrives before or after the rewrite, even when it states exactly what
+/// the shown statement states.
+#[test]
+fn a_statement_a_rewrite_dropped_joins_no_row_beside_a_surviving_supplier_in_either_order() {
+    let gone = || polylogue_model::MessageRow {
+        id_kind: polylogue_model::IdKind::Content,
+        ..row(10, said("s~user-00-0", "dropped by the rewrite", 1_000))
+    };
+    let found = |rewrite_first: bool| {
+        let w = test_archive();
+        let supplier = batch("a-supplier", Route::Live, 0, vec![gone()], &["s"]);
+        let supplier = w.commit_source(supplier, &[b'c'; 100]).unwrap();
+        w.writer.send(supplier).unwrap();
+        assert!(w.writer.flush().unwrap().errors.is_empty());
+        let first = batch(
+            "file",
+            Route::Live,
+            0,
+            vec![gone(), row(20, said("kept", "kept", 2_000))],
+            &["s"],
+        );
+        let first = w.commit_source(first, &[b'a'; 100]).unwrap();
+        let mut second = batch(
+            "file",
+            Route::Live,
+            0,
+            vec![row(10, said("kept", "kept", 2_000))],
+            &["s"],
+        );
+        second.change = Change::Rewritten;
+        let second = w.commit_source(second, &[b'b'; 100]).unwrap();
+        let order = if rewrite_first {
+            [second, first]
+        } else {
+            [first, second]
+        };
+        for part in order {
+            w.writer.send(part).unwrap();
+            assert!(w.writer.flush().unwrap().errors.is_empty());
+        }
+        (texts(&w), rows(&w, SHOWN), rows(&w, MEMBERSHIP))
+    };
+    let in_order = found(false);
+    assert_eq!(in_order, found(true));
+    let (_, _, membership) = in_order;
+    assert!(
+        membership
+            .iter()
+            .any(|m| m["message"] == "claude-code:s~user-00-0"
+                && m["input"] == "file"
+                && m["member"].is_null()),
+        "{membership:?}"
+    );
+}
+
 /// A capture log restating whole conversations, in two records: the first
 /// states `a` and `b`, the second states them again with `c` after them.
 fn restating_records() -> Batch {
@@ -1848,38 +1905,6 @@ fn statement_holds_follow_successful_units_and_live_appends() {
     replace(&w, stating("live", Route::Live, Vec::new()));
     counts(vec![json!({"parse_holds":1})]);
     assert_eq!(texts(&w), ["appended"]);
-}
-
-/// The packed message stays the same when the pricing catalog changes.
-/// Its stored cost must follow the current catalog as soon as it is shown.
-#[test]
-fn an_identical_body_is_repriced_when_shown_again_before_the_summary_pass() {
-    let w = test_archive();
-    let store = |input| {
-        let mut m = text_message("m", "s", Role::Assistant, "same", Some("end_turn"));
-        m.model = Some("fixture-meter".into());
-        m.usage.input = Some(1_000_000);
-        m.usage.output = Some(1_000_000);
-        w.store_reading(stating(input, Route::Live, vec![m]), Some(&SOURCE_RECORD))
-            .unwrap();
-        assert!(w.writer.flush_rows().unwrap().errors.is_empty());
-    };
-    let cost = || rows(&w, "SELECT cost_nusd FROM message");
-    let pause = w.writer.sender().pause_summary_for_test();
-    store("first");
-    pause.wait().unwrap();
-    assert_eq!(cost(), [json!({"cost_nusd":null})]);
-    let prior = serde_json::from_value(json!({
-        "version":"prior", "models":{"fixture-meter":{"input":2,"output":3}}
-    }))
-    .unwrap();
-    let mut index =
-        crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
-    crate::summary::run_with_catalog(&mut index, &prior).unwrap();
-    assert_eq!(cost(), [json!({"cost_nusd":5_000_000_000_i64})]);
-    store("second");
-    assert_eq!(cost(), [json!({"cost_nusd":null})]);
-    drop(pause);
 }
 
 /// The best content source and the source which orders the messages can
@@ -2638,7 +2663,8 @@ fn prepared_projection_follows_omissions_and_spooled_replacement() {
         let after = record().message_reads;
         let queued = if replacement { 0 } else { 3 };
         assert_eq!(after.prepared_values - before.prepared_values, queued);
-        assert_eq!(after.header_decodes - before.header_decodes, queued);
+        // A prepared projection carries its parsed header.
+        assert_eq!(after.header_decodes - before.header_decodes, 0);
         assert_eq!(after.full_values - before.full_values, 3 - queued);
         let pool = ReadPool::open(&w.archive).unwrap();
         let reader = pool.reader().unwrap();
@@ -2687,12 +2713,13 @@ fn prepared_projection_follows_omissions_and_spooled_replacement() {
 fn oversized_projection_uses_the_stored_value_without_excluding_neighbours() {
     let w = test_archive();
     let mut wide = said("wide", "one two", 1_000);
+    // The header is kept with the measured blocks. Its decoded size
+    // alone exceeds what the part may keep.
+    let allowance = crate::archive::MemoryBudget::default().prepared_bytes();
     wide.attrs
-        .insert("detail".into(), json!("x".repeat(80_000)));
-    // The block's type name is needed for binding even after its payload
-    // is dropped. Its size alone exceeds the per-message allowance.
+        .insert("detail".into(), json!("x".repeat(allowance / 2)));
     wide.blocks.push(Block::Other {
-        type_name: "x".repeat(80_000),
+        type_name: "x".into(),
         data: json!({"nested": [null, true]}),
     });
     let messages = vec![wide, said("small", "three", 2_000)];

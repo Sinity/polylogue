@@ -14,7 +14,7 @@ use crate::document::{Sink, message_id, session_id};
 use crate::export::{ExportParser, ExportState, ItemSink, ScanError, ScanStats};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
-use crate::parse::{MessageRow, Output, Parse, ParseStep};
+use crate::parse::{Output, Parse, ParseStep};
 use crate::{RecordOutcome, Records};
 use polylogue_model::{
     Attachment, AttachmentDirection, Block, Event, Json, Message, PromptKind, Role, Session,
@@ -251,6 +251,9 @@ impl Export {
             .expect("decoded source time is valid");
         sink.out.sessions.push(session);
         sink.records.record("conversation", &RecordOutcome::Used);
+        // A response's place among the responses that state a message, ID
+        // or not; one without an ID is named by its text and this place.
+        let mut encountered = 0u64;
         let mut refused = crate::document::RefusedMessages::default();
         for entry in responses {
             let fields = entry.get("response").unwrap_or(entry);
@@ -313,13 +316,14 @@ impl Export {
                         data: step.clone(),
                     }),
             );
-            let offset = sink.position();
+            let place = encountered;
+            encountered += 1;
             // A response without an ID is named by what it says
             // (`crate::content_ids`), so equal responses settle by order.
             let (id, id_kind) = match identity::native_id(fields, "id", "responseId") {
                 Ok(Some(native)) => (message_id(ORIGIN, native), polylogue_model::IdKind::Native),
                 Ok(None) => (
-                    crate::content_ids::named(&sid, role, &blocks, offset),
+                    crate::content_ids::named(&sid, role, &blocks, place),
                     polylogue_model::IdKind::Content,
                 ),
                 Err(reason) => {
@@ -348,44 +352,36 @@ impl Export {
             } else {
                 None
             };
-            sink.out.messages.push(MessageRow {
-                response: None,
-                page_text: false,
-                id_kind,
-                offset,
-                end: offset + 1,
-                message: {
-                    let (at, time_accuracy) = crate::time::parts(at);
-                    Message {
-                        id,
-                        session: sid.clone(),
-                        parent: refused
-                            .parent(stated_parent(fields))
-                            .and_then(|id| message_id(ORIGIN, id)),
-                        role,
-                        at,
-                        at_quality: time_accuracy.quality,
-                        at_precision: time_accuracy.precision,
-                        at_until: time_accuracy.until,
-                        model,
-                        prompt_kind: (role == Role::User).then_some(PromptKind::Prose),
-                        blocks,
-                        usage: Default::default(),
-                        stop_reason: None,
-                        reported_cost_usd: None,
-                        duration_ms: None,
-                        attrs: Default::default(),
-                        production: Default::default(),
-                    }
-                },
-                attributes: Default::default(),
+            sink.push_message(id_kind, {
+                let (at, time_accuracy) = crate::time::parts(at);
+                Message {
+                    id,
+                    session: sid.clone(),
+                    parent: refused
+                        .parent(stated_parent(fields))
+                        .and_then(|id| message_id(ORIGIN, id)),
+                    role,
+                    at,
+                    at_quality: time_accuracy.quality,
+                    at_precision: time_accuracy.precision,
+                    at_until: time_accuracy.until,
+                    model,
+                    prompt_kind: (role == Role::User).then_some(PromptKind::Prose),
+                    blocks,
+                    usage: Default::default(),
+                    stop_reason: None,
+                    reported_cost_usd: None,
+                    duration_ms: None,
+                    attrs: Default::default(),
+                    production: Default::default(),
+                }
             });
             sink.records.record("response", &RecordOutcome::Used);
         }
         if !warnings.is_empty() {
             warnings.sort();
             warnings.dedup();
-            sink.out.push_event({
+            sink.push_event({
                 let (at, time_accuracy) = crate::time::parts(None);
                 Event {
                     session: Some(sid),

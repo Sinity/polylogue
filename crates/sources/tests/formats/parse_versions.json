@@ -1,7 +1,7 @@
 {
   "ai-studio": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,ai-studio=4,inline-bytes=1",
-    "7511ca6d38a8b32c4cdea1509e053a15b4c42288af22c77b77d07e0c90eb515d"
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,ai-studio=5,inline-bytes=1",
+    "513022ac85f590c78dbd67ab7239caf62ca235fb097538d19d63b4034311eae2"
   ],
   "aider": [
     "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,aider=2",
@@ -56,7 +56,7 @@
     "3c18cef36ae3a1a6771c81f25aac746115b8bddcc624a57e937cf92e767eb8ba"
   ],
   "codex": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex=8,codex-rollout=3,hook-spool=2,inline-bytes=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex=9,codex-rollout=3,hook-spool=2,inline-bytes=1",
     "8ae25e8288fdbc4a8195b56adc109652fa680a0f8fe6869975fae1999553c437"
   ],
   "codex-cloud": [
@@ -64,7 +64,7 @@
     "767cb3a07f133a813a21bff568ccf4bb6b0c6d2d4ca0be0dffe8e5ad85c016fd"
   ],
   "codex-database": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex=8,codex-database=2,hook-spool=2,row-dump=1,inline-bytes=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex=9,codex-database=2,hook-spool=2,row-dump=1,inline-bytes=1",
     "216494f930aa51542df48f290173b83c01f6e19a6d99421a52acf80d98753629"
   ],
   "direct-llm-api": [

@@ -19,7 +19,7 @@ use crate::document::first_byte;
 use crate::document::{Sink, first_key, message_id, session_id};
 use crate::export::{ExportParser, ExportState};
 use crate::fields::{ExpectedType as T, Fields, Rule};
-use crate::parse::{MessageRow, Parse, ParseStep};
+use crate::parse::{Parse, ParseStep};
 use crate::{RecordOutcome, Records};
 use polylogue_model::{
     Block, Event, Json, Message, PromptKind, Role, Session, SessionKind, ToolAction, ToolOutcome,
@@ -232,7 +232,7 @@ impl ExportParser for OtelGenAi {
                     "reason": "different spans share the trace and span IDs",
                     "span": span.raw,
                 });
-                sink.out.push_event(evidence);
+                sink.push_event(evidence);
                 sink.records.record(
                     kind,
                     &RecordOutcome::unreadable("conflicting OpenTelemetry span ID"),
@@ -251,7 +251,7 @@ impl ExportParser for OtelGenAi {
             }
             sink.out.sessions.push(s);
         }
-        sink.out.push_event(span_event(&span, &sid));
+        sink.push_event(span_event(&span, &sid));
         match op {
             Some("execute_tool") => tool_span(&span, &sid, sink),
             _ => model_span(&span, &sid, first_sessions, sink)?,
@@ -326,7 +326,7 @@ fn model_span(
 ) -> Result<(), String> {
     let mut messages = |key: &str| {
         messages_attr(span, key).unwrap_or_else(|| {
-            sink.out.push_event(span_diagnostic(
+            sink.push_event(span_diagnostic(
                 span,
                 sid,
                 serde_json::json!({
@@ -370,7 +370,7 @@ fn model_span(
             Some("tool") => Role::User,
             Some("assistant") => Role::Assistant,
             _ => {
-                sink.out.push_event(span_diagnostic(
+                sink.push_event(span_diagnostic(
                     span,
                     sid,
                     serde_json::json!({
@@ -467,16 +467,7 @@ fn model_span(
                 production: Default::default(),
             }
         };
-        let offset = sink.position();
-        sink.out.messages.push(MessageRow {
-            response: None,
-            page_text: false,
-            id_kind,
-            offset,
-            end: offset + 1,
-            message,
-            attributes: Default::default(),
-        });
+        sink.push_message(id_kind, message);
     }
     Ok(())
 }
@@ -533,17 +524,12 @@ fn tool_span(span: &Span<'_>, sid: &polylogue_model::SessionId, sink: &mut Sink<
         Some(raw) => raw.clone(),
         None => Json::Null,
     };
-    let offset = sink.position();
     let mut emit = |id, parent, role, block, time| {
         let (at, accuracy) = crate::time::parts(time);
         let is_result = role == Role::User;
-        sink.out.messages.push(MessageRow {
-            response: None,
-            page_text: false,
-            id_kind: polylogue_model::IdKind::Native,
-            offset,
-            end: offset + 1,
-            message: Message {
+        sink.push_message(
+            polylogue_model::IdKind::Native,
+            Message {
                 id,
                 session: sid.clone(),
                 parent,
@@ -565,8 +551,7 @@ fn tool_span(span: &Span<'_>, sid: &polylogue_model::SessionId, sink: &mut Sink<
                 },
                 attrs: Default::default(),
             },
-            attributes: Default::default(),
-        });
+        );
     };
     emit(
         call.clone(),

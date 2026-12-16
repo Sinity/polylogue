@@ -332,8 +332,8 @@ impl InFewPasses {
         for index in [&w.index_db(), &in_few_passes] {
             assert_eq!(
                 polylogue_store::index_rows::pending(index).unwrap(),
-                (0, 0),
-                "summaries and search are done"
+                polylogue_store::index_rows::Queued::default(),
+                "composition, summaries and search are done"
             );
         }
         polylogue_store::index_rows::compare(&in_few_passes, &w.index_db(), 5)

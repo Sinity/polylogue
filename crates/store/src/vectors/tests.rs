@@ -194,7 +194,7 @@ fn texts(archive: &Archive, hashes: &[&[u8]]) {
     let index =
         crate::archive::open_write(&archive.index_db(), crate::archive::cache::SETUP).unwrap();
     for hash in hashes {
-        crate::text_rows::tests::insert_alone(&index, None, hash, "\0", 0);
+        crate::text_rows::tests::insert_alone(&index, None, hash, "\0");
     }
 }
 

@@ -3,50 +3,50 @@
 //! acknowledged observation before fetching any external bytes.
 
 use super::*;
-use crate::parse::run_document;
 use polylogue_model::capture_log::Slot;
 use serde_json::json;
 use std::collections::HashMap;
 
+const NO_SINGLE_CONVERSATION: &str = "the capture holds no single conversation";
+
+/// The conversation and files of one capture, decoded once.
 pub fn files(bytes: &[u8]) -> Result<Json, String> {
-    let step = run_document(&Capture, bytes).map_err(|e| e.to_string())?;
-    let event = step
-        .output
+    let body = crate::document::after_byte_order_mark(bytes);
+    let capture: Json = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    if !capture.is_object() {
+        return Err(NO_SINGLE_CONVERSATION.into());
+    }
+    let mut output = Output::default();
+    let mut records = Records::default();
+    project(
+        &capture,
+        body,
+        &mut Sink::new(&mut output, &mut records, 0..bytes.len() as u64),
+    );
+    let counts = records.finish().map_err(|e| e.to_string())?;
+    let event = output
         .events
         .iter()
         .find(|e| e.event.kind == "browser_capture")
         .map(|e| &e.event.data);
-    let (provider, conversation) =
-        if let Some(data) = event.filter(|e| e.get("observation_id").is_some()) {
-            (
-                data.str("provider").map(str::to_owned),
-                data.str("conversation").map(str::to_owned),
-            )
-        } else {
-            let capture: Json = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-            let session = &capture["session"];
-            (
-                session.str("provider").map(str::to_owned),
-                session.str("provider_session_id").map(str::to_owned),
-            )
-        };
+    let session = &capture["session"];
+    let provider = session.str("provider");
+    let conversation = session.str("provider_session_id");
     let mut slots = event.and_then(|e| e.array("slots")).into_iter().flatten();
     // The parser refused a provider conversation the capture does not name.
-    if let Some(reason) = step
-        .counts
+    if let Some(reason) = counts
         .unreadable
         .keys()
         .find_map(|key| key.strip_prefix("conversation: "))
     {
         return Err(reason.to_owned());
     }
-    if step.output.sessions.len() != 1 {
-        return Err("the capture holds no single conversation".into());
+    if output.sessions.len() != 1 {
+        return Err(NO_SINGLE_CONVERSATION.into());
     }
-    let session = &step.output.sessions[0];
+    let session = &output.sessions[0];
     let expected = provider
-        .as_deref()
-        .zip(conversation.as_deref())
+        .zip(conversation)
         .and_then(|(provider, id)| session_for(provider, id));
     if expected.as_ref() != Some(&session.id) {
         return Err(
@@ -54,7 +54,7 @@ pub fn files(bytes: &[u8]) -> Result<Json, String> {
         );
     }
     let mut files = Vec::new();
-    for row in &step.output.messages {
+    for row in &output.messages {
         let id = row.message.id.to_string();
         let message = id.split_once(':').map_or(id.as_str(), |(_, native)| native);
         for block in &row.message.blocks {
@@ -84,7 +84,7 @@ pub fn files(bytes: &[u8]) -> Result<Json, String> {
             "provider": provider,
             "id": conversation,
             "title": session.title.as_ref().map(|t| &t.text),
-            "messages": step.output.messages.len(),
+            "messages": output.messages.len(),
             "temporary": session.mode.as_deref() == Some(TEMPORARY_MODE),
         },
         "scope":event.and_then(|e|e.pointer("/provenance/scope")),

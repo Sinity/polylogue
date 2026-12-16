@@ -274,6 +274,21 @@ pub(super) fn figures(
             })
         })
         .collect();
+    // Where the time went, from the same stored reply `| measure time`
+    // returns: each party's milliseconds, largest first. Behind is unknown.
+    let parties = polylogue_store::measure::time::stored_time(reader, session)?.map(|time| {
+        let mut parties = time.parties;
+        parties.retain(|part| part.ms > 0);
+        parties.sort_by(|a, b| b.ms.cmp(&a.ms).then_with(|| a.party.cmp(&b.party)));
+        parties
+    });
+    figures.push(Figure {
+        name: "time_parties".into(),
+        value: parties.map_or(ValueState::Unknown { reason: None }, |parties| {
+            ValueState::known(serde_json::json!(parties))
+        }),
+        unit: Some("ms".into()),
+    });
     let tags: Vec<String> = super::layout_facts::annotations(
         reader,
         &polylogue_model::Reference::Session(session.clone()),

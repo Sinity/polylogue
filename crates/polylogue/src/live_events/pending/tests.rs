@@ -201,7 +201,10 @@ fn instance_spool_uses_the_payload_boot_identity() {
         &polylogue_sources::document::Head::new(&bytes)
     ));
     let parser = polylogue_sources::hook_spool::open(&path).unwrap();
-    let (step, _) = parser.step(None, &bytes, 0).unwrap();
+    let ([step], _) = parser
+        .steps(None, &bytes, 0, false)
+        .map(|(steps, state)| (<[_; 1]>::try_from(steps).expect("one step"), state))
+        .unwrap();
     assert_eq!(step.output.events.len(), 1);
     let event = &step.output.events[0];
     assert_eq!(event.event.kind, "registry_status");

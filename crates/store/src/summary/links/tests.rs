@@ -384,31 +384,13 @@ fn links_derived_by_the_earlier_rules_are_derived_again() {
     // An index the earlier rules derived: the raw URL token, at their version.
     let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
     crate::content::register_group_body(&conn).unwrap();
-    let version: String = conn
-        .query_row(
-            "SELECT version FROM summary_state WHERE name='links'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    // The rules #6808 shipped.
-    assert_ne!(version, "2");
-    let earlier = "2".to_owned();
     conn.execute(
         "UPDATE pull_request_link SET url='https://github.com/Sinity/polylogue/pull/6300/files'",
         [],
     )
     .unwrap();
-    conn.execute(
-        "UPDATE summary_state SET version=?1 WHERE name='links'",
-        [&earlier],
-    )
-    .unwrap();
-    conn.execute(
-        "UPDATE meta SET value=json_set(value,'$.links',?1) WHERE key='summary_versions'",
-        [&earlier],
-    )
-    .unwrap();
+    // The rules #6808 shipped.
+    crate::summary::tests::age_ordered_rule(&conn, "links", 2);
     drop(conn);
     w.writer.summarize().unwrap();
     assert_eq!(

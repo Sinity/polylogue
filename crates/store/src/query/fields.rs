@@ -535,7 +535,7 @@ pub fn live_until(s: &str, now: i64) -> String {
 /// The sum of a column over session `s`'s own responses, the population
 /// every usage figure sums.
 fn own_sum(s: &str, col: &str) -> String {
-    crate::measure::own_responses_sum(&format!("{s}.pk"), col)
+    crate::measure::own_responses_sum(&format!("{s}.pk"), &format!("m.{col}"))
 }
 
 fn sessions_hidden(a: &Aliases) -> String {
@@ -857,7 +857,7 @@ pub(crate) fn session_responses() -> String {
                 totals.cost AS cost, {children} AS subagent_cost,
                 (totals.missing=0 AND NOT {boundaries}) AS cost_complete
          FROM session s CROSS JOIN totals WHERE s.pk=?1",
-        cost = session_sql::response_value("cost_nusd"),
+        cost = session_sql::response_value(crate::cost::COST),
         unknown = session_sql::message_cost_unknown(),
         current = session_sql::current("s", "values"),
         children = subagent_cost_with_own("s", "totals.cost"),

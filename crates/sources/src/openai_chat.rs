@@ -127,7 +127,11 @@ impl ExportParser for OpenAiChat {
             .ok_or("chat metadata not scanned")?;
         let mut output = Output::default();
         let mut records = Records::default();
-        self.start_session(&doc, &fallback, &mut Sink::new(&mut output, &mut records));
+        self.start_session(
+            &doc,
+            &fallback,
+            &mut Sink::new(&mut output, &mut records, 0..length),
+        );
         Ok(Some(crate::parse::ParseStep::whole(
             output,
             records.finish().map_err(|e| e.to_string())?,

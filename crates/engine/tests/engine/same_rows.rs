@@ -27,8 +27,8 @@ fn build(root: &Path, config: Config, exports: &[PathBuf]) -> PathBuf {
     let index = root.join("index/index.db");
     assert_eq!(
         index_rows::pending(&index).expect("read the queues"),
-        (0, 0),
-        "summaries and search are done"
+        index_rows::Queued::default(),
+        "composition, summaries and search are done"
     );
     index
 }

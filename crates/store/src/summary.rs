@@ -8,20 +8,17 @@
 //! affected row ([`ordered`]), after any changed row values commit. The
 //! writer accepts results only under the same [`Token`] the worker read.
 //!
-//! A row value (a message's cost, a shell call's normalized command) is
-//! not a summary: the writer writes it with its row by the same function,
+//! A row value (a shell call's normalized command) is not a summary: the writer writes it with its row by the same function,
 //! and it is computed here only when its version moves ([`RowValue`]).
 
 use crate::ConnExt as _;
 use crate::{Result, StoreError};
-use polylogue_model::Catalog;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 
 mod active_path;
 pub(crate) mod ask;
-pub(crate) mod cost;
 pub(crate) mod counts;
 mod duplicates;
 mod lineage;
@@ -69,8 +66,8 @@ enum Kind {
     AfterOrdered(fn(&Connection, i64, &mut Output) -> Result<()>),
 }
 
-/// A value of one row (a message's cost, a shell call's normalized
-/// command): not a session summary, since the writer writes it with its row
+/// A value of one row (a shell call's normalized command): not a session
+/// summary, since the writer writes it with its row
 /// by the same function; it is computed here, for a session's rows, only
 /// when its version moves.
 #[derive(Clone, Copy)]
@@ -78,11 +75,11 @@ struct RowValue {
     /// Its key in `summary_state`; stable across versions.
     name: &'static str,
     version: Version,
-    compute: fn(&Connection, i64, &Catalog, &mut Output) -> Result<()>,
+    compute: fn(&Connection, i64, &mut Output) -> Result<()>,
 }
 
 /// Every row value.
-const ROW_VALUES: &[RowValue] = &[tool_calls::COMMAND_NORM, cost::ROW_VALUE];
+const ROW_VALUES: &[RowValue] = &[tool_calls::COMMAND_NORM];
 
 /// The name and version of every summary in [`ALL`], then of every row
 /// value: the places the pass's resolved versions and a session's computed
@@ -97,38 +94,64 @@ fn name_of(place: usize) -> &'static str {
     declared().nth(place).expect("a declared place").0
 }
 
-/// Rule versions stay readable; catalog-derived rows also name the complete
-/// catalog content.
+/// Rule versions stay readable; no summary reads the price catalog (costs
+/// are priced on read, [`crate::cost`]); the ordered summaries share one
+/// digest of their declarations ([`ordered::version`]).
 #[derive(Clone, Copy)]
-enum Version {
+pub(crate) enum Version {
     Rules(i64),
-    Catalog(i64),
+    Ordered,
 }
 
 impl Version {
-    fn resolve(self, catalog: &Catalog, hash: &str) -> String {
+    fn resolve(self) -> String {
         match self {
             Self::Rules(n) => n.to_string(),
-            Self::Catalog(n) => {
-                serde_json::json!(["catalog", n, catalog.version, hash]).to_string()
-            }
+            Self::Ordered => ordered::version(),
         }
     }
 }
 
-/// Delayed summaries in application order.
-static ALL: std::sync::LazyLock<Vec<Summary>> = std::sync::LazyLock::new(|| {
-    let ordered = ordered::DECLARED.iter().map(|&(name, version)| Summary {
-        name,
-        version: Version::Rules(version),
+/// Delayed summaries in application order. The ordered summaries resume,
+/// run and publish together, so they are one entry with one stamp.
+const ALL: &[Summary] = &[
+    lineage::SUMMARY,
+    Summary {
+        name: ordered::NAME,
+        version: Version::Ordered,
         kind: Kind::Ordered,
-    });
-    [lineage::SUMMARY]
-        .into_iter()
-        .chain(ordered)
-        .chain([session::SUMMARY, repository::SUMMARY])
+    },
+    session::SUMMARY,
+    repository::SUMMARY,
+];
+
+/// The stamp in `summary_state` that says whether the session summary
+/// `name` is current: an ordered summary's is the one they share.
+pub(crate) fn publication(name: &str) -> &str {
+    if ordered::DECLARED.iter().any(|&(member, _)| member == name) {
+        ordered::NAME
+    } else {
+        name
+    }
+}
+
+/// What meta `summary_versions` records: every stamp, and for diagnostics
+/// each rule and the checkpoint codec the ordered stamp covers.
+fn recorded(current: &Versions) -> BTreeMap<String, String> {
+    current
+        .iter()
+        .map(|(name, version)| ((*name).to_owned(), version.clone()))
+        .chain(
+            ordered::DECLARED
+                .iter()
+                .map(|(name, version)| (format!("{}/{name}", ordered::NAME), version.to_string())),
+        )
+        .chain([(
+            format!("{}/codec", ordered::NAME),
+            ordered::CODEC_VERSION.to_string(),
+        )])
         .collect()
-});
+}
 
 /// What one session's summaries computed in one step: the rows the writer
 /// writes for them, and only those.
@@ -136,7 +159,6 @@ static ALL: std::sync::LazyLock<Vec<Summary>> = std::sync::LazyLock::new(|| {
 pub(crate) struct Output {
     pub lineage: Option<polylogue_model::read::SessionLineage>,
     pub command_norm: Vec<(i64, Option<String>)>,
-    pub cost: Vec<(i64, Option<i64>)>,
     pub counts: Option<counts::Projection>,
     pub inputs: Option<session::Spans>,
     pub span: Option<
@@ -155,16 +177,16 @@ pub(crate) struct Output {
 
 pub(crate) type Versions = BTreeMap<&'static str, String>;
 
-pub(crate) fn versions(catalog: &Catalog, hash: &str) -> Versions {
+/// Every declared summary and row value with its current version.
+pub(crate) static VERSIONS: std::sync::LazyLock<Versions> = std::sync::LazyLock::new(|| {
     declared()
-        .map(|(name, version)| (name, version.resolve(catalog, hash)))
+        .map(|(name, version)| (name, version.resolve()))
         .collect()
-}
+});
 
 #[cfg(test)]
 fn builtin_versions() -> Versions {
-    let catalog = Catalog::builtin();
-    versions(catalog, &catalog.hash())
+    VERSIONS.clone()
 }
 
 /// Whether the session summary `name` of the session `pk` is current, by
@@ -173,7 +195,7 @@ pub(crate) fn is_current(conn: &Connection, name: &str, pk: i64) -> Result<bool>
     Ok(conn
         .prepare_cached(&format!(
             "SELECT {} FROM session s WHERE s.pk = ?1",
-            crate::session_sql::current("s", name)
+            crate::session_sql::current("s", publication(name))
         ))?
         .query_row([pk], |row| row.get(0))
         .optional()?
@@ -197,9 +219,16 @@ pub(crate) fn mark(
            observed_at = CASE WHEN excluded.observed_at IS NULL THEN observed_at
                               WHEN observed_at IS NULL THEN excluded.observed_at
                               ELSE max(observed_at, excluded.observed_at) END,
-           marked = marked + 1",
+           marked = marked + 1
+         RETURNING marked",
     )?
-    .execute(params![session_pk, from.0, observed_at])?;
+    .query_row(params![session_pk, from.0, observed_at], |r| r.get::<_, i64>(0))
+    .and_then(|marked| {
+        conn.prepare_cached(
+            "INSERT OR REPLACE INTO summary_mark(session_pk, marked, from_order) VALUES (?1, ?2, ?3)",
+        )?
+        .execute(params![session_pk, marked, from.0])
+    })?;
     Ok(())
 }
 
@@ -373,18 +402,13 @@ pub(crate) fn mark_every_session(conn: &Connection) -> Result<()> {
 /// connection and the writer's [`apply`]; this one serves tests.
 #[cfg(test)]
 pub(crate) fn run(index: &mut Connection) -> Result<u64> {
-    run_with_catalog(index, Catalog::builtin())
-}
-
-#[cfg(test)]
-pub(crate) fn run_with_catalog(index: &mut Connection, catalog: &Catalog) -> Result<u64> {
-    let versions = versions(catalog, &catalog.hash());
-    mark_moved_versions(index, &versions)?;
-    let pass = Pass::new(catalog, &versions);
+    let versions = &*VERSIONS;
+    mark_moved_versions(index, versions)?;
+    let pass = Pass::new(versions);
     let index: &Connection = index;
     pass.run(
         index,
-        &mut |write| apply(index, &write, &versions),
+        &mut |write| apply(index, &write, versions),
         &|| false,
         true,
         &mut || Ok(()),
@@ -394,7 +418,6 @@ pub(crate) fn run_with_catalog(index: &mut Connection, catalog: &Catalog) -> Res
 /// One summary pass: the resolved declarations, and the sessions pending taken
 /// a round at a time.
 pub(crate) struct Pass<'a> {
-    catalog: &'a Catalog,
     versions: &'a Versions,
     /// The summary thread's in-memory end states, which folds resume from.
     end_states: Option<std::sync::Arc<std::sync::Mutex<ordered::EndStates>>>,
@@ -403,16 +426,19 @@ pub(crate) struct Pass<'a> {
     work_kib: u64,
 }
 
-/// Marks every session pending when the owner's summary versions have moved.
+/// Marks every session not computed under every current stamp pending when
+/// the owner's summary versions have moved, in the transaction that records
+/// the new versions.
 pub(crate) fn mark_moved_versions(index: &mut Connection, current: &Versions) -> Result<()> {
     let stored: Option<String> = crate::meta_get(index, "summary_versions")?;
     let stored: BTreeMap<String, String> = match stored {
         Some(json) => serde_json::from_str(&json)?,
         None => BTreeMap::new(),
     };
-    let moved: Vec<_> = current
+    let recorded = recorded(current);
+    let moved: Vec<_> = recorded
         .iter()
-        .filter_map(|(&name, version)| {
+        .filter_map(|(name, version)| {
             let previous = stored.get(name).map(String::as_str);
             let version = version.as_str();
             (previous != Some(version)).then_some((name, previous, version))
@@ -421,16 +447,28 @@ pub(crate) fn mark_moved_versions(index: &mut Connection, current: &Versions) ->
     if !moved.is_empty() {
         let started = std::time::Instant::now();
         let tx = index.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // A session is behind when one of its stamps is not the current
+        // one; a session already computed under every current stamp stays
+        // as it is.
+        let behind = "EXISTS(SELECT 1 FROM json_each(?1) v WHERE NOT EXISTS(
+             SELECT 1 FROM summary_state d
+             WHERE d.session_pk = s.pk AND d.name = v.key AND d.version = v.value))";
+        let stamps = serde_json::to_string(current)?;
         let queued = tx.execute(
-            "INSERT INTO summary_pending(session_pk, from_order, observed_at)
-             SELECT pk, X'FF', last_active_at FROM session WHERE true
-             ON CONFLICT(session_pk) DO NOTHING",
-            [],
+            &format!(
+                "INSERT INTO summary_pending(session_pk, from_order, observed_at)
+                 SELECT s.pk, X'FF', s.last_active_at FROM session s WHERE {behind}
+                 ON CONFLICT(session_pk) DO NOTHING"
+            ),
+            [&stamps],
         )?;
-        // The insert reports only new marks. The whole population is pending
-        // under the new rules, including already marked sessions.
-        let sessions: u64 = tx.scalar("SELECT count(*) FROM session", [])?;
-        crate::meta_set(&tx, "summary_versions", serde_json::to_string(current)?)?;
+        // The insert reports only new marks. Every behind session is pending
+        // under the new rules, including already marked ones.
+        let sessions: u64 = tx.scalar(
+            &format!("SELECT count(*) FROM session s WHERE {behind}"),
+            [&stamps],
+        )?;
+        crate::meta_set(&tx, "summary_versions", serde_json::to_string(&recorded)?)?;
         tx.commit()?;
         if sessions > 0 {
             let seconds = started.elapsed().as_secs_f64();
@@ -452,13 +490,11 @@ pub(crate) fn mark_moved_versions(index: &mut Connection, current: &Versions) ->
 
 impl<'a> Pass<'a> {
     pub(crate) fn for_archive(archive: &'a crate::Archive) -> Self {
-        Self::new(archive.price_catalog(), &archive.state.prices.versions)
-            .with_work_kib(archive.memory_budget().summary_work_kib())
+        Self::new(&VERSIONS).with_work_kib(archive.memory_budget().summary_work_kib())
     }
 
-    pub(crate) fn new(catalog: &'a Catalog, versions: &'a Versions) -> Self {
+    pub(crate) fn new(versions: &'a Versions) -> Self {
         Self {
-            catalog,
             versions,
             end_states: None,
             fold_workers: None,
@@ -738,12 +774,7 @@ impl<'a> Pass<'a> {
             let mut computed = Vec::new();
             for &i in &stale {
                 match ALL.get(i).map(|summary| summary.kind) {
-                    None => (ROW_VALUES[i - ALL.len()].compute)(
-                        snapshot,
-                        pk,
-                        self.catalog,
-                        &mut output,
-                    )?,
+                    None => (ROW_VALUES[i - ALL.len()].compute)(snapshot, pk, &mut output)?,
                     Some(Kind::Lineage(compute)) => compute(snapshot, pk, &mut output)?,
                     Some(Kind::Ordered | Kind::AfterOrdered(_)) => continue,
                 }
@@ -759,9 +790,8 @@ impl<'a> Pass<'a> {
             drop(doing);
             // A version stamp or a lineage row is not an input to the fold.
             // Publish them with its result when there is no earlier row
-            // write to make. Repricing still publishes changed prices and
-            // their version together, before the fold.
-            let needs_write = !output.command_norm.is_empty() || !output.cost.is_empty();
+            // write to make.
+            let needs_write = !output.command_norm.is_empty();
             let lineage = if needs_write {
                 stale.retain(|i| !computed.contains(i));
                 first.push(SessionWrite {
@@ -1193,14 +1223,33 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
     )?;
     for session in &write.sessions {
         if Token::read(tx, session.pk)?.map(|(token, _)| token) != Some(session.token) {
+            keep_before_recent(tx, session)?;
             applied.push(false);
             continue;
         }
+        forget_marks(tx, session)?;
         let counter = match commit {
             Some(counter) => counter,
             None => *commit.insert(crate::archive::bump_counter(tx)?),
         };
+        // Activity or a stored root changing moves the logical activity of
+        // the session and of its roots before and after.
+        let moves_activity = session.output.lineage.is_some() || session.output.session.is_some();
+        let root_before = if moves_activity {
+            crate::lineage::stored_root(tx, session.pk)?
+        } else {
+            None
+        };
         apply_output(tx, session.pk, &session.output)?;
+        if moves_activity {
+            let root_after = crate::lineage::stored_root(tx, session.pk)?;
+            let mut refreshed = BTreeSet::from([session.pk]);
+            refreshed.extend(root_before);
+            refreshed.extend(root_after);
+            for pk in refreshed {
+                crate::lineage::refresh_logical_activity(tx, pk)?;
+            }
+        }
         if let Some(restart) = &session.restart {
             // A retry still has to reach these rows once their new values are stored.
             tx.prepare_cached(
@@ -1227,6 +1276,8 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
         if write.finish {
             tx.prepare_cached("DELETE FROM summary_pending WHERE session_pk = ?1")?
                 .execute([session.pk])?;
+            tx.prepare_cached("DELETE FROM summary_mark WHERE session_pk = ?1")?
+                .execute([session.pk])?;
         }
         applied.push(true);
     }
@@ -1236,13 +1287,63 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
     })
 }
 
+/// A fold its session's rows outran: its outputs are stale, but the states
+/// it kept before every row changed since it was taken still hold. Keeping
+/// them, and leaving the session pending from the earliest such change, lets
+/// the next fold resume there; without them a session appended to faster
+/// than it folds from its first row would fold from its first row for ever.
+/// A fold that a version change sent back to the first row keeps nothing.
+fn keep_before_recent(tx: &Connection, session: &SessionWrite) -> Result<()> {
+    let Some(folded) = session
+        .folded
+        .as_ref()
+        .filter(|_| session.restart.is_none())
+    else {
+        return Ok(());
+    };
+    // The earliest key marked after the fold was taken.
+    let recent: Option<Vec<u8>> = tx
+        .prepare_cached(
+            "SELECT min(from_order) FROM summary_mark WHERE session_pk = ?1 AND marked > ?2",
+        )?
+        .query_row(params![session.pk, session.token.marked], |r| r.get(0))?;
+    forget_marks(tx, session)?;
+    let Some(recent) = recent.map(Key) else {
+        return Ok(());
+    };
+    if recent <= folded.after {
+        return Ok(());
+    }
+    let valid: Vec<_> = folded
+        .kept
+        .iter()
+        .filter(|state| state.after < recent)
+        .cloned()
+        .collect();
+    if valid.is_empty() {
+        return Ok(());
+    }
+    ordered::keep(tx, session.pk, &folded.after, &valid)?;
+    tx.prepare_cached(
+        "UPDATE summary_pending SET from_order = max(from_order, ?2) WHERE session_pk = ?1",
+    )?
+    .execute(params![session.pk, recent.0])?;
+    Ok(())
+}
+
+/// Drops the marks a summary write took: later writes compare only newer ones.
+fn forget_marks(tx: &Connection, session: &SessionWrite) -> Result<()> {
+    tx.prepare_cached("DELETE FROM summary_mark WHERE session_pk = ?1 AND marked <= ?2")?
+        .execute(params![session.pk, session.token.marked])?;
+    Ok(())
+}
+
 /// Writes one session's outputs.
 fn apply_output(tx: &Connection, pk: i64, output: &Output) -> Result<()> {
     if let Some(value) = &output.lineage {
         lineage::apply(tx, pk, value)?;
     }
     tool_calls::apply_command_norm(tx, &output.command_norm)?;
-    cost::apply(tx, &output.cost)?;
     if let Some(value) = &output.counts {
         counts::apply(tx, pk, value)?;
     }

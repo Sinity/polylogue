@@ -22,7 +22,7 @@ use crate::export::{
     decode_row_dump_line, scan_row_dump,
 };
 use crate::fields::{Fields, Rule};
-use crate::parse::{MessageRow, Output, Parse, ParseStep};
+use crate::parse::{Output, Parse, ParseStep};
 use crate::row_dump::{GONE_SKIPPED, Line, key};
 use crate::{RecordOutcome, Records};
 use polylogue_model::{
@@ -555,7 +555,7 @@ impl ExportParser for Database {
                     .set_time(at, accuracy)
                     .expect("decoded source time is valid");
                 sink.out.sessions.push(session);
-                sink.out.push_event(unknown_time_event(
+                sink.push_event(unknown_time_event(
                     id.clone(),
                     "session_metadata",
                     None,
@@ -563,7 +563,7 @@ impl ExportParser for Database {
                 ));
                 let mut limits: Vec<String> = Vec::new();
                 if facts.messages && (!facts.activity_known || facts.leaf.is_none()) {
-                    sink.out.push_event(unknown_time_event(
+                    sink.push_event(unknown_time_event(
                         id.clone(),
                         if facts.activity_known {
                             "active_path_empty"
@@ -595,7 +595,7 @@ impl ExportParser for Database {
                     }
                 }
                 if !limits.is_empty() {
-                    sink.out.push_event(unknown_time_event(
+                    sink.push_event(unknown_time_event(
                         id.clone(),
                         "hermes_session_diagnostic",
                         None,
@@ -628,23 +628,17 @@ impl ExportParser for Database {
                     });
                 }
                 if let Some(prompt) = text(row, "system_prompt") {
-                    let offset = sink.position();
-                    sink.out.messages.push(MessageRow {
-                        response: None,
-                        page_text: false,
-                        id_kind: polylogue_model::IdKind::Native,
-                        offset,
-                        end: offset + 1,
-                        message: message::system(
+                    sink.push_message(
+                        polylogue_model::IdKind::Native,
+                        message::system(
                             self.mid(&raw, "system").ok_or("invalid system identity")?,
                             id.clone(),
                             prompt,
                         ),
-                        attributes: Default::default(),
-                    });
+                    );
                 }
                 if let Some(end) = text(row, "end_reason") {
-                    sink.out.push_event({
+                    sink.push_event({
                         let (at, time_accuracy) = crate::time::parts(
                             row.get("ended_at").and_then(crate::time::epoch_seconds),
                         );
@@ -710,7 +704,7 @@ impl ExportParser for Database {
                             .clone()
                             .or_else(|| facts.system.then(|| self.mid(raw, "system")).flatten());
                         for (kind, data) in diagnostics {
-                            sink.out.push_event({
+                            sink.push_event({
                                 let (at, time_accuracy) = (message.at, message.time_accuracy());
                                 Event {
                                     session: Some(sid.clone()),
@@ -725,18 +719,9 @@ impl ExportParser for Database {
                                 }
                             });
                         }
-                        let offset = sink.position();
-                        sink.out.messages.push(MessageRow {
-                            response: None,
-                            page_text: false,
-                            id_kind: polylogue_model::IdKind::Native,
-                            offset,
-                            end: offset + 1,
-                            message,
-                            attributes: Default::default(),
-                        });
+                        sink.push_message(polylogue_model::IdKind::Native, message);
                         if facts.activity_known && facts.leaf.as_ref() == Some(id) {
-                            sink.out.push_event(unknown_time_event(
+                            sink.push_event(unknown_time_event(
                                 sid,
                                 "active_leaf",
                                 Some(id.clone()),

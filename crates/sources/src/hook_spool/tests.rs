@@ -354,7 +354,10 @@ fn archived_hook_layouts_read_stated_time_provider_and_source_range() {
         "/archive/hooks/carriers/claude-code/2026-02-01/part.ndjson",
     ] {
         let parser = open(Path::new(path)).unwrap();
-        let (step, _) = parser.step(None, &payload, 0).unwrap();
+        let ([step], _) = parser
+            .steps(None, &payload, 0, false)
+            .map(|(steps, state)| (<[_; 1]>::try_from(steps).expect("one step"), state))
+            .unwrap();
         let [event] = step.output.events.as_slice() else {
             panic!("expected one event from {path}");
         };
@@ -369,7 +372,10 @@ fn archived_hook_layouts_read_stated_time_provider_and_source_range() {
     }
 
     let parser = open(Path::new("/state/polylogue/hooks/123.ndjson")).unwrap();
-    let (step, _) = parser.step(None, &payload, 0).unwrap();
+    let ([step], _) = parser
+        .steps(None, &payload, 0, false)
+        .map(|(steps, state)| (<[_; 1]>::try_from(steps).expect("one step"), state))
+        .unwrap();
     assert_eq!(step.counts.unreadable["Stop: no provider"], 1);
     assert!(step.output.events.is_empty());
 }

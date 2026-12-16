@@ -213,7 +213,6 @@ impl Engine {
         let stage = self.recompute_stage.get_or_insert_with(|| {
             use polylogue_model::missing::stages;
             let name = match step.group.as_str() {
-                "session" => stages::SESSIONS_AGAIN.to_owned(),
                 "live" => stages::LIVE_STATES.to_owned(),
                 "capture_facts" => stages::CAPTURE_FACTS.to_owned(),
                 group => format!("recomputing the {group} tables"),
@@ -373,6 +372,8 @@ impl Engine {
         let result = polylogue_store::cancellation::under(&stop, || {
             self.resume_bundle_imports(&mut report)?;
             self.drive(&mut report, None, Self::quiet)?;
+            // What catch-up left to compose is in this run's report.
+            self.writer.wait_for_composition()?;
             self.commit(&mut report);
             self.phases.enter("finishing summaries and search");
             report.sessions_summarized += self.writer.summarize()?;

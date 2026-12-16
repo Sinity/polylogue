@@ -80,6 +80,7 @@ mod attachments;
 mod batch;
 pub(crate) mod capture;
 pub(crate) mod chain;
+mod compose_thread;
 mod summary_thread;
 pub use summary_thread::SummaryJob;
 pub(crate) mod fragment;
@@ -174,6 +175,16 @@ enum IndexWriterMessage {
         bool,
         SyncSender<Result<crate::summary::Applied>>,
     ),
+    /// A round of the composition thread over what is marked now,
+    /// answered once its components were applied or discarded.
+    ComposeRound(SyncSender<Result<compose_thread::Round>>),
+    /// A component the composition thread composed on a read snapshot,
+    /// answered once applied (`true`) or discarded because a mark of the
+    /// component moved since the snapshot (`false`).
+    ComposeWrite(
+        Box<session_rows::component::RowSet>,
+        SyncSender<Result<bool>>,
+    ),
     /// Full-text entries a search thread wrote into its file, whose queue
     /// rows the writer settles; answered with the number settled.
     SearchSettle(
@@ -205,6 +216,11 @@ struct IndexWriter {
 /// Capture jobs and the index workers share one queue for that index.
 struct WriterQueue {
     summary_workers: Mutex<Option<summary_thread::SummaryWorkers>>,
+    /// Commit every batch with its composition pending, as a writer lent
+    /// workers does, without the composition thread composing it until
+    /// asked: tests read statements while their composition is pending.
+    #[cfg(any(test, feature = "fixture"))]
+    composition_deferred: std::sync::atomic::AtomicBool,
     bulk: Mutex<Option<SyncSender<IndexWriterMessage>>>,
     /// A second sender into the queue that only wakes the writer to follow
     /// the archive. Its lock is held only for one `try_send`, never while a
@@ -498,6 +514,7 @@ impl WriterSender {
         if let Some(error) = self.flush_index(None, None)?.errors.into_iter().next() {
             return Err(StoreError::Failed(error));
         }
+        self.wait_for_composition()?;
         while self.recompute_step(recompute_rows)?.is_some() {}
         self.summarize_index()?;
         if !same_cut(self.archive.committed_position(), replayed)
@@ -577,12 +594,18 @@ impl IndexWriter {
         let mut index = open_index_writer(archive, &files)?;
         let page_bytes: u64 = index.query_row("PRAGMA main.page_size", [], |row| row.get(0))?;
         // A changed summary version marks every session before the worker's first pass.
-        crate::summary::mark_moved_versions(&mut index, &archive.state.prices.versions)?;
+        crate::summary::mark_moved_versions(&mut index, &crate::summary::VERSIONS)?;
+        // Content groups released while nothing is left marked are freed;
+        // what an earlier run left marked is composed by the composition
+        // thread once it starts.
+        rows::release_composed(&mut index)?;
         let archive_reads = open_archive_reads(archive)?;
         let (tx, rx) = sync_channel::<IndexWriterMessage>(QUEUE);
         let stop = archive.stop().clone();
         let queue = Arc::new(WriterQueue {
             summary_workers: Mutex::default(),
+            #[cfg(any(test, feature = "fixture"))]
+            composition_deferred: Default::default(),
             wake: Arc::new(Mutex::new(Some(tx.clone()))),
             bulk: Mutex::new(Some(tx)),
             location: archive.clone(),
@@ -646,6 +669,14 @@ impl IndexWriter {
                 stop.child(),
                 archive.memory_budget().search_cache_mib(),
             )?,
+            composer: compose_thread::ComposeThread::start(
+                Arc::clone(&files),
+                queue.clone(),
+                stop.child(),
+                archive.memory_budget().search_cache_mib(),
+            )?,
+            compositions: Vec::new(),
+            queue: queue.clone(),
             location: archive.clone(),
         };
 
@@ -654,6 +685,7 @@ impl IndexWriter {
         inner
             .summaries
             .request(summary_thread::SummaryWaiter::Nobody);
+        inner.composer.wake();
         let handle = polylogue_model::spawn_named(WRITER_THREAD, move || inner.run(&rx))?;
         Ok(Self {
             queue,
@@ -907,6 +939,30 @@ impl WriterSender {
         self.summarize_index()
     }
 
+    /// Waits until the composition thread has composed every marked
+    /// session. A component whose composition fails stays marked, and
+    /// the index with it is refused.
+    pub fn wait_for_composition(&self) -> Result<()> {
+        // A prior send can still be crossing from the archive queue.
+        self.archive.flush()?;
+        loop {
+            let round = self.index.ask(IndexWriterMessage::ComposeRound)?;
+            let pending = crate::index_rows::pending(&self.index.files()?.path)?.composition;
+            if pending == 0 {
+                return Ok(());
+            }
+            if round.composed == 0 {
+                return Err(StoreError::Failed(polylogue_model::Failure::new(
+                    "composition",
+                    &StoreError::internal(format_args!(
+                        "{pending} sessions stay marked: composing {} of their components failed",
+                        round.failed
+                    )),
+                )));
+            }
+        }
+    }
+
     fn summarize_index(&self) -> Result<u64> {
         let (search, wait) = sync_channel(1);
         let summarized = self
@@ -922,8 +978,9 @@ impl WriterSender {
         self.index.ask(IndexWriterMessage::FinishSearch)
     }
 
-    /// Sessions waiting in `summary_pending`; the summary worker drains them
-    /// newest first on its own. The engine is idle only at 0.
+    /// Sessions waiting in `summary_pending` or `compose_pending`; the
+    /// summary and composition threads drain them on their own. The engine
+    /// is idle only at 0.
     pub fn summaries_pending(&self) -> Result<u64> {
         self.index.ask(IndexWriterMessage::SummariesPending)
     }
@@ -1008,6 +1065,17 @@ struct IndexWriterThread {
     search: Search,
     /// Runs summary passes, sending their values here to be applied.
     summaries: summary_thread::SummaryThread,
+    /// Composes marked sessions beside the writer, sending their rows here.
+    composer: compose_thread::ComposeThread,
+    /// Composed components waiting for the writer to be between
+    /// transactions: applied inside a batch, a component could name a
+    /// statement the batch withdrew before it is marked.
+    compositions: Vec<(
+        Box<session_rows::component::RowSet>,
+        SyncSender<Result<bool>>,
+    )>,
+    /// Holds the parse workers lent to this writer, if any.
+    queue: Arc<WriterQueue>,
     location: Archive,
     /// Sessions whose current pending summaries serve a foreground write.
     /// Background arrivals keep their live deadline until the final summary
@@ -1176,15 +1244,21 @@ impl IndexWriterThread {
             return;
         };
         if let Some(pending) = batch.pending.take() {
-            // Composition stays in the open transaction. The file count locks
-            // protect its publication, which starts only at the outer commit.
+            // A writer lent parse workers (an index being built) leaves the
+            // composition of a catch-up batch, which neither a reader nor
+            // a sender waits for, to the composition thread, which
+            // composes on them. Otherwise composition stays
+            // in the open transaction, after the marked components the
+            // batch reaches. The file count locks protect its publication,
+            // which starts only at the outer commit.
+            let defer = self.defers_composition(batch.waited_for || batch.continues);
             let compose = |writer: &mut Self| {
                 let mut meter = record::WorkMeter::compose(&writer.index);
                 let foreground = pending.finish(
                     &writer.index,
-                    writer.location.price_catalog(),
                     &mut meter.messages,
                     &writer.foreground_summaries,
+                    defer,
                 )?;
                 meter.composed();
                 writer.foreground_summaries.extend(foreground);
@@ -1326,6 +1400,79 @@ impl IndexWriterThread {
         }
     }
 
+    /// Whether parse workers were lent to this writer: composition then
+    /// trails its batches.
+    fn queue_lends_workers(&self) -> bool {
+        self.queue.summary_workers.locked().is_some()
+    }
+
+    /// Whether this writer commits a batch with its composition pending: a
+    /// writer filling an index from empty with lent workers does, unless
+    /// somebody waits to read the batch. A serving index composes at once:
+    /// applying a whole component would summarize its sessions again from
+    /// their first row on every append.
+    fn defers_composition(&self, waited_for: bool) -> bool {
+        #[cfg(any(test, feature = "fixture"))]
+        if self
+            .queue
+            .composition_deferred
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return true;
+        }
+        !waited_for
+            && self.queue_lends_workers()
+            && crate::index::file::IndexStart::recorded(&self.index)
+                .is_ok_and(|start| start.is_some())
+    }
+
+    /// Whether a session is marked with its composition pending.
+    fn composition_pending(&self) -> bool {
+        self.index
+            .exists("SELECT EXISTS(SELECT 1 FROM compose_pending)", [])
+            .unwrap_or(false)
+    }
+
+    /// Applies the components composed beside the writer in a transaction
+    /// of their own, once no batch is open.
+    fn apply_compositions(&mut self) {
+        if self.compositions.is_empty() || !self.index.is_autocommit() {
+            return;
+        }
+        let _doing = crate::activity::doing("applying composed sessions");
+        let composed = std::mem::take(&mut self.compositions);
+        let started = std::time::Instant::now();
+        let (rows, replies): (Vec<_>, Vec<_>) = composed.into_iter().unzip();
+        let result = rows::apply_composed(&mut self.index, rows.into_iter().map(|r| *r).collect());
+        match result {
+            Ok((applied, messages)) => {
+                record::composition_applied(&applied, started.elapsed());
+                if applied.iter().any(|&a| a) {
+                    self.after_commit(AfterCommit {
+                        content: true,
+                        derived_from: true,
+                        messages,
+                        commit_time: started.elapsed(),
+                        wrote: record::Wrote::Composition,
+                        ..AfterCommit::default()
+                    });
+                }
+                for (reply, applied) in replies.into_iter().zip(applied) {
+                    let _ = reply.send(Ok(applied));
+                }
+            }
+            Err(error) => {
+                crate::log!(error, "writer: applying composed sessions: {error}");
+                self.report
+                    .errors
+                    .push(polylogue_model::Failure::new("composition", &error));
+                for reply in replies {
+                    let _ = reply.send(Err(error.for_group_member()));
+                }
+            }
+        }
+    }
+
     fn committed(&mut self, after: AfterCommit) {
         if let Some(followed) = after.followed {
             self.published.publish(followed);
@@ -1342,6 +1489,11 @@ impl IndexWriterThread {
         }
         if after.derived_from || after.content {
             self.search.wake();
+        }
+        // Marks arise only where composition trails the batches (a writer
+        // lent workers); one an earlier run left is composed from the start.
+        if after.content && self.queue_lends_workers() && self.composition_pending() {
+            self.composer.wake();
         }
         if after.derived_from {
             // The summaries of the sessions this commit touched are computed
@@ -1382,9 +1534,10 @@ impl IndexWriterThread {
     /// again, each copy waiting up to
     /// [`crate::archive::LOG_RESTART_WAIT`] for such readers, so the log
     /// stays under that limit plus one batch and what somebody waits for.
-    /// The readers it waits for are the summary folds and search batches,
-    /// which hold their snapshot for seconds at most and never wait for
-    /// the writer while they hold it, and readers' queries. After the
+    /// The readers it waits for are the summary folds, search batches and
+    /// the composition of one component, which hold their snapshot for
+    /// seconds at most and never wait for the writer while they hold it,
+    /// and readers' queries. After the
     /// limit's `hold` the writer goes on and says why.
     fn after_log_copy(&mut self, done: log_copy::Copied) {
         if done.busy {
@@ -1467,6 +1620,7 @@ impl IndexWriterThread {
         let mut recomputes = Vec::new();
         let mut agains = Vec::new();
         let mut summary_writes = Vec::new();
+        let mut compose_rounds = Vec::new();
         let mut search_writes = Vec::new();
         let mut search_waits = Vec::new();
         let mut coverage = Vec::new();
@@ -1696,6 +1850,15 @@ impl IndexWriterThread {
                     search_writes.push((entries, reply));
                     false
                 }
+                IndexWriterMessage::ComposeRound(reply) => {
+                    // The round must see what this turn commits.
+                    compose_rounds.push(reply);
+                    false
+                }
+                IndexWriterMessage::ComposeWrite(rows, reply) => {
+                    self.compositions.push((rows, reply));
+                    false
+                }
             };
             if push(first, &mut held_back, &mut group, &mut rows, &mut bytes) {
                 // Take the rows ready now. The open transaction already
@@ -1727,11 +1890,7 @@ impl IndexWriterThread {
             for (mut write, waited_for, reply) in summary_writes.drain(..) {
                 let needs_commit = waited_for || write.precedes_folds() || write.is_waited_for();
                 let _doing = crate::activity::doing("writing session summaries");
-                let result = crate::summary::apply(
-                    &self.index,
-                    &write,
-                    &self.location.state.prices.versions,
-                );
+                let result = crate::summary::apply(&self.index, &write, &crate::summary::VERSIONS);
                 match &result {
                     Ok(applied) => {
                         if !write.precedes_folds() {
@@ -1854,6 +2013,7 @@ impl IndexWriterThread {
                     && recomputes.is_empty()
                     && search_waits.is_empty()
                     && summarize_waits.is_empty()
+                    && compose_rounds.is_empty()
                     && coverage.is_empty()
                     && live_clock.is_empty()
                     && flushes.is_empty());
@@ -1879,6 +2039,10 @@ impl IndexWriterThread {
             });
             if let Some(ended) = ended {
                 self.commit_batch(ended);
+            }
+            self.apply_compositions();
+            for reply in compose_rounds.drain(..) {
+                self.composer.round(reply);
             }
             if follow_now {
                 self.follow_and_report();
@@ -2002,19 +2166,43 @@ impl IndexWriterThread {
                 }
             }
             if std::mem::take(&mut filled) {
-                match crate::index::file::clear_start(&self.index) {
+                // The fill's end starts keeping each statement's `apart`,
+                // which the fill left unset, in the same transaction.
+                let cleared = (|| -> Result<bool> {
+                    let tx = crate::unit::Unit::begin(&self.index)?;
+                    let cleared = crate::index::file::clear_start(&tx)?;
+                    if cleared {
+                        let started = std::time::Instant::now();
+                        let apart = session_rows::messages::fill_statements_apart(&tx)?;
+                        crate::log!(
+                            info,
+                            "writer: the filled index marks {apart} statements apart in {:.3} s",
+                            started.elapsed().as_secs_f64()
+                        );
+                    }
+                    tx.commit()?;
+                    Ok(cleared)
+                })();
+                match cleared {
                     Ok(true) => self
                         .commits
                         .locked()
                         .committed(crate::completion::CommittedParts::CONTENT),
                     Ok(false) => {}
-                    Err(error) => crate::log!(warning, "writer: index start: {error}"),
+                    Err(error) => {
+                        self.after_failed_unit(&error, &[]);
+                        crate::log!(warning, "writer: index start: {error}");
+                    }
                 }
             }
             for reply in pending_counts.drain(..) {
                 let _ = reply.send(
                     self.index
-                        .scalar::<i64>("SELECT count(*) FROM summary_pending", [])
+                        .scalar::<i64>(
+                            "SELECT (SELECT count(*) FROM summary_pending)
+                                  + (SELECT count(*) FROM compose_pending)",
+                            [],
+                        )
                         .map(|n| n.max(0) as u64),
                 );
             }
@@ -2068,6 +2256,9 @@ impl IndexWriterThread {
         for message in rx.try_iter() {
             drop(message);
         }
+        // A composition waiting for its answer ends with the writer.
+        self.compositions.clear();
+        self.composer.stop();
         self.summaries.stop();
         self.search.stop();
         let closed = self.follow_archive_fully();
@@ -2160,7 +2351,7 @@ impl IndexWriterThread {
             let moved = capture::take_in_revisions(&tx, after, below)?;
             if !moved.is_empty() {
                 let number = bump_counter(&tx)?;
-                recompute::recompose_inputs(&tx, number, &moved, self.location.price_catalog())?;
+                recompute::recompose_inputs(&tx, number, &moved)?;
                 counter = Some(number);
             }
             content = tx.total_changes() != before;
@@ -2212,7 +2403,7 @@ impl IndexWriterThread {
         let boundary = (|| {
             self.stop.check()?;
             Ok(self.index.prepare_cached(
-                "SELECT text_id, fts_table FROM search_pending ORDER BY text_id DESC, fts_table DESC LIMIT 1"
+                "SELECT text_id, role FROM search_pending ORDER BY text_id DESC, role DESC LIMIT 1"
             )?.query_row([], |row| <crate::text_rows::SearchKey>::try_from(row)).optional()?)
         })();
         match boundary {
@@ -2311,10 +2502,7 @@ impl IndexWriterThread {
                     return Err(StoreError::WriterGone);
                 }
                 inner.follow_archive()?;
-                crate::summary::mark_moved_versions(
-                    &mut inner.index,
-                    &inner.location.state.prices.versions,
-                )
+                crate::summary::mark_moved_versions(&mut inner.index, &crate::summary::VERSIONS)
             })
             .and_then(|prepared| prepared.ok_or(StoreError::WriterGone));
         match (prepared, waiting) {
@@ -2740,6 +2928,9 @@ impl IndexWriterThread {
         let mut unit = rows::Pending {
             names: parses::ChangedNames {
                 counter,
+                prepared: session_rows::PreparedValues::with_limit(
+                    self.location.memory_budget().prepared_bytes(),
+                ),
                 ..Default::default()
             },
             settling,
@@ -2782,9 +2973,9 @@ impl IndexWriterThread {
             meter.composing();
             let foreground = unit.finish(
                 &tx,
-                self.location.price_catalog(),
                 &mut meter.messages,
                 &self.foreground_summaries,
+                self.defers_composition(true),
             )?;
             meter.composed();
             let started = std::time::Instant::now();

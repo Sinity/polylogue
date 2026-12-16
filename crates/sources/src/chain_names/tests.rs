@@ -114,8 +114,9 @@ fn parse_in_steps(parser: &Parse, bytes: &[u8], cuts: &[usize]) -> Vec<ParseStep
         if cut < done {
             continue;
         }
-        let (step, next) = parser
-            .step(state.as_ref(), &bytes[done..cut], done as u64)
+        let ([step], next) = parser
+            .steps(state.as_ref(), &bytes[done..cut], done as u64, false)
+            .map(|(steps, state)| (<[_; 1]>::try_from(steps).expect("one step"), state))
             .unwrap();
         done += step.consumed as usize;
         state = Some(serde_json::from_slice(&serde_json::to_vec(&next).unwrap()).unwrap());
@@ -195,9 +196,11 @@ proptest! {
     ) {
         for (origin, path, bytes) in line_goldens() {
             let parser = open(&origin, &path);
-            let (whole, _) = parser.step(None, &bytes, 0).unwrap();
+            let ([whole], _) = parser.steps(None, &bytes, 0, false).map(|(steps, state)| (<[_; 1]>::try_from(steps).expect("one step"), state))
+        .unwrap();
             let cut = (cut * bytes.len() as f64) as usize;
-            let (prefix, _) = parser.step(None, &bytes[..cut], 0).unwrap();
+            let ([prefix], _) = parser.steps(None, &bytes[..cut], 0, false).map(|(steps, state)| (<[_; 1]>::try_from(steps).expect("one step"), state))
+        .unwrap();
             let within = |step: &ParseStep| ranged_rows(step, prefix.consumed);
             prop_assert_eq!(
                 within(&prefix),
@@ -332,7 +335,10 @@ fn scoped_names(origin: &str, text: &str) -> Option<std::collections::BTreeSet<S
 fn rows_carry_names_as_the_source_writes_them() {
     for (origin, path, bytes) in line_goldens() {
         let parser = open(&origin, &path);
-        let (step, _) = parser.step(None, &bytes, 0).unwrap();
+        let ([step], _) = parser
+            .steps(None, &bytes, 0, false)
+            .map(|(steps, state)| (<[_; 1]>::try_from(steps).expect("one step"), state))
+            .unwrap();
         let out = &step.output;
         let text = String::from_utf8_lossy(&bytes);
         let scoped = scoped_names(&origin, &text);
@@ -534,7 +540,10 @@ fn source_ids_and_text_that_look_like_content_names_are_kept() {
             "content": [{"type": "input_text", "text": "hello"}]}}),
     ];
     let bytes: String = records.iter().map(|r| format!("{r}\n")).collect();
-    let (step, _) = parser.step(None, bytes.as_bytes(), 0).unwrap();
+    let ([step], _) = parser
+        .steps(None, bytes.as_bytes(), 0, false)
+        .map(|(steps, state)| (<[_; 1]>::try_from(steps).expect("one step"), state))
+        .unwrap();
     let mut step = settled(&[step]).remove(0);
     let [row] = step.output.messages.as_slice() else {
         panic!("one message")

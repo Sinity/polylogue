@@ -37,3 +37,15 @@ fn path_ranges_agree_with_rust_on_generated_paths() {
         }
     }
 }
+
+#[test]
+fn directories_above_name_each_stored_directory_a_path_lies_under() {
+    use super::{directories_above, directory_key};
+    assert_eq!(directories_above("/a/b/c"), ["/a/b/c", "/a/b", "/a", "/"]);
+    assert_eq!(directories_above("/a/b/"), ["/a/b", "/a", "/"]);
+    assert_eq!(directories_above("/"), ["/"]);
+    assert_eq!(directories_above("relative/x"), ["relative/x", "relative"]);
+    assert!(directories_above("").is_empty());
+    assert_eq!(directory_key("/repo//"), "/repo");
+    assert_eq!(directory_key("///"), "/");
+}

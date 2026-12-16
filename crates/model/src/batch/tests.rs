@@ -94,3 +94,39 @@ fn wire_shapes_survive_scratch_serialization_and_count_merge() {
     assert_eq!(counts.wire_shapes[&key].record_kind, "record.kind");
     assert_eq!(counts.wire_shapes[&key].path, "/a.b/[]/~1");
 }
+
+/// Kinds serialize as their stored names; a row written before scoped IDs
+/// existed (no `id_kind`, or `content`) reads as it did.
+#[test]
+fn id_kinds_keep_their_names_and_an_absent_kind_is_native() {
+    for (kind, name) in [
+        (IdKind::Native, "native"),
+        (IdKind::Content, "content"),
+        (IdKind::Scoped, "scoped"),
+    ] {
+        assert_eq!(serde_json::to_value(kind).unwrap(), serde_json::json!(name));
+        assert_eq!(serde_json::from_value::<IdKind>(name.into()).unwrap(), kind);
+    }
+    #[derive(serde::Deserialize)]
+    struct Written {
+        #[serde(default)]
+        id_kind: IdKind,
+    }
+    let old: Written = serde_json::from_str("{}").unwrap();
+    assert_eq!(old.id_kind, IdKind::Native);
+}
+
+/// Producers and the writer spell a session's prefix the same way: content
+/// names `<session>~`, scoped IDs `<length>:<session>#`; native IDs have none.
+#[test]
+fn session_prefixes_are_the_producers_spellings() {
+    assert_eq!(
+        IdKind::Content.session_prefix("p#1").as_deref(),
+        Some("p#1~")
+    );
+    assert_eq!(
+        IdKind::Scoped.session_prefix("p#1").as_deref(),
+        Some("3:p#1#")
+    );
+    assert_eq!(IdKind::Native.session_prefix("p"), None);
+}

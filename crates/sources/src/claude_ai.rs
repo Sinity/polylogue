@@ -20,16 +20,16 @@ mod sidecars;
 
 use crate::fields::ExpectedType as T;
 
+use crate::RecordOutcome;
 use crate::document::first_byte;
 use crate::document::{Sink, first_key, message_id, session_id, time_of};
 use crate::fields::{Fields, Rule};
 use crate::inline_bytes::{self, InlineDescriptor};
-use crate::parse::{DocumentParser, ExtractedBlob, MessageRow, Output, Parse};
-use crate::{RecordOutcome, Records};
+use crate::parse::{DocumentParser, ExtractedBlob, Parse};
 use polylogue_model::{
-    Attachment, AttachmentDirection, BlobHash, Block, Document, DocumentId, DocumentPurpose,
-    DocumentRow, Event, IdKind, Json, Message, MessageId, NativeId, PromptKind, Role, Session,
-    SessionId, SessionKind, TitleSource, ToolAction, ToolOutcome,
+    Attachment, AttachmentDirection, BlobHash, Block, Document, DocumentId, DocumentPurpose, Event,
+    IdKind, Json, Message, MessageId, NativeId, PromptKind, Role, Session, SessionId, SessionKind,
+    TitleSource, ToolAction, ToolOutcome,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -363,7 +363,7 @@ pub(crate) fn conversation(conv: &Json, sink: &mut Sink<'_>) {
             .filter(|(k, _)| k.as_str() != "chat_messages")
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        sink.out.push_event({
+        sink.push_event({
             let (at, time_accuracy) = crate::time::parts(conv.get("updated_at").and_then(time_of));
             Event {
                 session: Some(sid.clone()),
@@ -461,7 +461,7 @@ pub(crate) fn conversation(conv: &Json, sink: &mut Sink<'_>) {
                         sink.push_message(IdKind::Content, summary_message);
                     }
                     let accuracy = msg.time_accuracy();
-                    sink.out.push_event(Event {
+                    sink.push_event(Event {
                         session: Some(sid.clone()),
                         kind: "compaction".into(),
                         at: msg.at,
@@ -480,24 +480,15 @@ pub(crate) fn conversation(conv: &Json, sink: &mut Sink<'_>) {
                 // Compaction boundaries are separate observations. Each
                 // native message takes its first array statement.
                 if first_statement {
-                    let offset = sink.position();
-                    sink.out
-                        .documents
-                        .extend(attachment_documents(m, &msg, id_kind, i, offset));
+                    for document in attachment_documents(m, &msg, id_kind, i) {
+                        sink.push_document(document);
+                    }
                     // The attachment text participates in content naming and
                     // is read from its document after the message is named.
                     msg.blocks.retain(|block| {
                         !matches!(block, Block::Other { type_name, .. } if type_name == "attachment_text")
                     });
-                    sink.out.messages.push(MessageRow {
-                        response: None,
-                        page_text: false,
-                        id_kind,
-                        offset,
-                        end: offset + 1,
-                        message: msg,
-                        attributes: Default::default(),
-                    });
+                    sink.push_message(id_kind, msg);
                 }
                 sink.records.record(&kind, &RecordOutcome::Used);
             }
@@ -509,7 +500,7 @@ pub(crate) fn conversation(conv: &Json, sink: &mut Sink<'_>) {
         .filter(|s| !s.is_empty())
         && let Some(id) = message_id(ORIGIN, leaf)
     {
-        sink.out.push_event({
+        sink.push_event({
             let (at, time_accuracy) = crate::time::parts(None);
             Event {
                 session: Some(sid),
@@ -903,8 +894,7 @@ fn attachment_documents<'a>(
     message: &'a Message,
     id_kind: IdKind,
     message_position: usize,
-    offset: u64,
-) -> impl Iterator<Item = DocumentRow> + 'a {
+) -> impl Iterator<Item = Document> + 'a {
     raw.array("attachments")
         .into_iter()
         .flatten()
@@ -939,11 +929,7 @@ fn attachment_documents<'a>(
             document.blocks.push(Block::Text {
                 text: text.to_owned(),
             });
-            Some(DocumentRow {
-                offset,
-                end: offset + 1,
-                document,
-            })
+            Some(document)
         })
 }
 
@@ -1020,8 +1006,7 @@ fn attachments(m: &Json, direction: AttachmentDirection) -> Vec<Block> {
 pub(crate) struct Design;
 
 impl DocumentParser for Design {
-    fn document(&self, bytes: &[u8], out: &mut Output, records: &mut Records) {
-        let mut sink = Sink::new(out, records);
+    fn document(&self, bytes: &[u8], sink: &mut Sink<'_>) {
         let chat = match serde_json::from_slice::<Json>(bytes) {
             Ok(v) if v.is_object() => v,
             Ok(_) => {
@@ -1036,7 +1021,7 @@ impl DocumentParser for Design {
                 );
             }
         };
-        design_chat(&chat, &mut sink);
+        design_chat(&chat, sink);
     }
 }
 
@@ -1062,7 +1047,7 @@ fn design_chat(chat: &Json, sink: &mut Sink<'_>) {
     sink.out.sessions.push(session);
     sink.records.record("chat", &RecordOutcome::Used);
     if let Some(project) = chat.get("project").filter(|p| !p.is_null()) {
-        sink.out.push_event({
+        sink.push_event({
             let (at, time_accuracy) = crate::time::parts(None);
             Event {
                 session: Some(sid.clone()),

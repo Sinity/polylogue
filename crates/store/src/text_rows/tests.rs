@@ -19,18 +19,12 @@ fn alone_group(conn: &Connection, text: &str) -> i64 {
 
 /// Inserts a text row, under the hashes given, holding `text` in a group of
 /// its own.
-pub(crate) fn insert_alone(
-    conn: &Connection,
-    id: Option<i64>,
-    hash: &[u8],
-    text: &str,
-    indexed: i64,
-) -> i64 {
+pub(crate) fn insert_alone(conn: &Connection, id: Option<i64>, hash: &[u8], text: &str) -> i64 {
     let group = alone_group(conn, text);
     conn.execute(
-        "INSERT INTO text(id,hash,indexed,group_id,start,length)
-         VALUES (?1,?2,?3,?4,0,?5)",
-        params![id, hash, indexed, group, text.len() as i64],
+        "INSERT INTO text(id,hash,group_id,start,length)
+         VALUES (?1,?2,?3,0,?4)",
+        params![id, hash, group, text.len() as i64],
     )
     .unwrap();
     conn.last_insert_rowid()
@@ -100,28 +94,50 @@ fn installed(dir: &std::path::Path) -> std::path::PathBuf {
     archive.index_db()
 }
 
-/// A connection to an installed index, whose files catch-up writes.
-fn index(dir: &std::path::Path) -> Connection {
-    open_write(&installed(dir), cache::SETUP).unwrap()
+/// A connection to the index at `path`. The block rows these tests place
+/// stand alone: no session or message holds them.
+fn open_index(path: &std::path::Path) -> Connection {
+    let conn = open_write(path, cache::SETUP).unwrap();
+    conn.pragma_update(None, "foreign_keys", false).unwrap();
+    conn
 }
 
-/// Stores `body` as a member of the search index `bit` names, as a block
-/// holding it makes it: queued for its entry in an installed index, only
-/// marked in a build, which writes the entries from the marks.
-fn text(conn: &Connection, body: &str, bit: i64, queued: bool) -> i64 {
+/// A connection to an installed index, whose files catch-up writes.
+fn index(dir: &std::path::Path) -> Connection {
+    open_index(&installed(dir))
+}
+
+/// The block kind that puts a text in the index of `role`.
+fn kind_of(role: i64) -> &'static str {
+    match role {
+        1 => "text",
+        _ => "tool_result",
+    }
+}
+
+/// Stores `body` and, unless `role` is 0, places a block naming it in that
+/// role (1 prose, 2 tool output), as composition does.
+fn text(conn: &Connection, body: &str, role: i64) -> i64 {
     let id = intern(conn, body).unwrap();
-    if bit != 0 {
-        if queued {
-            mark_searched(conn, id, bit).unwrap();
-        } else {
-            conn.execute(
-                "UPDATE text SET indexed = indexed | ?2 WHERE id = ?1",
-                params![id, bit],
-            )
+    if role != 0 {
+        let pk: i64 = conn
+            .query_row("SELECT coalesce(max(pk), 0) + 1 FROM block", [], |r| {
+                r.get(0)
+            })
             .unwrap();
-        }
+        block(conn, pk, kind_of(role), id);
     }
     id
+}
+
+/// Removes every block naming text `id`, then the text, as a released parse
+/// does.
+fn release(conn: &Connection, id: i64) {
+    conn.execute("DELETE FROM block WHERE text_id = ?1", [id])
+        .unwrap();
+    conn.execute("DELETE FROM document_block WHERE text_id = ?1", [id])
+        .unwrap();
+    remove(conn, id).unwrap();
 }
 
 #[test]
@@ -129,9 +145,9 @@ fn repeated_text_is_stored_once_and_indexed_in_both_searches() {
     let dir = tempfile::tempdir().unwrap();
     let mut conn = index(dir.path());
     let tx = conn.transaction().unwrap();
-    let id = text(&tx, "walrus", 1, true);
-    assert_eq!(text(&tx, "walrus", 1, true), id);
-    assert_eq!(text(&tx, "walrus", 2, true), id);
+    let id = text(&tx, "walrus", 1);
+    assert_eq!(text(&tx, "walrus", 1), id);
+    assert_eq!(text(&tx, "walrus", 2), id);
     tx.commit().unwrap();
     assert_eq!(count(&conn, "SELECT count(*) FROM text"), 1);
     assert_eq!(count(&conn, "SELECT count(*) FROM search_pending"), 2);
@@ -141,7 +157,7 @@ fn repeated_text_is_stored_once_and_indexed_in_both_searches() {
         matching(&conn, "output_fts", Some("walrus")).len() as i64,
         1
     );
-    assert_eq!(text(&conn, "walrus", 1, true), id);
+    assert_eq!(text(&conn, "walrus", 1), id);
     assert_eq!(index_pending(&conn).unwrap(), 0);
 }
 
@@ -151,13 +167,13 @@ fn removal_and_rollback_do_not_leave_search_work() {
     let mut conn = index(dir.path());
     {
         let tx = conn.transaction().unwrap();
-        text(&tx, "rolled back", 1, true);
+        text(&tx, "rolled back", 1);
     }
     assert_eq!(count(&conn, "SELECT count(*) FROM text"), 0);
     assert_eq!(index_pending(&conn).unwrap(), 0);
     let tx = conn.transaction().unwrap();
-    let id = text(&tx, "removed", 1, true);
-    remove(&tx, id).unwrap();
+    let id = text(&tx, "removed", 1);
+    release(&tx, id);
     tx.commit().unwrap();
     // Its queue row settles to no entry.
     assert_eq!(index_pending(&conn).unwrap(), 1);
@@ -170,7 +186,7 @@ fn removal_and_rollback_do_not_leave_search_work() {
 fn a_failed_decode_keeps_the_pending_entry() {
     let dir = tempfile::tempdir().unwrap();
     let conn = index(dir.path());
-    let id = text(&conn, "walrus", 1, true);
+    let id = text(&conn, "walrus", 1);
     replace_group_body(&conn, id, b"damaged");
     assert!(index_pending(&conn).is_err());
     assert_eq!(count(&conn, "SELECT count(*) FROM search_pending"), 1);
@@ -181,9 +197,9 @@ fn a_failed_decode_keeps_the_pending_entry() {
 fn pending_byte_limit_commits_complete_entries_and_retry_keeps_the_rest() {
     let dir = tempfile::tempdir().unwrap();
     let conn = index(dir.path());
-    let first = text(&conn, "walrus", 1, true);
-    let second = text(&conn, "narwhal", 2, true);
-    text(&conn, "dolphin", 1, true);
+    let first = text(&conn, "walrus", 1);
+    let second = text(&conn, "narwhal", 2);
+    text(&conn, "dolphin", 1);
     replace_group_body(&conn, second, b"\0");
     assert_eq!(pending_batch(&conn, 1).unwrap(), 1);
     assert_eq!(count(&conn, "SELECT count(*) FROM search_pending"), 2);
@@ -205,8 +221,8 @@ fn pending_byte_limit_commits_complete_entries_and_retry_keeps_the_rest() {
 fn a_later_decode_failure_rolls_back_earlier_search_entries_in_its_transaction() {
     let dir = tempfile::tempdir().unwrap();
     let conn = index(dir.path());
-    text(&conn, "walrus", 1, true);
-    let second = text(&conn, "narwhal", 1, true);
+    text(&conn, "walrus", 1);
+    let second = text(&conn, "narwhal", 1);
     replace_group_body(&conn, second, b"\0");
     assert!(index_pending(&conn).is_err());
     assert_eq!(count(&conn, "SELECT count(*) FROM search_pending"), 2);
@@ -219,12 +235,12 @@ fn pending_searches_keep_ascii_unicode_and_search_kinds() {
     let mut conn = index(dir.path());
     let tx = conn.transaction().unwrap();
     for n in 0..SEARCH_ROWS + 3 {
-        text(&tx, &format!("walrus{n}"), 1, true);
+        text(&tx, &format!("walrus{n}"), 1);
     }
     let shared = "Łódź Straße Øresund";
-    let id = text(&tx, shared, 1, true);
-    assert_eq!(text(&tx, shared, 2, true), id);
-    text(&tx, "notindexed", 0, true);
+    let id = text(&tx, shared, 1);
+    assert_eq!(text(&tx, shared, 2), id);
+    text(&tx, "notindexed", 0);
     tx.commit().unwrap();
     assert_eq!(index_pending(&conn).unwrap(), (SEARCH_ROWS + 5) as u64);
     assert_eq!(entries(&conn, "text_fts"), SEARCH_ROWS + 4);
@@ -250,6 +266,7 @@ fn a_text_is_one_row_and_a_removed_texts_key_is_never_given_again() {
     let conn = Connection::open_in_memory().unwrap();
     crate::schema::create_index(&conn).unwrap();
     let first = intern(&conn, "shared synthetic text").unwrap();
+    assert_eq!(count(&conn, "SELECT count(*) FROM search_pending"), 0);
     assert_eq!(intern(&conn, "shared synthetic text").unwrap(), first);
     let prepared = PreparedTexts::pack(["shared synthetic text"]).unwrap();
     let hash = *blake3::hash(b"shared synthetic text").as_bytes();
@@ -274,69 +291,157 @@ fn block(conn: &Connection, pk: i64, kind: &str, text: i64) {
     .unwrap();
 }
 
+/// The queue rows of text `id` as `role:wanted`, in role order.
+fn queued(conn: &Connection, id: i64) -> String {
+    conn.query_row(
+        "SELECT coalesce(group_concat(role || ':' || wanted, ','), '')
+         FROM (SELECT role, wanted FROM search_pending WHERE text_id = ?1 ORDER BY role)",
+        [id],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// Which full-text indexes hold an entry for text `id`: (prose, output).
+fn held(conn: &Connection, id: i64) -> (bool, bool) {
+    (
+        matching(conn, "text_fts", None).contains(&id),
+        matching(conn, "output_fts", None).contains(&id),
+    )
+}
+
+fn document_block(conn: &Connection, position: i64, text: i64) {
+    conn.execute(
+        "INSERT INTO document_block(document_pk,position,kind,body,text_id) VALUES (1,?1,'text',x'00',?2)",
+        [position, text],
+    )
+    .unwrap();
+}
+
 #[test]
 fn search_membership_follows_the_blocks_that_hold_a_text() {
-    let conn = Connection::open_in_memory().unwrap();
-    crate::schema::create_index(&conn).unwrap();
-    // The rows stand alone: no session or message holds them.
-    conn.pragma_update(None, "foreign_keys", false).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let conn = index(dir.path());
     let id = intern(&conn, "synthetic walrus output").unwrap();
-    let entries = |conn: &Connection| {
-        (
-            matching(conn, "text_fts", Some("walrus")).len() as i64,
-            matching(conn, "output_fts", Some("walrus")).len() as i64,
-        )
-    };
-    let group = |conn: &Connection| -> String {
-        conn.query_row(
-            &format!(
-                "SELECT indexed || ':' || coalesce((SELECT group_concat(fts_table) FROM
-                     (SELECT fts_table FROM search_pending WHERE text_id={id} ORDER BY fts_table)), '')
-                 FROM text WHERE id={id}"
-            ),
-            [],
-            |r| r.get(0),
-        )
-        .unwrap()
-    };
     // A tool result joins the output index and is queued once.
     block(&conn, 1, "tool_result", id);
     block(&conn, 2, "tool_call", id);
-    assert_eq!(group(&conn), "2:2");
+    assert_eq!(queued(&conn, id), "2:1");
     // A prose block joins the prose index too.
     block(&conn, 3, "text", id);
-    assert_eq!(group(&conn), "3:1,2");
+    assert_eq!(queued(&conn, id), "1:1,2:1");
     assert_eq!(index_pending(&conn).unwrap(), 2);
-    assert_eq!(group(&conn), "3:");
-    assert_eq!(entries(&conn), (1, 1));
+    assert_eq!(
+        (queued(&conn, id), held(&conn, id)),
+        ("".into(), (true, true))
+    );
     // The output index keeps it while one tool block holds it.
     conn.execute("DELETE FROM block WHERE pk=1", []).unwrap();
-    assert_eq!((group(&conn), entries(&conn)), ("3:".into(), (1, 1)));
+    assert_eq!(queued(&conn, id), "");
     // Its last tool block leaving queues the entry's removal.
     conn.execute("DELETE FROM block WHERE pk=2", []).unwrap();
-    assert_eq!((group(&conn), entries(&conn)), ("1:2".into(), (1, 1)));
+    assert_eq!(queued(&conn, id), "2:0");
     assert_eq!(index_pending(&conn).unwrap(), 1);
-    assert_eq!((group(&conn), entries(&conn)), ("1:".into(), (1, 0)));
+    assert_eq!(
+        (queued(&conn, id), held(&conn, id)),
+        ("".into(), (true, false))
+    );
     // A document block holds it for the prose index after its last prose block.
+    document_block(&conn, 0, id);
+    conn.execute("DELETE FROM block WHERE pk=3", []).unwrap();
+    assert_eq!(queued(&conn, id), "");
+    conn.execute("DELETE FROM document_block", []).unwrap();
+    assert_eq!(queued(&conn, id), "1:0");
+    assert_eq!(index_pending(&conn).unwrap(), 1);
+    assert_eq!(
+        (queued(&conn, id), held(&conn, id)),
+        ("".into(), (false, false))
+    );
+    // A text that arrives and leaves before its entry is written keeps one
+    // queue row, which settles to no entry.
+    block(&conn, 4, "tool_result", id);
+    assert_eq!(queued(&conn, id), "2:1");
+    conn.execute("DELETE FROM block WHERE pk=4", []).unwrap();
+    assert_eq!(queued(&conn, id), "2:0");
+    assert_eq!(index_pending(&conn).unwrap(), 1);
+    assert_eq!(
+        (queued(&conn, id), held(&conn, id)),
+        ("".into(), (false, false))
+    );
+}
+
+#[test]
+fn an_old_text_moving_from_prose_to_output_only_leaves_the_prose_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = index(dir.path());
+    let id = text(&conn, "synthetic beluga answer", 1);
+    index_pending(&conn).unwrap();
+    assert_eq!(held(&conn, id), (true, false));
+    // A recomposition replaces the prose block by a tool result naming
+    // the same stored text.
+    conn.execute("DELETE FROM block WHERE text_id = ?1", [id])
+        .unwrap();
+    block(&conn, 10, "tool_result", id);
+    assert_eq!(queued(&conn, id), "1:0,2:1");
+    assert_eq!(index_pending(&conn).unwrap(), 2);
+    assert_eq!(held(&conn, id), (false, true));
+    assert!(matching(&conn, "text_fts", Some("beluga")).is_empty());
+    assert_eq!(matching(&conn, "output_fts", Some("beluga")), [id]);
+}
+
+#[test]
+fn a_text_in_both_roles_keeps_each_entry_while_its_role_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = index(dir.path());
+    let id = text(&conn, "synthetic orca both", 1);
+    text(&conn, "synthetic orca both", 2);
+    document_block(&conn, 0, id);
+    index_pending(&conn).unwrap();
+    assert_eq!(held(&conn, id), (true, true));
+    // The prose block leaves but the document still names it as prose.
+    conn.execute("DELETE FROM block WHERE text_id = ?1 AND role = 1", [id])
+        .unwrap();
+    assert_eq!(queued(&conn, id), "");
+    assert_eq!(held(&conn, id), (true, true));
+    // The output role leaving takes only the output entry.
+    conn.execute("DELETE FROM block WHERE text_id = ?1", [id])
+        .unwrap();
+    assert_eq!(index_pending(&conn).unwrap(), 1);
+    assert_eq!(held(&conn, id), (true, false));
+}
+
+#[test]
+fn a_released_text_leaves_both_indexes_after_its_row_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = index(dir.path());
+    let id = text(&conn, "synthetic narwhal released", 1);
+    text(&conn, "synthetic narwhal released", 2);
+    index_pending(&conn).unwrap();
+    assert_eq!(held(&conn, id), (true, true));
+    release(&conn, id);
+    assert_eq!(count(&conn, "SELECT count(*) FROM text"), 0);
+    // Both removals outlive the text row and settle to no entry.
+    assert_eq!(queued(&conn, id), "1:0,2:0");
+    assert_eq!(index_pending(&conn).unwrap(), 2);
+    assert_eq!(held(&conn, id), (false, false));
+    assert_eq!(count(&conn, "SELECT count(*) FROM search_pending"), 0);
+}
+
+#[test]
+fn a_wanted_entry_without_its_text_is_settled_as_a_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = index(dir.path());
+    let kept = text(&conn, "synthetic heron kept", 1);
     conn.execute(
-        "INSERT INTO document_block(document_pk,position,kind,body,text_id) VALUES (1,0,'text',x'00',?1)",
-        [id],
+        "INSERT INTO search_pending(text_id,role,wanted) VALUES (?1,1,1)",
+        [i64::MAX],
     )
     .unwrap();
-    conn.execute("DELETE FROM block WHERE pk=3", []).unwrap();
-    assert_eq!((group(&conn), entries(&conn)), ("1:".into(), (1, 0)));
-    conn.execute("DELETE FROM document_block", []).unwrap();
-    assert_eq!((group(&conn), entries(&conn)), ("0:1".into(), (1, 0)));
-    assert_eq!(index_pending(&conn).unwrap(), 1);
-    assert_eq!((group(&conn), entries(&conn)), ("0:".into(), (0, 0)));
-    // A text that leaves before its entry is written keeps one queue row,
-    // which settles to no entry.
-    block(&conn, 4, "tool_result", id);
-    assert_eq!(group(&conn), "2:2");
-    conn.execute("DELETE FROM block WHERE pk=4", []).unwrap();
-    assert_eq!(group(&conn), "0:2");
-    assert_eq!(index_pending(&conn).unwrap(), 1);
-    assert_eq!((group(&conn), entries(&conn)), ("0:".into(), (0, 0)));
+    // The stray row neither stops the queue nor leaves an entry behind.
+    assert_eq!(index_pending(&conn).unwrap(), 2);
+    assert_eq!(held(&conn, kept), (true, false));
+    assert_eq!(held(&conn, i64::MAX), (false, false));
+    assert_eq!(count(&conn, "SELECT count(*) FROM search_pending"), 0);
 }
 
 #[test]
@@ -394,16 +499,16 @@ fn search_work_follows_the_queue_instead_of_text_history() {
     let mut conn = index(dir.path());
     let tx = conn.transaction().unwrap();
     for number in 0..HISTORY {
-        text(&tx, &format!("historical text {number}"), 0, true);
+        text(&tx, &format!("historical text {number}"), 0);
     }
     tx.commit().unwrap();
     // A completed bulk build has history and an empty queue when analyzed.
     conn.execute_batch("ANALYZE").unwrap();
-    let id = text(&conn, "walrus", 1, true);
-    assert_eq!(text(&conn, "walrus", 2, true), id);
+    let id = text(&conn, "walrus", 1);
+    assert_eq!(text(&conn, "walrus", 2), id);
     // A text removed before indexing must not strand the queue or enter FTS.
     conn.execute(
-        "INSERT INTO search_pending(text_id,fts_table) VALUES (?1,1)",
+        "INSERT INTO search_pending(text_id,role,wanted) VALUES (?1,1,0)",
         [i64::MAX],
     )
     .unwrap();
@@ -437,8 +542,8 @@ fn search_work_follows_the_queue_instead_of_text_history() {
 fn computed_entries_apply_only_to_the_queue_and_text_they_were_read_from() {
     let dir = tempfile::tempdir().unwrap();
     let conn = index(dir.path());
-    let walrus = text(&conn, "walrus", 1, true);
-    let narwhal = text(&conn, "narwhal", 2, true);
+    let walrus = text(&conn, "walrus", 1);
+    let narwhal = text(&conn, "narwhal", 2);
     // The writer indexed the queue itself after the search thread read it.
     let stale =
         pending_entries(&conn, SEARCH_BYTES, FIRST_SEARCH_KEY, LAST_SEARCH_KEY, None).unwrap();
@@ -448,16 +553,12 @@ fn computed_entries_apply_only_to_the_queue_and_text_they_were_read_from() {
     assert_eq!(entries(&conn, "output_fts"), 1);
 
     // A text removed and its key given to other content after the read.
-    let orca = text(&conn, "orca", 1, true);
+    let orca = text(&conn, "orca", 1);
     let stale =
         pending_entries(&conn, SEARCH_BYTES, FIRST_SEARCH_KEY, LAST_SEARCH_KEY, None).unwrap();
-    remove(&conn, orca).unwrap();
-    insert_alone(&conn, Some(orca), b"beluga-hash", "beluga", 1);
-    conn.execute(
-        "INSERT OR IGNORE INTO search_pending(text_id,fts_table) VALUES (?1,1)",
-        [orca],
-    )
-    .unwrap();
+    release(&conn, orca);
+    insert_alone(&conn, Some(orca), b"beluga-hash", "beluga");
+    block(&conn, 100, "text", orca);
     assert_eq!(apply_entries(&conn, &stale).unwrap(), 0);
     assert_eq!(count(&conn, "SELECT count(*) FROM search_pending"), 1);
     assert_eq!(index_pending(&conn).unwrap(), 1);

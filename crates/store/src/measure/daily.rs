@@ -85,7 +85,7 @@ const DAILY: [(&str, &str, &str); 6] = [
          +coalesce(m.output_tokens,0)+coalesce(m.reasoning_tokens,0)",
         "message m",
     ),
-    ("api_cost", "coalesce(m.cost_nusd, 0)", "message m"),
+    ("api_cost", concat!("coalesce(", crate::cost::cost_sql!(), ", 0)"), "message m"),
     ("sessions", "0", "message m"),
     ("physical_sessions", "0", "message m"),
     (
@@ -172,7 +172,7 @@ pub fn daily(
         "tokens" => {
             "m.input_tokens IS NULL OR m.output_tokens IS NULL OR m.cache_read_tokens IS NULL OR m.cache_write_tokens IS NULL OR m.reasoning_tokens IS NULL"
         }
-        "api_cost" => "m.cost_nusd IS NULL",
+        "api_cost" => concat!(crate::cost::cost_sql!(), " IS NULL"),
         _ => "0",
     };
     if measured {

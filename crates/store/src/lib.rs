@@ -31,6 +31,8 @@ mod container_members;
 pub use container_members::UnstoredMember;
 mod content;
 pub mod context;
+pub(crate) mod cost;
+pub mod devkit_checks;
 pub(crate) mod documents;
 mod encoding;
 mod events;
@@ -239,6 +241,15 @@ pub enum StoreError {
     IncompleteParents(Box<read::ParentIssue>),
     #[error("{0} not found")]
     NotFound(String),
+    /// The session's statements are stored but its rows are not composed
+    /// from them yet: its transcript and counts are pending, not empty.
+    #[error("{0} is pending: its rows are being composed from its stored statements")]
+    Composing(String),
+    /// A value longer than SQLite stores in one cell (`SQLITE_LIMIT_LENGTH`).
+    /// The unit holding it is refused whole; nothing is truncated, and the
+    /// input stays stored with its parse pending.
+    #[error("a value is longer than the index can store in one cell; its input is refused whole")]
+    ValueTooLong,
     #[error("chat action refused: {0}")]
     ChatAction(&'static str),
     #[error("import job refused: {0}")]
@@ -412,6 +423,8 @@ impl StoreError {
             Self::Ambiguous { .. } => Code::Ambiguous,
             Self::IncompleteParents(_) => Code::IncompleteParents,
             Self::NotFound(_) => Code::NotFound,
+            Self::Composing(_) => Code::IndexBuilding,
+            Self::ValueTooLong => Code::Refused,
             Self::ChatAction(_) => Code::Conflict,
             Self::ImportJob(_) => Code::Conflict,
             Self::Invalid(_) => Code::BadRequest,
@@ -468,6 +481,8 @@ impl polylogue_model::HasCause for StoreError {
             Self::Ambiguous { .. } => Cause::Request,
             Self::IncompleteParents(_) => Cause::Request,
             Self::NotFound(_) => Cause::Request,
+            Self::Composing(_) => Cause::Transient,
+            Self::ValueTooLong => Cause::Content,
             Self::ChatAction(_) => Cause::Request,
             Self::ImportJob(_) => Cause::Request,
             Self::Invalid(_) => Cause::Request,
@@ -561,6 +576,9 @@ impl From<rusqlite::Error> for StoreError {
             }
             rusqlite::Error::IntegralValueOutOfRange(column, value) => {
                 Self::stored(column, format!("{value} is out of range"))
+            }
+            error if error.sqlite_error_code() == Some(rusqlite::ErrorCode::TooBig) => {
+                Self::ValueTooLong
             }
             error => Self::Sqlite(error),
         }

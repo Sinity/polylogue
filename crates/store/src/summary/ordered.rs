@@ -57,12 +57,13 @@ const END_STATES_BYTES: usize = 256 << 20;
 
 /// Each session's latest fold states, in memory, for the index whose
 /// instance they were folded on: the state after the last row a run read,
-/// and the state before the first row of that run holding a call no result
-/// names yet. A state stands for the rows up to its row as a run read
+/// the state before the first row of that run holding a call no result
+/// names yet, and the state before its first unplaced event. A state stands for the rows up to its row as a run read
 /// them; a change at or before that row marks the session pending from no
 /// later than it, so a run resumes from a state only when it is before
 /// where the session is pending from, as with a stored state. An append
-/// resumes from the end; a result that answers a call of the run before
+/// resumes from the end, or from before the unplaced events it comes
+/// before; a result that answers a call of the run before
 /// resumes from before that call, and reads again only the rows since.
 #[derive(Default)]
 pub(crate) struct EndStates {
@@ -269,8 +270,9 @@ pub(crate) struct CallRow {
 pub(crate) struct ResultRow {
     pub order: Vec<u8>,
     pub id: String,
-    /// The result message's time, when that message is in its session's own
-    /// population.
+    /// When the call ended, when its result message is in its session's own
+    /// population: a background call's recorded outcome time (`result_at`),
+    /// else the result message's time.
     pub own_at: Option<i64>,
 }
 
@@ -307,9 +309,12 @@ pub(crate) enum ResumeCheck {
 /// A summary computed by folding a session's rows in order.
 pub(crate) trait OrderedSummary {
     type State: Serialize + DeserializeOwned + Default;
-    /// Its key in `summary_state`.
+    /// Its name in diagnostics and in [`DECLARED`]; readers asking whether
+    /// it is current resolve it to [`NAME`], the one stamp of every
+    /// ordered summary.
     const NAME: &'static str;
-    /// Bumped when its rules change; every session is folded again.
+    /// Bumped when its rules change; it moves [`version`], so every session
+    /// is folded again.
     const VERSION: i64;
     fn step(
         state: &mut Self::State,
@@ -332,8 +337,8 @@ trait Visit {
 
 /// Declares the ordered summaries once: from this list follow their states
 /// stored together ([`States`], one read serves them all), the pass over
-/// them ([`States::each`]) and their declarations in [`super::ALL`]
-/// ([`DECLARED`]).
+/// them ([`States::each`]) and their declarations ([`DECLARED`]), which
+/// [`version`] digests into their one stamp.
 macro_rules! ordered_summaries {
     ($($field:ident: $summary:ty),* $(,)?) => {
         /// Every ordered summary's state, stored together.
@@ -354,6 +359,29 @@ macro_rules! ordered_summaries {
             $((<$summary as OrderedSummary>::NAME, <$summary as OrderedSummary>::VERSION),)*
         ];
     };
+}
+
+/// The key in `summary_state` of every ordered summary together: they share
+/// one checkpoint, run together and publish together, so one stamp tracks
+/// them.
+pub(super) const NAME: &str = "ordered";
+
+/// Bumped when the encoding of stored checkpoints (`summary_resume.state`)
+/// changes; it moves [`version`].
+pub(super) const CODEC_VERSION: i64 = 1;
+
+/// The stamp of the ordered summaries declared as `members` (name and rule
+/// version, in order) with checkpoints encoded under `codec`: a digest of
+/// both, so any rule or codec change moves it.
+pub(super) fn version_of(members: &[(&str, i64)], codec: i64) -> String {
+    let canonical = serde_json::json!([NAME, codec, members]).to_string();
+    let digest = blake3::hash(canonical.as_bytes()).to_hex();
+    format!("{NAME}-{}", &digest[..16])
+}
+
+/// The stamp of the declared ordered summaries.
+pub(super) fn version() -> String {
+    version_of(DECLARED, CODEC_VERSION)
 }
 
 ordered_summaries! {
@@ -585,7 +613,22 @@ impl OrderedSummaryDriver<'_> {
         // The state before the run's first row holding a call no result
         // names yet: where the run after a result's arrival resumes from.
         let mut open: Option<ResumeState> = None;
+        // The state before the run's first unplaced event: every placed
+        // row a later append adds comes before those events, so that run
+        // resumes from here and reads again only them.
+        let mut placed: Option<ResumeState> = None;
         while let Some(row) = reader.next(self.conn)? {
+            if self.end_states.is_some()
+                && placed.is_none()
+                && let Some(before) = &last
+                && crate::encoding::is_unplaced(&row.key().0)
+            {
+                placed = Some(ResumeState {
+                    after: Key::clone(before),
+                    rows,
+                    state: settled_copy(&states)?,
+                });
+            }
             // The state kept here is a settled copy, and the run goes on
             // from its own: a run from the first row settles nothing
             // early, yet keeps this state, so the runs after a result's
@@ -666,6 +709,7 @@ impl OrderedSummaryDriver<'_> {
                     polylogue_model::LockExt::locked(end_states).put(
                         session_pk,
                         open.into_iter()
+                            .chain(placed)
                             .chain([ResumeState {
                                 after: last,
                                 rows,
@@ -924,7 +968,7 @@ impl Rows {
                     "SELECT t.pk, t.call_block_pk, t.tool, t.action, t.command, t.command_norm,
                             t.run_by_script, coalesce(t.at, ?2), t.outcome,
                             rm.session_order, rm.id,
-                            CASE WHEN {} THEN rm.at END,
+                            CASE WHEN {} THEN coalesce(t.result_at, rm.at) END,
                             t.result_message_id IS NOT NULL
                      FROM block b CROSS JOIN tool_call t ON t.call_block_pk = b.pk
                      LEFT JOIN message rm ON rm.id = t.result_message_id

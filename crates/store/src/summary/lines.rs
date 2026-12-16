@@ -654,7 +654,9 @@ fn read_data<'e>(
     conn: &Connection,
     events: impl IntoIterator<Item = &'e mut EventRow>,
 ) -> Result<()> {
-    let mut reader = crate::content::Reader::default();
+    // Compaction texts of one session share content groups: keep them
+    // decoded across the session's events.
+    let mut reader = crate::content::Reader::with_group_cache();
     for event in events {
         if let EventBody::Read { data, data_at, .. } = &mut event.body
             && let Some(at) = data_at.take()

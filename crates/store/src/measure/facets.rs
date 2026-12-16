@@ -21,6 +21,18 @@ pub(super) fn tags_sql() -> String {
         WHERE n.kind='tag' AND {}",crate::annotations::sql::current_annotation("n"))
 }
 
+/// Each session's repository: its own, and that of the nearest stored
+/// directory above each of its working directories.
+pub(crate) fn repositories() -> String {
+    format!(
+        "SELECT pk,coalesce(repo_root,repo) AS value FROM session
+         UNION SELECT s.pk,(SELECT coalesce(json_extract(rl.root_commits,'$[0]'),rl.remote)
+           FROM ({}) rl ORDER BY length(rl.path) DESC LIMIT 1) AS value
+         FROM session s JOIN json_each(s.cwd_json) cwd WHERE value IS NOT NULL",
+        crate::repo_lookup::shown("pl_directories_above(cwd.value)")
+    )
+}
+
 pub fn families(options: &str) -> Result<Vec<&'static str>> {
     match options {
         "" | "basic" => Ok(BASIC.to_vec()),
@@ -52,21 +64,35 @@ pub(crate) fn query(options: &str) -> Result<String> {
     let own = session_sql::own_messages("m", None);
     let mut parts = vec![];
     for family in families(options)? {
-        let sql=match family {
-            "origins"=>"SELECT pk,origin AS value FROM session".into(),
-            "models"=>format!("SELECT DISTINCT m.session_pk AS pk,m.model AS value FROM message m WHERE {own} AND m.written_by='model'"),
-            "repositories"=>format!("SELECT pk,coalesce(repo_root,repo) AS value FROM session
-                UNION SELECT s.pk,coalesce(json_extract(rl.root_commits,'$[0]'),rl.remote) FROM session s JOIN json_each(s.cwd_json) cwd
-                JOIN repository_shown rl ON rl.path=(SELECT r.path FROM repository_shown r WHERE {} ORDER BY length(r.path) DESC LIMIT 1)", session_sql::path_under_column("cwd.value", "r.path")),
-            "tags"=>tags_sql(),
-            "months"=>"SELECT pk,pl_month(started_at) AS value FROM session".into(),
-            "ends_with"=>format!("SELECT s.pk,{} AS value FROM session s",session_sql::span("s","ends_with")),
-            "roles"=>format!("SELECT DISTINCT m.session_pk AS pk,m.role AS value FROM message m WHERE {own}"),
-            "written_by"=>format!("SELECT DISTINCT m.session_pk AS pk,m.written_by AS value FROM message m WHERE {own}"),
-            "block_kinds"=>format!("SELECT DISTINCT m.session_pk AS pk,b.kind AS value FROM message m JOIN block b ON b.message_pk=m.pk WHERE {own}"),
-            "actions"=>format!("SELECT DISTINCT m.session_pk AS pk,t.action AS value FROM message m JOIN block b ON b.message_pk=m.pk JOIN tool_call t ON t.call_block_pk=b.pk WHERE {own} AND {}",session_sql::counts_as_action("t")),
-            "flags"=>format!("SELECT DISTINCT m.session_pk AS pk,CASE WHEN b.kind='thinking' THEN 'thinking' WHEN b.kind='tool_call' THEN 'tool_call' ELSE 'attachment' END AS value FROM message m JOIN block b ON b.message_pk=m.pk WHERE {own} AND b.kind IN ('thinking','tool_call','image','file')"),
-            _=>unreachable!("checked family"),
+        let sql = match family {
+            "origins" => "SELECT pk,origin AS value FROM session".into(),
+            "models" => format!(
+                "SELECT DISTINCT m.session_pk AS pk,m.model AS value FROM message m WHERE {own} AND m.written_by='model'"
+            ),
+            "repositories" => repositories(),
+            "tags" => tags_sql(),
+            "months" => "SELECT pk,pl_month(started_at) AS value FROM session".into(),
+            "ends_with" => format!(
+                "SELECT s.pk,{} AS value FROM session s",
+                session_sql::span("s", "ends_with")
+            ),
+            "roles" => format!(
+                "SELECT DISTINCT m.session_pk AS pk,m.role AS value FROM message m WHERE {own}"
+            ),
+            "written_by" => format!(
+                "SELECT DISTINCT m.session_pk AS pk,m.written_by AS value FROM message m WHERE {own}"
+            ),
+            "block_kinds" => format!(
+                "SELECT DISTINCT m.session_pk AS pk,b.kind AS value FROM message m JOIN block b ON b.message_pk=m.pk WHERE {own}"
+            ),
+            "actions" => format!(
+                "SELECT DISTINCT m.session_pk AS pk,t.action AS value FROM message m JOIN block b ON b.message_pk=m.pk JOIN tool_call t ON t.call_block_pk=b.pk WHERE {own} AND {}",
+                session_sql::counts_as_action("t")
+            ),
+            "flags" => format!(
+                "SELECT DISTINCT m.session_pk AS pk,CASE WHEN b.kind='thinking' THEN 'thinking' WHEN b.kind='tool_call' THEN 'tool_call' ELSE 'attachment' END AS value FROM message m JOIN block b ON b.message_pk=m.pk WHERE {own} AND b.kind IN ('thinking','tool_call','image','file')"
+            ),
+            _ => unreachable!("checked family"),
         };
         parts.push(format!(
             "SELECT '{family}' AS family,f.pk,CAST(f.value AS TEXT) AS value FROM ({sql}) f"

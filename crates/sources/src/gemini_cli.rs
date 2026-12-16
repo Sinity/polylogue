@@ -19,7 +19,7 @@ use crate::document::{Kind, ShapeKey, Sink, message_id, session_id, time_of};
 use crate::export::{ExportParser, ExportState, ItemSink, ScanError, ScanStats};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
-use crate::parse::{MessageRow, Output, Parse};
+use crate::parse::{Output, Parse};
 use crate::{RecordOutcome, Records};
 use polylogue_model::{
     Block, Event, Json, Message, PromptKind, Role, Session, SessionKind, TitleSource, ToolAction,
@@ -168,6 +168,14 @@ fn activity_at(raw: &[u8]) -> Option<i64> {
         .map(crate::time::SourceTime::unix_ms)
 }
 
+/// Where a recording states its session's kind and project, when a line
+/// of its own states them; otherwise the whole recording does.
+#[derive(Default)]
+struct Stated {
+    kind: Option<(u64, u64)>,
+    project: Option<(u64, u64)>,
+}
+
 impl ExportParser for GeminiCli {
     fn scan(
         &mut self,
@@ -217,14 +225,14 @@ impl ExportParser for GeminiCli {
                 first_message: _,
             } = recording;
             if let Some(doc) = metadata {
-                self.start_session(&doc, &mut Sink::new(&mut output, &mut records));
-                for row in &mut output.events {
-                    row.event.range = match row.event.kind.as_str() {
-                        "project" => project_range,
-                        "session_kind_unknown" => kind_range,
-                        _ => None,
-                    };
-                }
+                self.start_session(
+                    &doc,
+                    Stated {
+                        kind: kind_range,
+                        project: project_range,
+                    },
+                    &mut Sink::new(&mut output, &mut records, 0..length),
+                );
             }
             records
         } else {
@@ -234,10 +242,11 @@ impl ExportParser for GeminiCli {
                 .take()
                 .ok_or("session metadata not scanned")?;
             let mut records = Records::default();
-            self.start_session(&doc, &mut Sink::new(&mut output, &mut records));
-            for row in &mut output.events {
-                row.event.range = Some((0, length));
-            }
+            self.start_session(
+                &doc,
+                Stated::default(),
+                &mut Sink::new(&mut output, &mut records, 0..length),
+            );
             records
         };
         Ok(Some(crate::parse::ParseStep::whole(
@@ -269,7 +278,7 @@ impl ExportParser for GeminiCli {
             "user" => Role::User,
             "gemini" => Role::Assistant,
             "info" | "error" | "warning" if self.jsonl || kind != "warning" => {
-                sink.out.push_event({
+                sink.push_event({
                     let (at, time_accuracy) =
                         crate::time::parts(m.get("timestamp").and_then(time_of));
                     Event {
@@ -329,23 +338,14 @@ impl ExportParser for GeminiCli {
                 production: Default::default(),
             }
         };
-        let offset = sink.position();
-        sink.out.messages.push(MessageRow {
-            response: None,
-            page_text: false,
-            id_kind: polylogue_model::IdKind::Native,
-            offset,
-            end: offset + 1,
-            message,
-            attributes: Default::default(),
-        });
+        sink.push_message(polylogue_model::IdKind::Native, message);
         sink.records.record(&kind, &RecordOutcome::Used);
         Ok(())
     }
 }
 
 impl GeminiCli {
-    fn start_session(&mut self, doc: &Json, sink: &mut Sink<'_>) {
+    fn start_session(&mut self, doc: &Json, stated: Stated, sink: &mut Sink<'_>) {
         if !doc.is_object() {
             return sink
                 .records
@@ -398,7 +398,7 @@ impl GeminiCli {
         };
         if let Some(unknown) = stated_kind.filter(|kind| !matches!(*kind, "main" | "subagent")) {
             let (at, time_accuracy) = crate::time::parts(None);
-            sink.out.push_event(Event {
+            sink.push_event(Event {
                 session: Some(sid.clone()),
                 kind: "session_kind_unknown".into(),
                 at,
@@ -406,7 +406,7 @@ impl GeminiCli {
                 at_precision: time_accuracy.precision,
                 at_until: time_accuracy.until,
                 after: None,
-                range: None,
+                range: stated.kind,
                 data: serde_json::json!({"kind": unknown}),
             });
         }
@@ -430,7 +430,7 @@ impl GeminiCli {
         sink.out.sessions.push(session);
         sink.records.record("session", &RecordOutcome::Used);
         if let Some(hash) = doc.str("projectHash").filter(|s| !s.is_empty()) {
-            sink.out.push_event({
+            sink.push_event({
                 let (at, time_accuracy) = crate::time::parts(None);
                 Event {
                     session: Some(sid.clone()),
@@ -440,7 +440,7 @@ impl GeminiCli {
                     at_precision: time_accuracy.precision,
                     at_until: time_accuracy.until,
                     after: None,
-                    range: None,
+                    range: stated.project,
                     data: serde_json::json!({"project_hash": hash}),
                 }
             });

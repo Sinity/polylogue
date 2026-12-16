@@ -290,3 +290,44 @@ fn a_message_record_states_its_time_as_the_newest_time() {
         assert_eq!((stats.elements, sink.newest_at), (1, expected));
     }
 }
+
+/// A bundle names a message by the ID it was shown with, and no bundle
+/// record states how that ID was made: a message spelled like a content
+/// name or a scoped ID imports as the exporter's own ID and is never
+/// rebound by the importing archive's session aliases.
+#[test]
+fn a_bundle_message_imports_under_its_exported_id_whatever_it_is_spelled_like() {
+    let records = [
+        message_record("session~user-0123456789abcdef-0", 1),
+        message_record("7:session#id:1:x", 2),
+    ];
+    let mut bytes = Vec::new();
+    for record in &records {
+        // A bundle written before IDs had kinds: the record has no such field.
+        let value = serde_json::to_value(Record::Message(Box::new(record.clone()))).unwrap();
+        assert!(!value.to_string().contains("id_kind"));
+        bytes.extend(serde_json::to_vec(&value).unwrap());
+        bytes.push(b'\n');
+    }
+    let mut parser = open(std::path::Path::new("bundle.jsonl")).unwrap();
+    let step = crate::export::fixture::parse(&mut parser, &bytes).unwrap();
+    let found: Vec<_> = step
+        .output
+        .messages
+        .iter()
+        .map(|row| (row.message.id.to_string(), row.id_kind))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (
+                "codex:session~user-0123456789abcdef-0".to_owned(),
+                polylogue_model::IdKind::Native
+            ),
+            (
+                "codex:7:session#id:1:x".to_owned(),
+                polylogue_model::IdKind::Native
+            ),
+        ]
+    );
+}

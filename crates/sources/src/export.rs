@@ -10,7 +10,7 @@ mod path;
 mod state;
 
 use crate::document::{BYTE_ORDER_MARK, after_byte_order_mark};
-use polylogue_model::{CopyObservation, Json};
+use polylogue_model::Json;
 use serde::Deserialize;
 use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
@@ -523,12 +523,6 @@ pub trait ExportParser: Send {
         sink: &mut crate::document::Sink<'_>,
         first_sessions: &mut dyn ExportState,
     ) -> Result<(), String>;
-
-    /// A message outside its chunk, such as a document's system header.
-    /// Other messages use their record's range.
-    fn message_range(&self, _message: &polylogue_model::Message) -> Option<Range<u64>> {
-        None
-    }
 }
 
 /// Conversation scan state within one export operation. A native ID seen
@@ -555,6 +549,10 @@ pub trait ExportState {
     ) -> Result<(), String>;
 }
 
+/// Parses one staged item. `range` is the item's bytes in its input: its
+/// rows cite it, and so does the step. Items are delivered in their
+/// staged order, not their source order, so the step's end is never a
+/// point the input has been read up to.
 pub fn parse_item(
     parser: &mut dyn ExportParser,
     bytes: &[u8],
@@ -565,40 +563,11 @@ pub fn parse_item(
     let mut records = crate::Records::default();
     parser.item(
         bytes,
-        &mut crate::document::Sink::new(&mut output, &mut records),
+        &mut crate::document::Sink::new(&mut output, &mut records, range.clone()),
         first_sessions,
     )?;
     if let Some(path) = first_repeated_key(bytes) {
         records.repeated_key("export item", &path);
-    }
-    for row in &mut output.messages {
-        let source = parser
-            .message_range(&row.message)
-            .unwrap_or_else(|| range.clone());
-        row.offset = source.start;
-        row.end = source.end;
-    }
-    for copy in &mut output.copies {
-        if let CopyObservation::Member { run, position, .. } = copy
-            && run.source.is_none()
-        {
-            position[0] = range.start;
-        }
-    }
-    for row in &mut output.documents {
-        row.offset = range.start;
-        row.end = range.end;
-    }
-    for alias in &mut output.aliases {
-        alias.offset = range.start;
-        alias.end = range.end;
-    }
-    for fragment in &mut output.fragments {
-        fragment.offset = range.start;
-        fragment.end = range.end;
-    }
-    for event in output.events.iter_mut().map(|row| &mut row.event) {
-        event.range.get_or_insert((range.start, range.end));
     }
     Ok(crate::parse::ParseStep {
         output,

@@ -141,7 +141,10 @@ fn opaque_bytes_and_the_export_share_the_named_session() {
         "/synthetic/.gemini/antigravity/conversations/one.pb",
     ))
     .unwrap();
-    let (parsed, _) = parser.step(None, b"opaque bytes", 0).unwrap();
+    let ([parsed], _) = parser
+        .steps(None, b"opaque bytes", 0, false)
+        .map(|(steps, state)| (<[_; 1]>::try_from(steps).expect("one step"), state))
+        .unwrap();
     assert_eq!(parsed.output.sessions[0].id.to_string(), "antigravity:one");
     assert_eq!(
         parsed.output.events[0].event.session,

@@ -265,6 +265,12 @@ pub(crate) fn context(
         })
         .transpose()
         .map_err(|e| Box::new(store_error(&e)))?;
+        // Devkit keeps its run history beside Polylogue's state directory.
+        let checks = d
+            .state_dir
+            .parent()
+            .unwrap_or(&d.state_dir)
+            .join("devkit/runs.db");
         let prepared = brief::prepare(
             crate::brief::BriefContext {
                 reader: &reader,
@@ -274,6 +280,7 @@ pub(crate) fn context(
                 context: operation,
                 ranking_identity: ranking_identity.as_deref(),
                 near,
+                checks: Some(&checks),
             },
             &pending_refs,
             ask,

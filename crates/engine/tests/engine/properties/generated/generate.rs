@@ -57,14 +57,17 @@ pub fn delivered_activity() -> impl Strategy<Value = (Activity, Vec<File>, Sched
 }
 
 /// An activity's Claude Code files beside Codex rollouts and sometimes a
-/// ChatGPT export, with a schedule for them all.
+/// ChatGPT export, a newer one restating its conversations, and a
+/// Claude.ai export, with a schedule for them all: the exports are
+/// imported in any order among the other files.
 pub fn delivered_files() -> impl Strategy<Value = (Vec<File>, Schedule)> {
     (
         activity(),
         prop::collection::vec(any::<u8>(), 0..96),
         prop_oneof![Just(0usize), 2usize..24],
+        (any::<bool>(), any::<bool>()),
     )
-        .prop_flat_map(|(activity, choices, conversations)| {
+        .prop_flat_map(|(activity, choices, conversations, (newer, claude_ai))| {
             let mut files = activity.claude_code_files();
             files.extend(rollouts(&mut Choices::new(choices)));
             if conversations > 0 {
@@ -72,6 +75,18 @@ pub fn delivered_files() -> impl Strategy<Value = (Vec<File>, Schedule)> {
                     "conversations.json",
                     conversations,
                 ));
+                if newer {
+                    files.push(super::schedule::newer_chatgpt_export(
+                        "conversations-later.json",
+                        conversations,
+                    ));
+                }
+                if claude_ai {
+                    files.push(super::schedule::claude_ai_export(
+                        "claude-conversations.json",
+                        conversations.min(4),
+                    ));
+                }
             }
             if conversations % 2 == 1 {
                 files.push(super::schedule::gemini_document("document"));
@@ -83,94 +98,120 @@ pub fn delivered_files() -> impl Strategy<Value = (Vec<File>, Schedule)> {
 
 /// One to three Codex rollouts of one to four turns: a prompt, sometimes
 /// reasoning, up to two tool calls whose outputs come at once or after the
-/// next call, an answer and a token count.
+/// next call, an answer and a token count. A later rollout is sometimes a
+/// subagent its parent spawned, or one forked from an earlier rollout that
+/// begins with a copy of part of that rollout's history.
 fn rollouts(choices: &mut Choices) -> Vec<File> {
     let count = 1 + choices.below(3);
-    (0..count)
-        .map(|n| {
-            let thread = format!("019a0000-0000-7000-8000-{:012}", n + 1);
-            let mut records = vec![
-                (
-                    "session_meta",
-                    json!({"id": thread, "source": "cli", "cli_version": "0.160.0",
-                        "cwd": choices.pick(DIRECTORIES)}),
-                ),
-                ("turn_context", json!({"model": "gpt-6.1-sol"})),
-            ];
-            let mut item = 0;
-            let mut id = |kind: &str| {
-                item += 1;
-                format!("{kind}-{n}-{item}")
-            };
-            for _ in 0..1 + choices.below(4) {
+    let mut written: Vec<(String, Vec<String>)> = Vec::new();
+    for n in 0..count {
+        let thread = format!("019a0000-0000-7000-8000-{:012}", n + 1);
+        let at = |i: usize| {
+            jiff::Timestamp::from_millisecond(START + (n * 100 + i) as i64 * 1_000)
+                .expect("a time")
+                .to_string()
+        };
+        let mut meta = json!({"id": thread, "source": "cli", "cli_version": "0.160.0",
+            "cwd": choices.pick(DIRECTORIES)});
+        // 0: its own thread; 1: spawned by an earlier one; 2: forked from
+        // an earlier one with a copy of its history.
+        let parent = if n > 0 { choices.below(3) } else { 0 };
+        let mut copied = Vec::new();
+        if parent > 0 {
+            let (from, lines) = &written[choices.below(n)];
+            meta["source"] = json!({"subagent": {"thread_spawn": {
+                "parent_thread_id": from, "depth": 1}}});
+            meta["parent_thread_id"] = json!(from);
+            meta["thread_source"] = json!("subagent");
+            if parent == 2 {
+                // The copy holds the source's records after its header, as
+                // they were written.
+                let take = 1 + choices.below(lines.len() - 1);
+                copied = lines[1..=take].to_vec();
+                meta["forked_from_id"] = json!(from);
+                meta["subagent_history_start_ordinal"] = json!(take + 2);
+            }
+        }
+        let mut lines = vec![format!(
+            "{}\n",
+            json!({"timestamp": at(0), "ordinal": 1, "type": "session_meta", "payload": meta})
+        )];
+        lines.extend(copied);
+        let mut records = vec![("turn_context", json!({"model": "gpt-6.1-sol"}))];
+        let mut item = 0;
+        let mut id = |kind: &str| {
+            item += 1;
+            format!("{kind}-{n}-{item}")
+        };
+        for _ in 0..1 + choices.below(4) {
+            records.push((
+                "response_item",
+                json!({"type": "message", "id": id("u"), "role": "user",
+                    "content": [{"type": "input_text", "text": choices.text()}]}),
+            ));
+            if choices.one_in(2) {
                 records.push((
                     "response_item",
-                    json!({"type": "message", "id": id("u"), "role": "user",
-                        "content": [{"type": "input_text", "text": choices.text()}]}),
+                    json!({"type": "reasoning", "id": id("r"),
+                        "summary": [{"type": "summary_text", "text": choices.text()}]}),
                 ));
-                if choices.one_in(2) {
-                    records.push((
-                        "response_item",
-                        json!({"type": "reasoning", "id": id("r"),
-                            "summary": [{"type": "summary_text", "text": choices.text()}]}),
-                    ));
-                }
-                let mut delayed = Vec::new();
-                for _ in 0..choices.below(3) {
-                    let call = id("call");
-                    records.push((
-                        "response_item",
-                        json!({"type": "function_call", "id": id("f"), "call_id": call,
-                            "name": "shell", "arguments": json!({"command": choices.pick(COMMANDS)}).to_string()}),
-                    ));
-                    let output = (
-                        "response_item",
-                        json!({"type": "function_call_output", "id": id("o"), "call_id": call,
-                            "output": choices.text()}),
-                    );
-                    if choices.one_in(3) {
-                        delayed.push(output);
-                    } else {
-                        records.push(output);
-                    }
-                }
-                records.extend(delayed);
+            }
+            let mut delayed = Vec::new();
+            for _ in 0..choices.below(3) {
+                let call = id("call");
                 records.push((
                     "response_item",
-                    json!({"type": "message", "id": id("a"), "role": "assistant",
-                        "content": [{"type": "output_text", "text": choices.text()}]}),
+                    json!({"type": "function_call", "id": id("f"), "call_id": call,
+                        "name": "shell", "arguments": json!({"command": choices.pick(COMMANDS)}).to_string()}),
                 ));
-                records.push((
-                    "event_msg",
-                    json!({"type": "token_count", "rate_limits": null, "info": {
-                        "total_token_usage": {"input_tokens": 10 * records.len(), "cached_input_tokens": 0,
-                            "output_tokens": records.len(), "reasoning_output_tokens": 0,
-                            "total_tokens": 11 * records.len()},
-                        "last_token_usage": {"input_tokens": 10, "cached_input_tokens": 0,
-                            "output_tokens": 1, "reasoning_output_tokens": 0, "total_tokens": 11}}}),
-                ));
+                let output = (
+                    "response_item",
+                    json!({"type": "function_call_output", "id": id("o"), "call_id": call,
+                        "output": choices.text()}),
+                );
+                if choices.one_in(3) {
+                    delayed.push(output);
+                } else {
+                    records.push(output);
+                }
             }
-            let bytes: String = records
-                .into_iter()
-                .enumerate()
-                .map(|(i, (kind, payload))| {
-                    let at = jiff::Timestamp::from_millisecond(START + (n * 100 + i) as i64 * 1_000)
-                        .expect("a time");
-                    format!(
-                        "{}\n",
-                        json!({"timestamp": at.to_string(), "ordinal": i + 1, "type": kind, "payload": payload})
-                    )
-                })
-                .collect();
-            File {
-                path: format!(
-                    ".codex/sessions/2026/03/0{}/rollout-2026-03-0{}T10-00-00-{thread}.jsonl",
-                    n + 1,
-                    n + 1
-                )
-                .into(),
-                bytes: bytes.into_bytes(),
-            }
+            records.extend(delayed);
+            records.push((
+                "response_item",
+                json!({"type": "message", "id": id("a"), "role": "assistant",
+                    "content": [{"type": "output_text", "text": choices.text()}]}),
+            ));
+            let total = lines.len() + records.len();
+            records.push((
+                "event_msg",
+                json!({"type": "token_count", "rate_limits": null, "info": {
+                    "total_token_usage": {"input_tokens": 10 * total, "cached_input_tokens": 0,
+                        "output_tokens": total, "reasoning_output_tokens": 0,
+                        "total_tokens": 11 * total},
+                    "last_token_usage": {"input_tokens": 10, "cached_input_tokens": 0,
+                        "output_tokens": 1, "reasoning_output_tokens": 0, "total_tokens": 11}}}),
+            ));
+        }
+        for (kind, payload) in records {
+            let i = lines.len();
+            lines.push(format!(
+                "{}\n",
+                json!({"timestamp": at(i), "ordinal": i + 1, "type": kind, "payload": payload})
+            ));
+        }
+        written.push((thread, lines));
+    }
+    written
+        .into_iter()
+        .enumerate()
+        .map(|(n, (thread, lines))| File {
+            path: format!(
+                ".codex/sessions/2026/03/0{}/rollout-2026-03-0{}T10-00-00-{thread}.jsonl",
+                n + 1,
+                n + 1
+            )
+            .into(),
+            bytes: lines.concat().into_bytes(),
         })
         .collect()
 }

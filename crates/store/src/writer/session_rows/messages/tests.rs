@@ -32,7 +32,7 @@ fn parent_selection_uses_structural_and_credit_order_after_withdrawal() {
         at: None,
         route: Route::Export,
         completion: FinishState::Finished,
-        content_named: false,
+        id_kind: polylogue_model::IdKind::Native,
         hash: vec![hash],
         blocks_hash: Some(vec![1]),
         stored: range(1, start, 16),
@@ -132,6 +132,13 @@ fn a_late_alias_resolves_a_foreign_parent_without_rewriting_the_source() {
         1000,
         vec![],
     );
+    let copied_parent = message_in(
+        "claude-code:c",
+        "claude-code:c~parent",
+        Role::User,
+        1000,
+        vec![],
+    );
     let session = |id| Session::new(sid(id), SessionKind::Main);
     let mut naming = session("r");
     naming.aliases.push(sid("c"));
@@ -143,6 +150,26 @@ fn a_late_alias_resolves_a_foreign_parent_without_rewriting_the_source() {
 
     for alias_first in [true, false] {
         let mut archive = WriterArchive::new();
+        // The copy states the parent it is named by: a content name of the
+        // copy, which follows the session recording the copy.
+        archive.write_output(
+            "copy",
+            "claude-code",
+            "/p/copy",
+            polylogue_model::Output {
+                messages: vec![polylogue_model::MessageRow {
+                    offset: 0,
+                    end: 1,
+                    id_kind: polylogue_model::IdKind::Content,
+                    page_text: false,
+                    response: None,
+                    message: copied_parent.clone(),
+                    attributes: Default::default(),
+                }],
+                ..Default::default()
+            },
+            1,
+        );
         if alias_first {
             archive.write_from_underived("alias", naming.clone(), vec![]);
         }

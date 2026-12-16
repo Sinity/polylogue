@@ -362,9 +362,13 @@ fn time_page(
     input: &MeasureInput<'_>,
     _: Vec<Value>,
 ) -> Result<Value, Failure> {
+    let sessions = measure::time::times(reader, input.selection)?;
+    let ids: Vec<String> = sessions.iter().map(|s| s.session.clone()).collect();
     Ok(json!({
-        "sessions": measure::time::times(reader, input.selection)?,
+        "commands": measure::time::command_times(reader, &ids)?,
+        "sessions": sessions,
         "pending": measure::time::pending(reader, input.selection)?,
+        "together": measure::time::together(reader, input.selection)?,
     }))
 }
 

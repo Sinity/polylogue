@@ -14,7 +14,7 @@ pub(crate) fn set_events_per_page(events: usize) {
     EVENTS_PER_PAGE.store(events, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn page_size() -> usize {
+pub(super) fn page_size() -> usize {
     EVENTS_PER_PAGE
         .load(std::sync::atomic::Ordering::Relaxed)
         .max(1)
@@ -93,24 +93,37 @@ const STATEMENT: &str = "SELECT p.pk,p.input_pk,i.id,p.chain,p.event_id,p.sessio
 const OWN: &str = "p.input_pk=?2 AND p.chain=?3
     AND p.event_id IN (SELECT value FROM json_each(?1))";
 const AFFECTED_SESSIONS: &str = "SELECT DISTINCT session_id FROM event_parse
-    WHERE coalesce(shown_as,event_id) IN (SELECT value FROM json_each(?1)) AND session_id IS NOT NULL";
+    WHERE pl_id_key(coalesce(shown_as,event_id)) IN (SELECT pl_id_key(value) FROM json_each(?1))
+      AND coalesce(shown_as,event_id) IN (SELECT value FROM json_each(?1)) AND session_id IS NOT NULL";
 const NAMES: &str = "SELECT p.pk,p.event_id,p.shown_as,p.after_message_id,
     p.content_group,p.content_start,p.content_length,p.data_length,e.pk,p.session_id
     FROM event_parse p LEFT JOIN event e ON e.statement_pk=p.pk";
 const SESSION_NAMES: &str = "p.session_id=?1 AND p.pk>?2 ORDER BY p.pk LIMIT ?3";
 const WRITTEN_NAMES: &str = "p.pk IN (SELECT value FROM json_each(?1))";
-const SHOWN_SOURCES: &str = "coalesce(p.shown_as,p.event_id)=?1";
+const SHOWN_SOURCES: &str = "pl_id_key(coalesce(p.shown_as,p.event_id))=pl_id_key(?1) AND coalesce(p.shown_as,p.event_id)=?1";
 
 const PROJECTIONS: &str = "SELECT pk,id,statement_pk,session_pk,position,
     after_message_id,session_order,kind,at,at_until,at_precision FROM event
     WHERE pk IN (SELECT value FROM json_each(?1))";
 
 // Neither provenance JSON nor the source format participates in selection.
+pub(super) const CANDIDATES_BY_PK: &str =
+    "SELECT p.pk,p.event_id,p.input_pk,p.chain,i.id,p.route,p.hash,
+    p.session_id,p.after_message_id,p.position,p.source_start,p.kind,p.at,
+    p.content_group,p.content_start,p.content_length,p.data_length,p.shown_as
+    FROM event_parse p JOIN input_key i ON i.pk=p.input_pk
+    WHERE p.pk IN (SELECT value FROM json_each(?1))";
 const CANDIDATES: &str = "SELECT p.pk,p.event_id,p.input_pk,p.chain,i.id,p.route,p.hash,
     p.session_id,p.after_message_id,p.position,p.source_start,p.kind,p.at,
     p.content_group,p.content_start,p.content_length,p.data_length,p.shown_as
     FROM event_parse p JOIN input_key i ON i.pk=p.input_pk
-    WHERE coalesce(p.shown_as,p.event_id) IN (SELECT value FROM json_each(?1))";
+    WHERE pl_id_key(coalesce(p.shown_as,p.event_id)) IN (SELECT pl_id_key(value) FROM json_each(?1))
+      AND coalesce(p.shown_as,p.event_id) IN (SELECT value FROM json_each(?1))";
+
+/// The chains of an input, and whether one of them states an event.
+const INPUT_CHAINS: &str = "SELECT chain FROM parse_state WHERE input_pk=?1";
+const CHAIN_STATES: &str =
+    "SELECT 1 FROM event_parse WHERE input_pk=?1 AND chain=?2 AND event_id=?3";
 
 #[cfg(test)]
 pub(crate) fn statement_reads() -> Vec<String> {
@@ -118,7 +131,17 @@ pub(crate) fn statement_reads() -> Vec<String> {
         .into_iter()
         .map(|filter| format!("{STATEMENT} WHERE {filter}"))
         .chain([SESSION_NAMES, WRITTEN_NAMES].map(|filter| format!("{NAMES} WHERE {filter}")))
-        .chain([AFFECTED_SESSIONS, PROJECTIONS, CANDIDATES].map(str::to_owned))
+        .chain(
+            [
+                AFFECTED_SESSIONS,
+                PROJECTIONS,
+                CANDIDATES,
+                CANDIDATES_BY_PK,
+                INPUT_CHAINS,
+                CHAIN_STATES,
+            ]
+            .map(str::to_owned),
+        )
         .chain(replacement_reads(StatementKind::Event))
         .collect()
 }
@@ -205,21 +228,50 @@ struct ShownEvent {
 }
 
 /// A statement and the coordinates needed to project it if it is chosen.
-struct Candidate {
-    pk: i64,
-    id: String,
+#[derive(Clone)]
+pub(super) struct Candidate {
+    pub(super) pk: i64,
+    pub(super) id: String,
     input_pk: i64,
     chain: i64,
     input: String,
     route: Route,
     hash: Vec<u8>,
-    session: Option<String>,
-    after: Option<String>,
+    pub(super) session: Option<String>,
+    pub(super) after: Option<String>,
     position: i64,
     start: Option<i64>,
-    kind: String,
+    pub(super) kind: String,
     at: Option<i64>,
-    piece: ContentPiece,
+    pub(super) piece: ContentPiece,
+}
+
+/// A candidate from a row of [`CANDIDATES`] or [`CANDIDATES_BY_PK`].
+pub(super) fn candidate(r: &rusqlite::Row<'_>) -> Result<Candidate> {
+    Ok(Candidate {
+        pk: r.get(0)?,
+        id: r.get(1)?,
+        input_pk: r.get(2)?,
+        chain: r.get(3)?,
+        input: r.get(4)?,
+        route: r.name(5)?,
+        hash: r.get(6)?,
+        session: r.get(7)?,
+        after: r.get(8)?,
+        position: r.get(9)?,
+        start: r.get(10)?,
+        kind: r.get(11)?,
+        at: r.get(12)?,
+        piece: ContentPiece::of(r, 13)?,
+    })
+}
+
+/// Where a statement's event is shown, by its shown session's name.
+pub(super) struct ShownPlacement {
+    pub(super) session: Option<String>,
+    pub(super) after: Option<String>,
+    pub(super) position: i64,
+    pub(super) order: Option<Vec<u8>>,
 }
 
 /// Where a statement's event is shown.
@@ -233,22 +285,9 @@ struct Placement {
 
 impl CompositionWork<'_, '_> {
     fn event_placement(&mut self, statement: &Candidate) -> Result<Placement> {
-        let session = match &statement.session {
-            Some(stated) => {
-                let shown = self.ids.session(stated)?;
-                let pk = self.session_row(&shown)?;
-                Some((shown, pk))
-            }
-            None => None,
-        };
-        let after = match (&session, statement.after.as_deref()) {
-            (Some((shown, _)), Some(after)) => Some(self.ids.named_in(shown, after)?),
-            (None, after) => after.map(str::to_owned),
-            (_, None) => None,
-        };
-        let (after_position, after_order) = match &after {
-            Some(after) if statement.position < 0 || statement.at.is_none() => self
-                .tx()
+        let tx = self.tx();
+        let shown = self.shown_placement(statement, |after| {
+            Ok(tx
                 .prepare_cached(
                     "SELECT p.position,m.session_order FROM message m
                      JOIN message_parse p ON p.pk=m.statement_pk WHERE m.id=?1",
@@ -257,7 +296,40 @@ impl CompositionWork<'_, '_> {
                     Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<Vec<u8>>>(1)?))
                 })
                 .optional()?
-                .unwrap_or_default(),
+                .unwrap_or_default())
+        })?;
+        let session_pk = match &shown.session {
+            Some(session) => Some(self.session_row(session)?),
+            None => None,
+        };
+        Ok(Placement {
+            session_pk,
+            after: shown.after,
+            position: shown.position,
+            order: shown.order,
+        })
+    }
+
+    /// Where a statement's event is shown: its session and the message it
+    /// follows as shown, its place in its input, and its order key.
+    /// `message` gives the position of the statement a shown message
+    /// selects and its order key.
+    pub(super) fn shown_placement(
+        &mut self,
+        statement: &Candidate,
+        message: impl FnOnce(&str) -> Result<(Option<i64>, Option<Vec<u8>>)>,
+    ) -> Result<ShownPlacement> {
+        let session = match &statement.session {
+            Some(stated) => Some(self.ids.session(stated)?),
+            None => None,
+        };
+        let after = match (&session, statement.after.as_deref()) {
+            (Some(shown), Some(after)) => Some(self.ids.named_in(shown, after)?),
+            (None, after) => after.map(str::to_owned),
+            (_, None) => None,
+        };
+        let (after_position, after_order) = match &after {
+            Some(after) if statement.position < 0 || statement.at.is_none() => message(after)?,
             _ => (None, None),
         };
         let position = if statement.position >= 0 {
@@ -271,16 +343,22 @@ impl CompositionWork<'_, '_> {
                 .as_deref()
                 .and_then(crate::encoding::order_time_of)
         });
-        let order = session.as_ref().map(|_| {
-            crate::encoding::message_order_key(
+        let order = session.as_ref().map(|_| match (order_time, &after) {
+            // Neither a time nor a message to follow: after every placed row.
+            (None, None) => crate::encoding::unplaced_event_order_key(
+                &statement.input,
+                position,
+                statement.start.unwrap_or(0),
+            ),
+            _ => crate::encoding::message_order_key(
                 order_time,
                 &statement.input,
                 position,
                 statement.start.unwrap_or(0),
-            )
+            ),
         });
-        Ok(Placement {
-            session_pk: session.map(|(_, pk)| pk),
+        Ok(ShownPlacement {
+            session,
             after,
             position,
             order,
@@ -358,7 +436,7 @@ impl CompositionWork<'_, '_> {
         Ok(())
     }
 
-    fn remove_event(&self, pk: i64) -> Result<()> {
+    pub(super) fn remove_event(&self, pk: i64) -> Result<()> {
         self.context.changes.event(self.tx(), pk)?;
         self.tx()
             .prepare_cached("DELETE FROM event WHERE pk=?1")?
@@ -431,7 +509,7 @@ fn event_statement(
 
 /// A source's name remains its replacement key. Only a content-derived
 /// name follows a copied session or message to its displayed identity.
-fn displayed_alias(
+pub(super) fn displayed_alias(
     tx: &Connection,
     reader: &mut crate::content::Reader,
     ids: &mut Identities<'_>,
@@ -501,6 +579,7 @@ pub(in crate::writer) fn write(
             .get_mut(&(chain.input_pk, chain.chain))
             .is_some_and(|restated| restated.rows.events.insert(id.clone(), true) != Some(true));
         let existing = stored.remove(id);
+        let restated = existing.is_some();
         let own = existing.as_ref().map(|existing| &existing.source);
         let mut earlier_sources = Vec::new();
         let fields_length = prepared.fields_length as i64;
@@ -583,7 +662,18 @@ pub(in crate::writer) fn write(
             shown_as = old.shown_as;
         }
         let pk = store(tx, &statement)?;
-        touch(&statement, shown_as.as_deref(), touched);
+        if selected.is_none() && shown_as.is_none() && !replaces && !restated {
+            // A first statement of the ID by this chain: selection weighs it
+            // against the statement shown ([`CompositionWork::screen_event_additions`]).
+            touched.sessions.extend(statement.session.iter().cloned());
+            touched
+                .event_additions
+                .entry(statement.id.clone())
+                .or_default()
+                .push(pk);
+        } else {
+            touch(&statement, shown_as.as_deref(), touched);
+        }
         if shown_as.is_some() {
             touched.event_rows.entry(None).or_default().push(pk);
         } else if statement.session.is_some() {
@@ -636,6 +726,7 @@ pub(in crate::writer) fn withdraw_unrestated(
             |event| {
                 touch(&event.source, event.shown_as.as_deref(), touched);
                 touched.released_groups.insert(event.source.piece.group);
+                touched.withdrawn_events.insert(event.pk);
                 withdrawn.push(event.pk);
                 Ok(())
             },
@@ -712,9 +803,12 @@ impl CompositionWork<'_, '_> {
         }
         for (session, rows) in std::mem::take(&mut touched.event_rows) {
             // A statement can only move with its own session or an
-            // anchor belonging to a copy of that session.
+            // anchor belonging to a copy of that session. Only a session
+            // no other session claims is sure to stay where it is: a
+            // contested claim names the session itself, but withdrawing
+            // either claimant moves it.
             if let Some(session) = session
-                && self.ids.session(&session)? == session
+                && !self.ids.claimed(&session)?
                 && self.ids.copies(&session)?.is_empty()
             {
                 continue;
@@ -736,17 +830,153 @@ impl CompositionWork<'_, '_> {
         Ok(())
     }
 
+    /// Decides which first statements of an ID by their chain can be
+    /// selected among themselves and the statement shown. The shown
+    /// statement is the first of every statement of the ID in selection
+    /// order; a statement from an input that stated nothing else for the
+    /// ID removes no other input's statement and no older chain's, so the
+    /// first of the shown statement and the newcomers is the first of all.
+    /// Any other case is selected from every statement.
+    pub(super) fn screen_event_additions(&mut self, touched: &mut ChangedNames) -> Result<()> {
+        let mut additions = std::mem::take(&mut touched.event_additions);
+        additions.retain(|id, _| !touched.events.contains(id));
+        let mut ids = additions.into_iter().peekable();
+        while ids.peek().is_some() {
+            let page: Vec<(String, Vec<i64>)> = ids.by_ref().take(page_size()).collect();
+            let names: Vec<String> = page.iter().map(|(id, _)| id.clone()).collect();
+            let shown: BTreeMap<String, i64> = self
+                .event_projections(&names)?
+                .into_iter()
+                .map(|(id, row)| (id, row.statement_pk))
+                .collect();
+            for (id, added) in page {
+                let shown = shown.get(&id).copied();
+                self.screen_event_addition(id, &added, shown, touched)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn screen_event_addition(
+        &mut self,
+        id: String,
+        added: &[i64],
+        shown: Option<i64>,
+        touched: &mut ChangedNames,
+    ) -> Result<()> {
+        {
+            let screened = match shown {
+                Some(shown) => self.addition_candidates(&id, added, shown)?,
+                None => None,
+            };
+            match screened {
+                Some((shown, candidates)) => {
+                    if let Some(session) = candidates
+                        .iter()
+                        .find(|candidate| candidate.pk == shown)
+                        .and_then(|candidate| candidate.session.clone())
+                    {
+                        touched.sessions.insert(session);
+                    }
+                    self.event_additions.insert(id, (shown, candidates));
+                }
+                None => {
+                    touched.events.insert(id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn addition_candidates(
+        &mut self,
+        id: &str,
+        added: &[i64],
+        shown: i64,
+    ) -> Result<Option<(i64, Vec<Candidate>)>> {
+        let tx = self.context.tx;
+        let mut pks = added.to_vec();
+        pks.push(shown);
+        let mut candidates = Vec::with_capacity(pks.len());
+        let mut query = tx.prepare_cached(CANDIDATES_BY_PK)?;
+        let mut rows = query.query([serde_json::to_string(&pks)?])?;
+        while let Some(r) = rows.next()? {
+            if r.get::<_, Option<String>>(17)?.is_some() {
+                return Ok(None);
+            }
+            candidates.push(candidate(r)?);
+        }
+        drop(rows);
+        let mut inputs = BTreeSet::new();
+        if candidates.len() != pks.len()
+            || candidates
+                .iter()
+                .any(|c| c.id != id || !inputs.insert(c.input_pk))
+        {
+            return Ok(None);
+        }
+        for candidate in candidates.iter().filter(|c| c.pk != shown) {
+            for chain in self.input_chains(candidate.input_pk)? {
+                if chain != candidate.chain
+                    && tx
+                        .prepare_cached(CHAIN_STATES)?
+                        .query_row(params![candidate.input_pk, chain, id], |_| Ok(()))
+                        .optional()?
+                        .is_some()
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some((shown, candidates)))
+    }
+
+    /// The chains of an input, read once per composition.
+    pub(super) fn input_chains(&mut self, input_pk: i64) -> Result<Vec<i64>> {
+        if let Some(chains) = self.input_chains.get(&input_pk) {
+            return Ok(chains.clone());
+        }
+        let chains: Vec<i64> = self
+            .context
+            .tx
+            .prepare_cached(INPUT_CHAINS)?
+            .query_map([input_pk], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        self.input_chains.insert(input_pk, chains.clone());
+        Ok(chains)
+    }
+
     pub(super) fn compose_events(&mut self, mut changed: BTreeSet<String>) -> Result<()> {
         changed.append(&mut self.events);
+        let mut additions = std::mem::take(&mut self.event_additions);
+        additions.retain(|id, _| !changed.contains(id));
         let mut ids = changed.into_iter().peekable();
         while ids.peek().is_some() {
             let page: Vec<_> = ids.by_ref().take(page_size()).collect();
             self.compose_event_page(&page)?;
         }
+        let mut ids = additions.into_iter().peekable();
+        while ids.peek().is_some() {
+            let page: BTreeMap<_, _> = ids.by_ref().take(page_size()).collect();
+            let names: Vec<String> = page.keys().cloned().collect();
+            let projections = self.event_projections(&names)?;
+            let mut again = Vec::new();
+            for (id, (shown, candidates)) in page {
+                let row = projections.get(&id);
+                if row.is_some_and(|row| row.statement_pk == shown) {
+                    self.compose_event(&id, candidates, row)?;
+                } else {
+                    again.push(id);
+                }
+            }
+            if !again.is_empty() {
+                self.compose_event_page(&again)?;
+            }
+        }
         Ok(())
     }
 
-    fn compose_event_page(&mut self, page: &[String]) -> Result<()> {
+    fn event_projections(&mut self, page: &[String]) -> Result<BTreeMap<String, ShownEvent>> {
         let tx = self.context.tx;
         let wanted: Vec<_> = page.iter().map(String::as_bytes).collect();
         let keys: Vec<i64> = crate::row_keys::written(tx, Keyed::Event, &wanted)?
@@ -775,6 +1005,12 @@ impl CompositionWork<'_, '_> {
                 ))
             })?
             .collect::<rusqlite::Result<_>>()?;
+        Ok(projections)
+    }
+
+    fn compose_event_page(&mut self, page: &[String]) -> Result<()> {
+        let tx = self.context.tx;
+        let projections = self.event_projections(page)?;
         let mut candidates: BTreeMap<_, Vec<Candidate>> = page
             .iter()
             .map(|id| (id.as_str(), Vec::with_capacity(1)))
@@ -782,28 +1018,12 @@ impl CompositionWork<'_, '_> {
         let mut query = tx.prepare_cached(CANDIDATES)?;
         let mut rows = query.query([serde_json::to_string(page)?])?;
         while let Some(r) = rows.next()? {
-            let pk = r.get(0)?;
             let id: String = r.get(1)?;
             let alias: Option<String> = r.get(17)?;
             let votes = candidates
                 .get_mut(alias.as_deref().unwrap_or(&id))
                 .expect("destination in page");
-            votes.push(Candidate {
-                pk,
-                id,
-                input_pk: r.get(2)?,
-                chain: r.get(3)?,
-                input: r.get(4)?,
-                route: r.name(5)?,
-                hash: r.get(6)?,
-                session: r.get(7)?,
-                after: r.get(8)?,
-                position: r.get(9)?,
-                start: r.get(10)?,
-                kind: r.get(11)?,
-                at: r.get(12)?,
-                piece: ContentPiece::of(r, 13)?,
-            });
+            votes.push(candidate(r)?);
         }
         for (id, statements) in candidates {
             let row = projections.get(id);
@@ -821,15 +1041,35 @@ impl CompositionWork<'_, '_> {
     fn compose_event(
         &mut self,
         id: &str,
-        mut candidates: Vec<Candidate>,
+        candidates: Vec<Candidate>,
         row: Option<&ShownEvent>,
     ) -> Result<()> {
+        let selected = self.select_event(candidates)?;
+        let time = match row {
+            _ if selected.at.is_none() => (None, None, None),
+            Some(row)
+                if row.statement_pk == selected.pk
+                    && !self.context.changes.event_touched(row.pk) =>
+            {
+                (row.at, row.until, row.precision.clone())
+            }
+            _ => self.event_time(&selected)?,
+        };
+        self.show_event(row, id, &selected, (time.0, time.1, time.2.as_deref()))
+    }
+
+    /// The statement shown of an event's statements: from the newest chain
+    /// stating it for each input, the first by value order, then chain,
+    /// then stated ID, which orders equal statements of one input on the
+    /// same chain.
+    pub(super) fn select_event(&mut self, mut candidates: Vec<Candidate>) -> Result<Candidate> {
         let tx = self.tx();
         self.facts
             .keep_newest_chains(tx, &mut candidates, |r| (r.input_pk, r.chain))?;
-        let selected = candidates
+        let (selected, _) = candidates
             .iter()
-            .min_by_key(|r| {
+            .enumerate()
+            .min_by_key(|(_, r)| {
                 (
                     compose::value_order(r.route, &r.hash, &r.input),
                     r.chain,
@@ -837,21 +1077,24 @@ impl CompositionWork<'_, '_> {
                 )
             })
             .expect("at least one retained statement");
-        let time = match row {
-            _ if selected.at.is_none() => (None, None, None),
-            Some(row)
-                if row.statement_pk == selected.pk
-                    && !self.context.changes.event_touched(row.pk) =>
-            {
-                (row.at, row.until, row.precision.as_deref())
-            }
-            _ => {
-                let event: Event = self.reader.json(tx, selected.piece.body())?;
-                let time = crate::encoding::TimeColumns::of(event.at, event.time_accuracy());
-                (time.at, time.until, time.precision_name())
-            }
-        };
-        self.show_event(row, id, selected, time)
+        Ok(candidates.swap_remove(selected))
+    }
+
+    /// The time columns of a selected statement's event.
+    pub(super) fn event_time(
+        &mut self,
+        selected: &Candidate,
+    ) -> Result<(Option<i64>, Option<i64>, Option<String>)> {
+        if selected.at.is_none() {
+            return Ok((None, None, None));
+        }
+        let event: Event = self.reader.json(self.tx(), selected.piece.body())?;
+        let time = crate::encoding::TimeColumns::of(event.at, event.time_accuracy());
+        Ok((
+            time.at,
+            time.until,
+            time.precision_name().map(str::to_owned),
+        ))
     }
 }
 

@@ -22,7 +22,7 @@ pub struct Usage {
     /// writes (the default is five minutes) and OpenAI's 12-hour writes (the
     /// default is 30 minutes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_write_1h: Option<u64>,
+    pub cache_write_long: Option<u64>,
     // The provider's service tier as recorded. A tier other than standard is
     // priced by the model's rate for it; without one the cost is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]

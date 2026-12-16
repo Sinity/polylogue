@@ -3,12 +3,18 @@
 -- from `text` (and `block`, `document_block`), `tool_call` and authored.db
 -- alternates. The full-text files themselves are search.sql.
 
--- One text whose entry in its full-text file is still to be brought to its
--- membership (`fts_table` 1: text_fts, 2: output_fts).
+-- One text whose entry in a full-text index (`role` 1: text_fts, 2:
+-- output_fts) is still to be brought to `wanted`: 1 when a block in that
+-- role names the text, 0 when the last one left. A prose or document block
+-- puts its text in the prose index, a tool call or tool result block in the
+-- tool-output index (`block.role`). No reference to `text`: a removal
+-- outlives the text it removes. The search thread settles a row only while
+-- it still asks for what was written (text_rows::settle_entries).
 CREATE TABLE search_pending (
   text_id           INTEGER NOT NULL,
-  fts_table         INTEGER NOT NULL,
-  PRIMARY KEY (text_id, fts_table)
+  role              INTEGER NOT NULL CHECK (role IN (1, 2)),
+  wanted            INTEGER NOT NULL CHECK (wanted IN (0, 1)),
+  PRIMARY KEY (text_id, role)
 ) STRICT, WITHOUT ROWID;
 
 -- Substring search on tool call commands and paths (content from tool_call).
@@ -46,47 +52,38 @@ CREATE TRIGGER alternate_text_delete AFTER DELETE ON alternate_text BEGIN
   INSERT INTO alternate_fts(alternate_fts, rowid, body) VALUES ('delete', old.rowid, old.body);
 END;
 
--- Membership triggers. Created after a rebuild's composition (BUILT_AT_END
--- rule unchanged), at once otherwise. A text is in the prose index while a
--- prose or document block holds it, in the tool-output index while a tool
--- call or tool result block holds it.
-CREATE TRIGGER block_prose_text_added AFTER INSERT ON block
-WHEN NEW.text_id IS NOT NULL AND NEW.kind NOT IN ('tool_result', 'tool_call') BEGIN
-  INSERT OR IGNORE INTO search_pending(text_id, fts_table)
-    SELECT id, 1 FROM text WHERE id = NEW.text_id AND indexed & 1 = 0;
-  UPDATE text SET indexed = indexed | 1 WHERE id = NEW.text_id AND indexed & 1 = 0;
+-- Membership triggers: the first occurrence of a text in a role asks for
+-- its entry, the last one leaving asks for its removal. Each probe seeks
+-- one role of one text and stops at the second occurrence it finds
+-- (block_text, document_block_text). A block's kind and text are never
+-- updated in place: blocks are deleted and inserted.
+CREATE TRIGGER block_text_first AFTER INSERT ON block
+WHEN NEW.text_id IS NOT NULL
+  AND NOT EXISTS(SELECT 1 FROM block WHERE text_id = NEW.text_id AND role = NEW.role LIMIT 1 OFFSET 1)
+  AND (NEW.role = 2 OR NOT EXISTS(SELECT 1 FROM document_block WHERE text_id = NEW.text_id)) BEGIN
+  INSERT INTO search_pending(text_id, role, wanted) VALUES (NEW.text_id, NEW.role, 1)
+    ON CONFLICT (text_id, role) DO UPDATE SET wanted = 1;
 END;
-CREATE TRIGGER block_output_text_added AFTER INSERT ON block
-WHEN NEW.text_id IS NOT NULL AND NEW.kind IN ('tool_result', 'tool_call') BEGIN
-  INSERT OR IGNORE INTO search_pending(text_id, fts_table)
-    SELECT id, 2 FROM text WHERE id = NEW.text_id AND indexed & 2 = 0;
-  UPDATE text SET indexed = indexed | 2 WHERE id = NEW.text_id AND indexed & 2 = 0;
-END;
-CREATE TRIGGER document_block_text_added AFTER INSERT ON document_block
-WHEN NEW.text_id IS NOT NULL BEGIN
-  INSERT OR IGNORE INTO search_pending(text_id, fts_table)
-    SELECT id, 1 FROM text WHERE id = NEW.text_id AND indexed & 1 = 0;
-  UPDATE text SET indexed = indexed | 1 WHERE id = NEW.text_id AND indexed & 1 = 0;
-END;
-CREATE TRIGGER block_prose_text_removed AFTER DELETE ON block
-WHEN OLD.text_id IS NOT NULL AND OLD.kind NOT IN ('tool_result', 'tool_call')
-  AND NOT EXISTS(SELECT 1 FROM block WHERE text_id = OLD.text_id AND kind NOT IN ('tool_result', 'tool_call'))
-  AND NOT EXISTS(SELECT 1 FROM document_block WHERE text_id = OLD.text_id) BEGIN
-  INSERT OR IGNORE INTO search_pending(text_id, fts_table) VALUES (OLD.text_id, 1);
-  UPDATE text SET indexed = indexed & ~1 WHERE id = OLD.text_id AND indexed & 1 <> 0;
-END;
-CREATE TRIGGER block_output_text_removed AFTER DELETE ON block
-WHEN OLD.text_id IS NOT NULL AND OLD.kind IN ('tool_result', 'tool_call')
-  AND NOT EXISTS(SELECT 1 FROM block WHERE text_id = OLD.text_id AND kind IN ('tool_result', 'tool_call')) BEGIN
-  INSERT OR IGNORE INTO search_pending(text_id, fts_table) VALUES (OLD.text_id, 2);
-  UPDATE text SET indexed = indexed & ~2 WHERE id = OLD.text_id AND indexed & 2 <> 0;
-END;
-CREATE TRIGGER document_block_text_removed AFTER DELETE ON document_block
+CREATE TRIGGER block_text_last AFTER DELETE ON block
 WHEN OLD.text_id IS NOT NULL
-  AND NOT EXISTS(SELECT 1 FROM block WHERE text_id = OLD.text_id AND kind NOT IN ('tool_result', 'tool_call'))
-  AND NOT EXISTS(SELECT 1 FROM document_block WHERE text_id = OLD.text_id) BEGIN
-  INSERT OR IGNORE INTO search_pending(text_id, fts_table) VALUES (OLD.text_id, 1);
-  UPDATE text SET indexed = indexed & ~1 WHERE id = OLD.text_id AND indexed & 1 <> 0;
+  AND NOT EXISTS(SELECT 1 FROM block WHERE text_id = OLD.text_id AND role = OLD.role)
+  AND (OLD.role = 2 OR NOT EXISTS(SELECT 1 FROM document_block WHERE text_id = OLD.text_id)) BEGIN
+  INSERT INTO search_pending(text_id, role, wanted) VALUES (OLD.text_id, OLD.role, 0)
+    ON CONFLICT (text_id, role) DO UPDATE SET wanted = 0;
+END;
+CREATE TRIGGER document_block_text_first AFTER INSERT ON document_block
+WHEN NEW.text_id IS NOT NULL
+  AND NOT EXISTS(SELECT 1 FROM document_block WHERE text_id = NEW.text_id LIMIT 1 OFFSET 1)
+  AND NOT EXISTS(SELECT 1 FROM block WHERE text_id = NEW.text_id AND role = 1) BEGIN
+  INSERT INTO search_pending(text_id, role, wanted) VALUES (NEW.text_id, 1, 1)
+    ON CONFLICT (text_id, role) DO UPDATE SET wanted = 1;
+END;
+CREATE TRIGGER document_block_text_last AFTER DELETE ON document_block
+WHEN OLD.text_id IS NOT NULL
+  AND NOT EXISTS(SELECT 1 FROM document_block WHERE text_id = OLD.text_id)
+  AND NOT EXISTS(SELECT 1 FROM block WHERE text_id = OLD.text_id AND role = 1) BEGIN
+  INSERT INTO search_pending(text_id, role, wanted) VALUES (OLD.text_id, 1, 0)
+    ON CONFLICT (text_id, role) DO UPDATE SET wanted = 0;
 END;
 CREATE TRIGGER tool_call_trigram_added AFTER INSERT ON tool_call BEGIN
   INSERT INTO tool_call_trigram(rowid, command, path) VALUES (NEW.pk, pl_lower(NEW.command), pl_lower(NEW.path));

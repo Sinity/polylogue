@@ -937,7 +937,7 @@ fn status(caught_up: bool, parsing: &str, search: &str, derivation: &str, pendin
         "pid": 9, "caught_up": caught_up, "changes": 3, "full_scans": 1,
         "index": {"installed": {"position": {"inputs": 5, "authored": 0, "queries": 0}}},
         "missing": missing,
-        "store": {"search_pending": pending, "summaries_pending": 0, "stored_bytes": 600, "messages": 40},
+        "store": {"search_pending": pending, "summaries_pending": 0, "composition_pending": 0, "stored_bytes": 600, "messages": 40},
         "threads": [{"doing": [{"what": "answering a request"}]}],
     })
 }
@@ -1146,7 +1146,8 @@ fn a_long_socket_path_is_refused_before_the_daemon_starts() {
 fn nested_reports_get_a_short_private_socket_directory() {
     let temp = tempfile::tempdir().unwrap();
     let run = temp.path().join("deep".repeat(30));
-    let mut environment = daemon::environment(&run, &run.join("home")).unwrap();
+    let mut environment =
+        daemon::environment(&run, &run.join("home"), &run.join("home/.local/state")).unwrap();
     let runtime = daemon::short_runtime(&mut environment).unwrap();
     let configured = &environment
         .iter()
@@ -1449,7 +1450,7 @@ fn stored_replay_reports_search_before_the_last_summary_without_a_folder_walk() 
             seconds,
             json!({
                 "sources":{"watching":false}, "full_scans":0, "caught_up":missing == json!([]),
-                "store":{"search_pending":0}, "missing":missing,
+                "store":{"search_pending":0,"composition_pending":0}, "missing":missing,
             }),
             &[],
             &[],
@@ -1930,6 +1931,20 @@ fn pending_summaries_keep_a_run_from_counting_as_summarized() {
         }
         .summarized()
     );
+}
+
+#[test]
+fn pending_composition_keeps_a_run_from_counting_as_composed_searched_or_summarized() {
+    let mut current = status(true, "complete", "complete", "complete", 0);
+    current["store"]["composition_pending"] = json!(4);
+    let judged = cold::Judged {
+        status: &current,
+        walked: true,
+    };
+    assert!(judged.parsed());
+    assert!(!judged.composed());
+    assert!(!judged.searched());
+    assert!(!judged.summarized());
 }
 
 #[test]

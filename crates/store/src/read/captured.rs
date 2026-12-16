@@ -39,8 +39,9 @@ impl Reader<'_> {
         sessions
             .iter()
             .map(|id| {
-                let mut held = self
-                    .conn()?
+                let conn = self.conn()?;
+                crate::read::require_composed(conn, &id.to_string())?;
+                let mut held = conn
                     .maybe(&CaptureState::OF_SESSION, [id.to_string()])?
                     .map(|state| CapturedSession {
                         messages: state.messages,

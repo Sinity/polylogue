@@ -1311,7 +1311,7 @@ fn session_response_fields_follow_the_snapshot_and_the_listing() {
     let index =
         crate::archive::open_write(&f.archive.index_db(), crate::archive::cache::SETUP).unwrap();
     index.execute_batch(
-        "UPDATE summary_state SET version='0' WHERE name='values';
+        "UPDATE summary_state SET version='0' WHERE name='ordered';
          UPDATE session_field_count SET count=99 WHERE field='model' AND value='claude-3-haiku-20240307';"
     ).unwrap();
     drop(index);

@@ -142,7 +142,13 @@ fn the_views_keep_unknown_values_null_and_read_calls_and_links() {
         .unwrap();
     assert_eq!(messages.len(), 2);
     let stored_cost = reader
-        .query("SELECT cost_nusd FROM message WHERE id = 'test:m1'", &[])
+        .query(
+            &format!(
+                "SELECT {} AS cost_nusd FROM message m WHERE id = 'test:m1'",
+                crate::cost::COST
+            ),
+            &[],
+        )
         .unwrap()[0]["cost_nusd"]
         .clone();
     assert!(stored_cost.as_i64().is_some_and(|cost| cost > 0));

@@ -62,3 +62,21 @@ fn a_group_member_keeps_the_group_failure_cause_and_code() {
         StoreError::Stopped
     ));
 }
+
+#[test]
+fn a_value_longer_than_a_cell_holds_is_a_typed_refusal_of_its_content() {
+    use polylogue_model::{Cause, HasCause as _};
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    // Past SQLITE_LIMIT_LENGTH (1,000,000,000 bytes by default); SQLite
+    // refuses it before allocating.
+    let error: StoreError = conn
+        .query_row("SELECT zeroblob(2000000000)", [], |r| {
+            r.get::<_, Vec<u8>>(0)
+        })
+        .unwrap_err()
+        .into();
+    assert!(matches!(error, StoreError::ValueTooLong), "{error:?}");
+    assert!(error.is_refusal());
+    assert_eq!(error.cause(), Cause::Content);
+    assert_eq!(error.code(), polylogue_model::Code::Refused);
+}

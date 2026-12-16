@@ -151,6 +151,7 @@ impl<'a> ReferenceText<'a> {
         let conn = self.original;
         match reference {
             Reference::Session(id) => {
+                crate::read::require_composed(conn, &id.to_string())?;
                 let pk: Option<i64> =
                     conn.scalar_optional("SELECT pk FROM session WHERE id=?1", [id.to_string()])?;
                 let Some(pk) = pk else { return Ok(false) };

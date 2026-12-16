@@ -386,8 +386,8 @@ fn search_text_committed_between_pages_continues_without_reporting_a_session_edi
     )
     .unwrap()
     .execute(
-        "INSERT INTO search_pending(text_id, fts_table)
-         SELECT id, 1 FROM text WHERE indexed & 1 <> 0 LIMIT 1",
+        "INSERT INTO search_pending(text_id, role, wanted)
+         SELECT text_id, 1, 1 FROM block WHERE text_id IS NOT NULL AND role = 1 LIMIT 1",
         [],
     )
     .unwrap();

@@ -5,7 +5,7 @@ use polylogue_model::{
     SessionId,
     read::{LineageIssue, SessionLineage},
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _};
 
 /// Marks the lineage summary due for session `id` and every session below it
 /// through lineage links: what a link written, removed or retyped, or a
@@ -334,6 +334,43 @@ row! {
     }
 }
 
+/// The row key of the logical root `session`'s stored lineage names, when it
+/// names one other than the session itself.
+pub(crate) fn stored_root(conn: &Connection, session: i64) -> Result<Option<i64>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT r.pk FROM session_lineage v JOIN session s ON s.pk=v.session_pk
+             JOIN session r ON r.id=v.root WHERE v.session_pk=?1 AND r.pk<>s.pk",
+        )?
+        .query_row([session], |row| row.get(0))
+        .optional()?)
+}
+
+/// Writes `session`'s logical activity from the stored lineage and activity:
+/// on a logical root, the `last_active` of the latest session whose stored
+/// root it is, itself included; on any other session, its own. Called in the
+/// transaction that changes a session's activity or stored root, for that
+/// session and for its stored roots before and after, so the value does not
+/// depend on the order those changes arrive in.
+pub(crate) fn refresh_logical_activity(conn: &Connection, session: i64) -> Result<()> {
+    conn.prepare_cached(
+        "UPDATE session AS s SET
+           (logical_active_at, logical_active_until, logical_active_precision) = (
+             SELECT m.last_active_at, m.last_active_until, m.last_active_precision
+             FROM session m
+             WHERE m.pk=s.pk OR (
+               NOT EXISTS(SELECT 1 FROM session_lineage o
+                          WHERE o.session_pk=s.pk AND o.root IS NOT s.id AND o.root IS NOT NULL)
+               AND m.pk IN (SELECT v.session_pk FROM session_lineage v WHERE v.root=s.id))
+             ORDER BY m.last_active_at IS NULL, m.last_active_at DESC,
+                      m.last_active_until IS NULL, m.last_active_until DESC, m.pk
+             LIMIT 1)
+         WHERE s.pk=?1",
+    )?
+    .execute([session])?;
+    Ok(())
+}
+
 pub(crate) fn compute_lineage(
     conn: &Connection,
     session: SessionPk,
@@ -383,7 +420,9 @@ impl crate::read::Reader<'_> {
              )
              SELECT id FROM ancestors WHERE id != ?1 ORDER BY id"
         );
-        let ids: Vec<String> = self.conn()?.values(&query, [session.to_string()])?;
+        let conn = self.conn()?;
+        crate::read::require_composed(conn, &session.to_string())?;
+        let ids: Vec<String> = conn.values(&query, [session.to_string()])?;
         ids.into_iter()
             .map(|id| {
                 SessionId::parse(&id)
@@ -392,32 +431,47 @@ impl crate::read::Reader<'_> {
             .collect()
     }
 
-    /// The recorded session and the resumptions of that same work, in either direction.
-    pub fn logical_sessions(&self, session: &SessionId) -> Result<Vec<SessionId>> {
-        let ids: Vec<String> = self.conn()?.values(
-            "WITH RECURSIVE logical(id) AS (
-                SELECT ?1
-                UNION
-                SELECT CASE WHEN link.parent_id = logical.id THEN link.child_id ELSE link.parent_id END
-                FROM logical JOIN session_link link
-                    ON link.parent_id = logical.id OR link.child_id = logical.id
-                WHERE link.kind IN ('continuation', 'resume')
-             )
-             SELECT id FROM logical ORDER BY id",
+    /// The logical root of `session`: the stored or currently walked root
+    /// the query language merges it into, or the session itself while its
+    /// ancestry is unresolved.
+    pub fn logical_root(&self, session: &SessionId) -> Result<SessionId> {
+        let conn = self.conn()?;
+        crate::read::require_composed(conn, &session.to_string())?;
+        let root: Option<String> = conn.value(
+            &format!(
+                "SELECT {} FROM session s WHERE s.id=?1",
+                crate::query::fields::logical_root_id("s")
+            ),
             [session.to_string()],
         )?;
+        root.map_or_else(
+            || Ok(session.clone()),
+            |id| SessionId::parse(&id).map_err(crate::StoreError::stored_data),
+        )
+    }
+
+    /// The sessions of `session`'s logical session: its root and every
+    /// session whose stored root that is, the same membership listings,
+    /// counts, measures and logical activity use; `session` itself always.
+    pub fn logical_sessions(&self, session: &SessionId) -> Result<Vec<SessionId>> {
+        let root = self.logical_root(session)?;
+        let ids: Vec<String> = self.conn()?.values(
+            "SELECT ?1 UNION SELECT ?2 UNION
+             SELECT s.id FROM session_lineage v JOIN session s ON s.pk=v.session_pk
+             WHERE v.root=?1 ORDER BY 1",
+            [root.to_string(), session.to_string()],
+        )?;
         ids.into_iter()
-            .map(|id| {
-                SessionId::parse(&id)
-                    .map_err(|error| crate::StoreError::stored_data(error.to_string()))
-            })
+            .map(|id| SessionId::parse(&id).map_err(crate::StoreError::stored_data))
             .collect()
     }
 
     /// The newest recorded continuation, following only resume and continuation links.
     pub fn latest_continuation(&self, id: &SessionId) -> Result<Option<SessionId>> {
         let id = id.to_string();
-        let successor: Option<String> = self.conn()?.value(
+        let conn = self.conn()?;
+        crate::read::require_composed(conn, &id)?;
+        let successor: Option<String> = conn.value(
             "WITH RECURSIVE continued(id) AS (
                SELECT ?1
                UNION
@@ -455,12 +509,16 @@ impl crate::read::Reader<'_> {
 
     /// Links from `id` to its children, ordered by their coordinates.
     pub fn child_links(&self, id: &SessionId) -> Result<Vec<SessionLink>> {
-        links_where(self.conn()?, End::Parent, &id.to_string())
+        let conn = self.conn()?;
+        crate::read::require_composed(conn, &id.to_string())?;
+        links_where(conn, End::Parent, &id.to_string())
     }
 
     /// Links from `id`'s parents to it, ordered by their coordinates.
     pub fn parent_links(&self, id: &SessionId) -> Result<Vec<SessionLink>> {
-        links_where(self.conn()?, End::Child, &id.to_string())
+        let conn = self.conn()?;
+        crate::read::require_composed(conn, &id.to_string())?;
+        links_where(conn, End::Child, &id.to_string())
     }
 
     /// Current structural root and depth in this pinned read. Missing sessions

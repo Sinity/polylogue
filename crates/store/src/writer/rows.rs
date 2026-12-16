@@ -307,21 +307,23 @@ impl Pending {
     pub fn finish(
         self,
         tx: &Connection,
-        catalog: &polylogue_model::Catalog,
         work: &mut record::MessageWork,
         foreground: &HashSet<i64>,
+        defer: bool,
     ) -> Result<std::collections::BTreeSet<i64>> {
         let counter = self.names.counter;
-        *work = super::session_rows::compose(
-            &super::session_rows::Context {
-                tx,
-                counter,
-                changes: &self.changes,
-                catalog,
-            },
-            self.names,
-        )?;
+        let context = super::session_rows::Context {
+            tx,
+            counter,
+            changes: &self.changes,
+        };
+        *work = if defer {
+            super::session_rows::defer(&context, self.names)?
+        } else {
+            super::session_rows::compose(&context, self.names)?
+        };
         finish_summaries(tx, &self.changes, counter)?;
+        super::record::composition_pending(tx)?;
         crate::summary::settle(
             tx,
             &self.settling.settled,
@@ -330,6 +332,67 @@ impl Pending {
             foreground,
         )
     }
+}
+
+/// Frees the content groups deferred withdrawals released, when no
+/// composition is pending.
+pub(super) fn release_composed(index: &mut Connection) -> Result<()> {
+    let tx = index.transaction()?;
+    super::session_rows::component::release_unless_pending(&tx)?;
+    super::record::composition_pending(&tx)?;
+    Ok(tx.commit()?)
+}
+
+/// Applies components composed on read snapshots in one transaction of
+/// the writer `index`: whether each was applied, or discarded because a
+/// mark of it moved since its snapshot (its marks stay).
+pub(super) fn apply_composed(
+    index: &mut Connection,
+    composed: Vec<super::session_rows::component::RowSet>,
+) -> Result<(Vec<bool>, u64)> {
+    let messages: Vec<u64> = composed
+        .iter()
+        .map(|rows| rows.messages.len() as u64)
+        .collect();
+    // Like any unit, it writes the main database first, so it waits for the
+    // write lock where a transaction that has read cannot.
+    let tx = crate::unit::Unit::begin(index)?;
+    let counter = crate::archive::bump_counter(&tx)?;
+    let changes = ChangeSummary::default();
+    let context = super::session_rows::Context {
+        tx: &tx,
+        counter,
+        changes: &changes,
+    };
+    let applied = composed
+        .into_iter()
+        .map(|rows| super::session_rows::component::apply(&context, rows))
+        .collect::<Result<Vec<_>>>()?;
+    finish_summaries(&tx, &changes, counter)?;
+    super::record::composition_pending(&tx)?;
+    let violations: Vec<(String, i64, String)> = tx
+        .prepare("SELECT \"table\", rowid, parent FROM pragma_foreign_key_check")?
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get::<_, Option<i64>>(1)?.unwrap_or(-1),
+                r.get(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    if !violations.is_empty() {
+        return Err(StoreError::internal(format_args!(
+            "composed rows name rows that are gone: {violations:?}"
+        )));
+    }
+    tx.commit()?;
+    let written = applied
+        .iter()
+        .zip(messages)
+        .filter(|(applied, _)| **applied)
+        .map(|(_, n)| n)
+        .sum();
+    Ok((applied, written))
 }
 
 /// Publish transcripts once after composition and leave the remaining

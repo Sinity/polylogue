@@ -111,28 +111,38 @@ pub(super) fn responses_query(
             "SELECT m.id AS id, s.id AS session, m.at AS at, m.model AS model,
            m.input_tokens AS input_tokens, m.cache_read_tokens AS cache_read_tokens,
            m.cache_write_tokens AS cache_write_tokens, m.output_tokens AS output_tokens,
-           m.reasoning_tokens AS reasoning_tokens, m.cost_nusd AS cost_nusd,
+           m.reasoning_tokens AS reasoning_tokens, {cost} AS cost_nusd,
            m.provider_cost_nusd AS provider_cost_nusd,
            coalesce(m.at, {untimed}) AS time_order
          FROM message m JOIN session s ON s.pk = m.session_pk
          WHERE {}",
             conditions.join(" AND "),
             untimed = i64::MAX,
+            cost = crate::cost::COST,
         ),
         params,
     )
 }
 
-const TOKEN_SUMS: &str = "
+/// Every token kind's sum with its unknown count, then the catalog cost and
+/// the provider-reported charge, each with its known and unknown counts.
+/// The cost is priced twice per row (its sum and its count); its unknown
+/// count is the rest of the rows ([`row`]).
+static TOKEN_SUMS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "
     count(*), count(DISTINCT m.session_pk),
     coalesce(sum(m.input_tokens), 0), sum(m.input_tokens IS NULL),
     coalesce(sum(m.cache_read_tokens), 0), sum(m.cache_read_tokens IS NULL),
     coalesce(sum(m.cache_write_tokens), 0), sum(m.cache_write_tokens IS NULL),
     coalesce(sum(m.output_tokens), 0), sum(m.output_tokens IS NULL),
     coalesce(sum(m.reasoning_tokens), 0), sum(m.reasoning_tokens IS NULL),
-    sum(m.cost_nusd), sum(m.cost_nusd IS NOT NULL), sum(m.cost_nusd IS NULL),
+    sum({cost}), count({cost}), NULL,
     sum(m.provider_cost_nusd), sum(m.provider_cost_nusd IS NOT NULL),
-    sum(m.provider_cost_nusd IS NULL)";
+    sum(m.provider_cost_nusd IS NULL)",
+        cost = crate::cost::COST
+    )
+});
 
 /// Every timed item of a session: a session is in a selection by the times
 /// of its messages and events.
@@ -175,7 +185,10 @@ fn row(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Row> {
             output: token_count(8)?,
             reasoning: token_count(10)?,
         },
-        api: money(12)?,
+        api: Money {
+            unpriced_messages: u(0)? - u(13)?,
+            ..money(12)?
+        },
         reported: money(15)?,
     })
 }
@@ -187,7 +200,8 @@ pub fn usage(reader: &Reader<'_>, selection: &Selection) -> Result<UsageMeasure>
     let conn = reader.conn()?;
     let mut total = conn.query_row(
         &format!(
-            "SELECT {TOKEN_SUMS} FROM message m WHERE {} AND {cond}",
+            "SELECT {} FROM message m WHERE {} AND {cond}",
+            *TOKEN_SUMS,
             own_responses()
         ),
         rusqlite::params_from_iter(params.iter()),
@@ -195,8 +209,9 @@ pub fn usage(reader: &Reader<'_>, selection: &Selection) -> Result<UsageMeasure>
     )?;
     let mut by_model = vec![];
     let mut stmt = conn.prepare(&format!(
-        "SELECT m.model, {TOKEN_SUMS} FROM message m WHERE {} AND {cond}
-         GROUP BY m.model ORDER BY sum(m.cost_nusd) DESC NULLS LAST, count(*) DESC",
+        "SELECT m.model, {} FROM message m WHERE {} AND {cond}
+         GROUP BY m.model ORDER BY 14 DESC NULLS LAST, count(*) DESC",
+        *TOKEN_SUMS,
         own_responses()
     ))?;
     let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
@@ -310,25 +325,25 @@ fn unpriced_responses(
     let mut tally = UnpricedTally::default();
     let mut measured = conn.prepare(&format!(
         "SELECT m.model, m.at, {} FROM message m
-         WHERE m.cost_nusd IS NULL AND m.input_tokens IS NOT NULL
+         WHERE m.input_tokens IS NOT NULL
            AND m.output_tokens IS NOT NULL AND {condition}",
-        crate::summary::cost::USAGE_COLUMNS
+        crate::cost::USAGE_COLUMNS
     ))?;
     let mut rows = measured.query(rusqlite::params_from_iter(params.iter()))?;
     while let Some(row) = rows.next()? {
         let model: Option<String> = row.get(0)?;
         let at: Option<i64> = row.get(1)?;
-        let usage = crate::summary::cost::usage_at(row, 2)?;
-        // A stored cost not yet recomputed under this catalog is priced now.
+        let usage = crate::cost::usage_at(row, 2)?;
         if let Err(reason) = catalog.price_response(model.as_deref(), at, &usage) {
             tally.add(model.as_deref(), at, reason, 1);
         }
     }
     let mut unmeasured = conn.prepare(&format!(
         "SELECT m.model, count(*), max(m.at) FROM message m
-         WHERE m.cost_nusd IS NULL AND m.model IS NOT NULL
+         WHERE {cost} IS NULL AND m.model IS NOT NULL
            AND (m.input_tokens IS NULL OR m.output_tokens IS NULL) AND {condition}
-         GROUP BY m.model"
+         GROUP BY m.model",
+        cost = crate::cost::COST
     ))?;
     let mut rows = unmeasured.query(rusqlite::params_from_iter(params.iter()))?;
     while let Some(row) = rows.next()? {
@@ -429,7 +444,8 @@ fn totals(reader: &Reader<'_>, cond: &str, value: rusqlite::types::Value) -> Res
     let mut x = reader
         .conn()?
         .prepare_cached(&format!(
-            "SELECT {TOKEN_SUMS} FROM message m WHERE {} AND {cond}",
+            "SELECT {} FROM message m WHERE {} AND {cond}",
+            *TOKEN_SUMS,
             own_responses()
         ))?
         .query_row(rusqlite::params_from_iter(&params), |r| row(r, 0))?;

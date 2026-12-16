@@ -12,14 +12,16 @@
 //!
 //! A forked subagent's rollout (`forked_from_id`) starts with its source's
 //! history copied in (`subagent_history_start_ordinal` says where its own
-//! begins). The copy is stored once, in the source: copied items that carry
+//! begins; before 0.149 it counts the whole rollout, and the fork's own
+//! records begin at its first prompt equal to the last copied spawn call's
+//! message). The copy is stored once, in the source: copied items that carry
 //! an ID keep it and their original session, and the rest is accounted as
 //! copied. A thread spawned without a fork holds only its own records.
 
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex", 8);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex", 9);
 /// Rollout record interpretation, independent of the SQLite dump reader.
 pub const ROLLOUT_PART: crate::origin::ParserPart =
     crate::origin::ParserPart::new("codex-rollout", 3);
@@ -309,6 +311,11 @@ pub(crate) struct ParserState {
     branch_relation: Option<Link>,
     #[serde(default)]
     copied_history_complete: bool,
+    /// Codex before 0.149 states the copied-history ordinal as the fork's
+    /// whole record count. The copy then ends at the first prompt equal to
+    /// the message of the last spawn call it holds: the fork's own prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unstated_boundary: Option<Option<String>>,
     /// The last copied item, where the child branched.
     branch_point: Option<MessageId>,
     /// The running subagent threads whose `started` activity has stated a
@@ -537,6 +544,10 @@ impl Rollout {
             parser_state.copied_until = Some(start);
             parser_state.copied_history_complete = false;
             parser_state.copied_from = forked.map(str::to_owned);
+            parser_state.unstated_boundary = p
+                .str("cli_version")
+                .is_none_or(states_whole_count)
+                .then_some(None);
         }
         // The thread this one branched from is its fork source. The header
         // states a plain fork; subsequent evidence can locate the branch
@@ -1313,6 +1324,28 @@ fn user_content(item: &Json) -> Option<(&Json, String)> {
     ))
 }
 
+/// The task message of a `spawn_agent` call item.
+fn spawn_message(ty: &str, item: &Json) -> Option<String> {
+    if ty != "response_item"
+        || item.str("type") != Some("function_call")
+        || !item.str("name").is_some_and(|n| n.ends_with("spawn_agent"))
+    {
+        return None;
+    }
+    let arguments: Json = serde_json::from_str(item.str("arguments")?).ok()?;
+    arguments.str("message").map(str::to_owned)
+}
+
+/// Whether a Codex version writes a fork's copied-history ordinal as its
+/// whole record count rather than the end of the copy (before 0.149).
+fn states_whole_count(version: &str) -> bool {
+    let mut parts = version.split('.').map(|p| p.parse::<u64>().ok());
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(major), Some(minor)) => major == 0 && minor < 149,
+        _ => true,
+    }
+}
+
 /// A user event can stand on its own or mirror a response item.
 fn user_event_item(event: &Json) -> Json {
     let text = event.str("message").unwrap_or_default();
@@ -1519,6 +1552,23 @@ impl Parser for Rollout {
         parser_state.current = Some((record.offset, record.offset + record.bytes.len() as u64));
         if first {
             parser_state.usage.start();
+        }
+        if Self::copied(parser_state, ordinal)
+            && let Some(spawned) = parser_state.unstated_boundary.as_mut()
+        {
+            let event_item = user_event.then(|| user_event_item(p));
+            let prompt = event_item
+                .as_ref()
+                .or_else(|| (ty == "response_item").then_some(p))
+                .and_then(user_content)
+                .map(|(_, text)| text);
+            if let Some(message) = spawn_message(ty, p) {
+                *spawned = Some(message);
+            } else if prompt.is_some() && prompt == *spawned {
+                parser_state.copied_until = ordinal;
+                parser_state.copied_history_complete = true;
+                parser_state.unstated_boundary = None;
+            }
         }
         let copied = Self::copied(parser_state, ordinal);
         parser_state.copied_session = copied

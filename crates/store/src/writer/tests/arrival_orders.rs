@@ -11,7 +11,12 @@
 //! parts hold messages (text, no content, a tool call, a tool result, some
 //! blocks of a longer message), with times, stop reasons, models, token
 //! counts, parents and explicit reading order; a session header or none;
-//! events that follow messages or are about the input; documents; a link.
+//! events that follow messages or are about the input; documents; a link
+//! to a session that continues it, was spawned by it or forked from it
+//! with a copy of its history. Two exports, either of them the newer,
+//! restate the conversations, one beside another conversation as a joint
+//! export does; an input's interpretation can be withdrawn after an older
+//! parse of it was shown, taking the fields it supplied with it.
 //! Each world is stored through the writer under generated schedules and
 //! compared row by row ([`crate::index_rows`]) with one build of its final
 //! parses in the inputs' own order.
@@ -106,8 +111,10 @@ struct Part {
     header: Option<Header>,
     events: Vec<StatedEvent>,
     documents: Vec<Doc>,
-    /// States that a session `k` continues the session.
-    link: bool,
+    /// States how a session `k` follows the session: continues it, is
+    /// spawned by it, or forks from it, with or without a copy of its
+    /// history.
+    link: Option<(LinkKind, bool)>,
     /// The turns carry an explicit reading order.
     ordered: bool,
     /// Outcomes of background calls reported here, after their results
@@ -193,6 +200,10 @@ struct Schedule {
     flush: Vec<bool>,
     derive: Vec<bool>,
     recompute: Option<(usize, &'static str)>,
+    /// Whether the transactions committed after each arrival leave their
+    /// composition pending. What is pending at the end is composed when the
+    /// writer next opens.
+    deferred: Vec<bool>,
 }
 
 impl Schedule {
@@ -202,6 +213,7 @@ impl Schedule {
             flush: vec![true],
             derive: vec![false],
             recompute: None,
+            deferred: vec![false],
         }
     }
 }
@@ -499,7 +511,11 @@ fn reading(
             row.attributes.block_selection = selection;
             row.attributes.order = part.ordered.then_some(turn.order);
             MessageRow {
-                id_kind: if turn.content_named {
+                // The copy's names carry its session: the fixture forms
+                // them from it, so it declares them content names and the
+                // session recording the copy shows them under its own.
+                id_kind: if turn.content_named || row.message.id.native().as_str().starts_with("c~")
+                {
                     polylogue_model::IdKind::Content
                 } else {
                     polylogue_model::IdKind::Native
@@ -563,15 +579,15 @@ fn reading(
             document: document(doc),
         })
         .collect();
-    if part.link {
+    if let Some((kind, copies_prefix)) = part.link {
         output
             .sessions
             .push(Session::new(session_id("k"), SessionKind::Main));
         output.links.push(polylogue_model::Link {
             parent: session_id(session),
             child: session_id("k"),
-            kind: LinkKind::Continuation,
-            copies_prefix: false,
+            kind,
+            copies_prefix: kind == LinkKind::Fork && copies_prefix,
             reason: None,
             branch_point: None,
             call_id: None,
@@ -855,6 +871,10 @@ fn stored(world: &World, ops: &[Op], schedule: &Schedule) -> TestArchive {
         {
             build = build.recompute(group);
         }
+        build
+            .w
+            .writer
+            .defer_composition_for_test(schedule.deferred[n % schedule.deferred.len()]);
         build.arrive(*op);
         if schedule.flush[n % schedule.flush.len()] {
             flushed(&build.w);
@@ -863,6 +883,22 @@ fn stored(world: &World, ops: &[Op], schedule: &Schedule) -> TestArchive {
                 build.w.writer.summarize().unwrap();
             }
         }
+    }
+    build.w.writer.defer_composition_for_test(false);
+    if schedule.deferred.contains(&true) {
+        flushed(&build.w);
+        assert_storage(&build.w, &format!("deferred after {ops:?}"));
+        // Composition left pending covers every session it can change: a
+        // session with no mark shows the rows its statements compose to.
+        let stale = composed_apart_differences(&build.w, true, false);
+        assert!(stale.is_empty(), "unmarked after {ops:?}\n{stale}");
+        build.w = build.w.reopen_after(|_| {});
+        build.w.writer.wait_for_composition().unwrap();
+        let found = composed_apart_differences(&build.w, false, false);
+        assert!(
+            found.is_empty(),
+            "composed after reopening, {ops:?}\n{found}"
+        );
     }
     super::recompute::settled(&build.w);
     assert_storage(&build.w, &format!("after {ops:?}"));
@@ -900,6 +936,7 @@ fn assert_orders_agree(world: &World, orders: &[Vec<Op>]) -> TestArchive {
                     flush: vec![flush],
                     derive: vec![flush],
                     recompute: None,
+                    deferred: vec![false],
                 },
             );
             let found = differences(&reference, &other);
@@ -1025,6 +1062,97 @@ fn an_event_stated_before_the_message_it_follows_takes_that_messages_position() 
             json!({"kind": "kind-0", "position": 10, "after": "claude-code:s~t1", "stated": -1}),
             json!({"kind": "kind-1", "position": 10, "after": "claude-code:s~t1", "stated": 10}),
         ]
+    );
+}
+
+/// Many stored versions of one session restate the same messages and
+/// events, as recovered copies of one file do. Selection among a version
+/// that only adds statements and the statement already shown gives the
+/// rows building every statement at once gives, in any order and however
+/// the arrivals are flushed, including when a later version also states
+/// more than the earlier ones.
+#[test]
+fn many_versions_restating_one_session_show_the_rows_of_one_build() {
+    let stated = || Part {
+        events: vec![
+            event_after(Some("t0"), false, Some(1_200), 0),
+            event_after(Some("t1"), true, Some(2_500), 1),
+            event_after(None, false, Some(3_000), 2),
+        ],
+        ..stating(vec![
+            turn("t0", Some(1_000), Body::Text(0)),
+            turn("t1", Some(2_000), Body::Text(1)),
+        ])
+    };
+    let longer = || {
+        let mut part = stated();
+        part.turns.push(turn("t2", Some(4_000), Body::Text(0)));
+        part.events
+            .push(event_after(Some("t2"), false, Some(4_500), 3));
+        part
+    };
+    let world = World {
+        inputs: vec![
+            input("a", Route::Live, vec![stated()]),
+            input("b", Route::Capture, vec![stated()]),
+            input("b2", Route::Capture, vec![stated()]),
+            input("b3", Route::Capture, vec![longer()]),
+            input("x", Route::Export, vec![stated()]),
+        ],
+        ..World::default()
+    };
+    let w = assert_orders_agree(
+        &world,
+        &[
+            (0..5).map(|i| part(i, 0)).collect(),
+            (0..5).rev().map(|i| part(i, 0)).collect(),
+            vec![part(2, 0), part(4, 0), part(0, 0), part(3, 0), part(1, 0)],
+            vec![part(3, 0), part(1, 0), part(4, 0), part(2, 0), part(0, 0)],
+        ],
+    );
+    assert_eq!(
+        query(&w, "SELECT count(*) AS events FROM event"),
+        [json!({"events": 4})]
+    );
+}
+
+/// Versions of one session from inputs of one route state the same
+/// messages: a later version joins the shown message without composing it,
+/// whichever input's ID sorts first, and a version that states a message
+/// differently, places it earlier or completes it is composed. Every order
+/// and flush gives the rows of one build of all of them.
+#[test]
+fn same_route_versions_of_one_session_show_the_rows_of_one_build() {
+    let stated = |body: u8| Part {
+        events: vec![event_after(Some("t1"), false, Some(2_100), 0)],
+        ..stating(vec![
+            turn("t0", Some(1_000), Body::Text(0)),
+            turn("t1", Some(2_000), Body::Text(body)),
+        ])
+    };
+    let earlier = || {
+        let mut part = stated(1);
+        part.turns[0].at = Some(500);
+        part
+    };
+    let world = World {
+        inputs: vec![
+            input("b", Route::Capture, vec![stated(1)]),
+            input("b2", Route::Capture, vec![stated(1)]),
+            input("b3", Route::Capture, vec![stated(0)]),
+            input("a", Route::Capture, vec![stated(1)]),
+            input("c", Route::Capture, vec![earlier()]),
+        ],
+        ..World::default()
+    };
+    assert_orders_agree(
+        &world,
+        &[
+            (0..5).map(|i| part(i, 0)).collect(),
+            (0..5).rev().map(|i| part(i, 0)).collect(),
+            vec![part(1, 0), part(3, 0), part(0, 0), part(4, 0), part(2, 0)],
+            vec![part(4, 0), part(2, 0), part(1, 0), part(0, 0), part(3, 0)],
+        ],
     );
 }
 
@@ -1307,6 +1435,21 @@ struct Odds {
     /// The live file's times are a second later than the other inputs'
     /// times for the same messages.
     live_later: f64,
+    /// An input's interpretation is withdrawn: its last parse fails at the
+    /// chain's start, after an older parse was shown.
+    withdrawn: f64,
+    /// An input was first read by another parser version.
+    parsed_before: f64,
+    /// An input restates whole conversations.
+    restates: f64,
+    /// A second export, older or newer than the first, restates the
+    /// conversations.
+    second_export: f64,
+    /// A part states another conversation beside its own, as a joint
+    /// export does.
+    joint: f64,
+    /// A part states a session `k` that follows the session.
+    linked: f64,
 }
 
 const GENERAL: Odds = Odds {
@@ -1326,6 +1469,12 @@ const GENERAL: Odds = Odds {
     follows_stated: 0.3,
     events: 0,
     live_later: 0.1,
+    withdrawn: 1.0 / 6.0,
+    parsed_before: 1.0 / 6.0,
+    restates: 1.0 / 6.0,
+    second_export: 0.1,
+    joint: 0.1,
+    linked: 1.0 / 6.0,
 };
 /// A file rewritten and saved back under a copy the session records, with
 /// marks of the active path.
@@ -1352,6 +1501,23 @@ const BACKGROUND_CALLS: Odds = Odds {
     claimed: 0.03,
     paired: 0.7,
     live_later: 0.8,
+    ..GENERAL
+};
+/// Sources that state the same messages and displace each other: a better
+/// statement arriving before or after the shown one, interpretations and
+/// donors withdrawn, exports newer and older than each other restating
+/// whole and joint conversations, and sessions spawned or forked with a
+/// copy of their history.
+const SWAPS_AND_WITHDRAWALS: Odds = Odds {
+    timed: 0.8,
+    in_copy: 0.1,
+    claimed: 0.05,
+    withdrawn: 0.35,
+    parsed_before: 0.5,
+    restates: 0.4,
+    second_export: 0.7,
+    joint: 0.4,
+    linked: 0.4,
     ..GENERAL
 };
 /// Sessions whose rows name each other's messages.
@@ -1528,7 +1694,17 @@ fn stated_part(names: &'static [&'static str], odds: Odds) -> impl Strategy<Valu
             ),
             0..2,
         ),
-        rarely(),
+        prop::option::weighted(
+            odds.linked,
+            (
+                prop::sample::select(vec![
+                    LinkKind::Continuation,
+                    LinkKind::Spawn,
+                    LinkKind::Fork,
+                ]),
+                any::<bool>(),
+            ),
+        ),
         rarely(),
         prop::option::weighted(
             odds.outcomes,
@@ -1543,7 +1719,7 @@ fn stated_part(names: &'static [&'static str], odds: Odds) -> impl Strategy<Valu
             ),
         ),
         (
-            prop::option::weighted(0.1, prop::option::weighted(0.5, 0u8..2)),
+            prop::option::weighted(odds.joint, prop::option::weighted(0.5, 0u8..2)),
             prop::option::weighted(0.2, 0u8..2),
         ),
     )
@@ -1604,12 +1780,12 @@ fn stated_input(
         0.75,
         (
             prop::bool::weighted(odds.in_copy),
-            rarely(),
+            prop::bool::weighted(odds.restates),
             prop::collection::vec(stated_part(SHARED, odds), 1..=parts),
             prop::collection::vec(stated_part(SHARED, odds), parts),
+            prop::bool::weighted(odds.parsed_before),
             rarely(),
-            rarely(),
-            rarely(),
+            prop::bool::weighted(odds.withdrawn),
             prop::bool::weighted(odds.live_later),
         )
             .prop_map(
@@ -1658,6 +1834,13 @@ fn world(odds: Odds) -> impl Strategy<Value = World> {
         stated_input("b2", Route::Capture, 1, odds),
         stated_input("b3", Route::Capture, 1, odds),
         stated_input("x", Route::Export, 1, odds),
+        // A second export, delivered before or after the first, that
+        // restates the same conversations with what it holds then.
+        (
+            stated_input("x2", Route::Export, 1, odds),
+            prop::bool::weighted(odds.second_export),
+        )
+            .prop_map(|(x2, present)| x2.filter(|_| present)),
         // A second session that records the copy: the copy then belongs to
         // neither when `s` records it too.
         prop::bool::weighted(odds.claimed),
@@ -1679,8 +1862,8 @@ fn world(odds: Odds) -> impl Strategy<Value = World> {
             ),
         ),
     )
-        .prop_map(|(a, b, b2, b3, x, claimed_twice, long, rewritten)| {
-            let mut inputs: Vec<Input> = [a, b, b2, b3, x].into_iter().flatten().collect();
+        .prop_map(|(a, b, b2, b3, x, x2, claimed_twice, long, rewritten)| {
+            let mut inputs: Vec<Input> = [a, b, b2, b3, x, x2].into_iter().flatten().collect();
             if claimed_twice {
                 inputs.push(Input {
                     session: "o",
@@ -1726,6 +1909,7 @@ fn worlds() -> impl Strategy<Value = World> {
         1 => world(A_COPYS_FILE),
         1 => world(BACKGROUND_CALLS),
         1 => world(ACROSS_SESSIONS),
+        2 => world(SWAPS_AND_WITHDRAWALS),
     ]
 }
 
@@ -1770,6 +1954,7 @@ fn same_rows_in_any_order(
                 flush,
                 derive,
                 recompute,
+                deferred: vec![false],
             },
         ),
         // The same order with the summaries derived after every arrival:
@@ -1780,6 +1965,7 @@ fn same_rows_in_any_order(
                 flush: vec![true],
                 derive: vec![true],
                 recompute: None,
+                deferred: vec![false],
             },
         ),
         (
@@ -1788,6 +1974,7 @@ fn same_rows_in_any_order(
                 flush: vec![false],
                 derive: vec![false],
                 recompute: None,
+                deferred: vec![false],
             },
         ),
     ] {
@@ -1795,6 +1982,118 @@ fn same_rows_in_any_order(
         let found = differences(&reference, &other);
         prop_assert!(found.is_empty(), "{:?}, {:?}\n{}", order, schedule, found);
     }
+    Ok(())
+}
+
+/// The world stored in the generated order, with the composition of the
+/// transactions after the generated arrivals left pending and composed by a
+/// later transaction or the writer's next open, holds the rows of one build
+/// of its final parses.
+fn same_rows_with_composition_deferred(
+    (world, priorities, flush, derive, _): Case,
+    deferred: Vec<bool>,
+) -> std::result::Result<(), TestCaseError> {
+    prop_assume!(!world.ops().is_empty());
+    let reference = built_once(&world);
+    let order = world.ops_by(&priorities);
+    let schedule = Schedule {
+        flush,
+        derive,
+        recompute: None,
+        deferred,
+    };
+    let other = stored(&world, &order, &schedule);
+    let found = differences(&reference, &other);
+    prop_assert!(found.is_empty(), "{:?}, {:?}\n{}", order, schedule, found);
+    Ok(())
+}
+
+/// What differs between the rows the writer's composition stored for each
+/// component of `w` and the rows that component's statements compose to
+/// apart from the writer, on a read connection
+/// ([`crate::writer::session_rows::component`]), as text; empty when
+/// nothing does.
+pub(super) fn composed_apart_differences(
+    w: &TestArchive,
+    unmarked_only: bool,
+    every_seed: bool,
+) -> String {
+    use crate::writer::session_rows::component::{ComposeInput, compose_component, stored};
+    let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    let names: Vec<String> = conn
+        .prepare(
+            "SELECT session_id FROM message_parse UNION SELECT session_id FROM session_parse
+             UNION SELECT session_id FROM event_parse WHERE session_id IS NOT NULL
+             UNION SELECT parent_id FROM link_parse UNION SELECT child_id FROM link_parse
+             UNION SELECT id FROM session",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    // With `every_seed`, every session is a seed of its own: the component
+    // found from any of its sessions must cover what composing it changes.
+    let mut found = String::new();
+    let mut covered = BTreeSet::new();
+    for name in names {
+        if !every_seed && covered.contains(&name) {
+            continue;
+        }
+        let input = ComposeInput::of(&conn, [name]).unwrap();
+        covered.extend(input.names().iter().cloned());
+        if unmarked_only && input.is_marked() {
+            continue;
+        }
+        let composed = compose_component(&input).unwrap();
+        let held = stored(&conn, &composed).unwrap().rows;
+        fn differ<K: Ord + std::fmt::Debug, V: PartialEq + std::fmt::Debug>(
+            what: &str,
+            composed: &BTreeMap<K, V>,
+            held: &BTreeMap<K, V>,
+            found: &mut String,
+        ) {
+            for key in composed.keys().chain(held.keys()).collect::<BTreeSet<_>>() {
+                let (a, b) = (composed.get(key), held.get(key));
+                if a != b {
+                    found.push_str(&format!(
+                        "{what} {key:?}:\n  composed {a:?}\n  stored   {b:?}\n"
+                    ));
+                }
+            }
+        }
+        differ("session", &composed.sessions, &held.sessions, &mut found);
+        differ("message", &composed.messages, &held.messages, &mut found);
+        differ("member", &composed.members, &held.members, &mut found);
+        differ("event", &composed.events, &held.events, &mut found);
+        differ(
+            "event name",
+            &composed.event_names,
+            &held.event_names,
+            &mut found,
+        );
+        differ("relation", &composed.relations, &held.relations, &mut found);
+    }
+    found
+}
+
+/// The world stored in the generated order, under the generated schedule,
+/// holds for each component the rows its statements compose to apart from
+/// the writer.
+fn composition_apart_gives_the_stored_rows(
+    (world, priorities, flush, derive, _): Case,
+) -> std::result::Result<(), TestCaseError> {
+    prop_assume!(!world.ops().is_empty());
+    let order = world.ops_by(&priorities);
+    let schedule = Schedule {
+        flush,
+        derive,
+        recompute: None,
+        deferred: vec![false],
+    };
+    let w = stored(&world, &order, &schedule);
+    let found = composed_apart_differences(&w, false, true);
+    prop_assert!(found.is_empty(), "{:?}, {:?}\n{}", order, schedule, found);
     Ok(())
 }
 
@@ -1833,7 +2132,7 @@ mod saved_cases {
                             header: None,
                             events: vec![],
                             documents: vec![],
-                            link: false,
+                            link: None,
                             ordered: false,
                             outcomes: vec![],
                             other_session: None,
@@ -1850,7 +2149,7 @@ mod saved_cases {
                             }),
                             events: vec![],
                             documents: vec![],
-                            link: false,
+                            link: None,
                             ordered: false,
                             outcomes: vec![],
                             other_session: None,
@@ -1902,7 +2201,7 @@ mod saved_cases {
                             header: None,
                             events: vec![],
                             documents: vec![],
-                            link: false,
+                            link: None,
                             ordered: false,
                             outcomes: vec![],
                             other_session: None,
@@ -1937,7 +2236,7 @@ mod saved_cases {
                             header: None,
                             events: vec![],
                             documents: vec![],
-                            link: false,
+                            link: None,
                             ordered: false,
                             outcomes: vec![],
                             other_session: None,
@@ -1964,7 +2263,7 @@ mod saved_cases {
                             }),
                             events: vec![],
                             documents: vec![],
-                            link: false,
+                            link: None,
                             ordered: false,
                             outcomes: vec![],
                             other_session: None,
@@ -2027,7 +2326,7 @@ mod saved_cases {
                                 text: 0,
                                 time: None,
                             }],
-                            link: true,
+                            link: Some((LinkKind::Continuation, false)),
                             ordered: false,
                             outcomes: vec![],
                             other_session: None,
@@ -2071,7 +2370,7 @@ mod saved_cases {
                                 text: 0,
                                 time: Some(2000),
                             }],
-                            link: false,
+                            link: None,
                             ordered: false,
                             outcomes: vec![],
                             other_session: None,
@@ -2152,7 +2451,7 @@ mod saved_cases {
                                 text: 1,
                                 time: None,
                             }],
-                            link: false,
+                            link: None,
                             ordered: false,
                             outcomes: vec![],
                             other_session: None,
@@ -2189,7 +2488,7 @@ mod saved_cases {
                                 },
                             ],
                             documents: vec![],
-                            link: false,
+                            link: None,
                             ordered: true,
                             outcomes: vec![],
                             other_session: None,
@@ -2256,7 +2555,7 @@ mod saved_cases {
                                 text: 1,
                                 time: None,
                             }],
-                            link: false,
+                            link: None,
                             ordered: false,
                             outcomes: vec![],
                             other_session: None,
@@ -2294,7 +2593,7 @@ mod saved_cases {
                                 text: 0,
                                 time: None,
                             }],
-                            link: true,
+                            link: Some((LinkKind::Continuation, false)),
                             ordered: false,
                             outcomes: vec![],
                             other_session: None,
@@ -2333,7 +2632,7 @@ mod saved_cases {
                             header: None,
                             events: vec![],
                             documents: vec![],
-                            link: false,
+                            link: None,
                             ordered: false,
                             outcomes: vec![],
                             other_session: None,
@@ -2421,7 +2720,7 @@ mod saved_cases {
                                     },
                                 ],
                                 documents: vec![],
-                                link: false,
+                                link: None,
                                 ordered: false,
                                 outcomes: vec![
                                     Outcome {
@@ -2501,7 +2800,7 @@ mod saved_cases {
                                     text: 1,
                                     time: None,
                                 }],
-                                link: false,
+                                link: None,
                                 ordered: false,
                                 outcomes: vec![],
                                 other_session: None,
@@ -2576,7 +2875,7 @@ mod saved_cases {
                                 text: 0,
                                 time: Some(2000),
                             }],
-                            link: false,
+                            link: None,
                             ordered: false,
                             outcomes: vec![],
                             other_session: None,
@@ -2620,7 +2919,7 @@ mod saved_cases {
                                 text: 0,
                                 time: Some(1000),
                             }],
-                            link: false,
+                            link: None,
                             ordered: false,
                             outcomes: vec![],
                             other_session: None,
@@ -2647,7 +2946,7 @@ mod saved_cases {
                             }),
                             events: vec![],
                             documents: vec![],
-                            link: false,
+                            link: None,
                             ordered: false,
                             outcomes: vec![],
                             other_session: None,
@@ -2697,7 +2996,7 @@ mod saved_cases {
                                 text: 0,
                                 time: None,
                             }],
-                            link: false,
+                            link: None,
                             ordered: false,
                             outcomes: vec![],
                             other_session: None,
@@ -2750,7 +3049,7 @@ mod saved_cases {
                                 of_input: false,
                             }],
                             documents: vec![],
-                            link: false,
+                            link: None,
                             ordered: false,
                             outcomes: vec![
                                 Outcome {
@@ -2797,7 +3096,7 @@ mod saved_cases {
                                 text: 0,
                                 time: None,
                             }],
-                            link: false,
+                            link: None,
                             ordered: false,
                             outcomes: vec![],
                             other_session: None,
@@ -2850,7 +3149,7 @@ mod saved_cases {
                                 header: None,
                                 events: vec![],
                                 documents: vec![],
-                                link: false,
+                                link: None,
                                 ordered: false,
                                 outcomes: vec![],
                                 other_session: None,
@@ -2867,7 +3166,7 @@ mod saved_cases {
                                 }),
                                 events: vec![],
                                 documents: vec![],
-                                link: false,
+                                link: None,
                                 ordered: false,
                                 outcomes: vec![],
                                 other_session: None,
@@ -2949,7 +3248,7 @@ mod saved_cases {
                                 text: 1,
                                 time: Some(1000),
                             }],
-                            link: false,
+                            link: None,
                             ordered: false,
                             outcomes: vec![],
                             other_session: None,
@@ -2995,7 +3294,7 @@ mod saved_cases {
                             }),
                             events: vec![],
                             documents: vec![],
-                            link: false,
+                            link: None,
                             ordered: false,
                             outcomes: vec![],
                             other_session: None,
@@ -3034,7 +3333,7 @@ mod saved_cases {
                             }),
                             events: vec![],
                             documents: vec![],
-                            link: false,
+                            link: None,
                             ordered: false,
                             outcomes: vec![],
                             other_session: None,
@@ -3061,7 +3360,7 @@ mod saved_cases {
                             }),
                             events: vec![],
                             documents: vec![],
-                            link: false,
+                            link: None,
                             ordered: false,
                             outcomes: vec![],
                             other_session: None,
@@ -3108,6 +3407,34 @@ proptest! {
     ) {
         crate::writer::session_rows::set_events_per_page(events);
         same_rows_in_any_order(case)?;
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// The same, with the composition of some transactions left pending
+    /// and composed later.
+    #[test]
+    fn any_arrival_order_with_composition_deferred_gives_the_same_rows(
+        case in case(),
+        deferred in prop::collection::vec(any::<bool>(), 8),
+    ) {
+        same_rows_with_composition_deferred(case, deferred)?;
+    }
+
+    /// The same with every transaction's composition left pending: a fresh
+    /// build whose rows are all composed when the writer next opens.
+    #[test]
+    fn any_arrival_order_with_every_composition_deferred_gives_the_same_rows(case in case()) {
+        same_rows_with_composition_deferred(case, vec![true])?;
+    }
+
+    /// Composing each component apart from the writer, from its statements
+    /// alone, gives the rows the writer's composition stored.
+    #[test]
+    fn composition_apart_from_the_writer_gives_the_stored_rows(case in case()) {
+        composition_apart_gives_the_stored_rows(case)?;
     }
 }
 
@@ -3165,4 +3492,99 @@ mod twenty_thousand_generated_worlds {
         )*};
     }
     two_thousand_cases!(first second third fourth fifth sixth seventh eighth ninth tenth);
+}
+
+/// A message ID two conversations state with different content shows in
+/// each what its own source recorded, whichever arrives first: the origin
+/// keeps the ID, and the copy's file shows its own message, named from the
+/// ID and its text, in the origin's place when the copy is read.
+#[test]
+fn a_message_two_conversations_state_differently_shows_each_its_own_source() {
+    use polylogue_model::{CopyMode, CopyObservation, CopyRun};
+    let mut names = Vec::new();
+    for origin_first in [true, false] {
+        let w = test_archive();
+        let at = |mut message: Message, ms: i64| {
+            message.at = Timestamp::from_unix_ms(ms);
+            message
+        };
+        let first = at(
+            text_message("h1", "s", Role::User, "the original text", None),
+            1_000,
+        );
+        let second = at(
+            text_message("h2", "s", Role::User, "the same after", None),
+            2_000,
+        );
+        let origin = batch(
+            "origin",
+            Route::Live,
+            0,
+            vec![row(0, first.clone()), row(1, second.clone())],
+            &["s"],
+        );
+        let redacted = at(
+            text_message("h1", "s", Role::User, "[redacted]", None),
+            1_000,
+        );
+        let own = at(
+            text_message("b1", "b", Role::User, "the copy's own prompt", None),
+            3_000,
+        );
+        let mut copy = batch(
+            "copy",
+            Route::Live,
+            0,
+            vec![row(0, redacted), row(1, second), row(2, own)],
+            &["b"],
+        );
+        copy.parse[0].output.copies.push(CopyObservation::Source {
+            run: CopyRun {
+                parent: sid("s"),
+                child: sid("b"),
+                mode: CopyMode::FromChain,
+                source: None,
+            },
+            expected_members: None,
+        });
+        let (a, b) = if origin_first {
+            (origin, copy)
+        } else {
+            (copy, origin)
+        };
+        w.store_reading(a, Some(&SOURCE_RECORD)).unwrap();
+        assert!(w.writer.flush().unwrap().errors.is_empty());
+        w.store_reading(b, Some(&SOURCE_RECORD)).unwrap();
+        let report = w.writer.flush().unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let when = format!("origin first: {origin_first}");
+        assert_eq!(
+            texts(&w, "s"),
+            ["the original text", "the same after"],
+            "{when}"
+        );
+        let pool = ReadPool::open(&w.archive).unwrap();
+        let r = pool.reader().unwrap();
+        let read: Vec<String> = r
+            .messages(&sid("b"), true)
+            .unwrap()
+            .iter()
+            .map(Message::text)
+            .collect();
+        assert_eq!(
+            read,
+            ["[redacted]", "the same after", "the copy's own prompt"],
+            "{when}"
+        );
+        let rows = query(
+            &w,
+            "SELECT m.id, m.copy_of FROM message m JOIN session s ON s.pk=m.session_pk
+             WHERE s.id='claude-code:b' ORDER BY m.session_order",
+        );
+        assert_eq!(rows.len(), 2, "{when}: {rows:?}");
+        assert_eq!(rows[0]["copy_of"], "claude-code:h1", "{when}");
+        names.push(rows[0]["id"].clone());
+    }
+    assert_eq!(names[0], names[1], "the name does not depend on arrival");
+    assert!(names[0].as_str().unwrap().starts_with("claude-code:b~"));
 }

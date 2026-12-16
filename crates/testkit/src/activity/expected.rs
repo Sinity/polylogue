@@ -16,10 +16,16 @@
 //! - A parent named by any record of a response, or by a compaction
 //!   boundary, is the message it stands for.
 //! - A call's outcome comes from its result, `unknown` without one.
-//! - A copy without a stop reason is a response still in progress, and the
-//!   finished original is shown.
+//! - A copy without a stop reason whose text the original continues is a
+//!   response still in progress, and the finished original is shown.
+//! - A copy that says something else is the copying session's own message:
+//!   the original keeps its ID, and the copy is named
+//!   `<origin>:<copying session>~<hash>`, the first sixteen hex digits of the
+//!   BLAKE3 of the original's ID, a newline and its text blocks joined by
+//!   blank lines; a read of the copying session shows it in the original's
+//!   place.
 
-use super::{Activity, ActivityPart, Body};
+use super::{Activity, ActivityPart, Body, ChangeHow, changed_text};
 use crate::view::{BlockView, LinkView, MessageView, SessionView, View};
 use polylogue_model::{CallOutcome, LinkKind, Role, SessionKind};
 use std::collections::BTreeMap;
@@ -63,6 +69,34 @@ impl Activity {
             let main = format!("claude-code:{}", transcript.session);
             let mut own = Vec::new();
             let mut side_own = Vec::new();
+            // The copied lines this file says something else of.
+            let mut renamed = BTreeMap::new();
+            for line in self.lines(index) {
+                if line.change != Some(ChangeHow::Edited) || line.owner == transcript.session {
+                    continue;
+                }
+                let entry = line.entry;
+                let mut blocks = blocks(&entry.body, &results);
+                if let Some(BlockView::Text(text)) =
+                    blocks.iter_mut().find(|b| matches!(b, BlockView::Text(_)))
+                {
+                    *text = changed_text(text, ChangeHow::Edited);
+                }
+                let origin = format!("claude-code:{}", entry.uuid);
+                let id = own_copy_name(&origin, &transcript.session, &blocks);
+                renamed.insert(origin, id.clone());
+                own.push(MessageView {
+                    id,
+                    role: match entry.body {
+                        Body::Response { .. } => Role::Assistant,
+                        _ => Role::User,
+                    },
+                    at: Some(entry.at),
+                    parent: entry.parent.as_deref().map(resolve),
+                    compaction_summary: false,
+                    blocks,
+                });
+            }
             for entry in &transcript.entries {
                 let message = MessageView {
                     id: format!("claude-code:{}", entry.uuid),
@@ -85,15 +119,25 @@ impl Activity {
                 .lines(index)
                 .iter()
                 .filter(|line| !line.entry.sidechain)
-                .map(|line| format!("claude-code:{}", line.entry.uuid))
+                .map(|line| {
+                    let id = format!("claude-code:{}", line.entry.uuid);
+                    renamed.get(&id).cloned().unwrap_or(id)
+                })
                 .collect();
             // A file whose own records are all sidechain records states no
-            // main session: only its sidechain and the sessions it copied.
+            // main session: only its sidechain and the sessions it copied,
+            // and its own message for an edited copied line, whose
+            // directory no record of the session states.
             if !own.is_empty() {
+                let stated = transcript.entries.iter().any(|entry| !entry.sidechain);
                 sessions.push(SessionView {
                     id: main.clone(),
                     kind: SessionKind::Main,
-                    cwd: vec![transcript.cwd.clone()],
+                    cwd: if stated {
+                        vec![transcript.cwd.clone()]
+                    } else {
+                        Vec::new()
+                    },
                     messages: own,
                     read,
                 });
@@ -150,4 +194,18 @@ fn blocks(body: &Body, results: &BTreeMap<&str, bool>) -> Vec<BlockView> {
             })
             .collect(),
     }
+}
+
+/// The ID of a copying session's own message ([`super`], the module docs).
+fn own_copy_name(origin: &str, session: &str, blocks: &[BlockView]) -> String {
+    let text = blocks
+        .iter()
+        .filter_map(|block| match block {
+            BlockView::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let hash = blake3::hash(format!("{origin}\n{text}").as_bytes()).to_hex();
+    format!("claude-code:{session}~{}", &hash.as_str()[..16])
 }

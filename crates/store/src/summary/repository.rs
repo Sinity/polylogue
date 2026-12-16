@@ -6,13 +6,13 @@
 //! member of its set; its `repo` comes from the lookup too, unless a record
 //! of its own named the repository (`record_repo`).
 
-use super::{Kind, Output, Summary, Version};
+use super::{Kind, Output, Summary};
 use crate::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 pub(super) const SUMMARY: Summary = Summary {
     name: "repository",
-    version: Version::Rules(2),
+    version: super::Version::Rules(2),
     kind: Kind::AfterOrdered(compute),
 };
 
@@ -32,37 +32,18 @@ pub(super) fn compute(conn: &Connection, session_pk: i64, out: &mut Output) -> R
     Ok(())
 }
 
-/// The remote and first root commit of the lookup whose directory is the
-/// longest containing `cwd` ([`crate::session_sql::path_under`]).
-///
-/// A directory contains `cwd` exactly when its path without trailing
-/// slashes is `cwd` itself or a prefix of `cwd` ending just before a `/`
-/// (the empty prefix standing for the root). Those few candidates are
-/// bound, so the view is evaluated only for directories at them, not sorted
-/// whole for every session; each survivor is checked by the same rule.
+/// The repository of the nearest stored directory at or above `cwd`: the
+/// statements of those directories are found through `repository_path`
+/// before they are ranked ([`crate::repo_lookup::shown`]).
 fn containing(conn: &Connection, cwd: &str) -> Result<Option<(Option<String>, Option<String>)>> {
-    let mut bases: Vec<&str> = cwd.match_indices('/').map(|(i, _)| &cwd[..i]).collect();
-    bases.push(cwd);
-    bases.dedup();
-    // One parameter per candidate: a table-valued list (`json_each`) is
-    // re-read for every row of the view and costs more than the scan saves.
-    let mut statement = conn.prepare_cached(&format!(
-        "SELECT path, remote, json_extract(root_commits, '$[0]') FROM repository_shown
-         WHERE rtrim(path, '/') IN ({})",
-        vec!["?"; bases.len()].join(", ")
-    ))?;
-    let mut rows = statement.query(rusqlite::params_from_iter(&bases))?;
-    let mut best: Option<(String, Option<String>, Option<String>)> = None;
-    while let Some(row) = rows.next()? {
-        let path: String = row.get(0)?;
-        if !crate::session_sql::path_under(cwd, &path)
-            || best.as_ref().is_some_and(|(b, ..)| b.len() >= path.len())
-        {
-            continue;
-        }
-        best = Some((path, row.get(1)?, row.get(2)?));
-    }
-    Ok(best.map(|(_, remote, root)| (remote, root)))
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT remote, json_extract(root_commits, '$[0]')
+             FROM ({}) ORDER BY length(path) DESC LIMIT 1",
+            crate::repo_lookup::shown("pl_directories_above(?1)")
+        ))?
+        .query_row([cwd], |r| <(_, _)>::try_from(r))
+        .optional()?)
 }
 
 pub(super) fn apply(
@@ -82,21 +63,22 @@ pub(super) fn apply(
 #[cfg(test)]
 mod tests {
     use crate::fixture::writer::WriterArchive;
-    use rusqlite::{Connection, OptionalExtension};
+    use rusqlite::Connection;
 
-    /// The whole-view scan this lookup replaced: the reference result.
+    /// Every stored directory compared with `cwd` in turn: the reference
+    /// result (one statement per directory here).
     fn scanned(conn: &Connection, cwd: &str) -> Option<(Option<String>, Option<String>)> {
-        conn.query_row(
-            &format!(
-                "SELECT remote, json_extract(root_commits, '$[0]') FROM repository_shown
-                 WHERE {} ORDER BY length(path) DESC LIMIT 1",
-                crate::session_sql::path_under_column("?1", "path")
-            ),
-            [cwd],
-            |r| <(_, _)>::try_from(r),
-        )
-        .optional()
-        .unwrap()
+        let rows: Vec<(String, Option<String>, Option<String>)> = conn
+            .prepare("SELECT path, remote, json_extract(root_commits, '$[0]') FROM repository")
+            .unwrap()
+            .query_map([], |r| <(_, _, _)>::try_from(r))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        rows.into_iter()
+            .filter(|(path, ..)| crate::session_sql::path_under(cwd, path))
+            .max_by_key(|(path, ..)| path.len())
+            .map(|(_, remote, root)| (remote, root))
     }
 
     fn index_with(paths: &[&str]) -> (WriterArchive, Connection) {
@@ -111,8 +93,8 @@ mod tests {
             index
                 .execute(
                     "INSERT INTO repository(input_pk, chain, path, remote, root_commits)
-                     VALUES (1, 0, ?1, 'remote:' || ?1, json_array('root:' || ?1))",
-                    [path],
+                     VALUES (1, 0, ?1, 'remote:' || ?2, json_array('root:' || ?2))",
+                    [crate::session_sql::directory_key(path), path],
                 )
                 .unwrap();
         }
@@ -123,7 +105,6 @@ mod tests {
     fn the_longest_containing_lookup_wins_as_the_whole_scan_chose() {
         let (_w, index) = index_with(&[
             "/r",
-            "/r/x",
             "/r/x/",
             "/r/x/inner",
             "/r/xy",

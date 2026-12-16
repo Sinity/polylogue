@@ -1539,8 +1539,32 @@ pub(crate) fn session_figure_lines(header: &ReadHeader) -> Option<Vec<String>> {
             ))
         })
         .collect();
+    // The largest parties of the stored time, as `| measure time` names them.
+    let parties: Vec<String> = known("time_parties")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(4)
+        .filter_map(|part| {
+            let ms = part.get("ms")?.as_u64()?;
+            let who = match part.get("party")?.as_str()? {
+                "tool" => part.get("key")?.as_str()?,
+                "human" => "you",
+                party => party,
+            };
+            Some(format!(
+                "{who} {}",
+                crate::duration(ms, crate::DurationUnit::Minute)
+            ))
+        })
+        .collect();
     if !spans.is_empty() {
-        when.push_str(&format!(" ({})", spans.join(", ")));
+        let parties = if parties.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", parties.join(", "))
+        };
+        when.push_str(&format!(" ({}{parties})", spans.join(", ")));
     }
     place.push(when);
     place.extend(session.cwd.last().cloned());

@@ -250,7 +250,7 @@ fn composed_rows(w: &TestArchive) -> Vec<String> {
     for sql in [
         "SELECT m.id,s.id,i.id,chosen.chain,chosen.message_id,chosen.session_id,m.session_order,
                 m.role,m.written_by,m.prompt_kind,m.model,m.at,hex(m.at_time),m.parent_id,m.in_progress,
-                m.input_tokens,m.output_tokens,m.stop_reason,m.attrs_json,m.words,m.cost_nusd
+                m.input_tokens,m.output_tokens,m.stop_reason,m.attrs_json,m.words
          FROM message m JOIN session s ON s.pk=m.session_pk JOIN message_parse chosen ON chosen.pk=m.statement_pk
          JOIN input_key i ON i.pk=chosen.input_pk",
         "SELECT m.id,r.field_group,i.id,donor.chain,donor.message_id,donor.session_id

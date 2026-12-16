@@ -177,10 +177,17 @@ fn prompt_mirrors_keep_inline_images_in_both_orders_across_appends() {
         let header = meta(json!({}));
         let all = jsonl(&[header.clone(), first.clone(), second.clone()]);
         let prefix = jsonl(&[header, first]);
-        let (whole, _) = parser.step(None, &all, 0).unwrap();
-        let (before, state) = parser.step(None, &prefix, 0).unwrap();
-        let (after, _) = parser
-            .step(Some(&state), &jsonl(&[second]), before.consumed)
+        let ([whole], _) = parser
+            .steps(None, &all, 0, false)
+            .map(|(steps, state)| (<[_; 1]>::try_from(steps).expect("one step"), state))
+            .unwrap();
+        let ([before], state) = parser
+            .steps(None, &prefix, 0, false)
+            .map(|(steps, state)| (<[_; 1]>::try_from(steps).expect("one step"), state))
+            .unwrap();
+        let ([after], _) = parser
+            .steps(Some(&state), &jsonl(&[second]), before.consumed, false)
+            .map(|(steps, state)| (<[_; 1]>::try_from(steps).expect("one step"), state))
             .unwrap();
 
         assert_eq!(whole.output.messages.len(), 1);

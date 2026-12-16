@@ -35,24 +35,51 @@ pub(crate) struct ChangedNames {
     /// Written statements grouped by the session whose aliases could
     /// rename them. Previously renamed statements always need resolution.
     pub event_rows: BTreeMap<Option<String>, Vec<i64>>,
+    /// Stated sessions that gained or lost a statement of a content or
+    /// scoped message: a reference made in the session such a name is
+    /// shown in can follow it, whichever arrived first.
+    pub named_sessions: BTreeSet<String>,
     /// Chains whose parse is being replaced, with what each has stated
     /// again since: when the transaction's rows are finished, the
     /// statements a chain made before and has not made again are withdrawn.
     pub replaced: BTreeMap<(i64, i64), super::statements::ReplacedChain>,
     /// Link statements, as stated.
     pub links: BTreeSet<Vec<u8>>,
+    /// Links stated for the first time, and link statements withdrawn.
+    /// Only these can change which conversation is the origin of a message
+    /// both state; restating a stored link leaves every origin as it was.
+    pub origin_links: BTreeSet<Vec<u8>>,
     pub documents: BTreeSet<String>,
+    /// Event IDs whose only change is statements from inputs that stated
+    /// nothing for them before, with those statements' rows. Their
+    /// selection compares the newcomers with the statement shown instead of
+    /// reading every statement of the ID; any other change to the ID takes
+    /// it through full selection.
+    pub event_additions: BTreeMap<String, Vec<i64>>,
+    /// Message IDs a chain stated for the first time, with the statements'
+    /// rows and stored places. A statement that states what the shown
+    /// statement states joins the shown message without composing it
+    /// again; any other is composed ([`super::session_rows`]).
+    pub message_additions: BTreeMap<String, Vec<(i64, super::session_rows::ContentPlace)>>,
     /// Calls whose background outcomes changed: (stated session, call ID).
     pub calls: BTreeSet<(String, String)>,
     /// Source coordinates changed inside the current unit.
     pub order: super::session_rows::OrderChanges,
     /// Text rows a withdrawn statement listed; those nothing holds any
-    /// more leave before the commit.
+    /// more leave when composition applies. A block row holds its text, so
+    /// a stale composed row keeps the text it names.
     pub released_texts: BTreeSet<i64>,
     /// Content groups a withdrawn or replaced statement named; those
-    /// nothing names any more leave before the commit, once the session
-    /// rows name the statements present.
+    /// nothing names any more leave when composition applies, once the
+    /// session rows name the statements present
+    /// ([`super::session_rows::defer`] keeps them until then).
     pub released_groups: BTreeSet<i64>,
+    /// Shown messages a withdrawn statement belonged to. Rows that select
+    /// a withdrawn statement cannot outlive the transaction: composition
+    /// replaces them, and deferring composition removes them.
+    pub withdrawn_members: BTreeSet<i64>,
+    /// Withdrawn event statements, which an event row may select.
+    pub withdrawn_events: BTreeSet<i64>,
 }
 
 impl ChangedNames {
@@ -73,15 +100,25 @@ impl ChangedNames {
             *held = (*held).max(scope);
         }
         self.events.extend(unit.events);
+        self.named_sessions.extend(unit.named_sessions);
         for (session, rows) in unit.event_rows {
             self.event_rows.entry(session).or_default().extend(rows);
         }
         self.links.extend(unit.links);
+        self.origin_links.extend(unit.origin_links);
         self.documents.extend(unit.documents);
+        for (id, added) in unit.message_additions {
+            self.message_additions.entry(id).or_default().extend(added);
+        }
+        for (id, added) in unit.event_additions {
+            self.event_additions.entry(id).or_default().extend(added);
+        }
         self.calls.extend(unit.calls);
         debug_assert!(unit.order.is_empty());
         self.released_texts.extend(unit.released_texts);
         self.released_groups.extend(unit.released_groups);
+        self.withdrawn_members.extend(unit.withdrawn_members);
+        self.withdrawn_events.extend(unit.withdrawn_events);
     }
 
     /// Names for whole composition the session statements call `stated`:
@@ -218,9 +255,17 @@ pub(super) fn finish_replacement(
     prior.finish(tx, input_pk, chain, touched)
 }
 
-/// A copy's name gained or lost a recording session: the copy and every
-/// session recording the name may now read differently.
-pub(super) fn touch_copy(tx: &Connection, alias: &str, touched: &mut ChangedNames) -> Result<()> {
+/// `recording` gained or lost its claim on a copy's name: the copy, the
+/// recording session and every session still recording the name may now
+/// read differently, whether the name was bound, contested or unclaimed
+/// before.
+pub(super) fn touch_copy(
+    tx: &Connection,
+    recording: &str,
+    alias: &str,
+    touched: &mut ChangedNames,
+) -> Result<()> {
+    touched.compose_whole(tx, recording)?;
     touched.compose_whole(tx, alias)?;
     let recording: Vec<String> = tx
         .prepare_cached("SELECT DISTINCT session_id FROM session_alias WHERE alias=?1")?
@@ -429,7 +474,8 @@ fn write_copies(
                 .contains_key(&(chain.input_pk, chain.chain))
             && !touched.messages.contains_key(&id)
             && tx.exists(
-                "SELECT EXISTS(SELECT 1 FROM message_parse WHERE message_id=?1 LIMIT 1 OFFSET 1)",
+                "SELECT EXISTS(SELECT 1 FROM message_parse
+                  WHERE pl_id_key(message_id)=pl_id_key(?1) AND message_id=?1 LIMIT 1 OFFSET 1)",
                 [&id],
             )?
         {
@@ -491,7 +537,7 @@ fn write_sessions(
             // ([`finish_replacement`]).
             if !replacing {
                 for alias in before.symmetric_difference(&after) {
-                    touch_copy(tx, alias, touched)?;
+                    touch_copy(tx, &id, alias, touched)?;
                 }
             }
         }
@@ -715,6 +761,16 @@ fn write_links(
             params![chain.input_pk, chain.chain, statement],
         )?;
         let mut merged = link.clone();
+        // Only the first statement of a link anywhere can change an origin:
+        // another input stating the same link already decided it.
+        if stored.is_none()
+            && !tx.exists(
+                "SELECT EXISTS(SELECT 1 FROM link_parse WHERE statement=?1)",
+                [&statement],
+            )?
+        {
+            touched.origin_links.insert(statement.clone());
+        }
         if let Some(stored) = stored {
             let stored: Link = serde_json::from_slice(&stored)?;
             merged = merge_link(merged, stored);

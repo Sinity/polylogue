@@ -330,7 +330,15 @@ pub fn run(
         cpus: args.cpus.clone(),
         priority: args.priority.clone(),
     };
-    let mut run = Run::prepare("appends", Some(&sample), &out, binary, limits, wrapper)?;
+    let mut run = Run::prepare(
+        "appends",
+        Some(&sample),
+        false,
+        &out,
+        binary,
+        limits,
+        wrapper,
+    )?;
     let external_index = args
         .index_root
         .as_ref()

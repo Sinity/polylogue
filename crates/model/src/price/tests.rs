@@ -123,7 +123,7 @@ fn one_hour_cache_writes_cost_more_than_short_ones() {
     let c = Catalog::builtin();
     // claude-opus-5-5: 4 in, 5 short write, 8 one-hour write, 20 out.
     let mut u = usage(0, None, Some(3_000_000), 0);
-    u.cache_write_1h = Some(1_000_000);
+    u.cache_write_long = Some(1_000_000);
     // 2M short writes at $5 and 1M one-hour writes at $8.
     assert_eq!(
         c.cost_nusd(Some("claude-opus-5-5"), None, &u),
@@ -193,7 +193,7 @@ fn money_round_trips_exactly() {
     let text = serde_json::to_string(price).unwrap();
     assert_eq!(
         text,
-        r#"{"input":0.01875,"cached_input":null,"cache_write":null,"cache_write_1h":null,"output":1.23457,"long":null,"tiers":{"half":0.5}}"#
+        r#"{"input":0.01875,"cached_input":null,"cache_write":null,"cache_write_long":null,"output":1.23457,"long":null,"tiers":{"half":0.5}}"#
     );
 }
 
@@ -234,7 +234,7 @@ fn rates_finer_than_pico_usd_or_negative_are_refused() {
 fn more_one_hour_writes_than_writes_is_unknown() {
     let c = Catalog::builtin();
     let mut u = usage(0, None, Some(1), 0);
-    u.cache_write_1h = Some(2);
+    u.cache_write_long = Some(2);
     assert_eq!(c.cost_nusd(Some("claude-opus-5-5"), None, &u), None);
 }
 
@@ -247,12 +247,12 @@ fn one_hour_writes_without_the_write_total_are_unknown() {
         Some(4_000_000_000)
     );
     // No one-hour writes reported as zero changes nothing.
-    u.cache_write_1h = Some(0);
+    u.cache_write_long = Some(0);
     assert_eq!(
         c.cost_nusd(Some("claude-opus-5-5"), None, &u),
         Some(4_000_000_000)
     );
-    u.cache_write_1h = Some(2);
+    u.cache_write_long = Some(2);
     assert_eq!(c.cost_nusd(Some("claude-opus-5-5"), None, &u), None);
 }
 
@@ -383,7 +383,7 @@ fn gpt_6_cache_writes_are_priced_by_lifetime() {
     // 1,000 plain input at $0.10, 2,000 written for 30 minutes at $0.125
     // and 1,000 for 12 hours at $0.25, 100 output at $0.50 per million.
     let mut u = usage(1_000, None, Some(3_000), 100);
-    u.cache_write_1h = Some(1_000);
+    u.cache_write_long = Some(1_000);
     assert_eq!(
         c.cost_nusd(Some("gpt-6-luna"), None, &u),
         Some(100_000 + 250_000 + 250_000 + 50_000)
@@ -439,11 +439,11 @@ fn an_unpriced_response_names_its_reason() {
         assert_eq!(reason(Some("plain"), None, &u), Unpriced::NoRate { tokens });
     }
     let mut long_lived = usage(10, None, Some(5), 10);
-    long_lived.cache_write_1h = Some(5);
+    long_lived.cache_write_long = Some(5);
     assert_eq!(
         reason(Some("plain"), None, &long_lived),
         Unpriced::NoRate {
-            tokens: TokenKind::CacheWrite1h
+            tokens: TokenKind::CacheWriteLong
         }
     );
     assert_eq!(
@@ -452,4 +452,19 @@ fn an_unpriced_response_names_its_reason() {
     );
     assert!(!Unpriced::Unmeasured.is_catalog_gap());
     assert_eq!(c.price_response(Some("plain"), None, &measured), Ok(30_000));
+}
+
+#[test]
+fn an_effort_suffix_names_the_base_model() {
+    let c = Catalog::builtin();
+    for model in ["claude-sonnet-5-5-medium", "claude-sonnet-5-5-xhigh"] {
+        assert_eq!(
+            c.price(model, None).map(|p| p.input.pico_usd_per_token()),
+            Some(2_000_000),
+            "{model}"
+        );
+    }
+    // Only a known effort is removed, and only to a priced base.
+    assert!(c.price("claude-sonnet-5-5-turbo", None).is_none());
+    assert!(c.price("gemini-4-neon-medium", None).is_none());
 }

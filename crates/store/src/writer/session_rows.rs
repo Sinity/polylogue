@@ -24,10 +24,12 @@ use polylogue_model::{FieldGroup, FinishState, MessageId, Route, SessionKind};
 use rusqlite::types::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+pub(crate) mod component;
 mod events;
 mod insert;
 mod links;
-mod messages;
+pub(super) mod messages;
+mod pending;
 pub(crate) use events::event_parses;
 #[cfg(test)]
 pub(crate) use events::set_events_per_page;
@@ -42,6 +44,8 @@ pub(in crate::writer) use messages::{
     OrderChanges, PreparedValues, fold_order, validate_sparse,
     withdraw_unrestated as withdraw_unrestated_messages, write as write_messages_of_step,
 };
+pub(crate) use pending::SESSION_COMPOSING;
+pub(in crate::writer) use pending::defer;
 #[cfg(test)]
 pub(crate) use {
     events::statement_reads as event_statement_reads,
@@ -72,30 +76,43 @@ pub(crate) struct Context<'a> {
     pub tx: &'a Connection,
     pub counter: i64,
     pub changes: &'a ChangeSummary,
-    pub catalog: &'a polylogue_model::Catalog,
 }
 
-/// Only block facts survive preparation. The chosen header supplies
-/// authorship and pricing and may contain arbitrary nested provider data.
+/// Block facts and the header survive preparation. The header supplies
+/// authorship and pricing and may contain arbitrary nested provider data,
+/// so it is charged by a multiple of its stored length.
 #[derive(Debug, Clone)]
 pub(in crate::writer) struct MeasuredBlocks {
     blocks: Vec<Block>,
     words: i64,
     metrics: Vec<BlockMetrics>,
+    /// The fields its stored piece holds before its blocks; `None` when
+    /// measured from stored blocks, whose header is read with them.
+    header: Option<Box<Message>>,
     charge: usize,
 }
 
 impl MeasuredBlocks {
+    /// A decoded header holds at most this many times its JSON length.
+    const HEADER_EXPANSION: usize = 4;
+
     pub(in crate::writer) fn prepare(
         blocks: Vec<Block>,
+        header: &Message,
         packed: &mut PreparedMessage,
         marked: bool,
         remaining: &mut usize,
     ) -> Option<Box<Self>> {
         // A stored-field marker can change the measured value, and a
         // partial view may gain blocks. Neither can be bound as prepared.
-        let limit = (*remaining).min(64 * 1024);
+        let limit = *remaining;
+        let fields = packed
+            .pieces
+            .first()
+            .map_or(packed.content.length as usize, |piece| piece.start);
         let base = size_of::<Self>()
+            + size_of::<Message>()
+            + fields * Self::HEADER_EXPANSION
             + blocks.capacity() * size_of::<Block>()
             + packed.pieces.capacity() * size_of::<crate::encoding::BlockPiece>();
         if !marked && packed.has_all_blocks() && base <= limit {
@@ -103,6 +120,10 @@ impl MeasuredBlocks {
             measured.charge += base;
             if measured.charge <= limit {
                 *remaining -= measured.charge;
+                measured.header = Some(Box::new(Message {
+                    blocks: Vec::new(),
+                    ..header.clone()
+                }));
                 return Some(Box::new(measured));
             }
         }
@@ -126,6 +147,7 @@ impl MeasuredBlocks {
             blocks,
             words,
             metrics,
+            header: None,
             charge,
         }
     }
@@ -194,11 +216,17 @@ impl MeasuredBlocks {
     }
 }
 
-/// Reduce the affected destinations once at the snapshot lock.
+/// Reduce the affected destinations once at the snapshot lock, with the
+/// sessions whose composition earlier transactions left pending.
 pub(super) fn compose(
     context: &Context<'_>,
     touched: ChangedNames,
 ) -> Result<super::record::MessageWork> {
+    pending::compose_reached_marks(context, &touched)?;
+    compose_now(context, touched)
+}
+
+fn compose_now(context: &Context<'_>, touched: ChangedNames) -> Result<super::record::MessageWork> {
     let mut work = CompositionWork::new(context, Identities::new(context.tx));
     work.counts.sessions_composed_whole = touched.whole.len() as u64;
     let result = work.run(touched);
@@ -226,7 +254,7 @@ fn insert_session(tx: &Connection, session: &str, counter: i64) -> Result<i64> {
 }
 
 /// A parse's content group and its start within the decoded group.
-type ContentPlace = (i64, i64);
+pub(crate) type ContentPlace = (i64, i64);
 
 /// Visit nearby pieces together for any reads still needed. Rows without
 /// a location (such as retractions) follow in ID order.
@@ -337,6 +365,12 @@ struct CompositionWork<'a, 'c> {
     calls: BTreeSet<(i64, String)>,
     /// Displayed IDs of events to recompose when the message they follow moves.
     events: BTreeSet<String>,
+    /// Event IDs that only gained statements from new inputs, with the
+    /// statement shown and the newcomers: their selection is decided among
+    /// these alone ([`Self::screen_event_additions`]).
+    event_additions: BTreeMap<String, (i64, Vec<events::Candidate>)>,
+    /// The chains of each input, for [`Self::screen_event_additions`].
+    input_chains: HashMap<i64, Vec<i64>>,
     /// Texts a cleared block named; those nothing names any more leave.
     released_texts: BTreeSet<i64>,
     /// Shown IDs whose statement membership moved during composition.
@@ -451,6 +485,8 @@ impl<'a, 'c> CompositionWork<'a, 'c> {
             sessions: BTreeMap::new(),
             calls: BTreeSet::new(),
             events: BTreeSet::new(),
+            event_additions: BTreeMap::new(),
+            input_chains: HashMap::new(),
             released_texts: BTreeSet::new(),
             displaced: Vec::new(),
             stated_parents: HashMap::new(),
@@ -468,6 +504,19 @@ impl<'c> CompositionWork<'_, 'c> {
     }
 
     fn run(&mut self, mut touched: ChangedNames) -> Result<()> {
+        // A reference names a content or scoped message by the kind its
+        // statement declares, so a statement arriving or leaving can rename
+        // references other statements make in the session the name is
+        // shown in. Only a claimed session's names are ever renamed.
+        for session in std::mem::take(&mut touched.named_sessions) {
+            if self.ids.claimed(&session)? {
+                let shown = self.ids.session(&session)?;
+                touched.whole.insert(session);
+                touched.whole.insert(shown);
+            }
+        }
+        self.screen_message_additions(&mut touched)?;
+        self.screen_event_additions(&mut touched)?;
         self.affected_event_sessions(&mut touched)?;
         let ChangedNames {
             sessions,
@@ -477,13 +526,19 @@ impl<'c> CompositionWork<'_, 'c> {
             message_facts,
             events,
             event_rows: _,
+            named_sessions: _,
             newly_stated,
             links,
+            origin_links,
             documents,
+            event_additions: _,
+            message_additions: _,
             calls,
             order: _,
             released_texts,
             released_groups,
+            withdrawn_members: _,
+            withdrawn_events: _,
             replaced: _,
             counter: _,
         } = touched;
@@ -510,6 +565,47 @@ impl<'c> CompositionWork<'_, 'c> {
             }
         }
         let tx = self.tx();
+        // A link names which of two conversations is the origin of a message
+        // both state with different content: compose those messages again
+        // when such a link appears or leaves. A message stated while the
+        // link stands is composed through its own change.
+        for statement in &origin_links {
+            let (parent, child, ..): (
+                String,
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            ) = serde_json::from_slice(statement)?;
+            let shared: Vec<String> = tx
+                .prepare_cached(
+                    "SELECT DISTINCT a.message_id FROM message_parse a
+                     JOIN message_parse b ON pl_id_key(b.message_id)=pl_id_key(a.message_id)
+                       AND b.message_id=a.message_id AND b.session_id=?2
+                     WHERE a.session_id=?1 AND a.blocks_hash IS NOT b.blocks_hash",
+                )?
+                .query_map([&child, &parent], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for stated in shared {
+                message_ids.entry(self.ids.message(&stated)?).or_default();
+            }
+            for session in [parent, child] {
+                let shown = self.ids.session(&session)?;
+                let Some(pk) = self.session_pk(&shown)? else {
+                    continue;
+                };
+                for origin in tx
+                    .prepare_cached(
+                        "SELECT DISTINCT copy_of FROM message INDEXED BY message_copy
+                         WHERE copy_of IS NOT NULL AND session_pk=?1",
+                    )?
+                    .query_map([pk], |row| row.get::<_, String>(0))?
+                {
+                    message_ids.entry(origin?).or_default();
+                }
+            }
+        }
         // Resolve old and new source names together at the commit position.
         // Whole composition also visits every row previously shown there.
         let mut scopes = BTreeMap::new();
@@ -599,7 +695,7 @@ impl<'c> CompositionWork<'_, 'c> {
         let stated = self.ids.stated(session)?;
         let renamed = stated.iter().any(|name| name != session);
         for name in stated {
-            messages::visit_stated_keys(self.context.tx, &name, session, scope, |id, place| {
+            messages::visit_stated_keys(self.context.tx, &name, scope, |id, place| {
                 let change = ChangedMessage { place: Some(place) };
                 if renamed {
                     let shown = self.ids.named_in(session, id)?;
@@ -650,16 +746,21 @@ impl<'c> CompositionWork<'_, 'c> {
     /// are computed from its parses' facts by its session summary
     /// (`summary/session.rs`).
     fn settle_session(&mut self, session: &str) -> Result<()> {
-        let stated = self.ids.stated(session)?;
-        // A session is a stub while only events name it: no parse states
-        // its facts or a message of it.
-        let mut own = false;
-        let mut stated_at_all = false;
-        for id in &stated {
-            own |= self.tx().exists(SESSION_STATED_WITH_A_TRANSCRIPT, [id])?;
-            stated_at_all |= own || self.tx().exists(SESSION_STATED_BY_AN_EVENT, [id])?;
-        }
+        let (mut own, mut stated_at_all) = self.session_statements(session)?;
         let held = self.session_pk(session)?;
+        // A copy run in another session's file states this conversation's
+        // own message for an ID its origin shows otherwise.
+        if !own
+            && let Some(pk) = held
+            && self.tx().exists(
+                "SELECT EXISTS(SELECT 1 FROM message INDEXED BY message_copy
+                               WHERE copy_of IS NOT NULL AND session_pk=?1)",
+                [pk],
+            )?
+        {
+            own = true;
+            stated_at_all = true;
+        }
         match (held, stated_at_all) {
             (None, false) => Ok(()),
             (Some(pk), false) => {
@@ -690,6 +791,19 @@ impl<'c> CompositionWork<'_, 'c> {
                 self.set_has_transcript(pk, session, own)
             }
         }
+    }
+
+    /// Whether a parse states session `session`'s facts or a message of it
+    /// (it has a transcript), and whether any parse names it at all: a
+    /// session is a stub while only events name it.
+    fn session_statements(&mut self, session: &str) -> Result<(bool, bool)> {
+        let mut own = false;
+        let mut stated_at_all = false;
+        for id in &self.ids.stated(session)? {
+            own |= self.tx().exists(SESSION_STATED_WITH_A_TRANSCRIPT, [id])?;
+            stated_at_all |= own || self.tx().exists(SESSION_STATED_BY_AN_EVENT, [id])?;
+        }
+        Ok((own, stated_at_all))
     }
 
     /// Records whether session `pk` has a transcript (it is a stub while only
@@ -826,6 +940,34 @@ impl<'c> CompositionWork<'_, 'c> {
                 calls.insert((pk, call));
             }
         }
+        // A conversation's own message for an ID its origin shows otherwise
+        // can make a call whose result the copied prefix holds in the
+        // origin's session: pair it there too.
+        // The sessions copying a session's messages are read once per
+        // session, not once per call: the read visits every message of it.
+        let mut copies = BTreeMap::<i64, Vec<i64>>::new();
+        for (session_pk, call_id) in calls.clone() {
+            if let std::collections::btree_map::Entry::Vacant(entry) = copies.entry(session_pk) {
+                let found = self
+                    .tx()
+                    .prepare_cached(
+                        "SELECT DISTINCT c.session_pk FROM message c INDEXED BY message_copy
+                         JOIN message o ON o.id=c.copy_of
+                         WHERE c.copy_of IS NOT NULL AND o.session_pk=?1 AND c.session_pk<>?1",
+                    )?
+                    .query_map([session_pk], |row| row.get::<_, i64>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                entry.insert(found);
+            }
+            for &copy in &copies[&session_pk] {
+                if self.tx().exists(
+                    "SELECT EXISTS(SELECT 1 FROM tool_call WHERE session_pk=?1 AND call_id=?2)",
+                    params![copy, call_id],
+                )? {
+                    calls.insert((copy, call_id.clone()));
+                }
+            }
+        }
         for (session_pk, call_id) in calls {
             let session: Option<String> = self
                 .tx()
@@ -840,10 +982,23 @@ impl<'c> CompositionWork<'_, 'c> {
             let result: Option<(String, i64, crate::content::ContentPiece, Option<i64>)> = self
                 .tx()
                 .prepare_cached(
-                    "SELECT m.id,b.position,b.content_group,b.content_start,b.content_length,b.data_length,m.at
-                     FROM block b JOIN message m ON m.pk=b.message_pk
-                     WHERE b.session_pk=?1 AND b.call_id=?2 AND b.kind='tool_result'
-                     ORDER BY m.session_order,m.id,b.position LIMIT 1",
+                    // The call's own session first, then the sessions of
+                    // the origins its copied messages name. Each candidate
+                    // session is one seek of its call's blocks.
+                    "WITH candidate(session_pk) AS (
+                        SELECT ?1
+                        UNION
+                        SELECT o.session_pk FROM tool_call t
+                        JOIN block cb ON cb.pk=t.call_block_pk
+                        JOIN message c ON c.pk=cb.message_pk
+                        JOIN message o ON o.id=c.copy_of
+                        WHERE t.session_pk=?1 AND t.call_id=?2)
+                     SELECT m.id,b.position,b.content_group,b.content_start,b.content_length,b.data_length,m.at
+                     FROM candidate s
+                     CROSS JOIN block b INDEXED BY block_call ON b.session_pk=s.session_pk AND b.call_id=?2
+                     JOIN message m ON m.pk=b.message_pk
+                     WHERE b.kind='tool_result'
+                     ORDER BY b.session_pk<>?1,m.session_order,m.id,b.position LIMIT 1",
                 )?
                 .query_row(params![session_pk, call_id], |r| {
                     Ok((r.get(0)?, r.get(1)?, crate::content::ContentPiece::of(r, 2)?, r.get(6)?))
@@ -909,8 +1064,9 @@ impl<'c> CompositionWork<'_, 'c> {
         for stated in self.ids.stated(session)? {
             // The call as a copy names it, where the session's name for it
             // comes from the copy's.
-            let as_stated = super::identity::renamed(&format!("{origin}:{call}"), session, &stated)
-                .and_then(|id| id.split_once(':').map(|(_, call)| call.to_owned()))
+            let as_stated = self
+                .ids
+                .call_as_stated(session, &stated, origin, call)?
                 .unwrap_or_else(|| call.to_owned());
             let rows = self
                     .tx()
@@ -1205,12 +1361,11 @@ pub(super) const VALUE_COLUMNS: &[&str] = &[
     "cache_read_tokens",
     "cache_write_tokens",
     "cache_write_5m_tokens",
-    "cache_write_1h_tokens",
+    "cache_write_long_tokens",
     "reasoning_tokens",
     "speed",
     "service_tier",
     "provider_cost_nusd",
-    "cost_nusd",
     "stop_reason",
     "duration_ms",
     "words",
@@ -1236,23 +1391,10 @@ static UPDATE_MESSAGE: std::sync::LazyLock<String> = std::sync::LazyLock::new(||
     format!("UPDATE message SET {assignments} WHERE pk=?")
 });
 
-fn message_cost(catalog: &polylogue_model::Catalog, m: &Message) -> Option<i64> {
-    catalog.cost_nusd(
-        m.model.as_deref(),
-        m.at.map(polylogue_model::Timestamp::unix_ms),
-        &m.usage,
-    )
-}
-
 /// The columns of a message row its value decides ([`VALUE_COLUMNS`]).
 /// `time` is its time with its accuracy and `words` the words of its text
 /// blocks.
-pub(super) fn value_columns(
-    m: &Message,
-    time: Vec<u8>,
-    words: i64,
-    catalog: &polylogue_model::Catalog,
-) -> Vec<Value> {
+pub(super) fn value_columns(m: &Message, time: Vec<u8>, words: i64) -> Vec<Value> {
     let author = polylogue_model::WrittenBy::of(m);
     let attrs = {
         let mut a = serde_json::Map::new();
@@ -1292,17 +1434,14 @@ pub(super) fn value_columns(
         int(n(u.cache_write)),
         // The five-minute part is known only when the one-hour part is.
         int(u
-            .cache_write_1h
+            .cache_write_long
             .and(u.cache_write)
-            .and_then(|w| i64::try_from(w.saturating_sub(u.cache_write_1h.unwrap_or(0))).ok())),
-        int(n(u.cache_write_1h)),
+            .and_then(|w| i64::try_from(w.saturating_sub(u.cache_write_long.unwrap_or(0))).ok())),
+        int(n(u.cache_write_long)),
         int(n(u.reasoning)),
         text(u.speed.clone()),
         text(u.service_tier.clone()),
         int(reported_nusd(m.reported_cost_usd.as_ref())),
-        // The cost derivation's value, written with the row so a first
-        // build's derive does not rewrite every priced message.
-        int(message_cost(catalog, m)),
         text(m.stop_reason.clone()),
         int(n(m.duration_ms)),
         Value::Integer(words),

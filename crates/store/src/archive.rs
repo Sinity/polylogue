@@ -92,11 +92,19 @@ impl MemoryBudget {
     pub fn total(self) -> u64 {
         self.total
     }
-    /// The index writer's page cache: a quarter, so the pages of the indexes
+    /// The index writer's page cache: half, so the pages of the indexes
     /// keyed at random (message and text IDs) stay resident while the index
-    /// grows.
+    /// grows. Past the cache, every random insert and lookup reads a page
+    /// back, and a full reindex slows as the index grows.
     pub fn writer_cache_mib(self) -> i64 {
-        ((self.total / 4) >> 20).max(1) as i64
+        ((self.total / 2) >> 20).max(1) as i64
+    }
+    /// The composed message values a writer batch keeps from its parses,
+    /// so composition need not read them back: a sixty-fourth.
+    pub fn prepared_bytes(self) -> usize {
+        usize::try_from(self.total / 64)
+            .unwrap_or(usize::MAX)
+            .max(32 << 20)
     }
     /// The page cache of each archive file's writer.
     pub fn archive_cache_mib(self) -> i64 {
@@ -169,12 +177,12 @@ impl OpenState {
     }
 }
 
-/// The catalog and summary versions fixed when this archive is opened.
+/// The price catalog fixed when this archive is opened, which every reading
+/// prices responses under ([`crate::cost`]).
 #[derive(Debug)]
 pub(crate) struct Prices {
     pub(crate) catalog: std::sync::Arc<polylogue_model::Catalog>,
     pub(crate) hash: std::sync::Arc<str>,
-    pub(crate) versions: crate::summary::Versions,
 }
 
 impl Prices {
@@ -184,12 +192,7 @@ impl Prices {
 
     pub(crate) fn new(catalog: std::sync::Arc<polylogue_model::Catalog>) -> Self {
         let hash: std::sync::Arc<str> = catalog.hash().into();
-        let versions = crate::summary::versions(&catalog, &hash);
-        Self {
-            catalog,
-            hash,
-            versions,
-        }
+        Self { catalog, hash }
     }
 }
 

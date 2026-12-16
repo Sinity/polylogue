@@ -1,13 +1,16 @@
 //! Helpers shared by the parsers of whole documents (exports, captures):
-//! a running position for the rows they emit, and small JSON readers.
+//! the sink that gives the rows they emit their evidence range, and small
+//! JSON readers.
 //!
 //! Its output is versioned by [`crate::parse::PART`].
 
 use crate::Records;
-use crate::parse::Output;
+use crate::parse::{MessageRow, Output};
+use polylogue_model::batch::{Alias, DocumentRow, EventRow, FragmentRow};
 use polylogue_model::{Json, JsonExt, MessageId, NativeId, Origin, SessionId};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Seek};
+use std::ops::Range;
 
 /// The UTF-8 byte order mark some tools write at the start of a text file.
 /// It is part of the stored input and of every recorded byte offset, and is
@@ -58,49 +61,120 @@ pub fn rewind_past_byte_order_mark(file: &mut (impl Read + Seek)) -> io::Result<
     Ok(())
 }
 
-/// What a document or conversation parser writes into. `next` supplies
-/// placeholder message positions; the code that splits an input into records
-/// replaces each message's offset and end with the record's byte range. The
-/// reading order of messages is their order in the step, not these positions.
+/// What a document or conversation parser writes into. A sink is bound to
+/// the evidence range of the record its rows come from: each message,
+/// document, alias and fragment gets that range as it is added, and so does
+/// an event that states no range of its own. The reading order of messages
+/// is their order in the step, not their ranges.
 pub struct Sink<'a> {
     pub out: &'a mut Output,
     pub records: &'a mut Records,
-    next: u64,
+    source: Range<u64>,
+    /// A browser capture cites its body for every row, events included.
+    capture: bool,
 }
 
 impl<'a> Sink<'a> {
-    pub fn new(out: &'a mut Output, records: &'a mut Records) -> Self {
+    /// A sink whose rows cite `source`, the record's bytes in its input.
+    pub fn new(out: &'a mut Output, records: &'a mut Records, source: Range<u64>) -> Self {
         Self {
             out,
             records,
-            next: 0,
+            source,
+            capture: false,
         }
     }
 
-    /// The next position in the document.
-    pub fn position(&mut self) -> u64 {
-        let at = self.next;
-        self.next += 1;
-        at
+    /// A sink for one capture's body: every row cites the body, and an
+    /// event's own stated range gives way to it.
+    pub(crate) fn capture(out: &'a mut Output, records: &'a mut Records, body: Range<u64>) -> Self {
+        Self {
+            capture: true,
+            ..Self::new(out, records, body)
+        }
     }
 
-    /// Adds a message at the next position. The provider's own text, never
-    /// the browser extension's page text.
-    pub(crate) fn push_message(
+    /// The bytes this sink's rows cite.
+    pub fn source(&self) -> Range<u64> {
+        self.source.clone()
+    }
+
+    /// Adds a message citing the record. The provider's own text, never
+    /// the browser extension's page text, unless the caller says so on the
+    /// returned row.
+    pub fn push_message(
         &mut self,
         id_kind: polylogue_model::IdKind,
         message: polylogue_model::Message,
-    ) {
-        let offset = self.position();
-        self.out.messages.push(crate::parse::MessageRow {
+    ) -> &mut MessageRow {
+        self.push_message_at(self.source(), id_kind, message)
+    }
+
+    /// Adds a message whose evidence is `range` rather than the record, such
+    /// as a document's header outside the record that states it.
+    pub fn push_message_at(
+        &mut self,
+        range: Range<u64>,
+        id_kind: polylogue_model::IdKind,
+        message: polylogue_model::Message,
+    ) -> &mut MessageRow {
+        self.out.messages.push(MessageRow {
             response: None,
             page_text: false,
             id_kind,
-            offset,
-            end: offset + 1,
+            offset: range.start,
+            end: range.end,
             message,
             attributes: Default::default(),
         });
+        self.out.messages.last_mut().expect("message just added")
+    }
+
+    pub fn push_document(&mut self, document: polylogue_model::Document) {
+        self.out.documents.push(DocumentRow {
+            offset: self.source.start,
+            end: self.source.end,
+            document,
+        });
+    }
+
+    /// Adds a record that stands for `target` in a chain of parents.
+    pub fn push_alias(
+        &mut self,
+        name: polylogue_model::MessageId,
+        target: Option<polylogue_model::MessageId>,
+    ) {
+        self.out.aliases.push(Alias {
+            offset: self.source.start,
+            end: self.source.end,
+            name,
+            target,
+        });
+    }
+
+    pub fn push_fragment(
+        &mut self,
+        record: polylogue_model::bundle::fragments::TextFragmentRecord,
+    ) {
+        self.out.fragments.push(FragmentRow {
+            offset: self.source.start,
+            end: self.source.end,
+            record,
+        });
+    }
+
+    /// Adds an event with nothing else said about it.
+    pub fn push_event(&mut self, event: polylogue_model::Event) {
+        self.push_event_row(event.into());
+    }
+
+    /// Adds an event row. An event that states its own range keeps it,
+    /// except in a capture, whose body is the evidence of all it holds.
+    pub fn push_event_row(&mut self, mut row: EventRow) {
+        if self.capture || row.event.range.is_none() {
+            row.event.range = Some((self.source.start, self.source.end));
+        }
+        self.out.events.push(row);
     }
 }
 

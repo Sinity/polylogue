@@ -1,8 +1,11 @@
 -- index/index.db, group `summary`: session summaries, computed per session
 -- from its session rows by the summary worker, off the index writer, for the
--- sessions marked pending. Each declared session summary keeps its own rule
--- version (meta `summary_versions`, summary.rs); the group identity covers
--- the SQL below.
+-- sessions marked pending. Each independently invalidated session summary
+-- keeps its own rule version; the ordered summaries, which resume, run and
+-- publish together, share one stamp `ordered`, a digest of their declared
+-- rules and checkpoint codec (summary/ordered.rs). Meta `summary_versions`
+-- records every stamp and the rules the ordered one covers; the group
+-- identity covers the SQL below.
 
 -- The rule version used for each session summary.
 CREATE TABLE summary_state (
@@ -41,6 +44,15 @@ CREATE TABLE summary_pending (
 ) STRICT;
 CREATE INDEX summary_pending_by_activity ON summary_pending(observed_at DESC, session_pk);
 
+-- Each mark of a pending session, by its count: a summary write the rows
+-- outran keeps its states before the marks made after it was taken.
+CREATE TABLE summary_mark (
+  session_pk        INTEGER NOT NULL REFERENCES summary_pending(session_pk) ON DELETE CASCADE,
+  marked            INTEGER NOT NULL,
+  from_order        BLOB NOT NULL,
+  PRIMARY KEY (session_pk, marked)
+) STRICT, WITHOUT ROWID;
+
 -- How many of one session's rows have one value of one field (`model` of its
 -- messages, `tool` of its calls).
 CREATE TABLE session_field_count (
@@ -76,6 +88,15 @@ CREATE TABLE session_timing (
   ends_with_message TEXT,
   last_stop_reason  TEXT
 ) STRICT;
+
+-- The moments one session was active: its clustered intervals, sorted and
+-- disjoint, so a selection's time unions them across sessions.
+CREATE TABLE session_active (
+  session_pk        INTEGER NOT NULL REFERENCES session(pk) ON DELETE CASCADE,
+  start_at          INTEGER NOT NULL,
+  end_at            INTEGER NOT NULL CHECK (end_at > start_at),
+  PRIMARY KEY (session_pk, start_at)
+) STRICT, WITHOUT ROWID;
 
 -- One time figure of one session for one party (human, model, tool).
 CREATE TABLE session_party_time (

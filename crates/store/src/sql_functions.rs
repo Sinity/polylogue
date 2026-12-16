@@ -24,6 +24,8 @@
 //! - `pl_day(ms)`, `pl_week(ms)`, `pl_month(ms)`, `pl_weekday(ms)`,
 //!   `pl_month_day(ms)`, `pl_hour(ms)`, `pl_year(ms)`: calendar labels and
 //!   numbers of an instant on the logical day ([`register_calendar`]);
+//! - `pl_directories_above(path)`: a JSON array of the directory and each
+//!   one above it, in the stored `repository.path` form;
 //! - `pl_summary_current(name, version)`, `pl_is_prompt(role, kind)`,
 //!   `pl_source_alias(values, fallback)`: model rules over stored names;
 //! - `pl_reference(…)`, `pl_reference_message(reference)`,
@@ -58,10 +60,19 @@ const FLAGS: FunctionFlags = FunctionFlags::SQLITE_UTF8.union(FunctionFlags::SQL
 /// Functions that index tables, triggers and views need on every connection.
 pub(crate) fn register_index(conn: &Connection) -> rusqlite::Result<()> {
     crate::content::register_group_body(conn)?;
+    conn.create_scalar_function("pl_id_key", 1, FLAGS, |ctx| {
+        Ok(ctx.get::<Option<String>>(0)?.map(|id| id_key(&id)))
+    })?;
     conn.create_scalar_function("pl_lower", 1, FLAGS, |ctx| {
         Ok(ctx
             .get::<Option<String>>(0)?
             .map(|text| text.to_lowercase()))
+    })?;
+    conn.create_scalar_function("pl_directories_above", 1, FLAGS, |ctx| {
+        Ok(ctx.get::<Option<String>>(0)?.map(|path| {
+            serde_json::to_string(&crate::session_sql::directories_above(&path))
+                .expect("strings serialize")
+        }))
     })?;
     conn.create_scalar_function("pl_source_alias", 2, FLAGS, |ctx| {
         let values: String = ctx.get(0)?;
@@ -79,6 +90,15 @@ pub(crate) fn register_index(conn: &Connection) -> rusqlite::Result<()> {
         }
         Ok(targets.into_iter().next().unwrap_or(fallback))
     })
+}
+
+/// The compact key the statement tables index a stated ID by: its first
+/// eight hash bytes. Hash order spreads the IDs evenly, and an index of
+/// eight-byte keys stays a fraction of one keyed by the IDs themselves.
+/// Keys can collide, so every lookup also compares the ID.
+pub(crate) fn id_key(id: &str) -> i64 {
+    let hash = blake3::hash(id.as_bytes());
+    i64::from_le_bytes(hash.as_bytes()[..8].try_into().expect("eight bytes"))
 }
 
 #[allow(unsafe_code)]
@@ -108,6 +128,7 @@ pub(crate) fn register_with_prices(
 ) -> rusqlite::Result<()> {
     temporal::register(conn)?;
     register_index(conn)?;
+    crate::cost::register(conn, std::sync::Arc::clone(&prices.catalog))?;
     crate::row_keys::register_rows_found(conn)?;
     conn.create_scalar_function(
         "pl_composed_keys",
@@ -158,8 +179,7 @@ pub(crate) fn register_with_prices(
     conn.create_scalar_function("pl_summary_current", 2, FLAGS, move |ctx| {
         let name: String = ctx.get(0)?;
         let version: String = ctx.get(1)?;
-        Ok(prices
-            .versions
+        Ok(crate::summary::VERSIONS
             .get(name.as_str())
             .is_some_and(|wanted| *wanted == version))
     })?;

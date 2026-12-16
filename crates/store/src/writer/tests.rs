@@ -30,6 +30,7 @@ mod arrival_orders;
 mod batches;
 mod build_upkeep;
 mod capture_commits;
+mod composition_pending;
 mod empty_source;
 mod event_statements;
 mod extent_checkpoint;
@@ -38,6 +39,7 @@ mod index_writer;
 mod input_events;
 mod items;
 mod message_statements;
+mod one_fact_cuts;
 mod parallel_summaries;
 mod parent_order;
 mod recompute;
@@ -984,9 +986,13 @@ fn waiting_at_eof_does_not_hide_a_stored_append_without_parse_progress() {
 }
 
 #[test]
-fn a_copy_in_a_spawned_session_never_takes_the_message_from_its_origin() {
-    // A compaction call repeats its parent's message; whichever file is read
-    // first, the message stays in the parent with the parent's record.
+fn a_compaction_restating_its_main_session_never_takes_the_message_from_it() {
+    // A compaction file restates its main session rather than recording a
+    // conversation of its own, so a restatement that differs is not shown as
+    // the compaction's own message: whichever file is read first, the message
+    // stays in the main session with the main session's record. A spawned
+    // conversation's own differing copy is the other case
+    // (`arrival_orders::a_message_two_conversations_state_differently_shows_each_its_own_source`).
     for main_first in [true, false] {
         let w = test_archive();
         let original = text_message("h1", "s", Role::User, "original", None);
@@ -1545,6 +1551,8 @@ fn source_arrival_order_does_not_change_message_order_or_derived_title() {
 mod restating;
 
 mod content_ids;
+
+mod name_binding;
 
 mod array_order;
 

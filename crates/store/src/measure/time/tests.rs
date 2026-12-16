@@ -108,8 +108,9 @@ fn span_and_parties_match_a_hand_computed_session() {
         (
             // A change to the stored span moves the fold's version with it
             // (versions restarted at 1 with the stored layout; 2 counts code
-            // cells by the commands each ran).
-            2,
+            // cells by the commands each ran, 3 keeps a background call's
+            // end unsettled, 4 both).
+            4,
             serde_json::json!({
                 "first_at":0,"last_at":4500000,"time_source":"messages","wall_ms":4500000,"clustered_ms":3720000,"tool_sum_ms":3434000,"tool_union_ms":1704000,"tool_overlap_ms":1730000,
                 "tool_untimed":0,"tool_no_result":0,"tool_same_timestamp":0,"tool_reversed":0,"timed_messages":18,"untimed_messages":0,"unordered_gaps":0,"first_failure_at":2262000,"prompts_to_failure":1,"prompted":true,"ends_with":"model_text","ends_with_message":"m17","last_stop_reason":"end_turn"
@@ -721,6 +722,7 @@ fn a_stored_prefix_changes_shape_only_with_a_new_rule_version() {
             key: "bash".into(),
             ms: 22,
         }],
+        active: vec![(23, 24)],
     };
     assert_eq!(
         (
@@ -728,14 +730,14 @@ fn a_stored_prefix_changes_shape_only_with_a_new_rule_version() {
             serde_json::to_value(&prefix).unwrap()
         ),
         (
-            2,
+            4,
             json!({
                 "end":[[[49,111,114,100,101,114],"m"],3],"first":4,"last":5,"timed":6,"untimed":7,
                 "unordered_gaps":8,"previous":[9,"model"],"tools":10,"intervals":11,"tool_untimed":12,
                 "tool_no_result":13,"tool_same_timestamp":14,"tool_reversed":15,"tool_sum_ms":16,
                 "tool_union_ms":17,"clustered_ms":18,"prompts":19,"failure":[20,21],"stop_reported":true,
                 "last_model_stop":"end_turn","ends":["model_text","m"],
-                "parties":[{"party":"tool","key":"bash","ms":22}]
+                "parties":[{"party":"tool","key":"bash","ms":22}],"active":[[23,24]]
             })
         )
     );
@@ -776,4 +778,95 @@ fn compound_shell_calls_are_keyed_by_their_stages_command_names() {
             "cd && git add && git commit && rg",
         ]
     );
+}
+
+#[test]
+fn command_times_keep_a_compound_call_whole_and_an_unfinished_call_apart() {
+    let mut archive = WriterArchive::new();
+    // The build fails before the test stage: one interval, never split.
+    let mut compound = bash("s", 1, 1_000, "cargo build && cargo test", false, "failed");
+    compound[1].at = Timestamp::from_unix_ms(5_000);
+    archive.write("s", compound);
+    for (n, at, end) in [(2, 6_000, 8_000), (3, 9_000, 15_000)] {
+        let mut run = bash("s", n, at, "cargo test --lib", true, "ok");
+        run[1].at = Timestamp::from_unix_ms(end);
+        archive.write("s", run);
+    }
+    // Started, never answered: unfinished, not a duration.
+    let mut open = bash("s", 4, 16_000, "cargo test -p store", true, "ok");
+    open.truncate(1);
+    archive.write("s", open);
+
+    let pool = crate::ReadPool::open(&archive.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let ids: Vec<String> = times(&reader, &Selection::default())
+        .unwrap()
+        .into_iter()
+        .map(|t| t.session)
+        .collect();
+    let commands = command_times(&reader, &ids).unwrap();
+    assert_eq!(
+        serde_json::to_value(&commands).unwrap(),
+        json!([
+            {"key": "cargo test", "timed": 2, "total_ms": 8_000, "longest_ms": 6_000,
+             "no_result": 1, "untimed": 0},
+            {"key": "cargo build && cargo test", "timed": 1, "total_ms": 4_000,
+             "longest_ms": 4_000, "no_result": 0, "untimed": 0},
+        ])
+    );
+    // The same calls are what the session's tool time attributes.
+    let span = times(&reader, &Selection::default())
+        .unwrap()
+        .remove(0)
+        .span
+        .unwrap();
+    assert_eq!(span.tool_sum_ms, Some(12_000));
+    assert_eq!(span.tool_no_result, 1);
+}
+
+#[test]
+fn a_background_call_ends_at_its_recorded_outcome() {
+    use crate::fixture::writer::sid;
+    use polylogue_model::{BackgroundUpdate, Output, Session, SessionKind, ToolOutcome};
+    let mut w = WriterArchive::new();
+    // The launch reply comes at once; the work finishes later.
+    let mut launch = bash("s", 1, 1_000, "cargo test", true, "started in background");
+    launch[1].at = Timestamp::from_unix_ms(1_500);
+    w.write("s", launch);
+    for (n, at) in [(1, 2_000), (2, 3_000), (3, 4_000)] {
+        w.write("s", vec![answer(n, at)]);
+    }
+    let (stored, computed) = stored_and_computed(&index(&w), "s");
+    assert_eq!(stored, computed);
+    assert_eq!(stored[0]["tool_sum_ms"], 500);
+    w.write_output(
+        "input-s",
+        "claude-code",
+        "/p/s",
+        Output {
+            sessions: vec![Session::new(sid("s"), SessionKind::Main)],
+            background: vec![BackgroundUpdate {
+                result_at: Timestamp::from_unix_ms(3_500),
+                result_at_evidence: Default::default(),
+                reported_duration_ms: None,
+                session: sid("s"),
+                task_id: "task".into(),
+                call_id: Some("t1".into()),
+                outcome: ToolOutcome::Ok,
+                output_file: None,
+            }],
+            ..Output::default()
+        },
+        1,
+    );
+    w.writer.summarize().unwrap();
+    // The stored fold equals a whole recomputation: no message the call's
+    // interval crosses was kept settled at the launch reply's end.
+    let (stored, computed) = stored_and_computed(&index(&w), "s");
+    assert_eq!(stored, computed);
+    assert_eq!(stored[0]["tool_sum_ms"], 2_500);
+    w.write("s", vec![answer(4, 5_000)]);
+    let (stored, computed) = stored_and_computed(&index(&w), "s");
+    assert_eq!(stored, computed);
+    assert_eq!(stored[0]["tool_sum_ms"], 2_500);
 }

@@ -880,7 +880,12 @@ impl Reader<'_> {
         if files.from_previous_run {
             missing.push(Missing::new(MissingKind::CountFromPreviousRun));
         }
-        // Bounded counts: this runs for every reply. A pending summary
+        // Bounded counts: this runs for every reply.
+        let (composing, more) = bounded(conn, "SELECT 1 FROM main.compose_pending")?;
+        if composing > 0 {
+            missing.push(Missing::counted(MissingKind::Composition, composing, more));
+        }
+        // A pending summary
         // counts once its session has had no new activity for the quiet
         // interval: an agent writing continuously keeps re-marking its
         // session, and that session is current as far as it is written.

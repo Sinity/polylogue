@@ -3491,6 +3491,7 @@ pub(crate) fn briefing(
             context: &operation,
             ranking_identity: None,
             near: None,
+            checks: None,
         },
         &[],
         &crate::brief::BriefRequest::Sessions {

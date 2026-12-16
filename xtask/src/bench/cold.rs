@@ -48,9 +48,16 @@ use std::{
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct ColdArgs {
-    /// A sample directory from `bench sample`.
+    /// A sample directory from `bench sample`, or with `--population` a
+    /// `bench inventory` directory.
     #[arg(long)]
     pub sample: PathBuf,
+    /// Read the whole inventoried population where it lies instead of a
+    /// sample copy: no draw, caps or copies. Its home, which must be
+    /// read-only (a read-only bind mount), is read in place; the daemon's
+    /// own state and data stay in the run.
+    #[arg(long)]
+    pub population: bool,
     /// The `polylogue` executable to measure.
     #[arg(long)]
     pub binary: Option<PathBuf>,
@@ -103,6 +110,11 @@ pub struct ReindexArgs {
     /// or a prefix ending in `*`. Repeat to replace the defaults.
     #[arg(long = "index", default_values = ["index", "index.db*", "search-*"])]
     pub index: Vec<String>,
+    /// Run on `--archive` itself instead of a copy: a disposable writable
+    /// home the caller made for this run (a filesystem snapshot), holding
+    /// no index. It is never removed.
+    #[arg(long)]
+    pub in_place: bool,
     /// Kill and reopen this replay at a condition accepted by bench restart.
     #[arg(long = "at")]
     pub at: Vec<StopAt>,
@@ -126,6 +138,11 @@ pub struct ReparseArgs {
     /// versions and schema. The binary alone determines what needs work.
     #[arg(long, conflicts_with = "origins")]
     pub upgrade: bool,
+    /// Run on `--archive` itself instead of a copy: a disposable writable
+    /// home the caller made for this run (a filesystem snapshot). It is
+    /// never removed.
+    #[arg(long)]
+    pub in_place: bool,
     #[command(flatten)]
     pub cold: ColdArgs,
 }
@@ -358,14 +375,19 @@ impl Judged<'_> {
             && !missing_any(self.status, self.unread())
     }
 
+    /// Every parsed session's rows composed: search and summaries follow.
+    pub fn composed(&self) -> bool {
+        self.parsed() && self.status["store"]["composition_pending"] == 0
+    }
+
     pub fn searched(&self) -> bool {
-        self.parsed()
+        self.composed()
             && !missing_any(self.status, &["search_text"])
             && self.status["store"]["search_pending"] == 0
     }
 
     pub fn summarized(&self) -> bool {
-        self.parsed() && !missing_any(self.status, &["session_details"]) && !self.summaries_left()
+        self.composed() && !missing_any(self.status, &["session_details"]) && !self.summaries_left()
     }
 }
 
@@ -407,6 +429,7 @@ impl Observation {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Milestones {
     pub parsed: Option<f64>,
+    pub composition_complete: Option<f64>,
     pub search_complete: Option<f64>,
     pub summaries_complete: Option<f64>,
     /// The first poll that showed the daemon caught up.
@@ -466,6 +489,7 @@ pub fn milestones(observations: &[Observation], imports_done: Option<f64>) -> Mi
         );
         let judged = Judged { status, walked };
         first(&mut found.parsed, judged.parsed());
+        first(&mut found.composition_complete, judged.composed());
         first(&mut found.search_complete, judged.searched());
         first(&mut found.summaries_complete, judged.summarized());
         first(&mut found.converged, caught_up(status));
@@ -547,6 +571,10 @@ pub struct Run {
     pub dir: PathBuf,
     pub out: PathBuf,
     pub home: PathBuf,
+    /// The daemon's state home (`--state-home`, `XDG_STATE_HOME`).
+    pub state: PathBuf,
+    /// Where offered exports are read from: the run, or an in-place population.
+    pub exports_root: PathBuf,
     pub archive: PathBuf,
     pub log: PathBuf,
     pub client: Client,
@@ -666,6 +694,7 @@ impl Run {
     pub fn prepare(
         workload: &str,
         sample: Option<&Sample>,
+        in_place: bool,
         out: &Path,
         binary: &Path,
         limits: Limits,
@@ -686,14 +715,38 @@ impl Run {
             fs::set_permissions(private, std::os::unix::fs::PermissionsExt::from_mode(0o700))
                 .map_err(|e| format!("{}: {e}", private.display()))?;
         }
-        let home = dir.join("home");
         let source_home = sample.map(|sample| sample.dir.join("home"));
-        if let Some(source_home) = source_home.filter(|path| path.is_dir()) {
-            reflink(&source_home, &home)?;
-        } else {
-            fs::create_dir_all(&home).map_err(|e| e.to_string())?;
-        }
-        if let Some(sample) = sample {
+        let (home, state) = match (in_place, source_home) {
+            (true, Some(source_home)) => {
+                // The population's own home: read where it lies, never
+                // written. A user unit cannot make it read-only for the
+                // daemon (its mount namespace hides callers' processes,
+                // which the daemon inspects), so it must already be.
+                let home = source_home
+                    .canonicalize()
+                    .map_err(|e| format!("{}: {e}", source_home.display()))?;
+                let probe = home.join(".polylogue-bench-write-probe");
+                if fs::File::create_new(&probe).is_ok() {
+                    let _ = fs::remove_file(&probe);
+                    return Err(format!(
+                        "{} is writable; a population run reads a read-only home (a read-only bind mount)",
+                        home.display()
+                    ));
+                }
+                (home, dir.join("state"))
+            }
+            (_, source_home) => {
+                let home = dir.join("home");
+                if let Some(source_home) = source_home.filter(|path| path.is_dir()) {
+                    reflink(&source_home, &home)?;
+                } else {
+                    fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+                }
+                let state = home.join(".local/state");
+                (home, state)
+            }
+        };
+        if let Some(sample) = sample.filter(|_| !in_place) {
             for rel in &sample.exports {
                 let destination = dir.join(rel);
                 fs::create_dir_all(destination.parent().expect("an export has a directory"))
@@ -701,8 +754,12 @@ impl Run {
                 reflink(&sample.dir.join(rel), &destination)?;
             }
         }
+        let exports_root = match sample {
+            Some(sample) if in_place => sample.dir.clone(),
+            _ => dir.clone(),
+        };
         let archive = dir.join("archive");
-        let mut environment = daemon::environment(&dir, &home)?;
+        let mut environment = daemon::environment(&dir, &home, &state)?;
         let runtime = daemon::short_runtime(&mut environment)?;
         Ok(Run {
             log: dir.join("daemon.log"),
@@ -716,6 +773,8 @@ impl Run {
             dir,
             out,
             home,
+            state,
+            exports_root,
             archive,
             limits,
             wrapper,
@@ -733,7 +792,7 @@ impl Run {
         // An explicit archive otherwise gets its own empty state directory,
         // separate from the hook and browser spools in the copied home.
         program.push("--state-home".into());
-        program.push(self.home.join(".local/state").into_os_string());
+        program.push(self.state.clone().into_os_string());
         program.push("daemon".into());
         program.extend(extra.iter().map(OsString::from));
         let name = format!("polylogue-bench-{}-{}.service", self.id, self.segments);
@@ -757,10 +816,21 @@ impl Run {
         limit: Duration,
     ) -> Result<(Value, f64), String> {
         let began = Instant::now();
+        let mut last = None;
         while began.elapsed() < limit {
-            if let Some(status) = self.client.status().filter(|s| s["pid"].is_u64()) {
-                return Ok((status, started.elapsed().as_secs_f64()));
+            let reply = self
+                .client
+                .request(&["status", "--details", "--deadline", "2000"]);
+            if matches!(reply.code, Some(0 | 5))
+                && let Some(status) = reply
+                    .value
+                    .as_ref()
+                    .and_then(|v| v.get("value"))
+                    .filter(|s| s["pid"].is_u64())
+            {
+                return Ok((status.clone(), started.elapsed().as_secs_f64()));
             }
+            last = Some(reply);
             if !unit.running() {
                 return Err(format!(
                     "the daemon exited at startup; see {}",
@@ -769,7 +839,19 @@ impl Run {
             }
             thread::sleep(Duration::from_millis(100));
         }
-        Err(format!("the daemon did not answer status within {limit:?}"))
+        let last = last.map_or_else(String::new, |reply| {
+            let value = reply.value.map(|v| v.to_string()).unwrap_or_default();
+            format!(
+                "; the last reply exited {:?} after {:.1} s: {} {}",
+                reply.code,
+                reply.seconds,
+                value.chars().take(600).collect::<String>(),
+                reply.error
+            )
+        });
+        Err(format!(
+            "the daemon did not answer status within {limit:?}{last}"
+        ))
     }
 
     /// Keeps the archive for another benchmark after this run reports.
@@ -1193,7 +1275,11 @@ pub fn run(
     wrapper: Wrapper,
     out: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    let sample = Sample::load(&args.sample)?;
+    let sample = if args.population {
+        Sample::population(&args.sample)?
+    } else {
+        Sample::load(&args.sample)?
+    };
     let out = out
         .map(Path::to_owned)
         .or_else(|| args.out.clone())
@@ -1211,7 +1297,15 @@ pub fn run(
     };
     let from_sample = matches!(start, Start::Sample);
     let capture_sample = from_sample.then_some(&sample);
-    let mut run = Run::prepare(workload, capture_sample, &out, binary, limits, wrapper)?;
+    let mut run = Run::prepare(
+        workload,
+        capture_sample,
+        args.population,
+        &out,
+        binary,
+        limits,
+        wrapper,
+    )?;
     // A reindex and a reparse start from stored originals alone, including
     // stored exports. A reparse keeps the index they were parsed into.
     let reparse = match start {
@@ -1223,10 +1317,55 @@ pub fn run(
     };
     let mut removed_index = Vec::new();
     let mut reparsed_chains = None;
+    let in_place = match start {
+        Start::Sample => None,
+        Start::StoredRecord(from) => from.in_place.then_some(&from.archive),
+        Start::ParsedAgain(from) => from.in_place.then_some(&from.archive),
+    };
+    if let Some(home) = in_place {
+        if args.index_root.is_some() {
+            return Err("--in-place runs on the home's own index; drop --index-root".into());
+        }
+        run.archive = home
+            .canonicalize()
+            .map_err(|e| format!("{}: {e}", home.display()))?;
+        // The client names the daemon's socket by its archive.
+        run.client.archive = run.archive.clone();
+    }
     let external_index = match start {
         Start::Sample => None,
+        Start::StoredRecord(from) if from.in_place => {
+            let index: Vec<_> = fs::read_dir(&run.archive)
+                .map_err(|e| format!("{}: {e}", run.archive.display()))?
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| from.index.iter().any(|p| index_entry(name, p)))
+                .collect();
+            if !index.is_empty() {
+                return Err(format!(
+                    "{} already holds index entries {index:?}; a reindex in place starts without one",
+                    run.archive.display()
+                ));
+            }
+            None
+        }
         Start::StoredRecord(from) => {
             removed_index = copy_without_index(&from.archive, &run.archive, &from.index)?;
+            None
+        }
+        Start::ParsedAgain(from) if from.in_place => {
+            if !run.archive.join("index").exists() {
+                return Err(format!(
+                    "{} holds no index to parse again",
+                    run.archive.display()
+                ));
+            }
+            if !from.upgrade {
+                reparsed_chains = Some(mark_parsed_by_another_parser(
+                    &run.archive.join("index/index.db"),
+                    &from.origins,
+                )?);
+            }
             None
         }
         Start::ParsedAgain(from) => {
@@ -1290,7 +1429,7 @@ pub fn run(
             .map(|rel| {
                 (
                     rel.clone(),
-                    run.dir.join(rel),
+                    run.exports_root.join(rel),
                     sample.export_origins.get(rel).cloned(),
                 )
             })
@@ -1541,6 +1680,10 @@ pub fn run(
     figures.time("first_status_seconds", Some(first_status_seconds));
     figures.time("parsed_seconds", found.parsed.filter(|_| covered));
     figures.time(
+        "composition_complete_seconds",
+        found.composition_complete.filter(|_| covered),
+    );
+    figures.time(
         "search_complete_seconds",
         found.search_complete.filter(|_| covered),
     );
@@ -1592,6 +1735,7 @@ pub fn run(
     let mut conditions = run.conditions(json!({
         "poll_seconds": args.poll_seconds, "reads_per_minute": args.reads_per_minute,
         "index_root": args.index_root,
+        "in_place": in_place,
         "stops": stops.iter().map(ToString::to_string).collect::<Vec<_>>(),
     }));
     if let Some(reparse) = reparse {

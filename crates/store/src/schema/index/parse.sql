@@ -265,13 +265,13 @@ CREATE TABLE row_key_state (
   entries           INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;
 
--- One distinct text: its hashes, search membership and place in a content group.
+-- One distinct text: its hash and place in a content group.
 -- A text stays while a block row names it or a statement lists it.
--- parse_holds counts statements, once per text per statement.
+-- parse_holds counts statements, once per text per statement. Which search
+-- indexes hold it follows from the blocks naming it (search.sql).
 CREATE TABLE text (
   id                INTEGER PRIMARY KEY AUTOINCREMENT, -- the rowid of its full-text entries; never reused
   hash              BLOB NOT NULL,           -- BLAKE3 of the UTF-8 text; vectors are keyed by it; one row per hash (row_keys.rs)
-  indexed           INTEGER NOT NULL DEFAULT 0, -- bit 1: in text_fts; bit 2: in output_fts
   group_id          INTEGER NOT NULL REFERENCES content_group(id),
   start             INTEGER NOT NULL,
   length            INTEGER NOT NULL,
@@ -292,20 +292,9 @@ CREATE TABLE repository (
   root_commits      TEXT NOT NULL,           -- JSON array, sorted
   PRIMARY KEY (input_pk, chain, path)
 ) STRICT, WITHOUT ROWID;
-
--- The statement of each directory that stands: an input's is the one its
--- most recent chain that states the directory makes, and between inputs
--- the one whose ID sorts first stands.
-CREATE VIEW repository_shown AS
-SELECT path, remote, root_commits FROM (
-  SELECT r.path, r.remote, r.root_commits,
-         row_number() OVER (
-           PARTITION BY r.path ORDER BY k.id,
-             coalesce((SELECT p.latest_revision FROM parse_state p
-                       WHERE p.input_pk = r.input_pk AND p.chain = r.chain), r.chain) DESC
-         ) AS place
-  FROM repository r JOIN input_key k ON k.pk = r.input_pk)
-WHERE place = 1;
+-- A session's repository is the nearest stored directory above its cwd:
+-- paths are stored without a trailing '/', so lookups seek them exactly.
+CREATE INDEX repository_path ON repository(path);
 
 -- One import's latest change: an index commit number that moves whenever its
 -- members, asset metadata or sidecars change.

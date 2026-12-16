@@ -593,9 +593,10 @@ fn slot_witnesses_distinguish_equal_sources_and_ignore_inserted_text_blocks() {
     let header = polylogue_model::capture_log::Header::of(&bytes).encode();
     let magic = polylogue_model::capture_log::MAGIC;
     let framed = [magic, &header, &bytes].concat();
-    let (mut step, _) = open(Path::new("chatgpt/c1.json"))
+    let ([mut step], _) = open(Path::new("chatgpt/c1.json"))
         .unwrap()
-        .step(None, &framed, 0)
+        .steps(None, &framed, 0, false)
+        .map(|(steps, state)| (<[_; 1]>::try_from(steps).expect("one capture"), state))
         .unwrap();
     let event = &step
         .output

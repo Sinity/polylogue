@@ -74,8 +74,13 @@ fn model_message(session: &str, id: &str, model: &str, at: i64, u: &Usage) -> Me
     message
 }
 
+/// Costs are priced when read: two owners of one written archive under
+/// different catalogs report different costs, a reopen under another
+/// catalog changes the reported cost without writing the index, and a
+/// response of a model the catalog does not know has an unknown cost, not
+/// zero. The provider's reported charge is a recorded fact either way.
 #[test]
-fn simultaneous_archive_owners_apply_distinct_prices_and_reopen_recomputes_only_estimates() {
+fn catalog_changes_reported_cost_without_an_index_write_and_unpriced_stays_unknown() {
     use polylogue_model::Catalog;
     use std::sync::Arc;
 
@@ -101,60 +106,63 @@ fn simultaneous_archive_owners_apply_distinct_prices_and_reopen_recomputes_only_
         &tokens(10, 0, None, 2),
     );
     response.reported_cost_usd = serde_json::Number::from_f64(0.01);
-
-    left.write("a", vec![response.clone()]);
-    right.write("a", vec![response]);
+    let unpriced = model_message(
+        "claude-code:a",
+        "claude-code:unpriced",
+        "synthetic-unlisted",
+        T0 + 1,
+        &tokens(10, 0, None, 2),
+    );
+    left.write("a", vec![response.clone(), unpriced.clone()]);
+    right.write("a", vec![response, unpriced]);
+    left.writer.summarize().unwrap();
     let costs = |archive: &WriterArchive| {
-        archive.rows("SELECT cost_nusd, provider_cost_nusd AS reported_cost_nusd FROM message")
+        archive.rows(&format!(
+            "SELECT m.id, {} AS cost_nusd, m.provider_cost_nusd AS reported_cost_nusd
+             FROM message m ORDER BY m.id",
+            crate::cost::COST
+        ))
     };
     let assert_usage = |archive: &WriterArchive, expected| {
         let readers = archive.reads().unwrap();
         let reader = readers.reader().unwrap();
         let measured = usage(&reader, &Selection::default()).unwrap();
         assert_eq!(measured.api_cost.known.unwrap().nusd(), expected);
+        assert_eq!(measured.api_cost.priced_messages, 1);
+        assert_eq!(measured.api_cost.unpriced_messages, 1);
+        assert_eq!(measured.reported_cost.known.unwrap().nusd(), 10_000_000);
+    };
+    let expected = |cost: i64| {
+        [
+            json!({"id":"claude-code:answer","cost_nusd":cost,"reported_cost_nusd":10_000_000}),
+            json!({"id":"claude-code:unpriced","cost_nusd":null,"reported_cost_nusd":null}),
+        ]
     };
     assert_eq!(left.archive.price_hash(), first.hash());
-    assert_eq!(right.archive.price_hash(), second.hash());
-    assert_eq!(
-        costs(&left),
-        [json!({"cost_nusd":14_000,"reported_cost_nusd":10_000_000})]
-    );
-    assert_eq!(
-        costs(&right),
-        [json!({"cost_nusd":42_000,"reported_cost_nusd":10_000_000})]
-    );
+    assert_eq!(costs(&left), expected(14_000));
+    assert_eq!(costs(&right), expected(42_000));
     assert_usage(&left, 14_000);
     assert_usage(&right, 42_000);
 
     drop(left);
+    let index_file = || {
+        let path = crate::paths::HomePaths::of(&left_root).index_db();
+        let wal = path.with_extension("db-wal");
+        (std::fs::read(&path).unwrap(), std::fs::read(&wal).ok())
+    };
+    let before = index_file();
     {
         let (reopened, _lock, _) =
             crate::Archive::open_with_prepared_index(&left_root, None, Arc::clone(&second), |_| {})
                 .unwrap();
+        assert_eq!(reopened.price_hash(), second.hash());
         let readers = crate::ReadPool::open(&reopened).unwrap();
         let reader = readers.reader().unwrap();
-        assert_eq!(
-            reader.query("SELECT pl_summary_current(name,version) AS current FROM summary_state WHERE name='cost'", &[]).unwrap(),
-            [json!({"current":0})]
-        );
+        let measured = usage(&reader, &Selection::default()).unwrap();
+        assert_eq!(measured.api_cost.known.unwrap().nusd(), 42_000);
+        assert_eq!(measured.api_cost.unpriced_messages, 1);
     }
-    let left = WriterArchive::priced_at(&left_root, Arc::clone(&second));
-    assert_eq!(left.archive.price_hash(), second.hash());
-    left.writer.summarize().unwrap();
-    assert_eq!(costs(&left), costs(&right));
-    assert_usage(&left, 42_000);
-    assert_usage(&right, 42_000);
-    let settled = "SELECT version, pl_summary_current(name,version) AS current FROM summary_state WHERE name='cost'";
-    let left_version = left.rows(settled);
-    assert_eq!(left_version, right.rows(settled));
-    assert_eq!(left_version.len(), 1);
-    assert_eq!(left_version[0]["current"], 1);
-    assert!(
-        left_version[0]["version"]
-            .as_str()
-            .unwrap()
-            .contains(&second.hash())
-    );
+    assert!(before == index_file(), "repricing wrote the index");
 }
 
 /// As [`model_message`], with the quota state the tool reported with it.

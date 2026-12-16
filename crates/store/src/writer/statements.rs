@@ -379,8 +379,7 @@ impl ReplacedChain {
         }
         for (recording, alias) in before.aliases.symmetric_difference(&after.aliases) {
             // A withdrawn recording is no longer among the alias's current owners.
-            touched.compose_whole(tx, recording)?;
-            touch_copy(tx, alias, touched)?;
+            touch_copy(tx, recording, alias, touched)?;
         }
         for (id, _, _) in before.copies.symmetric_difference(&after.copies) {
             touched.messages.entry(id.clone()).or_default();
@@ -429,7 +428,9 @@ impl Owners {
              JOIN shared_prefix_message m ON m.prefix_pk=r.pk
              WHERE r.input_pk=?1 AND r.chain=?2 AND r.mode='listed'
                AND m.message_id >= 'chatgpt:' AND m.message_id < 'chatgpt;'
-               AND EXISTS (SELECT 1 FROM message_parse p WHERE p.message_id=m.message_id LIMIT 1 OFFSET 1)",
+               AND EXISTS (SELECT 1 FROM message_parse p
+                           WHERE pl_id_key(p.message_id)=pl_id_key(m.message_id)
+                             AND p.message_id=m.message_id LIMIT 1 OFFSET 1)",
         )?;
         for member in members.query_map(params![input, chain], |row| <(_, _, _)>::try_from(row))? {
             owners.copies.insert(member?);
@@ -523,9 +524,9 @@ impl Scope {
                 StatementKind::SessionFacts | StatementKind::Message => {}
                 StatementKind::SessionAlias => {
                     if matches!(self, Scope::Input(_)) {
-                        for (alias, _) in items()? {
-                            if let Some(alias) = text(alias) {
-                                touch_copy(tx, &alias, touched)?;
+                        for (alias, recording) in items()? {
+                            if let (Some(alias), Some(recording)) = (text(alias), text(recording)) {
+                                touch_copy(tx, &recording, &alias, touched)?;
                             }
                         }
                     }
@@ -543,6 +544,7 @@ impl Scope {
                 StatementKind::Link => {
                     for (statement, _) in items()? {
                         if let Value::Blob(statement) = statement {
+                            touched.origin_links.insert(statement.clone());
                             touched.links.insert(statement);
                         }
                     }

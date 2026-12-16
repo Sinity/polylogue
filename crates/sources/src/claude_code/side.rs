@@ -12,6 +12,7 @@ pub const PART: crate::origin::ParserPart =
     crate::origin::ParserPart::new("claude-code-side-files", 3);
 
 use super::session_id;
+use crate::document::Sink;
 use crate::lines::Record;
 use crate::parse::{DocumentParser, Output, Parse, Parser};
 use crate::time;
@@ -190,7 +191,7 @@ impl DocumentParser for SideFile {
         false
     }
 
-    fn document(&self, bytes: &[u8], out: &mut Output, records: &mut Records) {
+    fn document(&self, bytes: &[u8], sink: &mut Sink<'_>) {
         let len = bytes.len();
         let (kind, outcome) = match &self.side {
             SideFileKind::Todos { session, agent } => (
@@ -203,7 +204,7 @@ impl DocumentParser for SideFile {
                             .as_deref()
                             .map(|a| format!("agent-{a}"))
                             .unwrap_or_else(|| session.clone());
-                        file_event(&todo_session, "todo_list", v, len, out)
+                        file_event(&todo_session, "todo_list", v, len, sink.out)
                     }
                     Err(d) => d,
                 },
@@ -211,7 +212,7 @@ impl DocumentParser for SideFile {
             SideFileKind::Task { session } => (
                 "task",
                 match json(bytes) {
-                    Ok(v) => file_event(session, "task", v, len, out),
+                    Ok(v) => file_event(session, "task", v, len, sink.out),
                     Err(d) => d,
                 },
             ),
@@ -222,13 +223,13 @@ impl DocumentParser for SideFile {
                 "subagent_meta",
                 match json(bytes) {
                     Ok(v) => {
-                        spawn_link(stem, session.as_deref(), &v, out);
-                        file_event(stem, "subagent_meta", v, len, out)
+                        spawn_link(stem, session.as_deref(), &v, sink.out);
+                        file_event(stem, "subagent_meta", v, len, sink.out)
                     }
                     Err(d) => d,
                 },
             ),
-            SideFileKind::JobState => ("job_state", job_state(bytes, len, out)),
+            SideFileKind::JobState => ("job_state", job_state(bytes, len, sink.out)),
             SideFileKind::JobTimeline => (
                 "job_timeline",
                 RecordOutcome::skipped(
@@ -242,7 +243,7 @@ impl DocumentParser for SideFile {
                 });
                 (
                     "file_snapshot",
-                    file_event(session, "file_snapshot", data, len, out),
+                    file_event(session, "file_snapshot", data, len, sink.out),
                 )
             }
             SideFileKind::ToolResult { session, name } => {
@@ -257,7 +258,7 @@ impl DocumentParser for SideFile {
                 });
                 (
                     "tool_output_file",
-                    file_event(session, "tool_output_file", data, len, out),
+                    file_event(session, "tool_output_file", data, len, sink.out),
                 )
             }
             SideFileKind::Plan => (
@@ -273,7 +274,7 @@ impl DocumentParser for SideFile {
                 ),
             ),
         };
-        records.record(kind, &outcome);
+        sink.records.record(kind, &outcome);
     }
 }
 

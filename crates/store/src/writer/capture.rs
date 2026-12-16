@@ -41,7 +41,10 @@ fn prepare_parts(
         .into_iter()
         .map(|part| {
             let part = crate::timing::time(crate::timing::TimedStage::Store, || {
-                part.prepare(|hash| snapshot.available(Some(writer), hash))
+                part.prepare_with_budget(
+                    |hash| snapshot.available(Some(writer), hash),
+                    writer.index.location.memory_budget().prepared_bytes(),
+                )
             })?;
             part.input_events().check(&batch.input.id)?;
             Ok(part)

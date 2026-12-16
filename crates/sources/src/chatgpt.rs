@@ -374,7 +374,7 @@ fn conversation_with_sessions(
         ("conversation_settings", Json::Object(settings)),
         ("conversation_facts", conversation_facts(conv, native)),
     ] {
-        sink.out.push_event(Event {
+        sink.push_event(Event {
             session: Some(sid.clone()),
             kind: kind.into(),
             at,
@@ -417,13 +417,7 @@ fn conversation_with_sessions(
             // The node stands for the answer whose end it repeats, for any
             // child or leaf that names it.
             if let Some(target) = message_id(ORIGIN, answer) {
-                let offset = sink.position();
-                sink.out.aliases.push(polylogue_model::Alias {
-                    offset,
-                    end: offset + 1,
-                    name: m.id,
-                    target: Some(target),
-                });
+                sink.push_alias(m.id, Some(target));
             }
             sink.records.record(
                 kind,
@@ -465,7 +459,7 @@ fn conversation_with_sessions(
                     source: None,
                 },
                 message: message.id.clone(),
-                position: [0, position as u64],
+                position: [sink.source().start, position as u64],
                 agreeing_blocks: None,
             });
             branch = Some((first_session, message.id.clone()));
@@ -491,7 +485,7 @@ fn conversation_with_sessions(
         .and_then(|n| tree.nearest_message(n))
         && let Some(id) = message_id(ORIGIN, leaf)
     {
-        sink.out.push_event(Event {
+        sink.push_event(Event {
             session: Some(sid),
             kind: "active_leaf".into(),
             at,

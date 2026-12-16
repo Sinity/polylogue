@@ -542,11 +542,7 @@ pub(crate) fn measure(
             read_bytes: 0,
         });
     }
-    let recompute = [
-        stages::SESSIONS_AGAIN,
-        stages::LIVE_STATES,
-        stages::CAPTURE_FACTS,
-    ];
+    let recompute = [stages::LIVE_STATES, stages::CAPTURE_FACTS];
     if let Some(stage) = work.iter().find(|stage| {
         stage.ended.is_none()
             && (recompute.contains(&stage.name.as_str())

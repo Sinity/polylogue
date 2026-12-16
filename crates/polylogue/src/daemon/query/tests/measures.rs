@@ -810,6 +810,82 @@ fn measured_windows_include_hidden_roots_and_expand_descendants_once() {
     assert!(run_q(&archive, ask("sessions | first 1 | measure quota")).is_err());
 }
 
+/// A root and its subagent are active over the same minutes: the logical
+/// session's time counts each moment once and names the overlap, and a
+/// session with one timed message is untimed, not zero.
+#[test]
+fn concurrent_members_count_their_shared_time_once() {
+    use polylogue_model::{LinkKind, Role, SessionKind};
+    use polylogue_store::fixture::query_archives::{at, msg, session_with};
+    let mut w = polylogue_store::fixture::writer::WriterArchive::new();
+    w.links.push(polylogue_store::fixture::writer::link(
+        LinkKind::Spawn,
+        "codex:busy-root",
+        "codex:busy-child",
+    ));
+    let minute = 60_000;
+    for (id, kind, offset) in [
+        ("codex:busy-root", SessionKind::Main, 0),
+        ("codex:busy-child", SessionKind::Subagent, minute),
+    ] {
+        let start = at(1, 10).unwrap() + offset;
+        w.write_session(
+            session_with(id, kind, Some("/w/busy"), None, Some(start)),
+            [0, 2, 4]
+                .into_iter()
+                .map(|m| {
+                    let role = if m == 2 { Role::Assistant } else { Role::User };
+                    msg(
+                        id,
+                        &format!("{id}:{m}"),
+                        role,
+                        "busy",
+                        Some(start + m * minute),
+                    )
+                })
+                .collect(),
+        );
+    }
+    w.write_session(
+        session_with(
+            "codex:once",
+            SessionKind::Main,
+            Some("/w/once"),
+            None,
+            at(1, 9),
+        ),
+        vec![msg(
+            "codex:once",
+            "codex:once:0",
+            Role::User,
+            "once",
+            at(1, 9),
+        )],
+    );
+    w.writer.summarize().unwrap();
+    let time = q(&w, "sessions | measure time");
+    let together = time["data"]["together"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["session"] == "codex:busy-root")
+        .unwrap();
+    // Root 10:00-10:04 and child 10:01-10:05: five minutes, not eight.
+    assert_eq!(together["active_ms"], 5 * minute, "{together}");
+    assert_eq!(together["summed_ms"], 8 * minute);
+    assert_eq!(together["overlap_ms"], 3 * minute);
+    assert_eq!(together["members_timed"], 2);
+    let once = &time["data"]["together"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["session"] == "codex:once")
+        .unwrap()
+        .clone();
+    assert_eq!(once["members_untimed"], 1);
+    assert_eq!(once["active_ms"], 0);
+}
+
 #[test]
 fn latest_keeps_the_measurement_window() {
     // The newest session has a response before the window and one inside.

@@ -43,6 +43,7 @@ fn resume_in_hands_off() {
             context: &context,
             ranking_identity: None,
             near: None,
+            checks: None,
         },
         &[],
         &crate::brief::BriefRequest::Sessions {

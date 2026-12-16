@@ -35,6 +35,10 @@ pub struct Span {
     pub ends_with: String,
     pub ends_with_message: Option<String>,
     pub last_stop_reason: Option<String>,
+    /// The clustered intervals as one sorted, disjoint list: the moments
+    /// the session was active, which selections union across sessions.
+    #[serde(skip)]
+    pub active: Vec<(i64, i64)>,
 }
 
 polylogue_model::stored_names! {
@@ -124,6 +128,33 @@ pub(crate) struct Tool {
     pub end: Option<i64>,
     pub paired: bool,
     pub failed: bool,
+}
+
+/// What a call's recorded clocks say about how long it ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallTime {
+    /// Its result is recorded strictly after its start.
+    Ran(i64, i64),
+    /// No result is recorded: unfinished as last observed, never ended.
+    NoResult,
+    SameTimestamp,
+    Reversed,
+    /// A clock is missing at either end.
+    Untimed,
+}
+
+impl Tool {
+    pub(crate) fn time(&self) -> CallTime {
+        if !self.paired {
+            return CallTime::NoResult;
+        }
+        match self.start.zip(self.end) {
+            Some((a, b)) if b > a => CallTime::Ran(a, b),
+            Some((a, b)) if a == b => CallTime::SameTimestamp,
+            Some(_) => CallTime::Reversed,
+            None => CallTime::Untimed,
+        }
+    }
 }
 
 /// Consecutive messages where neither a message nor any of its counted
@@ -224,7 +255,7 @@ fn read_rows(conn: &Connection, pk: i64) -> Result<(Vec<Message>, Vec<Tool>)> {
         .map(|(i, m)| (m.id.as_str(), i))
         .collect();
     let mut statement=conn.prepare_cached(&format!("SELECT t.tool,
-        coalesce(t.at,m.at),CASE WHEN {shown_result} THEN rm.at END,t.result_message_id IS NOT NULL,t.outcome='error',m.id,
+        coalesce(t.at,m.at),CASE WHEN {shown_result} THEN coalesce(t.result_at,rm.at) END,t.result_message_id IS NOT NULL,t.outcome='error',m.id,
         t.action,t.command,t.command_norm
         FROM message m CROSS JOIN block b ON b.message_pk=m.pk CROSS JOIN tool_call t ON t.call_block_pk=b.pk
         LEFT JOIN message rm ON rm.id=t.result_message_id LEFT JOIN block rb ON rb.message_pk=rm.pk AND rb.position=t.result_position
@@ -322,6 +353,8 @@ pub(crate) struct Prefix {
     /// What the last message ends with, and its ID, when it is timed.
     ends: Option<(String, String)>,
     parties: Vec<PartyTime>,
+    /// The clustered intervals so far, sorted and disjoint.
+    active: Vec<(i64, i64)>,
 }
 
 impl Prefix {
@@ -386,21 +419,16 @@ impl Prefix {
                 {
                     self.failure = Some((start, self.prompts));
                 }
-                if !tool.paired {
-                    self.tool_no_result += 1;
-                    self.tool_untimed += 1;
-                } else {
-                    match tool.start.zip(tool.end) {
-                        Some((a, b)) if b > a => intervals.push((a, b, tool.key.clone())),
-                        Some((a, b)) if a == b => {
-                            self.tool_same_timestamp += 1;
-                            self.tool_untimed += 1;
+                match tool.time() {
+                    CallTime::Ran(a, b) => intervals.push((a, b, tool.key.clone())),
+                    untimed => {
+                        self.tool_untimed += 1;
+                        match untimed {
+                            CallTime::NoResult => self.tool_no_result += 1,
+                            CallTime::SameTimestamp => self.tool_same_timestamp += 1,
+                            CallTime::Reversed => self.tool_reversed += 1,
+                            _ => {}
                         }
-                        Some(_) => {
-                            self.tool_reversed += 1;
-                            self.tool_untimed += 1;
-                        }
-                        None => self.tool_untimed += 1,
                     }
                 }
             }
@@ -413,6 +441,11 @@ impl Prefix {
         self.tool_sum_ms += spans.iter().map(|(a, b)| b - a).sum::<i64>();
         clustered.extend(spans.iter().copied());
         self.tool_union_ms += union_ms(spans);
+        self.active = merge(
+            std::mem::take(&mut self.active)
+                .into_iter()
+                .chain(clustered.iter().copied()),
+        );
         self.clustered_ms += union_ms(clustered);
         if let Some((a, b)) = last_before.or(self.first).zip(self.last) {
             self.add_parties(split(a, b, &intervals, &waiting));
@@ -489,6 +522,11 @@ impl Prefix {
                 .into(),
             ends_with_message: self.ends.as_ref().map(|(_, id)| id.clone()),
             last_stop_reason: self.last_model_stop.clone().flatten(),
+            active: if self.timed >= 2 {
+                self.active.clone()
+            } else {
+                Vec::new()
+            },
         };
         let mut parties = if self.first.is_some() && self.last.is_some() {
             self.parties.clone()
@@ -504,6 +542,20 @@ impl Prefix {
         }
         (span, parties)
     }
+}
+
+/// Sorted, disjoint intervals covering the positive-length ones given.
+pub(crate) fn merge(intervals: impl IntoIterator<Item = (i64, i64)>) -> Vec<(i64, i64)> {
+    let mut intervals: Vec<_> = intervals.into_iter().filter(|(a, b)| b > a).collect();
+    intervals.sort_unstable();
+    let mut merged: Vec<(i64, i64)> = Vec::with_capacity(intervals.len());
+    for (a, b) in intervals {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    merged
 }
 
 fn union_ms(mut intervals: Vec<(i64, i64)>) -> i64 {
@@ -601,6 +653,14 @@ fn split(
 }
 
 pub(crate) fn write(conn: &Connection, pk: i64, span: &Span, parties: &[PartyTime]) -> Result<()> {
+    conn.prepare_cached("DELETE FROM session_active WHERE session_pk=?1")?
+        .execute([pk])?;
+    let mut active = conn.prepare_cached(
+        "INSERT INTO session_active(session_pk,start_at,end_at) VALUES(?1,?2,?3)",
+    )?;
+    for (a, b) in &span.active {
+        active.execute(params![pk, a, b])?;
+    }
     conn.prepare_cached("INSERT OR REPLACE INTO session_timing(session_pk,first_at,last_at,time_source,wall_ms,clustered_ms,tool_sum_ms,tool_union_ms,tool_overlap_ms,tool_untimed,tool_no_result,tool_same_timestamp,tool_reversed,timed_messages,untimed_messages,unordered_gaps,first_failure_at,prompts_to_failure,prompted,ends_with,ends_with_message,last_stop_reason) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)")?
         .execute(params![pk,span.first_at,span.last_at,span.time_source,span.wall_ms,span.clustered_ms,span.tool_sum_ms,span.tool_union_ms,span.tool_overlap_ms,span.tool_untimed,span.tool_no_result,span.tool_same_timestamp,span.tool_reversed,span.timed_messages,span.untimed_messages,span.unordered_gaps,span.first_failure_at,span.prompts_to_failure,span.prompted,span.ends_with,span.ends_with_message,span.last_stop_reason])?;
     conn.prepare_cached("DELETE FROM session_party_time WHERE session_pk=?1")?
@@ -639,15 +699,31 @@ fn span_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Span> {
         ends_with: r.get(18)?,
         ends_with_message: r.get(19)?,
         last_stop_reason: r.get(20)?,
+        // A single session's read adds its `session_active` rows.
+        active: Vec::new(),
     })
 }
 fn stored(conn: &Connection, pk: i64) -> Result<Option<Span>> {
+    conn.prepare_cached(&format!(
+        "SELECT {SPAN_COLUMNS} FROM session_timing WHERE session_pk=?1"
+    ))?
+    .query_row([pk], span_row)
+    .optional()?
+    .map(|mut span| -> Result<Span> {
+        span.active = active(conn, pk)?;
+        Ok(span)
+    })
+    .transpose()
+}
+
+/// One session's stored active intervals, in order.
+fn active(conn: &Connection, pk: i64) -> Result<Vec<(i64, i64)>> {
     Ok(conn
-        .prepare_cached(&format!(
-            "SELECT {SPAN_COLUMNS} FROM session_timing WHERE session_pk=?1"
-        ))?
-        .query_row([pk], span_row)
-        .optional()?)
+        .prepare_cached(
+            "SELECT start_at,end_at FROM session_active WHERE session_pk=?1 ORDER BY start_at",
+        )?
+        .query_map([pk], |r| <(i64, i64)>::try_from(r))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 /// Survival reads all current spans in one statement, without loading party rows.
@@ -735,6 +811,151 @@ pub fn times(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<SessionTi
         })
     })
     .collect()
+}
+
+/// One session's stored time as `| measure time` reports it, for a header
+/// that must cost the same at any session length: None when the session is
+/// unknown or its span is behind, never a figure computed for the occasion.
+pub fn stored_time(
+    reader: &Reader<'_>,
+    session: &polylogue_model::SessionId,
+) -> Result<Option<SessionTime>> {
+    let conn = reader.conn()?;
+    let Some(pk) = conn
+        .prepare_cached("SELECT pk FROM session WHERE id=?1")?
+        .query_row([session.to_string()], |r| r.get::<_, i64>(0))
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let (span, parties, _) = read(conn, pk, false)?;
+    Ok(span.map(|span| SessionTime {
+        session: session.to_string(),
+        span: Some(span),
+        parties,
+        computed_at_read: false,
+        parameters: polylogue_model::derived::TIME_PARAMETERS,
+    }))
+}
+
+/// The recorded run time of the calls under one time key across some
+/// sessions: what each call took from its start to its recorded result,
+/// the same interval a session's time attributes. A compound shell call is
+/// one interval under its stages' names, never split among them; a call
+/// with no result is unfinished, not a duration.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CommandTime {
+    pub key: String,
+    pub timed: u64,
+    pub total_ms: i64,
+    pub longest_ms: i64,
+    pub no_result: u64,
+    /// Ended, but with clocks that give no positive duration.
+    pub untimed: u64,
+}
+
+/// [`CommandTime`] per key over the given sessions' own calls, longest
+/// total first. Sessions not in the archive add nothing.
+pub fn command_times(reader: &Reader<'_>, sessions: &[String]) -> Result<Vec<CommandTime>> {
+    let conn = reader.conn()?;
+    let mut keys = BTreeMap::<String, CommandTime>::new();
+    for session in sessions {
+        let Some(pk) = conn
+            .prepare_cached("SELECT pk FROM session WHERE id=?1")?
+            .query_row([session], |r| r.get::<_, i64>(0))
+            .optional()?
+        else {
+            continue;
+        };
+        for tool in read_rows(conn, pk)?.1 {
+            let entry = keys.entry(tool.key.clone()).or_insert_with(|| CommandTime {
+                key: tool.key.clone(),
+                timed: 0,
+                total_ms: 0,
+                longest_ms: 0,
+                no_result: 0,
+                untimed: 0,
+            });
+            match tool.time() {
+                CallTime::Ran(a, b) => {
+                    entry.timed += 1;
+                    entry.total_ms += b - a;
+                    entry.longest_ms = entry.longest_ms.max(b - a);
+                }
+                CallTime::NoResult => entry.no_result += 1,
+                _ => entry.untimed += 1,
+            }
+        }
+    }
+    let mut keys: Vec<_> = keys.into_values().collect();
+    keys.sort_by(|a, b| b.total_ms.cmp(&a.total_ms).then_with(|| a.key.cmp(&b.key)));
+    Ok(keys)
+}
+
+/// One logical session's time taken together: each moment any of its
+/// sessions was active counted once, beside the per-session sum it differs
+/// from by their overlap. Members whose span is behind or has no clustered
+/// time are counted, never taken as zero.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Together {
+    pub session: String,
+    pub active_ms: i64,
+    pub summed_ms: i64,
+    pub overlap_ms: i64,
+    pub members_timed: u64,
+    pub members_untimed: u64,
+    pub members_pending: u64,
+}
+
+/// [`Together`] for each logical session of the page, over its members by
+/// stored root: the membership listings and `Reader::logical_sessions` use.
+pub fn together(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<Together>> {
+    let (page, params) = selection.session_page()?;
+    let conn = reader.conn()?;
+    let roots = conn
+        .prepare(&format!("SELECT s.pk,s.id {page}"))?
+        .query_map(rusqlite::params_from_iter(params), |r| {
+            <(i64, String)>::try_from(r)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let current = session_sql::current("s", "session_span");
+    let mut members = conn.prepare_cached(&format!(
+        "SELECT s.pk, {current}, f.clustered_ms IS NOT NULL FROM session s
+         LEFT JOIN session_timing f ON f.session_pk=s.pk
+         WHERE s.pk=?1 OR s.pk IN (SELECT session_pk FROM session_lineage WHERE root=?2)"
+    ))?;
+    roots
+        .into_iter()
+        .map(|(pk, session)| {
+            let mut together = Together {
+                session: session.clone(),
+                active_ms: 0,
+                summed_ms: 0,
+                overlap_ms: 0,
+                members_timed: 0,
+                members_untimed: 0,
+                members_pending: 0,
+            };
+            let mut intervals = Vec::new();
+            for member in
+                members.query_map(params![pk, session], |r| <(i64, bool, bool)>::try_from(r))?
+            {
+                let (member, current, timed) = member?;
+                match (current, timed) {
+                    (false, _) => together.members_pending += 1,
+                    (true, false) => together.members_untimed += 1,
+                    (true, true) => {
+                        together.members_timed += 1;
+                        intervals.extend(active(conn, member)?);
+                    }
+                }
+            }
+            together.summed_ms = intervals.iter().map(|(a, b)| b - a).sum();
+            together.active_ms = merge(intervals).iter().map(|(a, b)| b - a).sum();
+            together.overlap_ms = together.summed_ms - together.active_ms;
+            Ok(together)
+        })
+        .collect()
 }
 
 pub fn pending(reader: &Reader<'_>, selection: &Selection) -> Result<u64> {

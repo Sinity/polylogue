@@ -173,7 +173,7 @@ pub(super) fn run(
     super::cold::copy_archive(&archive, &copy, None)?;
     let home = scratch.path().join("home");
     fs::create_dir_all(&home).map_err(|e| e.to_string())?;
-    let mut environment = daemon::environment(scratch.path(), &home)?;
+    let mut environment = daemon::environment(scratch.path(), &home, &home.join(".local/state"))?;
     let _runtime = daemon::short_runtime(&mut environment)?;
     let reader = Reader {
         client: daemon::Client {

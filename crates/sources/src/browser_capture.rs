@@ -350,16 +350,6 @@ impl NativeShape {
             _ => None,
         }
     }
-
-    fn origin(self) -> &'static str {
-        match self {
-            Self::CodexCloud => crate::codex_cloud::ORIGIN,
-            Self::ChatGpt => crate::chatgpt::ORIGIN,
-            Self::ClaudeAi => crate::claude_ai::ORIGIN,
-            Self::Gemini => crate::gemini_app::ORIGIN,
-            Self::Grok => crate::grok::ORIGIN,
-        }
-    }
 }
 
 /// The session mode of a provider's temporary chat, which the provider does
@@ -367,242 +357,232 @@ impl NativeShape {
 pub(crate) const TEMPORARY_MODE: &str = "temporary";
 
 impl DocumentParser for Capture {
-    fn document(&self, bytes: &[u8], out: &mut Output, records: &mut Records) {
-        let mut sink = Sink::new(out, records);
-        let capture = match serde_json::from_slice::<Json>(bytes) {
-            Ok(v) if v.is_object() => v,
-            Ok(_) => {
-                return sink
-                    .records
-                    .record("capture", &RecordOutcome::unreadable("not an object"));
-            }
-            Err(e) => {
-                return sink.records.record(
-                    "capture",
-                    &RecordOutcome::unreadable(format!("malformed JSON: {e}")),
-                );
-            }
-        };
-        // `source` names the capturing program (`browser-extension`); the
-        // provider whose conversation it is sits in the session.
-        let Some(provider) = capture
-            .pointer("/session/provider")
-            .and_then(Json::as_str)
-            .filter(|p| !p.is_empty())
-        else {
+    fn document(&self, bytes: &[u8], sink: &mut Sink<'_>) {
+        match decode(bytes) {
+            Ok(capture) => project(&capture, bytes, sink),
+            Err(outcome) => sink.records.record("capture", &outcome),
+        }
+    }
+}
+
+/// A capture's JSON object, decoded once for each reading of it.
+fn decode(bytes: &[u8]) -> Result<Json, RecordOutcome> {
+    match serde_json::from_slice::<Json>(bytes) {
+        Ok(capture) if capture.is_object() => Ok(capture),
+        Ok(_) => Err(RecordOutcome::unreadable("not an object")),
+        Err(e) => Err(RecordOutcome::unreadable(format!("malformed JSON: {e}"))),
+    }
+}
+
+/// The rows of one decoded capture, whose bytes are `bytes`.
+fn project(capture: &Json, bytes: &[u8], sink: &mut Sink<'_>) {
+    // `source` names the capturing program (`browser-extension`); the
+    // provider whose conversation it is sits in the session.
+    let Some(provider) = capture
+        .pointer("/session/provider")
+        .and_then(Json::as_str)
+        .filter(|p| !p.is_empty())
+    else {
+        return sink
+            .records
+            .record("capture", &RecordOutcome::unreadable("no session.provider"));
+    };
+    let origin = origin_of(provider);
+    if polylogue_model::Origin::new(origin).is_err() {
+        return sink.records.record(
+            "capture",
+            &RecordOutcome::unreadable(format!("source {origin:?} is not an origin name")),
+        );
+    }
+    let observation = if capture["schema_version"] == 2 {
+        let Some(id) = capture.str("capture_id").filter(|id| !id.is_empty()) else {
             return sink
                 .records
-                .record("capture", &RecordOutcome::unreadable("no session.provider"));
+                .record("capture", &RecordOutcome::unreadable("no observation ID"));
         };
-        let origin = origin_of(provider);
-        if polylogue_model::Origin::new(origin).is_err() {
-            return sink.records.record(
-                "capture",
-                &RecordOutcome::unreadable(format!("source {origin:?} is not an origin name")),
-            );
-        }
-        let observation = if capture["schema_version"] == 2 {
-            let Some(id) = capture.str("capture_id").filter(|id| !id.is_empty()) else {
-                return sink
-                    .records
-                    .record("capture", &RecordOutcome::unreadable("no observation ID"));
-            };
-            Some(id)
-        } else {
-            None
-        };
-        sink.records.record("capture", &RecordOutcome::Used);
+        Some(id)
+    } else {
+        None
+    };
+    sink.records.record("capture", &RecordOutcome::Used);
 
-        let raw = capture
-            .get("raw_provider_payload")
-            .filter(|r| r.as_object().is_some_and(|o| !o.is_empty()));
-        let native = raw.and_then(|raw| NativeShape::of(origin, raw));
-        let provider_format = native.is_some();
+    let raw = capture
+        .get("raw_provider_payload")
+        .filter(|r| r.as_object().is_some_and(|o| !o.is_empty()));
+    // A provider's own JSON is read under that provider's origin; the
+    // shape decides whether the payload is its JSON at all.
+    let native = crate::origin::by_name(origin)
+        .zip(raw)
+        .and_then(|(spec, raw)| NativeShape::of(spec.name, raw).map(|shape| (shape, spec.name)));
+    let provider_format = native.is_some();
+    let header = crate::fields::header(
+        capture,
+        if provider_format {
+            &["session", "raw_provider_payload"]
+        } else {
+            &["session"]
+        },
+    );
+    sink.records.fields(
+        "capture",
+        &header,
+        if observation.is_some() {
+            &OBSERVATION_FIELDS
+        } else {
+            &CAPTURE_FIELDS
+        },
+    );
+    if let Some(session) = capture.get("session") {
         let header = crate::fields::header(
-            &capture,
+            session,
             if provider_format {
-                &["session", "raw_provider_payload"]
+                &["attachments"]
             } else {
-                &["session"]
+                &["turns", "attachments"]
             },
         );
         sink.records.fields(
-            "capture",
+            "session",
             &header,
-            if observation.is_some() {
-                &OBSERVATION_FIELDS
+            if provider_format {
+                &NATIVE_SESSION_FIELDS
             } else {
-                &CAPTURE_FIELDS
+                &TURN_SESSION_FIELDS
             },
         );
-        if let Some(session) = capture.get("session") {
-            let header = crate::fields::header(
-                session,
-                if provider_format {
-                    &["attachments"]
-                } else {
-                    &["turns", "attachments"]
-                },
-            );
-            sink.records.fields(
-                "session",
-                &header,
-                if provider_format {
-                    &NATIVE_SESSION_FIELDS
-                } else {
-                    &TURN_SESSION_FIELDS
-                },
+    }
+    let first_message = sink.out.messages.len();
+    let first_session = sink.out.sessions.len();
+    let mut elsewhere = false;
+    sink.records
+        .set_wire_origin(native.map(|(_, origin)| origin));
+    // An observation names the conversation its receipt acknowledges;
+    // provider JSON for another conversation publishes nothing. In a
+    // historical capture the collector's ID is only metadata, and the
+    // provider JSON names the conversation.
+    let declared = observation
+        .and(capture.pointer("/session/provider_session_id"))
+        .and_then(Json::as_str)
+        .and_then(|native| session_id(origin, native));
+    // Provider JSON is decoded apart from what this document already
+    // holds, so a payload for another conversation leaves no rows.
+    let held = native
+        .filter(|_| declared.is_some())
+        .map(|_| std::mem::take(&mut *sink.out));
+    match (native.map(|(shape, _)| shape), raw) {
+        (Some(NativeShape::CodexCloud), Some(raw)) => {
+            if let Err(error) = crate::codex_cloud::task(raw, sink) {
+                sink.records
+                    .record("task", &RecordOutcome::unreadable(error));
+            }
+        }
+        (Some(NativeShape::ChatGpt), Some(raw)) => {
+            crate::chatgpt::conversation(raw, sink);
+        }
+        (Some(NativeShape::ClaudeAi), Some(raw)) => {
+            crate::claude_ai::conversation(raw, sink);
+        }
+        (Some(NativeShape::Gemini), Some(raw)) => {
+            crate::gemini_app::capture::capture(
+                raw,
+                capture
+                    .pointer("/session/provider_session_id")
+                    .and_then(Json::as_str),
+                sink,
             );
         }
-        let first_message = sink.out.messages.len();
-        let first_session = sink.out.sessions.len();
-        let mut elsewhere = false;
-        sink.records
-            .set_wire_origin(native.map(NativeShape::origin));
-        // An observation names the conversation its receipt acknowledges;
-        // provider JSON for another conversation publishes nothing. In a
-        // historical capture the collector's ID is only metadata, and the
-        // provider JSON names the conversation.
-        let declared = observation
-            .and(capture.pointer("/session/provider_session_id"))
-            .and_then(Json::as_str)
-            .and_then(|native| session_id(origin, native));
-        // Provider JSON is decoded apart from what this document already
-        // holds, so a payload for another conversation leaves no rows.
-        let held = native
-            .filter(|_| declared.is_some())
-            .map(|_| std::mem::take(&mut *sink.out));
-        match (native, raw) {
-            (Some(NativeShape::CodexCloud), Some(raw)) => {
-                let result = serde_json::to_vec(raw)
-                    .map_err(|error| error.to_string())
-                    .and_then(|bytes| {
-                        crate::export::ExportParser::item(
-                            &mut crate::codex_cloud::Cloud,
-                            &bytes,
-                            &mut sink,
-                            &mut crate::export::MemoryState::default(),
-                        )
-                    });
-                if let Err(error) = result {
+        (Some(NativeShape::Grok), Some(raw)) => {
+            crate::grok::capture(raw, capture.get("session").unwrap_or(&Json::Null), sink);
+        }
+        _ => match capture.get("session").filter(|s| s.is_object()) {
+            Some(session) => match page_elsewhere(capture, origin, session) {
+                Some(reason) => {
+                    elsewhere = true;
                     sink.records
-                        .record("task", &RecordOutcome::unreadable(error));
+                        .record("session", &RecordOutcome::skipped(reason));
                 }
-            }
-            (Some(NativeShape::ChatGpt), Some(raw)) => {
-                crate::chatgpt::conversation(raw, &mut sink);
-            }
-            (Some(NativeShape::ClaudeAi), Some(raw)) => {
-                crate::claude_ai::conversation(raw, &mut sink);
-            }
-            (Some(NativeShape::Gemini), Some(raw)) => {
-                crate::gemini_app::capture::capture(
-                    raw,
-                    capture
-                        .pointer("/session/provider_session_id")
-                        .and_then(Json::as_str),
-                    &mut sink,
-                );
-            }
-            (Some(NativeShape::Grok), Some(raw)) => {
-                crate::grok::capture(
-                    raw,
-                    capture.get("session").unwrap_or(&Json::Null),
-                    &mut sink,
-                );
-            }
-            _ => match capture.get("session").filter(|s| s.is_object()) {
-                Some(session) => match page_elsewhere(&capture, origin, session) {
-                    Some(reason) => {
-                        elsewhere = true;
-                        sink.records
-                            .record("session", &RecordOutcome::skipped(reason));
-                    }
-                    None => turns(origin, session, &mut sink),
-                },
-                None => sink.records.record(
-                    "session",
-                    &RecordOutcome::unreadable("neither provider JSON nor turns"),
-                ),
+                None => turns(origin, session, sink),
             },
-        }
-        if let Some(held) = held {
-            let parsed = std::mem::replace(&mut *sink.out, held);
-            if declared
-                .as_ref()
-                .is_some_and(|declared| parsed.sessions.iter().any(|s| &s.id != declared))
-            {
-                elsewhere = true;
-                sink.records.record(
-                    "session",
-                    &RecordOutcome::skipped(
-                        "the provider payload is not the captured conversation",
-                    ),
-                );
-            } else {
-                append(sink.out, parsed);
-            }
-        }
-        sink.records.set_wire_origin(None);
-        let session = sink.out.sessions.last().map(|s| s.id.clone()).or_else(|| {
-            let native = capture.pointer("/session/provider_session_id")?.as_str()?;
-            session_id(origin, native)
-        });
-        // A temporary chat is one the provider does not keep.
-        if capture
-            .pointer("/session/session_kind")
-            .and_then(Json::as_str)
-            == Some(TEMPORARY_MODE)
+            None => sink.records.record(
+                "session",
+                &RecordOutcome::unreadable("neither provider JSON nor turns"),
+            ),
+        },
+    }
+    if let Some(held) = held {
+        let parsed = std::mem::replace(&mut *sink.out, held);
+        if declared
+            .as_ref()
+            .is_some_and(|declared| parsed.sessions.iter().any(|s| &s.id != declared))
         {
-            for row in &mut sink.out.sessions[first_session..] {
-                row.mode = Some(TEMPORARY_MODE.to_owned());
-            }
-        }
-        if let Some(session) = session.filter(|_| !elsewhere) {
-            let provenance = capture.get("provenance").cloned().unwrap_or(Json::Null);
-            let (at, time_accuracy) = crate::time::parts(
-                provenance
-                    .get("captured_at")
-                    .and_then(time_of)
-                    .map(crate::time::SourceTime::captured),
+            elsewhere = true;
+            sink.records.record(
+                "session",
+                &RecordOutcome::skipped("the provider payload is not the captured conversation"),
             );
-            let data = match observation {
-                Some(id) => serde_json::json!({
-                    "schema_version": 2,
-                    "observation_id": id,
-                    "provider": provider,
-                    "conversation": capture.pointer("/session/provider_session_id"),
-                    "digest": blake3::hash(bytes).to_hex().as_str(),
-                    "provenance": provenance,
-                    "provider_meta": capture.get("provider_meta"),
-                    "slots": files::manifest(&capture, &sink.out.messages[first_message..]),
-                }),
-                None => serde_json::json!({
-                    "schema_version": capture.get("schema_version"),
-                    "provenance": provenance,
-                    "provider_meta": capture.get("provider_meta"),
-                    "attachments": capture.pointer("/session/attachments").and_then(Json::as_array)
-                        .into_iter().flatten().map(|a| serde_json::json!({
-                            "id": a.get("provider_attachment_id"), "not_fetched": a.get("not_fetched")
-                        })).collect::<Vec<_>>(),
-                }),
-            };
-            sink.out.push_event(Event {
-                session: Some(session),
-                kind: "browser_capture".into(),
-                at,
-                at_quality: time_accuracy.quality,
-                at_precision: time_accuracy.precision,
-                at_until: time_accuracy.until,
-                after: None,
-                range: None,
-                data,
-            });
+        } else {
+            append(sink.out, parsed);
         }
-        // Only historical producers put attachment outcomes in the session.
-        if observation.is_none() {
-            attach_files(&capture, origin, first_message, &mut sink);
+    }
+    sink.records.set_wire_origin(None);
+    let session = sink.out.sessions.last().map(|s| s.id.clone()).or_else(|| {
+        let native = capture.pointer("/session/provider_session_id")?.as_str()?;
+        session_id(origin, native)
+    });
+    // A temporary chat is one the provider does not keep.
+    if capture
+        .pointer("/session/session_kind")
+        .and_then(Json::as_str)
+        == Some(TEMPORARY_MODE)
+    {
+        for row in &mut sink.out.sessions[first_session..] {
+            row.mode = Some(TEMPORARY_MODE.to_owned());
         }
+    }
+    if let Some(session) = session.filter(|_| !elsewhere) {
+        let provenance = capture.get("provenance").cloned().unwrap_or(Json::Null);
+        let (at, time_accuracy) = crate::time::parts(
+            provenance
+                .get("captured_at")
+                .and_then(time_of)
+                .map(crate::time::SourceTime::captured),
+        );
+        let data = match observation {
+            Some(id) => serde_json::json!({
+                "schema_version": 2,
+                "observation_id": id,
+                "provider": provider,
+                "conversation": capture.pointer("/session/provider_session_id"),
+                "digest": blake3::hash(bytes).to_hex().as_str(),
+                "provenance": provenance,
+                "provider_meta": capture.get("provider_meta"),
+                "slots": files::manifest(capture, &sink.out.messages[first_message..]),
+            }),
+            None => serde_json::json!({
+                "schema_version": capture.get("schema_version"),
+                "provenance": provenance,
+                "provider_meta": capture.get("provider_meta"),
+                "attachments": capture.pointer("/session/attachments").and_then(Json::as_array)
+                    .into_iter().flatten().map(|a| serde_json::json!({
+                        "id": a.get("provider_attachment_id"), "not_fetched": a.get("not_fetched")
+                    })).collect::<Vec<_>>(),
+            }),
+        };
+        sink.push_event(Event {
+            session: Some(session),
+            kind: "browser_capture".into(),
+            at,
+            at_quality: time_accuracy.quality,
+            at_precision: time_accuracy.precision,
+            at_until: time_accuracy.until,
+            after: None,
+            range: None,
+            data,
+        });
+    }
+    // Only historical producers put attachment outcomes in the session.
+    if observation.is_none() {
+        attach_files(capture, origin, first_message, sink);
     }
 }
 
@@ -810,17 +790,8 @@ fn turns(origin: &str, session: &Json, sink: &mut Sink<'_>) {
                 production: Default::default(),
             }
         };
-        let offset = sink.position();
         // The extension's own turns are the page's text (docs/extension.md).
-        sink.out.messages.push(MessageRow {
-            response: None,
-            page_text: true,
-            id_kind,
-            offset,
-            end: offset + 1,
-            message,
-            attributes: Default::default(),
-        });
+        sink.push_message(id_kind, message).page_text = true;
         sink.records.record(&role_name, &RecordOutcome::Used);
     }
 }

@@ -9,6 +9,7 @@ publish.workspace = true
 # Tests build the same archive fixtures and enable the same test support
 # whether selected alone or as part of the workspace.
 [dependencies]
+blake3.workspace = true
 clap = { workspace = true, features = ["derive"] }
 command-surface.workspace = true
 libc.workspace = true

@@ -1,7 +1,9 @@
 //! The index's prose texts, as the embedding fill reads them: newest first
 //! by message time, and the texts that arrived since a text ID. A prose
-//! text is a text in the prose full-text index that a message holds in a
-//! block other than a tool call or a tool result.
+//! text is one a message's prose block names (`block.role = 1`: neither a
+//! tool call nor a tool result). A text only a document names, or only a
+//! statement holds, is not one; whether the prose full-text index holds it
+//! yet does not matter.
 
 use crate::read::Reader;
 use crate::row::{Rows as _, Statement, TextKey, row};
@@ -30,16 +32,16 @@ row! {
                  AND (?5 IS NULL OR m.session_pk IN (SELECT s.pk FROM session s WHERE s.id IN (SELECT value FROM json_each(?5))))
                ORDER BY m.at DESC, m.session_order DESC, m.id DESC LIMIT ?4)
              SELECT page.at, page.session_order, page.id AS message_id, t.id, t.hash, t.length AS bytes
-             FROM page LEFT JOIN block b ON b.message_pk = page.pk AND b.text_id IS NOT NULL AND b.kind NOT IN ('tool_call', 'tool_result')
-             LEFT JOIN text t ON t.id = b.text_id AND t.indexed & 1
+             FROM page LEFT JOIN block b ON b.message_pk = page.pk AND b.text_id IS NOT NULL AND b.role = 1
+             LEFT JOIN text t ON t.id = b.text_id
              ORDER BY page.at DESC, page.session_order DESC, page.id DESC";
         const UNDATED = "WITH page AS MATERIALIZED (SELECT m.pk, m.at, m.session_order, m.id FROM message m
                WHERE m.at IS NULL AND (m.session_order, m.id) < (?2, ?3)
                  AND (?5 IS NULL OR m.session_pk IN (SELECT s.pk FROM session s WHERE s.id IN (SELECT value FROM json_each(?5))))
                ORDER BY m.session_order DESC, m.id DESC LIMIT ?4)
              SELECT page.at, page.session_order, page.id AS message_id, t.id, t.hash, t.length AS bytes
-             FROM page LEFT JOIN block b ON b.message_pk = page.pk AND b.text_id IS NOT NULL AND b.kind NOT IN ('tool_call', 'tool_result')
-             LEFT JOIN text t ON t.id = b.text_id AND t.indexed & 1
+             FROM page LEFT JOIN block b ON b.message_pk = page.pk AND b.text_id IS NOT NULL AND b.role = 1
+             LEFT JOIN text t ON t.id = b.text_id
              ORDER BY page.session_order DESC, page.id DESC";
     }
 }
@@ -52,8 +54,8 @@ row! {
     }
     statements {
         const BETWEEN = "SELECT t.id, t.hash, t.length AS bytes FROM text t
-             WHERE t.id > ?1 AND t.id <= ?2 AND t.indexed & 1
-               AND EXISTS (SELECT 1 FROM block b WHERE b.text_id = t.id AND b.kind NOT IN ('tool_call', 'tool_result'))
+             WHERE t.id > ?1 AND t.id <= ?2
+               AND EXISTS (SELECT 1 FROM block b WHERE b.text_id = t.id AND b.role = 1)
              ORDER BY t.id DESC LIMIT ?3";
     }
 }

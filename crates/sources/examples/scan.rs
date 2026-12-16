@@ -76,13 +76,12 @@ impl Failure {
         }
     }
     fn parse(error: ParseError) -> Self {
-        // Capture-log and parser state diagnostics may contain source values. Keep the
+        // Parser state diagnostics may contain source values. Keep the
         // error category, not the diagnostic text, in this counts-only tool.
         Self::Parse {
             kind: match error {
                 ParseError::NotWhole(_) => "not_whole",
                 ParseError::Export => "export_reader_required",
-                ParseError::CaptureLog(_) => "capture_log",
                 ParseError::Counts(_) => "counts",
                 ParseError::ParserState(_) => "parser_state",
             },

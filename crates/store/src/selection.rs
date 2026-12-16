@@ -239,6 +239,9 @@ impl RowIdentity {
     }
 }
 
+/// The cursor version naming the price catalog a reading priced under.
+pub const PRICES_VERSION: &str = "prices";
+
 impl Reader<'_> {
     /// Bind a query at its declared grain using this Reader's immutable definitions.
     /// Execution options and the captured clock stay outside the query's identity.
@@ -458,6 +461,12 @@ impl Reader<'_> {
                 polylogue_query::plan::catalog_fingerprint().to_owned(),
             ),
             ("definitions".into(), plan.query_id().to_string()),
+            // Costs are priced on read: a page or count goes on only under
+            // the catalog it began with.
+            (
+                PRICES_VERSION.into(),
+                self.archive().price_hash().to_owned(),
+            ),
         ]);
         let context = crate::query::continuation::context(
             plan.query_id(),

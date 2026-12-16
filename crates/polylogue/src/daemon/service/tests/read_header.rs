@@ -99,6 +99,7 @@ fn a_session_header_states_the_summary_figures_and_the_terminal_shows_them() {
             "cost_complete",
             "subagent_cost",
             "live",
+            "time_parties",
             "tags",
             "short_reference",
             "url"
@@ -152,7 +153,7 @@ fn a_session_header_states_the_summary_figures_and_the_terminal_shows_them() {
     assert_eq!(
         lines,
         [
-            "claude-code · 2026-10-02 08:00–09:15 (1h 15m wall, 1h 2m clustered) · /home/op/morrow · branch main",
+            "claude-code · 2026-10-02 08:00–09:15 (1h 15m wall, 1h 2m clustered: model 39m, you 7m, file_read 7m, subagent 7m) · /home/op/morrow · branch main",
             &format!(
                 "claude-fable-5-1 · 18 messages · 3 prompts · 13 tool calls (1 error) · {} (+ {} in subagents)",
                 dollars(known(&page, "cost")),
