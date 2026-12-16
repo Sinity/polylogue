@@ -241,7 +241,7 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64, newest: 
          WHERE t.last_id IS NOT NULL AND w.format IN (SELECT value FROM json_each(?1))
            AND (?2 = ?3 OR NOT EXISTS (
                SELECT 1 FROM inputs.observation n INDEXED BY observation_input
-               WHERE n.input = t.input AND n.id >= ?2 AND n.id < ?3))",
+               WHERE n.input = w.input AND n.id >= ?2 AND n.id < ?3))",
     )?;
     let mut rows = paths.query(params![
         serde_json::to_string(&origins)?,
