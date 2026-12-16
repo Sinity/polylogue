@@ -5,6 +5,30 @@
 macro_rules! polylogue_field_declarations {
     ($declare:ident) => {
         $declare! {
+            AnnotationsReferencedBy = sp(Annotations,"referenced_by","Rows placed by page:NAME, including nested pages").reference_argument()
+                => Rule::NONE.custom(custom::pages::referenced_by),
+            SlotsReferencedBy = sp(Slots,"referenced_by","Rows placed by page:NAME, including nested pages").reference_argument()
+                => Rule::NONE.custom(custom::pages::referenced_by),
+            PagesReferencedBy = sp(Pages,"referenced_by","Rows placed by page:NAME, including nested pages").reference_argument()
+                => Rule::NONE.custom(custom::pages::referenced_by),
+            MessagesReferencedBy = sp(Messages,"referenced_by","Rows placed by page:NAME, including nested pages").reference_argument()
+                => Rule::NONE.custom(custom::pages::referenced_by),
+            SessionsReferencedBy = sp(Sessions,"referenced_by","Rows placed by page:NAME, including nested pages").reference_argument()
+                => Rule::NONE.custom(custom::pages::referenced_by),
+            BlocksReferencedBy = sp(Blocks,"referenced_by","Rows placed by page:NAME, including nested pages").reference_argument()
+                => Rule::NONE.custom(custom::pages::referenced_by),
+            DocumentsReferencedBy = sp(Documents,"referenced_by","Rows placed by page:NAME, including nested pages").reference_argument()
+                => Rule::NONE.custom(custom::pages::referenced_by),
+            EventsReferencedBy = sp(Events,"referenced_by","Rows placed by page:NAME, including nested pages").reference_argument()
+                => Rule::NONE.custom(custom::pages::referenced_by),
+            DeliveriesReferencedBy = sp(Deliveries,"referenced_by","Rows placed by page:NAME, including nested pages").reference_argument()
+                => Rule::NONE.custom(custom::pages::referenced_by),
+            ResultsReferencedBy = sp(Results,"referenced_by","Rows placed by page:NAME, including nested pages").reference_argument()
+                => Rule::NONE.custom(custom::pages::referenced_by),
+            AlternatesReferencedBy = sp(Alternates,"referenced_by","Rows placed by page:NAME, including nested pages").reference_argument()
+                => Rule::NONE.custom(custom::pages::referenced_by),
+            ToolCallsReferencedBy = sp(ToolCalls,"referenced_by","Rows placed by page:NAME, including nested pages").reference_argument()
+                => Rule::NONE.custom(custom::pages::referenced_by),
             SessionsEndsOpen = f(Sessions,"ends_open",Bool,"")
                 => Rule::NONE.sql_fn(|a| session_sql::ends_open(&a.s)),
             SessionsTriageScore = f(Sessions,"triage_score",Number,"")

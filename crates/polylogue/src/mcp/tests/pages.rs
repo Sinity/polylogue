@@ -1604,3 +1604,46 @@ fn proposal_tracked_change() {
         "{brief}"
     );
 }
+
+#[test]
+fn referenced_by_grain() {
+    let pages = Pages::start();
+    pages.build();
+    pages.write(
+        "nested",
+        "page:flaky-ci",
+        json!({"verb":"save","name":"page:outer"}),
+    );
+    pages.write(
+        "cycle",
+        "page:outer",
+        json!({"verb":"save","name":"page:flaky-ci"}),
+    );
+    let messages = pages.rows(
+        "placed-messages",
+        "messages where referenced_by:page:outer | fields id",
+    );
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(
+        messages[0]["id"]
+            .as_str()
+            .unwrap()
+            .ends_with("msg_01a20000u2")
+    );
+    let notes = pages.rows(
+        "placed-notes",
+        "annotations where referenced_by:page:outer kind:finding | fields id",
+    );
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0]["id"], "finding-1.2");
+    pages.write(
+        "range",
+        "message:codex:msg_01a20000u2..codex:msg_01a20000u2",
+        json!({"verb":"save","name":"page:range","as":"card"}),
+    );
+    let range = pages.rows(
+        "placed-range",
+        "messages where referenced_by:page:range | fields id",
+    );
+    assert_eq!(messages, range);
+}

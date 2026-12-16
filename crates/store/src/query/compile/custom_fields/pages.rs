@@ -53,3 +53,19 @@ pub(crate) fn link_page(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<St
     }
     any_of(x, clauses)
 }
+
+pub(crate) fn referenced_by(
+    c: &mut Compiler<'_>,
+    x: &Call<'_, '_, '_>,
+) -> Result<String, QueryError> {
+    let mut clauses = Vec::new();
+    for value in x.values() {
+        let reference = polylogue_model::Reference::parse(&value)
+            .map_err(|error| x.bad(value.clone(), error.to_string()))?;
+        if !matches!(reference, polylogue_model::Reference::Page(_)) {
+            return Err(x.bad(value, "expected page:NAME".into()));
+        }
+        clauses.push(c.reference_membership(&reference, x.scope, x.span)?);
+    }
+    any_of(x, clauses)
+}

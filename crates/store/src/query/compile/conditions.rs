@@ -744,7 +744,7 @@ impl<'a> Compiler<'a> {
         Ok(scope.a.expand(t).replace("{sessions}", sessions))
     }
 
-    fn reference_membership(
+    pub(super) fn reference_membership(
         &mut self,
         reference: &polylogue_model::Reference,
         scope: &RowContext,
