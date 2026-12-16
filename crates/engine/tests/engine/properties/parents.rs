@@ -266,3 +266,41 @@ fn parents_set_lineage_matches_morrow_facts() {
         );
     }
 }
+
+#[test]
+fn morrow_unknown_prices_count_original_responses_and_keep_cost_unknown() {
+    use polylogue_model::{Catalog, price::Unpriced};
+    use polylogue_store::measure::{Selection, unpriced_models_since, usage};
+
+    let w = Morrow::build(MorrowSet::Parents);
+    let catalog: Catalog = serde_json::from_str(r#"{"version":"missing","models":{}}"#).unwrap();
+    let pool = polylogue_store::ReadPool::observe_with_budget(
+        &polylogue_store::paths::HomePaths::of(&w.root),
+        1,
+        w.config().reader_memory_bytes,
+        catalog.into(),
+    )
+    .unwrap();
+    let reader = pool.reader().unwrap();
+    // Seven days to Oct 8 noon UTC. Two of the 17 Opus rows repeat L2.
+    let missing = unpriced_models_since(&reader, 1_790_856_000_000).unwrap();
+    let opus = missing
+        .iter()
+        .find(|row| row.model == "claude-opus-5-5")
+        .unwrap();
+    assert_eq!(opus.reason, Unpriced::UnknownModel);
+    assert_eq!(opus.count, 15);
+    // L7's last response, Oct 8 at 07:12 UTC.
+    let last = 1_791_443_520_000;
+    assert_eq!(opus.newest_at, Some(last));
+    let selection = Selection {
+        since: Some(last),
+        until: Some(last + 1),
+        ..Default::default()
+    };
+    let report = usage(&reader, &selection).unwrap();
+    assert_eq!(report.api_cost.known, None);
+    assert_eq!(report.api_cost.unpriced_messages, 1);
+    assert_eq!(report.unpriced_models[0].model, "claude-opus-5-5");
+    assert_eq!(report.unpriced_models[0].reason, Unpriced::UnknownModel);
+}

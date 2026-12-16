@@ -468,3 +468,32 @@ fn an_effort_suffix_names_the_base_model() {
     assert!(c.price("claude-sonnet-5-5-turbo", None).is_none());
     assert!(c.price("gemini-4-neon-medium", None).is_none());
 }
+
+#[test]
+fn an_exact_effort_price_takes_precedence_even_before_its_first_day() {
+    let c = catalog(
+        r#"{
+        "claude-example":{"input":1,"output":0},
+        "claude-example-high":[{"effective":"2026-01-01","input":3,"output":0}]
+    }"#,
+    );
+    let measured = usage(1_000, None, None, 0);
+    let day = "2026-01-01T00:00:00Z"
+        .parse::<jiff::Timestamp>()
+        .unwrap()
+        .as_millisecond();
+    for model in ["claude-example-high", "vendor/claude-example-high[1m]"] {
+        assert_eq!(
+            c.price_response(Some(model), Some(day - 1), &measured),
+            Err(Unpriced::NoRowAtItsTime)
+        );
+        assert_eq!(
+            c.cost_nusd(Some(model), Some(day), &measured),
+            Some(3_000_000)
+        );
+    }
+    assert_eq!(
+        c.cost_nusd(Some("claude-example-medium"), Some(day), &measured),
+        Some(1_000_000)
+    );
+}
