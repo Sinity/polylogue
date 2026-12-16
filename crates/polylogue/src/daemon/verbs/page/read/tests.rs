@@ -685,3 +685,44 @@ fn working_copy_roundtrip() {
     );
     assert_eq!(working_copy(&test, "page:triage"), copy);
 }
+
+#[test]
+fn excerpt_trim_narrows_on_checkin_and_retains_the_source() {
+    let test = test_daemon::start("Å 夏 café end");
+    step(
+        line(
+            "page:quote",
+            json!({"verb":"note","as":"page","text":"Quote"}),
+        )
+        .answer(&test.daemon),
+    );
+    step(
+        line(
+            "message:claude-code:u1",
+            json!({"verb":"save","name":"page:quote","as":"excerpt"}),
+        )
+        .answer(&test.daemon),
+    );
+    let copy = working_copy(&test, "page:quote");
+    assert!(
+        copy.contains("> Å 夏 café end") && copy.contains("message:claude-code:u1"),
+        "{copy}"
+    );
+    let check =
+        |text: String| line("page:quote", json!({"verb":"edit","text":text})).answer(&test.daemon);
+    let invalid = crate::test_answers::refusal(check(copy.replace("café", "made up")));
+    assert!(
+        invalid.message.contains("not in the excerpt"),
+        "{invalid:?}"
+    );
+    let StepAnswer::Revised(report) = step(check(copy.replace("Å 夏 café end", "夏 café")))
+    else {
+        panic!("expected a revision")
+    };
+    assert_eq!(report.written, 1);
+    let narrowed = working_copy(&test, "page:quote");
+    assert!(
+        narrowed.contains("> 夏 café\n") && narrowed.contains("span:message:claude-code:u1#c=2-8"),
+        "{narrowed}"
+    );
+}

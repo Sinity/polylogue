@@ -267,6 +267,7 @@ pub enum BlockBody {
     },
     /// The quote is editable only by narrowing its original source.
     Excerpt {
+        source: String,
         text: String,
     },
     /// What the slot shows for reading only (a card, query
@@ -335,7 +336,7 @@ pub fn print_block(block: &Block) -> String {
                 out.push_str(text.trim_end());
                 out.push('\n');
             }
-            BlockBody::Excerpt { text } => {
+            BlockBody::Excerpt { text, source } => {
                 if let Some(slot) = &slot {
                     out.push_str(&format!("<!-- slot {slot} excerpt -->\n"));
                 }
@@ -344,6 +345,8 @@ pub fn print_block(block: &Block) -> String {
                     out.push_str(line);
                     out.push('\n');
                 }
+                out.push_str(&one_line(source));
+                out.push('\n');
             }
             BlockBody::Generated { label, text } => {
                 if let Some(slot) = &slot {
@@ -391,6 +394,9 @@ pub fn parse_working_copy(source: &str) -> Result<WorkingCopy, TextError> {
         at += 1;
         if line.trim_end() == "---" {
             break;
+        }
+        if line.starts_with('#') {
+            continue;
         }
         let (key, value) = line
             .split_once(':')
@@ -506,19 +512,24 @@ fn parse_blocks(lines: &[&str], at: usize) -> Result<Vec<Block>, TextError> {
                 label: rest(3),
                 text,
             },
-            Some("excerpt") => BlockBody::Excerpt {
-                text: body
-                    .join("\n")
-                    .trim_matches('\n')
-                    .lines()
-                    .map(|s| {
-                        s.strip_prefix("> ")
-                            .or_else(|| s.strip_prefix('>'))
-                            .ok_or_else(|| error(line, "keep the excerpt as a quote"))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
-                    .join("\n"),
-            },
+            Some("excerpt") => {
+                let mut lines = text.lines();
+                let source = lines
+                    .next_back()
+                    .filter(|s| s.starts_with("— "))
+                    .ok_or_else(|| error(line, "keep the excerpt source line"))?;
+                BlockBody::Excerpt {
+                    source: source.to_owned(),
+                    text: lines
+                        .map(|s| {
+                            s.strip_prefix("> ")
+                                .or_else(|| s.strip_prefix('>'))
+                                .ok_or_else(|| error(line, "keep the excerpt as a quote"))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                        .join("\n"),
+                }
+            }
             Some("generated") => BlockBody::Generated {
                 label: rest(2),
                 text: text

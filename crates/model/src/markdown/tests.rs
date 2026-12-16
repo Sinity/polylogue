@@ -243,7 +243,7 @@ fn copy() -> WorkingCopy {
             },
             Block {
                 slot: Some("s5@s5".into()),
-                body:BlockBody::Excerpt{text:"夏\nÅ".into()},
+                body:BlockBody::Excerpt{source:"— user · message:codex:m · current".into(),text:"夏\nÅ".into()},
             },
         ],
     }

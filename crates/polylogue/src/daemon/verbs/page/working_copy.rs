@@ -183,7 +183,7 @@ pub(crate) fn check_in(
                 });
                 parent = Some(base.root.clone());
             }
-            let links = if let BlockBody::Excerpt { text } = body {
+            let links = if let BlockBody::Excerpt { text, .. } = body {
                 narrowed_links(reader, placed, text)?
             } else {
                 None

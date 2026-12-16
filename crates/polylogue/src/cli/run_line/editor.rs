@@ -9,6 +9,7 @@ use polylogue_model::{
 };
 use std::fs;
 
+mod page;
 #[cfg(test)]
 mod tests;
 
@@ -167,7 +168,7 @@ fn edit(
     mut edit_file: impl FnMut(&std::path::Path, &str) -> Result<String, String>,
 ) -> Result<(), String> {
     let daemon = crate::client::Address::of(&client.paths, &client.archive);
-    let mut is_page = req.arguments["selection"]
+    let is_page = req.arguments["selection"]
         .as_str()
         .is_some_and(|s| matches!(Reference::parse(s), Ok(Reference::Page(_))));
     let mut read = req.clone();
@@ -202,7 +203,7 @@ fn edit(
     } else {
         print_notes(&notes)
     };
-    let original = is_page
+    let mut original = is_page
         .then(|| polylogue_model::markdown::parse_working_copy(&before))
         .transpose()
         .map_err(|e| e.to_string())?;
@@ -216,26 +217,11 @@ fn edit(
             }
             let mut changed = Vec::new();
             if is_page {
-                let copy = match polylogue_model::markdown::parse_working_copy(&edited) {
-                    Ok(copy) => copy,
-                    Err(error) => {
-                        eprintln!("{}", polylogue_render::terminal::escape(&error.to_string()));
-                        before = edited;
-                        continue;
-                    }
-                };
-                let original = original.as_ref().expect("page was checked out");
-                changed.extend(
-                    copy.blocks
-                        .into_iter()
-                        .filter(|block| !original.blocks.contains(block))
-                        .filter_map(|b| match b.body {
-                            BlockBody::Text {
-                                annotation, text, ..
-                            } => Some((annotation, text)),
-                            _ => None,
-                        }),
-                );
+                if let Err(error) = polylogue_model::markdown::parse_working_copy(&edited) {
+                    eprintln!("{}", polylogue_render::terminal::escape(&error.to_string()));
+                    before = edited;
+                    continue;
+                }
                 req.arguments["steps"][0]["text"] = json!(edited);
             } else {
                 changed = match changes(&notes, &edited) {
@@ -268,12 +254,13 @@ fn edit(
                     reply: StepAnswer::Revised(report),
                     ..
                 } => {
-                    // Only the refused proposals remain editable. Replaying
-                    // the original page would insert its new paragraphs twice.
-                    notes = retry(changed, &report.refused)?;
-                    is_page = false;
-                    req.arguments["steps"][0] = json!({"verb":"edit"});
-                    before = print_notes(&notes);
+                    if let Some(page) = original.as_mut() {
+                        before =
+                            page::reopen(&daemon, &read, page, &edited, Some(&report.refused))?;
+                    } else {
+                        notes = retry(changed, &report.refused)?;
+                        before = print_notes(&notes);
+                    }
                 }
                 StepOutcome::Failed { error, .. }
                     if matches!(
@@ -282,7 +269,11 @@ fn edit(
                     ) =>
                 {
                     eprintln!("{}", polylogue_render::terminal::escape(&error.message));
-                    if !changed.is_empty() && error.code.as_deref() == Some("conflict") {
+                    if let Some(page) = original.as_mut()
+                        && error.code.as_deref() == Some("conflict")
+                    {
+                        before = page::reopen(&daemon, &read, page, &edited, None)?;
+                    } else if !changed.is_empty() && error.code.as_deref() == Some("conflict") {
                         // A wholly stale write commits no receipt. Read the roots
                         // again, preserving each proposed body until the editor
                         // explicitly changes it against the new revision.
@@ -310,8 +301,6 @@ fn edit(
                             });
                         }
                         notes = retry(changed, &refused)?;
-                        is_page = false;
-                        req.arguments["steps"][0] = json!({"verb":"edit"});
                         before = print_notes(&notes);
                     } else {
                         before = edited;
