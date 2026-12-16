@@ -130,9 +130,15 @@ pub struct LayoutFacts {
     pub authored: Option<AuthoredSelection>,
     /// Current observations keyed by the exact annotation revision.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub registrations: BTreeMap<String, crate::saved_queries::Registration>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub checks: BTreeMap<String, ClaimCheck>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub methods: BTreeMap<String, MethodAssessment>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rubric_progress: BTreeMap<String, RubricProgress>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resolutions: BTreeMap<String, ForecastResolution>,
     #[serde(default)]
     pub before: Vec<PreparedIndicator>,
     #[serde(default)]
@@ -188,6 +194,29 @@ pub enum ClaimCheck {
     Fails {
         rows: Vec<serde_json::Map<String, serde_json::Value>>,
         more: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RubricProgress {
+    pub rows: u64,
+    pub answered: u64,
+    pub remaining: u64,
+}
+
+/// Calibration excludes unknown clocks, competing outcomes and observations
+/// made at or before the forecast. A partial outcome stays partial.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ForecastResolution {
+    Unresolved,
+    Conflicting,
+    Undated,
+    AlreadyResolved,
+    Eligible {
+        resolution: crate::Reference,
+        at: crate::Timestamp,
+        outcome: crate::annotation::values::Outcome,
     },
 }
 

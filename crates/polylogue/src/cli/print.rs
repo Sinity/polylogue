@@ -43,7 +43,7 @@ fn query_for(
     {
         let data = serde_json::to_value(found).expect("query rows serialize");
         let mut out = Vec::new();
-        let _ = polylogue_render::results::referenced(&data, &mut out);
+        polylogue_render::results::referenced(&data, &mut out).expect("writing to a byte vector");
         return String::from_utf8_lossy(&out).into_owned();
     }
     match answer {
@@ -65,8 +65,9 @@ fn query_for(
 pub fn rows(found: &protocol::query::Rows, style: TextStyle) -> String {
     let data = serde_json::to_value(found).expect("query rows serialize");
     let mut out = Vec::new();
-    let _ =
-        polylogue_render::results::terminal_with_color(&data, style == TextStyle::Ansi, &mut out);
+
+    polylogue_render::results::terminal_with_color(&data, style == TextStyle::Ansi, &mut out)
+        .expect("writing to a byte vector");
     String::from_utf8_lossy(&out).into_owned()
 }
 
@@ -84,13 +85,13 @@ fn measurement(what: &str, data: &Value, zone: &str) -> String {
                 if !out.ends_with('\n') {
                     out.push('\n');
                 }
-                let _ = writeln!(
+                writeln!(
                     out,
                     "{}",
                     polylogue_render::terminal::escape(&format!(
                         "the day zone {zone} cannot be loaded here ({error}); the measure is shown as its data"
                     ))
-                );
+                ).expect("writing to a String");
                 out
             }
         },
@@ -182,21 +183,24 @@ pub(crate) fn line_for(
                 undo.extend(lines);
             }
             StepOutcome::Failed { .. } => {
-                let _ = writeln!(
+                writeln!(
                     out,
                     "{} failed",
                     polylogue_render::terminal::escape(&step.verb)
-                );
+                )
+                .expect("writing to a String");
             }
             StepOutcome::NotRun => {
-                let _ = writeln!(
+                writeln!(
                     out,
                     "{} not run",
                     polylogue_render::terminal::escape(&step.verb)
-                );
+                )
+                .expect("writing to a String");
             }
             StepOutcome::WouldDo { would, refusal } => {
-                let _ = writeln!(out, "{}", polylogue_render::terminal::escape(would));
+                writeln!(out, "{}", polylogue_render::terminal::escape(would))
+                    .expect("writing to a String");
                 if let Some(refusal) = refusal {
                     out.push_str(&failure(
                         &command_surface::Answer::error(refusal.clone()),
@@ -207,7 +211,8 @@ pub(crate) fn line_for(
         }
     }
     for line in undo {
-        let _ = writeln!(out, "undo: {}", polylogue_render::terminal::escape(line));
+        writeln!(out, "undo: {}", polylogue_render::terminal::escape(line))
+            .expect("writing to a String");
     }
     out
 }
@@ -277,13 +282,14 @@ fn revised(report: &polylogue_model::user::ReviseOutcome) -> String {
         out.push_str("repeat; no new writes\n");
     }
     let suffix = if report.written == 1 { "" } else { "s" };
-    let _ = writeln!(
+    writeln!(
         out,
         "wrote {} revision{suffix}; earlier revisions kept",
         report.written
-    );
+    )
+    .expect("writing to a String");
     for stale in &report.refused {
-        let _ = writeln!(
+        writeln!(
             out,
             "conflict: {} is no longer current; current: {}",
             escape(&stale.reference),
@@ -293,7 +299,8 @@ fn revised(report: &polylogue_model::user::ReviseOutcome) -> String {
                 .map(|reference| escape(reference))
                 .collect::<Vec<_>>()
                 .join(", ")
-        );
+        )
+        .expect("writing to a String");
     }
     out
 }
@@ -302,15 +309,17 @@ fn wrote_each(report: &polylogue_model::user::AssertQueryOutcome, verb: &str) ->
     let mut out = String::new();
     let written_suffix = if report.written == 1 { "" } else { "s" };
     if verb == "tag" {
-        let _ = writeln!(out, "tagged {} row{written_suffix}", report.written);
+        writeln!(out, "tagged {} row{written_suffix}", report.written)
+            .expect("writing to a String");
     } else {
-        let _ = writeln!(out, "wrote {} annotation{written_suffix}", report.written);
+        writeln!(out, "wrote {} annotation{written_suffix}", report.written)
+            .expect("writing to a String");
     }
     if report.repeat {
         out.push_str("repeat; no new writes\n");
     }
     if !report.already.is_empty() {
-        let _ = writeln!(
+        writeln!(
             out,
             "already tagged: {}",
             report
@@ -319,7 +328,8 @@ fn wrote_each(report: &polylogue_model::user::AssertQueryOutcome, verb: &str) ->
                 .map(|reference| polylogue_render::terminal::escape(reference))
                 .collect::<Vec<_>>()
                 .join(", ")
-        );
+        )
+        .expect("writing to a String");
     }
     out
 }
@@ -332,30 +342,37 @@ pub fn saved(report: &protocol::line::SaveReport, _style: TextStyle) -> String {
         } else {
             "same query; no new revision"
         };
-        let _ = writeln!(
+        writeln!(
             text,
             "saved   query:{} (revision {}): {description}",
             saved.name, saved.revision
-        );
+        )
+        .expect("writing to a String");
     }
-    let _ = write!(
+    write!(
         text,
         "rows    {} ({} rows, {})",
         report.saved_rows.result, report.saved_rows.rows, report.saved_rows.at
-    );
+    )
+    .expect("writing to a String");
     if let Some(saved) = &report.saved {
-        let _ = write!(text, ", now result:{}", saved.name);
+        write!(text, ", now result:{}", saved.name).expect("writing to a String");
     }
     text.push('\n');
+    if let Some(evidence) = &report.saved_rows.registration {
+        let _ = writeln!(text, "{evidence}");
+    }
     if let Some(watch) = &report.watch {
         if watch.new_rule && !report.repeat {
-            let _ = writeln!(
+            writeln!(
                 text,
                 "watch   notices when a row starts matching query:{}",
                 watch.name
-            );
+            )
+            .expect("writing to a String");
         } else {
-            let _ = writeln!(text, "watch   unchanged for query:{}", watch.name);
+            writeln!(text, "watch   unchanged for query:{}", watch.name)
+                .expect("writing to a String");
         }
     }
     polylogue_render::terminal::escape(&text)
@@ -368,36 +385,37 @@ pub fn brief(answer: &crate::brief::BriefReply, _style: TextStyle) -> String {
 
 /// One session's delivery of an act: where it went and what came of it.
 fn delivered(out: &mut String, act: &str, delivered: &protocol::acts::DeliveredSession) {
-    let _ = write!(out, "{act} {}", delivered.session);
+    write!(out, "{act} {}", delivered.session).expect("writing to a String");
     if let Some(delivery) = &delivered.delivery {
-        let _ = write!(out, " (delivery:{delivery})");
+        write!(out, " (delivery:{delivery})").expect("writing to a String");
     }
-    let _ = write!(out, ": {}", name_of(&delivered.outcome));
+    write!(out, ": {}", name_of(&delivered.outcome)).expect("writing to a String");
     if let Some(channel) = &delivered.channel {
-        let _ = write!(out, " through {}", name_of(channel));
+        write!(out, " through {}", name_of(channel)).expect("writing to a String");
     }
     if let Some(role) = &delivered.started {
-        let _ = write!(out, ", a new instance of the role {role}");
+        write!(out, ", a new instance of the role {role}").expect("writing to a String");
     }
     if let Some(reason) = &delivered.reason {
-        let _ = write!(out, "; {reason}");
+        write!(out, "; {reason}").expect("writing to a String");
     }
     if let Some(note) = &delivered.note {
-        let _ = write!(out, "; {note}");
+        write!(out, "; {note}").expect("writing to a String");
     }
     out.push('\n');
 }
 
 /// A web chat's turn, held as a chat action.
 fn chat_turn(out: &mut String, act: &str, answer: &protocol::browser::ChatAnswer) {
-    let _ = writeln!(
+    writeln!(
         out,
         "{act} a web chat turn: {}",
         polylogue_render::terminal::json(
             &serde_json::to_value(answer).expect("typed answer serializes"),
             false
         )
-    );
+    )
+    .expect("writing to a String");
 }
 
 /// `send`: each session reached and each skipped, with its line.
@@ -421,9 +439,9 @@ pub fn sent(report: &protocol::acts::SendReport, _style: TextStyle) -> String {
                     delivered(&mut out, action, one);
                 }
                 if let Some(message) = &sent.message {
-                    let _ = writeln!(out, "message annotation:{message}");
+                    writeln!(out, "message annotation:{message}").expect("writing to a String");
                 }
-                let _ = writeln!(out, "undo: {}", sent.undo);
+                writeln!(out, "undo: {}", sent.undo).expect("writing to a String");
             }
             SendTarget::WebChat(answer) => chat_turn(&mut out, "sent", answer),
         }
@@ -433,11 +451,12 @@ pub fn sent(report: &protocol::acts::SendReport, _style: TextStyle) -> String {
             protocol::acts::SkipReason::SessionMissing => "session missing",
             protocol::acts::SkipReason::SessionNotRunning { state } => state.as_str(),
         };
-        let _ = writeln!(
+        writeln!(
             out,
             "skipped {} ({reason}): {}",
             skipped.session, skipped.line
-        );
+        )
+        .expect("writing to a String");
     }
     polylogue_render::terminal::escape(&out)
 }
@@ -448,18 +467,19 @@ pub fn act(acted: &protocol::acts::ActReply, _style: TextStyle) -> String {
     let mut out = String::new();
     match acted {
         ActReply::Answered(answered) => {
-            let _ = write!(
+            write!(
                 out,
                 "answered {} (delivery:{}): {}",
                 answered.request,
                 answered.delivery,
                 name_of(&answered.outcome),
-            );
+            )
+            .expect("writing to a String");
             if let Some(channel) = &answered.channel {
-                let _ = write!(out, " through {}", name_of(channel));
+                write!(out, " through {}", name_of(channel)).expect("writing to a String");
             }
             if let Some(cancellation) = &answered.cancellation {
-                let _ = write!(
+                write!(
                     out,
                     "; no matching permission option (offered: {})",
                     if cancellation.options.is_empty() {
@@ -467,57 +487,62 @@ pub fn act(acted: &protocol::acts::ActReply, _style: TextStyle) -> String {
                     } else {
                         cancellation.options.join(", ")
                     }
-                );
+                )
+                .expect("writing to a String");
             }
             if let Some(note) = &answered.note {
-                let _ = write!(out, "; {note}");
+                write!(out, "; {note}").expect("writing to a String");
             }
-            let _ = writeln!(out, "\nundo: {}", answered.undo);
+            writeln!(out, "\nundo: {}", answered.undo).expect("writing to a String");
         }
         ActReply::Interrupted(interrupted) => {
-            let _ = write!(
+            write!(
                 out,
                 "interrupted {} (delivery:{}): {} through {}",
                 interrupted.session,
                 interrupted.delivery,
                 name_of(&interrupted.outcome),
                 name_of(&interrupted.channel),
-            );
+            )
+            .expect("writing to a String");
             if let Some(note) = &interrupted.note {
-                let _ = write!(out, "; {note}");
+                write!(out, "; {note}").expect("writing to a String");
             }
-            let _ = writeln!(out, "\nundo: {}", interrupted.undo);
+            writeln!(out, "\nundo: {}", interrupted.undo).expect("writing to a String");
         }
         ActReply::Continued(continued) => {
-            let _ = write!(
+            write!(
                 out,
                 "continued {} in {} (delivery:{}): {}, hosted",
                 continued.briefed_from,
                 continued.session,
                 continued.delivery,
                 name_of(&continued.outcome)
-            );
+            )
+            .expect("writing to a String");
             if let Some(at) = &continued.at {
-                let _ = write!(out, ", from {at}");
+                write!(out, ", from {at}").expect("writing to a String");
             }
             if let Some(note) = &continued.note {
-                let _ = write!(out, "; {note}");
+                write!(out, "; {note}").expect("writing to a String");
             }
             out.push('\n');
             match continued.stop_source.as_ref().map(|answer| &answer.outcome) {
                 Some(command_surface::Outcome::Ok(interrupted)) => {
-                    let _ = writeln!(out, "interrupted {}", interrupted.session);
+                    writeln!(out, "interrupted {}", interrupted.session)
+                        .expect("writing to a String");
                 }
                 Some(command_surface::Outcome::Error(error)) => {
-                    let _ = writeln!(
+                    writeln!(
                         out,
                         "interrupting {} failed: {}",
                         continued.briefed_from, error.message
-                    );
+                    )
+                    .expect("writing to a String");
                 }
                 _ => {}
             }
-            let _ = writeln!(out, "undo: {}", continued.undo);
+            writeln!(out, "undo: {}", continued.undo).expect("writing to a String");
         }
         ActReply::WebChat(answer) => chat_turn(&mut out, "answered", answer),
     }
@@ -530,21 +555,22 @@ pub fn start(reply: &protocol::acts::StartReply, _style: TextStyle) -> String {
     let mut out = String::new();
     match reply {
         StartReply::Hosted(started) => {
-            let _ = write!(
+            write!(
                 out,
                 "started {} (delivery:{}): {}, hosted through {}",
                 started.session,
                 started.delivery,
                 name_of(&started.outcome),
                 name_of(&started.channel)
-            );
+            )
+            .expect("writing to a String");
             if let Some(role) = &started.role {
-                let _ = write!(out, " as the role {role}");
+                write!(out, " as the role {role}").expect("writing to a String");
             }
             if let Some(note) = &started.note {
-                let _ = write!(out, "; {note}");
+                write!(out, "; {note}").expect("writing to a String");
             }
-            let _ = writeln!(out, "\nundo: {}", started.undo);
+            writeln!(out, "\nundo: {}", started.undo).expect("writing to a String");
         }
         StartReply::WebChat(answer) => chat_turn(&mut out, "started", answer),
     }
@@ -555,7 +581,7 @@ pub fn start(reply: &protocol::acts::StartReply, _style: TextStyle) -> String {
 pub fn claimed(claimed: &protocol::acts::ClaimedDeliveries, _style: TextStyle) -> String {
     let mut out = String::new();
     for delivery in &claimed.deliveries {
-        let _ = writeln!(out, "delivery:{}\n{}", delivery.id, delivery.text);
+        writeln!(out, "delivery:{}\n{}", delivery.id, delivery.text).expect("writing to a String");
     }
     polylogue_render::terminal::escape(&out)
 }
@@ -567,10 +593,10 @@ pub fn decided(decided: &protocol::acts::PermissionDecision, _style: TextStyle) 
         None => "no decision given ahead".to_owned(),
     };
     if let Some(text) = &decided.text {
-        let _ = write!(out, ": {text}");
+        write!(out, ": {text}").expect("writing to a String");
     }
     if let Some(delivery) = &decided.delivery {
-        let _ = write!(out, " (delivery:{delivery})");
+        write!(out, " (delivery:{delivery})").expect("writing to a String");
     }
     out.push('\n');
     polylogue_render::terminal::escape(&out)
@@ -591,7 +617,7 @@ fn resume_for(answer: &protocol::resume::Answer, via: command_surface::Via) -> S
 fn resumable(page: &crate::resume::CandidatePage, via: command_surface::Via) -> String {
     let mut out = String::new();
     for entry in &page.sessions {
-        let _ = writeln!(
+        writeln!(
             out,
             "{}  {}  {}\n    {}",
             entry
@@ -602,11 +628,13 @@ fn resumable(page: &crate::resume::CandidatePage, via: command_surface::Via) -> 
             entry.session.id,
             entry.session.title.as_deref().unwrap_or_default(),
             entry.reasons.join("; ")
-        );
+        )
+        .expect("writing to a String");
     }
     if let Some(next) = &page.next {
         if via == command_surface::Via::Cli {
-            let _ = writeln!(out, "next: {}", crate::protocol::person_line(&next.request));
+            writeln!(out, "next: {}", crate::protocol::person_line(&next.request))
+                .expect("writing to a String");
         } else {
             out.push_str(&next_lines(
                 via,
@@ -643,19 +671,21 @@ fn plan(found: &crate::resume::Plan) -> String {
             Some(_) => command_line(harness),
             None => DIRECTORY_UNKNOWN.to_owned(),
         };
-        let _ = writeln!(out, "harness command:    {line}");
+        writeln!(out, "harness command:    {line}").expect("writing to a String");
     }
-    let _ = writeln!(
+    writeln!(
         out,
         "with context:       {}",
         command_line(&found.context_assisted)
-    );
+    )
+    .expect("writing to a String");
     out
 }
 
 /// `import`: stored paths or the provider job.
 pub fn import(answer: &protocol::import::Answer, style: TextStyle) -> String {
     match answer {
+        protocol::import::Answer::Page(answer) => line(answer, style),
         protocol::import::Answer::Files(report) => {
             if report.imported.is_empty() && report.already_stored.is_empty() {
                 return json(report, style);
@@ -666,7 +696,7 @@ pub fn import(answer: &protocol::import::Answer, style: TextStyle) -> String {
                 (&report.already_stored, "already stored"),
             ] {
                 for path in paths {
-                    let _ = writeln!(out, "{label}: {}", path.display());
+                    writeln!(out, "{label}: {}", path.display()).expect("writing to a String");
                 }
             }
             polylogue_render::terminal::escape(&out)
@@ -689,7 +719,7 @@ fn import_jobs_text(jobs: &[crate::browser::import_job::JobSummary]) -> String {
     }
     let mut out = String::new();
     for job in jobs {
-        let _ = writeln!(
+        writeln!(
             out,
             "{}  {}  {}  listed {}, captured {}, unchanged {}, failed {}  {}",
             job.id,
@@ -700,9 +730,10 @@ fn import_jobs_text(jobs: &[crate::browser::import_job::JobSummary]) -> String {
             job.unchanged,
             job.failed,
             job.updated_at.as_deref().unwrap_or_default()
-        );
+        )
+        .expect("writing to a String");
         if let Some(detail) = &job.detail {
-            let _ = writeln!(out, "    {detail}");
+            writeln!(out, "    {detail}").expect("writing to a String");
         }
     }
     out
@@ -738,13 +769,14 @@ pub(crate) fn answer_diagnostics(
             }
             DiagnosticStyle::Cli => {
                 let code = escape(failure.code.as_deref().unwrap_or(failure.kind.name()));
-                let _ = writeln!(text, "{code}: {}", escape(&failure.message));
+                writeln!(text, "{code}: {}", escape(&failure.message))
+                    .expect("writing to a String");
             }
         }
         let mut failure = failure.clone();
         if cli && failure.candidates().iter().any(|c| c.contains('\n')) {
             for candidate in failure.candidates() {
-                let _ = writeln!(candidate_lines, "  {}", escape(candidate));
+                writeln!(candidate_lines, "  {}", escape(candidate)).expect("writing to a String");
             }
             failure = failure.with_candidates(vec![]);
         }
@@ -779,12 +811,13 @@ pub(crate) fn answer_diagnostics(
     }
     if cli {
         for next in &next {
-            let _ = writeln!(
+            writeln!(
                 text,
                 "next: {}: {}",
                 escape(&next.label),
                 escape(&crate::protocol::person_line(&next.request))
-            );
+            )
+            .expect("writing to a String");
         }
     }
     text
@@ -820,7 +853,7 @@ pub(crate) fn failure(answer: &command_surface::Answer<Value>, color: bool) -> S
         ));
     }
     for line in lines {
-        let _ = writeln!(out, "polylogue: {line}");
+        writeln!(out, "polylogue: {line}").expect("writing to a String");
     }
     out
 }
@@ -894,21 +927,23 @@ pub fn idle_summary(summary: &polylogue_engine::RunSummary) -> String {
         ("messages written", work.messages_written),
         ("sessions derived", work.sessions_summarized),
     ] {
-        let _ = writeln!(out, "  {name:<17} {n}");
+        writeln!(out, "  {name:<17} {n}").expect("writing to a String");
     }
     for root in &work.unreadable_roots {
-        let _ = writeln!(
+        writeln!(
             out,
             "  unreadable: {}",
             polylogue_render::terminal::escape(&root.display().to_string())
-        );
+        )
+        .expect("writing to a String");
     }
     for error in &work.errors {
-        let _ = writeln!(
+        writeln!(
             out,
             "  error: {}",
             polylogue_render::terminal::escape(&error.to_string())
-        );
+        )
+        .expect("writing to a String");
     }
     out
 }
@@ -925,23 +960,26 @@ pub fn verification(found: &polylogue_store::verify::Verification, _style: TextS
         counts.blobs,
         counts.blob_bytes
     );
-    let _ = writeln!(
+    writeln!(
         out,
         "blobs checked: {} ({} bytes, {} stored), {} with problems",
         found.blobs.checked, found.blobs.bytes, found.blobs.stored_bytes, found.blobs.mismatched
-    );
+    )
+    .expect("writing to a String");
     let timing = &found.timings;
-    let _ = writeln!(
+    writeln!(
         out,
         "elapsed: rows {} ms, database pages {} ms, blob checks {} ms",
         timing.rows_ms, timing.databases_ms, timing.blobs_ms
-    );
+    )
+    .expect("writing to a String");
     for format in &found.formats {
-        let _ = writeln!(
+        writeln!(
             out,
             "  {:<28} {:>8} inputs {:>9} revisions {:>14} bytes",
             format.format, format.inputs, format.revisions, format.revision_bytes
-        );
+        )
+        .expect("writing to a String");
     }
     let classes = |counts: &[polylogue_store::verify::ClassCount]| {
         counts
@@ -950,38 +988,42 @@ pub fn verification(found: &polylogue_store::verify::Verification, _style: TextS
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let _ = writeln!(out, "observations: {}", classes(&found.observation_classes));
-    let _ = writeln!(out, "revisions: {}", classes(&found.revision_kinds));
+    writeln!(out, "observations: {}", classes(&found.observation_classes))
+        .expect("writing to a String");
+    writeln!(out, "revisions: {}", classes(&found.revision_kinds)).expect("writing to a String");
     for database in &found.databases {
-        let _ = writeln!(
+        writeln!(
             out,
             "{}: {} ({} ms)",
             polylogue_render::terminal::escape(&database.file),
             polylogue_render::terminal::escape(&database.result.join("; ")),
             database.elapsed_ms
-        );
+        )
+        .expect("writing to a String");
     }
     if let Some(manifest) = &found.manifest {
-        let _ = writeln!(
+        writeln!(
             out,
             "manifest: {} revisions hashed from {} bytes",
             manifest.revisions, manifest.bytes_read
-        );
+        )
+        .expect("writing to a String");
     }
     if found.problems.is_empty() {
         out.push_str("no problems\n");
     }
     if let Some(ms) = timing.manifest_ms {
-        let _ = writeln!(out, "manifest elapsed: {ms} ms");
+        writeln!(out, "manifest elapsed: {ms} ms").expect("writing to a String");
     }
     for problem in &found.problems {
         let kind = name_of(&problem.kind);
-        let _ = writeln!(
+        writeln!(
             out,
             "{kind}: {}: {}",
             polylogue_render::terminal::escape(&problem.subject),
             polylogue_render::terminal::escape(&problem.detail)
-        );
+        )
+        .expect("writing to a String");
     }
     out
 }

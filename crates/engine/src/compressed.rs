@@ -310,10 +310,11 @@ impl RolloutCapture {
         let mut record_start = 0;
         if let Some(chain) = &chain {
             let compared = {
-                let _doing = polylogue_store::activity::doing_on(
-                    "comparing a source prefix",
-                    path.display().to_string(),
-                );
+                let _doing: polylogue_store::activity::ActivityGuard =
+                    polylogue_store::activity::doing_on(
+                        "comparing a source prefix",
+                        path.display().to_string(),
+                    );
                 let started = Instant::now();
                 let result =
                     read::compare_stream(&mut stream, chain, blobs, work, blobs.check_encoded());

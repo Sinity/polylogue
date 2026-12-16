@@ -1128,6 +1128,25 @@ fn annotation_data(mut data: serde_json::Value, facts: &LayoutFacts) -> serde_js
     if !facts.methods.is_empty() {
         data["methods"] = json!(facts.methods);
     }
+    if !facts.resolutions.is_empty() {
+        data["resolutions"] = json!(facts.resolutions);
+        data["calibration_count"] = json!(
+            facts
+                .resolutions
+                .values()
+                .filter(|r| matches!(
+                    r,
+                    polylogue_model::read::ForecastResolution::Eligible { .. }
+                ))
+                .count()
+        );
+    }
+    if !facts.rubric_progress.is_empty() {
+        data["rubric_progress"] = json!(facts.rubric_progress);
+    }
+    if !facts.registrations.is_empty() {
+        data["registrations"] = json!(facts.registrations);
+    }
     if !facts.checks.is_empty() {
         data["checks"] = json!(facts.checks);
     }

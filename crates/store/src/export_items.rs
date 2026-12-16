@@ -386,10 +386,14 @@ impl ExportItems {
 impl Drop for ExportItems {
     fn drop(&mut self) {
         if self.kept {
-            if self.scan_group.is_some() {
-                let _ = self.rollback_scan();
+            if self.scan_group.is_some()
+                && let Err(error) = self.rollback_scan()
+            {
+                crate::log!(error, "rolling back export scan: {error}");
             }
-            let _ = self.checkpoint();
+            if let Err(error) = self.checkpoint() {
+                crate::log!(error, "checkpointing export: {error}");
+            }
         }
     }
 }

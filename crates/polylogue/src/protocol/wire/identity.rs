@@ -12,7 +12,7 @@ static CACHE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new
 /// file per executable. Computing one takes tens of milliseconds, more than
 /// a status-bar call's whole budget; the file makes it once per binary.
 pub fn cache_in(directory: std::path::PathBuf) {
-    let _ = CACHE.set(directory);
+    CACHE.get_or_init(|| directory);
 }
 
 /// This build's identity, computed once per process, or read from the
@@ -49,7 +49,8 @@ fn load(cached: Option<&std::path::Path>) -> String {
             .and_then(|()| std::fs::write(&staged, &identity))
             .and_then(|()| std::fs::rename(&staged, file));
         if written.is_err() {
-            let _ = std::fs::remove_file(&staged);
+            // A failed cache write cannot affect the identity computed above.
+            std::fs::remove_file(&staged).ok();
         }
     }
     identity

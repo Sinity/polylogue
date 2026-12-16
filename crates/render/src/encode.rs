@@ -723,10 +723,10 @@ pub(crate) fn trace_lines(card: &polylogue_model::read::TraceCard) -> Vec<String
                 }
                 if !field_groups.is_empty() {
                     let groups = field_groups.iter().map(|group| group.as_str()).collect::<Vec<_>>();
-                    let _ = write!(line, " (contributes {})", groups.join(", "));
+                    write!(line, " (contributes {})", groups.join(", ")).expect("writing to a String");
                 }
                 if let (Some(message), Some(session)) = (stated_message, stated_session) {
-                    let _ = write!(line, " · stated message:{message} in session:{session}");
+                    write!(line, " · stated message:{message} in session:{session}").expect("writing to a String");
                 }
                 line
             }
@@ -1736,12 +1736,18 @@ pub(crate) fn saved_query_item_lines(
             ),
             revision.text.clone(),
         ],
-        SavedQueryItem::SavedResult(kept) => vec![format!(
-            "Saved result: {} · {} rows · {}",
-            kept.result,
-            kept.rows,
-            polylogue_model::local_minute(kept.at, zone)
-        )],
+        SavedQueryItem::SavedResult(kept) => {
+            let mut lines = vec![format!(
+                "Saved result: {} · {} rows · {}",
+                kept.result,
+                kept.rows,
+                polylogue_model::local_minute(kept.at, zone)
+            )];
+            if let Some(evidence) = &kept.registration {
+                lines.push(evidence.to_string());
+            }
+            lines
+        }
         SavedQueryItem::Watch { reference } => vec![reference.as_ref().map_or_else(
             || "Watch: none".into(),
             |reference| format!("Watch: {reference}"),

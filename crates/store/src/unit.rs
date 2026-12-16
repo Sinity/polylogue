@@ -19,8 +19,10 @@ use rusqlite::Connection;
 fn begin_on_main(conn: &Connection) -> Result<()> {
     conn.execute_batch("BEGIN; UPDATE main.meta SET value = value WHERE key = ''")
         .inspect_err(|_| {
-            if !conn.is_autocommit() {
-                let _ = conn.execute_batch("ROLLBACK");
+            if !conn.is_autocommit()
+                && let Err(error) = conn.execute_batch("ROLLBACK")
+            {
+                crate::log!(error, "rollback: {error}");
             }
         })?;
     Ok(())
@@ -93,10 +95,14 @@ impl Drop for Unit<'_> {
         // that changed rows cannot be separated from its batch.
         match self.joined {
             None => {
-                let _ = self.conn.execute_batch("ROLLBACK");
+                if let Err(error) = self.conn.execute_batch("ROLLBACK") {
+                    crate::log!(error, "rollback: {error}");
+                }
             }
             Some(before) if self.conn.total_changes() != before => {
-                let _ = self.conn.execute_batch("ROLLBACK");
+                if let Err(error) = self.conn.execute_batch("ROLLBACK") {
+                    crate::log!(error, "rollback: {error}");
+                }
                 ROLLED_BACK.set(true);
             }
             Some(_) => {}

@@ -1311,23 +1311,53 @@ fn keep_before_recent(tx: &Connection, session: &SessionWrite) -> Result<()> {
     let Some(recent) = recent.map(Key) else {
         return Ok(());
     };
-    if recent <= folded.after {
-        return Ok(());
-    }
-    let valid: Vec<_> = folded
+    // Aggregate values resume from the checkpoint. Intervals, process
+    // lines and links do not: only the rows the next fold reads can write
+    // them. It must reach both newly emitted rows and old rows to remove.
+    let before = session
+        .output
+        .live
+        .first_row()
+        .into_iter()
+        .chain(
+            session
+                .output
+                .links
+                .as_ref()
+                .and_then(links::CallLinks::first_row),
+        )
+        .fold(&recent, std::cmp::min);
+    if folded
         .kept
-        .iter()
-        .filter(|state| state.after < recent)
-        .cloned()
-        .collect();
-    if valid.is_empty() {
+        .first()
+        .is_none_or(|state| &state.after >= before)
+    {
         return Ok(());
     }
-    ordered::keep(tx, session.pk, &folded.after, &valid)?;
+    let stored: Option<Vec<u8>> = tx
+        .prepare_cached(
+            "SELECT min(key) FROM (
+            SELECT min(closed) AS key FROM live_interval WHERE session_pk = ?1 AND closed > ?2
+            UNION ALL SELECT min(opened) FROM live_process WHERE session_pk = ?1 AND opened > ?2
+            UNION ALL SELECT min(ended) FROM live_process WHERE session_pk = ?1 AND ended > ?2
+            UNION ALL SELECT min(row_key) FROM commit_link
+                WHERE session_pk = ?1 AND evidence = 'commit-output' AND row_key > ?2
+            UNION ALL SELECT min(row_key) FROM pull_request_link
+                WHERE session_pk = ?1 AND evidence = 'gh-output' AND row_key > ?2
+        )",
+        )?
+        .query_row(params![session.pk, folded.after.0], |r| r.get(0))?;
+    let stored = stored.map(Key);
+    let before = stored.as_ref().map_or(before, |key| before.min(key));
+    let count = folded.kept.partition_point(|state| &state.after < before);
+    if count == 0 {
+        return Ok(());
+    }
+    ordered::keep(tx, session.pk, &folded.after, &folded.kept[..count])?;
     tx.prepare_cached(
         "UPDATE summary_pending SET from_order = max(from_order, ?2) WHERE session_pk = ?1",
     )?
-    .execute(params![session.pk, recent.0])?;
+    .execute(params![session.pk, before.0])?;
     Ok(())
 }
 

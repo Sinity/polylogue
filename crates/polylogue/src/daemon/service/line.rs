@@ -558,6 +558,7 @@ fn repeated(rows: &Rows, call: &Call<'_>) -> Result<command_surface::RunnableReq
     {
         return Ok(request);
     }
+    request.operation = "rows".into();
     request.arguments = serde_json::to_value(rows).map_err(Failure::internal)?;
     Ok(request)
 }
@@ -961,13 +962,14 @@ fn resolve(given: LineSubject, rows: &Rows, call: &Call<'_>) -> Result<Selection
         LineSubject::Query(text) => Some(text.clone()),
         _ => None,
     };
-    // A fixed Page placement binds the exact saved result itself.
-    let places_result = matches!(
+    // Fixed placements and rubric runs name the kept result itself.
+    let binds_result = matches!(
         &given,
         LineSubject::Reference(Reference::Result { row: None, .. })
-    ) && matches!(steps, [Step::Save(save)] if save.places() && save.fixed && !save.live);
+    ) && (matches!(steps, [Step::Save(save)] if save.places() && save.fixed && !save.live)
+        || matches!(steps,[Step::Note(note)] if note.kind.as_deref()==Some("rubric_run")));
     let result_rows = matches!(&given, LineSubject::Reference(Reference::Result { .. }))
-        && !places_result
+        && !binds_result
         && (steps.len() > 1 || steps.iter().any(|step| step.access() > ToolAccess::Read));
     // Keeping rows as a saved result retains them; placing them on a page
     // takes their references only.
@@ -1106,9 +1108,14 @@ fn chosen(
     else {
         return Err(invalid());
     };
-    let request: command_surface::RunnableRequest =
-        serde_json::from_value(request).map_err(|_| invalid())?;
-    let original: Rows = serde_json::from_value(request.arguments).map_err(|_| invalid())?;
+    // A malformed stored prefix is not an accepted choice. Decoding errors
+    // may quote private arguments from that prefix.
+    let Ok(request) = serde_json::from_value::<command_surface::RunnableRequest>(request) else {
+        return Err(invalid());
+    };
+    let Ok(original) = serde_json::from_value::<Rows>(request.arguments) else {
+        return Err(invalid());
+    };
     if !picking(&original) {
         return Err(invalid());
     }
@@ -1123,7 +1130,7 @@ fn chosen(
     })
 }
 
-fn step_request(line: &str, index: usize) -> String {
+pub(super) fn step_request(line: &str, index: usize) -> String {
     format!("{line}-{}", index + 1)
 }
 

@@ -135,7 +135,11 @@ pub fn delete_index(root: &Path) {
     for suffix in ["", "-wal", "-shm"] {
         let mut path = index.clone().into_os_string();
         path.push(suffix);
-        let _ = fs::remove_file(path);
+        if let Err(error) = fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            panic!("cannot delete fixture index {path:?}: {error}");
+        }
     }
 }
 

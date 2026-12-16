@@ -502,6 +502,7 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
                 probability: Probability(number("0.5")),
                 horizon: Timestamp::parse_rfc3339("2026-11-01T12:00:00Z").unwrap(),
                 resolves_by: "the published result".into(),
+                check: None,
             })),
             K::Judgment => Value::Judgment(Box::new(Judgment {
                 reason: Some("supported".into()),

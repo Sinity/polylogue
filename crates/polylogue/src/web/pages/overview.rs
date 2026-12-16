@@ -68,11 +68,12 @@ fn section(title: &str, listed: &Listed<'_>, always: bool) -> String {
         body.push_str(&rows_or_none(reply));
         body.push_str(&search::section_links(&listed.answer.envelope.next));
     }
-    let _ = write!(
+    write!(
         body,
         "<p class=\"meta\"><code>{}</code></p></section>",
         esc(listed.command)
-    );
+    )
+    .expect("writing to a String");
     body
 }
 
@@ -103,13 +104,14 @@ pub fn home(
                 .ok()
                 .map(|at| format!(" · checked {}", polylogue_model::local_clock(at, &zone)))
                 .unwrap_or_default();
-        let _ = write!(
+        write!(
             body,
             "<p class=\"status-line\" data-headline=\"{}\">{}{}</p>",
             esc(state),
             esc(words),
             esc(&checked)
-        );
+        )
+        .expect("writing to a String");
     }
     let store = &status["store"];
     if store.is_object() {
@@ -149,11 +151,12 @@ pub fn home(
     } else if let Some(error) = status["totals_error"].as_str() {
         // Why there are no figures is the headline's to say; an unreadable
         // total says its own reason.
-        let _ = write!(
+        write!(
             body,
             "<p class=\"view-state\">Totals could not be read: {}</p>",
             esc(error)
-        );
+        )
+        .expect("writing to a String");
     }
     body.push_str(&section("Waiting on you", waiting, false));
     body.push_str(&section("Running", running, false));
@@ -169,14 +172,14 @@ pub fn home(
                 |_| "unknown".to_owned(),
                 |at| polylogue_model::local_minute(at, &zone),
             );
-            let _ = write!(
+            write!(
                 body,
                 "<tr><td><a href=\"/search?q={}\">{}</a></td><td>{}</td><td class=\"time\">{}</td></tr>",
                 encode_id(&format!("origin:{name}")),
                 esc(name),
                 figure(&origin["sessions"]),
                 esc(&latest)
-            );
+            ).expect("writing to a String");
         }
         body.push_str("</tbody></table></div><p class=\"meta\"><a href=\"/search?q=documents\">Browse documents</a></p></section>");
     }

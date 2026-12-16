@@ -387,7 +387,7 @@ fn concurrent_history_does_not_rebind_a_prefix_or_wait_for_the_authored_writer()
                 .unwrap()?;
             handoff.begin_query_run(None, detached, None)
         })();
-        let _ = send.send(result);
+        send.send(result).unwrap();
     });
     let completed = wait.recv_timeout(Duration::from_secs(10));
     fault::release();
