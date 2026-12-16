@@ -317,6 +317,10 @@ pub enum ItemKind {
 pub struct SlotItem {
     /// The slot's own annotation, which `withdraw` takes.
     pub slot: String,
+    /// The slot's exact revision shown, `ROOT@REV`: the base its check-in
+    /// expects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
     /// The heading slot it sits under; none at the top of the page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,

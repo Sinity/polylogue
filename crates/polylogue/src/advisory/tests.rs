@@ -396,6 +396,7 @@ fn a_new_file_annotation_revision_requires_its_own_judgment_and_is_a_distinct_pa
                 value: polylogue_model::annotation::Change::Set(json!("new authored decision")),
                 ..Default::default()
             },
+            patches: Vec::new(),
         },
         Author::Agent(None),
     );

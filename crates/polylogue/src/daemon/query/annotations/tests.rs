@@ -95,6 +95,7 @@ fn notes_are_listed_by_their_current_revision_and_withdrawals_leave_them_out() {
                 value: Change::Set(serde_json::json!("run cargo nextest")),
                 ..Default::default()
             },
+            patches: Vec::new(),
         },
     );
     let agent = Author::Agent(Some(SessionId::parse("codex:x").unwrap()));

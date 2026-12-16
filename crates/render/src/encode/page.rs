@@ -143,6 +143,64 @@ pub(crate) fn preview_omission(evaluation: &SlotQueryEvaluation) -> &'static str
 
 impl<W: Write> Encoder<'_, W> {
     pub(super) fn slot(&mut self, item: &ReadItem, slot: &SlotItem) -> io::Result<()> {
+        if self.working_copy {
+            return self.working_copy_block(item, slot);
+        }
+        self.slot_shows(item, slot)?;
+        self.line(&slot_line(slot))?;
+        writeln!(self.out)
+    }
+
+    /// One slot of a page's working copy, printed by the one working-copy
+    /// printer: headings and authored text as written, anything else as a
+    /// generated region that check-in ignores.
+    fn working_copy_block(&mut self, item: &ReadItem, slot: &SlotItem) -> io::Result<()> {
+        use polylogue_model::markdown::{Block, BlockBody, print_block};
+        let body = match &slot.shows {
+            SlotContent::Heading { text, level } => BlockBody::Heading {
+                level: *level,
+                text: text.clone(),
+            },
+            SlotContent::Text {
+                annotation,
+                annotation_kind,
+                author,
+                text,
+                ..
+            } => BlockBody::Text {
+                annotation: annotation.clone(),
+                label: format!("· {annotation_kind} · by {author}"),
+                text: text.clone(),
+            },
+            other => {
+                let mut shown = Encoder {
+                    out: Vec::new(),
+                    format: Format::Markdown,
+                    options: self.options,
+                    first: true,
+                    zone: self.zone.clone(),
+                    days: Days::default(),
+                    working_copy: false,
+                };
+                shown.slot_shows(item, slot)?;
+                BlockBody::Generated {
+                    label: slot_content_kind(other).into(),
+                    text: String::from_utf8_lossy(&shown.out).trim_end().to_owned(),
+                }
+            }
+        };
+        let block = Block {
+            slot: Some(
+                slot.revision
+                    .clone()
+                    .unwrap_or_else(|| slot.slot.trim_start_matches("annotation:").to_owned()),
+            ),
+            body,
+        };
+        write!(self.out, "\n{}", print_block(&block))
+    }
+
+    fn slot_shows(&mut self, item: &ReadItem, slot: &SlotItem) -> io::Result<()> {
         let md = self.format == Format::Markdown;
         if let Some(caption) = &slot.caption {
             self.line(caption)?;
@@ -276,8 +334,19 @@ impl<W: Write> Encoder<'_, W> {
                 self.line(&format!("Unsupported slot: {reason}"))?;
             }
         }
-        self.line(&slot_line(slot))?;
-        writeln!(self.out)
+        Ok(())
+    }
+}
+
+fn slot_content_kind(shows: &SlotContent) -> &'static str {
+    match shows {
+        SlotContent::Heading { .. } => "heading",
+        SlotContent::Text { .. } => "text",
+        SlotContent::Excerpt { .. } => "excerpt",
+        SlotContent::Card { .. } => "card",
+        SlotContent::Query { .. } => "query",
+        SlotContent::Absent { .. } => "absent",
+        SlotContent::Unsupported { .. } => "unsupported",
     }
 }
 

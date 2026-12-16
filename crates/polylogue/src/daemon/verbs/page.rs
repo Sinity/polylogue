@@ -828,6 +828,132 @@ pub(crate) fn edit(
             value,
             ..AnnotationPatch::default()
         },
+        patches: Vec::new(),
+    })
+}
+
+/// `edit` of a page with its working copy as the text: each block whose
+/// text differs from the exact revision it was read at is revised with its
+/// own text, in one request with one undo line. A block whose base is no
+/// longer current is refused alone; generated regions are not checked in.
+/// The comparison is with the bases the file names, so a retried request
+/// prepares the same write.
+pub(crate) fn check_in(
+    text: &str,
+    page: &RevisionReference,
+    reader: &Reader<'_>,
+) -> Result<UserWrite, Failure> {
+    use polylogue_model::markdown::{BlockBody, parse_working_copy};
+    let copy = parse_working_copy(text).map_err(|error| Failure::bad_value(error.to_string()))?;
+    let found = stored(reader, page)?
+        .ok_or_else(|| Failure::not_found(format!("no page {}", printed(page))))?;
+    let exact = |written: &str, what: &str| -> Result<RevisionReference, Failure> {
+        match Reference::parse(written) {
+            Ok(Reference::Annotation(revision) | Reference::Page(revision))
+                if revision.revision.is_some() =>
+            {
+                Ok(revision)
+            }
+            _ => {
+                let (root, revision) = written.split_once('@').ok_or_else(|| {
+                    Failure::bad_value(format!("{what} {written:?} names no exact revision"))
+                })?;
+                Ok(RevisionReference::exact(
+                    root.to_owned(),
+                    revision.to_owned(),
+                ))
+            }
+        }
+    };
+    let base_fact = |base: &RevisionReference| -> Result<_, Failure> {
+        Ok(reader
+            .annotation(base)?
+            .ok_or_else(|| {
+                Failure::not_found(format!(
+                    "annotation:{}@{} is not stored",
+                    base.root,
+                    base.revision.as_deref().unwrap_or_default()
+                ))
+            })?
+            .fact)
+    };
+    let record = exact(&copy.record, "the header's record")?;
+    if record.root != found.root {
+        return Err(Failure::conflict(format!(
+            "the working copy is of {}, not {}",
+            copy.record,
+            printed(page)
+        )));
+    }
+    let mut bases = Vec::new();
+    let mut patches = Vec::new();
+    let mut set = |base: RevisionReference, value: serde_json::Value| {
+        bases.push(base);
+        patches.push(AnnotationPatch {
+            value: Change::Set(value),
+            ..AnnotationPatch::default()
+        });
+    };
+    let record_fact = base_fact(&record)?;
+    let mut record_value = record_fact.value.clone().unwrap_or_default();
+    if record_value["title"].as_str() != Some(copy.title.as_str()) {
+        record_value["title"] = serde_json::Value::String(copy.title.clone());
+        set(record, record_value);
+    }
+    let mut new = 0;
+    for block in &copy.blocks {
+        match (&block.slot, &block.body) {
+            (_, BlockBody::New { .. }) => new += 1,
+            (_, BlockBody::Generated { .. }) => {}
+            (
+                _,
+                BlockBody::Text {
+                    annotation, text, ..
+                },
+            ) => {
+                let base = exact(annotation, "a text slot's annotation")?;
+                let fact = base_fact(&base)?;
+                let before = fact
+                    .text()
+                    .map(str::to_owned)
+                    .or_else(|| fact.value.as_ref().map(ToString::to_string))
+                    .unwrap_or_default();
+                if before.trim_end() != text.trim_end() {
+                    set(base, super::annotate::edited_value(&fact, text)?);
+                }
+            }
+            (Some(slot), BlockBody::Heading { level, text }) => {
+                let base = exact(slot, "a heading slot")?;
+                let fact = base_fact(&base)?;
+                let mut value = fact.value.clone().unwrap_or_default();
+                let heading = &value["heading"];
+                if heading["text"].as_str() != Some(text.as_str())
+                    || heading["level"].as_u64() != Some(u64::from(*level))
+                {
+                    value["heading"]["text"] = serde_json::Value::String(text.clone());
+                    value["heading"]["level"] = serde_json::json!(level);
+                    set(base, value);
+                }
+            }
+            (None, BlockBody::Heading { .. }) => new += 1,
+        }
+    }
+    if new > 0 {
+        return Err(not_built(
+            "new blocks in a working copy; write them with `note TEXT --section HEADING`",
+            "page-working-copy.md#check-in",
+        )
+        .into());
+    }
+    if bases.is_empty() {
+        return Err(Failure::bad_request(
+            "the working copy is unchanged; nothing to check in",
+        ));
+    }
+    Ok(UserWrite::ReviseAnnotations {
+        bases,
+        patch: AnnotationPatch::default(),
+        patches,
     })
 }
 

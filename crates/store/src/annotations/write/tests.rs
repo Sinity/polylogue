@@ -45,6 +45,7 @@ pub(crate) fn revise(
         conn,
         bases,
         patch,
+        &[],
         WriteContext {
             request,
             counter,
