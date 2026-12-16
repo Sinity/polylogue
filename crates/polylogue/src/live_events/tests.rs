@@ -1101,7 +1101,7 @@ fn raw_byte_paths_and_failed_reads_keep_the_commit_range() {
 
 /// No account, turns or user sessions. Disconnect only the test client's socket.
 #[test]
-#[ignore = "requires an installed codex with app-server --listen unix://"]
+#[ignore = "requires POLYLOGUE_TEST_CODEX pointing to a native codex with app-server --listen unix://"]
 fn a_disposable_codex_app_server_reconnects_and_stops() {
     use std::process::{Child, Command, Stdio};
     struct Server(Child);
@@ -1115,7 +1115,7 @@ fn a_disposable_codex_app_server_reconnects_and_stops() {
     let home = tempfile::tempdir().unwrap();
     let socket = home.path().join("control.sock");
     let mut server = Server(
-        Command::new("codex")
+        Command::new(std::env::var_os("POLYLOGUE_TEST_CODEX").expect("native codex executable"))
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
             .env("HOME", home.path())

@@ -178,7 +178,10 @@ fn shows_catch_up(missing: &[Missing]) -> bool {
     missing.iter().any(|item| {
         matches!(
             item.kind,
-            MissingKind::FilesNotRead | MissingKind::FilesReadAgain | MissingKind::IndexBuilding
+            MissingKind::FilesNotRead
+                | MissingKind::FilesReadAgain
+                | MissingKind::IndexBuilding
+                | MissingKind::Composition
         )
     })
 }
