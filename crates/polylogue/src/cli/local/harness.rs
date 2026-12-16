@@ -51,7 +51,7 @@ const SKILL_HEADER: &str = "---\nname: polylogue\n";
 fn skill() -> String {
     format!(
         "{SKILL_HEADER}description: Search, read, measure and annotate the archive of past AI sessions with Polylogue; use it for what earlier sessions decided, ran, changed, failed or cost.\n---\n\n{}",
-        crate::manual::text()
+        crate::explain::text()
     )
 }
 

@@ -13,7 +13,7 @@ A measure is the last transform of a query, `| measure NAME`, so every measure, 
 - **One definition per figure, one function per rule.** One cost function prices a response; every other cost is a sum of its results. Surfaces never recompute.
 - **Denominators and grain are part of the reply.** Every rate names its denominator, every count names its unit, and figures from different definitions are labelled not comparable.
 - **Computed, not interpreted.** Counts, sums, durations, joins and statistics over recorded structure are in scope. Labels inferred from prose (work kind, phases, success, abandonment) are not, because they would claim what the records do not show.
-- **No umbrella category.** Users see fields, units, measures and reports. The code's name for a stored or computed product is *derivation*, and the current generated reference page is [Derived data](derived.md).
+- **No umbrella category.** Users see fields, units, measures and reports. The code's name for a stored or computed product is *derivation*, and the current generated reference page is `polylogue help derived`.
 - **Measurement is the query language plus named computations.** Anything a pipeline can express is a pipeline. A measure exists only for what pipelines cannot express: windows, forecasts, survival, level changes, transitions, ranking.
 - **Every number reaches every surface the same way,** through the operation table; `--explain` prints the pipeline behind a report.
 - **Precise accounting with existing libraries.** Use established libraries for token counting and cost tracking.
@@ -83,7 +83,7 @@ Derived data is kept current through one path, with no separate pass and no refr
 
 ### The declaration
 
-Every stored summary declares its name, version and kind beside its code, and every product's construct is declared in `polylogue_model::derived`, from which `docs/derived.md` is generated:
+Every stored summary declares its name, version and kind beside its code, and every product's construct is declared in `polylogue_model::derived`, from which `polylogue help derived` is generated:
 
 ```rust
 struct Summary {
@@ -113,9 +113,9 @@ struct Construct {
 ```
 
 - Read-time fields, units, measures and aggregates carry the same `Construct` in their registries.
-- The current [derived-data reference](derived.md) is rendered from the declarations and registries; a test fails when a stored table has no declaration or a declaration has no entry.
+- The current derived-data reference (`polylogue help derived`) is rendered from the declarations and registries; a test fails when a stored table has no declaration or a declaration has no entry.
 - A registration test refuses an `Extracted` or `Judged` declaration without a recorded figure, and an `Exact` or `Parameterized` one without a named test.
-- `help fields [UNIT]` and `help --all` serve the catalog to people and agents through the CLI and MCP `help`. Each field's help is its `represents` sentence; its unknown word is its `unknown` rule. A field names its construct, and the first field computed by a construct carries its declaration (`construct_declaration`) without the test and figure references, which belong to `docs/derived.md`.
+- `help fields [UNIT]` and `help --all` serve the catalog to people and agents through the CLI and MCP `help`. Each field's help is its `represents` sentence; its unknown word is its `unknown` rule. A field names its construct, and the first field computed by a construct carries its declaration (`construct_declaration`) without the test and figure references, which belong to `polylogue help derived`.
 
 ### Citation and figures
 

@@ -395,6 +395,7 @@ pub(crate) struct Pick;
 impl Verb for Pick {
     type Step = PickStep;
     const NAME: &'static str = "pick";
+    const EXAMPLES: &'static [&'static str] = &["polylogue 'repo:morrow' pick read"];
     const ROWS: RowRule = RowRule::Any;
     const ACCESS: ToolAccess = ToolAccess::Read;
     const NEEDS_A_PERSON: bool = true;

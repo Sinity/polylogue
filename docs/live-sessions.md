@@ -76,17 +76,4 @@ A subagent's live state is its parent's process plus its own `SubagentStart`/`Su
 
 A mechanism no probe confirmed is refused (`refused`, `unsupported`, naming the harness). A channel is never chosen by trying one and falling back: a failed channel records `not_sent:failed(<reason>)` and nothing else is tried.
 
-What each harness offers (its context-accepting hook events, its permission hook, its headless resume, its own fork for `resume --fork` and whether it lets a running session be reopened in a second client for `resume --anyway` (both planned, not built), and the protocol its hosted sessions run on) is declared once, with the channel function; the hook command reads its context events from the same declarations. The table below is generated from them, and a test keeps it equal to what the function returns: per harness, a session Polylogue observes (its hook installed) and one it hosts, the channel each act takes, or why it is refused.
-
-<!-- channel table: generated from the harness declarations by a test -->
-| Harness | Session | send, running | send, ended | notice | answer | interrupt | resume, ended | context events |
-|---|---|---|---|---|---|---|---|---|
-| claude-code | observed | hook | resume | hook | hook | refused: unsupported | resume | `PostToolUse`, `UserPromptSubmit`, `PermissionRequest` (answers) |
-| claude-code | hosted (claude_stream_json) | protocol | protocol | protocol | protocol | protocol | refused: session_running | `PostToolUse`, `UserPromptSubmit`, `PermissionRequest` (answers) |
-| codex | observed | hook | resume | hook | refused: unsupported | refused: unsupported | resume | `PostToolUse`, `UserPromptSubmit` |
-| codex | hosted (codex_app_server) | protocol | protocol | protocol | protocol | protocol | refused: session_running | `PostToolUse`, `UserPromptSubmit` |
-| gemini-cli | observed | hook | refused: unsupported | hook | refused: unsupported | refused: unsupported | refused: unsupported | `AfterTool`, `BeforeAgent` |
-| gemini-cli | hosted (acp) | protocol | protocol | protocol | protocol | protocol | refused: session_running | `AfterTool`, `BeforeAgent` |
-| hermes | observed | hook | refused: unsupported | hook | refused: unsupported | refused: unsupported | refused: unsupported | `pre_llm_call` |
-| hermes | hosted (acp) | protocol | protocol | protocol | protocol | protocol | refused: session_running | `pre_llm_call` |
-<!-- end of channel table -->
+What each harness offers (its context-accepting hook events, its permission hook, its headless resume, its own fork for `resume --fork` and whether it lets a running session be reopened in a second client for `resume --anyway` (both planned, not built), and the protocol its hosted sessions run on) is declared once, with the channel function; the hook command reads its context events from the same declarations. `polylogue help channels` shows how each act reaches an observed session with its hook installed or a hosted session, including why an act is refused.

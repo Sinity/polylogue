@@ -6,7 +6,7 @@ const OPEN: &str = "<!-- polylogue -->";
 const CLOSE: &str = "<!-- /polylogue -->";
 
 pub(super) fn block() -> String {
-    let card = crate::manual::card();
+    let card = crate::explain::card();
     format!(
         "{OPEN}\n{card}{}{CLOSE}\n",
         if card.ends_with('\n') { "" } else { "\n" }

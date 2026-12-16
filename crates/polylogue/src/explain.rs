@@ -4,8 +4,75 @@
 use crate::commands::{self, COMMANDS};
 use crate::daemon::Failure;
 use polylogue_query::{ast::Unit, fields, units};
-use serde::{Deserialize as _, Serialize};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::fmt::Write;
+
+/// The card every MCP session receives; detail is in `help --all`.
+pub fn card() -> &'static str {
+    include_str!("explain/card.md")
+}
+
+/// The card, the guide, and every tool operation with its CLI spelling,
+/// help and arguments, unlisted ones included, and every verb the tool adds
+/// with its signature.
+pub fn text() -> String {
+    let mut text = format!("{}\n{}", card(), include_str!("explain/guide.md"));
+    let verbs = crate::daemon::verbs::declarations();
+    for &tool in crate::commands::ToolAccess::ALL {
+        writeln!(text, "\n### `{}`\n", tool.name()).expect("writing to a String cannot fail");
+        for verb in verbs.verbs() {
+            if verb.offered_to_agents() && verb.access() == tool.surface() {
+                writeln!(text, "- step `{}`: {}", verb.signature(), verb.sentence())
+                    .expect("writing to a String cannot fail");
+            }
+        }
+        for command in crate::mcp::operations(tool) {
+            let arguments: Vec<&str> = crate::commands::declarations()
+                .spec_named(command.name)
+                .map(|spec| spec.arguments.as_slice())
+                .unwrap_or_default()
+                .iter()
+                .filter(|arg| !arg.calling_process && arg.name != "request_id")
+                .map(|arg| arg.name.as_str())
+                .collect();
+            // The line has no command word: its CLI form is the selection
+            // and its verbs.
+            let cli = if command.cli == crate::commands::Cli::Line {
+                "polylogue 'SELECTION' [VERB …]".to_owned()
+            } else {
+                format!("polylogue {}", command.cli_words().join(" "))
+            };
+            writeln!(
+                text,
+                "- `{}` (CLI `{cli}`): {}; arguments: {}",
+                command.name,
+                command.help,
+                if arguments.is_empty() {
+                    "none".to_owned()
+                } else {
+                    arguments.join(", ")
+                }
+            )
+            .expect("writing to a String cannot fail");
+        }
+    }
+    for command in COMMANDS
+        .iter()
+        .filter(|row| row.cli == commands::Cli::Subcommand)
+    {
+        if let Some(page) = command_help(command.name) {
+            text.push('\n');
+            text.push_str(&print(&page, command_surface::TextStyle::Plain));
+        }
+    }
+    for verb in verbs.verbs() {
+        text.push('\n');
+        text.push_str(&print(&verb_help(verb), command_surface::TextStyle::Plain));
+    }
+    text
+}
 
 const SYNTAX: &str = "FIELD:VALUE matches by the field's kind; * includes every value, including unknown; unknown matches missing values. Comparisons use = != < <= > >=. Adjacent conditions and uppercase AND mean both, OR means either, NOT or - negates; parentheses group conditions. exists UNIT(CONDITION) tests related rows; count(UNIT where CONDITION) compares their count. seq(CONDITION -> CONDITION) follows tool calls. FIELD in (QUERY) matches a grouped query's values. Pipe transforms sort by, group by, agg, count, limit, offset, distinct and matches shape rows; a unit transform selects related rows; union, intersect, except and fuse combine queries; measure ends a sessions query.";
 
@@ -15,32 +82,81 @@ const SYNTAX: &str = "FIELD:VALUE matches by the field's kind; * includes every 
 pub fn help(arguments: &Value, cursor: Option<&str>) -> Result<Value, Failure> {
     let arguments = crate::protocol::help::Arguments::deserialize(arguments)
         .map_err(|error| Failure::bad_request(error.to_string()))?;
+    serde_json::to_value(page(arguments, cursor)?).map_err(Failure::internal)
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub(crate) enum HelpPage {
+    Reference {
+        manual: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        capabilities: Vec<Value>,
+    },
+    Verb {
+        verb: String,
+        signature: String,
+        arguments: Vec<command_surface::ArgumentSpec>,
+        fields: Value,
+        examples: Vec<String>,
+    },
+    Command {
+        command: String,
+        rows: Vec<CommandHelp>,
+    },
+    Catalog {
+        subject: String,
+        unit: Option<String>,
+        entries: Vec<Value>,
+        total: usize,
+        next: Option<String>,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct CommandHelp {
+    name: String,
+    help: String,
+    reason: String,
+    arguments: Vec<command_surface::ArgumentSpec>,
+    examples: Vec<String>,
+}
+
+pub(crate) fn page(
+    arguments: crate::protocol::help::Arguments,
+    cursor: Option<&str>,
+) -> Result<HelpPage, Failure> {
     if arguments.all {
-        return Ok(json!({"manual": crate::manual::text()}));
+        let capabilities = entries("capabilities", None).map_err(Failure::internal)?;
+        return Ok(HelpPage::Reference {
+            manual: text(),
+            capabilities,
+        });
     }
     let Some(topic) = arguments.topic.as_deref() else {
-        return Ok(json!({"manual": summary()}));
+        return Ok(HelpPage::Reference {
+            manual: summary(),
+            capabilities: Vec::new(),
+        });
     };
     let subject = match topic {
-        "units" | "fields" | "transforms" | "capabilities" | "views" => topic,
+        "units" | "fields" | "transforms" | "capabilities" | "views" | "origins" | "settings"
+        | "channels" | "derived" | "kinds" | "saved" | "keys" => topic,
         "query" => "syntax",
         // Help and completion name the brief's forms by what they do.
-        "takeover" | "recall" => return help(&json!({"topic": "brief"}), cursor),
-        "kinds" | "keys" | "saved" => {
-            return Err(
-                crate::protocol::not_built(&format!("help {topic}"), "terminal.md#help").into(),
+        "takeover" | "recall" => {
+            return page(
+                crate::protocol::help::Arguments {
+                    topic: Some("brief".into()),
+                    ..arguments
+                },
+                cursor,
             );
         }
         _ => {
             let steps = crate::daemon::verbs::declarations();
             if let Some(verb) = steps.verbs().iter().find(|verb| verb.verb() == topic) {
-                return Ok(json!({
-                    "verb": topic,
-                    "signature": verb.signature(),
-                    "arguments": verb.arguments(),
-                    "fields": verb.input_schema()["properties"],
-                    "examples": crate::daemon::verbs::examples(topic),
-                }));
+                return Ok(verb_help(verb));
             }
             if commands::is_cli_command(topic.split(' ').next().unwrap_or(topic))
                 && let Some(help) = command_help(topic)
@@ -48,42 +164,56 @@ pub fn help(arguments: &Value, cursor: Option<&str>) -> Result<Value, Failure> {
                 return Ok(help);
             }
             return Err(Failure::bad_value(format!(
-                "help {topic}: no such topic, verb or command; topics: query, units, fields, transforms, views, capabilities"
+                "help {topic}: no such topic, verb or command; topics: query, units, fields, transforms, views, capabilities, origins, settings, channels, derived, kinds, saved, keys"
             )));
         }
     };
-    answer(
+    declarations(
         subject,
         arguments.unit.as_deref(),
         arguments.page_size,
         cursor,
     )
+    .map_err(Failure::bad_request)
+}
+
+fn verb_help(verb: &command_surface::StepDeclaration) -> HelpPage {
+    HelpPage::Verb {
+        verb: verb.verb().into(),
+        signature: verb.signature(),
+        arguments: verb.arguments().to_vec(),
+        fields: verb.input_schema()["properties"].clone(),
+        examples: crate::daemon::verbs::examples(verb.verb())
+            .iter()
+            .map(|e| e.to_string())
+            .collect(),
+    }
 }
 
 /// `help COMMAND`: each row of the command (`dev` has several) with its
 /// sentence, why it is a command, its options and its examples.
-fn command_help(command: &str) -> Option<Value> {
-    let rows: Vec<Value> = COMMANDS
+fn command_help(command: &str) -> Option<HelpPage> {
+    let rows: Vec<CommandHelp> = COMMANDS
         .iter()
         .filter(|row| {
             matches!(row.cli, commands::Cli::Subcommand | commands::Cli::Hidden)
                 && (row.name == command || row.name.starts_with(&format!("{command} ")))
         })
-        .map(|row| {
-            let arguments: Vec<_> = crate::cli::arguments_of(row)
+        .map(|row| CommandHelp {
+            name: row.name.into(),
+            help: row.help.into(),
+            reason: row.reason.into(),
+            arguments: crate::cli::arguments_of(row)
                 .into_iter()
-                .map(|argument| argument.spec)
-                .collect();
-            json!({
-                "name": row.name,
-                "help": row.help,
-                "reason": row.reason,
-                "arguments": arguments,
-                "examples": row.examples,
-            })
+                .map(|a| a.spec)
+                .collect(),
+            examples: row.examples.iter().map(|e| e.to_string()).collect(),
         })
         .collect();
-    (!rows.is_empty()).then(|| json!({"command": command, "rows": rows}))
+    (!rows.is_empty()).then(|| HelpPage::Command {
+        command: command.into(),
+        rows,
+    })
 }
 
 /// What each view of `read` shows and what it reads, as docs/reading.md
@@ -199,6 +329,7 @@ fn summary() -> String {
         "any line  --explain (how it is read, runs nothing) · --dry-run (what it would do) · --all (every matched row)".to_owned(),
         "words     a word that is also a command runs the command; inner quotes search for it: polylogue '\"status\"'".to_owned(),
         "try       polylogue 'repo:polylogue since:7d'  ·  polylogue @1 note 'jittered backoff' --as decision".to_owned(),
+        "catalog   help origins · help derived · help settings · help channels · help kinds · help keys · help saved".to_owned(),
         "more      polylogue help VERB · help query · help fields · help units · help transforms · help views · help capabilities · help --all".to_owned(),
     ]
     .join("\n")
@@ -207,95 +338,73 @@ fn summary() -> String {
 
 /// A help answer as text: a manual or a line as it is; a verb as its
 /// signature and listed options; a page of declarations as JSON.
-pub fn print(value: &Value, style: command_surface::TextStyle) -> String {
-    if let Some(manual) = value.get("manual").and_then(Value::as_str) {
-        return polylogue_render::terminal::escape(manual);
-    }
-    if let (Some(signature), Some(arguments)) = (
-        value.get("signature").and_then(Value::as_str),
-        value.get("arguments").and_then(Value::as_array),
-    ) {
-        let mut text = format!("{signature}\n");
-        for argument in arguments {
-            if argument.get("listed") == Some(&Value::Bool(false)) {
-                continue;
-            }
-            let name = argument["name"].as_str().unwrap_or_default();
-            let help = argument["help"].as_str().unwrap_or_default();
-            text.push_str(&format!("  {}  {help}\n", name.replace('_', "-")));
+fn details(
+    text: &mut String,
+    arguments: &[command_surface::ArgumentSpec],
+    examples: &[String],
+    command: bool,
+) {
+    for argument in arguments {
+        if !argument.listed {
+            continue;
         }
-        for example in value["examples"].as_array().into_iter().flatten() {
-            if let Some(example) = example.as_str() {
-                text.push_str(&format!("  e.g. {example}\n"));
+        let name = &argument.name;
+        let help = &argument.help;
+        use command_surface::ArgumentForm;
+        let word = match argument.form {
+            _ if !command => name.replace('_', "-"),
+            ArgumentForm::Positional | ArgumentForm::Words | ArgumentForm::Rest => {
+                name.to_uppercase()
             }
-        }
-        return polylogue_render::terminal::escape(&text);
+            _ => format!("--{}", name.replace('_', "-")),
+        };
+        text.push_str(&format!("  {word}  {help}\n"));
     }
-    if let (Some(command), Some(rows)) = (
-        value.get("command").and_then(Value::as_str),
-        value.get("rows").and_then(Value::as_array),
-    ) {
-        let mut text = String::new();
-        for row in rows {
-            let name = row["name"].as_str().unwrap_or(command);
-            text.push_str(&format!(
-                "polylogue {name}\n  {}\n",
-                row["help"].as_str().unwrap_or_default()
-            ));
-            if let Some(reason) = row["reason"].as_str().filter(|reason| !reason.is_empty()) {
-                text.push_str(&format!("  why a command: {reason}\n"));
-            }
-            for argument in row["arguments"].as_array().into_iter().flatten() {
-                if argument.get("listed") == Some(&Value::Bool(false)) {
-                    continue;
-                }
-                let name = argument["name"].as_str().unwrap_or_default();
-                let help = argument["help"].as_str().unwrap_or_default();
-                let word = match argument["form"].as_str() {
-                    Some("positional" | "words" | "rest") => name.to_uppercase(),
-                    _ => format!("--{}", name.replace('_', "-")),
-                };
-                text.push_str(&format!("  {word}  {help}\n"));
-            }
-            for example in row["examples"].as_array().into_iter().flatten() {
-                if let Some(example) = example.as_str() {
-                    text.push_str(&format!("  e.g. {example}\n"));
-                }
-            }
+    if !examples.is_empty() {
+        text.push_str("Examples:\n");
+        for example in examples {
+            text.push_str(&format!("  {example}\n"));
         }
-        return polylogue_render::terminal::escape(&text);
     }
-    if value.get("subject").and_then(Value::as_str) == Some("views") {
-        let mut text = String::new();
-        for entry in value["entries"].as_array().into_iter().flatten() {
-            text.push_str(&format!(
-                "{}  ({})\n  {}\n",
-                entry["view"].as_str().unwrap_or_default(),
-                entry["reads"].as_str().unwrap_or_default(),
-                entry["shows"].as_str().unwrap_or_default()
-            ));
-        }
-        return polylogue_render::terminal::escape(&text);
-    }
-    crate::cli::print::json(value, style)
 }
 
-#[derive(Serialize)]
-struct Page {
-    subject: String,
-    unit: Option<String>,
-    entries: Vec<Value>,
-    total: usize,
-    next: Option<String>,
-}
-
-fn answer(
-    subject: &str,
-    unit: Option<&str>,
-    page_size: Option<u64>,
-    cursor: Option<&str>,
-) -> Result<Value, Failure> {
-    declarations(subject, unit, page_size, cursor).map_err(Failure::bad_request)
+pub(crate) fn print(value: &HelpPage, style: command_surface::TextStyle) -> String {
+    let mut text = String::new();
+    match value {
+        HelpPage::Reference { manual, .. } => return polylogue_render::terminal::escape(manual),
+        HelpPage::Verb {
+            signature,
+            arguments,
+            examples,
+            ..
+        } => {
+            text.push_str(&format!("{signature}\n"));
+            details(&mut text, arguments, examples, false);
+        }
+        HelpPage::Command { rows, .. } => {
+            for row in rows {
+                text.push_str(&format!("polylogue {}\n  {}\n", row.name, row.help));
+                if !row.reason.is_empty() {
+                    text.push_str(&format!("  why a command: {}\n", row.reason));
+                }
+                details(&mut text, &row.arguments, &row.examples, true);
+            }
+        }
+        HelpPage::Catalog {
+            subject, entries, ..
+        } if subject == "views" => {
+            for entry in entries {
+                text.push_str(&format!(
+                    "{}  ({})\n  {}\n",
+                    entry["view"].as_str().unwrap_or_default(),
+                    entry["reads"].as_str().unwrap_or_default(),
+                    entry["shows"].as_str().unwrap_or_default()
+                ));
+            }
+        }
+        HelpPage::Catalog { .. } => return crate::cli::print::json(value, style),
+    }
+    polylogue_render::terminal::escape(&text)
 }
 
 fn declarations(
@@ -303,7 +412,7 @@ fn declarations(
     unit: Option<&str>,
     page_size: Option<u64>,
     cursor: Option<&str>,
-) -> Result<Value, String> {
+) -> Result<HelpPage, String> {
     if unit.is_some() && subject != "fields" {
         return Err("unit applies to fields".into());
     }
@@ -328,7 +437,7 @@ fn declarations(
     }
     let total = entries.len();
     let end = offset.saturating_add(page_size).min(total);
-    Ok(json!(Page {
+    Ok(HelpPage::Catalog {
         subject: subject.into(),
         unit: unit.map(|u| u.name().into()),
         total,
@@ -338,11 +447,48 @@ fn declarations(
             .take(end - offset)
             .collect(),
         next: (end < total).then(|| format!("{prefix}{end}")),
-    }))
+    })
 }
 
 fn entries(subject: &str, unit: Option<Unit>) -> Result<Vec<Value>, String> {
     Ok(match subject {
+        "origins" => polylogue_sources::ORIGINS.iter().map(|o|json!({
+            "name":o.name,"root":o.root.default,"environment":o.root.env,"locations":o.locations
+        })).collect(),
+        "derived" => polylogue_model::derived::PRODUCTS.iter().map(|product| {
+            let mut entry=json!(product);
+            entry["tests"]=json!(product.tests);
+            entry["figures"]=json!(product.figures);
+            entry
+        }).collect(),
+        "settings" => polylogue_model::settings::CATALOG.iter().map(|item|json!(item)).collect(),
+        "keys" => vec![json!({"picker":crate::cli::picker::footer("")})],
+        "saved" => polylogue_model::saved_queries::SHIPPED_QUERIES.iter().map(|q|json!({"name":q.name,"query":q.text,"help":q.help})).collect(),
+        "kinds" => polylogue_model::annotation::AnnotationKind::ALL.iter().map(|kind| {
+            let spec=kind.spec();
+            json!({"name":kind.as_str(),"key":format!("{:?}",spec.key),"about":format!("{:?}",spec.about),"value":format!("{:?}",spec.value)})
+        }).collect(),
+        "channels" => {
+            use polylogue_model::live::{LiveState,channel::{HARNESSES,SessionAct,declared_probe,channel}};
+            let mut rows=Vec::new();
+            for harness in HARNESSES {
+                for hosted in [false,true] {
+                    if hosted && harness.host.is_none() {continue;}
+                    let probe=declared_probe(harness,hosted);
+                    let route=|act,state|match channel(act,state,&probe) {
+                        Ok(c)=>json!(c.as_str()),
+                        Err(e)=>json!({"refused":e.reason}),
+                    };
+                    let send=SessionAct::Send{live:false};
+                    rows.push(json!({"harness":harness.name,"hosted":hosted,"protocol":harness.host.filter(|_|hosted).map(|p|p.as_str()),
+                        "send_running":route(send,LiveState::Working),"send_ended":route(send,LiveState::Ended),
+                        "notice":route(SessionAct::Notice,LiveState::Working),"answer":route(SessionAct::Answer,LiveState::Waiting),
+                        "interrupt":route(SessionAct::Interrupt,LiveState::Working),"resume":route(SessionAct::Resume,LiveState::Ended),
+                        "context_events":harness.mail_events,"permission_hook":harness.permission_hook}));
+                }
+            }
+            rows
+        },
         "syntax" => {
             let catalog = polylogue_query::catalog::catalog(&[]);
             let keywords: Vec<_> = polylogue_query::catalog::FUNCTIONS.iter().copied()

@@ -1,5 +1,22 @@
 use super::*;
 
+fn answer(
+    subject: &str,
+    unit: Option<&str>,
+    page_size: Option<u64>,
+    cursor: Option<&str>,
+) -> Result<Value, Failure> {
+    let topic = if subject == "syntax" {
+        "query"
+    } else {
+        subject
+    };
+    help(
+        &json!({"topic":topic,"unit":unit,"page_size":page_size}),
+        cursor,
+    )
+}
+
 fn explain(expression: Option<&str>) -> crate::test_daemon::Call {
     crate::test_daemon::Call::new(
         "rows",
@@ -290,5 +307,108 @@ fn transforms_list_every_measure_with_its_help() {
             .find(|entry| entry["name"] == name)
             .unwrap_or_else(|| panic!("{name} is not listed"));
         assert_eq!(entry["help"], m.help);
+    }
+}
+
+#[test]
+fn help_topics_print_declared_registries() {
+    for (topic, expected) in [
+        ("origins", "codex"),
+        ("derived", "session_span"),
+        ("settings", "browser.actions"),
+        ("channels", "codex_app_server"),
+        ("kinds", "highlight"),
+        ("keys", "Tab mark"),
+        (
+            "saved",
+            polylogue_model::saved_queries::SHIPPED_QUERIES[0].name,
+        ),
+    ] {
+        let page = help(&json!({"topic":topic,"page_size":10000}), None).unwrap();
+        let text = print(
+            &serde_json::from_value(page).unwrap(),
+            command_surface::TextStyle::Plain,
+        );
+        assert!(text.contains(expected), "{topic} missing {expected}");
+    }
+}
+
+#[test]
+fn help_all_json_lists_every_operation_and_step_schema() {
+    let all = help(&json!({"all":true}), None).unwrap();
+    let entries = all["capabilities"].as_array().unwrap();
+    for op in commands::declarations().descriptions() {
+        let row = entries
+            .iter()
+            .find(|e| e["kind"] == "command" && e["name"] == op.spec.name)
+            .unwrap();
+        assert!(row["arguments"].is_object(), "{}", op.spec.name);
+        assert!(row["answer"].is_object(), "{}", op.spec.name);
+    }
+    for verb in crate::daemon::verbs::declarations().verbs() {
+        assert!(
+            entries.iter().any(|row| row["kind"] == "verb"
+                && row["name"] == verb.verb()
+                && row["arguments"].is_object()),
+            "{}",
+            verb.verb()
+        );
+    }
+}
+
+#[test]
+fn the_manual_lists_each_tool_with_its_operations_and_arguments() {
+    let manual = text();
+    assert!(manual.starts_with(card()));
+    // Each operation is listed under its own tool's heading, which is the
+    // last occurrence of the heading (the guide comes first).
+    let section = |tool: crate::commands::ToolAccess| {
+        let heading = format!("\n### `{}`\n", tool.name());
+        let start = manual
+            .rfind(&heading)
+            .unwrap_or_else(|| panic!("{} has no section", tool.name()))
+            + heading.len();
+        let rest = &manual[start..];
+        &rest[..rest.find("\n### `").unwrap_or(rest.len())]
+    };
+    for &tool in crate::commands::ToolAccess::ALL {
+        let body = section(tool);
+        for command in crate::mcp::operations(tool) {
+            let cli = if command.cli == crate::commands::Cli::Line {
+                "polylogue 'SELECTION' [VERB …]".to_owned()
+            } else {
+                format!("polylogue {}", command.cli_words().join(" "))
+            };
+            let prefix = format!("- `{}` (CLI `{cli}`): ", command.name);
+            let line = body
+                .lines()
+                .find(|line| line.starts_with(&prefix))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{} has no runnable CLI spelling under {}",
+                        command.name,
+                        tool.name()
+                    )
+                });
+            // Every argument is named, unlisted ones included.
+            let (_, named) = line.rsplit_once("; arguments: ").unwrap();
+            let named: Vec<&str> = named.split(", ").collect();
+            let input = &crate::commands::declarations()
+                .descriptions()
+                .iter()
+                .find(|description| description.spec.name == command.name)
+                .unwrap()
+                .input_schema;
+            for name in input["properties"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(name, _)| name)
+            {
+                if name != "request_id" {
+                    assert!(named.contains(&name.as_str()), "{} {}", command.name, name);
+                }
+            }
+        }
     }
 }

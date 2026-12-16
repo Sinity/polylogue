@@ -191,7 +191,7 @@ fn expiry_at_completion_never_returns_a_partial_success() {
     let limit = ReadLimit::new(Duration::from_millis(10), Default::default());
     let response = within_limit(&limit, true, false, "status", &|| None, || {
         std::thread::sleep(Duration::from_millis(20));
-        super::super::service::ok(serde_json::json!({"count": 123}))
+        command_surface::Answer::ok(serde_json::json!({"count": 123}))
     });
     assert!(
         matches!(response, command_surface::Answer { outcome: command_surface::Outcome::Error(ref error), .. } if error.code.as_deref() == Some("deadline_exceeded"))
@@ -268,7 +268,7 @@ fn write_requests_do_not_enter_a_read_scope_even_with_an_expired_cancelled_limit
         );
         let response = within_limit(&limit, false, false, "write", &|| None, || {
             assert!(ReadLimit::current().is_none());
-            super::super::service::ok(serde_json::json!({"done": true}))
+            command_surface::Answer::ok(serde_json::json!({"done": true}))
         });
         assert_eq!(
             crate::test_answers::ok(response),
@@ -384,7 +384,7 @@ fn a_read_first_write_whose_deadline_passes_after_handoff_answers_its_write() {
         assert!(ReadLimit::current().is_none(), "the read phase ended");
         // The writer's commit outlasts the read deadline.
         std::thread::sleep(Duration::from_millis(100));
-        crate::daemon::service::ok(serde_json::json!({"written": true}))
+        command_surface::Answer::ok(serde_json::json!({"written": true}))
     });
     assert_eq!(
         crate::test_answers::ok(response),

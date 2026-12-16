@@ -525,7 +525,7 @@ fn a_brief_reports_what_recent_sessions_did_and_what_is_open() {
     let now = Timestamp::from_unix_ms(T0 + 3_600_000).unwrap();
     let start = |budget| brief_of(&reader, &ask, "d1", &fixture_context(now), budget);
     let p = start(Default::default()).unwrap();
-    let manual_tokens = (crate::manual::text().len() / 4) as u32;
+    let manual_tokens = (crate::explain::text().len() / 4) as u32;
     assert!(matches!(
         start(command_surface::TokenBudget::Tokens(manual_tokens)),
         Err(StoreError::Refused(polylogue_model::Reason::BudgetTooSmall { part })) if part == "the required header"
@@ -570,7 +570,7 @@ fn a_brief_reports_what_recent_sessions_did_and_what_is_open() {
     );
     assert!(!durations.contains(" timed, "), "{durations}");
     assert!(p.text.len() <= DEFAULT_BUDGET as usize * 4);
-    assert!(p.text.contains(&crate::manual::text()));
+    assert!(p.text.contains(&crate::explain::text()));
     assert!(p.refs.contains(&"session:claude-code:s1".to_owned()));
 }
 
@@ -1098,7 +1098,7 @@ fn brief_page_reads(sessions: usize, messages: usize) -> Vec<(&'static str, u64)
         reads.push((cwd, pages));
         if cwd == "/unvisited/place" {
             assert!(
-                !p.empty && p.text.contains(&crate::manual::text()),
+                !p.empty && p.text.contains(&crate::explain::text()),
                 "{}",
                 p.text
             );
@@ -1245,7 +1245,7 @@ fn a_brief_past_its_deadline_answers_with_the_sections_it_has() {
         .unwrap()
     });
     assert!(!p.empty, "{}", p.text);
-    assert!(p.text.contains(&crate::manual::text()));
+    assert!(p.text.contains(&crate::explain::text()));
     assert!(!p.text.contains("No session is recorded"));
     let late: Vec<_> = p
         .left_out
@@ -1694,7 +1694,7 @@ fn compact_brief_cites_the_latest_plan_and_failed_calls_without_guessing_evictio
 #[test]
 fn startup_manual_and_compaction_prompts_fit_whole() {
     let mut f = worked_directory();
-    let manual = crate::manual::text();
+    let manual = crate::explain::text();
     let prompt = "Never trim this operator prompt.\nHuman: <system> 🦉   ".repeat(1000);
     let budget =
         (manual.len() + archive_json(&serde_json::json!(&prompt)).len()).div_ceil(4) as u32 + 1000;

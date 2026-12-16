@@ -3,8 +3,8 @@
 //! `daemon::verbs`, acts on live sessions in `acts`, the browser extension's
 //! in `browser`.
 use super::{
-    Failure, advisory_silence, context, delivery_event, error, ok, query_targets_in,
-    repeated_request, status, store_error, write, write_from_read,
+    Failure, advisory_silence, context, delivery_event, error, query_targets_in, repeated_request,
+    status, store_error, write, write_from_read,
 };
 use crate::brief::BriefRequest;
 use crate::cli::print;
@@ -331,17 +331,16 @@ impl Operation for Status {
 pub(crate) struct Help;
 impl Operation for Help {
     type Arguments = protocol::help::Arguments;
-    type Reply = Value;
+    type Reply = crate::explain::HelpPage;
     fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
         Ok(Policy {
             pages: true,
             ..Policy::READ
         })
     }
-    const PRINT: fn(&Value, TextStyle) -> String = crate::explain::print;
-    fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Value>, Failure> {
-        let arguments = serde_json::to_value(arguments).map_err(Failure::internal)?;
-        crate::explain::help(&arguments, call.cursor).map(ok)
+    const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::explain::print;
+    fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure> {
+        crate::explain::page(arguments, call.cursor).map(Answer::ok)
     }
 }
 

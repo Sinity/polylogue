@@ -58,7 +58,7 @@ fn install(startup: &Startup, harness: &str, extra: &[&str]) -> (ExitCode, Vec<u
 fn expected_block() -> String {
     format!(
         "<!-- polylogue -->\n{}<!-- /polylogue -->\n",
-        crate::manual::card()
+        crate::explain::card()
     )
 }
 

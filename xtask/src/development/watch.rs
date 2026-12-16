@@ -20,8 +20,6 @@ const INPUTS: &[&str] = &[
     "crates",
     "xtask",
     "examples/morrow",
-    "docs/agent-guide.md",
-    "docs/agent-manual.md",
     "extension/native-host.json",
 ];
 

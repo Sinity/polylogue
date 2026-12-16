@@ -537,6 +537,7 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "assistant-event",
+        examples: &["polylogue assistant-event"],
         help: "Store one versioned shell assistant event from standard input",
         reason: "Store the first-party shell assistant's events in the archive and say where they are",
         read_stdin: Some(local::assistant_frame),
@@ -546,6 +547,7 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "rebuild-index",
+        examples: &["polylogue rebuild-index"],
         help: "Build an index from stored inputs while the existing one serves, then install the replacement",
         reason: "Replace the installed index from the archive's originals while capture and reads continue",
         writes: true,
@@ -553,6 +555,7 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "daemon",
+        examples: &["polylogue daemon"],
         help: "Run the daemon in the foreground",
         ..cli(CommandRunner::Local(&Local::Deployment(local::daemon)))
     },
@@ -621,6 +624,9 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "dev import-status",
+        examples: &[
+            "polylogue dev import-status 0000000000000000000000000000000000000000000000000000000000000000",
+        ],
         help: "Check recorded inputs by their BLAKE3 addresses and report their parser and readability state from the serving index",
         reason: "Recover the current state of an import after a lost reply without importing its bytes again",
         ..cli(CommandRunner::Daemon(daemon::<H::ImportStatus>()))
@@ -637,6 +643,7 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "web",
+        examples: &["polylogue web"],
         help: "Open the web reader",
         ..cli(CommandRunner::Local(&Local::Client(local::web)))
     },
@@ -651,6 +658,7 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "mcp",
+        examples: &["polylogue mcp"],
         help: "Serve MCP over stdio",
         ..cli(CommandRunner::Local(&Local::Client(local::mcp)))
     },

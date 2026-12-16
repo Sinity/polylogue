@@ -1812,7 +1812,7 @@ fn session_start(
         );
     if with_manual {
         header.push_str("\nAgent manual:\n");
-        header.push_str(&crate::manual::text());
+        header.push_str(&crate::explain::text());
         header.push('\n');
     }
     header.push_str(&protected_prompts);

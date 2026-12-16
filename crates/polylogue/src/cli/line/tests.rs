@@ -629,9 +629,31 @@ fn a_deadline_written_as_a_duration_is_refused_with_its_milliseconds() {
 }
 
 #[test]
+fn every_listed_command_has_an_example() {
+    // Keep the example block short enough to scan (docs/terminal.md, Help).
+    for row in crate::commands::COMMANDS
+        .iter()
+        .filter(|row| row.cli == crate::commands::Cli::Subcommand)
+    {
+        assert!((1..=4).contains(&row.examples.len()), "{}", row.name);
+        for line in row.examples {
+            let (words, _) = shell_arguments(line);
+            let argv: Vec<_> = std::iter::once("polylogue")
+                .chain(words.iter().map(String::as_str))
+                .collect();
+            let (command, _) =
+                crate::cli::parse(&argv).unwrap_or_else(|error| panic!("{line}: {error}"));
+            assert_eq!(command.name, row.name, "{line}");
+        }
+    }
+}
+
+#[test]
 fn every_verb_example_parses() {
     for verb in crate::daemon::verbs::declarations().verbs() {
-        for line in crate::daemon::verbs::examples(verb.verb()) {
+        let examples = crate::daemon::verbs::examples(verb.verb());
+        assert!((1..=4).contains(&examples.len()), "{}", verb.verb());
+        for line in examples {
             let (words, bytes) = shell_arguments(line);
             let mut parsed =
                 parse(&words, true).unwrap_or_else(|error| panic!("{line}: {}", error.message));

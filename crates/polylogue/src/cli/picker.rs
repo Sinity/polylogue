@@ -203,7 +203,7 @@ fn keys() -> &'static [Key] {
     })
 }
 
-fn footer(enter: &str) -> String {
+pub(crate) fn footer(enter: &str) -> String {
     visible_footer(enter, false)
 }
 

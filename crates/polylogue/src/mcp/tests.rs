@@ -453,7 +453,7 @@ fn server_instructions_are_the_card_naming_every_tool() {
     let temp = tempfile::tempdir().unwrap();
     let info = Peer::start(&HomePaths::of(temp.path())).request(initialize());
     let text = info["result"]["instructions"].as_str().unwrap();
-    assert_eq!(text, crate::manual::card());
+    assert_eq!(text, crate::explain::card());
     for tool in [ToolAccess::Read, ToolAccess::Write, ToolAccess::Act] {
         assert!(text.contains(tool.name()), "{}", tool.name());
     }
@@ -465,7 +465,7 @@ fn server_instructions_are_the_card_naming_every_tool() {
 fn manual_query_examples_compile_through_the_public_command() {
     let w = test_daemon::start("manual query examples");
     let archive = HomePaths::of(&w.daemon.archive.root);
-    let manual = crate::manual::text();
+    let manual = crate::explain::text();
     let mut queries: Vec<&str> = manual
         .split('`')
         .filter(|text| text.starts_with("sessions where ") || text.starts_with("messages where "))
@@ -950,7 +950,7 @@ fn tool_descriptions_name_only_built_options() {
 /// within 800 bytes.
 #[test]
 fn the_server_instructions_fit_their_budget() {
-    let card = crate::manual::card().len();
+    let card = crate::explain::card().len();
     assert!(card <= 800, "the instructions are {card} bytes");
 }
 
@@ -1154,7 +1154,7 @@ fn resources_list_and_read_manual_session_annotation_result() {
     let manual = ask("resources/read", json!({"uri":"polylogue://manual"}));
     assert_eq!(
         manual["result"]["contents"][0]["text"],
-        crate::manual::text()
+        crate::explain::text()
     );
     for (id, step) in [
         (
