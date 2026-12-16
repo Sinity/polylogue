@@ -1435,6 +1435,11 @@ impl IndexWriterThread {
         }
     }
 
+    /// Whether the index is filling from empty.
+    fn filling(&self) -> bool {
+        crate::index::file::IndexStart::recorded(&self.index).is_ok_and(|start| start.is_some())
+    }
+
     /// Whether a session is marked with its composition pending.
     fn composition_pending(&self) -> bool {
         self.index
@@ -1508,9 +1513,13 @@ impl IndexWriterThread {
         if after.content && self.queue_lends_workers() && self.composition_pending() {
             self.composer.wake();
         }
-        if after.derived_from {
-            // The summaries of the sessions this commit touched are computed
-            // beside the rows, newest activity first, without a caller asking.
+        // The summaries of the sessions this commit touched are computed
+        // beside the rows, newest activity first, without a caller asking.
+        // While the index fills from empty they wait for the fill to end:
+        // a long session reaches many batches in no particular order, and
+        // folding it after each one rewrites its transcript from an early
+        // line every time.
+        if after.derived_from && !self.filling() {
             self.summaries
                 .request(summary_thread::SummaryWaiter::Nobody);
         }
@@ -2233,10 +2242,14 @@ impl IndexWriterThread {
                     Ok(cleared)
                 })();
                 match cleared {
-                    Ok(true) => self
-                        .commits
-                        .locked()
-                        .committed(crate::completion::CommittedParts::CONTENT),
+                    Ok(true) => {
+                        self.commits
+                            .locked()
+                            .committed(crate::completion::CommittedParts::CONTENT);
+                        // Every session marked during the fill folds once now.
+                        self.summaries
+                            .request(summary_thread::SummaryWaiter::Nobody);
+                    }
                     Ok(false) => {}
                     Err(error) => {
                         self.after_failed_unit(&error, &[]);
