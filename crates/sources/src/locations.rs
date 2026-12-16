@@ -426,7 +426,6 @@ pub static OWN_STATE: Tool = Tool {
     profiles: None,
     other_roots: &[],
     user_projects: false,
-    parsed_by: None,
     compressed: None,
     root: crate::origin::Root::STATE,
     locations: &[],
