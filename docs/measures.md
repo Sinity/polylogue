@@ -157,7 +157,7 @@ Store: **row** (a column on a parsed row), **session** (stored at session grain)
 | Concurrency | sessions active at once | read | parameterized |
 | Normalized command and command class | `command_norm`, `command_class` | row | extracted |
 | Outcome counts, failure-rate bounds, transitions | `agg failure_rate`, `measure outcomes`, `measure transitions` | read | exact |
-| Reruns | retry chains, fail-then-pass, edits between checks | read | exact |
+| Reruns | failed commands, next attempts and intervening edits | read | exact |
 | Failing checks | `measure failing` | read | exact |
 | Survival | `measure survival` | read | parameterized |
 | Operator interventions | row marks and events; sums | row, read | extracted |
@@ -336,9 +336,9 @@ The clustered intervals themselves are stored per session (`session_active`, sor
 
 **Reruns.** `| measure reruns` pairs each failed normalized command with its next decided attempt in the same session. It shows the session directory when recorded. Consecutive failures form a chain. A pass ends it. The report cites both calls and the message, block position and path of each intervening edit. It makes no claim about what fixed a failure.
 
-Transcript order decides even when clocks are equal or missing. Missing or reversed clocks leave elapsed time and its party breakdown unknown. The same interval rules as session time divide concurrent calls. The model charge covers responses after the failed call through the retry, with unpriced responses counted separately. Overlapping pairs can include the same work and must not be summed.
+Transcript order decides even when clocks are equal or missing. Missing or reversed clocks leave elapsed time and its party breakdown unknown. The same interval rules as session time divide concurrent calls. The model charge covers responses after the failed call through the next attempt, with unpriced responses counted separately. Overlapping pairs can include the same work and must not be summed.
 
-`| measure reruns:tomorrow_at_noon` looks up failures that later passed. It ranks by the number of distinct case-insensitive words shared with the normalized command and failure line, then by most recent failure. The query selection sets the population and time bounds.
+An optional argument supplies words to match against the normalized command and failure line of attempts that later passed. For example, `| measure reruns:tomorrow_at_noon` looks up the failing Morrow test. The report ranks by the number of distinct case-insensitive words shared with the normalized command and failure line, then by most recent failure. The query selection sets the population and time bounds.
 
 On Morrow the independent label for this query is #2, `toolu_0206` followed by `toolu_0208`, with one edit of `src/parse.rs`. The CLI, socket and MCP returned that one pair at rank 1. Precision at 5 is 1/5 with four unfilled places. This single case checks attribution and gives no broader estimate of retrieval quality.
 

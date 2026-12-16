@@ -681,9 +681,9 @@ fn morrow_retries_cite_the_failed_call_edit_and_pass_on_every_surface() {
             .unwrap_or_else(|| panic!("{surface}: {pairs:?}"));
         assert_eq!(pair["command"], "cargo test");
         assert_eq!(pair["outcome"], "later passed");
-        assert_eq!(pair["retry"]["call_id"], "toolu_0208");
+        assert_eq!(pair["next_attempt"]["call_id"], "toolu_0208");
         assert_eq!(pair["edits"].as_array().unwrap().len(), 1);
-        assert_eq!(pair["edits"][0][2], "/home/op/morrow/src/parse.rs");
+        assert_eq!(pair["edits"][0]["path"], "/home/op/morrow/src/parse.rs");
         assert!(pair["model_cost_nusd"].as_i64().unwrap() > 0);
         assert_eq!(pair["unpriced_responses"], 0);
         let total: i64 = pair["parties"]
@@ -705,6 +705,6 @@ fn morrow_retries_cite_the_failed_call_edit_and_pass_on_every_surface() {
         let hits = lookup["data"].as_array().unwrap();
         assert_eq!(hits.len(), 1, "{lookup}");
         assert_eq!(hits[0]["failed"]["call_id"], "toolu_0206");
-        assert_eq!(hits[0]["retry"]["call_id"], "toolu_0208");
+        assert_eq!(hits[0]["next_attempt"]["call_id"], "toolu_0208");
     }
 }
