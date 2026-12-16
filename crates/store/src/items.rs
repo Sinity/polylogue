@@ -3,7 +3,7 @@
 //! session figures.
 use crate::ConnExt as _;
 use crate::read::SessionMessageSource;
-use crate::row::Rows as _;
+use crate::row::{Rows as _, row};
 use crate::summary::lines::LineState;
 use crate::{Reader, Result, StoreError};
 use entry_bytes::{EntryOf, decode};
@@ -13,6 +13,7 @@ use polylogue_model::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{BTreeMap, HashMap};
+use std::ops::ControlFlow;
 
 pub(crate) mod entry_bytes;
 
@@ -112,11 +113,99 @@ pub(crate) fn stored_entries(
     )
 }
 
-/// What a read of stored entries selects: the row, and the message or
-/// event its unit's first row names.
-const ENTRY_SELECT: &str = "SELECT i.position, i.class, i.body, i.call_id, m.id, e.id, i.source_key IS NOT NULL FROM transcript_line i";
-const ENTRY_JOINS: &str =
-    "LEFT JOIN message m ON m.pk = i.message_pk LEFT JOIN event e ON e.pk = i.event_pk";
+macro_rules! transcript_lines {
+    ($filter:literal) => {
+        concat!(
+            "SELECT i.position, i.class, i.body, i.call_id, m.id AS message,
+            e.id AS event, i.source_key IS NOT NULL AS starts_unit FROM transcript_line i
+            LEFT JOIN message m ON m.pk=i.message_pk LEFT JOIN event e ON e.pk=i.event_pk
+            WHERE i.session_pk=?1 AND ",
+            $filter
+        )
+    };
+}
+
+row! {
+    struct TranscriptLine {
+        position: i64,
+        class: i64,
+        body: Vec<u8>,
+        call_id: Option<String>,
+        message: Option<String>,
+        event: Option<String>,
+        starts_unit: bool,
+    }
+    statements {
+        const FORWARD = transcript_lines!("i.position >= ?2 AND i.position < ?3 ORDER BY i.position");
+        const BACKWARD = transcript_lines!("i.position >= ?2 AND i.position < ?3 ORDER BY i.position DESC");
+        const CALL = transcript_lines!("i.call_id = ?2 ORDER BY i.position");
+    }
+}
+
+row! {
+    struct CallPlace {
+        call_id: String,
+        position: i64,
+        class: i64,
+    }
+    statements {
+        const BY_IDS = "SELECT c.call_id, c.position, c.class
+             FROM json_each(?2) j CROSS JOIN transcript_line c
+             WHERE c.session_pk = ?1 AND c.call_id = j.value";
+    }
+}
+
+row! {
+    struct UnitStart {
+        position: i64,
+        body: Vec<u8>,
+        call_id: Option<String>,
+        message: Option<String>,
+    }
+    statements {
+        const BEFORE = "SELECT i.position, i.body, i.call_id, m.id AS message
+                 FROM transcript_line i LEFT JOIN message m ON m.pk = i.message_pk
+                 WHERE i.session_pk = ?1 AND i.position <= ?2 AND i.source_key IS NOT NULL
+                 ORDER BY i.position DESC LIMIT 1";
+    }
+}
+
+row! {
+    struct CountCheckpoint {
+        position: i64,
+        counts: Vec<u8>,
+    }
+    statements {
+        const BEFORE = "SELECT position, counts FROM transcript_line
+                 WHERE session_pk = ?1 AND position <= ?2 AND counts IS NOT NULL
+                 ORDER BY position DESC LIMIT 1";
+    }
+}
+
+row! {
+    struct RecordLocation {
+        input_pk: i64,
+        input: String,
+        chain: Option<i64>,
+        start: Option<i64>,
+        end: Option<i64>,
+    }
+    statements {
+        const EVENT = "SELECT p.input_pk, i.id AS input, p.chain, p.source_start AS start,
+                            p.source_start+p.source_length AS end
+                     FROM event e JOIN event_parse p ON p.pk=e.statement_pk JOIN input_key i ON i.pk=p.input_pk
+                     WHERE e.pk IN (SELECT value FROM json_each(?1))";
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
+    check.row::<TranscriptLine>();
+    check.row::<CallPlace>();
+    check.row::<UnitStart>();
+    check.row::<CountCheckpoint>();
+    check.row::<RecordLocation>();
+}
 
 /// The entries in `range` of one session, forward from its start or
 /// backward from its end, at most `limit` of those whose class `wanted`
@@ -129,18 +218,27 @@ pub(crate) fn read_entries(
     limit: usize,
     wanted: impl Fn(EntryClass) -> bool,
 ) -> Result<Vec<StoredEntry>> {
-    let order = if forward { "" } else { " DESC" };
-    let mut statement = conn.prepare_cached(&format!(
-        "{ENTRY_SELECT} {ENTRY_JOINS}
-         WHERE i.session_pk = ?1 AND i.position >= ?2 AND i.position < ?3 ORDER BY i.position{order}"
-    ))?;
-    let mut rows = statement.query(params![session_pk, range.start, range.end])?;
-    let mut run = ItemRun::new(conn, session_pk);
-    while run.rows.len() < limit
-        && let Some(row) = rows.next()?
-    {
-        run.visit(row, &wanted)?;
+    if limit == 0 {
+        return Ok(Vec::new());
     }
+    let statement = if forward {
+        TranscriptLine::FORWARD
+    } else {
+        TranscriptLine::BACKWARD
+    };
+    let mut run = ItemRun::new(conn, session_pk);
+    let _ = conn.each(
+        &statement,
+        params![session_pk, range.start, range.end],
+        |row| {
+            run.visit(row, &wanted)?;
+            Ok(if run.rows.len() == limit {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        },
+    )?;
     run.finish()
 }
 
@@ -193,27 +291,28 @@ impl<'c> ItemRun<'c> {
         }
     }
 
-    /// Reads one row of [`ENTRY_SELECT`], keeping it when `wanted` accepts
+    /// Reads one row of [`TranscriptLine`], keeping it when `wanted` accepts
     /// its class.
-    fn visit(
-        &mut self,
-        row: &rusqlite::Row<'_>,
-        wanted: &impl Fn(EntryClass) -> bool,
-    ) -> Result<()> {
-        let seq: i64 = row.get(0)?;
-        let class = class_of(row.get(1)?)?;
+    fn visit(&mut self, row: TranscriptLine, wanted: &impl Fn(EntryClass) -> bool) -> Result<()> {
+        let TranscriptLine {
+            position: seq,
+            class,
+            body,
+            call_id,
+            message,
+            event,
+            starts_unit,
+        } = row;
+        let class = class_of(class)?;
         let keep = wanted(class);
-        let message: Option<String> = row.get(4)?;
-        let event: Option<String> = row.get(5)?;
-        let starts_unit: bool = row.get(6)?;
         let place = match (message, event) {
             (Some(id), _) => {
                 self.starts.insert(
                     seq,
                     Some(MessageStart {
                         id,
-                        entry: row.get(2)?,
-                        call_id: row.get(3)?,
+                        entry: body,
+                        call_id: call_id.clone(),
                     }),
                 );
                 RowPlace::MessageStart
@@ -223,7 +322,7 @@ impl<'c> ItemRun<'c> {
                 if !keep {
                     return Ok(());
                 }
-                RowPlace::Event(id, row.get(2)?)
+                RowPlace::Event(id, body)
             }
             (None, None) if starts_unit => {
                 return Err(StoreError::stored_data(format!(
@@ -234,14 +333,14 @@ impl<'c> ItemRun<'c> {
                 if !keep {
                     return Ok(());
                 }
-                RowPlace::Block(row.get(2)?)
+                RowPlace::Block(body)
             }
         };
         if keep {
             self.rows.push(KeptRow {
                 seq,
                 class,
-                call_id: row.get(3)?,
+                call_id,
                 place,
             });
         }
@@ -298,21 +397,16 @@ impl<'c> ItemRun<'c> {
     /// Finds the unit start at or before `seq` in the index, records it and
     /// returns its place.
     fn start_before(&mut self, seq: i64) -> Result<i64> {
-        // Its place, entry, call ID and message ID.
-        type StartRow = (i64, Vec<u8>, Option<String>, Option<String>);
-        let found: Option<StartRow> = self
+        let found = self
             .conn
-            .prepare_cached(
-                "SELECT i.position, i.body, i.call_id, m.id
-                 FROM transcript_line i LEFT JOIN message m ON m.pk = i.message_pk
-                 WHERE i.session_pk = ?1 AND i.position <= ?2 AND i.source_key IS NOT NULL
-                 ORDER BY i.position DESC LIMIT 1",
-            )?
-            .query_row(params![self.session_pk, seq], |row| {
-                <(_, _, _, _)>::try_from(row)
-            })
-            .optional()?;
-        let Some((start, entry, call_id, Some(id))) = found else {
+            .maybe(&UnitStart::BEFORE, params![self.session_pk, seq])?;
+        let Some(UnitStart {
+            position: start,
+            body: entry,
+            call_id,
+            message: Some(id),
+        }) = found
+        else {
             return Err(StoreError::stored_data(format!(
                 "transcript line {seq} follows no message header"
             )));
@@ -422,33 +516,30 @@ impl Reader<'_> {
     /// same input chain, or to how far that chain was parsed.
     pub fn stored_record(&self, table: RecordTable, id: &str) -> Result<Option<StoredRecord>> {
         let conn = self.conn()?;
-        // Input pk, input ID, then the record's chain, start and end.
-        type LocatedRow = (i64, String, Option<i64>, Option<i64>, Option<i64>);
-        let found: Option<LocatedRow> = match table {
+        let found = match table {
             RecordTable::Message => {
                 conn.maybe(&SessionMessageSource::OF_MESSAGE, [id])?
-                    .map(|row| {
-                        (
-                            row.input_pk,
-                            row.input,
-                            Some(row.source_chain),
-                            Some(row.source_start),
-                            Some(row.source_end),
-                        )
+                    .map(|row| RecordLocation {
+                        input_pk: row.input_pk,
+                        input: row.input,
+                        chain: Some(row.source_chain),
+                        start: Some(row.source_start),
+                        end: Some(row.source_end),
                     })
             }
             RecordTable::Event => {
                 let key = crate::row_keys::read_rows(conn, crate::row_keys::Keyed::Event, id)?;
-                conn.prepare_cached(
-                    "SELECT p.input_pk, i.id, p.chain, p.source_start, p.source_start+p.source_length
-                     FROM event e JOIN event_parse p ON p.pk=e.statement_pk JOIN input_key i ON i.pk=p.input_pk
-                     WHERE e.pk IN (SELECT value FROM json_each(?1))",
-                )?
-                .query_row([key], |row| <(_, _, _, _, _)>::try_from(row))
-                .optional()?
+                conn.maybe(&RecordLocation::EVENT, [key])?
             }
         };
-        let Some((input_pk, input, Some(chain), Some(start), end)) = found else {
+        let Some(RecordLocation {
+            input_pk,
+            input,
+            chain: Some(chain),
+            start: Some(start),
+            end,
+        }) = found
+        else {
             return Ok(None);
         };
         let end = match end.filter(|end| *end > start) {
@@ -550,17 +641,15 @@ impl Reader<'_> {
     /// first entry and the unit's entries before it.
     pub fn item_counts_before(&self, session_pk: i64, seq: u64) -> Result<ItemCounts> {
         let conn = self.conn()?;
-        let unit: Option<(i64, Vec<u8>)> = conn
-            .prepare_cached(
-                "SELECT position, counts FROM transcript_line
-                 WHERE session_pk = ?1 AND position <= ?2 AND counts IS NOT NULL
-                 ORDER BY position DESC LIMIT 1",
-            )?
-            .query_row(params![session_pk, position(seq)?], |row| {
-                <(_, _)>::try_from(row)
-            })
-            .optional()?;
-        let Some((first, counts)) = unit else {
+        let unit = conn.maybe(
+            &CountCheckpoint::BEFORE,
+            params![session_pk, position(seq)?],
+        )?;
+        let Some(CountCheckpoint {
+            position: first,
+            counts,
+        }) = unit
+        else {
             return Ok(ItemCounts::default());
         };
         let mut counts = decode_counts(&counts)?;
@@ -715,20 +804,16 @@ impl Reader<'_> {
     /// The lines of a session with a provider call ID, read in transcript order.
     pub fn item_calls(&self, session_pk: i64, call_id: &str) -> Result<Vec<StoredEntry>> {
         let conn = self.conn()?;
-        let mut line = conn.prepare_cached(&format!(
-            "{ENTRY_SELECT} {ENTRY_JOINS}
-             WHERE i.session_pk = ?1 AND i.call_id = ?2 ORDER BY i.position"
-        ))?;
-        let mut rows = line.query(params![session_pk, call_id])?;
         let mut out = Vec::new();
         // Gaps between call lines can contain other messages.
-        while let Some(row) = rows.next()? {
+        let _ = conn.each(&TranscriptLine::CALL, params![session_pk, call_id], |row| {
             #[cfg(any(test, feature = "fixture"))]
             ENTRIES_DECODED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut run = ItemRun::new(conn, session_pk);
             run.visit(row, &|_| true)?;
             out.extend(run.finish()?);
-        }
+            Ok(ControlFlow::Continue(()))
+        })?;
         Ok(out)
     }
 
@@ -743,22 +828,20 @@ impl Reader<'_> {
             return Ok(places);
         }
         let conn = self.conn()?;
-        let mut statement = conn.prepare_cached(
-            "SELECT c.call_id, c.position, c.class
-             FROM json_each(?2) j CROSS JOIN transcript_line c
-             WHERE c.session_pk = ?1 AND c.call_id = j.value",
+        let _ = conn.each(
+            &CallPlace::BY_IDS,
+            params![session_pk, serde_json::to_string(call_ids)?],
+            |row| {
+                if class_of(row.class)?.is_call() {
+                    let seq = counter(row.position)?;
+                    places
+                        .entry(row.call_id)
+                        .and_modify(|held: &mut u64| *held = (*held).min(seq))
+                        .or_insert(seq);
+                }
+                Ok(ControlFlow::Continue(()))
+            },
         )?;
-        let mut rows = statement.query(params![session_pk, serde_json::to_string(call_ids)?])?;
-        while let Some(row) = rows.next()? {
-            if !class_of(row.get(2)?)?.is_call() {
-                continue;
-            }
-            let seq = counter(row.get(1)?)?;
-            places
-                .entry(row.get::<_, String>(0)?)
-                .and_modify(|held: &mut u64| *held = (*held).min(seq))
-                .or_insert(seq);
-        }
         Ok(places)
     }
 }

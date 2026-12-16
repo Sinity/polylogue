@@ -75,3 +75,34 @@ fn counts_blob_lists_each_class_once() {
         Err(StoreError::StoredValue { column: None, .. })
     ));
 }
+
+#[test]
+fn a_reverse_window_recovers_the_skipped_message_header_and_stops_at_one_line() {
+    use crate::fixture::writer::{WriterArchive, prose};
+
+    let mut fixture = WriterArchive::new();
+    let mut messages = prose("selected", 1, 10, "first");
+    messages.extend(prose("selected", 2, 20, "second"));
+    fixture.write("selected", messages);
+    let pool = crate::ReadPool::open(&fixture.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let conn = reader.conn().unwrap();
+    let session = conn
+        .query_row("SELECT pk FROM session", [], |row| row.get(0))
+        .unwrap();
+    let last = read_entries(conn, session, 0..i64::MAX, false, 1, |_| true).unwrap();
+    assert_eq!(last.len(), 1);
+    assert_eq!(
+        last[0].entry.key,
+        polylogue_model::read::EntryKey::Message {
+            message: MessageId::parse("claude-code:selected-p2").unwrap(),
+            block: Some(0)
+        }
+    );
+    assert_eq!(last[0].entry.at, Some(20));
+    assert!(
+        read_entries(conn, session, 0..i64::MAX, false, 0, |_| true)
+            .unwrap()
+            .is_empty()
+    );
+}

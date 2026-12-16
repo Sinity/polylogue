@@ -561,14 +561,21 @@ pub(crate) struct ContentRange {
     pub(crate) length: i64,
 }
 
-/// A stored piece that may be followed by a second one, its data: a block's
-/// body and its structured value, or an event's fields and its data.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ContentPiece {
-    pub(crate) group: i64,
-    pub(crate) start: i64,
-    pub(crate) length: i64,
-    pub(crate) data_length: Option<i64>,
+crate::row::row! {
+    /// A stored piece that may be followed by a second one, its data: a block's
+    /// body and its structured value, or an event's fields and its data.
+    #[derive(Copy, Eq)]
+    pub(crate) struct ContentPiece {
+        pub(crate) group: i64,
+        pub(crate) start: i64,
+        pub(crate) length: i64,
+        pub(crate) data_length: Option<i64>,
+    }
+
+    statements {
+        pub(crate) const BLOCK = "SELECT content_group AS [group], content_start AS start,
+            content_length AS length, data_length FROM block WHERE pk=?1";
+    }
 }
 
 impl ContentPiece {
