@@ -257,6 +257,21 @@ fn one_hour_writes_without_the_write_total_are_unknown() {
 }
 
 #[test]
+fn equal_rates_from_different_sources_change_the_catalog_hash() {
+    let base = Catalog::builtin();
+    let mut rows: BTreeMap<String, Rows> = serde_json::from_value(serde_json::json!({
+        "local-model": {"input": 1, "output": 2}
+    }))
+    .unwrap();
+    let first = base.with_overrides(rows.clone());
+    rows.insert(
+        "claude-opus-4-1".into(),
+        base.models["claude-opus-4-1"].clone(),
+    );
+    assert_ne!(first.hash(), base.with_overrides(rows).hash());
+}
+
+#[test]
 fn an_override_replaces_its_models_row_and_adds_new_models() {
     let rows: BTreeMap<String, Rows> = serde_json::from_value(serde_json::json!({
         "claude-opus-4-1": {"input": 1, "output": 2},

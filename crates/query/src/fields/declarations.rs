@@ -197,6 +197,16 @@ macro_rules! polylogue_field_declarations {
             LinksUntil = sp(Links,"until","Time of this row") => Rule::NONE.custom(custom::until),
             LinksMonthDay = f(Links,"month_day",Match,MONTH_DAY_HELP)
                 => Rule::NONE.sql("pl_month_day({r}a.created_at)"),
+            PricesName = f(Prices,"name",Match,"the catalog model name") => Rule::NONE.sql("{r}.name"),
+            PricesEffective = f(Prices,"effective",Match,"first day at this price, absent for a timeless rate") => Rule::NONE.sql("{r}.effective"),
+            PricesSource = f(Prices,"source",Match,"builtin or prices.toml") => Rule::NONE.sql("{r}.source"),
+            PricesInput = f(Prices,"input",Number,"input USD per million tokens") => Rule::NONE.sql("{r}.input"),
+            PricesCachedInput = f(Prices,"cached_input",Number,"cached input USD per million tokens") => Rule::NONE.sql("{r}.cached_input"),
+            PricesCacheWrite = f(Prices,"cache_write",Number,"default cache writes USD per million tokens") => Rule::NONE.sql("{r}.cache_write"),
+            PricesCacheWriteLong = f(Prices,"cache_write_long",Number,"longer cache writes USD per million tokens") => Rule::NONE.sql("{r}.cache_write_long"),
+            PricesOutput = f(Prices,"output",Number,"output USD per million tokens") => Rule::NONE.sql("{r}.output"),
+            PricesLong = f(Prices,"long",Match,"long context threshold and rates") => Rule::NONE.sql("{r}.long"),
+            PricesTiers = f(Prices,"tiers",Match,"service tier multipliers") => Rule::NONE.sql("{r}.tiers"),
             ImportJobsId = f(ImportJobs,"id",Prefix,"import job ID") => Rule::NONE.sql("{r}.id"),
             ImportJobsProvider = f(ImportJobs,"provider",Match,"the web chat, by the extension's name for it")
                 => Rule::NONE.sql("{r}.provider"),

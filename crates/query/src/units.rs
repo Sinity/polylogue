@@ -23,7 +23,6 @@ impl Unit {
 const UNBUILT_UNITS: &[(&str, &str)] = &[
     ("attachments", "query.md#units-and-fields"),
     ("pastes", "query.md#units-and-fields"),
-    ("prices", "measures.md#the-price-catalog"),
     ("commits", "query.md#units-and-fields"),
 ];
 

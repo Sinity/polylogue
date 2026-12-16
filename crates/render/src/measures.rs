@@ -111,6 +111,7 @@ fn usage_at(u: &Value, indent: &str) -> String {
     }
     out.push('\n');
     out.push_str(&recorded_usage(&u["recorded_usage"], indent));
+    out.push_str(&usage_assumptions(u, indent));
     if indent.is_empty() {
         for m in u["by_model"].as_array().into_iter().flatten() {
             out.push_str(&format!(
@@ -150,6 +151,21 @@ fn unpriced_models(models: &Value) -> Option<String> {
         })
         .collect::<Vec<_>>();
     (!models.is_empty()).then(|| models.join(", "))
+}
+
+fn usage_assumptions(u: &Value, indent: &str) -> String {
+    let mut out = String::new();
+    if let Some(n) = u["assumed_cache_lifetime"].as_u64().filter(|n| *n > 0) {
+        out.push_str(&format!(
+            "{indent}Cache writes assume the default lifetime for {n} responses.\n"
+        ));
+    }
+    let estimate = &u["estimated"];
+    if let Some(method) = estimate["method"].as_str() {
+        let cost = amount(&estimate["api_cost"]).unwrap_or_else(|| "unknown".into());
+        out.push_str(&format!("{indent}Estimated visible web text ({method}, {} sessions): {} input, {} output tokens. Estimated API-equivalent {cost} (incomplete, {} responses unpriced). Excluded from recorded totals.\n",estimate["sessions"],estimate["input"],estimate["output"],estimate["unpriced_responses"]));
+    }
+    out
 }
 
 fn recorded_usage(usage: &Value, indent: &str) -> String {
@@ -242,6 +258,7 @@ pub fn usage_html(u: &Value) -> maud::Markup {
             "API-equivalent figures use the price table's list prices; tool-reported figures stay separate."
         }
         @for line in recorded_usage(&u["recorded_usage"], "").lines() { p class="meta" { (line) } }
+        @for line in usage_assumptions(u, "").lines() { p class="meta" { (line) } }
         @if let Some(models) = u["by_model"].as_array().filter(|models| !models.is_empty()) {
             h2 { "By model" }
             div class="table-scroll" { table class="results" {
