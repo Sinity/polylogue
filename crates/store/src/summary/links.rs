@@ -12,6 +12,7 @@
 use super::Output;
 use super::ordered::{Context, Key, OrderedSummary, ResumeCheck, SessionRow};
 use crate::Result;
+use crate::row::{Rows as _, row};
 use polylogue_model::Block;
 use polylogue_model::command::{PipelineCommand, effective_commands};
 use rusqlite::{Connection, params};
@@ -97,43 +98,42 @@ impl OrderedSummary for Links {
     }
 }
 
+row! {
+    pub(crate) struct ResultBody {
+        plain_text: bool,
+        group_id: i64,
+        start: i64,
+        length: i64,
+    }
+    statements {
+        const FOR_CALL = "SELECT rt.group_id IS NOT NULL AS plain_text,
+                coalesce(rt.group_id, rb.content_group) AS group_id,
+                coalesce(rt.start, rb.content_start) AS start,
+                coalesce(rt.length, rb.content_length) AS length
+            FROM tool_call t
+            JOIN message rm ON rm.id=t.result_message_id AND rm.session_pk=t.session_pk
+            JOIN block rb ON rb.message_pk=rm.pk AND rb.position=t.result_position
+            LEFT JOIN text rt ON rt.id=rb.text_id
+            WHERE t.pk=?1 AND (rt.group_id IS NOT NULL OR rb.content_group IS NOT NULL)";
+    }
+}
+
 /// The stored output of a call, including references in failure text.
 fn result(cx: &Context<'_>, call_pk: i64) -> Result<Option<String>> {
-    use crate::content::ContentRange;
-    let range = cx
-        .conn
-        .prepare_cached(
-            "SELECT rt.group_id, rt.start, rt.length, rb.content_group, rb.content_start,
-                rb.content_length FROM tool_call t
-         LEFT JOIN message rm ON rm.id=t.result_message_id
-         LEFT JOIN block rb ON rb.message_pk=rm.pk AND rb.position=t.result_position
-         LEFT JOIN text rt ON rt.id=rb.text_id WHERE t.pk=?1",
-        )?
-        .query_row([call_pk], |r| {
-            let pos = if r.get::<_, Option<i64>>(0)?.is_some() {
-                0
-            } else {
-                3
-            };
-            let Some(group) = r.get::<_, Option<i64>>(pos)? else {
-                return Ok(None);
-            };
-            Ok(Some((
-                pos == 0,
-                ContentRange {
-                    group,
-                    start: r.get(pos + 1)?,
-                    length: r.get(pos + 2)?,
-                },
-            )))
-        })?;
-    match range {
-        Some((true, at)) => cx.text(at).map(Some),
-        Some((false, at)) => match cx.json::<Block>(at)? {
-            Block::ToolResult { output, .. } => Ok(output),
-            _ => Ok(None),
-        },
-        None => Ok(None),
+    let Some(body) = cx.conn.maybe(&ResultBody::FOR_CALL, [call_pk])? else {
+        return Ok(None);
+    };
+    let at = crate::content::ContentRange {
+        group: body.group_id,
+        start: body.start,
+        length: body.length,
+    };
+    if body.plain_text {
+        return cx.text(at).map(Some);
+    }
+    match cx.json::<Block>(at)? {
+        Block::ToolResult { output, .. } => Ok(output),
+        _ => Ok(None),
     }
 }
 

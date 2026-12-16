@@ -327,6 +327,13 @@ fn links_after_append_equal_full_recompute() {
 
 #[test]
 fn links_derived_by_the_earlier_rules_are_derived_again() {
+    // Version 1 is the previous release, and #6808 also shipped version 2.
+    for version in [1, 2] {
+        verify_link_upgrade(version);
+    }
+}
+
+fn verify_link_upgrade(version: i64) {
     let mut w = WriterArchive::new();
     w.write(
         "s",
@@ -347,8 +354,7 @@ fn links_derived_by_the_earlier_rules_are_derived_again() {
         [],
     )
     .unwrap();
-    // The rules #6808 shipped.
-    crate::summary::tests::age_ordered_rule(&conn, "links", 2);
+    crate::summary::tests::age_ordered_rule(&conn, "links", version);
     drop(conn);
     w.writer.summarize().unwrap();
     assert_eq!(

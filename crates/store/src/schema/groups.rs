@@ -27,7 +27,7 @@ pub const BASE_VERSION: u32 = 1;
 pub const PARSE_ROWS_VERSION: u32 = 13;
 /// `summary.rs`: the summary tables; each independently invalidated session
 /// summary keeps its own version there, the ordered summaries one together.
-pub const SUMMARY_TABLES_VERSION: u32 = 4;
+pub const SUMMARY_TABLES_VERSION: u32 = 5;
 /// `summary/live.rs`: what live events make of running sessions.
 pub const LIVE_VERSION: u32 = 1;
 /// `writer/capture.rs`: what catch-up takes from inputs.db rows and paths.
