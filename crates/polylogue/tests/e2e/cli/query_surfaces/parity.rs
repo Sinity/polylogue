@@ -67,7 +67,6 @@ pub(super) fn request(id: &str, arguments: Value) -> RunnableRequest {
     let mut request = RunnableRequest::new("rows", arguments, id);
     request.format = command_surface::Format::Json;
     request.deadline = Deadline::Milliseconds(30000);
-    request.fresh = true;
     request
 }
 
@@ -144,6 +143,18 @@ fn morrow_totals_references_and_continuations_agree_across_transports() {
             "{via}"
         );
     }
+    // Fresh is a shared envelope option with no Polylogue implementation.
+    // Losing it in a conversion would turn the refusal into a successful read.
+    let mut unsupported = first.clone();
+    unsupported.request_id = "fresh".into();
+    unsupported.fresh = true;
+    for (via, answer) in answers(&env, &mut mcp, &unsupported) {
+        assert_eq!(
+            value(answer).unwrap_err().message,
+            "polylogue does not take fresh",
+            "{via}"
+        );
+    }
     let mut expired = first;
     expired.request_id = "expired".into();
     expired.deadline = Deadline::Milliseconds(0);
@@ -204,7 +215,7 @@ fn footer_reproduces_view_in_cli_and_mcp() {
     let mut mcp = Mcp::start(&env);
     let arguments = json!({"selection":SESSION,"steps":[{"verb":"read","view":"dialogue"}]});
     let route = format!(
-        "/rows?arguments={}&request_id=reader&fresh=true&deadline=30000&format=json",
+        "/rows?arguments={}&request_id=reader&deadline=30000&format=json",
         web_shell::encode_url_component(&arguments.to_string())
     );
     let html = http(&env, &route, None);
@@ -223,7 +234,6 @@ fn footer_reproduces_view_in_cli_and_mcp() {
     let args: Value = serde_json::from_str(args).unwrap();
     assert_eq!(args["arguments"], arguments);
     assert_eq!(args["deadline"], 30000);
-    assert_eq!(args["fresh"], true);
     let mcp = tool_answer(&mut mcp, tool, args);
     for (via, answer) in [("cli", cli), ("mcp", mcp)] {
         let page = read_page(value(answer).unwrap());
