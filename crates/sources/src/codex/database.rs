@@ -4,14 +4,13 @@
 //!
 //! What becomes rows: thread names, kinds and settings (`threads`), spawn
 //! edges (`thread_spawn_edges`), goals (`thread_goals`) and memories
-//! (`stage1_outputs`). The thread-history tables are derived from the
-//! rollouts, which are parsed; they stay in the stored row dump, as do the
-//! rows of the `queue_*` databases.
+//! (`stage1_outputs`). History contributes independent thread membership.
+//! The rollout remains the source of conversation content.
 
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex-database", 2);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex-database", 3);
 
 use super::session_id;
 use crate::fields::{ExpectedType as T, Fields, Rule};
@@ -25,7 +24,7 @@ use std::path::Path;
 
 /// The databases captured, by file name prefix (`state_5.sqlite`). Codex's
 /// diagnostic log databases are not captured.
-const DATABASES: &[&str] = &["state_", "goals_", "memories_", "queue_"];
+const DATABASES: &[&str] = &["state_", "goals_", "memories_", "queue_", "thread_history_"];
 
 /// Codex's SQLite home: `sqlite_home` in `$CODEX_HOME/config.toml`, then
 /// `$CODEX_SQLITE_HOME`, then `$CODEX_HOME` (Codex's `config_toml.rs`).
@@ -44,10 +43,25 @@ pub(crate) const SQLITE_HOME: crate::origin::RootSetting = crate::origin::RootSe
 
 pub(crate) const LOCATIONS: &[&str] = &[
     "state_*.sqlite",
+    "thread_history_*.sqlite",
     "goals_*.sqlite",
     "memories_*.sqlite",
     "queue_*.sqlite",
 ];
+
+const HISTORY: &[&str] = &["thread_items", "thread_history_projection_state"];
+
+pub(crate) fn rows(path: &Path) -> crate::origin::DatabaseRows {
+    use crate::origin::DatabaseRows;
+    if database(path).is_some_and(|name| name.starts_with("thread_history_")) {
+        DatabaseRows::Membership {
+            tables: HISTORY,
+            column: "thread_id",
+        }
+    } else {
+        DatabaseRows::All
+    }
+}
 
 /// The database a file is, or the database its row dump is of.
 fn database(path: &Path) -> Option<&str> {
@@ -111,17 +125,20 @@ static THREAD_FIELDS: Fields = Fields::new(
         ("reasoning_effort", Rule::Read(T::String)),
         ("tokens_used", Rule::Read(T::Number)),
         ("agent_role", Rule::Read(T::String)),
+        ("agent_path", Rule::Read(T::String)),
         ("rollout_path", Rule::Read(T::String)),
         ("archived", Rule::Read(T::Number)),
     ],
 );
 
 /// The thread columns kept in its `thread_facts` event.
-const THREAD_FACTS: [&str; 6] = [
+const THREAD_FACTS: [&str; 8] = [
     "model",
     "reasoning_effort",
     "tokens_used",
     "agent_role",
+    "agent_path",
+    "agent_nickname",
     "rollout_path",
     "archived",
 ];
@@ -209,7 +226,7 @@ impl Parser for Database {
                 if let Some(sha) = row.str("git_sha").filter(|s| !s.is_empty()) {
                     s.git_commit = Some(sha.to_owned());
                 }
-                let facts: serde_json::Map<String, Json> = THREAD_FACTS
+                let mut facts: serde_json::Map<String, Json> = THREAD_FACTS
                     .iter()
                     .filter_map(|name| {
                         let value = row.get(*name).filter(|v| !v.is_null())?;
@@ -221,7 +238,9 @@ impl Parser for Database {
                         Some(((*name).to_owned(), value))
                     })
                     .collect();
-                if !facts.is_empty() {
+                // A catalog entry is independent evidence even without optional facts.
+                facts.insert("thread_id".into(), row["id"].clone());
+                {
                     let (at, time_accuracy) = crate::time::parts(None);
                     out.push_event(Event {
                         session: Some(s.id.clone()),
@@ -298,10 +317,25 @@ impl Parser for Database {
                 });
                 RecordOutcome::Used
             }
-            "thread_items"
-            | "thread_turns"
-            | "thread_realtime_items"
-            | "thread_history_projection_state" => RecordOutcome::skipped(
+            name if HISTORY.contains(&name) => {
+                let Some(session) = row_session(row, "thread_id") else {
+                    return RecordOutcome::unreadable("history row without a thread ID");
+                };
+                let (at, accuracy) = crate::time::parts(None);
+                out.push_event(Event {
+                    session: Some(session),
+                    kind: "thread_history".into(),
+                    at,
+                    at_quality: accuracy.quality,
+                    at_precision: accuracy.precision,
+                    at_until: accuracy.until,
+                    after: None,
+                    range: Some((record.offset, record.offset + record.bytes.len() as u64)),
+                    data: serde_json::json!({"table":name,"thread_id":row["thread_id"]}),
+                });
+                RecordOutcome::Used
+            }
+            "thread_turns" | "thread_realtime_items" => RecordOutcome::skipped(
                 "derived from the rollout, which is parsed; kept in the stored row dump",
             ),
             _ => {

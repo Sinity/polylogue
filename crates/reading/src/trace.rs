@@ -141,6 +141,7 @@ pub(super) fn stream(
             snapshot.selector.clone_from(&request.target);
             let header = trace_header(reader, request, compiled, header, near)?;
             rows_stream(
+                operation,
                 reader,
                 services,
                 request,

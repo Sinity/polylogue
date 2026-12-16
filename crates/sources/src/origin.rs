@@ -366,6 +366,17 @@ pub fn variable_roots() -> Vec<(&'static str, Root)> {
     roots
 }
 
+/// Which evidence a database contributes. Derived tables can establish
+/// membership independently of the original records they repeat.
+#[derive(Debug, Clone, Copy)]
+pub enum DatabaseRows {
+    All,
+    Membership {
+        tables: &'static [&'static str],
+        column: &'static str,
+    },
+}
+
 /// What is stored for a file found at an origin's location.
 #[derive(Debug, Clone, Copy)]
 pub enum Capture {
@@ -375,7 +386,10 @@ pub enum Capture {
     /// written by the store and parsed in place of the database, never
     /// page images. `is_input` says which found files are databases; the
     /// origin's other files are stored as bytes.
-    RowDump { is_input: fn(&Path) -> bool },
+    RowDump {
+        is_input: fn(&Path) -> bool,
+        rows: fn(&Path) -> DatabaseRows,
+    },
 }
 
 impl Capture {
@@ -744,7 +758,7 @@ impl OriginSpec {
 
     pub fn is_row_dump(&self, path: &Path) -> bool {
         match self.capture {
-            Capture::RowDump { is_input } => is_input(path),
+            Capture::RowDump { is_input, .. } => is_input(path),
             Capture::Bytes => false,
         }
     }
@@ -913,6 +927,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         root: crate::codex::database::ROOT,
         locations: crate::codex::database::LOCATIONS,
         capture: Capture::RowDump {
+            rows: crate::codex::database::rows,
             is_input: crate::codex::database::is_row_dump,
         },
         recognize: crate::codex::database::recognize,
@@ -945,6 +960,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         parts: parts!(crate::antigravity::database::PART, crate::row_dump::PART),
         locations: crate::antigravity::database::LOCATIONS,
         capture: Capture::RowDump {
+            rows: |_| DatabaseRows::All,
             is_input: crate::antigravity::database::is_row_dump,
         },
         recognize: crate::antigravity::database::recognize,
@@ -973,6 +989,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         root: crate::locations::HERMES_ROOT,
         locations: crate::hermes::LOCATIONS,
         capture: Capture::RowDump {
+            rows: |_| DatabaseRows::All,
             is_input: crate::hermes::is_database,
         },
         recognize: crate::hermes::recognize,
@@ -1091,6 +1108,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         },
         locations: &["logs.db"],
         capture: Capture::RowDump {
+            rows: |_| DatabaseRows::All,
             is_input: crate::datasette_llm::is_database,
         },
         recognize: crate::datasette_llm::recognize,
@@ -1130,7 +1148,10 @@ pub static ORIGINS: &[OriginSpec] = &[
         import: Import::NOT_IMPORTED,
         name: TOOL_DATABASE,
         support: Support::NoParser,
-        capture: Capture::RowDump { is_input: |_| true },
+        capture: Capture::RowDump {
+            is_input: |_| true,
+            rows: |_| DatabaseRows::All,
+        },
         recognize: recognizes_all,
         side_file: Some(crate::locations::tool_side_file),
         ..LIVE

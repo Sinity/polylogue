@@ -1711,6 +1711,7 @@ impl Parser for ClaudeCode {
                     let (result_at, result_at_evidence) =
                         crate::time::parts(v.get("timestamp").and_then(time::rfc3339));
                     out.background.push(BackgroundUpdate {
+                        turn_id: None,
                         result_at,
                         result_at_evidence,
                         reported_duration_ms: v.u64("durationMs"),

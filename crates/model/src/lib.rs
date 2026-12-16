@@ -40,6 +40,7 @@ mod id;
 pub mod injection;
 pub mod live;
 pub mod markdown;
+pub mod markup;
 pub mod saved_result;
 pub use injection::{HookContextEmission, ParsedHookField};
 mod message;
@@ -48,6 +49,7 @@ pub mod price;
 pub mod query_objects;
 mod quota;
 mod reference;
+pub mod rubrics;
 pub mod saved_queries;
 pub use reference::{
     Reference, ReferenceError, ReferenceKind, RevisionReference, SINEX_LOCAL_KINDS, SpanBounds,

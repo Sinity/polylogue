@@ -596,7 +596,7 @@ impl ArchiveSender {
         self.submit_user(submission, Some(step), None)
     }
 
-    fn submit_user(
+    pub(crate) fn submit_user(
         &self,
         submission: CheckedRequest<StepWrite>,
         step: Option<polylogue_model::authored::LineStep>,
@@ -1265,6 +1265,15 @@ impl WriterThread {
             at,
             write,
         } = request;
+        let append_id = match (&write, step) {
+            (StepWrite::Append(_), Some(step)) => Some(step.request_id()),
+            (StepWrite::Append(_), None)
+                if authorship.via == polylogue_model::authorship::Channel::Markup =>
+            {
+                Some(id.clone())
+            }
+            _ => None,
+        };
         let concrete = |write| UserRequest {
             id,
             machine,
@@ -1281,12 +1290,12 @@ impl WriterThread {
                 (request, self.begin()?, None)
             }
             StepWrite::Append(append) => {
-                let step = step.ok_or_else(|| {
-                    StoreError::internal("a Page append requires its accepted line")
+                let append_id = append_id.ok_or_else(|| {
+                    StoreError::internal("a Page append requires an accepted line or source marker")
                 })?;
                 let tx = self.begin()?;
                 let (annotations, reused) =
-                    crate::annotations::pages::append(&tx, &step.request_id(), append)?;
+                    crate::annotations::pages::append(&tx, &append_id, append)?;
                 (concrete(UserWrite::Assert { annotations }), tx, reused)
             }
         };

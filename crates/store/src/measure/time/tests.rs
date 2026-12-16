@@ -618,6 +618,7 @@ fn span_after_append_equals_full_recompute() {
         Output {
             sessions: vec![Session::new(sid("s"), SessionKind::Main)],
             background: vec![BackgroundUpdate {
+                turn_id: None,
                 result_at: None,
                 result_at_evidence: Default::default(),
                 reported_duration_ms: None,
@@ -846,6 +847,7 @@ fn a_background_call_ends_at_its_recorded_outcome() {
         Output {
             sessions: vec![Session::new(sid("s"), SessionKind::Main)],
             background: vec![BackgroundUpdate {
+                turn_id: None,
                 result_at: Timestamp::from_unix_ms(3_500),
                 result_at_evidence: Default::default(),
                 reported_duration_ms: None,

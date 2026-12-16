@@ -559,7 +559,6 @@ pub static TOOLS: &[Tool] = &[
             ("auth.json", "secret or account state"),
             ("logs_*.sqlite*", "diagnostic log"),
             ("log/**", "diagnostic log"),
-            ("thread_history_*.sqlite*", "derived copy of rollouts"),
             ("sqlite/codex-dev.db*", "developer database"),
             ("worktrees/**", "program files"),
             ("packages/**", "program files"),

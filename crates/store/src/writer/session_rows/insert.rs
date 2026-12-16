@@ -23,10 +23,29 @@ pub(in crate::writer) struct NewBlock {
     pub source_position: Option<String>,
 }
 
+#[derive(Debug)]
+pub(in crate::writer) struct MarkerLocation {
+    pub block: usize,
+    pub offset: usize,
+    pub id: String,
+    pub problem: Option<String>,
+}
+impl From<polylogue_model::markup::Marker> for MarkerLocation {
+    fn from(marker: polylogue_model::markup::Marker) -> Self {
+        Self {
+            block: marker.block,
+            offset: marker.offset,
+            id: marker.id,
+            problem: marker.body.err(),
+        }
+    }
+}
+
 /// One message to write: a new row, or the blocks of the row `pk`, whose
 /// own columns the caller has written.
 #[derive(Debug)]
 pub(in crate::writer) struct NewMessage {
+    pub turn: Option<String>,
     pub pk: Option<i64>,
     pub id: String,
     pub session_pk: i64,
@@ -36,6 +55,7 @@ pub(in crate::writer) struct NewMessage {
     /// Its row ([`MESSAGE_COLUMNS`]), consumed by the insert.
     pub row: Vec<Value>,
     pub blocks: Vec<NewBlock>,
+    pub markers: Vec<MarkerLocation>,
 }
 
 /// What else must be composed after messages are written.
@@ -106,12 +126,14 @@ pub(in crate::writer) fn write_messages(
         return Ok(Vec::new());
     }
     let mut written = Vec::with_capacity(messages.len());
+    let mut markers = Vec::new();
     let mut next_message: i64 = tx.scalar("SELECT coalesce(max(pk), 0) FROM message", [])?;
     let mut next_block: i64 = tx.scalar("SELECT coalesce(max(pk), 0) FROM block", [])?;
     let mut rows = Vec::with_capacity(messages.len());
     let mut blocks = Vec::with_capacity(messages.iter().map(|m| m.blocks.len()).sum());
-    let mut calls = BTreeMap::<(i64, &str), Vec<(i64, &CallFacts, Option<i64>)>>::new();
-    let mut results = BTreeMap::<(i64, &str), WrittenResult<'_>>::new();
+    let mut calls =
+        BTreeMap::<(i64, &str, Option<&str>), Vec<(i64, &CallFacts, Option<i64>)>>::new();
+    let mut results = BTreeMap::<(i64, &str, Option<&str>), WrittenResult<'_>>::new();
     let mut unnamed_calls = Vec::new();
     let int = |n: Option<i64>| n.map_or(Value::Null, Value::Integer);
     for message in messages.iter_mut() {
@@ -134,6 +156,13 @@ pub(in crate::writer) fn write_messages(
             }
         };
         written.push(pk);
+        if message.pk.is_some() {
+            tx.prepare_cached("DELETE FROM message_marker WHERE message_pk=?1")?
+                .execute([pk])?;
+        }
+        for marker in &message.markers {
+            markers.push((pk, marker));
+        }
         for (position, block) in message.blocks.iter().enumerate() {
             next_block += 1;
             let call_id = block.facts.call_id.as_deref();
@@ -167,7 +196,7 @@ pub(in crate::writer) fn write_messages(
             if let Some(call) = &block.call {
                 match call_id {
                     Some(id) => calls
-                        .entry((message.session_pk, id))
+                        .entry((message.session_pk, id, message.turn.as_deref()))
                         .or_default()
                         .push((next_block, call, message.at)),
                     None => unnamed_calls.push((message.session_pk, next_block, call, message.at)),
@@ -181,7 +210,7 @@ pub(in crate::writer) fn write_messages(
                     outcome,
                     at: message.at,
                 };
-                let key = (message.session_pk, id);
+                let key = (message.session_pk, id, message.turn.as_deref());
                 if results
                     .get(&key)
                     .is_none_or(|r| candidate.place() < r.place())
@@ -196,7 +225,7 @@ pub(in crate::writer) fn write_messages(
     let mut open = BTreeSet::<(i64, String)>::new();
     if alone {
         let mut by_session = BTreeMap::<i64, BTreeSet<&str>>::new();
-        for &(session, call) in calls.keys().chain(results.keys()) {
+        for &(session, call, _) in calls.keys().chain(results.keys()) {
             by_session.entry(session).or_default().insert(call);
         }
         for (session, named) in by_session {
@@ -277,17 +306,17 @@ pub(in crate::writer) fn write_messages(
         |session_pk: i64, call: &str| !alone || open.contains(&(session_pk, call.to_owned()));
     // A result whose call ID the session's stored rows hold answers a
     // stored call, or is not that call's first result.
-    for &(session_pk, call) in results.keys() {
+    for &(session_pk, call, _) in results.keys() {
         if deferred(session_pk, call) {
             dependents.calls.insert((session_pk, call.to_owned()));
         }
     }
-    for ((session_pk, call), written) in calls {
+    for ((session_pk, call, turn), written) in calls {
         let pairing = if deferred(session_pk, call) {
             dependents.calls.insert((session_pk, call.to_owned()));
             Pairing::unpaired()
         } else {
-            let first = results.get(&(session_pk, call));
+            let first = results.get(&(session_pk, call, turn));
             Pairing::of(
                 first.map(|result| {
                     (
@@ -310,6 +339,20 @@ pub(in crate::writer) fn write_messages(
         MESSAGE_COLUMNS.len() + 2,
         &rows,
     )?;
+    if !markers.is_empty() {
+        let mut insert = tx.prepare_cached(
+            "INSERT INTO message_marker(message_pk,block,offset,id,problem) VALUES(?1,?2,?3,?4,?5)",
+        )?;
+        for (pk, marker) in markers {
+            insert.execute(rusqlite::params![
+                pk,
+                marker.block,
+                marker.offset,
+                marker.id,
+                marker.problem
+            ])?;
+        }
+    }
     parses::insert_rows(
         tx,
         "INSERT INTO block(pk, message_pk, session_pk, position, kind, text_id, content_group,

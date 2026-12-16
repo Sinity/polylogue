@@ -74,7 +74,7 @@ static MESSAGE: Fields = Fields::new(
         ),
         (
             "internal_chat_message_metadata_passthrough.turn_id",
-            Excluded("opaque metadata the harness hands back to the API"),
+            Read(T::String),
         ),
         (
             "internal_chat_message_metadata_passthrough.create_time",
@@ -136,6 +136,7 @@ static CALL: Fields = Fields::new(
         ("type", Read(T::String)),
         ("id", Read(T::String)),
         ("timestamp", Read(T::StringOrNumber)),
+        ("turn_id", Read(T::String)),
         ("call_id", Read(T::String)),
         ("name", Read(T::String)),
         ("namespace", Read(T::String)),
@@ -172,6 +173,7 @@ static OUTPUT: Fields = Fields::new(
         ("type", Read(T::String)),
         ("timestamp", Read(T::StringOrNumber)),
         ("id", Read(T::String)),
+        ("turn_id", Read(T::String)),
         ("call_id", Read(T::String)),
         ("output", Kept("complete structured output in tool result")),
         ("tools", Kept("tool search output in structured result")),
@@ -268,10 +270,7 @@ pub(crate) static ITEM_COMPLETED: Fields = Fields::new(
             "thread_id",
             Excluded("the rollout's header names its thread"),
         ),
-        (
-            "turn_id",
-            Excluded("calls pair by their item ID, which the turn does not narrow"),
-        ),
+        ("turn_id", Read(T::String)),
         // The item's recorded start and end: its duration when the item
         // states none.
         ("started_at_ms", Read(T::Number)),

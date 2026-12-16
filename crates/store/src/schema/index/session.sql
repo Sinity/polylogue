@@ -281,6 +281,18 @@ CREATE INDEX message_period ON message(at_until - at) WHERE at_until IS NOT NULL
 CREATE INDEX message_copy ON message(copy_of, session_pk) WHERE copy_of IS NOT NULL;
 CREATE INDEX message_marked ON message(session_pk) WHERE on_active_path IS NOT NULL OR duplicate_of IS NOT NULL;
 
+-- The selected prose containing a marker, ordered by its source coordinates.
+-- The original message stores the body. A changed parse replaces these rows.
+CREATE TABLE message_marker (
+  message_pk INTEGER NOT NULL REFERENCES message(pk) ON DELETE CASCADE,
+  block INTEGER NOT NULL,
+  offset INTEGER NOT NULL,
+  id TEXT NOT NULL,
+  problem TEXT,
+  PRIMARY KEY(message_pk,block,offset)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX message_marker_id ON message_marker(id);
+
 -- A field group taken from a statement other than the selected one.
 CREATE TABLE message_route (
   message_pk        INTEGER NOT NULL REFERENCES message(pk),

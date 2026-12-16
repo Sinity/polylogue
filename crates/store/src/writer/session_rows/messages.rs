@@ -2683,6 +2683,14 @@ impl<'c> CompositionWork<'_, 'c> {
             ));
         }
         value.selection.validate(message.blocks.len())?;
+        let markers = if *in_progress {
+            Vec::new()
+        } else {
+            polylogue_model::markup::extract(message)
+                .into_iter()
+                .map(Into::into)
+                .collect()
+        };
         let new_row = message_row(
             value_columns(
                 message,
@@ -2733,6 +2741,11 @@ impl<'c> CompositionWork<'_, 'c> {
         let at = message.at.map(Timestamp::unix_ms);
         let parent = message.parent.as_ref().map(ToString::to_string);
         Ok(NewMessage {
+            turn: message
+                .attrs
+                .get("turn_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
             pk: None,
             id: id.to_owned(),
             session_pk,
@@ -2740,6 +2753,7 @@ impl<'c> CompositionWork<'_, 'c> {
             at,
             order: std::mem::take(order),
             row: new_row,
+            markers,
             blocks,
         })
     }

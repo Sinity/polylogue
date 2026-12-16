@@ -1048,6 +1048,7 @@ fn settling_an_old_call_rewrites_none_of_its_session_lines() {
         let before = stored(&w, "s");
 
         let settled = polylogue_model::batch::BackgroundUpdate {
+            turn_id: None,
             result_at: Timestamp::from_unix_ms(99_000),
             result_at_evidence: Default::default(),
             reported_duration_ms: Some(25),
