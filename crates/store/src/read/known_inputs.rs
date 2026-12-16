@@ -173,10 +173,9 @@ impl Reader<'_> {
         let mut position = 0;
         while let Some(row) = rows.next()? {
             position += 1;
-            let input = row
-                .get_ref("input")?
-                .as_str()
-                .map_err(|_| StoreError::stored_data("invalid observation input"))?;
+            let input = row.get_ref("input")?.as_str().map_err(|error| {
+                StoreError::stored_data(format!("invalid observation input: {error}"))
+            })?;
             let Some(source) = inputs.get_mut(input) else {
                 continue;
             };
@@ -187,10 +186,9 @@ impl Reader<'_> {
             {
                 revision.observation = Some(position);
             }
-            let observed = row
-                .get_ref("path_bytes")?
-                .as_blob()
-                .map_err(|_| StoreError::stored_data("invalid observation path"))?;
+            let observed = row.get_ref("path_bytes")?.as_blob().map_err(|error| {
+                StoreError::stored_data(format!("invalid observation path: {error}"))
+            })?;
             if path.is_some_and(|requested| requested != observed) {
                 continue;
             }

@@ -263,7 +263,7 @@ fn wrapper_unicode_and_setting_values_come_from_the_daemon() {
     let root = directory.path().join("archive");
     seed(&root, "alpha");
     let environment = environment(directory.path(), &root);
-    let _daemon = crate::cli::start_daemon(&environment);
+    let _daemon: crate::cli::Daemon = crate::cli::start_daemon(&environment);
     for shell in ["bash", "zsh", "fish"] {
         let (output, _) = callback(&environment, shell, &["sessions where repo:żó"], "plg");
         assert!(output.contains("żółw"), "{shell}: {output}");

@@ -291,14 +291,17 @@ impl Sink for Channel {
             Err(mpsc::error::TrySendError::Full(piece)) => piece,
         };
         let Some(until) = until else {
-            return self.0.blocking_send(piece).map_err(|_| gone());
+            return self
+                .0
+                .blocking_send(piece)
+                .map_err(|mpsc::error::SendError(_)| gone());
         };
         // Past the deadline the client gets only what it took at once.
         let until = tokio::time::Instant::from_std(until);
         match tokio::runtime::Handle::current()
             .block_on(tokio::time::timeout_at(until, self.0.send(piece)))
         {
-            Ok(sent) => sent.map_err(|_| gone()),
+            Ok(sent) => sent.map_err(|mpsc::error::SendError(_)| gone()),
             Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
         }
     }
@@ -337,7 +340,7 @@ impl Output for Reply {
             let Channel(sender) = spill.finish(until)?;
             sender
                 .blocking_send(ReplyPiece::Answer(Box::new(answer)))
-                .map_err(|_| gone())
+                .map_err(|mpsc::error::SendError(_)| gone())
         }
     }
 }

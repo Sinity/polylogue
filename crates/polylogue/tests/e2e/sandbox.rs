@@ -140,11 +140,12 @@ fn a_sandboxed_daemon_ignores_the_parent_environment() {
 #[test]
 fn a_sandboxed_daemon_listens_on_its_own_port_while_the_default_one_is_taken() {
     // Held for the whole test; a daemon of the host may hold it instead.
-    let _default = match std::net::TcpListener::bind(("127.0.0.1", DEFAULT_PORT)) {
-        Ok(listener) => Some(listener),
-        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => None,
-        Err(error) => panic!("binding the default port: {error}"),
-    };
+    let _default: Option<std::net::TcpListener> =
+        match std::net::TcpListener::bind(("127.0.0.1", DEFAULT_PORT)) {
+            Ok(listener) => Some(listener),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => None,
+            Err(error) => panic!("binding the default port: {error}"),
+        };
     under_a_marker_parent();
 }
 

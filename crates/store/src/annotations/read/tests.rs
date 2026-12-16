@@ -602,7 +602,7 @@ fn expiry_check_does_not_load_the_annotation_body() {
             .unwrap()
     );
     let mut linked = Vec::new();
-    let _ = reader
+    let _flow = reader
         .visit_annotation_references_linked(
             &Reference::parse("repo:morrow").unwrap(),
             &[LinkRole::About],

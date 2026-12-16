@@ -143,8 +143,8 @@ pub(crate) fn pending(
         let long = parts.len() > 1;
         let before = out.len();
         for (chunk, part) in parts.into_iter().enumerate() {
-            let chunk = u32::try_from(chunk).map_err(|_| {
-                EmbedError::Transport("embedding chunk identity is out of range".into())
+            let chunk = u32::try_from(chunk).map_err(|error| {
+                EmbedError::Transport(format!("embedding chunk identity is out of range: {error}"))
             })?;
             if !wanted(chunk) || has(chunk) {
                 continue;

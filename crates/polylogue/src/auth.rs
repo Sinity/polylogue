@@ -297,7 +297,9 @@ impl Callback {
                                 return (axum::http::StatusCode::BAD_REQUEST, "This is not the Drive authorization in progress.");
                             };
                             let good = result.is_ok();
-                            let _ = send.try_send(result);
+                            if send.try_send(result).is_err() {
+                                return (axum::http::StatusCode::GONE, "This authorization is no longer waiting for a reply.");
+                            }
                             (if good { axum::http::StatusCode::OK } else { axum::http::StatusCode::BAD_REQUEST },
                                 if good { "Drive authorization received. You may close this window." } else { "Drive authorization was refused. Return to your terminal." })
                         }
@@ -309,7 +311,8 @@ impl Callback {
                 })
             };
             if let Err(error) = serve() {
-                let _ = report_failure.try_send(Err(error));
+                // A queued consent reply takes precedence over a later server failure.
+                report_failure.try_send(Err(error)).ok();
             }
         })?;
         Ok(Self {
@@ -333,17 +336,20 @@ impl Callback {
             None => self
                 .reply
                 .recv()
-                .map_err(|_| io::Error::other("Drive consent listener stopped"))?,
+                .map_err(|mpsc::RecvError| io::Error::other("Drive consent listener stopped"))?,
         }
     }
 }
 impl Drop for Callback {
     fn drop(&mut self) {
         if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
+            // If the listener has already exited there is nothing to stop.
+            stop.send(()).ok();
         }
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+        if let Some(worker) = self.worker.take()
+            && worker.join().is_err()
+        {
+            eprintln!("polylogue: Drive consent listener panicked");
         }
     }
 }

@@ -193,7 +193,11 @@ fn retake_capture_facts(
     let after: u64 = cursor
         .map(str::parse)
         .transpose()
-        .map_err(|_| StoreError::stored_data("the capture facts recompute cursor is not a number"))?
+        .map_err(|error| {
+            StoreError::stored_data(format!(
+                "the capture facts recompute cursor is not a number: {error}"
+            ))
+        })?
         .unwrap_or(0);
     let kept = index_position(tx)?.inputs;
     let through = kept.min(after.saturating_add(budget as u64));

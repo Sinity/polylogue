@@ -16,7 +16,7 @@ pub(super) fn with_source(records: &[Value], check: impl FnOnce(&crate::Fixture,
         &home,
         &directory.path().join("config"),
     );
-    let _daemon = start_daemon(&fixture);
+    let _daemon: crate::cli::Daemon = start_daemon(&fixture);
     wait_status(&fixture, |status| {
         status["store"]["messages"] == records.len()
     });
