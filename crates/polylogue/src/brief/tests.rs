@@ -1650,6 +1650,8 @@ fn compact_brief_cites_the_latest_plan_and_failed_calls_without_guessing_evictio
                 result_block("old", ToolOutcome::Ok, ""),
                 plan("current", "verify parser"),
                 result_block("current", ToolOutcome::Ok, ""),
+                plan("rejected", "discarded step"),
+                result_block("rejected", ToolOutcome::Error { reason: None }, "rejected"),
                 shell_block("check", "cargo test"),
                 result_block(
                     "check",
@@ -1677,6 +1679,7 @@ fn compact_brief_cites_the_latest_plan_and_failed_calls_without_guessing_evictio
     .unwrap();
     assert!(prepared.text.contains("verify parser"), "{}", prepared.text);
     assert!(!prepared.text.contains("outdated step"));
+    assert!(!prepared.text.contains("discarded step"));
     assert!(prepared.text.contains("status 101"));
     assert!(prepared.text.contains("no recorded compaction boundary"));
     for call in ["current", "check"] {

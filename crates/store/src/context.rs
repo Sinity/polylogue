@@ -239,40 +239,30 @@ impl Reader<'_> {
         let Some(pk) = self.session_pk(id)? else {
             return Ok(None);
         };
-        let message: Option<String> = self
-            .conn()?
-            .prepare_cached(&format!(
-                "SELECT m.id FROM tool_call t JOIN block b ON b.pk=t.call_block_pk
+        let location: Option<(String,String)> = self.conn()?.prepare_cached(&format!(
+            "SELECT m.id, coalesce(b.source_position,cast(b.position AS TEXT)) AS ordinal
+             FROM tool_call t JOIN block b ON b.pk=t.call_block_pk
              JOIN message m ON m.pk=b.message_pk
-             WHERE t.session_pk=?1 AND {} AND t.tool IN ('TodoWrite','update_plan')
+             WHERE t.session_pk=?1 AND {} AND t.tool IN ('TodoWrite','update_plan') AND t.outcome='ok'
              ORDER BY m.session_order DESC, m.id DESC, b.position DESC LIMIT 1",
-                crate::session_sql::own_messages("m", Some("=?1"))
-            ))?
-            .query_row([pk.0], |row| row.get("id"))
-            .optional()?;
-        let Some(message) = message else {
+            crate::session_sql::own_messages("m", Some("=?1"))
+        ))?.query_row([pk.0], |row| Ok((row.get("id")?, row.get("ordinal")?))).optional()?;
+        let Some((message, ordinal)) = location else {
             return Ok(None);
         };
         let message = MessageId::parse(&message)
             .map_err(|error| crate::StoreError::stored_data(error.to_string()))?;
-        let Some((record, _)) = self.message_with_block_selection(&message)? else {
-            return Err(crate::StoreError::NotFound(message.to_string()));
-        };
-        for block in record.blocks.into_iter().rev() {
-            if let Block::ToolCall {
-                tool: Some(tool),
-                call_id,
-                input,
-                ..
-            } = block
-                && matches!(tool.as_str(), "TodoWrite" | "update_plan")
-            {
-                let reference = call_id.map_or_else(
-                    || Reference::Message(message.clone()),
-                    |call| Reference::ToolCall(id.clone(), call),
-                );
-                return Ok(Some((reference, input)));
-            }
+        let ordinal = ordinal.parse::<u64>().map_err(|error| {
+            crate::StoreError::stored_data(format!("plan block in {message}: {error}"))
+        })?;
+        if let Some(pair) = self.message_tool_pair(&message, ordinal)?
+            && let Block::ToolCall { call_id, input, .. } = pair.call.block
+        {
+            let reference = call_id.map_or_else(
+                || Reference::Message(message.clone()),
+                |call| Reference::ToolCall(id.clone(), call),
+            );
+            return Ok(Some((reference, input)));
         }
         Err(crate::StoreError::NotFound(format!("plan in {message}")))
     }

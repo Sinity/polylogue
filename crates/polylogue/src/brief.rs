@@ -1526,57 +1526,44 @@ fn compact_directory(
 }
 
 fn compact_boundary(reader: &Reader<'_>, session: &SessionId) -> Result<BriefItem, StoreError> {
-    use polylogue_model::read::{CompositionPart, CompositionPlace, context_at};
+    use polylogue_store::items::ItemLookup;
     let mut item = BriefItem {
         expansion: None,
-        attribution: Some("recorded session context".into()),
+        attribution: Some("latest recorded session boundary".into()),
         text: "not available (no recorded compaction boundary)".into(),
         refs: vec![Reference::Session(session.clone()).to_string()],
     };
-    let Some(index) = reader.item_index(session)? else {
+    let Some(state) = reader.item_state(session)? else {
         return Ok(item);
     };
-    let Some(entry) = index.entries.len().checked_sub(1) else {
+    let Some(i) = reader.item_find(
+        state.session_pk,
+        ItemLookup::Compaction,
+        0..state.entries,
+        false,
+    )?
+    else {
         return Ok(item);
     };
-    let part = CompositionPart {
-        session: session.clone(),
-        start: 0,
-        end: entry + 1,
-        inherited: false,
-        inherited_branch: None,
-        joined_by: None,
-    };
-    let ctx = context_at(
-        &[part],
-        |_| &index.entries,
-        CompositionPlace { part: 0, entry },
-    );
-    if ctx.boundary.is_none() {
-        return Ok(item);
+    let rows = reader.item_window(state.session_pk, i..i + 1, true, 1, |_| true)?;
+    let ids = rows
+        .first()
+        .and_then(|row| row.entry.compaction.as_ref())
+        .map(|boundary| boundary.evicted.as_slice())
+        .unwrap_or_default();
+    // A boundary alone does not say which earlier messages were kept.
+    if let Some((first, rest)) = ids.split_first() {
+        let first = Reference::Message(first.clone()).to_string();
+        item.text = format!("{} recorded messages, first {first}", ids.len());
+        item.refs.push(first);
+        if let Some(last) = rest.last() {
+            let last = Reference::Message(last.clone()).to_string();
+            item.text.push_str(&format!(", last {last}"));
+            item.refs.push(last);
+        }
+    } else {
+        item.text = "not available (the boundary names no dropped messages)".into();
     }
-    let ids: Vec<_> = ctx
-        .evicted
-        .iter()
-        .filter_map(|p| index.entries[p.entry].key.message())
-        .map(|id| Reference::Message(id.clone()).to_string())
-        .collect();
-    item.text = match (ids.first(), ids.last()) {
-        (Some(first), Some(last)) => format!(
-            "{} recorded messages, first {first}, last {last}",
-            ids.len()
-        ),
-        _ => "No dropped messages identified.".into(),
-    };
-    if !ctx.complete {
-        item.text.push_str(" Incomplete: ");
-        item.text.push_str(
-            ctx.reason
-                .as_deref()
-                .unwrap_or("the provider did not record the full boundary"),
-        );
-    }
-    item.refs.extend(ids);
     Ok(item)
 }
 
