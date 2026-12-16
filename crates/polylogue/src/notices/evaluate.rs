@@ -14,15 +14,35 @@ pub(super) fn defaults() -> Vec<ActiveRule> {
             "agent waiting on you",
             "sessions where waiting:true",
             300_000,
+            false,
         ),
         (
             "brief lost",
-            "deliveries where (event:session_brief or event:search_brief) outcome:not_sent",
+            "deliveries where (event:session_brief OR event:search_brief) outcome:not_sent",
             0,
+            false,
+        ),
+        (
+            "daemon stalled",
+            "problems where kind:daemon_stalled",
+            600_000,
+            true,
+        ),
+        (
+            "source unreadable",
+            "problems where kind:source_unreadable",
+            3_600_000,
+            true,
+        ),
+        (
+            "stored bytes mismatch",
+            "problems where kind:stored_bytes_mismatch",
+            0,
+            false,
         ),
     ]
     .into_iter()
-    .map(|(name, query, delay)| ActiveRule {
+    .map(|(name, query, delay, interrupt)| ActiveRule {
         version: RuleVersion {
             product: "polylogue".into(),
             id: format!("builtin:{name}"),
@@ -37,7 +57,7 @@ pub(super) fn defaults() -> Vec<ActiveRule> {
             deliver: Default::default(),
             target: None,
             command: None,
-            interrupt: false,
+            interrupt,
             quiet_hours: None,
             rate_limit: None,
             scope: None,

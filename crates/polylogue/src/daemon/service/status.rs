@@ -169,6 +169,7 @@ enum LatestSnapshot {
 
 /// The latest snapshot, replaced whole after content or authored changes.
 pub(crate) struct StatusSnapshot {
+    verification: std::sync::Mutex<Vec<polylogue_store::read::Problem>>,
     latest: std::sync::Mutex<LatestSnapshot>,
     quota: std::sync::Mutex<polylogue_store::measure::quota::CurrentQuotaSamples>,
     /// Each kind of pending work's samples, for the time left.
@@ -207,6 +208,7 @@ pub(crate) fn catching_up_in(reader: &polylogue_store::Reader<'_>) -> bool {
 impl Default for StatusSnapshot {
     fn default() -> Self {
         Self {
+            verification: Default::default(),
             latest: std::sync::Mutex::new(LatestSnapshot::NotRead(
                 crate::protocol::status::NotReadSince::Start,
             )),
@@ -508,6 +510,55 @@ fn file_problems(files: &polylogue_store::read::FileCounts) -> Vec<String> {
     problems
 }
 
+pub(super) fn problems(d: &Daemon) -> Vec<polylogue_store::read::Problem> {
+    observed_problems(
+        d,
+        &d.status.get(),
+        &polylogue_store::activity::stages(),
+        d.clock.now_ms(),
+    )
+}
+
+fn observed_problems(
+    d: &Daemon,
+    status: &polylogue_engine::LoopStatus,
+    work: &[polylogue_store::activity::Stage],
+    now: i64,
+) -> Vec<polylogue_store::read::Problem> {
+    use polylogue_store::read::Problem;
+    let mut rows = d.status_snapshot.verification.locked().clone();
+    rows.extend(
+        status
+            .last_report
+            .unreadable_roots
+            .iter()
+            .map(|path| Problem {
+                kind: "source_unreadable",
+                subject: path.display().to_string(),
+                since: None,
+                reason: "cannot be read".into(),
+            }),
+    );
+    for stage in work {
+        if let Some(seconds) = stage.seconds_without_progress(now)
+            && seconds >= polylogue_store::activity::STALLED_AFTER
+        {
+            rows.push(Problem {
+                kind: "daemon_stalled",
+                subject: stage.name.clone(),
+                since: stage.last_progress.map(|at| at.unix_ms()),
+                reason: format!(
+                    "no progress for {}",
+                    polylogue_model::missing::minutes(seconds as u64)
+                ),
+            });
+        }
+    }
+    rows.sort_by(|a, b| (a.kind, &a.subject, a.since).cmp(&(b.kind, &b.subject, b.since)));
+    rows.dedup_by(|a, b| a.kind == b.kind && a.subject == b.subject);
+    rows
+}
+
 /// One status reply from the daemon's own state, and from `snapshot` when
 /// one is read. Without a snapshot (before one is read since the daemon
 /// started or the index was replaced) it holds the daemon's own state and
@@ -557,11 +608,9 @@ fn compose(
             .map(ToString::to_string),
     );
     problems.extend(
-        loop_status
-            .last_report
-            .unreadable_roots
-            .iter()
-            .map(|path| format!("{}: cannot be read", path.display())),
+        observed_problems(d, &loop_status, &work, now)
+            .into_iter()
+            .map(|row| format!("{}: {}", row.subject, row.reason)),
     );
     let prices = crate::protocol::status::Prices::in_force(
         d.archive.price_hash(),
@@ -575,17 +624,6 @@ fn compose(
             .map(|error| format!("price overrides refused, built-in prices in force: {error}")),
     );
     problems.extend(figures_from.words().map(str::to_owned));
-    for stage in &work {
-        if let Some(seconds) = stage.seconds_without_progress(now)
-            && seconds >= polylogue_store::activity::STALLED_AFTER
-        {
-            problems.push(format!(
-                "{}: no progress for {}",
-                stage.name,
-                polylogue_model::missing::minutes(seconds as u64)
-            ));
-        }
-    }
     let index = d.archive.index_status(&d.writer()).ok();
     if let Some(error) = &vectors_error {
         problems.push(format!("vector counts: {error}"));
@@ -1060,6 +1098,23 @@ pub(super) fn with_verification(
             };
         }
     };
+    *d.status_snapshot.verification.locked() = verification
+        .problems
+        .iter()
+        .filter(|problem| {
+            matches!(
+                problem.kind,
+                polylogue_store::verify::ProblemKind::BlobBytes
+            )
+        })
+        .map(|problem| polylogue_store::read::Problem {
+            kind: "stored_bytes_mismatch",
+            subject: problem.subject.clone(),
+            since: None,
+            reason: problem.detail.clone(),
+        })
+        .collect();
+    d.problem_changed.notify_one();
     value.verification = Some(verification);
     missing.extend(problems);
     status.outcome = if missing.is_empty() {

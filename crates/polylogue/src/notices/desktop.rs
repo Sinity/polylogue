@@ -212,6 +212,7 @@ async fn drive(
                     Err(error)=>{failure=Some(error);break;}
                 }
             }
+            _=d.problem_changed.notified()=>evaluate=true,
             changed=changes.recv()=>{
                 if changed.is_none(){
                     if !stop.is_cancelled() && !d.is_stopping() {

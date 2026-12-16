@@ -331,6 +331,7 @@ row! {
 /// [`ConnectionClass::Interactive`] checkouts, so status, completion and brief answers
 /// never wait behind a full pool.
 pub struct ReadPool {
+    problems: std::sync::OnceLock<Arc<dyn Fn() -> Vec<Problem> + Send + Sync>>,
     archive: Archive,
     local_observer: bool,
     state: Arc<Mutex<PoolState>>,
@@ -697,6 +698,7 @@ impl ReadPool {
         Ok(Self {
             archive: archive.clone(),
             local_observer,
+            problems: Default::default(),
             state,
             available,
             max_readers,
@@ -842,6 +844,17 @@ impl ReadPool {
                 return Ok(reader);
             }
         }
+    }
+
+    /// The daemon supplies the live source. Offline archive readers have
+    /// no evidence about running units.
+    pub fn set_problem_source(
+        &self,
+        source: impl Fn() -> Vec<Problem> + Send + Sync + 'static,
+    ) -> Result<()> {
+        self.problems
+            .set(Arc::new(source))
+            .map_err(|_| StoreError::internal("problem source already set"))
     }
 
     /// A reader for work outside a request (the loop, workers): the ordinary
@@ -1282,6 +1295,18 @@ impl Reader<'_> {
     /// request's reader also its own deadline and cancellation. The read
     /// transaction is begun and takes its snapshot at the first statement.
     fn prepare(&self, conn: &Connection) -> Result<()> {
+        if let Some(source) = self.pool.problems.get() {
+            let source = Arc::clone(source);
+            conn.create_scalar_function(
+                "pl_problems",
+                0,
+                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                move |_| {
+                    serde_json::to_string(&source())
+                        .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))
+                },
+            )?;
+        }
         if let Some(limit) = &self.limit {
             limit.install(conn)?;
         }
@@ -2285,4 +2310,13 @@ pub(crate) fn require_composed(conn: &Connection, id: &str) -> Result<()> {
         return Err(StoreError::Composing(id.to_owned()));
     }
     Ok(())
+}
+
+/// One currently observable failure. Unknown onset stays unknown.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Problem {
+    pub kind: &'static str,
+    pub subject: String,
+    pub since: Option<i64>,
+    pub reason: String,
 }
