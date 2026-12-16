@@ -32,22 +32,24 @@ fn navigation(data: &Value, links: &[Next]) -> String {
         && let Some(rows) = data["rows"].as_array().filter(|rows| !rows.is_empty())
     {
         let offset = data["offset"].as_u64().unwrap_or_default();
-        let _ = write!(
+        write!(
             nav,
             "<span class=\"range\">Rows {}–{}</span>",
             offset + 1,
             offset + rows.len() as u64
-        );
+        )
+        .expect("writing to a String");
     }
     if let Some(first) = first {
-        let _ = write!(nav, "<a href=\"{}\">First</a>", esc(&first));
+        write!(nav, "<a href=\"{}\">First</a>", esc(&first)).expect("writing to a String");
     }
     if let Some(previous) = previous {
-        let _ = write!(
+        write!(
             nav,
             "<a rel=\"prev\" href=\"{}\">Previous</a>",
             esc(&previous)
-        );
+        )
+        .expect("writing to a String");
     }
     if let Some(next) = next {
         nav.push_str(&next);
@@ -60,23 +62,25 @@ fn navigation(data: &Value, links: &[Next]) -> String {
 pub fn search(query: &str, data: &Value, links: &[Next], report: &str, command: &str) -> Page {
     let mut body = String::new();
     if let Some(rows) = results(data, true) {
-        let _ = write!(
+        write!(
             body,
             "<h1 class=\"summary\">{} <span class=\"for\">for</span> <code>{}</code></h1>",
             esc(&polylogue_render::results::summary(data)),
             esc(query)
-        );
+        )
+        .expect("writing to a String");
         if data["ranked"] == true {
             body.push_str("<p class=\"meta\">Ordered by relevance.</p>");
         }
         body.push_str(&rows);
     } else {
-        let _ = write!(
+        write!(
             body,
             "<h1 class=\"summary\"><code>{}</code></h1><pre class=\"report\">{}</pre>",
             esc(query),
             esc(report)
-        );
+        )
+        .expect("writing to a String");
     }
     for (label, shown) in [
         (paging::EXPLAIN, "Explain these rows"),
@@ -84,11 +88,12 @@ pub fn search(query: &str, data: &Value, links: &[Next], report: &str, command: 
         (paging::UNEXPLAIN, "Hide explanation"),
     ] {
         if let Some(why) = paging::call(links, label).and_then(url) {
-            let _ = write!(
+            write!(
                 body,
                 "<p class=\"meta\"><a href=\"{}\">{shown}</a></p>",
                 esc(&why)
-            );
+            )
+            .expect("writing to a String");
         }
     }
     body.push_str(&navigation(data, links));

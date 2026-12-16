@@ -188,7 +188,7 @@ fn context_digest(domain: &str, value: &impl Serialize) -> Result<String, Failur
     digest.update(domain.as_bytes());
     digest.update(b"\0");
     serde_json::to_writer(&mut digest, value)
-        .map_err(|_| invalid("the query context cannot be encoded"))?;
+        .map_err(|error| invalid(&format!("the query context cannot be encoded: {error}")))?;
     Ok(digest.finalize().to_hex().to_string())
 }
 
@@ -339,8 +339,8 @@ pub(super) fn beside(
     offset: u64,
 ) -> Result<String, Failure> {
     // The complete product key is already total, with its stable identity last.
-    let row_identity =
-        serde_json::to_string(&values).map_err(|_| invalid("the row key cannot be encoded"))?;
+    let row_identity = serde_json::to_string(&values)
+        .map_err(|error| invalid(&format!("the row key cannot be encoded: {error}")))?;
     let mut context = paging.context.clone();
     context.versions.insert(OFFSET.into(), offset.to_string());
     if before {

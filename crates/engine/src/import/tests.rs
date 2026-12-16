@@ -237,7 +237,8 @@ fn multipart_import_rolls_back_both_parts_and_retries_with_a_ready_summary() {
 
     // The terminal part makes this session eligible for immediate
     // summarization even though its prefix was background work.
-    let _pause = engine.writer.sender().pause_summary_for_test();
+    let _pause: polylogue_store::writer::DispatchPause =
+        engine.writer.sender().pause_summary_for_test();
     let mut retry = Report::default();
     engine.finish_catch_up(&mut retry).unwrap();
     assert!(retry.errors.is_empty(), "{retry:?}");

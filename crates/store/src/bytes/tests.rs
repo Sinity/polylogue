@@ -157,7 +157,15 @@ fn a_segment_past_its_record_from_a_newer_record_stops_the_open() {
     let segment = paths.segment(1);
     let length = std::fs::metadata(&segment).unwrap().len();
     for suffix in ["-wal", "-shm"] {
-        let _ = std::fs::remove_file(crate::index::file::with_suffix(&paths.inputs_db(), suffix));
+        if let Err(error) =
+            std::fs::remove_file(crate::index::file::with_suffix(&paths.inputs_db(), suffix))
+        {
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::NotFound,
+                "removing test database file: {error}"
+            );
+        }
     }
     std::fs::rename(&saved, paths.inputs_db()).unwrap();
     let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
@@ -233,8 +241,15 @@ fn an_older_catalog_preserves_later_bytes_across_rotation() {
         let length = std::fs::metadata(&segment).unwrap().len();
         assert!(length > 0);
         for suffix in ["-wal", "-shm"] {
-            let _ =
-                std::fs::remove_file(crate::index::file::with_suffix(&paths.inputs_db(), suffix));
+            if let Err(error) =
+                std::fs::remove_file(crate::index::file::with_suffix(&paths.inputs_db(), suffix))
+            {
+                assert_eq!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound,
+                    "removing test database file: {error}"
+                );
+            }
         }
         std::fs::rename(&saved, paths.inputs_db()).unwrap();
         let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();

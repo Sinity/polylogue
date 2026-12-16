@@ -100,12 +100,11 @@ fn bytes(
     if format.as_deref().is_some_and(|format| format != "bytes") {
         return Err(Reason::AttachmentReadFormat {}.into());
     }
-    let index = |value: u64, field: &str| {
-        usize::try_from(value).map_err(|_| {
-            Failure::refusal(Reason::TooLarge {
-                field: field.into(),
-            })
-        })
+    let index = |value: u64, field: &str| match usize::try_from(value) {
+        Ok(index) => Ok(index),
+        Err(_) => Err(Failure::refusal(Reason::TooLarge {
+            field: field.into(),
+        })),
     };
     let length = match budget {
         ReadBudget::Tokens(tokens) => {

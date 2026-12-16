@@ -141,8 +141,12 @@ pub(super) struct Daemon(pub(super) Child);
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let killed = self.0.kill();
+        let reaped = self.0.wait();
+        if !std::thread::panicking() {
+            killed.expect("stop the fixture process");
+            reaped.expect("reap the fixture process");
+        }
     }
 }
 
@@ -664,7 +668,7 @@ fn named_session_tail_attributes_work_in_the_daemon_read_record() {
     );
     let mut daemon = command(&env);
     daemon.env("POLYLOGUE_LOG_PERFORMANCE", "1");
-    let _daemon = start_daemon_with(&env, daemon);
+    let _daemon: crate::cli::Daemon = start_daemon_with(&env, daemon);
 
     let id = "8b41c211-f3d2-43ef-a160-c8d69aa18758";
     let out = cli(
@@ -906,7 +910,7 @@ fn ai_studio_drive_prompt_and_title_read_identically_after_a_rebuild_from_stored
     let restored = polylogue_testkit::ClaudeHome::new();
     let restored_config = restored.dir.path().join("config");
     let restored_env = crate::Fixture::new(&restored.root, &restored.home, &restored_config);
-    let _restored_daemon = start_daemon(&restored_env);
+    let _restored_daemon: crate::cli::Daemon = start_daemon(&restored_env);
     let imported = cli(
         &restored_env,
         &[
@@ -1039,7 +1043,7 @@ fn terminal_resume_without_recorded_directory_is_refused_with_exit_3() {
     let path = env.path_with(&bin);
     let mut daemon = env.command();
     daemon.env("PATH", &path);
-    let _daemon = start_daemon_with(&env, daemon);
+    let _daemon: crate::cli::Daemon = start_daemon_with(&env, daemon);
     wait_status(&env, |s| s["store"]["messages"].as_u64() == Some(1));
 
     use rustix::pty::{OpenptFlags, grantpt, ioctl_tiocgptpeer, openpt, unlockpt};
@@ -1098,7 +1102,7 @@ fn failed_step_exits_with_its_code_and_prints_undo() {
     )
     .unwrap();
     let env = crate::Fixture::new(&archive, &home, &dir.path().join("config"));
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_status(&env, |status| status["store"]["messages"] == 1);
     let words = [
         "--request-id",
@@ -1293,7 +1297,7 @@ fn ordered_read_destinations_receive_their_own_steps() {
     )
     .unwrap();
     let env = crate::Fixture::new(&archive, &home, &dir.path().join("config"));
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_status(&env, |status| status["store"]["messages"] == 1);
     let before = dir.path().join("before.md");
     let after = dir.path().join("after.md");
@@ -1363,8 +1367,12 @@ fn choose_output(env: &crate::Fixture, args: &[&str], keys: &[u8], capture: bool
     impl Drop for Client {
         fn drop(&mut self) {
             if let Some(child) = self.0.as_mut() {
-                let _ = child.kill();
-                let _ = child.wait();
+                let killed = child.kill();
+                let reaped = child.wait();
+                if !std::thread::panicking() {
+                    killed.expect("stop the fixture process");
+                    reaped.expect("reap the fixture process");
+                }
             }
         }
     }
@@ -1418,7 +1426,8 @@ fn choose_output(env: &crate::Fixture, args: &[&str], keys: &[u8], capture: bool
                 break;
             }
             bytes.extend_from_slice(&buffer[..count]);
-            let _ = send.send(buffer[..count].to_vec());
+            // Keep draining stdout for the final transcript even after the live observer leaves.
+            send.send(buffer[..count].to_vec()).ok();
         }
         bytes
     });
@@ -1432,7 +1441,7 @@ fn choose_output(env: &crate::Fixture, args: &[&str], keys: &[u8], capture: bool
             Ok(bytes) => shown.extend(bytes),
             Err(error) => {
                 let mut child = client.0.take().unwrap();
-                let _ = child.kill();
+                child.kill().unwrap();
                 let output = child.wait_with_output().unwrap();
                 panic!(
                     "picker ended before its candidates: {error}; shown={}; child={output:?}",
@@ -1506,7 +1515,7 @@ fn picker_prefix_suffix_retry_cancellation_and_complete_undo_set() {
         &home,
         &dir.path().join("config"),
     );
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_status(&env, |status| status["store"]["messages"] == 2);
     for (id, title) in [
         ("s1", "Alpha picker candidate"),
@@ -1739,7 +1748,7 @@ fn printed_cli_continuation_and_previous_keep_the_accepted_options() {
         &home,
         &dir.path().join("config"),
     );
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_status(&env, |status| status["store"]["messages"] == 1);
     let output = cli(
         &env,
@@ -1840,7 +1849,7 @@ fn every_shipped_query_runs_on_the_demo_archive() {
         &demo.join("home"),
         &demo.join("config"),
     );
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let documented_units = BTreeMap::from(
         [
             ("running", "sessions"),
@@ -1890,7 +1899,7 @@ fn saved_query_fixture(root: &Path) -> crate::Fixture {
 fn saved_query_retry_and_printed_undo_keep_immutable_results() {
     let dir = tempfile::tempdir().unwrap();
     let env = saved_query_fixture(dir.path());
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_status(&env, |status| status["store"]["messages"] == 1);
     let args = [
         "--json",
@@ -1980,7 +1989,7 @@ fn saved_query_retry_and_printed_undo_keep_immutable_results() {
 fn a_name_taken_by_a_command_refuses_save() {
     let dir = tempfile::tempdir().unwrap();
     let env = saved_query_fixture(dir.path());
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let output = cli(&env, &["--json", "sessions", "save", "status"]);
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     let answer = serde_json::from_slice(&output.stdout).unwrap();
@@ -1996,7 +2005,7 @@ fn a_name_taken_by_a_command_refuses_save() {
 fn resaving_a_query_keeps_each_numbered_revision_readable() {
     let dir = tempfile::tempdir().unwrap();
     let env = saved_query_fixture(dir.path());
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     for (selection, request, number) in [("sessions", "first", 1), ("messages", "second", 2)] {
         let output = cli(
             &env,
@@ -2068,7 +2077,7 @@ fn resume_without_rows_uses_unfinished_here_and_explicit_targets_still_work() {
         std::fs::write(sources.join(format!("{id}.jsonl")), input).unwrap();
     }
     let env = crate::Fixture::new(&root.join("archive"), &home, &root.join("config"));
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_status(&env, |status| status["store"]["messages"] == 5);
     let run = |args: &[&str]| {
         command(&env)
@@ -2159,7 +2168,7 @@ fn resume_candidates_page_past_limit_at_family_tips() {
     write("caller-tip", &work, 31, Some("caller-start"));
 
     let env = crate::Fixture::new(&root.join("archive"), &home, &root.join("config"));
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_status(&env, |status| {
         status["store"]["messages"] == 18 && status["caught_up"] == true
     });
@@ -2350,7 +2359,7 @@ fn an_operator_only_setting_needs_the_operators_terminal() {
         &home,
         &dir.path().join("config"),
     );
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let refused = cli(&env, &["--json", "set", "browser.actions", "on"]);
     assert!(!refused.status.success(), "{refused:?}");
     let answer: command_surface::Answer<serde_json::Value> =

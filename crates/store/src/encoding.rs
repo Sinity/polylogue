@@ -346,9 +346,10 @@ impl ParseLayout {
     pub(crate) fn value(&self) -> Result<rusqlite::types::Value> {
         use rusqlite::types::Value;
         Ok(match self {
-            Self::Complete(count) => Value::Integer(i64::try_from(*count).map_err(|_| {
-                crate::StoreError::invalid("a message's block count exceeds SQLite's range")
-            })?),
+            Self::Complete(count) => Value::Integer(crate::ResultExt::or_invalid(
+                i64::try_from(*count),
+                "a message's block count exceeds SQLite's range",
+            )?),
             Self::Sparse(count, ordinals) => Value::Blob(serde_json::to_vec(&(count, ordinals))?),
         })
     }
@@ -358,9 +359,11 @@ impl rusqlite::types::FromSql for ParseLayout {
     fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
         use rusqlite::types::{FromSqlError, ValueRef};
         match value {
-            ValueRef::Integer(count) => usize::try_from(count)
-                .map(Self::Complete)
-                .map_err(|_| FromSqlError::OutOfRange(count)),
+            ValueRef::Integer(count) => match usize::try_from(count) {
+                Ok(size) => Ok(Self::Complete(size)),
+                // SQLite needs the offending integer in its typed range error.
+                Err(_) => Err(FromSqlError::OutOfRange(count)),
+            },
             ValueRef::Blob(bytes) => serde_json::from_slice(bytes)
                 .map(|(count, ordinals)| Self::Sparse(count, ordinals))
                 .map_err(|error| FromSqlError::Other(Box::new(error))),
@@ -991,7 +994,12 @@ mod tests;
 
 pub(crate) fn source_version(hash: &[u8]) -> Result<polylogue_model::BlobHash> {
     Ok(polylogue_model::BlobHash(hash.try_into().map_err(
-        |_| crate::StoreError::stored_data("a message source version is not a BLAKE3 hash"),
+        |error| {
+            crate::StoreError::stored_data(format!(
+                "a message source version is not a BLAKE3 hash ({} bytes): {error}",
+                hash.len()
+            ))
+        },
     )?))
 }
 

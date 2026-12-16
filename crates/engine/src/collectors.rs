@@ -119,7 +119,8 @@ impl Drop for Collectors {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         for (_, task) in self.tasks.drain() {
-            let _ = task.join();
+            // Drop has no next pass to receive collector errors. Join even during unwinding.
+            task.join().ok();
         }
     }
 }

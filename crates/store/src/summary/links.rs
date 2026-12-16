@@ -30,6 +30,14 @@ pub(crate) struct CallLinks {
 }
 
 impl CallLinks {
+    pub(super) fn first_row(&self) -> Option<&Key> {
+        self.commits
+            .values()
+            .map(|(_, key)| key)
+            .chain(self.pulls.values())
+            .min()
+    }
+
     #[cfg(test)]
     pub(crate) fn commits(&self) -> &BTreeMap<String, (i64, Key)> {
         &self.commits

@@ -57,8 +57,9 @@ pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
         if !ctx.get::<bool>(1)? {
             return Ok(Some(text));
         }
-        let value: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|_| function_error("text requires valid stored JSON"))?;
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+            function_error(&format!("text requires valid stored JSON: {error}"))
+        })?;
         match value {
             serde_json::Value::String(text) => Ok(Some(text)),
             serde_json::Value::Null => Ok(None),
@@ -139,12 +140,21 @@ pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
         let keys: Option<String> = ctx.get(0)?;
         let keys =
             keys.ok_or_else(|| function_error("the kept row has no captured row identity"))?;
-        let keys: Vec<serde_json::Value> = serde_json::from_str(&keys)
-            .map_err(|_| function_error("a kept row identity must be a scalar tuple"))?;
-        let index = usize::try_from(ctx.get::<i64>(1)?)
-            .map_err(|_| function_error("a kept row identity index must be nonnegative"))?;
-        let count = usize::try_from(ctx.get::<i64>(2)?)
-            .map_err(|_| function_error("a kept row identity size must be nonnegative"))?;
+        let keys: Vec<serde_json::Value> = serde_json::from_str(&keys).map_err(|error| {
+            function_error(&format!(
+                "a kept row identity must be a scalar tuple: {error}"
+            ))
+        })?;
+        let index = usize::try_from(ctx.get::<i64>(1)?).map_err(|error| {
+            function_error(&format!(
+                "a kept row identity index must be nonnegative: {error}"
+            ))
+        })?;
+        let count = usize::try_from(ctx.get::<i64>(2)?).map_err(|error| {
+            function_error(&format!(
+                "a kept row identity size must be nonnegative: {error}"
+            ))
+        })?;
         if keys.len() != count {
             return Err(function_error(
                 "the kept row identity has the wrong tuple size",
@@ -178,8 +188,11 @@ pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
         let Some(text) = ctx.get::<Option<String>>(0)? else {
             return Ok(None);
         };
-        let value: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|_| function_error("len requires a valid stored list or text"))?;
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+            function_error(&format!(
+                "len requires a valid stored list or text: {error}"
+            ))
+        })?;
         Ok(Some(match value {
             serde_json::Value::Array(values) => values.len() as i64,
             serde_json::Value::String(value) => value.chars().count() as i64,
@@ -373,8 +386,9 @@ impl Aggregate<Bins, String> for Histogram {
         let kind: String = ctx.get(1)?;
         let value = match kind.as_str() {
             "text" => serde_json::Value::String(ctx.get(0)?),
-            "json" => serde_json::from_str(&ctx.get::<String>(0)?)
-                .map_err(|_| function_error("histogram requires valid stored JSON"))?,
+            "json" => serde_json::from_str(&ctx.get::<String>(0)?).map_err(|error| {
+                function_error(&format!("histogram requires valid stored JSON: {error}"))
+            })?,
             "bool" => serde_json::Value::Bool(ctx.get::<i64>(0)? != 0),
             "time" => serde_json::Value::String(
                 polylogue_model::Timestamp::from_unix_ms(ctx.get(0)?)
@@ -382,8 +396,11 @@ impl Aggregate<Bins, String> for Histogram {
                     .to_string(),
             ),
             "money" => serde_json::Value::Number(polylogue_model::money::usd_number(
-                ctx.get::<i64>(0)
-                    .map_err(|_| function_error("histogram money must be integer nano-USD"))?,
+                ctx.get::<i64>(0).map_err(|error| {
+                    function_error(&format!(
+                        "histogram money must be integer nano-USD: {error}"
+                    ))
+                })?,
             )),
             "number" | "duration" | "duration_seconds" => {
                 let scale = match kind.as_str() {
@@ -395,8 +412,9 @@ impl Aggregate<Bins, String> for Histogram {
             }
             _ => return Err(function_error("histogram requires a known column kind")),
         };
-        let key = serde_json::to_string(&value)
-            .map_err(|_| function_error("histogram value cannot be encoded"))?;
+        let key = serde_json::to_string(&value).map_err(|error| {
+            function_error(&format!("histogram value cannot be encoded: {error}"))
+        })?;
         bins.entry(key).or_insert((value, 0)).1 += 1;
         Ok(())
     }
@@ -414,6 +432,6 @@ impl Aggregate<Bins, String> for Histogram {
                 .map(|(value, count)| serde_json::json!({"value":value,"count":count}))
                 .collect::<Vec<_>>(),
         )
-        .map_err(|_| function_error("histogram cannot be encoded"))
+        .map_err(|error| function_error(&format!("histogram cannot be encoded: {error}")))
     }
 }

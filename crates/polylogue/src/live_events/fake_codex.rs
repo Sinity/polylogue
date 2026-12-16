@@ -77,7 +77,8 @@ impl FakeCodex {
     /// Closes every connection, as an app-server that went away does.
     pub(crate) fn close_connections(&self) {
         for stream in polylogue_model::unpoisoned(self.streams.lock()).drain(..) {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
+            // The fixture keeps clones of streams that the client may already have closed.
+            stream.shutdown(std::net::Shutdown::Both).ok();
         }
     }
 }
@@ -87,7 +88,8 @@ impl Drop for FakeCodex {
         self.stopping.store(true, Ordering::Release);
         self.close_connections();
         // Wakes the accept loop so it sees the stop.
-        let _ = UnixStream::connect(&self.socket);
+        // A failed connect is harmless when the listener is already gone.
+        UnixStream::connect(&self.socket).ok();
     }
 }
 
@@ -107,7 +109,12 @@ fn serve(stream: UnixStream, handler: &Handler, notifications: &[Value]) {
         };
         if request["method"] == "initialized" {
             for notification in notifications {
-                let _ = websocket.send(tungstenite::Message::text(notification.to_string()));
+                if websocket
+                    .send(tungstenite::Message::text(notification.to_string()))
+                    .is_err()
+                {
+                    return;
+                }
             }
             continue;
         }
@@ -133,7 +140,10 @@ fn serve(stream: UnixStream, handler: &Handler, notifications: &[Value]) {
             }
         }
         if reply.close {
-            let _ = websocket.get_mut().shutdown(std::net::Shutdown::Both);
+            websocket
+                .get_mut()
+                .shutdown(std::net::Shutdown::Both)
+                .unwrap();
             return;
         }
     }
@@ -191,10 +201,17 @@ impl StallingServer {
                 let method = request["method"].as_str().unwrap_or_default().to_owned();
                 if method == "initialize" {
                     let answer = json!({"jsonrpc": "2.0", "id": request["id"], "result": {}});
-                    let _ = websocket.send(tungstenite::Message::text(answer.to_string()));
+                    if websocket
+                        .send(tungstenite::Message::text(answer.to_string()))
+                        .is_err()
+                    {
+                        return;
+                    }
                     continue;
                 }
-                let _ = seen.send(method.clone());
+                if seen.send(method.clone()).is_err() {
+                    return;
+                }
                 if method == "initialized" && resumed.recv().is_err() {
                     return;
                 }
@@ -204,7 +221,9 @@ impl StallingServer {
     }
 
     pub(crate) fn resume(&self) {
-        let _ = self.resume.send(());
+        self.resume
+            .send(())
+            .expect("server still waiting to resume");
     }
 }
 
@@ -247,21 +266,29 @@ impl ScriptedServer {
                     let Ok(mut websocket) = tungstenite::accept(stream) else {
                         return;
                     };
-                    while let Ok(message) = websocket.read() {
+                    'messages: while let Ok(message) = websocket.read() {
                         let tungstenite::Message::Text(text) = message else {
                             continue;
                         };
                         let Ok(message) = serde_json::from_str::<Value>(text.as_str()) else {
                             continue;
                         };
-                        let _ = seen.send((number, message.clone()));
+                        if seen.send((number, message.clone())).is_err() {
+                            return;
+                        }
                         let method = message["method"].as_str().unwrap_or_default();
                         if method == "initialized" {
                             for notification in &script.notifications {
-                                let _ = websocket
-                                    .send(tungstenite::Message::text(notification.to_string()));
+                                if websocket
+                                    .send(tungstenite::Message::text(notification.to_string()))
+                                    .is_err()
+                                {
+                                    break 'messages;
+                                }
                             }
-                            let _ = websocket.get_mut().write_all(&script.raw);
+                            if websocket.get_mut().write_all(&script.raw).is_err() {
+                                break;
+                            }
                             continue;
                         }
                         if method.is_empty() || message.get("id").is_none() {
@@ -274,7 +301,12 @@ impl ScriptedServer {
                         };
                         let answer =
                             json!({"jsonrpc": "2.0", "id": message["id"], "result": result});
-                        let _ = websocket.send(tungstenite::Message::text(answer.to_string()));
+                        if websocket
+                            .send(tungstenite::Message::text(answer.to_string()))
+                            .is_err()
+                        {
+                            break;
+                        }
                         if script.stall_after == Some(method) {
                             // Holds the connection open and reads nothing.
                             loop {
@@ -282,7 +314,8 @@ impl ScriptedServer {
                             }
                         }
                     }
-                    let _ = seen.send((number, Value::Null));
+                    // A completed test may drop its observer before the final close.
+                    seen.send((number, Value::Null)).ok();
                 });
             }
         });

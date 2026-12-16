@@ -37,7 +37,7 @@ fn the_panic_hook_gives_caught_its_location_and_reports_only_uncaught_panics() {
     assert_eq!(reported.len(), 1);
     assert_eq!(reported[0].0, "polylogue-test-uncaught");
     assert_eq!(reported[0].1.message, "outside");
-    let _ = std::panic::take_hook();
+    drop(std::panic::take_hook());
 }
 
 #[test]

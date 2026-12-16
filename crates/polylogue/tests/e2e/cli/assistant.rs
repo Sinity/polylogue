@@ -157,7 +157,7 @@ fn native_assistant_attempt_receipts_and_transcript_survive_restart() {
     drop(lock);
     drop(archive);
 
-    let _resumed = start_daemon(&env);
+    let _resumed: crate::cli::Daemon = start_daemon(&env);
     let replay = accepted(&chunk);
     let mut expected_replay = first_chunk.clone();
     expected_replay["duplicate"] = true.into();

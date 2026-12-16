@@ -10,10 +10,10 @@ pub fn escape(text: &str) -> String {
         match c {
             '\n' | '\t' => out.push(c),
             '\u{00}'..='\u{1f}' | '\u{7f}'..='\u{9f}' => {
-                let _ = write!(out, "\\x{:02x}", c as u32);
+                write!(out, "\\x{:02x}", c as u32).expect("writing to a String");
             }
             c if is_direction_control(c) => {
-                let _ = write!(out, "\\u{{{:04x}}}", c as u32);
+                write!(out, "\\u{{{:04x}}}", c as u32).expect("writing to a String");
             }
             _ => out.push(c),
         }
@@ -41,7 +41,7 @@ pub fn json(value: &serde_json::Value, pretty: bool) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if matches!(c, '\u{7f}'..='\u{9f}') || is_direction_control(c) {
-            let _ = write!(out, "\\u{:04x}", c as u32);
+            write!(out, "\\u{:04x}", c as u32).expect("writing to a String");
         } else {
             out.push(c);
         }
