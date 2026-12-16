@@ -1043,18 +1043,17 @@ fn marker_heading_and_slot_write_page_structure() {
 }
 
 #[test]
-fn marker_on_page_pins_its_footnote_and_records_the_reply() {
+fn marker_on_page_pins_its_footnote() {
     let home = ClaudeHome::new();
     home.append(
         "continuation.jsonl",
         &claude_user("prompt", "continuation", "a missing row"),
     );
-    home.append("continuation.jsonl",&fragment("reply","::finding(page=plan, section=Evidence, replies_to=message:claude-code:prompt): Reproduced.[^1]\n  [^1]: \"missing row\" <message:claude-code:prompt>"));
+    home.append("continuation.jsonl",&fragment("reply","::finding(page=plan, section=Evidence): Reproduced.[^1]\n  [^1]: \"missing row\" <message:claude-code:prompt>"));
     let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
     let report = engine.run_until_idle().unwrap();
     assert!(report.errors.is_empty(), "{report:?}");
     assert_eq!(home.count("SELECT count(*) AS n FROM authored.annotation_link WHERE role='cites' AND ref='span:message:claude-code:prompt#b=2-13'"),1);
-    assert_eq!(home.count("SELECT count(*) AS n FROM authored.annotation_link WHERE role='replies_to' AND ref='message:claude-code:prompt'"),1);
 }
 
 #[test]
@@ -1080,4 +1079,61 @@ fn an_invalid_marker_is_counted_without_losing_the_next_note() {
         ),
         1
     );
+}
+
+#[test]
+fn finding_marker_in_reply_becomes_an_answer_annotation() {
+    let home = ClaudeHome::new();
+    home.append(
+        "continuation.jsonl",
+        &claude_user(
+            "prompt",
+            "continuation",
+            "::question: Can you reproduce it?",
+        ),
+    );
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
+    let report = engine.run_until_idle().unwrap();
+    assert!(report.errors.is_empty(), "{report:?}");
+    let questions = home.read(|reader| {
+        reader.query(
+            "SELECT id FROM authored.annotation WHERE kind='question' AND author='operator'",
+            &[],
+        )
+    });
+    let id = questions[0]["id"].as_str().unwrap();
+    let question = format!("annotation:{id}@{id}");
+    home.append(
+        "continuation.jsonl",
+        &fragment(
+            "reply",
+            &format!("::finding(replies_to={question}): Reproduced."),
+        ),
+    );
+    let report = engine.run_until_idle().unwrap();
+    assert!(report.errors.is_empty(), "{report:?}");
+    let answers=home.read(|reader|reader.query("SELECT l.ref AS target FROM authored.annotation a JOIN authored.annotation_link l ON a.id=l.annotation WHERE a.kind='finding' AND l.role='replies_to'",&[]));
+    assert_eq!(answers, vec![serde_json::json!({"target":question})]);
+}
+
+#[test]
+fn marker_gone_leaves_results_without_erasing_its_history() {
+    let home = ClaudeHome::new();
+    let file = "continuation.jsonl";
+    // The same provider message can be selected again with a changed body.
+    for (text, expected) in [
+        ("::note: Keep the trace", 1),
+        ("No directive here", 0),
+        ("::note: Keep the trace", 1),
+    ] {
+        std::fs::write(home.file(file), fragment("reply", text)).unwrap();
+        let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
+        let report = engine.run_until_idle().unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(home.count("SELECT count(*) AS n FROM authored.annotation a JOIN authored.revision_standing s ON s.kind='annotation' AND s.id=a.id WHERE a.kind='note' AND s.state='current'"),expected);
+        assert_eq!(
+            home.count("SELECT count(*) AS n FROM authored.annotation WHERE kind='note'"),
+            1
+        );
+    }
 }

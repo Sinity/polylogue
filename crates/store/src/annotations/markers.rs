@@ -31,13 +31,84 @@ row! {
     }
 }
 
+row! {
+    struct MarkedRevision { root:String, id:String, author:String, present:i64, }
+    statements {
+        const SELECTED="SELECT a.root,a.id,a.author,EXISTS (
+                SELECT 1 FROM message_marker k WHERE k.message_pk=m.pk AND k.id=r.id
+            ) AS present
+            FROM authored.annotation a
+            JOIN authored.annotation_link l ON l.annotation=a.id AND l.role='origin'
+            JOIN authored.request r ON r.commit_number=a.commit_number
+            JOIN message m ON m.id=pl_reference_message(l.ref)
+            WHERE a.via='markup' AND m.duplicate_of IS NULL AND m.copy_of IS NULL AND m.in_progress=0";
+    }
+}
+
 impl Reader<'_> {
+    // Only a selected, complete body proves absence. A fresh index or
+    // an imported annotation without its source proves nothing. Follow
+    // withdrawals made by this rule alone, so a returning marker can
+    // undo its disappearance without undoing an operator's withdrawal.
+    fn update_presence(&self, writer: &ArchiveSender, machine: &str, now: Timestamp) -> Result<()> {
+        let completed = self.conn()?.each(&MarkedRevision::SELECTED, [], |row| {
+            self.check()?;
+            let mut target = RevisionReference::exact(row.root, row.id);
+            let mut active = true;
+            loop {
+                let id = BlobHash::of(format!("markup-presence\0{target}").as_bytes()).to_string();
+                if self.user_request(&id)?.is_some() {
+                    target = RevisionReference::exact(id.clone(), id);
+                    active = !active;
+                    continue;
+                }
+                if active != (row.present != 0) {
+                    let request = UserRequest {
+                        id,
+                        machine: machine.to_owned(),
+                        at: now,
+                        authorship: Authorship {
+                            author: Author::parse(&row.author).map_err(StoreError::stored_data)?,
+                            via: Channel::Markup,
+                        },
+                        write: StepWrite::Ready(UserWrite::WithdrawAnnotations {
+                            targets: vec![Reference::Annotation(target)],
+                            reason: Some(
+                                if active {
+                                    "marker no longer present"
+                                } else {
+                                    "marker present again"
+                                }
+                                .into(),
+                            ),
+                        }),
+                    };
+                    writer.submit_user(
+                        CheckedRequest {
+                            request,
+                            scope: Some(self.scope_token()),
+                            preparation: None,
+                            parent: None,
+                        },
+                        None,
+                        None,
+                    )?;
+                }
+                break;
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
+        debug_assert!(completed.is_continue());
+        Ok(())
+    }
+
     pub fn apply_markers(
         &self,
         writer: &ArchiveSender,
         machine: &str,
         now: Timestamp,
     ) -> Result<Vec<Failure>> {
+        self.update_presence(writer, machine, now)?;
         let mut failures = vec![];
         let conn = self.conn()?;
         let completed = conn.each(&Source::WITH_MARKERS, [], |row| {

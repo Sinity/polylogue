@@ -333,6 +333,7 @@ fn append(
             None => Destination::Ensure(new_name(page)?.to_owned()),
         };
         Ok(StepWrite::Append(Append {
+            origin: None,
             destination,
             section: section.map(str::to_owned),
             items: items(reader, None)?,

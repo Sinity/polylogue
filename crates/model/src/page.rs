@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// A Page append crosses the writer queue only. The accepted line keeps
 /// the command and its child records the concrete assertions.
 pub struct Append {
+    pub origin: Option<crate::MessageId>,
     pub destination: Destination,
     pub section: Option<String>,
     pub items: Items,

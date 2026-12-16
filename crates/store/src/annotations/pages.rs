@@ -352,7 +352,7 @@ pub(crate) fn append(
         parent = Some(write_id(request, statements.len(), total));
     }
     let mut last = None;
-    let own = append.items.statements(
+    let mut own = append.items.statements(
         &root,
         parent.as_deref(),
         &write_id(request, statements.len() + 1, total),
@@ -368,6 +368,20 @@ pub(crate) fn append(
             next
         },
     );
+    // A marker owns its placement, not a page or an enclosing section
+    // that subsequent appends can share.
+    if let Some(message) = append.origin {
+        for slot in own
+            .iter_mut()
+            .filter(|statement| statement.kind == AnnotationKind::Slot)
+        {
+            slot.links
+                .push(polylogue_model::annotation::NewAnnotationLink {
+                    role: LinkRole::Origin,
+                    reference: Reference::Message(message.clone()),
+                });
+        }
+    }
     statements.extend(own);
     Ok((statements, reused))
 }

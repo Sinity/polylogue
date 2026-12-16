@@ -254,6 +254,7 @@ fn parse(line: MarkerLine<'_>, message: &Message) -> Result<MarkerBody, String> 
             return Err("invalid page name".into());
         }
         return Ok(MarkerBody::Page(Append {
+            origin: Some(message.id.clone()),
             destination: Destination::Ensure(name),
             section,
             items,

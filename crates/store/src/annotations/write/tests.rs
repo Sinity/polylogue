@@ -961,6 +961,7 @@ fn a_concurrent_creator_places_on_the_page_that_exists() {
         &tx,
         "r2",
         Append {
+            origin: None,
             destination: Destination::Ensure("foo".into()),
             section: None,
             items: Items::Rows(vec![(reference("page:other"), None); 2], Display::default()),
