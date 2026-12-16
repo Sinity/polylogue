@@ -921,3 +921,140 @@ fn latest_keeps_the_measurement_window() {
     );
     assert_eq!(latest["data"]["api_cost"], plain["data"]["api_cost"]);
 }
+
+#[test]
+fn ranking_reads_only_the_selected_dimension_and_offers_both_choices() {
+    use polylogue_model::{
+        Reference,
+        annotation::{AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink},
+        user::UserWrite,
+    };
+    let archive = WriterArchive::new();
+    for dimension in ["correctness", "length"] {
+        archive
+            .user(UserWrite::Assert {
+                annotations: vec![NewAnnotation {
+                    kind: AnnotationKind::Comparison,
+                    key: Some(dimension.into()),
+                    value: Some(serde_json::json!({"verdict":"tie"})),
+                    valid_until: None,
+                    links: ["session:codex:first", "session:codex:second"]
+                        .into_iter()
+                        .map(|name| NewAnnotationLink {
+                            role: LinkRole::About,
+                            reference: Reference::parse(name).unwrap(),
+                        })
+                        .collect(),
+                }],
+            })
+            .unwrap();
+    }
+    let result = q(
+        &archive,
+        "annotations where kind:comparison on:correctness | measure ranking",
+    );
+    let dimensions = result["data"]["dimensions"].as_array().unwrap();
+    assert_eq!(dimensions.len(), 1);
+    let group = &dimensions[0]["groups"][0];
+    assert_eq!(group["rows"][0]["win_rate"], 0.5);
+    let lines = group["uncertain"][0]["judge"].as_array().unwrap();
+    assert_eq!(lines.len(), 3);
+    for line in lines {
+        assert!(line.as_str().unwrap().contains("correctness"));
+    }
+}
+
+#[test]
+fn agreement_counts_denominator_and_exclusions() {
+    use polylogue_model::{
+        Reference,
+        annotation::{AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink},
+        user::UserWrite,
+    };
+    use serde_json::json;
+    let archive = WriterArchive::new();
+    let write = |kind, key: Option<&str>, value, links| {
+        let id = archive
+            .user(UserWrite::Assert {
+                annotations: vec![NewAnnotation {
+                    kind,
+                    key: key.map(str::to_owned),
+                    value,
+                    valid_until: None,
+                    links,
+                }],
+            })
+            .unwrap();
+        Reference::parse(&format!("annotation:{id}@{id}")).unwrap()
+    };
+    let rubric = write(
+        AnnotationKind::Rubric,
+        Some("quality"),
+        Some(
+            json!({"instructions":"assess","unit_query":"messages","fields":[{"name":"clear","value_type":"boolean"}],"abstain":true,"confidence":false}),
+        ),
+        vec![],
+    );
+    let pass = write(
+        AnnotationKind::RubricRun,
+        None,
+        Some(json!({"rubric":rubric,"population":null,"counts":{}})),
+        vec![],
+    );
+    for (i, decision) in [
+        Some("accepted"),
+        Some("rejected"),
+        Some("deferred"),
+        None,
+        None,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (key, value) = if i == 4 {
+            ("abstain", json!("no evidence"))
+        } else {
+            ("clear", json!(true))
+        };
+        let target = write(
+            AnnotationKind::RubricValue,
+            Some(key),
+            Some(json!({"value":value})),
+            vec![
+                NewAnnotationLink {
+                    role: LinkRole::About,
+                    reference: Reference::parse(&format!("message:codex:item{i}")).unwrap(),
+                },
+                NewAnnotationLink {
+                    role: LinkRole::DerivedFrom,
+                    reference: rubric.clone(),
+                },
+                NewAnnotationLink {
+                    role: LinkRole::Origin,
+                    reference: pass.clone(),
+                },
+            ],
+        );
+        if let Some(key) = decision {
+            write(
+                AnnotationKind::Judgment,
+                Some(key),
+                None,
+                vec![NewAnnotationLink {
+                    role: LinkRole::About,
+                    reference: target,
+                }],
+            );
+        }
+    }
+    let result = q(
+        &archive,
+        "annotations where kind:rubric_value | measure agreement",
+    );
+    let overall = &result["data"]["overall"];
+    assert_eq!(overall["compared"], 2);
+    assert_eq!(overall["excluded"], 3);
+    assert_eq!(overall["agreement"], 0.5);
+    assert_eq!(result["data"]["fields"]["clear"]["excluded"], 2);
+    assert!(result["data"]["fields"]["abstain"]["agreement"].is_null());
+}

@@ -1352,6 +1352,32 @@ impl picker::Source for Source {
             )),
         }
     }
+    fn judge(&self, reference: &str, action: &str) -> picker::Result<String> {
+        let request = RunnableRequest::new(
+            "rows",
+            json!({"references":[reference],"steps":[{"verb":"judge","verdict":action}]}),
+            polylogue_store::user_writes::new_request_id(),
+        );
+        let daemon = crate::client::Address::of(&self.client.paths, &self.client.archive);
+        let answer = call(&daemon, &request)?;
+        let line = decoded(&answer)?;
+        if let LineAnswer::Steps(batch) = &line {
+            match batch.steps.first().map(|report| &report.outcome) {
+                Some(StepOutcome::Done {
+                    reply: StepAnswer::Wrote(_),
+                    ..
+                }) => {
+                    return Ok(crate::cli::print::line(
+                        &line,
+                        command_surface::TextStyle::Plain,
+                    ));
+                }
+                Some(StepOutcome::Failed { error, .. }) => return Err(error.clone().into()),
+                _ => {}
+            }
+        }
+        Err(crate::daemon::Failure::internal("missing judgment reply"))
+    }
     fn read(&self, reference: &str) -> picker::Result<()> {
         let request = RunnableRequest::new(
             "rows",
@@ -1418,3 +1444,6 @@ impl picker::Source for Source {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod judging_tests;
