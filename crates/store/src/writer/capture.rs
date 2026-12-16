@@ -180,8 +180,8 @@ pub(crate) const ACTIVITY_AT: &str = "min(coalesce(file_mtime_ns / 1000000, seen
 /// was read; never later than the time it was read, so a file time in the
 /// future is no newer than what is written after it was seen), and, for an
 /// input whose path is a side file of its origin, the
-/// file's kind and the session its path names. Upserts only, so taking a
-/// commit in again changes nothing.
+/// file's kind and the session its path names. Taking a commit in
+/// again changes nothing.
 pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64, newest: u64) -> Result<()> {
     debug_assert!(through <= newest);
     // Group before looking up origins: many revisions and observations can
@@ -230,17 +230,24 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64, newest: 
     .execute([newest])?;
     // Only the winning observation can change the side file. Look up its
     // path by primary key, including moves away from recognized locations.
+    // Side-file origins use the fixed-width local commit prefix. The
+    // observation_input index contains the ID, so checking for a later
+    // observation need not fetch any of its potentially large payloads.
+    // Restored hooks with foreign prefixes have no side-file rules.
     let mut paths = tx.prepare_cached(
         "SELECT t.input, w.format, o.path_bytes FROM temp.input_activity t
          CROSS JOIN catch_up_order w ON w.input=t.input
          CROSS JOIN inputs.observation o ON o.id=t.last_id
          WHERE t.last_id IS NOT NULL AND w.format IN (SELECT value FROM json_each(?1))
            AND (?2 = ?3 OR NOT EXISTS (
-               SELECT 1 FROM inputs.observation n
-               WHERE n.input = t.input AND n.id > t.last_id
-                 AND n.commit_number > ?2 AND n.commit_number <= ?3))",
+               SELECT 1 FROM inputs.observation n INDEXED BY observation_input
+               WHERE n.input = t.input AND n.id >= ?2 AND n.id < ?3))",
     )?;
-    let mut rows = paths.query(params![serde_json::to_string(&origins)?, through, newest])?;
+    let mut rows = paths.query(params![
+        serde_json::to_string(&origins)?,
+        format!("{:016x}", through + 1),
+        format!("{:016x}", newest + 1),
+    ])?;
     let mut side_files_changed = false;
     while let Some(row) = rows.next()? {
         let input: String = row.get(0)?;
