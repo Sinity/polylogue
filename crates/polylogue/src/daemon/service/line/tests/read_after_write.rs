@@ -71,12 +71,9 @@ fn checkout_after_a_write_reads_the_alternate_search_entry() {
                 bodies
             })
         });
-        while limit.stage() != Some("waiting for the index")
-            && !read.is_finished()
-            && limit.check().is_ok()
-        {
-            std::thread::yield_now();
-        }
+        limit.wait_for_stage(Duration::from_secs(10), |stage| {
+            stage == Some("waiting for the index")
+        });
         drop(index);
         read.join().unwrap()
     });

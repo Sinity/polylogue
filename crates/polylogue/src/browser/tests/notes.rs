@@ -26,10 +26,7 @@ fn selection() -> Value {
 #[test]
 fn selected_passage_notes_survive_restart_and_identical_retries() {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = crate::test_daemon::engine_config(std::path::PathBuf::from("/synthetic/home"));
-    config.home = dir.path().join("home");
-    config.tool_dirs.clear();
-    config.workers = 1;
+    let config = crate::test_daemon::empty_home(dir.path().join("home"), 1);
     let root = dir.path().join("archive");
     let mut runtime = crate::test_daemon::start_runtime(&root, config.clone()).unwrap();
     let host = Arc::new(BrowserHost::at(&config, runtime.daemon.address().socket).unwrap());

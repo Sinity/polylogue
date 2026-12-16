@@ -9,7 +9,7 @@ fn rows(fixture: &WriterArchive, text: &str) -> Vec<Value> {
     let reader = reads.reader().unwrap();
     let mut rows = reader.query_rows(&program).unwrap();
     for row in &mut rows {
-        crate::query::execute::present(&program, row).unwrap();
+        polylogue_store::query::execute::present(&program, row).unwrap();
     }
     rows
 }

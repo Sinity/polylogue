@@ -30,7 +30,7 @@ For a Claude Code sidechain whose first record has no UUID, give its session or 
 ## Test layout
 
 - A module's unit tests are in `name/tests.rs` (more files in `name/tests/`), declared last with `#[cfg(test)] mod tests;`.
-- Integration tests share one binary per crate, with areas as modules so the dependency graph links once. The engine's `tests/engine/main.rs` includes `passes`, `properties`, `faults` and `store`. The last exercises store queries over archives built by the engine. The application's `tests/e2e/main.rs` contains CLI, browser-host, onboarding, deadline and completion cases. Each area's other files stay beside its module. The sources use `tests/formats/main.rs`.
+- Integration tests share one binary per crate, with areas as modules so the dependency graph links once. The engine's `tests/engine/main.rs` includes `passes`, `properties`, `faults` and `store`. The last exercises store queries over archives built by the engine. The application's `tests/e2e/main.rs` contains CLI, browser-host, onboarding, deadline and completion cases. Each area's other files stay beside its module. The sources use `tests/formats/main.rs`. The store's often-edited public-contract cases (the query compiler's, through `polylogue_store::query::compile` and the `fixture` feature) are in `tests/contract/main.rs`: editing one relinks that small binary instead of the store's 1,700-test unit binary. Tests that need private items stay unit tests.
 - Examples with unit tests set `test = true` in their Cargo manifest. Test commands select runnable test targets by default; examples without tests are compiled by Clippy.
 - Helpers that need a crate's private items stay in that crate behind its test feature. CLI and MCP behaviour is tested through the public commands.
 
@@ -78,7 +78,15 @@ One end-to-end harness: the real `polylogue` binary runs as a daemon over a temp
 
 ## Fuzzing
 
-Mutation replay runs as an ordinary test: every golden case's input, changed by a fixed seeded set of byte edits (structural bytes replaced or inserted, cuts, deleted and repeated ranges), must parse to an outcome or a typed refusal without a panic and without claiming more bytes than it was given (`crates/sources/tests/formats/mutations.rs`). A failure names the case and the edit's seed. There is no coverage-guided fuzz target or stored corpus.
+Mutation replay runs as an ordinary test: every golden case's input, changed by a fixed seeded set of byte edits (structural bytes replaced or inserted, cuts, deleted and repeated ranges), must parse to an outcome or a typed refusal without a panic and without claiming more bytes than it was given (`crates/sources/tests/formats/mutations.rs`). A failure names the case and the edit's seed.
+
+Coverage-guided fuzz targets live in the workspace member `fuzz/` (`polylogue-fuzz`). Each asserts only that its input causes no panic and that a refusal is an error value:
+
+- `import_bytes`: the first byte picks a file name from a fixed list of the golden cases' locations (and an export package), the rest is written there and imported into a new archive, through recognition, every origin's parser and bundle import. A parse failure reported as a bug fails the target.
+- `reference`: text through the reference parser; a reference that parses prints and parses back to an equal one.
+- `line`: words (one per line, standard input after a NUL) through the command line's parser; a request it makes prints as its command line, which reads back to the same request.
+
+Seeds under `fuzz/seeds/<target>/` come from the neutral golden inputs and the parsers' tests; `seeds_replay_without_panic` replays them in the ordinary suite. `cargo xtask fuzz list` names the targets, `cargo xtask fuzz run TARGET --seconds N --memory-mb M --output DIR` runs one from its seeds through cargo-fuzz and keeps the corpus and any crash under `DIR`, and `cargo xtask fuzz replay TARGET INPUT --output DIR` runs one input. The nightly `fuzz` workflow runs each target for a fixed time and uploads a crashing input; a crash becomes a fix with its input as a seed.
 
 ## Benchmarks
 

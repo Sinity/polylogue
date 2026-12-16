@@ -123,7 +123,7 @@ fn matches_declarations_follow_the_producer_columns() {
         let program = compile(&text, &opts(&[])).unwrap();
         let mut rows = reader.query_rows(&program).unwrap();
         for row in &mut rows {
-            crate::query::execute::present(&program, row).unwrap();
+            polylogue_store::query::execute::present(&program, row).unwrap();
         }
         assert_eq!(
             rows.iter()

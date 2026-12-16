@@ -267,11 +267,7 @@ fn several_setting_alternates_survive_next_and_previous_when_the_setting_changes
 }
 
 fn config(home: &std::path::Path) -> Config {
-    let mut config = crate::test_daemon::engine_config(std::path::PathBuf::from("/synthetic/home"));
-    config.home = home.to_owned();
-    config.tool_dirs.clear();
-    config.workers = 1;
-    config
+    crate::test_daemon::empty_home(home, 1)
 }
 
 #[test]

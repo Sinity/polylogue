@@ -2,8 +2,8 @@
 //! re-run of the object stored for it and a splice of it as a saved query
 //! answer with the same identity and the same rows.
 use super::*;
-use crate::fixture::writer::{WriterArchive, message_in};
 use polylogue_model::{Block, Role, Session, SessionId, SessionKind, Title, TitleSource};
+use polylogue_store::fixture::writer::{WriterArchive, message_in};
 
 /// A session titled with the word "Unknown", one with no title, messages
 /// of a model whose name holds "unknown" and of none, a thinking block
@@ -60,7 +60,7 @@ fn answer(fixture: &WriterArchive, program: &Program) -> Vec<serde_json::Value> 
     let reader = reads.reader().unwrap();
     let mut rows = reader.query_rows(program).unwrap();
     for row in &mut rows {
-        crate::query::execute::present(program, row).unwrap();
+        polylogue_store::query::execute::present(program, row).unwrap();
     }
     rows
 }

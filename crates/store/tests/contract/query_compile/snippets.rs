@@ -1,8 +1,8 @@
 //! Snippets look for the query's positive top-level terms, each in its own
 //! index, and mark them by character.
 use super::*;
-use crate::fixture::writer::{WriterArchive, message_in};
 use polylogue_model::{Block, Role, Session, SessionId, SessionKind};
+use polylogue_store::fixture::writer::{WriterArchive, message_in};
 
 fn fixture() -> WriterArchive {
     let mut fixture = WriterArchive::new();
@@ -42,7 +42,7 @@ fn snippets(fixture: &WriterArchive, text: &str) -> Vec<(String, Vec<String>)> {
     let mut rows = reader
         .query_rows(&program)
         .unwrap_or_else(|error| panic!("{text}: {error}"));
-    crate::query::execute::snippets(&reader, &program, &mut rows).unwrap();
+    polylogue_store::query::execute::snippets(&reader, &program, &mut rows).unwrap();
     rows.iter()
         .map(|row| {
             let snippet = &row["snippet"];
@@ -101,7 +101,7 @@ fn highlight_offsets_are_characters() {
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut rows = reader.query_rows(&program).unwrap();
-    crate::query::execute::snippets(&reader, &program, &mut rows).unwrap();
+    polylogue_store::query::execute::snippets(&reader, &program, &mut rows).unwrap();
     let snippet = &rows[0]["snippet"];
     assert_eq!(snippet["text"], "zażółć gęślą jaźń quartz");
     // "zażółć gęślą jaźń " is 18 characters and 26 bytes.
@@ -144,8 +144,8 @@ fn word_search_isolates_why_ctes_and_hydrates_without_search_ctes() {
     assert_eq!(reader.query_count(&program).unwrap(), Some((1, 0)));
     // Empty-result explanation query for the clause remains executable.
     let empty = compile("alpha nonexistentwordxyz", &opts(&[])).unwrap();
-    let params = crate::selection::values(&empty.params);
-    let report = crate::query::execute::why(&reader, &empty, &params).unwrap();
+    let params = polylogue_store::selection::values(&empty.params);
+    let report = polylogue_store::query::execute::why(&reader, &empty, &params).unwrap();
     let alpha = report.iter().find(|e| e.clause == "alpha").unwrap();
     let missing = report
         .iter()
@@ -155,11 +155,13 @@ fn word_search_isolates_why_ctes_and_hydrates_without_search_ctes() {
     assert_eq!(missing.matches, Some(0));
     // Counts the request's deadline stops are unknown, not zero, and the
     // explanation still answers.
-    let limit =
-        crate::read::limit::ReadLimit::new(std::time::Duration::from_secs(30), Default::default());
+    let limit = polylogue_store::read::limit::ReadLimit::new(
+        std::time::Duration::from_secs(30),
+        Default::default(),
+    );
     let stopped = limit.scope(|| pool.reader()).unwrap();
     limit.stop_by(std::time::Instant::now());
-    let report = crate::query::execute::why(&stopped, &empty, &params).unwrap();
+    let report = polylogue_store::query::execute::why(&stopped, &empty, &params).unwrap();
     assert!(
         report
             .iter()

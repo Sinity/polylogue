@@ -1158,3 +1158,31 @@ pub fn step(
 
 #[cfg(test)]
 mod tests;
+
+/// A person's prompt in `session` at `at`.
+pub fn prompt_in(session: &str, id: &str, at: i64) -> Message {
+    message_in(
+        session,
+        id,
+        Role::User,
+        at,
+        vec![Block::Text {
+            text: "a prompt".into(),
+        }],
+    )
+}
+
+/// A hook event of `session` (full ID): `kind` without its `hook_` prefix.
+pub fn hook_event(session: &str, kind: &str, at: i64) -> polylogue_model::Event {
+    polylogue_model::Event {
+        session: Some(SessionId::parse(session).unwrap()),
+        kind: format!("{}{kind}", polylogue_model::live::HOOK_PREFIX),
+        at: polylogue_model::Timestamp::from_unix_ms(at),
+        at_quality: polylogue_model::TimeQuality::Intrinsic,
+        at_precision: Some(polylogue_model::Precision::Instant),
+        at_until: None,
+        after: None,
+        range: None,
+        data: serde_json::json!({}),
+    }
+}

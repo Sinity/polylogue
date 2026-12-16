@@ -230,13 +230,10 @@ fn a_waiting_listing_keeps_its_deadline_while_the_index_catches_up() {
 
         // A page that will be retried keeps the required read phase open.
         // Its count must not take the budget away from that retry.
-        let ready = Instant::now() + Duration::from_secs(4);
-        while !matches!(limit.stage(), Some("listing wait" | "optional query count"))
-            && Instant::now() < ready
+        if limit.wait_for_stage(Duration::from_secs(60), |stage| {
+            matches!(stage, Some("listing wait" | "optional query count"))
+        }) != Some("listing wait")
         {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        if limit.stage() != Some("listing wait") {
             limit.cancellation.cancel();
             panic!(
                 "the first page did not keep waiting under the read limit: {:?}",
@@ -247,6 +244,7 @@ fn a_waiting_listing_keeps_its_deadline_while_the_index_catches_up() {
         // A commit from the resumed parser wakes the listing. Its next
         // required read must time out even with all ordinary slots held.
         let pool = &d.daemon.reads;
+        let ready = Instant::now() + Duration::from_secs(4);
         let held = loop {
             match (0..pool.max_readers())
                 .map(|_| pool.reader())

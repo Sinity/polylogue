@@ -57,9 +57,7 @@ impl Served {
             key: dir.path().join("key.pem"),
         };
         install(&files, &first.cert, &first.key);
-        let mut engine = crate::test_daemon::engine_config(dir.path().to_owned());
-        engine.tool_dirs.clear();
-        engine.workers = 1;
+        let engine = crate::test_daemon::empty_home(dir.path().to_owned(), 1);
         let archive = dir.path().join("archive");
         let mut deployment = (*crate::config::Config::for_test(&engine, &archive)).clone();
         deployment.http.tls = Some(files.clone());
