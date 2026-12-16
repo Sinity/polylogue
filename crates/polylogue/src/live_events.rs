@@ -1059,7 +1059,14 @@ impl CodexStatus {
 
     /// Lines for thread statuses that changed since the last read. One
     /// connection serves every read while the app-server answers.
-    pub(crate) fn read(&mut self, now: jiff::Timestamp) -> Vec<Value> {
+    pub(crate) fn read(
+        &mut self,
+        now: jiff::Timestamp,
+        stop: &crossbeam_channel::Receiver<()>,
+    ) -> Option<Vec<Value>> {
+        if !matches!(stop.try_recv(), Err(crossbeam_channel::TryRecvError::Empty)) {
+            return None;
+        }
         if !self.socket.exists() {
             // Nothing listens: an act's own connection fails at once, and
             // a workstation without Codex is not a failure to report.
@@ -1067,11 +1074,11 @@ impl CodexStatus {
             self.connection = None;
             self.backoff = Duration::ZERO;
             self.retry_at = None;
-            return self.forget_all(now);
+            return Some(self.forget_all(now));
         }
         if self.connection.is_none() {
             if self.retry_at.is_some_and(|at| Instant::now() < at) {
-                return Vec::new();
+                return Some(Vec::new());
             }
             match CodexConnection::open(&self.socket) {
                 Ok(connection) => {
@@ -1086,32 +1093,41 @@ impl CodexStatus {
                 }
                 Err(error) => {
                     self.connection_failed(&error);
-                    return Vec::new();
+                    return Some(Vec::new());
                 }
             }
         }
         let Some(connection) = self.connection.as_mut() else {
-            return Vec::new();
+            return Some(Vec::new());
         };
-        match Self::statuses(connection) {
-            Ok(current) => {
+        match Self::statuses(connection, stop) {
+            Ok(None) => None,
+            Ok(Some(current)) => {
                 self.reach.connected();
                 self.backoff = Duration::ZERO;
                 self.retry_at = None;
-                self.changes(current, now)
+                Some(self.changes(current, now))
             }
             Err(error) => {
                 self.connection_failed(&error);
-                Vec::new()
+                Some(Vec::new())
             }
         }
     }
 
     /// Every loaded thread's status now, by thread ID.
-    fn statuses(connection: &mut CodexConnection) -> std::io::Result<BTreeMap<String, Value>> {
+    fn statuses(
+        connection: &mut CodexConnection,
+        stop: &crossbeam_channel::Receiver<()>,
+    ) -> std::io::Result<Option<BTreeMap<String, Value>>> {
+        // A partial list would mark every unseen thread as unloaded.
+        let stopped = || !matches!(stop.try_recv(), Err(crossbeam_channel::TryRecvError::Empty));
         let mut threads = Vec::new();
         let mut cursor = Value::Null;
         loop {
+            if stopped() {
+                return Ok(None);
+            }
             let page = connection.call("thread/loaded/list", json!({"cursor": cursor}))?;
             threads.extend(
                 page.array("data")
@@ -1127,6 +1143,9 @@ impl CodexStatus {
         }
         let mut out = BTreeMap::new();
         for thread in threads {
+            if stopped() {
+                return Ok(None);
+            }
             let read = connection.call(
                 "thread/read",
                 json!({"threadId": thread, "includeTurns": false}),
@@ -1137,7 +1156,7 @@ impl CodexStatus {
         }
         // Status changes announced meanwhile are already in the reads.
         connection.take_pending();
-        Ok(out)
+        Ok(Some(out))
     }
 
     fn changes(&mut self, current: BTreeMap<String, Value>, now: jiff::Timestamp) -> Vec<Value> {
@@ -1459,7 +1478,9 @@ fn run_codex(
 ) -> std::io::Result<()> {
     let mut pending = PendingLines::new("registry", "codex-status", status);
     loop {
-        let lines = codex.read(clock.now());
+        let Some(lines) = codex.read(clock.now(), &stop) else {
+            return pending.append(&spool, &boot, &[]);
+        };
         // PendingLines records failures and retains the bytes until a retry.
         // The stop path below returns any outstanding error.
         pending.append(&spool, &boot, &lines).ok();

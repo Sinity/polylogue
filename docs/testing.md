@@ -171,3 +171,15 @@ a structural change that needs it.
 ## Row dictionary
 
 `crates/store/src/encoding/rows.dict` compresses index rows. It is generated only from the synthetic samples in `crates/store/examples/row_dictionary/samples.rs`, and `row_dictionary_rebuilds_from_its_samples` confirms that it reproduces from them; `cargo run -p polylogue-store --example row_dictionary PATH` regenerates it. Changing it is an index format change. Archive records never depend on it.
+
+## Disposable Codex connection
+
+To check reuse and recovery with the native app-server, set `native` to the
+absolute path of a Codex executable supporting `app-server --listen unix://`.
+Use the executable itself so no package launcher tries to install software in
+the empty home. The test starts no turn and uses no account.
+
+```sh
+agentctl job start --project "$PWD" exec -- env POLYLOGUE_TEST_CODEX="$native" \
+  cargo xtask test -p polylogue --lib --run-ignored all -E 'test(a_disposable_codex_app_server)'
+```
