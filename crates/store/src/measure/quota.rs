@@ -575,12 +575,14 @@ impl CurrentWindow {
 }
 
 /// Latest embedded quota samples in recent sessions, keyed by their index
-/// generation, session row, and content revision. The provider events are
-/// still read from the current snapshot, because they may be reparsed.
+/// generation, session row, and content revision. Recheck event membership,
+/// origin and time on every read. A reparse can reuse a statement row, so
+/// only reuse its decoded report for the same immutable group and byte range.
 #[derive(Default)]
 pub struct CurrentQuotaSamples {
     index: String,
     sessions: HashMap<i64, SessionQuotaSamples>,
+    reports: HashMap<(i64, i64, i64), Arc<polylogue_model::QuotaReport>>,
 }
 
 struct SessionQuotaSamples {
@@ -627,6 +629,7 @@ pub fn current_cached(
 ) -> Result<Vec<CurrentWindow>> {
     let index = reader.read_position()?.index_instance;
     let mut sessions_seen = HashMap::new();
+    let mut reports_seen = HashMap::new();
     let longest = known
         .iter()
         .flat_map(|(_, limits)| limits.iter().map(|limit| limit.minutes))
@@ -639,11 +642,16 @@ pub fn current_cached(
     {
         // The time index also supplies the ID tie-break, but walks every
         // recent event to find the quota reports.
-        let mut stmt = conn.prepare(&format!(
-            "SELECT s.origin, m.at, {} FROM event m INDEXED BY event_kind
+        let mut stmt = conn.prepare(
+            "SELECT s.origin, m.at, p.pk, p.content_group,
+                    p.content_start + p.content_length, p.data_length
+             FROM event m INDEXED BY event_kind
              CROSS JOIN event_parse p ON p.pk=m.statement_pk
              CROSS JOIN session s ON s.pk = m.session_pk
              WHERE m.kind = ?1 AND m.at >= ?2 ORDER BY m.at DESC, m.id DESC",
+        )?;
+        let mut data = conn.prepare_cached(&format!(
+            "SELECT {} FROM event_parse p WHERE p.pk=?1",
             crate::content::sql_for(crate::content::DATA_BYTES_SQL, "p"),
         ))?;
         let mut rows = stmt.query(rusqlite::params![
@@ -653,12 +661,20 @@ pub fn current_cached(
         while let Some(row) = rows.next()? {
             let tool: String = row.get(0)?;
             let at: Option<i64> = row.get(1)?;
-            let value: serde_json::Value = crate::encoding::read_json(&row.get::<_, Vec<u8>>(2)?)?;
-            let report: polylogue_model::QuotaReport = serde_json::from_value(value)?;
+            let piece = (row.get(3)?, row.get(4)?, row.get(5)?);
+            let report =
+                if let Some(report) = cache.reports.get(&piece).filter(|_| cache.index == index) {
+                    Arc::clone(report)
+                } else {
+                    let bytes: Vec<u8> = data.query_row([row.get::<_, i64>(2)?], |r| r.get(0))?;
+                    let value: serde_json::Value = crate::encoding::read_json(&bytes)?;
+                    Arc::new(serde_json::from_value(value)?)
+                };
             for mut sample in observations(&tool, at, &report.sample) {
                 sample.measured_at = report.measured_at.map(Timestamp::unix_ms).or(at);
                 offer(&mut newest, sample);
             }
+            reports_seen.insert(piece, report);
         }
     }
     let tools: Vec<&str> = known.iter().map(|(tool, _)| *tool).collect();
@@ -744,6 +760,7 @@ pub fn current_cached(
     reader.check()?;
     cache.index = index;
     cache.sessions = sessions_seen;
+    cache.reports = reports_seen;
     let mut windows: Vec<CurrentWindow> = Vec::new();
     for (tool, limits) in known {
         for limit in *limits {
