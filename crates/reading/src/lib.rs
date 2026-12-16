@@ -751,6 +751,7 @@ struct Rendering<'a> {
     assess_method:
         &'a dyn Fn(&polylogue_model::annotation::values::Method) -> Result<MethodAssessment, Error>,
     check_claim: &'a dyn Fn(&polylogue_model::annotation::values::Check) -> ClaimCheck,
+    alternates: &'a [String],
     at: polylogue_model::Timestamp,
     target: &'a str,
     options: &'a ReadOptions,
@@ -1501,6 +1502,7 @@ fn rows_page(
     let rendering = Rendering {
         assess_method: &|method| services.assess_method(reader, operation, method),
         check_claim: &|check| services.check_claim(reader, operation, check),
+        alternates: &reading.alternates,
         at: operation.invocation().at,
         target: &reading.target,
         options: &reading.options,
@@ -1669,6 +1671,7 @@ fn rows_stream(
     let rendering = Rendering {
         assess_method: &|method| services.assess_method(reader, operation, method),
         check_claim: &|check| services.check_claim(reader, operation, check),
+        alternates: &reading.alternates,
         at: snapshot.ran_at,
         target: &reading.target,
         options: &reading.options,

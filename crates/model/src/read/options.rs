@@ -169,6 +169,9 @@ pub struct ReadOptions {
     /// The alternate to read (`translation:pl`), or `none` for the originals
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alternate: Option<String>,
+    /// Show the original beside each translated part
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub beside: bool,
     /// Read only the named physical session
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub physical: bool,

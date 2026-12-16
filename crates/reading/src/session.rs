@@ -606,6 +606,7 @@ impl SessionReading {
             &self.runs,
             entry,
             options,
+            &self.request.alternates,
             operation.invocation().at,
             cache,
             self.request.start.uses_seen(),

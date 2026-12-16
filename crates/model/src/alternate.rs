@@ -95,5 +95,15 @@ pub struct NewAlternatePart {
     pub body: String,
 }
 
+impl Alternate {
+    /// Derive the stable preference key used by `reading.alternates`.
+    pub fn key(&self) -> String {
+        match &self.to_lang {
+            Some(lang) => format!("{}:{lang}", self.kind.as_str()),
+            None => self.kind.as_str().into(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;
