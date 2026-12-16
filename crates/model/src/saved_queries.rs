@@ -81,6 +81,8 @@ pub struct SavedRevision {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct SavedResultSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration: Option<Registration>,
     pub result: String,
     pub rows: u64,
     pub at: crate::Timestamp,
@@ -92,4 +94,22 @@ pub struct DependentSavedQuery {
     pub name: String,
     pub revision: crate::RevisionReference,
     pub value: crate::annotation::values::SavedQuery,
+}
+
+/// A projection of original question and authored times. Never a mutable
+/// property of the name under which the result happens to be kept.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct Registration {
+    pub question: crate::Reference,
+    pub pre_registered: bool,
+    pub registered_by: Option<crate::Reference>,
+}
+
+impl std::fmt::Display for Registration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.registered_by {
+            Some(reference) => write!(f, "{} pre-registered by {reference}", self.question),
+            None => write!(f, "{} not pre-registered", self.question),
+        }
+    }
 }

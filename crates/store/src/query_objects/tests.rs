@@ -816,3 +816,54 @@ fn composition_edges_are_read_from_the_stored_source() {
     stored.sort_by_key(|edge| serde_json::to_string(edge).unwrap());
     assert_eq!(stored, expected);
 }
+
+#[test]
+fn registration_is_strictly_before_the_first_exact_run_even_when_it_arrives_last() {
+    let archive = WriterArchive::new();
+    let pool = archive.reads().unwrap();
+    let plan =
+        polylogue_query::plan::prepare("sessions", &polylogue_query::Bindings::default(), |_| {
+            Ok(())
+        })
+        .unwrap();
+    let object = plan.query_object().unwrap();
+    let witness = archive.restore_saved_query("population", &plan);
+    let position = pool.reader().unwrap().read_position().unwrap();
+    let begin = |id, at| {
+        archive
+            .writer
+            .archive()
+            .begin_query_run(
+                Some(object.clone()),
+                run(&object, id, at, position.clone()),
+                None,
+            )
+            .unwrap()
+    };
+    begin("later", 12);
+    let at = Timestamp::from_unix_ms(20).unwrap();
+    let observed = pool.reader().unwrap().registration(object.id, at).unwrap();
+    assert_eq!(
+        observed.registered_by.unwrap().to_string(),
+        format!("annotation:{witness}@{witness}")
+    );
+    assert!(observed.pre_registered);
+    let unrelated = sample_object("messages");
+    assert!(
+        !pool
+            .reader()
+            .unwrap()
+            .registration(unrelated.id, at)
+            .unwrap()
+            .pre_registered
+    );
+    begin("first", 1);
+    assert!(
+        !pool
+            .reader()
+            .unwrap()
+            .registration(object.id, at)
+            .unwrap()
+            .pre_registered
+    );
+}

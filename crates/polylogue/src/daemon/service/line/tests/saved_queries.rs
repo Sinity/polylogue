@@ -400,3 +400,29 @@ fn recreating_a_withdrawn_figure_keeps_its_watch_on_the_new_family_and_denominat
         old_value.denominator
     );
 }
+
+#[test]
+fn save_after_first_run_is_not_pre_registration() {
+    let d = two_sessions();
+    let first = rows(&d, "before", "sessions");
+    let kept = save(&d, "save-late", "sessions", Some("late"), false);
+    let again = rows(&d, "after", "sessions");
+    let expected = &first["resolved"]["query"];
+    assert!(expected.is_string());
+    for reply in [first.clone(), again] {
+        let registration = &reply["resolved"]["registration"];
+        assert_eq!(&registration["question"], expected);
+        assert_eq!(registration["pre_registered"], false);
+    }
+    let summary = kept.saved_rows.registration.unwrap();
+    assert!(!summary.pre_registered);
+    let history = d
+        .daemon
+        .reads
+        .reader()
+        .unwrap()
+        .saved_query_record("late")
+        .unwrap()
+        .unwrap();
+    assert_eq!(history.saved_rows[0].registration.as_ref(), Some(&summary));
+}

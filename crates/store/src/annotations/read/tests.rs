@@ -470,6 +470,7 @@ fn resolved_saved_revisions_repeat_but_explicit_revisions_conflict() {
             new_revision: true,
         }),
         saved_rows: polylogue_model::saved_queries::SavedResultSummary {
+            registration: None,
             result: "result:resolved".into(),
             rows: 0,
             at: recorded.at,

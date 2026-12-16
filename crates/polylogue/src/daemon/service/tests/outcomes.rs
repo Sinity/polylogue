@@ -35,6 +35,7 @@ fn query(outcome: Outcome, notes: &[&str]) -> QueryAnswer {
             notes: vec![],
             incomplete: vec![],
             resolved: crate::protocol::query::ResolvedQuery {
+                registration: None,
                 context: synthetic_context().run_context(),
                 times: vec![],
                 run: None,
