@@ -13,6 +13,7 @@ pub const DECLARED_POINTS: &[&str] = &[
     "capture.writer_taken",
     "database.after_gone",
     "database.after_row",
+    "drive.before_retire",
     "export.delivery",
     "import.after_authored_restore",
     "import.before_authored_restore",

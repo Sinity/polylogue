@@ -240,6 +240,8 @@ impl Drive {
             if (finished || current.is_some_and(|r| r != body.prompt.revision))
                 && accepted(path, body.hash, body.size).map_err(std::io::Error::other)?
             {
+                // Acceptance read this body's hash and length back from a
+                // commit the writer published after its sync.
                 std::fs::remove_file(path)?;
                 let mut dir = path.parent();
                 let root = self.spool.join(DIRECTORY);
