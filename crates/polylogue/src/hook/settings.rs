@@ -414,14 +414,17 @@ pub fn hermes_config_path(config: &polylogue_engine::Config) -> PathBuf {
 
 /// The settings file `text` (a missing file is `{}`) with Polylogue's hooks
 /// installed for `version`: the bytes an install would write.
+///
+/// `version` is asked only once the settings are valid, so malformed
+/// settings are refused without running the harness.
 pub fn installed(
     text: Option<&str>,
     harness: Harness,
-    version: Option<&HarnessVersion>,
+    version: impl FnOnce() -> Option<HarnessVersion>,
 ) -> io::Result<String> {
     let text = text.unwrap_or("{}\n");
     validate(&parse::settings(text)?)?;
-    edit(text, harness, version, true)
+    edit(text, harness, version().as_ref(), true)
 }
 
 /// The settings `text` with Polylogue's hooks taken out.

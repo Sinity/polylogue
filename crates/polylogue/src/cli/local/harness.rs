@@ -162,7 +162,7 @@ fn changed(
     target: &Target,
     harness: Harness,
     current: Option<&[u8]>,
-    version: Option<&crate::hook::HarnessVersion>,
+    version: &dyn Fn() -> Option<crate::hook::HarnessVersion>,
     install: bool,
 ) -> io::Result<Option<Vec<u8>>> {
     let mcp = |text: &str| crate::hook::mcp::edit(text, &mcp_entry(harness), install);
@@ -179,8 +179,15 @@ fn changed(
             )
         }
         // Removal of hooks alone is the hook installer's own (it restores
-        // the original bytes when the file is still what it wrote).
-        Role::Hooks => current.map(<[u8]>::to_vec),
+        // the original bytes when the file is still what it wrote); the
+        // settings are still checked here, so malformed ones are refused
+        // before any file is written.
+        Role::Hooks => {
+            if let Some(text) = text(current)? {
+                crate::hook::removed(text, harness)?;
+            }
+            current.map(<[u8]>::to_vec)
+        }
         Role::HooksAndMcp => text(current)?
             .map(|text| crate::hook::removed(&mcp(text)?, harness))
             .transpose()?
@@ -256,12 +263,18 @@ pub(super) fn install(
 ) -> io::Result<()> {
     let install = !arguments.remove;
     let targets = targets(startup, harness, arguments.settings.as_deref())?;
+    // The harness runs at most once, and only for settings that are valid.
+    let probed = std::cell::OnceCell::new();
+    let version = || {
+        probed
+            .get_or_init(|| crate::hook::probe_version(harness, &startup.config.programs))
+            .clone()
+    };
     if arguments.dry_run && install {
-        let version = crate::hook::probe_version(harness, &startup.config.programs);
         let mut files = Vec::new();
         for target in &targets {
             let current = previewed_current(&target.path)?;
-            let bytes = changed(target, harness, current.as_deref(), version.as_ref(), true)?
+            let bytes = changed(target, harness, current.as_deref(), &version, true)?
                 .expect("an install writes every target");
             files.push((target, String::from_utf8(bytes).map_err(io::Error::other)?));
         }
@@ -297,9 +310,6 @@ pub(super) fn install(
     }
     // Read and compute every change before the first write, so a refused
     // file leaves the others untouched.
-    let version = install
-        .then(|| crate::hook::probe_version(harness, &startup.config.programs))
-        .flatten();
     let mut planned = Vec::new();
     for target in &targets {
         if target.role == Role::Skill {
@@ -318,7 +328,7 @@ pub(super) fn install(
                 error
             }
         })?;
-        let bytes = changed(target, harness, file.current(), version.as_ref(), install)?;
+        let bytes = changed(target, harness, file.current(), &version, install)?;
         planned.push((target, file, bytes));
     }
     let mut touched = Vec::new();
@@ -340,8 +350,7 @@ pub(super) fn install(
             continue;
         }
         if target.role == Role::Hooks {
-            let version = version.clone();
-            crate::hook::install(&target.path, harness, || version, install)?;
+            crate::hook::install(&target.path, harness, version, install)?;
             continue;
         }
         match bytes {
