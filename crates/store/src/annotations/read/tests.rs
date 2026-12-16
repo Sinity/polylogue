@@ -66,6 +66,7 @@ fn annotations_are_written_once_per_request_and_revised_in_families() {
                     ..Default::default()
                 },
                 patches: Vec::new(),
+                additions: Vec::new(),
             },
         ))
         .unwrap();
@@ -196,6 +197,7 @@ fn an_annotation_needs_a_target_and_a_revision_needs_its_family() {
                         ..Default::default()
                     },
                     patches: Vec::new(),
+                    additions: Vec::new(),
                 },
             )),
         Err(StoreError::NotFound(_))
@@ -436,6 +438,7 @@ fn resolved_saved_revisions_repeat_but_explicit_revisions_conflict() {
                 ..Default::default()
             },
             patches: Vec::new(),
+            additions: Vec::new(),
         },
     );
     writer
@@ -656,6 +659,7 @@ fn tagged_reads_only_the_current_revision_of_a_tag() {
                     ..Default::default()
                 },
                 patches: Vec::new(),
+                additions: Vec::new(),
             },
         ))
         .unwrap();

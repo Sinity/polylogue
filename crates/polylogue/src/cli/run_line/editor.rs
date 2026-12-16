@@ -9,6 +9,7 @@ use polylogue_model::{
 };
 use std::fs;
 
+mod page;
 #[cfg(test)]
 mod tests;
 
@@ -202,6 +203,10 @@ fn edit(
     } else {
         print_notes(&notes)
     };
+    let mut original = is_page
+        .then(|| polylogue_model::markdown::parse_working_copy(&before))
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let path = dir.path().join("edit.md");
     let result = (|| {
@@ -248,9 +253,14 @@ fn edit(
                 StepOutcome::Done {
                     reply: StepAnswer::Revised(report),
                     ..
-                } if !is_page => {
-                    notes = retry(changed, &report.refused)?;
-                    before = print_notes(&notes);
+                } => {
+                    if let Some(page) = original.as_mut() {
+                        before =
+                            page::reopen(&daemon, &read, page, &edited, Some(&report.refused))?;
+                    } else {
+                        notes = retry(changed, &report.refused)?;
+                        before = print_notes(&notes);
+                    }
                 }
                 StepOutcome::Failed { error, .. }
                     if matches!(
@@ -259,7 +269,11 @@ fn edit(
                     ) =>
                 {
                     eprintln!("{}", polylogue_render::terminal::escape(&error.message));
-                    if !is_page && error.code.as_deref() == Some("conflict") {
+                    if let Some(page) = original.as_mut()
+                        && error.code.as_deref() == Some("conflict")
+                    {
+                        before = page::reopen(&daemon, &read, page, &edited, None)?;
+                    } else if !changed.is_empty() && error.code.as_deref() == Some("conflict") {
                         // A wholly stale write commits no receipt. Read the roots
                         // again, preserving each proposed body until the editor
                         // explicitly changes it against the new revision.

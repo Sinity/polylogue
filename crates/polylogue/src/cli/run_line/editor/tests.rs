@@ -135,3 +135,132 @@ fn editor_reopens_with_refusals_and_writes_nothing_unchanged() {
         );
     }
 }
+
+#[test]
+fn edit_opens_editor_and_reopens_only_the_refused_page_note() {
+    use crate::test_daemon::Call;
+    for insert in [false, true] {
+        let test = crate::test_daemon::start("review");
+        let client =
+            crate::config::Startup::for_test(test.config.clone(), &test.dir.path().join("archive"))
+                .client;
+        let apply = |step: serde_json::Value| {
+            crate::test_answers::step(
+                Call::new("rows", json!({"selection":"page:plan","steps":[step]}))
+                    .answer(&test.daemon),
+            )
+        };
+        apply(json!({"verb":"note","text":"Plan","as":"page"}));
+        apply(json!({"verb":"note","text":"draft","section":"Steps"}));
+        let req = RunnableRequest::new(
+            "rows",
+            json!({"selection":"page:plan","steps":[{"verb":"edit"}]}),
+            "edit-plan",
+        );
+        let mut opens = 0;
+        edit(req, &client, |_, before| {
+            opens += 1;
+            match opens {
+                1 => {
+                    apply(json!({"verb":"edit","text":before.replace("draft","concurrent")}));
+                    let mut proposal = before.replace("draft", "proposal");
+                    if insert {
+                        proposal = proposal.replace("## Steps\n", "## Steps\n\nInserted once\n");
+                    }
+                    Ok(proposal)
+                }
+                2 => {
+                    assert!(
+                        before.contains("refused") && before.contains("proposal"),
+                        "{before}"
+                    );
+                    assert_eq!(before.matches("Inserted once").count(), usize::from(insert));
+                    Ok(before.replace("proposal", "resolved"))
+                }
+                _ => panic!("unexpected retry {before}"),
+            }
+        })
+        .unwrap();
+        assert_eq!(opens, 2);
+        let StepAnswer::Read(result) = apply(json!({"verb":"read"})) else {
+            panic!("expected a page")
+        };
+        let current = crate::cli::print::read(&result, command_surface::Via::Cli);
+        assert!(current.contains("resolved"), "{current}");
+        assert_eq!(
+            current.matches("Inserted once").count(),
+            usize::from(insert),
+            "{current}"
+        );
+    }
+}
+
+#[test]
+fn editor_reopens_a_refused_move_without_reinserting_the_new_note() {
+    use crate::test_daemon::Call;
+    use polylogue_model::markdown::{parse_working_copy, print_working_copy};
+    let test = crate::test_daemon::start("review");
+    let client =
+        crate::config::Startup::for_test(test.config.clone(), &test.dir.path().join("archive"))
+            .client;
+    let apply = |step: serde_json::Value| {
+        crate::test_answers::step(
+            Call::new("rows", json!({"selection":"page:plan","steps":[step]})).answer(&test.daemon),
+        )
+    };
+    apply(json!({"verb":"note","text":"Plan","as":"page"}));
+    for text in ["First", "Second", "Third"] {
+        apply(json!({"verb":"note","text":text,"section":"Steps"}));
+    }
+    let req = RunnableRequest::new(
+        "rows",
+        json!({"selection":"page:plan","steps":[{"verb":"edit"}]}),
+        "move-plan",
+    );
+    let mut opens = 0;
+    edit(req, &client, |_, before| {
+        opens += 1;
+        let mut copy = parse_working_copy(before).unwrap();
+        match opens {
+            1 => {
+                let mut other = copy.clone();
+                other.blocks[1..].rotate_left(1);
+                apply(json!({"verb":"edit","text":print_working_copy(&other)}));
+                copy.blocks.swap(1, 2);
+                copy.blocks.insert(
+                    1,
+                    Block {
+                        slot: None,
+                        body: BlockBody::New {
+                            text: "Inserted once".into(),
+                        },
+                    },
+                );
+            }
+            2 => {
+                assert!(before.contains("refused"), "{before}");
+                assert!(copy.blocks.iter().all(|block| block.slot.is_some()));
+                assert_eq!(before.matches("Inserted once").count(), 1);
+                assert!(
+                    before.find("Second").unwrap() < before.find("First").unwrap()
+                        && before.find("First").unwrap() < before.find("Third").unwrap(),
+                    "{before}"
+                );
+            }
+            _ => panic!("unexpected retry {before}"),
+        }
+        Ok(print_working_copy(&copy))
+    })
+    .unwrap();
+    assert_eq!(opens, 2);
+    let StepAnswer::Read(result) = apply(json!({"verb":"read"})) else {
+        panic!("expected a page")
+    };
+    let current = crate::cli::print::read(&result, command_surface::Via::Cli);
+    assert_eq!(current.matches("Inserted once").count(), 1);
+    assert!(
+        current.find("Second").unwrap() < current.find("First").unwrap()
+            && current.find("First").unwrap() < current.find("Third").unwrap(),
+        "{current}"
+    );
+}

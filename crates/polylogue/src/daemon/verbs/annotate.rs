@@ -259,7 +259,7 @@ impl Verb for Tag {
 }
 
 /// A tag's key and value split at the first `:`.
-fn tag(step: &TagStep) -> Result<NewAnnotation, Failure> {
+pub(super) fn tag(step: &TagStep) -> Result<NewAnnotation, Failure> {
     let (key, value) = match step.name.split_once(':') {
         Some((key, value)) => (key, Some(serde_json::json!({"value": value}))),
         None => (step.name.as_str(), None),
@@ -382,7 +382,8 @@ impl Verb for Edit {
     const ACCESS: ToolAccess = ToolAccess::Write;
     fn run(step: EditStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         validate_replacements(&step, selection)?;
-        write_once(call, |reader, previous| {
+        let missing = std::cell::Cell::new(0);
+        let mut done = write_once(call, |reader, previous| {
             let recorded = match previous {
                 Some(PreviousWrite {
                     write: UserWrite::ReviseAnnotations { bases, .. },
@@ -397,7 +398,9 @@ impl Verb for Edit {
                     .as_deref()
                     .filter(|text| text.starts_with("---\n"))
             {
-                return super::page::check_in(copy, page, reader);
+                let (write, count) = super::page::check_in(copy, page, reader, call.request_id)?;
+                missing.set(count);
+                return Ok(write);
             }
             if let Some(page) = super::page::selected(selection)? {
                 if let Some(([base], written)) = recorded
@@ -435,7 +438,14 @@ impl Verb for Edit {
                 reader,
                 &call.invocation.authorship,
             )
-        })
+        })?;
+        if missing.get() > 0 {
+            done.answer
+                .envelope
+                .notes
+                .push(super::page::missing_slots(missing.get()));
+        }
+        Ok(done)
     }
     fn would(step: &EditStep, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
         if super::page::selected(selection)?.is_some() {
@@ -496,6 +506,7 @@ fn edit_write(
         bases: references,
         patch,
         patches,
+        additions: Vec::new(),
     })
 }
 

@@ -601,10 +601,11 @@ pub(crate) fn revise_preparing(
     bases: &[RevisionReference],
     patch: &AnnotationPatch,
     patches: &[AnnotationPatch],
+    additions: &[NewAnnotation],
     context: WriteContext<'_>,
     saved: &mut SavedResolver<'_>,
 ) -> Result<UserOutcome> {
-    let statements = if patches.is_empty() {
+    let revisions = if patches.is_empty() {
         revision_groups(conn, bases)?
             .iter()
             .map(|group| revision_statement(conn, group, patch))
@@ -615,13 +616,16 @@ pub(crate) fn revise_preparing(
             .map(|(group, patch)| revision_statement(conn, group, patch))
             .collect::<Result<Vec<_>>>()?
     };
-    let live_value = if patches.is_empty() {
-        !matches!(patch.value, Change::Keep)
-    } else {
-        patches
-            .iter()
-            .any(|patch| !matches!(patch.value, Change::Keep))
-    };
+    let mut statements = additions.to_vec();
+    statements.extend(revisions);
+    let live_value = !additions.is_empty()
+        || if patches.is_empty() {
+            !matches!(patch.value, Change::Keep)
+        } else {
+            patches
+                .iter()
+                .any(|patch| !matches!(patch.value, Change::Keep))
+        };
     accept(
         conn,
         &statements,
