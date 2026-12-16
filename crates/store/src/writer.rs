@@ -1429,14 +1429,14 @@ impl IndexWriterThread {
     /// Whether a session is marked with its composition pending.
     fn composition_pending(&self) -> bool {
         self.index
-            .exists("SELECT EXISTS(SELECT 1 FROM compose_pending)", [])
+            .exists("SELECT 1 FROM compose_pending LIMIT 1", [])
             .unwrap_or(false)
     }
 
     /// Applies the components composed beside the writer in a transaction
     /// of their own, once no batch is open.
     fn apply_compositions(&mut self) {
-        if self.compositions.is_empty() || !self.index.is_autocommit() {
+        if self.compositions.is_empty() || self.copying.is_some() || !self.index.is_autocommit() {
             return;
         }
         let _doing = crate::activity::doing("applying composed sessions");
@@ -1457,6 +1457,7 @@ impl IndexWriterThread {
                         ..AfterCommit::default()
                     });
                 }
+                self.copy_index_log();
                 for (reply, applied) in replies.into_iter().zip(applied) {
                     let _ = reply.send(Ok(applied));
                 }
@@ -1853,6 +1854,12 @@ impl IndexWriterThread {
                 IndexWriterMessage::ComposeRound(reply) => {
                     // The round must see what this turn commits.
                     compose_rounds.push(reply);
+                    false
+                }
+                // A composed component has released its read snapshot. It
+                // can wait for the copy without pinning the log it drains.
+                m @ IndexWriterMessage::ComposeWrite(..) if copying => {
+                    held_back.push_back(m);
                     false
                 }
                 IndexWriterMessage::ComposeWrite(rows, reply) => {
