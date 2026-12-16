@@ -1903,3 +1903,64 @@ fn a_search_stopped_inside_the_index_is_a_stopped_read() {
         }
     }
 }
+
+/// One session per entry of `calls_at`, each with one answered shell call
+/// at that time running `cargo build crates/needle-path`.
+fn path_history(calls_at: &[i64]) -> WriterArchive {
+    let mut fixture = WriterArchive::new();
+    for (n, at) in calls_at.iter().enumerate() {
+        let session = format!("test:path-{n}");
+        let call = format!("{session}-call");
+        let mut asked = said(
+            &session,
+            &format!("{session}-m"),
+            Role::Assistant,
+            Some(*at),
+            "",
+        );
+        asked.blocks = vec![shell_block(&call, "cargo build crates/needle-path")];
+        let mut answer = said(
+            &session,
+            &format!("{session}-r"),
+            Role::User,
+            Some(at + 1),
+            "",
+        );
+        answer.blocks = vec![crate::fixture::writer::result_block(
+            &call,
+            polylogue_model::ToolOutcome::Ok,
+            "ok",
+        )];
+        fixture.write_session(
+            Session::new(SessionId::parse(&session).unwrap(), SessionKind::Main),
+            vec![asked, answer],
+        );
+    }
+    fixture
+}
+
+/// A `command:` (or `path:`) under a time window tests the window's calls,
+/// so matching calls outside the window add no work however many there are.
+#[test]
+fn a_tool_text_condition_in_a_window_reads_the_window_not_the_history() {
+    let recent = 1_790_000_000_000; // 2026-09-21
+    let steps = [100, 1000].map(|old| {
+        let mut times = vec![recent];
+        times.extend((0..old).map(|n| 1_000 + n));
+        let fixture = path_history(&times);
+        let pool = fixture.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let program = crate::query::compile(
+            "tool_calls where command:needle-path since:2026-09-01",
+            &options_for_search(),
+        )
+        .unwrap();
+        let (rows, steps) = counted(&reader, || reader.query_rows(&program).unwrap());
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        steps
+    });
+    assert!(
+        steps[1] <= steps[0] + steps[0] / 10,
+        "window work grew with history: {steps:?}"
+    );
+}

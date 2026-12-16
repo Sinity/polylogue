@@ -1390,6 +1390,72 @@ pub fn why(
     })
 }
 
+/// A top-level condition of an empty answer that alone emptied it: the
+/// rows the other conditions keep without it, and for a time bound the
+/// nearest bound that would match.
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct Relaxation {
+    /// The condition as written
+    pub clause: String,
+    /// Rows the other conditions keep without it
+    pub matches: u64,
+    /// For `since:`, the latest time among those rows; for `until:`, the earliest: the nearest bound that matches
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nearest: Option<String>,
+}
+
+/// For an empty answer, each top-level condition whose removal alone gives
+/// rows, read with the counts the compiled plan already holds. A count the
+/// deadline stops names nothing.
+pub fn relaxations(
+    reader: &Reader<'_>,
+    program: &Program,
+    params: &[SqlValue],
+) -> Result<Vec<Relaxation>, StoreError> {
+    reader.with_clock(&program.clock, || {
+        let mut out = vec![];
+        for clause in &program.why {
+            let Some(sql) = &clause.without_sql else {
+                continue;
+            };
+            let matches = match reader.query(sql, params) {
+                Ok(rows) => rows.first().and_then(|row| row["count(*)"].as_u64()),
+                Err(StoreError::ReadDeadlineExceeded) => {
+                    reader.scope_token().check()?;
+                    return Ok(out);
+                }
+                Err(error) => return Err(error),
+            };
+            let Some(matches) = matches.filter(|n| *n > 0) else {
+                continue;
+            };
+            let nearest = match &clause.nearest_sql {
+                Some(sql) => match reader.query(sql, params) {
+                    Ok(rows) => match rows.first().map(|row| row["nearest"].clone()) {
+                        Some(mut at) if !at.is_null() => {
+                            shape_value(ColKind::Time, program.clock.day.zone(), &mut at)?;
+                            at.as_str().map(str::to_owned)
+                        }
+                        _ => None,
+                    },
+                    Err(StoreError::ReadDeadlineExceeded) => None,
+                    Err(error) => return Err(error),
+                },
+                None => None,
+            };
+            out.push(Relaxation {
+                clause: clause.clause.clone(),
+                matches,
+                nearest,
+            });
+        }
+        Ok(out)
+    })
+}
+
 /// Most candidate keys one recency batch reads.
 const CANDIDATE_BATCH: usize = 256;
 

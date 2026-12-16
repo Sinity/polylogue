@@ -834,3 +834,85 @@ fn ranked_pages_continue_over_the_vectors_the_first_page_ranked() {
     }
     assert_eq!(&rows, expected["rows"].as_array().unwrap());
 }
+
+/// Every page of a `similar:` listing of `size` rows ranked through `near`,
+/// with each later page ranked through `later`.
+fn ranked_listing(
+    w: &WriterArchive,
+    size: u64,
+    near: &NearFn<'_>,
+    later: &NearFn<'_>,
+) -> Vec<Value> {
+    let text = "kind:* similar:\"synthetic ranking\"";
+    let mut rows = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut request = ask(text);
+        request.page_size = Some(size);
+        request.embeddings = true;
+        request.near = Some(if cursor.is_some() { later } else { near });
+        request.cursor = cursor.as_deref();
+        let page = run_q(w, request).unwrap_or_else(|f| panic!("{} {}", f.code(), f.message));
+        rows.extend(page["rows"].as_array().unwrap().iter().cloned());
+        match page["next"].as_str() {
+            Some(next) => cursor = Some(next.to_owned()),
+            None => return rows,
+        }
+    }
+}
+
+/// A first page listed while the query vector could not be had continues in
+/// that unranked order after the provider recovers, so no newly ranked row
+/// moves before the cursor; a new listing uses the recovered ranking.
+#[test]
+fn a_degraded_first_page_keeps_its_order_after_the_provider_recovers() {
+    let w = morrow();
+    let s = similarity(&w, "%0003-4000%");
+    let failing = |_: &str| {
+        Err(polylogue_store::StoreError::Refused(
+            polylogue_model::Reason::EmbeddingCallsOff {},
+        ))
+    };
+    let working = |_: &str| Ok(std::sync::Arc::clone(&s));
+    let degraded = ranked_listing(&w, 100, &failing, &failing);
+    let ranked = ranked_listing(&w, 100, &working, &working);
+    assert_eq!(degraded.len(), ranked.len());
+    assert_ne!(degraded, ranked, "the ranking must reorder the listing");
+    assert_eq!(ranked_listing(&w, 3, &failing, &working), degraded);
+    assert_eq!(ranked_listing(&w, 3, &working, &working), ranked);
+}
+
+/// An empty answer names the one condition whose removal alone gives rows,
+/// with those rows' count and, for `since:`, the latest time that matches;
+/// a condition whose removal leaves it empty is not named.
+#[test]
+fn an_empty_answer_names_the_condition_that_emptied_it() {
+    let w = morrow();
+    let matching = q(&w, "sessions where origin:claude-code")["count"].clone();
+    let empty = q(&w, "sessions where origin:claude-code since:2030-01-01");
+    assert_eq!(empty["outcome"], "empty", "{empty}");
+    let emptied = empty["emptied_by"].as_array().unwrap();
+    assert_eq!(emptied.len(), 1, "{empty}");
+    assert_eq!(emptied[0]["clause"], "since:\"2030-01-01\"");
+    assert_eq!(emptied[0]["matches"], matching);
+    // The nearest bound matches: the latest physical activity among the
+    // rows the other condition keeps.
+    let nearest = emptied[0]["nearest"].as_str().unwrap();
+    let at_nearest = q(
+        &w,
+        &format!("sessions where origin:claude-code since:{nearest}"),
+    );
+    assert!(at_nearest["count"].as_u64().unwrap() > 0, "{at_nearest}");
+    assert!(
+        empty["notes"].as_array().unwrap().iter().any(|note| note
+            .as_str()
+            .unwrap()
+            .starts_with("since:\"2030-01-01\" emptied")),
+        "{empty}"
+    );
+    assert!(
+        q(&w, "sessions where origin:claude-code")
+            .get("emptied_by")
+            .is_none()
+    );
+}
