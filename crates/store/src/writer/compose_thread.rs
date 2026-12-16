@@ -62,6 +62,7 @@ impl ComposeThread {
             stopping: stopping.clone(),
             interrupt: Arc::clone(&interrupt),
             conn: None,
+            latest_seen: None,
             failed: BTreeMap::new(),
         };
         let handle = polylogue_model::spawn_named(THREAD, move || {
@@ -180,6 +181,9 @@ struct Worker {
     stopping: crate::cancellation::Cancellation,
     interrupt: Arc<Mutex<Vec<rusqlite::InterruptHandle>>>,
     conn: Option<Connection>,
+    // An inline commit can wake us without adding a mark. Don't keep
+    // postponing the same component behind unrelated commits.
+    latest_seen: Option<i64>,
     /// Components whose composition failed, with their marks then: tried
     /// again once a mark moves.
     failed: BTreeMap<BTreeSet<String>, BTreeMap<String, Mark>>,
@@ -239,9 +243,12 @@ impl Worker {
                 snapshot.query_row("SELECT max(marked_at) FROM compose_pending", [], |r| {
                     r.get(0)
                 })?;
+            let changed = latest != self.latest_seen;
+            self.latest_seen = latest;
             for names in components {
                 let input = ComposeInput::of_names(&snapshot, names)?;
                 if !every
+                    && changed
                     && input
                         .marks()
                         .values()

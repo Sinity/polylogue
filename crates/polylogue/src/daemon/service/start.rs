@@ -500,7 +500,7 @@ fn prepare_reads(daemon: &Daemon) {
             &daemon.config.embedding_credentials,
         )
     {
-        let _ = daemon.warm.vectors(&reader, &provider);
+        daemon.warm.warm_vectors(&reader, &provider);
     }
     crate::daemon::resident::run(daemon);
 }

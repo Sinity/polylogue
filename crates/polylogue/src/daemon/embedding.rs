@@ -387,7 +387,7 @@ impl Stage {
                 if self.sent.vectors > stored
                     && let Ok(reader) = daemon.reads.reader()
                 {
-                    let _ = daemon.warm.vectors(&reader, provider);
+                    daemon.warm.warm_vectors(&reader, provider);
                 }
                 self.settled(turn)
             }
