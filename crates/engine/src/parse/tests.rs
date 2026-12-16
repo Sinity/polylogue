@@ -108,7 +108,7 @@ fn native_memory_edits_keep_both_citable_versions_after_reopen() {
         home.file("memory/MEMORY.md"),
         home.home.join(".codex/memories/MEMORY.md"),
     ];
-    for text in ["Orchard", "Meadow"] {
+    for text in ["Orchard", "Orchard path", "Meadow"] {
         for path in &paths {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
@@ -123,8 +123,8 @@ fn native_memory_edits_keep_both_citable_versions_after_reopen() {
     for path in paths {
         let input = engine.capture.location_id(&path);
         let rows=reader.query("SELECT d.id FROM document d JOIN input_key i ON i.pk=d.input_pk WHERE i.id=?1 ORDER BY d.source_chain",&[polylogue_store::read::SqlValue::Text(input)]).unwrap();
-        assert_eq!(rows.len(), 2, "{rows:?}");
-        for (row, text) in rows.iter().zip(["Orchard", "Meadow"]) {
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        for (row, text) in rows.iter().zip(["Orchard", "Orchard path", "Meadow"]) {
             let doc = reader
                 .document(&polylogue_model::DocumentId::parse(row["id"].as_str().unwrap()).unwrap())
                 .unwrap()

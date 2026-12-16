@@ -1368,6 +1368,7 @@ impl Capture {
         // Growth that still ends before the stored head (a truncated file
         // written again) can hold only bytes the archive has.
         if (unchanged || grown)
+            && origin.native_document(path).is_none()
             && let Some(chain) = self.shorter_prefix(path, now, times)?
         {
             return self
@@ -1485,6 +1486,12 @@ impl Capture {
             } else {
                 Change::Rewritten
             };
+        }
+        // A prefix extension is a new version of a whole document. Extending
+        // the old chain would replace the bytes behind its document ID.
+        if matches!(change, Change::Appended { .. }) && known.origin.native_document(path).is_some()
+        {
+            change = Change::Rewritten;
         }
         // A file that grew is being written now: its capture commits at
         // once.
