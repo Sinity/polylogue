@@ -387,7 +387,8 @@ impl Stage {
                 if self.sent.vectors > stored
                     && let Ok(reader) = daemon.reads.reader()
                 {
-                    let _ = daemon.warm.vectors(&reader, provider);
+                    // A cache miss can be loaded at query time. The new vectors are already stored.
+                    daemon.warm.vectors(&reader, provider).ok();
                 }
                 self.settled(turn)
             }

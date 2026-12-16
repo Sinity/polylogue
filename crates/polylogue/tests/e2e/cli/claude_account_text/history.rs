@@ -97,7 +97,7 @@ fn separate_immutable_exports_keep_older_text_when_new_collections_are_null_or_e
     drop(daemon);
     std::fs::remove_file(&source).unwrap();
     polylogue_testkit::delete_index(&archive);
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_status(&env, |status| {
         status["store"]["documents"] == 2 && status["store"]["search_pending"] == 0
     });

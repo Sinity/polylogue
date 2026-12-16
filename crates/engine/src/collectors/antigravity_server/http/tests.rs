@@ -109,7 +109,7 @@ fn an_error_status_is_refused() {
     let task = thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
         let mut buf = [0; 1024];
-        let _ = socket.read(&mut buf).unwrap();
+        assert!(socket.read(&mut buf).unwrap() > 0);
         socket
             .write_all(b"HTTP/1.1 500 Oops\r\nContent-Length: 0\r\n\r\n")
             .unwrap();

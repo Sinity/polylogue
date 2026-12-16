@@ -12,7 +12,7 @@ fn grok_account_import_reads_turns_without_path_or_export_order_identity() {
     let config = dir.path().join("config");
     std::fs::create_dir_all(&home).unwrap();
     let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let a = json!({"conversation":{"title":"Synthetic account A", "create_time":{"$date":{"$numberLong":"1712000000000"}}}, "responses":[
         {"response":{"sender":"human", "message":"# AGENTS.md\nExplain this synthetic document.", "create_time":{"$date":{"$numberLong":"1712000001000"}}}},
         {"response":{"sender":"assistant", "message":"answer A λ🙂", "create_time":1712000002}},
@@ -134,7 +134,7 @@ fn grok_native_ids_blank_content_and_unknown_shapes_are_visible() {
     let config = dir.path().join("config");
     std::fs::create_dir_all(&home).unwrap();
     let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let value = json!({"conversations":[{"conversation":{"conversationId":"native-account", "title":"", "model":"not-inherited"}, "responses":[
         {"sender":"human", "responseId":"native-user", "message":"", "create_time":null},
         {"sender":"assistant", "responseId":"native-answer", "parentResponseId":"native-user", "message":"native supplied λ🙂\nanswer", "model":"supplied-model", "createTime":{"$date":{"$numberLong":"1712000000123"}}},
@@ -206,7 +206,7 @@ fn a_renamed_grok_export_with_metadata_first_is_recognized_by_its_structure() {
     let config = dir.path().join("config");
     std::fs::create_dir_all(&home).unwrap();
     let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let conversations = json!([{"conversation":{"id":"metadata-prefix"}, "responses":[
         {"responseId":"prefix-turn", "sender":"human", "message":"synthetic prefix turn"}
     ]}]);
@@ -235,7 +235,7 @@ fn a_renamed_grok_export_with_metadata_first_is_recognized_by_its_structure() {
     std::fs::remove_file(renamed).unwrap();
     std::fs::remove_file(standard).unwrap();
     polylogue_testkit::delete_index(&archive);
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_status(&env, |status| status["store"]["messages"] == 1);
     let rebuilt = messages(&env, "grok:metadata-prefix");
     assert_eq!(rebuilt[0]["blocks"][0]["text"], "synthetic prefix turn");

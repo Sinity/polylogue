@@ -1462,13 +1462,13 @@ pub fn web_chat_name(name: &str) -> Option<&'static str> {
 }
 
 /// The browser extension's provider table (`extension/src/background/providers.js`),
-/// written from this registry by `cargo xtask extension-providers`. Each
+/// written from this registry by `cargo xtask gen`. Each
 /// provider the extension names gets its current host, the page it opens and
 /// the path segment before a conversation's ID; the extension's permissions
 /// and content scripts cover the current hosts only.
 pub fn extension_providers_module() -> String {
     let mut out = String::from(
-        "// Written by `cargo xtask extension-providers` from Polylogue's origin\n\
+        "// Written by `cargo xtask gen` from Polylogue's origin\n\
          // registry (crates/sources/src/origin.rs); edit the registry, not this file.\n\
          //\n\
          // Each provider the extension captures, by the name the extension gives it:\n\

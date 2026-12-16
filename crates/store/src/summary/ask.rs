@@ -23,7 +23,8 @@ impl SummaryRequest {
 
     pub(crate) fn answer(mut self, answer: Result<bool>) {
         if let Some(reply) = self.reply.take() {
-            let _ = reply.try_send(answer);
+            // A cancellation may have won the single reply slot.
+            reply.try_send(answer).ok();
         }
     }
 }
@@ -33,7 +34,8 @@ impl Drop for SummaryRequest {
         // Cancellation listeners hold reply senders too, so dropping this
         // request alone would leave an undated read waiting.
         if let Some(reply) = self.reply.take() {
-            let _ = reply.try_send(Err(StoreError::WriterGone));
+            // A cancelled reader already has its answer or has dropped the channel.
+            reply.try_send(Err(StoreError::WriterGone)).ok();
         }
     }
 }
@@ -105,11 +107,13 @@ impl Answer {
         } = self;
         let wake = |reply: SyncSender<Result<bool>>| {
             move || {
-                let _ = reply.try_send(Err(StoreError::Stopped));
+                // An answer or the other cancellation listener may have won first.
+                reply.try_send(Err(StoreError::Stopped)).ok();
             }
         };
-        let _stop = stop.on_cancel(wake(reply.clone()));
-        let _cancel = limit.map(|limit| limit.cancellation.on_cancel(wake(reply.clone())));
+        let _stop: crate::cancellation::CancellationWake = stop.on_cancel(wake(reply.clone()));
+        let _cancel: Option<crate::cancellation::CancellationWake> =
+            limit.map(|limit| limit.cancellation.on_cancel(wake(reply.clone())));
         drop(reply);
         let answer = loop {
             match limit.and_then(crate::read::limit::ReadLimit::remaining) {

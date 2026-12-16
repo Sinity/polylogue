@@ -2,59 +2,56 @@
 
 ## Set up
 
+The [shared command guide](https://github.com/Sinity/polylogue-sinex-common/blob/master/docs/development.md#shared-development-commands) covers the toolchain, formatting shell and commands available in all three workspaces.
+
 Enter with `nix develop`, or run `direnv allow` to load the same shell. Keep local settings in the ignored `.envrc.local`. Cargo uses `target/` unless `CARGO_TARGET_DIR` is set by the caller or host. The shell supplies the check tools, SQLite, the time zone database, and coverage and fuzzing tools. `nix develop .#format` supplies just the pinned toolchain, Git and diff. Both shells select `.githooks` if Git has no hooks path. Rustup, the shells and the package take Rust and its components from `rust-toolchain.toml`. Change the compiler in polylogue-sinex-common and both products together.
 
 Where the host runs a shared sccache server (it exports `SCCACHE_DIR` and `SCCACHE_SERVER_UDS`, and the socket exists) and no custom Rust compiler wrapper is set, the development shell compiles through it. A host that exports `SCCACHE_CLIENT` selects the executable paired with its server. Otherwise the shell uses its packaged client. The shell never starts or stops the server. Without the socket or an executable client, builds run uncached. Checkouts, jobs and interactive shells share cached compilations. The xtask summary gives the server's hits, misses and uncacheable compilations during the run (other builds running at the same time count too), or says the cache did not serve the run.
 
 ## While writing
 
-Type-check a package and its tests with `cargo check --locked -p PACKAGE --tests` (`compile` on a job runner). Run the tests you write or change with `cargo xtask test -p PACKAGE --lib -E 'test(NAME)'` (`focused`). Use `--test NAME` for an integration target or `-p polylogue --lib` for the application's unit tests. The default targets are those marked for testing, including opted-in examples. Each package declares the features its tests need in its dev dependencies. Declare shared dependency features in `[workspace.dependencies]` and run `cargo hakari generate` after changing dependencies or features.
+Type-check a package and its tests with `cargo xtask compile -p PACKAGE --tests` (`compile` on a job runner). Run the tests you write or change with `cargo xtask test -p PACKAGE --lib -E 'test(NAME)'` (`focused`). Use `--test NAME` for an integration target or `-p polylogue --lib` for the application's unit tests. The default targets are those marked for testing, including opted-in examples. Each package declares the features its tests need in its dev dependencies. Declare shared dependency features in `[workspace.dependencies]` and run `cargo xtask gen` after changing dependencies or features.
 
 For store unit tests use `cargo xtask test -p polylogue-store --lib`. These use the child-process helpers in `polylogue-sandbox` without building the engine or a second copy of the store. The query integration cases use archives built through the engine and share its test binary. Run them with `cargo xtask test -p polylogue-engine --test engine -E 'test(/^store::/)'`.
 
-AgentCTL runs `fast`, `compile`, `check`, `scenarios` and `focused` on a snapshot of the working tree taken at submission. You can keep editing while the job runs. Its result applies to the submitted tree. Focused jobs reuse incremental compiler state in the verification slot. The shell runs incremental units directly and uses the shared compiler cache for eligible dependencies in the same build. Use `--cached` before the test selection to disable incremental compilation for a one-off batch, as broad checks do. Use `--target-dir /path/to/target` to select another target.
-
-For related edits, combine cases in a warm checkout, for example `cargo xtask test -p polylogue-store --lib -E 'test(first_case) | test(second_case)'`. Select the package and target first. A name filter alone can still build unrelated test binaries. For quick feedback, a recent pass on a nearby revision can justify skipping a rerun after an unrelated edit. Hosted checks cover the integrated changes.
-
-AgentCTL jobs that use the default development shell share its cached Nix environment within each checkout. The shell hook still runs for every job and selects the target and compiler wrapper. On machines without AgentCTL, the launcher uses `nix develop`.
+For related edits, combine cases in a warm checkout, for example `cargo xtask test -p polylogue-store --lib -E 'test(first_case) | test(second_case)'`. Select the package and target first. A name filter alone can still build unrelated test binaries. For quick feedback, a recent pass on a nearby revision can justify skipping a rerun after an unrelated edit. The [landing queue](#landing) checks the combined tree.
 
 Use `-p` and `--exclude` with package names or quoted globs. This package selection intersects the packages selected by `--changed` (against `origin/master`) or `--base REF`. Both compare against the merge base and include local changes. An affected run reports the source commit and tree, resolved base commit, merge base, and effective Nextest arguments. The package scope and affected test filter come from the same selection. Results from a dirty checkout are provisional. Use `-E` to choose tests within those packages. Without package or base filters, every package is selected. The resource limits `--build-jobs` and `--test-threads` can precede or follow the package and target selection. For example, `cargo xtask test --build-jobs 2 --test-threads 2 -p polylogue-store --lib` builds just the store unit tests and their dependencies. Put xtask options before test-name filters and other nextest arguments. Use `--partition hash:K/N` to run one shard, and `--junit PATH` for results even when tests fail. Empty shards pass. `cargo xtask scenarios` selects the real-daemon integration target. See [Testing](testing.md) for fixtures and test design.
 
-Run `cargo fmt --all` (`fmt`) and stage the formatted files. The commit hook checks staged whitespace and Rust formatting, including partial staging and renames. When the origin registry changes, use `cargo xtask extension-providers` to regenerate `extension/src/background/providers.js`. A sources test compares the table with the registry.
+Run `cargo fmt --all` and stage the formatted files. The commit hook checks staged whitespace and Rust formatting, including partial staging and renames.
 
-## Hosted check
+Run `cargo xtask gen` on the pinned dependency graph to update workspace-hack
+and regenerate `extension/src/background/providers.js` from the origin registry. Unlink
+local overrides first. Use `cargo xtask gen --check` to compare the generated
+files without rewriting them. It also validates the JSON representation of
+the operation declarations in memory.
 
-GitHub runs these jobs in parallel. On a pull request it runs `lint`, `nix` and `browser`, and their result is the status `quick`. On the landing queue's staging commit, on a push to master and on a manual run it runs every job, and their result is `check`. Master requires `quick` and `check` on a pull request's head: `quick` from the pull request's own run, `check` from the queue after a green staging run of the tree that merges.
+## Full check
 
-| Job | Command |
-|---|---|
-| `lint` | `cargo xtask fast` checks formatting, the workspace-hack crate and Clippy. Schema history checks use the merge or landed commit's actual first parent, or every first-parent transition in a staging batch. See [archive layouts](archive.md#how-the-stored-layout-changes). |
-| `test-build` | `cargo xtask test-archive FILE` builds the suite once. The checkout launcher and test selection fixture run here because they invoke Cargo. |
-| `test` | Nextest runs the remaining tests in four hash partitions from the archive with Cargo and rustc off PATH. |
-| `nix` | `nix build --no-link .#checks.x86_64-linux.quick` checks Nix formatting, settings rendering and deployment modules, including the browser native host manifest. |
-| `browser` | `npm --prefix extension run check` runs lint, manifest validation and the JavaScript suite, including generating and checking release archives. |
-
-A pull request's jobs run on GitHub's merge commit. Clippy covers every target, so tests type-check, but no test runs. The Nix job checks the flake's aggregate directly and can reuse unchanged derivations. The staging commit holds the batch's exact tree on master's tip and runs everything. When it is green the queue posts the commit status `check` on each member's head; its description names the merged tree and the staging commit, and its link is the run. A new head starts without it. To see the full suite on a head before it is ready, dispatch it: `gh workflow run check.yml --ref BRANCH -f rev=HEAD` runs every job on that exact commit, titled `Full check of HEAD`, with the result `full check of the head`. It tests that commit, not a merge with master, so it never counts as `check`. A `rev` that is not the tip of the dispatched branch is refused. `gh run list -w check.yml -e workflow_dispatch -b BRANCH` finds it.
-
-On a master push, `check` links to the successful staging attempt when its final pull request and Git tree match the push. Direct pushes, different trees and unavailable results run every check. Master still runs lint and publishes the shared build cache for subsequent runs.
-
-Read the test job summary for failed tests and tests taking at least 10 s. Logs include failure output, and artifacts `junit-K` and `junit-builder` record outcomes and durations when Nextest writes a report. Use `gh run view RUN --log-failed` to open the failing logs and compare with the same test on master. For local results use `cargo xtask status` and `cargo xtask history runs`.
-
-Use `cargo xtask check` locally to reproduce a hosted failure. It runs formatting, workspace-hack verification when unlinked, the flake's quick checks, Clippy and Rust tests in sequence. Add `--changed` or `--base REF` to narrow the tests from one captured list of changed paths. With either flag a diff confined to Nix sources skips Clippy and Rust tests.
-
-Hosted Rust jobs use the flake's `check-tools` package for Nextest, cargo-hakari, zsh, fish, zip, Node and mold. The jobs that build also set up rustup, link with mold and use unpacked split debug information, including for tests. The local profile keeps debug information together because sccache does not store the split files. The development shell uses mold and compressed debug sections.
-
-Hosted jobs can reuse master's saved build for unchanged packages. On a master push, `lint` records the checkout commit and saves the cache only after the test build and pruning both succeed. Pruning checks the artifacts used by Clippy, tests and xtask before removing unused ones. A job that cannot compare its checkout with the recorded commit discards the restored target and keeps its Cargo dependency caches. Use `cargo xtask warm` to prepare a target with Clippy's results and the test binaries.
+`cargo xtask check` runs formatting, generated file checks, quick Nix checks,
+schema history, extension installation and checks, Clippy and the Rust suite.
+The schema check compares an ordinary commit to its first parent and checks
+each transition in a staged batch. Run it in a checkout with Git history.
+Use `--changed` or `--base REF` to narrow the Rust tests while developing.
+A Nix-only diff under either option skips Clippy and Rust tests.
 
 ## Landing
 
-Keep unfinished work as a draft; mark the pull request ready when it is. While the landing queue is running, let it merge the pull request. Its batch accepts open, green pull requests from this repository that target master and are neither drafts nor conflicting. Forks are handled separately because hosted staging has repository secrets.
+Leave pull requests in draft until review passes. The queue checks each
+head in a clean copy of the commit inside the locked Nix environment. The
+host verifies the signed result before reporting `local-check`. Nightly
+hosted checks are advisory.
 
-The queue runs as the `land_queue` operation; do not start a second copy. `cargo xtask land --queue` (devkit's landing script, which Sinex and the shared repository run too) takes up to eight ready pull requests oldest first and tests their combined tree on master's tip. It leaves out a pull request if it conflicts with an earlier one in the batch. Each hosted run records its exact staging branch, commit and requested revision. The queue waits for a new run to report those details before it trusts the result. On Linux with `flock`, a second controller in the same repository exits; a replacement controller can resume the hosted run for the same base, ordered source heads and staged trees.
+The queue verifies the proposed merge tree. For one pull request it uses
+a protected squash merge and compares the resulting tree. For several it
+fast-forwards master once to the signed, tested commit, then closes the
+included pull requests with a link to that commit. A failed check is
+attributed to a change only after the base passes.
 
-After the check, changed or no longer ready pull requests wait for the next cycle. An unchanged green batch gets `check` on its heads and is squash-merged in order with the exact heads it tested. If master moved while the batch was tested, the queue tests again. A red batch splits in half. A single red pull request gets one numbered rerun. If that also fails, the queue posts a failed `check` on its head, comments with the failures and waits for its head to change. A pull request with nothing run on its head is listed as `no check`: GitHub runs no check on a branch that conflicts with master.
-
-Use `--once` for one cycle or `--dry-run` to see its batch without pushing or merging. `cargo xtask land NUMBER` waits for `quick` on one ready pull request, then tests it alone on a staging commit and merges it when green. It normally refuses while a staging branch exists. Its dry run exits 0 only when it would merge now.
+Use `cargo xtask land --verify NUMBER` to check a draft without merging.
+To repeat a failed check, use `cargo xtask reproduce TASK_NUMBER/JOB_ID`
+with the complete identifier in the queue comment. A new head requeues a
+change that failed alone. Never launch a second queue.
 
 ## A daemon to probe
 
@@ -157,7 +154,7 @@ samply load "$run_directory/profile.json.gz-0"
 
 Under perf, the run then folds each `perf.data-N` through `perf script` into `perf.folded-N` beside it: one line per distinct stack, outermost frame first, led by the kind of daemon thread that ran it (`parse` for `polylogue-parse-3`, `main` for the main thread), then its sample count, the input flame-graph tools take. `perf-hot.json` gives each kind of thread its share of the samples and its twenty hottest frames, by own samples and by samples anywhere on the stack. The daemon names its threads for the stage they run, so this is where each phase spends its CPU; the command prints it after the run's figures. When the tool is not on `PATH`, or `kernel.perf_event_paranoid` is above what it needs, the command refuses with that reason before anything runs and writes nothing.
 
-The development shell provides `perf`, `samply` and `sqlite3_analyzer` (table and index sizes of a kept archive's databases). At `perf_event_paranoid` 2, `--tool perf` records user-space cycles and user call chains for the daemon it launches. Samply needs 1 or lower. Kernel stacks and time spent off the CPU need a lower setting or `sudo` for that run. In hosted runs use the matching unstripped binary or matching build-ID debug output. Compare CPU stacks with the daemon's own phase times and the unit's I/O accounting, so time spent waiting for storage is visible.
+Profiling uses the host programs `perf`, `samply` and `sqlite3_analyzer` on `PATH` (table and index sizes of a kept archive's databases). At `perf_event_paranoid` 2, `--tool perf` records user-space cycles and user call chains for the daemon it launches. Samply needs 1 or lower. Kernel stacks and time spent off the CPU need a lower setting or `sudo` for that run. In hosted runs use the matching unstripped binary or matching build-ID debug output. Compare CPU stacks with the daemon's own phase times and the unit's I/O accounting, so time spent waiting for storage is visible.
 
 Normal journal priorities are error, warning and information. Set `POLYLOGUE_LOG_PERFORMANCE=1` on the process to add a debug-priority record each time the loop goes idle after working, was slow or failed. The record gives the outcome, phase times, work counts and archive writes. It stays out of the recent events returned by `status` and includes no file names or conversation text. With it on, the daemon also records every finite read it answers, not only the slow ones ([operations](operations.md#latency-classes-and-deadlines)): the operation, the time and the SQLite steps, which `cargo xtask bench readers` reads to give each reader call its cost, and its six costliest statements: steps, steps in full table scans, sorts, runs and time, with the statement's text (never its bound values) cut to 240 characters.
 
@@ -167,7 +164,7 @@ Set `POLYLOGUE_TIMING_WORKERS` to print pipeline stage and worker CPU times at d
 
 ## Shared crates
 
-Start shared changes in polylogue-sinex-common. Use `cargo xtask link-common PATH` to build Polylogue against that checkout. With no path it uses `POLYLOGUE_SINEX_COMMON` or the sibling checkout. Run `cargo xtask unlink-common` before committing locks. `fast` and `check` skip workspace-hack verification while linked because it describes the pinned Git dependency graph. Common's `products` checks exercise the products with the proposed revision. After common merges, the `Update product locks` workflow opens or updates Polylogue's `update-polylogue-sinex-common` pull request, which moves the common lock to the new common master. Convert callers there. See the [shared dependency guide](https://github.com/Sinity/polylogue-sinex-common#depending-on-this-repository).
+Start shared changes in polylogue-sinex-common. Use `cargo xtask link-common PATH` to build Polylogue against that checkout. With no path it uses `POLYLOGUE_SINEX_COMMON` or the sibling checkout. Run `cargo xtask unlink-common` before committing locks. `lint` and `check` skip workspace-hack verification while linked because it describes the pinned Git dependency graph. Common's `products` checks exercise the products with the proposed revision. After common merges, the `Update product locks` workflow opens or updates Polylogue's `update-polylogue-sinex-common` pull request, which moves the common lock to the new common master. Convert callers there. See the [shared dependency guide](https://github.com/Sinity/polylogue-sinex-common#depending-on-this-repository).
 
 ## Package
 
@@ -175,7 +172,7 @@ Start shared changes in polylogue-sinex-common. Use `cargo xtask link-common PAT
 
 `nix build .#polylogue-extension` produces Chrome and Firefox archives and an unpacked Chrome extension. The overlay exports both packages. Standalone setups using the bare package need Git on `PATH` for repository identity and commit capture. For a local artifact use `npm --prefix extension run build -- --out DIR`, with `--version VERSION` after the separator to override the artifact version only. The builder strips development suffixes and validates the browser version. Output includes `build-manifest.json`. For a source release use `npm --prefix extension version VERSION --no-git-tag-version`, then update `extension/manifest.json` to the browser version and review it with the package and lock. Test the unpacked extension in a browser to check runtime behaviour.
 
-The `package` workflow publishes master's runtime closure and the `polylogue-dependencies` compiler artifacts to `sinity.cachix.org`. Pushes confined to the listed verification and development files leave an ongoing release build alone. During a batch of merges, a newer automatic build supersedes an unfinished one. To publish a selected release, including an intermediate or verification-only commit, use `gh workflow run package -f rev=SHA` with its full commit hash. Later master pushes leave this explicit build running. Use the existing successful check for the selected revision, or dispatch `gh workflow run check -f rev=SHA` when it still needs verification. Deploy after the package is published. The package log records the source path, revision, Nix archive hash and closure size.
+The `package` workflow publishes master's runtime closure and the `polylogue-dependencies` compiler artifacts to `sinity.cachix.org`. Pushes confined to the listed verification and development files leave an ongoing release build alone. During a batch of merges, a newer automatic build supersedes an unfinished one. To publish a selected release, including an intermediate or verification-only commit, use `gh workflow run package -f rev=SHA` with its full commit hash. Later master pushes leave this explicit build running. Before deployment, verify the selected revision through the [landing queue](#landing) and confirm its package was published. The package log records the source path, revision, Nix archive hash and closure size.
 
 For profiling, use the exact package revision and fetch its debug output with `nix build --max-jobs 0 --no-link --print-out-paths "github:Sinity/polylogue/REV#default^debug"`. The package workflow publishes both outputs to the signed cache. Match the runtime's GNU build ID from `readelf -n` to the file under the debug output's `lib/debug/.build-id`. Point GDB's `debug-file-directory` at that output's `lib/debug`. A live service's `/proc/PID/exe` identifies its actual executable. Older packages without a build ID need a package built with the separate output.
 
@@ -223,27 +220,3 @@ after a TOML-only change. Hosts can set `Unit.X-SwitchMethod = "keep-old"`
 on the user unit for an explicit restart even after package upgrades.
 Use the unit's normal systemd options for mount checks, placement,
 resources and site-specific notifications.
-
-## Host job runner
-
-[AgentCTL operations](../.agentctl/project.toml) clear the inherited `CARGO_TARGET_DIR` so the host can select and seed the checkout's target. `fast` and `compile` share the compile queue, `focused` uses the normal queue, and `check` and `package` use the bulk queue. `package` runs the full flake checks. `fmt` uses the formatting shell, and `lock` updates selected lock entries. Use `extension` for npm commands, `extension_package` for the extension build and Nix formatting, and `land_queue` for the landing queue. For a separate build target use `exec` with `env CARGO_TARGET_DIR=DIR` before the command, and use that directory exclusively for this checkout.
-
-Use `focused` for a package's test suite as well as for specific tests. Where AgentCTL's environment helper is installed, focused jobs reuse the Nix shell across source edits and still run the shell hook for each job. Standalone runs prefer `/dev/shm` where available.
-
-A completed `focused` attempt returns its checkout, Git revision and tree,
-dirty state, arguments, test counts and run ID through
-`agentctl job result ID --job-id JOB --attempt N --json` under `value`.
-Match the job, attempt, source and selection before reusing the result.
-A launch or build failure can leave no report. Use the job outcome and log
-in that case and the run ID for individual test results.
-
-On Linux hosts where Bubblewrap can create a mount, `focused` and
-`check` put disposable archives in private memory-backed scratch under
-`DEVKIT_SCRATCH`. Its 2 GiB limit is shared across test threads. Memory is
-charged as used and released with the last process. Other hosts use job
-scratch on disk. Use `focused --disk-fixtures` to require disk or
-`focused --memory-fixtures` to require the private mount.
-
-Compiler output, the nested Cargo workspace used to test package selection
-and archives reopened after interrupted writes use the build filesystem.
-Keep crash and recovery tests there through `TEST_DURABLE_TMPDIR`.

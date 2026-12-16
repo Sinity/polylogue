@@ -12,7 +12,8 @@ pub(super) fn run(
     manifest: Option<&Path>,
 ) -> Answer<polylogue_store::verify::Verification> {
     let _turn = {
-        let _waiting = polylogue_store::activity::doing("waiting to check the archive");
+        let _waiting: polylogue_store::activity::ActivityGuard =
+            polylogue_store::activity::doing("waiting to check the archive");
         match d.requests.background() {
             Ok(turn) => turn,
             Err(e) => return store_error(&e),
@@ -59,7 +60,8 @@ pub(super) fn run(
 /// full-text files alone, at idle priority, reading no stored byte.
 pub(super) fn run_index(d: &Daemon) -> Answer<polylogue_store::verify::Verification> {
     let _turn = {
-        let _waiting = polylogue_store::activity::doing("waiting to check the index");
+        let _waiting: polylogue_store::activity::ActivityGuard =
+            polylogue_store::activity::doing("waiting to check the index");
         match d.requests.background() {
             Ok(turn) => turn,
             Err(e) => return store_error(&e),

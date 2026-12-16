@@ -134,8 +134,14 @@ pub(crate) fn prepare_with(
             &program,
             None,
             |change| -> Result<std::ops::ControlFlow<()>, Failure> {
-                let change: Change =
-                    serde_json::from_value(change).map_err(|_| invalid_change())?;
+                // The stored reference may contain private values. Report the
+                // failure class without quoting a malformed field.
+                let change: Change = serde_json::from_value(change).map_err(|error| {
+                    Failure::new(
+                        polylogue_model::Code::Internal,
+                        format!("cannot decode a change reference ({:?})", error.classify()),
+                    )
+                })?;
                 check_change(&change, component, &target)?;
                 count = count
                     .checked_add(1)

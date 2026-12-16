@@ -47,7 +47,8 @@ fn results(data: &Value, counted: bool) -> Option<String> {
         return None;
     }
     let mut html = Vec::new();
-    let _ = polylogue_render::results::linked_html(data, &mut html, counted);
+    polylogue_render::results::linked_html(data, &mut html, counted)
+        .expect("writing to a byte vector");
     Some(String::from_utf8_lossy(&html).into_owned())
 }
 /// A section's rows, or that its query gave none to show.

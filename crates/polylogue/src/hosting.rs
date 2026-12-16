@@ -192,8 +192,13 @@ impl CreatedStdio {
 
 /// Removes a host's record and socket.
 pub(crate) fn remove(dir: &Path, key: &str) {
-    let _ = std::fs::remove_file(record_path(dir, key));
-    let _ = std::fs::remove_file(socket_path(dir, key));
+    for path in [record_path(dir, key), socket_path(dir, key)] {
+        if let Err(error) = std::fs::remove_file(path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            polylogue_store::log!(warning, "could not remove hosted session state: {error}");
+        }
+    }
 }
 
 /// The command line `polylogue internal host` runs for a harness, from its
@@ -267,7 +272,8 @@ fn status_line(
     }
     let line =
         crate::live_events::line("registry", event, session, jiff::Timestamp::now(), payload);
-    let _ = relay.spool.append(spool, &relay.boot, &[line]);
+    // PendingLines records the error and retains the line for the next flush.
+    relay.spool.append(spool, &relay.boot, &[line]).ok();
 }
 
 /// Writes out the spool's pending lines, adding none.
@@ -283,7 +289,8 @@ fn retry_status(relay: &mut Status, config: &HostConfig) {
     if relay.stopping.load(Ordering::Acquire) {
         return;
     }
-    let _ = flush_spool(relay, config);
+    // A failed retry stays pending until the next event or final shutdown flush.
+    flush_spool(relay, config).ok();
 }
 
 /// Reads the end of standard error without storing an unbounded line or stream.
@@ -407,15 +414,17 @@ pub fn serve(config: &HostConfig) -> std::io::Result<()> {
         Err(error) => format!("waiting for the harness failed: {error}"),
     };
     // A harness can exit before the starter connects to the published socket.
-    let _ = first_connection.recv_timeout(HOST_WAIT);
+    // Stop after the grace period even if the starter never connects.
+    first_connection.recv_timeout(HOST_WAIT).ok();
     {
         // Status production and this stop decision share the append owner's lock.
         // A client may still be writing a pipe held open by an agent descendant.
-        let _host = host.locked();
+        let _host: std::sync::MutexGuard<'_, native::Native> = host.locked();
         stopping.store(true, Ordering::Release);
     }
     // Wakes the accept loop so it sees it should stop.
-    let _ = crate::socket::connect_within(&config.socket, HOST_WAIT);
+    // The accept thread may already have exited. Its join below reports failures.
+    crate::socket::connect_within(&config.socket, HOST_WAIT).ok();
     let mut failure = accept
         .join()
         .err()

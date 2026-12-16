@@ -184,9 +184,13 @@ fn split_option(word: &str) -> (&str, Option<&str>) {
 }
 /// A flag's value: true when bare, else the text after `=` as true or false.
 fn flag_value(word: &str, assigned: Option<&str>) -> Result<bool, Refusal> {
-    assigned.map_or(Ok(true), |text| {
-        text.parse()
-            .map_err(|_| Refusal::new(Code::BadValue, format!("{word} needs true or false")))
+    assigned.map_or(Ok(true), |text| match text {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(Refusal::new(
+            Code::BadValue,
+            format!("{word} needs true or false"),
+        )),
     })
 }
 /// Why a `--deadline` value is refused, and the milliseconds it is when it
@@ -272,8 +276,11 @@ fn listing_option(
     let (word, assigned) = split_option(&args[*index]);
     match word {
         "--page-size" => {
-            listing.page_size = Some(value(args, index, assigned)?.parse().map_err(|_| {
-                Refusal::new(Code::BadValue, "--page-size needs a positive integer")
+            listing.page_size = Some(value(args, index, assigned)?.parse().map_err(|error| {
+                Refusal::new(
+                    Code::BadValue,
+                    format!("--page-size needs a positive integer: {error}"),
+                )
             })?)
         }
         "--fields" => {

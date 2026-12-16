@@ -1921,8 +1921,10 @@ fn fifty_disjoint_replacements_reduce_only_the_changed_messages() {
     let (entered, inside) = sync_channel(1);
     let (open, wait) = sync_channel::<()>(1);
     gate.release = InFlight::new(move || {
-        let _ = entered.send(());
-        let _ = wait.recv();
+        // The gate runs in a destructor, including when the test unwinds.
+        entered.send(()).ok();
+        // Dropping the gate on panic also releases the writer.
+        wait.recv().ok();
     });
     w.writer.send(gate).unwrap();
     inside.recv().unwrap();

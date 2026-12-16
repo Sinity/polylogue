@@ -31,6 +31,7 @@ fn a_waker_registered_after_the_cancel_runs_at_once() {
     stop.child().cancel();
     stop.cancel();
     let (woken, wait) = std::sync::mpsc::channel();
-    let _wake = stop.child().on_cancel(move || woken.send(()).unwrap());
+    let _wake: crate::cancellation::CancellationWake =
+        stop.child().on_cancel(move || woken.send(()).unwrap());
     assert_eq!(wait.try_recv(), Ok(()));
 }
