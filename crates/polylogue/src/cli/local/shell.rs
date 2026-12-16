@@ -3,7 +3,7 @@ use crate::installation::File;
 use std::io;
 
 pub(super) fn install(
-    startup: &crate::config::Startup,
+    client: &crate::config::Client,
     arguments: &super::arguments::Install,
     json: bool,
     output: &mut dyn io::Write,
@@ -21,7 +21,7 @@ pub(super) fn install(
         ));
     }
     let script = super::completion_script(shell, program).map_err(io::Error::other)?;
-    let paths = &startup.config.paths;
+    let paths = &client.paths;
     let path = match shell {
         "zsh" => paths
             .data
@@ -51,7 +51,7 @@ pub(super) fn install(
     };
     let completion = read(&path)?;
     let startup_path = match shell {
-        "zsh" => Some(startup.client.zsh_directory.join(".zshrc")),
+        "zsh" => Some(client.zsh_directory.join(".zshrc")),
         "fish" => Some(
             paths
                 .config

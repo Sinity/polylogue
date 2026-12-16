@@ -189,6 +189,26 @@ pub enum Local<A> {
     Deployment(
         fn(&Command, &command_surface::ParsedCommand, A, &crate::config::Startup, bool) -> ExitCode,
     ),
+    /// The client's configuration for the calls `client_only` accepts, the
+    /// whole deployment for the rest: a call that reads no machine identity
+    /// runs where there is none, such as a package build.
+    ByCall {
+        client_only: fn(&A) -> bool,
+        client: fn(
+            &Command,
+            &command_surface::ParsedCommand,
+            A,
+            &crate::config::Client,
+            bool,
+        ) -> ExitCode,
+        deployment: fn(
+            &Command,
+            &command_surface::ParsedCommand,
+            A,
+            &crate::config::Startup,
+            bool,
+        ) -> ExitCode,
+    },
 }
 
 /// What a client command still runs once it has its configuration.
@@ -239,6 +259,21 @@ where
             Local::Deployment(run) => Prepared::Deployment(Box::new(move |startup, json| {
                 run(row, parsed, arguments, startup, json)
             })),
+            Local::ByCall {
+                client_only,
+                client,
+                deployment,
+            } => {
+                if client_only(&arguments) {
+                    Prepared::Client(Box::new(move |config, json| {
+                        client(row, parsed, arguments, config, json)
+                    }))
+                } else {
+                    Prepared::Deployment(Box::new(move |startup, json| {
+                        deployment(row, parsed, arguments, startup, json)
+                    }))
+                }
+            }
         })
     }
 }
@@ -406,7 +441,11 @@ pub static COMMANDS: &[Command] = &[
         name: "install",
         help: "Install harness hooks, Chrome or shell integration, or authorize Google Drive; --dry-run prints what it would write and writes nothing",
         examples: &["polylogue install zsh --dry-run"],
-        ..cli(CommandRunner::Local(&Local::Deployment(local::install)))
+        ..cli(CommandRunner::Local(&Local::ByCall {
+            client_only: local::installs_shell,
+            client: local::install_shell,
+            deployment: local::install,
+        }))
     },
     Command {
         name: "rows",

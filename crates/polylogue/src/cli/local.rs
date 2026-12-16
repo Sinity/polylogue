@@ -225,6 +225,29 @@ pub fn install(
     )
 }
 
+/// Whether an install call is a shell's integration, which needs only the
+/// client's paths: a package build prints it where there is no machine
+/// identity.
+pub fn installs_shell(arguments: &arguments::Install) -> bool {
+    !arguments.instructions && matches!(arguments.target.as_str(), "zsh" | "bash" | "fish")
+}
+
+/// Install or preview a shell's completion and picker integration.
+pub fn install_shell(
+    _: &Command,
+    _: &command_surface::ParsedCommand,
+    arguments: arguments::Install,
+    client: &crate::config::Client,
+    json: bool,
+) -> ExitCode {
+    installed_by(
+        client.output,
+        json,
+        shell::install(client, &arguments, json, &mut std::io::stdout().lock()),
+        polylogue_model::Code::BadRequest,
+    )
+}
+
 fn install_with_output(
     v: &command_surface::ParsedCommand,
     arguments: &arguments::Install,
@@ -242,11 +265,11 @@ fn install_with_output(
             polylogue_model::Code::BadRequest,
         );
     }
-    if matches!(target, "zsh" | "bash" | "fish") {
+    if installs_shell(arguments) {
         return installed(
             startup,
             json,
-            shell::install(startup, arguments, json, output),
+            shell::install(&startup.client, arguments, json, output),
             polylogue_model::Code::BadRequest,
         );
     }
@@ -372,10 +395,19 @@ fn installed(
     result: std::io::Result<()>,
     invalid: polylogue_model::Code,
 ) -> ExitCode {
+    installed_by(startup.client.output, json, result, invalid)
+}
+
+fn installed_by(
+    output: crate::config::OutputConfig,
+    json: bool,
+    result: std::io::Result<()>,
+    invalid: polylogue_model::Code,
+) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(
-            startup.client.output,
+            output,
             json,
             if error.kind() == std::io::ErrorKind::InvalidInput {
                 invalid

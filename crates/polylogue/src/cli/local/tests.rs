@@ -38,6 +38,33 @@ fn install_zsh_dry_run_prints_completion_script() {
     assert!(script.contains("archive-view"), "{script}");
 }
 
+/// A package build prints the shell integration where there is no machine
+/// identity (`/etc/machine-id`), so the preview loads only the client.
+#[test]
+fn a_shell_install_preview_loads_no_deployment() {
+    let directory = tempfile::tempdir().unwrap();
+    let startup = crate::config::Startup::for_test(
+        crate::test_daemon::engine_config(directory.path().join("home")),
+        &directory.path().join("archive"),
+    );
+    for shell in ["zsh", "bash", "fish"] {
+        let words: Vec<String> = ["install", shell, "--dry-run", "--program", "archive-view"]
+            .map(String::from)
+            .to_vec();
+        let matches = crate::cli::command()
+            .try_get_matches_from(std::iter::once("polylogue".to_owned()).chain(words.clone()))
+            .unwrap();
+        let exit = crate::cli::run_command(
+            &words,
+            &matches,
+            startup.client.output,
+            || Ok(startup.client.clone()),
+            || panic!("the {shell} preview loaded the deployment"),
+        );
+        assert_eq!(exit, ExitCode::SUCCESS, "{shell}");
+    }
+}
+
 #[test]
 fn install_harness_writes_hooks() {
     let directory = tempfile::tempdir().unwrap();
