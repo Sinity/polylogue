@@ -413,6 +413,9 @@ impl AnnotationFact {
             return Err(AssertionError::QuoteWithoutSpan);
         }
         let value = values::decode(self.kind, self.key.as_deref(), self.value.as_ref())?;
+        if let values::Value::Comparison(comparison) = &value {
+            comparison.validate_items(self.about())?;
+        }
         if let values::Value::Setting(setting) = &value {
             let key = self.key.as_deref().expect("setting key checked by policy");
             setting

@@ -395,7 +395,7 @@ pub struct Totals {
 
 /// Usage of each session in the selection (by session key), at both grains.
 pub fn sessions(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<SessionUsage>> {
-    let (cond, params) = selection.session_condition("s.pk")?;
+    let (cond, params) = selection.member_condition("s.pk")?;
     let conn = reader.conn()?;
     let mut stmt = conn.prepare(&format!(
         "SELECT s.pk, s.id, {} FROM session s WHERE {cond} ORDER BY s.started_at, s.id",

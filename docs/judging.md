@@ -48,11 +48,11 @@ The saved result records the query with its seed, so the sample can be drawn aga
 
 ## Rankings
 
-Planned; `measure ranking` is not built yet. Many comparisons on one dimension will give an order: `polylogue 'annotations where kind:comparison on:correctness | measure ranking'`. The reply will list each compared row with its win rate and its Bradley-Terry strength, each rank with the number of comparisons behind it, and the pairs whose order the comparisons do not settle as ready `judge` lines, fewest comparisons first, because choosing between two things is easier than scoring one. The selection decides whose comparisons count (an `author:` condition narrows it). How the figures are computed is [measures.md](measures.md#rankings-and-agreement).
+Comparisons on one dimension give an order with `polylogue 'annotations where kind:comparison on:correctness | measure ranking'`. The reply lists each compared row with its win rate and its Bradley-Terry strength, each rank with the number of comparisons behind it, and the pairs whose order the comparisons do not settle as ready `judge` lines, fewest comparisons first, because choosing between two things is easier than scoring one. The selection decides whose comparisons count (an `author:` condition narrows it). How the figures are computed is [measures.md](measures.md#rankings-and-agreement).
 
 ## Agreement
 
-Planned; `measure agreement` is not built yet. How far a rubric run agrees with a reference judge: `polylogue 'annotations where rubric_run:01JD9B3C | measure agreement'`. The reference is the operator's judgments unless another judge is named. The reply will give the agreement with its denominator and the counts of excluded, incompatible and conflicting items, so a high figure over few comparable items reads as what it is ([measures.md](measures.md#rankings-and-agreement)). Labelled samples stay private annotations in the archive; only the figures leave it.
+To compare a rubric run with a reference judge, use `polylogue 'annotations where rubric_run:01JD9B3C | measure agreement'`. The reference is the operator's judgments unless another judge is named. The reply gives the agreement with its denominator and the counts of excluded, incompatible and conflicting items, so a high figure over few comparable items reads as what it is ([measures.md](measures.md#rankings-and-agreement)). Labelled samples stay private annotations in the archive; only the figures leave it.
 
 ## Forecasts
 

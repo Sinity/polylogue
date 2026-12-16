@@ -554,6 +554,36 @@ pub struct ShapeError {
     pub message: String,
 }
 
+impl Comparison {
+    pub fn validate_items<'a>(
+        &self,
+        items: impl Iterator<Item = &'a Reference>,
+    ) -> Result<(), ShapeError> {
+        let items: BTreeSet<_> = items.collect();
+        let invalid = |message: &str| ShapeError {
+            kind: "comparison".into(),
+            message: message.into(),
+        };
+        let valid = match &self.verdict {
+            Verdict::Prefer(item) => items.contains(item),
+            Verdict::Ranking(order) => order.iter().all(|item| items.contains(item)),
+            _ => true,
+        };
+        if !valid {
+            return Err(invalid("preferences must name rows of the comparison"));
+        }
+        if let Some(blind) = &self.blind
+            && (blind.labels.len() != items.len()
+                || blind.labels.values().collect::<BTreeSet<_>>() != items)
+        {
+            return Err(invalid(
+                "the displayed labels must identify each compared row exactly once",
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub fn decode(
     kind: super::AnnotationKind,
     key: Option<&str>,
