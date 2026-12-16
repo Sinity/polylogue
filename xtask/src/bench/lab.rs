@@ -12,12 +12,12 @@ use std::{
 #[derive(Debug, clap::Args)]
 pub struct Pair {
     #[arg(long)]
-    binary: PathBuf,
+    binary: Option<PathBuf>,
     /// Private report directory inside the lab.
     #[arg(long, default_value = "/tmp/reindex")]
     out: PathBuf,
     /// Deployed executable. Both builds see independent copies of the same cut.
-    #[arg(long)]
+    #[arg(long, default_value = "/run/current-system/sw/bin/polylogue")]
     deployed: PathBuf,
     /// Lab population root. A rehearsal must name the same archive it rebuilds.
     #[arg(long)]
@@ -47,7 +47,7 @@ pub struct Full {
     pair: Pair,
     /// Independently counted visible messages on this cut.
     #[arg(long,value_parser=clap::value_parser!(u64).range(1..))]
-    expected_messages: u64,
+    expected_messages: Option<u64>,
 }
 
 fn read(path: &Path) -> Result<Value, String> {
@@ -128,9 +128,8 @@ fn writer_cost(status: &Value) -> Option<String> {
         }
     }
     let lock = lock.map_or_else(|| "unobserved".into(), |s| format!("{s:.2}s"));
-    (check >= 1.).then(|| {
-        format!("whole-index foreign_key_check {check:.2}s, writer lock acquisition {lock}")
-    })
+    (check >= 1.)
+        .then(|| format!("whole-index foreign_key_check {check:.2}s, writer lock wait {lock}"))
 }
 
 #[derive(Debug)]
@@ -166,7 +165,7 @@ impl Pair {
         }
         let candidate = base.is_some();
         let binary = if candidate {
-            &self.binary
+            self.binary.as_ref().ok_or("supply --binary in a lab")?
         } else {
             &self.deployed
         };
@@ -461,8 +460,77 @@ pub fn lap(a: Lap) -> ExitCode {
         Ok(slice)
     })
 }
+/// With no prebuilt candidate, the nightly caller starts outside the lab.
+fn nightly(a: &Full) -> Result<ExitCode, String> {
+    let binary = crate::development::release_binary(&super::checkout()?)?;
+    let mut cmd = std::process::Command::new("labd");
+    cmd.args(["run", "polylogue", "--"])
+        .arg(std::env::current_exe().map_err(|e| e.to_string())?)
+        .args(["bench", "full", "--binary"])
+        .arg(binary)
+        .arg("--deployed")
+        .arg(&a.pair.deployed)
+        .arg("--archive")
+        .arg(&a.pair.archive)
+        .arg("--out")
+        .arg(&a.pair.out);
+    if let Some(sample) = &a.pair.sample {
+        cmd.arg("--sample").arg(sample);
+    }
+    if let Some(n) = a.expected_messages {
+        cmd.arg("--expected-messages").arg(n.to_string());
+    }
+    let status = cmd.status().map_err(|e| format!("labd: {e}"))?;
+    Ok(if status.success() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+/// A nightly cut has no operator-supplied count. Let the deployed daemon
+/// settle the existing index on a separate copy of the same frozen archive.
+fn reference(pair: &Pair) -> Result<u64, String> {
+    let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let dir = root.path();
+    let archive = dir.join("archive");
+    cold::copy_archive(&pair.archive, &archive, None)?;
+    let mut environment = daemon::environment(dir, &dir.join("home"), &dir.join("state"))?;
+    let _runtime = daemon::short_runtime(&mut environment)?;
+    let client = daemon::Client {
+        binary: pair.deployed.clone(),
+        archive,
+        environment,
+    };
+    let server = daemon::Served::start(
+        &client,
+        &["--no-sources"],
+        &dir.join("reference.log"),
+        std::time::Duration::from_secs(60),
+    )?;
+    let status = client.wait_status(std::time::Duration::from_secs(120), None)?;
+    if status["caught_up"] != true {
+        return Err("deployed reference has not settled, supply an independent count".into());
+    }
+    server.stop()?;
+    status["store"]["messages"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| "missing reference count".into())
+}
+
 pub fn full(a: Full) -> ExitCode {
+    if a.pair.binary.is_none() {
+        return nightly(&a).unwrap_or_else(|e| {
+            eprintln!("VERDICT full FAIL {e}");
+            ExitCode::FAILURE
+        });
+    }
     verdict("full", || {
+        let expected = match a.expected_messages {
+            Some(n) => n,
+            None => reference(&a.pair)?,
+        };
         let result = paired(
             &a.pair,
             Window {
@@ -474,10 +542,10 @@ pub fn full(a: Full) -> ExitCode {
                 profile: true,
             },
         )?;
-        if result.messages != a.expected_messages {
+        if result.messages != expected {
             return Err(format!(
                 "expected {} visible messages, saw {}",
-                a.expected_messages, result.messages
+                expected, result.messages
             ));
         }
         Ok(result)

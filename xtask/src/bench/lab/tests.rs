@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn slow_writer_names_the_index_scan_and_lock_acquisition() {
+fn slow_writer_names_the_index_scan_and_lock_wait() {
     let status = json!({"slow_statements":[{"connection":"writer","sql":"SELECT * FROM pragma_foreign_key_check","seconds":2.5}],
       "threads":[{"statements":[{"connection":"writer","sql":"UPDATE main.meta SET value = value","seconds":1.23}]}]});
     let reason = writer_cost(&status).unwrap();

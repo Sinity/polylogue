@@ -189,6 +189,9 @@ contain statement text, file names and diagnostic output.
   arrivals so this measures actual progress.
 * `bench full --expected-messages N` samples the deployed executable for
   30 seconds, then profiles the candidate from empty through settlement.
+  The nightly `bench full` invocation builds before entering the lab and
+  reads a separate, settled copy with the deployed executable to get the
+  reference count. An unsettled reference fails that run.
   Supply an independent count for this fixed cut. A projection cannot
   satisfy the one-hour target. The candidate's archive stays in its run
   directory for the lifetime of the lab. Verify the reported message

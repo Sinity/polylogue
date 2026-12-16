@@ -41,7 +41,7 @@ fn main() -> std::process::ExitCode {
             }
         });
         let result = polylogue::main();
-        drop(stop.send(()));
+        drop(stop);
         result
     })
 }

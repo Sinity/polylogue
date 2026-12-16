@@ -73,7 +73,7 @@ fn batch(pair: &Pair, binary: &Path, n: u64) -> Result<Run, String> {
     let peak = profile_process(&status, &dir, seconds)?;
     server.stop()?;
     if let Some(cost) = writer_cost(&status)
-        && binary == pair.binary
+        && Some(binary) == pair.binary.as_deref()
     {
         return Err(cost);
     }
@@ -90,7 +90,7 @@ fn batch(pair: &Pair, binary: &Path, n: u64) -> Result<Run, String> {
 pub(super) fn run(pair: &Pair) -> Result<(), String> {
     let measure = |n| {
         let before = batch(pair, &pair.deployed, n)?;
-        let after = batch(pair, &pair.binary, n)?;
+        let after = batch(pair, pair.binary.as_deref().ok_or("missing --binary")?, n)?;
         compare(&before, &after)?;
         eprintln!(
             "scale {n}: deployed {:.3}s candidate {:.3}s",
