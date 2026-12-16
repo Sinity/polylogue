@@ -486,6 +486,7 @@ fn mcp_and_cli_print_the_same_step_text() {
                         new_revision: true,
                     }),
                     saved_rows: SavedResultSummary {
+                        registration: None,
                         result: "result:kept-1".into(),
                         rows: 3,
                         at,

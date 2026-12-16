@@ -1271,6 +1271,8 @@ macro_rules! polylogue_field_declarations {
                     "the operator's judgment of this revision: accepted, rejected, deferred or conflict",
                 ).stored_unknown("unknown")
                 => Rule::NONE.sql_fn(notes_judged),
+            AnnotationsApplies = sp(Annotations,"applies","method conditions hold in here, repo:NAME or cwd:PATH").reference_argument()
+                => Rule::NONE.custom(custom::applies),
             AnnotationsAbout = sp(
                     Annotations,
                     "about",

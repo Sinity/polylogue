@@ -108,6 +108,7 @@ pub mod import {
     #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
     #[serde(deny_unknown_fields)]
     pub struct Arguments {
+        /// Markdown files and folders create Pages unless --origin selects a provider format. Give a checked-out file alone to revise its Page.
         /// Files or directories on the daemon host (relative paths need the caller's working directory), or one web chat's name (chatgpt, claude-ai, gemini, grok) to import its history through the browser extension; a file named like one is ./chatgpt
         #[serde(default)]
         #[schemars(extend("argument_form" = "words"))]
@@ -148,6 +149,7 @@ pub mod import {
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
     #[serde(untagged)]
     pub enum Answer {
+        Page(Box<super::line::LineAnswer>),
         Files(Box<polylogue_engine::ImportReport>),
         Provider(crate::protocol::browser::ImportJobAnswer),
     }

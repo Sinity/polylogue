@@ -1439,3 +1439,67 @@ fn unlimited_session_response_fields_share_the_message_scan() {
         assert!(together * 3 < separate * 2, "{together} vs {separate} steps");
     });
 }
+
+#[test]
+fn applies_field_marks_each_method_state() {
+    use polylogue_model::{
+        annotation::{AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink},
+        read::Applicability,
+        user::UserWrite,
+    };
+    let mut archive = WriterArchive::new();
+    for (id, cwd) in [("test:one", "/project/a"), ("test:two", "/project/b")] {
+        let mut session = session_of(id);
+        session.cwd = vec![cwd.into()];
+        archive.write_session(
+            session,
+            vec![said(
+                id,
+                &format!("{id}:m"),
+                Role::Assistant,
+                Some(1),
+                Some("example"),
+            )],
+        );
+    }
+    let method = serde_json::json!({
+        "inputs":["one case"],"conditions":[{"name":"case observed","check":{"query":"sessions where id:test:one","expect":"rows"}}],
+        "steps":["Compare the original and corrected counts"],"expected":"counts agree","stop":["evidence unavailable"]
+    });
+    let id = archive
+        .user(UserWrite::Assert {
+            annotations: vec![NewAnnotation {
+                kind: AnnotationKind::Method,
+                key: Some("compare_counts".into()),
+                value: Some(method.clone()),
+                valid_until: None,
+                links: vec![NewAnnotationLink {
+                    role: LinkRole::About,
+                    reference: Reference::parse("session:test:one").unwrap(),
+                }],
+            }],
+        })
+        .unwrap();
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let opts = options();
+    let method = serde_json::from_value(method).unwrap();
+    for (scope, want) in [
+        ("cwd:/project/a", Applicability::Applicable),
+        ("cwd:/project/b", Applicability::NotApplicable),
+        ("here", Applicability::Unassessed),
+    ] {
+        let state = reader.assess_method(&method, scope, &opts).unwrap();
+        assert_eq!(state.state, want);
+        let selected = targets(
+            &reader,
+            &format!("annotations where kind:method applies:{scope}"),
+            &opts,
+        );
+        if want == Applicability::Applicable {
+            assert_eq!(selected, [format!("annotation:{id}@{id}")]);
+        } else {
+            assert!(selected.is_empty());
+        }
+    }
+}

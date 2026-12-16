@@ -400,3 +400,92 @@ fn recreating_a_withdrawn_figure_keeps_its_watch_on_the_new_family_and_denominat
         old_value.denominator
     );
 }
+
+#[test]
+fn save_after_first_run_is_not_pre_registration() {
+    let d = two_sessions();
+    let first = rows(&d, "before", "sessions");
+    let kept = save(&d, "save-late", "sessions", Some("late"), false);
+    let again = rows(&d, "after", "sessions");
+    let expected = &first["resolved"]["query"];
+    assert!(expected.is_string());
+    for reply in [first.clone(), again] {
+        let registration = &reply["resolved"]["registration"];
+        assert_eq!(&registration["question"], expected);
+        assert!(registration["registered_by"].is_null());
+    }
+    let summary = kept.saved_rows.registration.unwrap();
+    assert!(!summary.pre_registered());
+    let history = d
+        .daemon
+        .reads
+        .reader()
+        .unwrap()
+        .saved_query_record("late")
+        .unwrap()
+        .unwrap();
+    assert_eq!(history.saved_rows[0].registration.as_ref(), Some(&summary));
+}
+
+#[test]
+fn forecast_check_names_hash_and_reports_pre_registration() {
+    let hash = rows(&two_sessions(), "discover", "sessions")["resolved"]["query"].clone();
+    assert!(hash.is_string());
+    let d = two_sessions();
+    let write = |id: &str, step: Value, at: i64| {
+        let answer = Call::new(
+            "rows",
+            json!({"selection":"session:claude-code:s1","steps":[step]}),
+        )
+        .id(id)
+        .at(polylogue_model::Timestamp::from_unix_ms(at).unwrap())
+        .answer(&d.daemon);
+        let StepAnswer::WroteEach(written) = crate::test_answers::step(answer) else {
+            panic!("expected note")
+        };
+        written.id.unwrap()
+    };
+    let forecast = write(
+        "prediction",
+        json!({"verb":"note","as":"forecast","key":"review","text":r#"{"probability":0.8,"horizon":"2027-01-01T00:00:00Z","resolves_by":"published count"}"#,"check":hash}),
+        1,
+    );
+    let prediction = crate::test_answers::read(line(
+        &d,
+        "before-claim",
+        json!({"selection":format!("annotation:{forecast}"),"steps":[{"verb":"read"}]}),
+    ));
+    let polylogue_model::read::ItemKind::Other { data, .. } = &prediction.document.items[0].kind
+    else {
+        panic!("expected forecast")
+    };
+    let standalone = &data["registrations"][&forecast];
+    assert_eq!(standalone["question"], hash);
+    assert!(standalone["registered_by"].is_null());
+    let claim = write(
+        "question",
+        json!({"verb":"note","as":"claim","text":"There are sessions","check":hash,"expect":"rows"}),
+        2,
+    );
+    let run = rows(&d, "first-run", "sessions");
+    let evidence = &run["resolved"]["registration"];
+    assert_eq!(
+        evidence["registered_by"],
+        format!("annotation:{claim}@{claim}")
+    );
+    for id in [&forecast, &claim] {
+        let answer = line(
+            &d,
+            &format!("read-{id}"),
+            json!({"selection":format!("annotation:{id}"),"steps":[{"verb":"read"}]}),
+        );
+        let StepAnswer::Read(page) = crate::test_answers::step(answer) else {
+            panic!("expected read")
+        };
+        let polylogue_model::read::ItemKind::Other { data, .. } = &page.document.items[0].kind
+        else {
+            panic!("expected annotation")
+        };
+        assert_eq!(&data["registrations"][id], evidence);
+    }
+}

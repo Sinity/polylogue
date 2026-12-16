@@ -102,6 +102,12 @@ pub struct NoteStep {
     /// The key of a kind keyed by name
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// Query to evaluate on a claim or finding, or the exact query:HASH resolving a forecast
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
+    /// Expected query result: rows, no_rows, count OP N or agg OP N
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<String>,
     /// References the note rests on
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<String>,
@@ -146,6 +152,15 @@ pub struct NoteStep {
     pub brief: Option<String>,
 }
 
+/// `import-lines LINES`: import newline-delimited annotation statements as one write.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ImportLinesStep {
+    /// JSON lines, or - for standard input. Each line supplies kind, links and optional key, value and valid_until.
+    #[schemars(extend("argument_form" = "positional"))]
+    pub lines: String,
+}
+
 /// `tag NAME`: label each row.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -163,6 +178,9 @@ pub struct EditStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("argument_form" = "positional"))]
     pub text: Option<String>,
+    /// One replacement per named exact annotation revision, instead of a common text
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replacements: Vec<String>,
     /// A new key
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,

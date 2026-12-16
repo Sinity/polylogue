@@ -56,7 +56,7 @@ To compare a rubric run with a reference judge, use `polylogue 'annotations wher
 
 ## Forecasts
 
-A `forecast` names an event, a probability, a horizon and what resolves it; the resolution is an annotation that `replies_to` it with the outcome. Calibration uses only forecasts written before their event resolved (by the resolving record's time) and is reported with its count.
+A `forecast` names an event, a probability, a horizon and what resolves it; the resolution is an annotation that `replies_to` it with the outcome. A forecast can use `note --as forecast --key EVENT --check query:HASH` with a JSON body giving `probability`, `horizon` and `resolves_by`. The reference becomes `check.query`. The resolution criterion stays in prose. A read reports the question’s [pre-registration](saved-queries.md#pre-registration) alongside the revision. A forecast names evidence that will resolve a prediction. It does not commit to the definition or expected result of a query, so the forecast alone never registers it. Register that question separately with a checked claim, finding or saved definition. Calibration uses only forecasts written before their event resolved (by the resolving record's time) and is reported with its count.
 
 ## Rubrics and rubric runs
 
@@ -69,3 +69,7 @@ Systematic agent annotation is a rubric run: annotation lines governed by a rubr
 5. Withdrawing a rubric run's whole set is one withdrawal.
 6. A marker cannot open a rubric run; `::rubric_value` names a rubric revision and a rubric run the same author opened.
 7. **Built-in rubrics:** Python Polylogue's six annotation schemas (`delegation.discourse`, `seed.activity`, `seed.goal-event`, `seed.outcome-evidence`, `seed.knowledge-artifact`, `seed.reusability`) ship as rubric data, resolved by name like built-in saved queries; a rubric of one's own with the same name takes precedence.
+
+Start a run on an existing saved result with `polylogue result:ID note seed.activity --as rubric_run`. The run uses the current local rubric of that name. If the name is built in and has no local definition, starting the run adopts that definition and records the exact revision in the same write.
+
+For each answer, `import-lines` takes a `rubric_value` with the exact run as `origin`, the rubric revision as `derived_from` and the occurrence as `about` (`result:ID#0` for the first row). Two fields on one row count once. A reason for abstaining must contain text. Read the run for answered and remaining counts. Withdrawing the run withdraws its current answers in the same action.

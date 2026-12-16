@@ -103,6 +103,7 @@ fn note(kind: AnnotationKind, target: &str, revises: Option<String>) -> UserWrit
                 ..Default::default()
             },
             patches: Vec::new(),
+            additions: Vec::new(),
         };
     }
     UserWrite::Assert {

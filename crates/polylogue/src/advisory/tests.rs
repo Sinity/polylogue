@@ -397,6 +397,7 @@ fn a_new_file_annotation_revision_requires_its_own_judgment_and_is_a_distinct_pa
                 ..Default::default()
             },
             patches: Vec::new(),
+            additions: Vec::new(),
         },
         Author::Agent(None),
     );
