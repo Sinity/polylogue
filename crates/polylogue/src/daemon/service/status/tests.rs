@@ -77,7 +77,7 @@ fn status_says_what_it_answers_from() {
     );
 
     let before = polylogue_model::Timestamp::from(d.clock.now());
-    d.status_snapshot.refresh(d, d.reads.reader().unwrap(), 0);
+    d.status_snapshot.refresh(d, &d.reads.reader().unwrap(), 0);
     let read = answer(d, None, false, false);
     let value = read.value().unwrap();
     let FiguresFrom::Snapshot { read_at } = value.figures_from else {
@@ -229,7 +229,7 @@ fn a_plain_status_wait_crosses_a_generation_change_without_old_figures() {
 
         let reader = d.reads.reader().unwrap();
         let commits = d.writer().commits_made();
-        d.status_snapshot.refresh(d, reader, commits);
+        d.status_snapshot.refresh(d, &reader, commits);
         let (value, vector_reply) = (
             crate::test_answers::ok(waiting.join().unwrap()),
             reading_vectors.join().unwrap(),
@@ -260,7 +260,7 @@ fn a_current_status_does_not_inherit_a_replaced_scope_read() {
     let old = d.archive.scope_token().unwrap();
     d.archive.advance_index_instance_for_test().unwrap();
     d.status_snapshot
-        .refresh(d, d.reads.reader().unwrap(), d.writer().commits_made());
+        .refresh(d, &d.reads.reader().unwrap(), d.writer().commits_made());
 
     let events = CommitEvents::default();
     let subscription = events.subscribe();
@@ -1155,7 +1155,7 @@ fn commits_after_a_snapshot_read_wait_for_a_pause_in_proportion_to_the_read() {
     );
 
     let commits = d.writer().commits_made();
-    snapshot.refresh(d, d.reads.reader().unwrap(), commits);
+    snapshot.refresh(d, &d.reads.reader().unwrap(), commits);
     let ended = std::time::Instant::now();
     assert_eq!(snapshot.due_at(commits), None);
     let first = snapshot.due_at(commits + 1).unwrap();
