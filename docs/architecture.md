@@ -588,9 +588,9 @@ inside one transaction.
   all of it at once. A batch's session rows commit with its parse state
   ([composition](#composition)). Summaries and search entries are
   computed from committed rows. Search can run while the writer fills an
-  empty index. Background summary folds wait until the first walk finishes,
-  including after a restart. Explicit summary requests still run during
-  the fill.
+  empty index. During the first walk, background summary folds run when
+  batches pause or the walk finishes, including after a restart. Explicit
+  requests run immediately.
 - **When a batch commits.** At once when someone waits for it: a live
   capture, an import finishing or failing, a flush, a waiting reader, a
   stop. A live change arriving during catch-up joins the open batch and

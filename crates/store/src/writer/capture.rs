@@ -211,19 +211,15 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64, newest: 
     ))?
     .execute(params![after, through])?;
     tx.prepare_cached(&format!(
-        "INSERT INTO catch_up_order(input, format, chain, observed_at, last_observation)
+        "INSERT INTO catch_up_order(input, format, chain, observed_at)
          SELECT t.input, i.origin,
                 coalesce((SELECT r.chain FROM inputs.revision r
                           WHERE r.input = t.input AND r.commit_number <= ?1
                           ORDER BY r.number DESC LIMIT 1), 0),
-                coalesce({stated}, t.at),
-                CASE WHEN i.origin IN (SELECT value FROM json_each(?2)) THEN t.last_id END
+                coalesce({stated}, t.at)
          FROM temp.input_activity t CROSS JOIN inputs.input i ON i.id = t.input
          WHERE true
          ON CONFLICT(input) DO UPDATE SET chain = excluded.chain, format = excluded.format,
-             last_observation = CASE WHEN last_observation IS NULL
-                                         OR excluded.last_observation > last_observation
-                                     THEN excluded.last_observation ELSE last_observation END,
              observed_at = CASE WHEN {stated_now} IS NOT NULL THEN excluded.observed_at
                                 WHEN excluded.observed_at IS NULL THEN observed_at
                                 WHEN observed_at IS NULL THEN excluded.observed_at
@@ -231,16 +227,20 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64, newest: 
         stated = stated_activity("t.input"),
         stated_now = stated_activity("excluded.input"),
     ))?
-    .execute(params![newest, serde_json::to_string(&origins)?])?;
+    .execute([newest])?;
     // Only the winning observation can change the side file. Look up its
     // path by primary key, including moves away from recognized locations.
     let mut paths = tx.prepare_cached(
         "SELECT t.input, w.format, o.path_bytes FROM temp.input_activity t
-         CROSS JOIN catch_up_order w ON w.input=t.input AND w.last_observation=t.last_id
+         CROSS JOIN catch_up_order w ON w.input=t.input
          CROSS JOIN inputs.observation o ON o.id=t.last_id
-         WHERE t.last_id IS NOT NULL",
+         WHERE t.last_id IS NOT NULL AND w.format IN (SELECT value FROM json_each(?1))
+           AND (?2 = ?3 OR NOT EXISTS (
+               SELECT 1 FROM inputs.observation n
+               WHERE n.input = t.input AND n.id > t.last_id
+                 AND n.commit_number > ?2 AND n.commit_number <= ?3))",
     )?;
-    let mut rows = paths.query([])?;
+    let mut rows = paths.query(params![serde_json::to_string(&origins)?, through, newest])?;
     let mut side_files_changed = false;
     while let Some(row) = rows.next()? {
         let input: String = row.get(0)?;

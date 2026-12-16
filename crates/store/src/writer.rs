@@ -610,6 +610,7 @@ impl IndexWriter {
             wake.try_send(IndexWriterMessage::Follow).ok();
         }
         let mut inner = IndexWriterThread {
+            deferred_summaries: false,
             foreground_summaries: HashSet::new(),
             batch: None,
             isolated: HashSet::new(),
@@ -987,6 +988,7 @@ impl WriterSender {
 }
 
 struct IndexWriterThread {
+    deferred_summaries: bool,
     /// Ends a summary pass or a first build's ending early.
     stop: crate::cancellation::Cancellation,
     commits: Arc<Mutex<crate::completion::CommitEvents>>,
@@ -1355,11 +1357,11 @@ impl IndexWriterThread {
         self.report.messages += after.messages;
     }
 
-    // Reopening a partial fill and upgrading a derived table can also wake
-    // the worker. Leave background folds for the end of the fill in all
-    // three cases. Explicit requests still run immediately.
-    fn request_background_summaries(&self) {
-        if !self.filling() {
+    // Coalesce folds while batches arrive. A paused parser must still
+    // leave committed sessions visible, including after a restart.
+    fn request_background_summaries(&mut self) {
+        self.deferred_summaries = self.filling();
+        if !self.deferred_summaries {
             self.summaries
                 .request(summary_thread::SummaryWaiter::Nobody);
         }
@@ -1555,9 +1557,19 @@ impl IndexWriterThread {
             } else {
                 // Idle, the write-ahead logs are truncated once
                 // (docs/operations.md, idle and steady-state work).
-                match rx.recv_timeout(IDLE_AFTER) {
+                let timeout = if self.deferred_summaries {
+                    crate::summary::QUIET_FOR
+                } else {
+                    IDLE_AFTER
+                };
+                match rx.recv_timeout(timeout) {
                     Ok(first) => first,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if std::mem::take(&mut self.deferred_summaries) {
+                            self.summaries
+                                .request(summary_thread::SummaryWaiter::Nobody);
+                            continue;
+                        }
                         while self.merge_row_keys() {}
                         idle_truncated = true;
                         self.restart_logs();
@@ -2049,7 +2061,7 @@ impl IndexWriterThread {
                         self.commits
                             .locked()
                             .committed(crate::completion::CommittedParts::CONTENT);
-                        // Every session marked during the fill folds once now.
+                        self.deferred_summaries = false;
                         self.summaries
                             .request(summary_thread::SummaryWaiter::Nobody);
                     }

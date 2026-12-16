@@ -87,9 +87,16 @@ impl StatusSnapshot {
         };
         let files = reader.file_counts(&contracts).map_err(text);
         restart();
-        let missing_context = crate::hook::missing_context(&reader).ok();
-        restart();
         let store = reader.status(&contracts).map_err(text);
+        restart();
+        // A cold count can outlast a refresh interval. Finish the counts
+        // before limiting the remaining observations during replay.
+        if store.as_ref().is_ok_and(|s| s.index_start.is_some())
+            && let Some(limit) = ReadLimit::current()
+        {
+            limit.stop_by(std::time::Instant::now() + REFRESH_GAP);
+        }
+        let missing_context = crate::hook::missing_context(&reader).ok();
         restart();
         let notices = crate::notices::recent(&reader, now).map_err(text);
         restart();
@@ -246,13 +253,6 @@ impl StatusSnapshot {
             .unwrap_or_else(|| ReadLimit::without_deadline(d.archive.stop().clone()));
         let snapshot = limit.scope(|| {
             let reader = d.reads.reader()?;
-            // A fill keeps committing while status reads. Share one refresh
-            // interval across its independent snapshots, including the price
-            // window. The next commit, including the end of the fill, wakes
-            // the worker again. Outside a fill the price scan can run to completion.
-            if reader.index_filling()? {
-                limit.stop_by(started + REFRESH_GAP);
-            }
             Ok::<_, polylogue_store::StoreError>(std::sync::Arc::new(self.read(
                 d,
                 reader,
