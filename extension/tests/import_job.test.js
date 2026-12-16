@@ -224,20 +224,28 @@ it("continues the other ChatGPT partitions after a date cutoff in each partition
 it("observes cancellation within an unchanged page", async () => {
   const job = { id: "j1", provider: "chatgpt", claimed_by: "ext-1", listed: 0, captured: 0, unchanged: 0, failed: 0 };
   const conversations = Array.from({ length: 30 }, (_, i) => ({ id: String(i), updated_at: "2026-01-02T00:00:00Z" }));
-  // The job is cancelled as soon as the listing is verified.
+  // The job is cancelled once the page's first progress is accepted, so only
+  // a later claim interaction within the same unchanged page can observe it.
+  let verified = false;
   let cancelled = false;
-  let refused = 0;
+  const refused = [];
   const { importJob, reports } = setup({ job, held: Object.fromEntries(conversations.map((c) => [c.id, HELD["old-same"]])),
     acceptReport: (report) => {
-      if (report.kind === "verified") return (cancelled = true);
-      if (cancelled) refused += 1;
-      return !cancelled;
+      if (cancelled) {
+        refused.push(report);
+        return false;
+      }
+      if (report.kind === "verified") verified = true;
+      else if (verified && report.kind === "progress") cancelled = true;
+      return true;
     },
     listing: () => ({ status: 200, info: { conversations, done: true, next: null } }),
   });
   await importJob.step();
-  // The first claim check or report in the page sees the cancellation and the import stops there.
-  expect(refused).toBe(1);
+  expect(cancelled).toBe(true);
+  // One refused interaction, part-way through the page, and nothing after it.
+  expect(refused).toHaveLength(1);
+  expect(refused[0].counts.unchanged).toBeLessThan(conversations.length);
   expect(reports.some((report) => report.kind === "finished")).toBe(false);
 });
 
