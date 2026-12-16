@@ -42,9 +42,8 @@ fn translation(daemon: &crate::daemon::service::Daemon) -> NewAlternate {
 
 #[test]
 fn translated_message_keeps_the_original_beside_its_mapped_block() {
-    let morrow = Morrow::build(MorrowSet::Main);
-    let runtime = test_daemon::start_runtime(&morrow.root, morrow.config()).unwrap();
-    let daemon = &runtime.daemon;
+    let d = test_daemon::start_over_morrow(&|_| {});
+    let daemon = &d.daemon;
     let mut alternate = translation(daemon);
     let message = alternate.source.clone();
     let mut next = alternate.parts[0].clone();
