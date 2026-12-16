@@ -399,6 +399,7 @@ fn pair(
     }
     let id = run_id("pair");
     let dir = out.join(&id);
+    let mut comparison = None;
     for index in 0..pairs {
         let order = if base_first(&id, index) {
             [0, 1]
@@ -410,11 +411,13 @@ fn pair(
             let path = workload.run(Some(binary), None, Some(&dir.join(label)))?;
             eprintln!("pair {}/{pairs}, {label}: {}", index + 1, path.display());
         }
+        // Refuse a mismatched or regressed pair before paying for another.
+        comparison = Some(compare::compare(
+            &compare::load_set(&dir.join(&arms[0].0))?,
+            &compare::load_set(&dir.join(&arms[1].0))?,
+        )?);
     }
-    let comparison = compare::compare(
-        &compare::load_set(&dir.join(&arms[0].0))?,
-        &compare::load_set(&dir.join(&arms[1].0))?,
-    )?;
+    let comparison = comparison.ok_or("at least one pair is required")?;
     let path = dir.join("comparison.json");
     fs::write(
         &path,
