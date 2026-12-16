@@ -383,14 +383,46 @@ pub fn ends_open(s: &str) -> String {
     )
 }
 
-pub fn unrecovered_failures(s: &str) -> String {
+/// Decided shell runs in the transcript order used by turns. The caller
+/// supplies a session or selection predicate on the message/session aliases.
+pub(crate) fn command_runs(condition: &str) -> String {
+    let no_match = polylogue_model::command::NO_MATCH_PROGRAMS
+        .iter()
+        .map(|program| format!("'{program}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
-        "(SELECT count(*) FROM (SELECT t.command_norm FROM tool_call t WHERE t.session_pk={s}.pk AND t.command_norm IS NOT NULL AND t.outcome='error' AND NOT EXISTS(SELECT 1 FROM tool_call later WHERE later.session_pk=t.session_pk AND later.command_norm=t.command_norm AND later.outcome='ok' AND (coalesce(later.at,0),later.pk)>(coalesce(t.at,0),t.pk)) GROUP BY t.command_norm))"
+        "SELECT t.session_pk, coalesce(sess.repo_root, 'cwd:' || sess.cwd) AS repository,
+              sess.repo, sess.cwd, sess.id AS session, t.command_norm AS command,
+              t.outcome, t.exit_code, coalesce(t.at,m.at) AS at,
+              m.session_order, m.id AS message, b.position, t.call_id
+         FROM tool_call t JOIN block b ON b.pk=t.call_block_pk
+         JOIN message m ON m.pk=b.message_pk JOIN session sess ON sess.pk=t.session_pk
+         WHERE t.command_norm IS NOT NULL AND t.outcome IN ('ok','error')
+           AND NOT (t.exit_code IS 1 AND (
+             substr(t.command_norm,1,instr(t.command_norm || ' ', ' ') - 1)
+               IN ({no_match}) OR t.command_norm='git grep'))
+           AND ({condition})"
+    )
+}
+
+pub(crate) const RUN_ORDER: &str = "session_order, message, position";
+
+pub fn unrecovered_failures(s: &str) -> String {
+    let runs = command_runs(&format!("t.session_pk={s}.pk"));
+    format!(
+        "(SELECT count(*) FROM (SELECT outcome, lead(outcome) OVER
+        (PARTITION BY command ORDER BY {RUN_ORDER}) AS following FROM ({runs}))
+        WHERE following IS NULL AND outcome='error')"
     )
 }
 pub fn failure_streak(s: &str) -> String {
+    let runs = command_runs(&format!("t.session_pk={s}.pk"));
     format!(
-        "(SELECT coalesce(max(streak),0) FROM (SELECT count(*) AS streak FROM (SELECT t.command_norm,t.outcome,row_number() OVER(PARTITION BY t.command_norm ORDER BY coalesce(t.at,0),t.pk)-row_number() OVER(PARTITION BY t.command_norm,t.outcome ORDER BY coalesce(t.at,0),t.pk) AS run FROM tool_call t WHERE t.session_pk={s}.pk AND t.command_norm IS NOT NULL) WHERE outcome='error' GROUP BY command_norm,run))"
+        "(SELECT coalesce(max(streak),0) FROM (SELECT count(*) AS streak FROM
+        (SELECT command,outcome,sum(outcome='ok') OVER (PARTITION BY command
+        ORDER BY {RUN_ORDER}) AS run FROM ({runs}))
+        WHERE outcome='error' GROUP BY command,run))"
     )
 }
 pub fn corrections(s: &str) -> String {

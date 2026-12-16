@@ -2050,3 +2050,29 @@ fn short_references_name_their_sessions_and_cost_the_same_at_any_size() {
         "20 short references, 48 to 384 sessions: {work:?} SQLite steps"
     );
 }
+
+#[test]
+fn untimed_retries_break_failure_streaks_in_recorded_order() {
+    let mut f = WriterArchive::new();
+    let mut messages = vec![];
+    for (n, ok) in [false, true, false, true].into_iter().enumerate() {
+        let mut pair = run("test:work", u32::try_from(n).unwrap(), 1, "cargo test", ok);
+        if ok {
+            for m in &mut pair {
+                m.at = None;
+                m.at_quality = polylogue_model::TimeQuality::Unknown;
+                m.at_precision = None;
+                m.at_until = None;
+            }
+        }
+        messages.extend(pair);
+    }
+    f.write_session(session_of("test:work"), messages);
+    let got = rows(
+        &f,
+        "sessions where id:test:work",
+        &["unrecovered_failures", "failure_streak"],
+    );
+    assert_eq!(got[0]["unrecovered_failures"], 0);
+    assert_eq!(got[0]["failure_streak"], 1);
+}

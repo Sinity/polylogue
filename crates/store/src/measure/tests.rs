@@ -1159,3 +1159,42 @@ fn measured_order_seeks_the_requested_ordinal_and_releases_failed_scopes() {
     assert_eq!(attempt(false).unwrap(), (5, 6));
     assert_eq!(attempt(false).unwrap(), (5, 6));
 }
+
+#[test]
+fn recorded_retries_survive_missing_and_equal_times() {
+    let mut w = WriterArchive::new();
+    let s = "test:retry";
+    let mut messages = shell_runs(
+        s,
+        "test:retry-call",
+        T0,
+        &[
+            ("cargo test", Some(1)),
+            ("cargo test", Some(0)),
+            ("cargo test", Some(1)),
+            ("cargo test", Some(0)),
+        ],
+    );
+    for m in &mut messages[2..4] {
+        m.at = polylogue_model::Timestamp::from_unix_ms(T0);
+    }
+    for m in &mut messages[6..] {
+        m.at = None;
+        m.at_quality = polylogue_model::TimeQuality::Unknown;
+        m.at_precision = None;
+        m.at_until = None;
+    }
+    w.write_session(in_dir(s, "/work/morrow"), messages);
+    let pool = w.reads().unwrap();
+    let r = pool.reader().unwrap();
+    assert!(
+        tool_calls::failing_commands(&r, &Selection::default())
+            .unwrap()
+            .is_empty()
+    );
+    let pairs = tool_calls::reruns(&r, &Selection::default()).unwrap();
+    assert_eq!(pairs.len(), 2);
+    assert_eq!(pairs[0].elapsed_ms, Some(0));
+    assert_eq!(pairs[1].elapsed_ms, None);
+    assert_eq!(pairs[1].outcome, "later passed");
+}

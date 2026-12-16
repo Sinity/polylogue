@@ -182,6 +182,16 @@ pub static MEASURES: &[Measure] = &[
         text: |data, _| text::json(data),
     },
     Measure {
+        name: "reruns",
+        help: "Failed commands and their next decided attempts, with edits, elapsed time and model charges",
+        whole_archive: false,
+        grain: Grain::Messages,
+        argument: None,
+        metrics: &[],
+        compute: MeasureCompute::Once(|r, x| json(tool_calls::reruns(r, x.selection))),
+        text: |data, _| text::json(data),
+    },
+    Measure {
         name: "failing",
         help: "Per repository, the commands whose most recent run failed",
         whole_archive: false,

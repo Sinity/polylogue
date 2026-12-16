@@ -252,35 +252,25 @@ pub struct FailingCommand {
 /// Every repository's unresolved commands in the selection, most recent first.
 pub fn failing_commands(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<FailingCommand>> {
     let (cond, params) = selection.condition();
-    let no_match_programs = polylogue_model::command::NO_MATCH_PROGRAMS
-        .iter()
-        .map(|program| format!("'{program}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let runs = crate::session_sql::command_runs(&cond);
+    let order = crate::session_sql::RUN_ORDER;
+    // A session's latest known clock positions its untimed successors among
+    // other sessions. Preserve the actual (possibly absent) time in the reply.
     let sql = format!(
-        "WITH runs AS (
-           SELECT coalesce(s.repo_root, 'cwd:' || s.cwd) AS repository, s.repo AS repo,
-                  t.command_norm AS command, t.outcome, t.exit_code, coalesce(t.at, m.at) AS at,
-                  t.pk AS call, s.id AS session
-           FROM tool_call t JOIN block b ON b.pk = t.call_block_pk
-           JOIN message m ON m.pk = b.message_pk JOIN session s ON s.pk = t.session_pk
-           WHERE t.command_norm IS NOT NULL AND t.outcome IN ('ok', 'error')
-             AND NOT (t.exit_code IS 1 AND (
-                 substr(t.command_norm, 1, instr(t.command_norm || ' ', ' ') - 1)
-                   IN ({no_match_programs}) OR t.command_norm = 'git grep'))
-             AND coalesce(s.repo_root, s.cwd) IS NOT NULL AND {cond}),
+        "WITH runs AS ({runs}), placed AS (
+           SELECT *, max(at) OVER (PARTITION BY session,command ORDER BY {order}) AS anchor
+           FROM runs WHERE repository IS NOT NULL),
          ranked AS (
-           SELECT *, row_number() OVER (PARTITION BY repository, command
-                                         ORDER BY at DESC NULLS LAST, call DESC) AS rn,
-                  max(CASE WHEN outcome = 'ok' THEN at END)
-                    OVER (PARTITION BY repository, command) AS last_ok
-           FROM runs)
-         SELECT repository, repo, command, at, session, exit_code, last_ok,
-                (SELECT count(*) FROM runs r WHERE r.repository = ranked.repository
-                   AND r.command = ranked.command AND r.outcome = 'error'
-                   AND (ranked.last_ok IS NULL OR r.at > ranked.last_ok))
-         FROM ranked WHERE rn = 1 AND outcome = 'error'
-         ORDER BY at DESC NULLS LAST, repository, command"
+           SELECT *, lead(outcome) OVER w AS following,
+                  sum(outcome='ok') OVER w AS successes,
+                  max(CASE WHEN outcome='ok' THEN at END) OVER w AS last_ok
+           FROM placed WINDOW w AS (PARTITION BY repository,command ORDER BY anchor,session,{order})),
+         counted AS (
+           SELECT *, sum(outcome='error') OVER (PARTITION BY repository,command,successes) AS failures
+           FROM ranked)
+         SELECT repository,repo,command,at,session,exit_code,last_ok,failures
+         FROM counted WHERE following IS NULL AND outcome='error'
+         ORDER BY at DESC NULLS LAST,repository,command"
     );
     let mut stmt = reader.conn()?.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(params), |r| {
@@ -296,4 +286,119 @@ pub fn failing_commands(reader: &Reader<'_>, selection: &Selection) -> Result<Ve
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+#[derive(Debug, Serialize)]
+pub struct RunRef {
+    pub message: String,
+    pub position: i64,
+    pub call_id: Option<String>,
+    pub at: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Retry {
+    pub session: String,
+    pub cwd: Option<String>,
+    pub command: String,
+    pub failed: RunRef,
+    pub retry: RunRef,
+    pub outcome: &'static str,
+    pub elapsed_ms: Option<i64>,
+    pub edits: Vec<(String, i64, Option<String>)>,
+    pub model_cost_nusd: Option<i64>,
+    pub unpriced_responses: u64,
+}
+
+/// Each edge of a failure chain. A pass ends the chain without implying
+/// which intervening action, if any, caused it.
+pub fn reruns(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<Retry>> {
+    let (cond, params) = selection.condition();
+    let runs = crate::session_sql::command_runs(&cond);
+    let order = crate::session_sql::RUN_ORDER;
+    let conn = reader.conn()?;
+    let mut stmt = conn.prepare(&format!(
+        "WITH runs AS ({runs}), pairs AS (
+          SELECT *, lag(outcome) OVER w AS prior, lag(session_order) OVER w AS first_order,
+             lag(message) OVER w AS first_message,lag(position) OVER w AS first_position,
+             lag(call_id) OVER w AS first_call,lag(at) OVER w AS first_at
+          FROM runs WINDOW w AS (PARTITION BY session,command ORDER BY {order}))
+         SELECT session,cwd,command,first_message,first_position,first_call,first_at,
+                message,position,call_id,at,outcome,session_pk,first_order,session_order
+         FROM pairs WHERE prior='error' ORDER BY session,{order}"
+    ))?;
+    let mut edits = conn.prepare(
+        "SELECT m.id,b.position,t.path FROM message m JOIN block b ON b.message_pk=m.pk
+           JOIN tool_call t ON t.call_block_pk=b.pk
+         WHERE m.session_pk=?1 AND (m.session_order,m.id,b.position)>(?2,?3,?4)
+           AND (m.session_order,m.id,b.position)<(?5,?6,?7)
+           AND t.action IN ('file_edit','file_write')
+         ORDER BY m.session_order,m.id,b.position",
+    )?;
+    // Charge the response asking for the retry once, excluding the original
+    // failed request. Two calls in a single response add no new charge.
+    let mut costs = conn.prepare(&format!(
+        "SELECT sum({cost}), count(*)-count({cost}) FROM message m
+         WHERE m.session_pk=?1 AND (m.session_order,m.id)>(?2,?3)
+           AND (m.session_order,m.id)<=(?4,?5)
+           AND {response}",
+        cost = crate::cost::COST,
+        response = super::usage::own_responses()
+    ))?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
+    let mut result = Vec::new();
+    while let Some(row) = rows.next()? {
+        let reference = |i: usize| -> rusqlite::Result<RunRef> {
+            Ok(RunRef {
+                message: row.get(i)?,
+                position: row.get(i + 1)?,
+                call_id: row.get(i + 2)?,
+                at: row.get(i + 3)?,
+            })
+        };
+        let failed = reference(3)?;
+        let retry = reference(7)?;
+        let session_pk: i64 = row.get(12)?;
+        let start: Vec<u8> = row.get(13)?;
+        let end: Vec<u8> = row.get(14)?;
+        let changes = edits
+            .query_map(
+                rusqlite::params![
+                    session_pk,
+                    start,
+                    failed.message,
+                    failed.position,
+                    end,
+                    retry.message,
+                    retry.position
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let (model_cost_nusd, unpriced_responses) = costs.query_row(
+            rusqlite::params![session_pk, start, failed.message, end, retry.message],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        result.push(Retry {
+            session: row.get(0)?,
+            cwd: row.get(1)?,
+            command: row.get(2)?,
+            elapsed_ms: failed
+                .at
+                .zip(retry.at)
+                .and_then(|(a, b)| b.checked_sub(a))
+                .filter(|d| *d >= 0),
+            failed,
+            retry,
+            outcome: if row.get::<_, String>(11)? == "ok" {
+                "later passed"
+            } else {
+                "failed again"
+            },
+            edits: changes,
+            model_cost_nusd,
+            unpriced_responses,
+        });
+    }
+    Ok(result)
 }
