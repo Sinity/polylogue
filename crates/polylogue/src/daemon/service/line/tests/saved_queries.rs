@@ -149,13 +149,30 @@ fn changing_a_saved_question_moves_its_existing_watch_to_the_exact_new_revision(
         Some("watched"),
         true,
     );
-    let second = save(
-        &d,
-        "watched-second",
-        "sessions where id:claude-code:s2",
-        Some("watched"),
-        false,
-    );
+    let cut = d
+        .daemon
+        .reads
+        .reader()
+        .unwrap()
+        .read_position()
+        .unwrap()
+        .authored;
+    let answer = Call::new(
+        "rows",
+        json!({
+            "selection":"sessions where id:claude-code:s2",
+            "steps":[{"verb":"save","name":"watched"}]
+        }),
+    )
+    .id("watched-second")
+    .authorship(Authorship {
+        author: Author::Operator,
+        via: Channel::Cli,
+    })
+    .answer(&d.daemon);
+    let StepAnswer::Saved(second) = crate::test_answers::step(answer) else {
+        panic!("save failed")
+    };
     let first_watch = first.watch.as_ref().unwrap();
     let second_watch = second.watch.as_ref().unwrap();
     assert!(first_watch.new_rule && second_watch.new_rule);
@@ -163,19 +180,43 @@ fn changing_a_saved_question_moves_its_existing_watch_to_the_exact_new_revision(
     assert!(second.saved.as_ref().unwrap().new_revision);
     assert_eq!(second.saved.as_ref().unwrap().revision, 2);
     let reader = d.daemon.reads.reader().unwrap();
-    for (id, expected) in [
-        (&first_watch.id, "query:watched@1"),
-        (&second_watch.id, "query:watched@2"),
+    for (at, id, expected, author, via) in [
+        (
+            Some(polylogue_model::read::AnnotationAt::Position(cut)),
+            &first_watch.id,
+            "query:watched@1",
+            Author::AgentOrigin(Origin::new("codex").unwrap()),
+            Channel::Mcp,
+        ),
+        (
+            None,
+            &second_watch.id,
+            "query:watched@2",
+            Author::Operator,
+            Channel::Cli,
+        ),
     ] {
-        let fact = reader
-            .annotation(&RevisionReference::exact(
-                first_watch.id.clone(),
-                id.clone(),
-            ))
-            .unwrap()
-            .unwrap()
-            .fact;
-        assert_eq!(fact.value.as_ref().unwrap()["query"], expected);
+        let current = |root: &str| {
+            reader
+                .annotation_at(
+                    &RevisionReference {
+                        root: root.into(),
+                        revision: None,
+                    },
+                    at,
+                )
+                .unwrap()
+                .unwrap()
+                .fact
+        };
+        let rule = current(&first_watch.id);
+        assert_eq!(&rule.id, id);
+        assert_eq!(rule.value.as_ref().unwrap()["query"], expected);
+        let definition = current(&first.saved.as_ref().unwrap().id);
+        for fact in [rule, definition] {
+            assert_eq!(fact.author, author);
+            assert_eq!(fact.via, via);
+        }
     }
     drop(reader);
     assert_eq!(
