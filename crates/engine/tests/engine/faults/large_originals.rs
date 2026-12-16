@@ -33,7 +33,7 @@ fn options() -> polylogue_engine::ImportOptions {
 }
 
 #[test]
-#[ignore = "child process of a_large_original_survives_a_kill_at_each_step"]
+#[ignore = "child process of the large original crash tests"]
 fn large_original_child() {
     let base = std::path::PathBuf::from(std::env::var_os("POLYLOGUE_LARGE_BASE").unwrap());
     let point = std::env::var("POLYLOGUE_LARGE_POINT").unwrap();
@@ -130,65 +130,77 @@ fn verify(w: &ClaudeHome) -> polylogue_store::verify::Verification {
 }
 
 #[test]
-fn a_large_original_survives_a_kill_at_each_step() {
+fn killed_during_staging() {
+    recover("staging", false);
+}
+
+#[test]
+fn killed_after_append() {
+    recover("segment.after_append", false);
+}
+
+#[test]
+fn killed_after_sync() {
+    recover("segment.after_sync", false);
+}
+
+#[test]
+fn killed_after_commit() {
+    recover("capture.after_commit", true);
+}
+
+fn recover(point: &str, durable: bool) {
     let original = large_original();
-    for (point, durable) in [
-        ("staging", false),
-        ("segment.after_append", false),
-        ("segment.after_sync", false),
-        ("capture.after_commit", true),
-    ] {
-        fault::clear();
-        let w = ClaudeHome::new();
-        let path = w.dir.path().join("large.jsonl");
-        std::fs::write(&path, &original).unwrap();
-        // The archive exists before the child writes to it.
-        drop(w.engine(64 << 20));
-        kill_at(&w, point);
-        assert_eq!(stored_extent(&w, &original).is_some(), durable, "{point}");
+    fault::clear();
+    let w = ClaudeHome::new();
+    let path = w.dir.path().join("large.jsonl");
+    std::fs::write(&path, &original).unwrap();
+    // The archive exists before the child writes to it.
+    drop(w.engine(64 << 20));
+    kill_at(&w, point);
+    assert_eq!(stored_extent(&w, &original).is_some(), durable, "{point}");
 
-        // The ordinary start: scratch is cleared, an uncommitted segment
-        // tail is cut, and the import repeated finds what is stored.
-        let (mut engine, lock) = w.engine(64 << 20);
-        assert_eq!(staged_bytes(&w.root), 0, "{point}");
-        let report = engine
-            .import_with_options(std::slice::from_ref(&path), &options())
-            .unwrap();
-        assert!(
-            report.work.errors.is_empty(),
-            "{point}: {:?}",
-            report.work.errors
-        );
-        engine.run_until_idle().unwrap();
-        drop(engine);
-        drop(lock);
+    // The ordinary start: scratch is cleared, an uncommitted segment
+    // tail is cut, and the import repeated finds what is stored.
+    let (mut engine, lock) = w.engine(64 << 20);
+    assert_eq!(staged_bytes(&w.root), 0, "{point}");
+    let report = engine
+        .import_with_options(std::slice::from_ref(&path), &options())
+        .unwrap();
+    assert!(
+        report.work.errors.is_empty(),
+        "{point}: {:?}",
+        report.work.errors
+    );
+    engine.run_until_idle().unwrap();
+    drop(engine);
+    drop(lock);
 
-        let extent = stored_extent(&w, &original).expect("stored after the restart");
-        let archive = HomePaths::of(&w.root).archive_dir();
-        let mut stored = Vec::new();
-        hashed_blobs::Reader::new(&archive)
-            .open(std::slice::from_ref(&extent), None)
-            .unwrap()
-            .read_to_end(&mut stored)
-            .unwrap();
-        assert!(stored == original, "{point}: stored bytes differ");
-        let found = verify(&w);
-        assert!(found.problems.is_empty(), "{point}: {:?}", found.problems);
-        assert_eq!(found.blobs.mismatched, 0, "{point}");
+    let extent = stored_extent(&w, &original).expect("stored after the restart");
+    let archive = HomePaths::of(&w.root).archive_dir();
+    let mut stored = Vec::new();
+    hashed_blobs::Reader::new(&archive)
+        .open(std::slice::from_ref(&extent), None)
+        .unwrap()
+        .read_to_end(&mut stored)
+        .unwrap();
+    assert!(stored == original, "{point}: stored bytes differ");
+    let found = verify(&w);
+    assert!(found.problems.is_empty(), "{point}: {:?}", found.problems);
+    assert_eq!(found.blobs.mismatched, 0, "{point}");
 
-        // A changed byte inside the placed original is reported.
-        use std::os::unix::fs::FileExt as _;
-        let segment = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(archive.join(&extent.segment))
-            .unwrap();
-        let at = extent.offset + extent.len / 2;
-        let mut byte = [0];
-        segment.read_exact_at(&mut byte, at).unwrap();
-        segment.write_all_at(&[byte[0] ^ 0xff], at).unwrap();
-        let found = verify(&w);
-        assert_eq!(found.blobs.mismatched, 1, "{point}");
-    }
+    // A changed byte inside the placed original is reported.
+    use std::os::unix::fs::FileExt as _;
+    let segment = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(archive.join(&extent.segment))
+        .unwrap();
+    let at = extent.offset + extent.len / 2;
+    let mut byte = [0];
+    segment.read_exact_at(&mut byte, at).unwrap();
+    segment.write_all_at(&[byte[0] ^ 0xff], at).unwrap();
+    let found = verify(&w);
+    assert_eq!(found.blobs.mismatched, 1, "{point}");
     fault::clear();
 }
