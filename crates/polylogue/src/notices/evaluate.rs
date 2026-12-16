@@ -17,7 +17,7 @@ pub(super) fn defaults() -> Vec<ActiveRule> {
         ),
         (
             "brief lost",
-            "deliveries where (event:session_brief or event:search_brief) outcome:not_sent",
+            "deliveries where (event:session_brief OR event:search_brief) outcome:not_sent",
             0,
         ),
     ]
