@@ -488,6 +488,7 @@ pub static TOOLS: &[Tool] = &[
         locations: &[
             at("*.meta.json", SideKind::AgentMetadata),
             at("tool-results/**", SideKind::ToolOutput),
+            at("CLAUDE.md", SideKind::Instructions),
             at("memory/**", SideKind::Memory),
             at("todos/**", SideKind::TodoList),
             at("tasks/**", SideKind::Task).session_directory("claude-code", 1),
@@ -547,6 +548,8 @@ pub static TOOLS: &[Tool] = &[
                 SideKind::CompressedRollout,
             ),
             at("archived_sessions/**", SideKind::SessionFile),
+            at("AGENTS.md", SideKind::Instructions),
+            at("AGENTS.override.md", SideKind::Instructions),
             at("memories/**/*.md", SideKind::Memory),
             at("attachments/**", SideKind::Attachment),
             at("shell_snapshots/**", SideKind::ShellSnapshot),

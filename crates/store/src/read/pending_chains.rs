@@ -202,6 +202,13 @@ fn facts(stored: u64, parser: Option<&str>, imported: bool) -> ChainFacts {
     }
 }
 
+/// Pure side-file origins still keep non-document inputs without a parser.
+fn reads_path(origin: &str, path: Option<&std::path::Path>) -> bool {
+    polylogue_sources::origin::by_name(origin).is_none_or(|spec| {
+        !spec.documents_only() || path.is_some_and(|path| spec.native_document(path).is_some())
+    })
+}
+
 fn parser<'a>(versions: &'a [(String, String)], origin: &str) -> Option<&'a str> {
     versions
         .iter()
@@ -576,9 +583,23 @@ impl Reader<'_> {
             ""
         };
         let state = crate::parse_state::PLANNED_COLUMNS;
+        let selective = serde_json::to_string(
+            &contracts
+                .iter()
+                .map(ParserContract::origin)
+                .filter(|name| {
+                    polylogue_sources::origin::by_name(name)
+                        .is_some_and(|spec| spec.documents_only())
+                })
+                .collect::<Vec<_>>(),
+        )?;
         let revisions_sql = format!(
             "SELECT r.input, r.chain, r.length, i.format, h.input IS NOT NULL,
-                    hcs.commit_number, r.kind = 'imported', i.not_expanded, {state}
+                    hcs.commit_number, r.kind = 'imported', i.not_expanded,
+                    CASE WHEN i.format IN (SELECT value FROM json_each(?2))
+                     THEN COALESCE(i.path_bytes,(SELECT o.path_bytes FROM inputs.observation o
+                          WHERE o.input=r.input ORDER BY o.id LIMIT 1)) END,
+                    {state}
              FROM inputs.revision r
              CROSS JOIN inputs.input_reading i ON i.id = r.input
              LEFT JOIN inputs.hook_original_admission h ON h.input=r.input AND r.chain=1
@@ -590,10 +611,7 @@ impl Reader<'_> {
         );
         let conn = self.conn()?;
         let mut revisions = conn.prepare_cached(&revisions_sql)?;
-        let mut rows = match &selected {
-            Some(ids) => revisions.query([ids])?,
-            None => revisions.query([])?,
-        };
+        let mut rows = revisions.query(rusqlite::params![selected, selective])?;
         let mut current: Option<CountedInput> = None;
         while let Some(row) = rows.next()? {
             token.check()?;
@@ -602,9 +620,15 @@ impl Reader<'_> {
                 if let Some(previous) = current.take() {
                     previous.count(&parsers, &mut found);
                 }
+                let origin: String = row.get(3)?;
+                let path = row
+                    .get::<_, Option<Vec<u8>>>(8)?
+                    .map(|bytes| PathBuf::from(std::ffi::OsString::from_vec(bytes)));
+                let reads = reads_path(&origin, path.as_deref());
                 current = Some(CountedInput {
                     id: input,
-                    origin: row.get(3)?,
+                    reads,
+                    origin,
                     not_expanded: row.get(7)?,
                     imported: false,
                     chains: BTreeMap::new(),
@@ -625,7 +649,7 @@ impl Reader<'_> {
                         stored,
                         original: row.get(4)?,
                         carrier_commit: row.get(5)?,
-                        state: crate::parse_state::ParseStateRow::planned(row, 8)?,
+                        state: crate::parse_state::ParseStateRow::planned(row, 9)?,
                     });
                 }
             }
@@ -639,6 +663,7 @@ impl Reader<'_> {
 
 /// One input's latest chain lengths and their states in the reader's snapshot.
 struct CountedInput {
+    reads: bool,
     id: String,
     not_expanded: Option<String>,
     origin: String,
@@ -659,7 +684,11 @@ impl CountedInput {
         parsers: &HashMap<&str, Option<&str>>,
         found: &mut impl FnMut(String, String, ChainCount),
     ) {
-        let base = parsers.get(self.origin.as_str()).copied().flatten();
+        let base = parsers
+            .get(self.origin.as_str())
+            .copied()
+            .flatten()
+            .filter(|_| self.reads);
         for CountedChain {
             stored,
             original,
@@ -714,7 +743,8 @@ impl ChainRow {
     fn into_pending(self, versions: &[(String, String)]) -> Result<Option<PendingChain>> {
         let facts = chain_facts(
             self.stored,
-            parser(versions, &self.format),
+            parser(versions, &self.format)
+                .filter(|_| reads_path(&self.format, self.path.as_deref())),
             self.imported,
             self.historical_original,
             self.carrier_commit,

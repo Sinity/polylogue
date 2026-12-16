@@ -102,11 +102,49 @@ fn missing_parser_state_reads_the_chain_again_from_its_start() {
 }
 
 #[test]
+fn native_memory_edits_keep_both_citable_versions_after_reopen() {
+    let home = ClaudeHome::new();
+    let paths = [
+        home.file("memory/MEMORY.md"),
+        home.home.join(".codex/memories/MEMORY.md"),
+    ];
+    for text in ["Orchard", "Meadow"] {
+        for path in &paths {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let (mut engine, _lock) = crate::import::tests::engine(&home, 1024);
+        let pass = engine.run_until_idle().unwrap();
+        assert!(pass.errors.is_empty(), "{pass:?}");
+    }
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 1024);
+    assert_eq!(engine.run_until_idle().unwrap().bytes_stored, 0);
+    let reader = engine.reads.reader().unwrap();
+    for path in paths {
+        let input = engine.capture.location_id(&path);
+        let rows=reader.query("SELECT d.id FROM document d JOIN input_key i ON i.pk=d.input_pk WHERE i.id=?1 ORDER BY d.source_chain",&[polylogue_store::read::SqlValue::Text(input)]).unwrap();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        for (row, text) in rows.iter().zip(["Orchard", "Meadow"]) {
+            let doc = reader
+                .document(&polylogue_model::DocumentId::parse(row["id"].as_str().unwrap()).unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(doc.purpose, polylogue_model::DocumentPurpose::Memory);
+            assert_eq!(doc.authorship, polylogue_model::DocumentAuthorship::Unknown);
+            assert_eq!(
+                doc.blocks,
+                vec![polylogue_model::Block::Text { text: text.into() }]
+            );
+        }
+    }
+}
+
+#[test]
 fn raw_only_capture_keeps_bytes_without_inventing_a_parser_checkpoint_or_parsing_them_again() {
     let home = ClaudeHome::new();
-    let dir = home.home.join(".codex/memories");
+    let dir = home.home.join(".codex/shell_snapshots");
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("note.md");
+    let path = dir.join("snapshot.sh");
     let bytes = b"{\"id\":\"synthetic-native\",\"content\":\"captured raw\"}\n";
     std::fs::write(&path, bytes).unwrap();
     for attempt in 0..3 {
@@ -132,11 +170,7 @@ fn raw_only_capture_keeps_bytes_without_inventing_a_parser_checkpoint_or_parsing
             "{missing:?}"
         );
         let files = reader.file_counts(&contracts).unwrap();
-        assert_eq!(
-            files.total(polylogue_store::read::FileState::Side)
-                + files.total(polylogue_store::read::FileState::NoReader),
-            1
-        );
+        assert_eq!(files.total(polylogue_store::read::FileState::Side), 1);
     }
 }
 
@@ -160,7 +194,7 @@ fn declared_registry_keeps_absent_raw_only_origins_valid_and_real_row_dump_versi
         contracts
             .iter()
             .find(|contract| contract.origin() == "tool-context"),
-        Some(ParserContract::RawOnly { .. })
+        Some(ParserContract::Expected { .. })
     ));
     assert!(matches!(
         contracts.iter().find(|contract| contract.origin() == "pi"),

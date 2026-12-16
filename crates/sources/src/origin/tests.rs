@@ -89,7 +89,12 @@ fn capture_only_database_reading_tracks_metadata_parser_and_shared_readers() {
             crate::row_dump::PART.version
         )
     );
-    assert!(by_name("tool-context").unwrap().parse_version().is_empty());
+    assert!(
+        by_name("tool-context")
+            .unwrap()
+            .parse_version()
+            .contains("native-documents=")
+    );
 }
 
 /// A parser version is the list of declared part names and numbers, never

@@ -58,7 +58,8 @@ mod source_read;
 /// An origin has a parse only when its declared parser or generic row-dump
 /// reader supplies one. Unparsed provider bytes have no parser version to invent.
 fn has_parse(origin: &OriginSpec) -> bool {
-    origin.support == Support::Parsed
+    origin.native_documents
+        || origin.support == Support::Parsed
         || (origin.support == Support::NoParser && origin.capture.is_row_dump())
 }
 

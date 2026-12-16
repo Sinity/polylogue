@@ -122,7 +122,9 @@ pub fn discover(config: &Config) -> Vec<DiscoveredFile> {
                 Some(polylogue_sources::Parse::Export(_))
             ) {
                 FileKind::Export
-            } else if found.origin.support == polylogue_sources::Support::Parsed {
+            } else if found.origin.support == polylogue_sources::Support::Parsed
+                || found.origin.native_document(&found.path).is_some()
+            {
                 FileKind::Watched
             } else {
                 FileKind::Side

@@ -646,6 +646,9 @@ fn judge(chains: &ChainCounts, contracts: &[ParserContract]) -> FileCounts {
             Some(ParserContract::Expected { .. }) => match status {
                 Status::Done => add(origin, FileState::Read, n),
                 Status::Waiting => add(origin, FileState::Growing, n),
+                Status::NoParser if polylogue_model::missing::is_side_file_origin(origin) => {
+                    add(origin, FileState::Side, n)
+                }
                 Status::NoParser => add(origin, FileState::NoReader, n),
                 Status::Refused => add(origin, FileState::Refused, n),
                 Status::Failed => add(origin, FileState::Failed, n),

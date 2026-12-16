@@ -488,6 +488,8 @@ pub struct OriginSpec {
     /// What this origin's files are when they are side files (stored, not
     /// read as sessions), from the path they were found at.
     pub side_file: Option<SideFileOf>,
+    /// Native instructions and memories among the files this origin keeps.
+    pub native_documents: bool,
     /// How the store finds the stored bytes an attachment of this origin's
     /// messages names.
     pub attachments: AttachmentRule,
@@ -642,6 +644,24 @@ pub struct LinkPrefix {
 }
 
 impl OriginSpec {
+    pub fn native_document(&self, path: &Path) -> Option<crate::document::native::NativeDocument> {
+        if !self.native_documents {
+            return None;
+        }
+        crate::document::native::NativeDocument::at(path, self.side_file?(path)?)
+    }
+
+    pub fn open_input(&self, path: &Path, input: &str, chain: i64) -> Option<Parse> {
+        self.native_document(path)
+            .map(|file| file.open(input, chain))
+            .or_else(|| (self.open)(path))
+    }
+
+    /// Some origins keep other side files without projecting them.
+    pub fn documents_only(&self) -> bool {
+        self.native_documents && self.support == Support::NoParser
+    }
+
     /// The parser version of this origin's chains: its parts' names and
     /// numbers in declaration order (`record-readers=1,…,codex=4`).
     pub fn parse_version(&self) -> String {
@@ -811,6 +831,7 @@ const LIVE: OriginSpec = OriginSpec {
     compressed_form_of: None,
     owned_append_only: false,
     side_file: None,
+    native_documents: false,
     attachments: AttachmentRule::ImportMembers,
 };
 
@@ -848,7 +869,9 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         name: "claude-code-side",
+        native_documents: true,
         parts: parts!(
+            crate::document::native::PART,
             crate::claude_code::PART,
             crate::claude_code::side::PART,
             crate::inline_bytes::PART
@@ -1121,6 +1144,8 @@ pub static ORIGINS: &[OriginSpec] = &[
     OriginSpec {
         import: Import::NOT_IMPORTED,
         name: TOOL_CONTEXT,
+        native_documents: true,
+        parts: parts!(crate::document::native::PART),
         support: Support::NoParser,
         recognize: recognizes_all,
         side_file: Some(crate::locations::tool_side_file),
