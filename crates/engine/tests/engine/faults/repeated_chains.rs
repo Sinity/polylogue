@@ -209,7 +209,7 @@ const WRITE_COUNTER_VALUES: &[(&str, &str)] = &[
 /// session's transcript lines, whose rewrite counter moves each time its
 /// lines are rewritten and which readers compare only with its own earlier
 /// value (docs/transcripts.md); the lines themselves are compared. A line's
-/// row key is its row's place in the session, which names the row's input
+/// session order is its row's place in the session, which names the row's input
 /// by its ID, as `message.session_order` does. A copy is written after the newer chain's parse, where a
 /// parse of the older chain would have come before it. A parse incarnation
 /// fences late writers in one index. The checkpoint itself is compared.
@@ -227,7 +227,7 @@ const WRITE_ORDER: &[(&str, &str)] = &[
     ("input_ref", "pk"),
     ("transcript_state", "state"),
     ("parse_state", "incarnation"),
-    ("transcript_line", "row_key"),
+    ("transcript_line", "session_order"),
 ];
 
 /// The natural key a column holding a local row key names.

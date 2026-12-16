@@ -1021,7 +1021,7 @@ CREATE TABLE transcript_line (
   message_pk        INTEGER,
   event_pk          INTEGER,
   time_bound        INTEGER,
-  row_key           BLOB,
+  session_order     BLOB,
   body              BLOB NOT NULL,
   class             INTEGER NOT NULL,
   call_id           TEXT,
@@ -1032,7 +1032,7 @@ CREATE INDEX transcript_line_message ON transcript_line(message_pk) WHERE messag
 CREATE INDEX transcript_line_event ON transcript_line(event_pk) WHERE event_pk IS NOT NULL;
 CREATE INDEX transcript_line_call ON transcript_line(session_pk, call_id, position, class)
   WHERE call_id IS NOT NULL;
-CREATE INDEX transcript_line_row ON transcript_line(session_pk, row_key) WHERE row_key IS NOT NULL;
+CREATE INDEX transcript_line_row ON transcript_line(session_pk, session_order) WHERE session_order IS NOT NULL;
 CREATE INDEX transcript_line_prompt ON transcript_line(session_pk, position) WHERE class & 63 = 32;
 CREATE INDEX transcript_line_compaction ON transcript_line(session_pk, position) WHERE class & 15 = 9;
 CREATE INDEX transcript_line_microcompaction ON transcript_line(session_pk, position) WHERE class & 15 = 10;
