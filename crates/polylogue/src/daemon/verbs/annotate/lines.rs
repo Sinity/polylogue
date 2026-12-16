@@ -17,7 +17,8 @@ fn statement(text: &str) -> Result<NewAnnotation, String> {
     Ok(statement)
 }
 
-fn parse(input: &str) -> Batch {
+fn parse(input: &str, call: &Call<'_>) -> Result<Batch, Failure> {
+    let reader = call.reader()?;
     let mut batch = Batch::default();
     for (index, text) in input.lines().enumerate() {
         if text.trim().is_empty() {
@@ -26,13 +27,34 @@ fn parse(input: &str) -> Batch {
         let line = index + 1;
         match statement(text) {
             Ok(row) => {
+                if row.kind == AnnotationKind::RubricValue
+                    && let Err(error) =
+                        reader.check_rubric_answer(&row, &call.invocation.authorship.author)
+                {
+                    match error {
+                        polylogue_store::StoreError::Refused(reason) => {
+                            batch.refused.push(LineRefusal {
+                                line,
+                                reason: reason.to_string(),
+                            });
+                            continue;
+                        }
+                        // A run can be opened earlier in this same batch.
+                        polylogue_store::StoreError::NotFound(_)
+                            if batch
+                                .annotations
+                                .iter()
+                                .any(|a| a.kind == AnnotationKind::RubricRun) => {}
+                        other => return Err(other.into()),
+                    }
+                }
                 batch.accepted.push(line);
                 batch.annotations.push(row);
             }
             Err(reason) => batch.refused.push(LineRefusal { line, reason }),
         }
     }
-    batch
+    Ok(batch)
 }
 
 impl Verb for ImportLines {
@@ -45,7 +67,7 @@ impl Verb for ImportLines {
             annotations,
             accepted,
             refused,
-        } = parse(&step.lines);
+        } = parse(&step.lines, call)?;
         if annotations.is_empty() {
             return Ok(command_surface::Answer::empty(StepAnswer::Annotated {
                 outcome: None,
@@ -71,8 +93,8 @@ impl Verb for ImportLines {
         });
         Ok(done)
     }
-    fn would(step: &ImportLinesStep, _: &Selection, _: &Call<'_>) -> Result<String, Failure> {
-        let batch = parse(&step.lines);
+    fn would(step: &ImportLinesStep, _: &Selection, call: &Call<'_>) -> Result<String, Failure> {
+        let batch = parse(&step.lines, call)?;
         Ok(format!(
             "would submit {} annotation lines in one request, refusing {} invalid lines",
             batch.accepted.len(),

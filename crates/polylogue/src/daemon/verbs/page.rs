@@ -5,7 +5,7 @@
 //! each of these is an ordinary authored request (docs/pages.md).
 mod read;
 
-use super::annotate::{PreviousWrite, unproved_receipt, write_once};
+use super::annotate::{PreviousWrite, unproven_retry, write_once};
 use super::{Selection, StepDone};
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
@@ -258,12 +258,12 @@ fn recorded_page_base(
     call: &Call<'_>,
 ) -> Result<Option<Annotation>, Failure> {
     let [Reference::Annotation(written)] = previous.written else {
-        return Err(unproved_receipt(call));
+        return Err(unproven_retry(call));
     };
     let edition = reader
         .annotation(written)?
         .filter(|ann| ann.fact.kind == AnnotationKind::Page)
-        .ok_or_else(|| unproved_receipt(call))?;
+        .ok_or_else(|| unproven_retry(call))?;
     let mut bases = edition
         .fact
         .links
@@ -279,12 +279,12 @@ fn recorded_page_base(
         }
         (Some(link), None) => {
             let Reference::Annotation(base) = &link.reference else {
-                return Err(unproved_receipt(call));
+                return Err(unproven_retry(call));
             };
             let base = reader
                 .annotation(base)?
                 .filter(|ann| ann.fact.kind == AnnotationKind::Page)
-                .ok_or_else(|| unproved_receipt(call))?;
+                .ok_or_else(|| unproven_retry(call))?;
             if selected.revision.is_some()
                 || !recorded_name(reader, &selected.root, &base)?
                 || !reader.historical_annotation_base_is_unique(
@@ -292,11 +292,11 @@ fn recorded_page_base(
                     previous.written,
                 )?
             {
-                return Err(unproved_receipt(call));
+                return Err(unproven_retry(call));
             }
             Ok(Some(base))
         }
-        _ => Err(unproved_receipt(call)),
+        _ => Err(unproven_retry(call)),
     }
 }
 
@@ -324,7 +324,7 @@ fn append(
     write_once(call, |reader, previous| {
         if let Some(previous) = previous {
             let UserWrite::Assert { annotations } = previous.write else {
-                return Err(unproved_receipt(call));
+                return Err(unproven_retry(call));
             };
             let items = items(reader, Some(annotations))?;
             return recorded_append(reader, call, page, section, items, annotations)
@@ -352,7 +352,7 @@ fn recorded_append(
     items: Items,
     statements: &[NewAnnotation],
 ) -> Result<UserWrite, Failure> {
-    let conflict = || unproved_receipt(call);
+    let conflict = || unproven_retry(call);
     if page.revision.is_some() {
         return Err(conflict());
     }
@@ -662,7 +662,7 @@ pub(crate) fn save(
                 let start = annotations
                     .len()
                     .checked_sub(rows.len())
-                    .ok_or_else(|| unproved_receipt(call))?;
+                    .ok_or_else(|| unproven_retry(call))?;
                 Ok::<_, Failure>(&annotations[start..])
             })
             .transpose()?;
@@ -674,9 +674,9 @@ pub(crate) fn save(
                     None => target(reader, row, step.fixed)?,
                     Some(slots) => {
                         let old = statement_link(&slots[index], LinkRole::About)
-                            .ok_or_else(|| unproved_receipt(call))?;
+                            .ok_or_else(|| unproven_retry(call))?;
                         if !placement_target_matches(reader, row, old, step.fixed)? {
-                            return Err(unproved_receipt(call));
+                            return Err(unproven_retry(call));
                         }
                         old.clone()
                     }

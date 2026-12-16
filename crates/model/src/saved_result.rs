@@ -7,12 +7,16 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OutputMetadata {
+    /// The bound question, never reconstructed from today's definition of a saved name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<crate::BlobHash>,
     pub rows: Option<OutputSchema>,
     pub matches: Option<OutputSchema>,
 }
 impl OutputMetadata {
     pub fn captured(rows: OutputSchema, matches: Option<OutputSchema>) -> Self {
         Self {
+            question: None,
             rows: Some(rows),
             matches,
         }

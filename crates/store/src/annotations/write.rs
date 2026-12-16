@@ -112,7 +112,41 @@ fn validate_value(
             changed: live_value,
         })?;
     }
-    let rubric = if statement.kind == AnnotationKind::RubricValue {
+    if let values::Value::RubricRun(run) = &value
+        && let Some(Reference::Result { id, row: None }) = &run.population
+    {
+        rubrics::population_size(conn, id)?;
+        let rubric = run
+            .rubric
+            .as_ref()
+            .ok_or(Reason::RubricValueNeedsRubric {})?;
+        if exact_fact(conn, rubric)?.kind != AnnotationKind::Rubric {
+            return Err(Reason::WrongKind {
+                reference: rubric.to_string(),
+                expected: "rubric".into(),
+            }
+            .into());
+        }
+    }
+    let rubric = validate_rubric(conn, statement, &value, &request.authorship.author)?;
+    Ok((value, rubric))
+}
+
+impl crate::Reader<'_> {
+    /// Resolve the immutable rubric and run before submitting the batch, so
+    /// an invalid answer can be reported on its own line.
+    pub fn check_rubric_answer(&self, statement: &NewAnnotation, author: &Author) -> Result<()> {
+        validate_rubric(self.conn()?, statement, &shape(statement)?, author).map(drop)
+    }
+}
+
+fn validate_rubric(
+    conn: &Connection,
+    statement: &NewAnnotation,
+    value: &values::Value,
+    author: &Author,
+) -> Result<Option<Reference>> {
+    Ok(if statement.kind == AnnotationKind::RubricValue {
         let reference = rubric_of(
             conn,
             statement
@@ -131,7 +165,7 @@ fn validate_value(
             }
             .into());
         };
-        let values::Value::RubricValue(annotation) = &value else {
+        let values::Value::RubricValue(annotation) = value else {
             return Err(crate::StoreError::internal(
                 "a rubric_value statement decoded to another value kind",
             ));
@@ -142,7 +176,12 @@ fn validate_value(
             part: part.into(),
         };
         if key == "abstain" {
-            if !rubric.abstain || !annotation.value.is_string() {
+            if !rubric.abstain
+                || annotation
+                    .value
+                    .as_str()
+                    .is_none_or(|text| text.trim().is_empty())
+            {
                 return Err(refused("an abstention without an allowed text reason").into());
             }
         } else {
@@ -168,9 +207,7 @@ fn validate_value(
             .filter(|link| link.role == LinkRole::Origin)
         {
             let rubric_run = exact_fact(conn, &origin.reference)?;
-            if rubric_run.kind != AnnotationKind::RubricRun
-                || rubric_run.author != request.authorship.author
-            {
+            if rubric_run.kind != AnnotationKind::RubricRun || &rubric_run.author != author {
                 return Err(Reason::RubricRunNotByAuthor {}.into());
             }
             let values::Value::RubricRun(rubric_run) = rubric_run
@@ -184,6 +221,12 @@ fn validate_value(
             if rubric_run.rubric.as_ref() != Some(&reference) {
                 return Err(Reason::RubricRunForAnotherRubric {}.into());
             }
+            if let Some(Reference::Result { id, row: None }) = &rubric_run.population {
+                let count = rubrics::population_size(conn, id)?;
+                if !statement.links.iter().any(|link|link.role==LinkRole::About && matches!(&link.reference,Reference::Result{id:target,row:Some(n)} if target==id && *n<count)){
+                    return Err(refused("a row outside this run's saved population").into());
+                }
+            }
             rubric_run_found = true;
         }
         if !rubric_run_found {
@@ -192,8 +235,7 @@ fn validate_value(
         Some(reference)
     } else {
         None
-    };
-    Ok((value, rubric))
+    })
 }
 
 fn refusal(kind: &NewAnnotation, refused: Refused<StoreError>) -> StoreError {

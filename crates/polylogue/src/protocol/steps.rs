@@ -102,7 +102,7 @@ pub struct NoteStep {
     /// The key of a kind keyed by name
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
-    /// Query to evaluate when reading a claim or finding
+    /// Query to evaluate on a claim or finding, or the exact query:HASH resolving a forecast
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<String>,
     /// Expected query result: rows, no_rows, count OP N or agg OP N
