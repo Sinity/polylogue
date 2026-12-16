@@ -1035,3 +1035,45 @@ fn publication_refused_callback_group_keeps_only_the_accepted_prefix() {
     drop(reader);
     assert_eq!(home.texts("group"), ["valid prefix"]);
 }
+
+#[test]
+fn two_instruction_paths_share_one_captured_input_and_keep_both_observations() {
+    let home = ClaudeHome::new();
+    let root = home.home.join(".codex");
+    std::fs::create_dir_all(&root).unwrap();
+    let target = root.join("AGENTS.override.md");
+    let alias = root.join("AGENTS.md");
+    std::fs::write(&target, "Check the build").unwrap();
+    std::os::unix::fs::symlink("AGENTS.override.md", &alias).unwrap();
+    for pass in 0..2 {
+        let (mut engine, _lock) = crate::import::tests::engine(&home, 1024);
+        let report = engine.run_until_idle().unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        if pass == 1 {
+            assert_eq!(report.bytes_stored, 0);
+        }
+        let reader = engine.reads.reader().unwrap();
+        let input = |path: &std::path::Path| {
+            reader
+                .known_watched_input_at(&engine.config.machine, path.as_os_str().as_encoded_bytes())
+                .unwrap()
+                .unwrap()
+                .input_id
+        };
+        let id = input(&target);
+        assert_eq!(input(&alias), id);
+        let rows = reader
+            .query(
+                "SELECT d.id FROM document d JOIN input_key i ON i.pk=d.input_pk WHERE i.id=?1",
+                &[polylogue_store::read::SqlValue::Text(id)],
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        let doc = reader
+            .document(&polylogue_model::DocumentId::parse(rows[0]["id"].as_str().unwrap()).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(doc.purpose, polylogue_model::DocumentPurpose::Instruction);
+        assert_eq!(doc.authorship, polylogue_model::DocumentAuthorship::Unknown);
+    }
+}

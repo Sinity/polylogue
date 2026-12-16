@@ -1051,3 +1051,36 @@ fn polylogue_own_and_earlier_state_files_are_ignored_and_an_unmatched_spool_stay
         .sum();
     assert_eq!(ignored, 9);
 }
+
+#[test]
+fn instruction_aliases_are_limited_to_declared_files_in_the_configured_home() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("configured");
+    fs::create_dir_all(&root).unwrap();
+    let target = root.join("AGENTS.md");
+    let alias = root.join("AGENTS.override.md");
+    let mut config = config(home.path());
+    config.tool_dirs.insert("CODEX_HOME".into(), root.clone());
+    fs::write(&target, "context").unwrap();
+    std::os::unix::fs::symlink("AGENTS.md", &alias).unwrap();
+    let found = || {
+        let walk = scan_with_file_counts(&config)
+            .found
+            .iter()
+            .any(|f| f.path == alias);
+        let changed = scan_paths(&config, &std::collections::BTreeSet::from([alias.clone()]))
+            .0
+            .iter()
+            .any(|f| f.path == alias);
+        (walk, changed)
+    };
+    assert_eq!(found(), (true, true));
+    fs::remove_file(&alias).unwrap();
+    fs::write(root.join("other.txt"), "unrelated").unwrap();
+    std::os::unix::fs::symlink("other.txt", &alias).unwrap();
+    assert_eq!(found(), (false, false));
+    fs::remove_file(&alias).unwrap();
+    fs::write(home.path().join("AGENTS.md"), "outside").unwrap();
+    std::os::unix::fs::symlink("../AGENTS.md", &alias).unwrap();
+    assert_eq!(found(), (false, false));
+}
