@@ -762,6 +762,8 @@ macro_rules! polylogue_field_declarations {
                 => Rule::NONE.custom(custom::seen_by),
             SessionsLastActive = f(Sessions, "last_active", Time, "last own message or event")
                 => Rule::NONE.sql("{s}.last_active_at"),
+            SessionsLogicalLastActive = f(Sessions, "logical_last_active", Time, "latest activity across the logical session, recorded on its root")
+                => Rule::NONE.sql("{s}.logical_active_at"),
             SessionsSince = sp(Sessions, "since", "active on or after the time")
                 => Rule::NONE.custom(custom::since),
             SessionsUntil = sp(
