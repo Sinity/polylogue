@@ -697,12 +697,9 @@ fn footer(data: &Value, format: Format, out: &mut dyn Write, counted: bool) -> i
     } else if data["count"] == 0 && !incomplete {
         lines.push("no rows".to_owned());
     }
-    if let Some(registration) = data["resolved"].get("registration")
-        && let Ok(evidence) = serde_json::from_value::<polylogue_model::saved_queries::Registration>(
-            registration.clone(),
-        )
-        && evidence.pre_registered()
-    {
+    if let Some(registration) = data["resolved"].get("registration") {
+        let evidence: polylogue_model::saved_queries::Registration =
+            serde_json::from_value(registration.clone())?;
         lines.push(evidence.to_string());
     }
     for n in data["incomplete"]

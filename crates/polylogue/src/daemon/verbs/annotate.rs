@@ -78,7 +78,7 @@ fn on_page<'a>(step: &'a NoteStep, selection: &'a Selection) -> Result<OnPage<'a
         && !matches!(kind, Some("claim" | "finding" | "forecast"))
     {
         return Err(Failure::bad_value(
-            "--check and --expect belong to claims and findings",
+            "use --check with --expect for a claim or finding, or --check alone for a forecast",
         ));
     }
     match (page, kind, step.section.as_deref()) {
