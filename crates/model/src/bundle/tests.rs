@@ -548,6 +548,7 @@ fn annotation_record_carries_no_invented_request() {
             reference: crate::Reference::parse("session:codex:subject").unwrap(),
             seen_hash: None,
             quote: None,
+            reading_version: None,
         }],
     };
     let record = Record::Annotation(Box::new(AnnotationRecord {

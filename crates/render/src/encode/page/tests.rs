@@ -73,6 +73,28 @@ fn page() -> ReadDocument {
                 annotation_kind: "finding".into(),
                 author: Author::Agent(None),
                 text: "It used `>=`.\n\n# A heading the author wrote".into(),
+                // A cited source shows how it stands; its words are archived
+                // text, escaped like any other.
+                citations: vec![
+                    Citation {
+                        reference: "span:message:codex:m1#c=0-4".into(),
+                        state: polylogue_model::annotation::TargetState::Changed,
+                        quote: Some("old <b>".into()),
+                        now: Some("new\u{1b}".into()),
+                        cited_under: Some("codex=3".into()),
+                        read_under: Some("codex=4".into()),
+                        reason: None,
+                    },
+                    Citation {
+                        reference: "url:https://example.org/".into(),
+                        state: polylogue_model::annotation::TargetState::Outside,
+                        quote: None,
+                        now: None,
+                        cited_under: None,
+                        read_under: None,
+                        reason: None,
+                    },
+                ],
             },
         ),
         // Captured text is quoted escaped, like every archived text.
@@ -285,6 +307,11 @@ It used `>=`.
 
 # A heading the author wrote
 — finding by agent · annotation:n1@n2
+[1] span:message:codex:m1#c=0-4 · ≠ source changed
+  cited: old &lt;b&gt;
+  now: new\\x1b
+  re-parsed: cited under codex=3, read under codex=4
+[2] url:https://example.org/ · ○ outside, not checked
 slot annotation:s1 · placed by operator
 
 > \\# not a heading
@@ -310,6 +337,11 @@ It used `>=`.
 
 # A heading the author wrote
 — finding by agent · annotation:n1@n2
+[1] span:message:codex:m1#c=0-4 · ≠ source changed
+  cited: old <b>
+  now: new\\x1b
+  re-parsed: cited under codex=3, read under codex=4
+[2] url:https://example.org/ · ○ outside, not checked
 slot annotation:s1 · placed by operator
 
 > # not a heading

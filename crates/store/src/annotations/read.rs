@@ -170,6 +170,50 @@ impl Reader<'_> {
         }
     }
 
+    /// The revision `reference` names as it stood at `at`: an exact
+    /// revision once written, else the family's one standing head. Now
+    /// without `at`, as [`Self::annotation`].
+    pub fn annotation_at(
+        &self,
+        reference: &RevisionReference,
+        at: Option<polylogue_model::read::AnnotationAt>,
+    ) -> Result<Option<Annotation>> {
+        if at.is_none() {
+            return self.annotation(reference);
+        }
+        let conn = self.conn()?;
+        let mut standing = super::standing_at::StandingAt::new(conn, at)?;
+        let id = match &reference.revision {
+            Some(id) => id.clone(),
+            None => {
+                let heads = standing.heads(&reference.root)?;
+                if heads.len() > 1 {
+                    return Err(StoreError::Ambiguous {
+                        reference: Reference::Annotation(reference.clone()).to_string(),
+                        candidates: heads
+                            .into_iter()
+                            .map(|id| {
+                                Reference::Annotation(RevisionReference::exact(
+                                    reference.root.clone(),
+                                    id,
+                                ))
+                                .to_string()
+                            })
+                            .collect(),
+                    });
+                }
+                match heads.into_iter().next() {
+                    Some(id) => id,
+                    None => return Ok(None),
+                }
+            }
+        };
+        let found =
+            get(conn, &id)?.filter(|row| row.fact.root == reference.root && standing.written(row));
+        self.check()?;
+        Ok(found)
+    }
+
     /// Exact revisions remain readable when superseded or withdrawn.
     pub fn annotation(&self, reference: &RevisionReference) -> Result<Option<Annotation>> {
         let conn = self.conn()?;
@@ -228,23 +272,13 @@ impl Reader<'_> {
         let roles =
             serde_json::to_string(&roles.iter().map(|role| role.as_str()).collect::<Vec<_>>())?;
         let mut rows = statement.query(params![reference.to_string(), roles, through, until])?;
-        let mut links = at
-            .map(|at| StoredLinks::at_annotation(conn, at))
-            .transpose()?;
-        let mut graph = links.as_mut().map(CurrentRevisions::new);
+        let mut standing = super::standing_at::StandingAt::new(conn, at)?;
         while let Some(row) = rows.next()? {
             self.check()?;
             let root = row.get::<_, String>(0)?;
             let id = row.get::<_, String>(1)?;
-            let revision = RevisionReference::exact(root, id.clone());
-            let current = if let Some(graph) = &mut graph {
-                graph
-                    .current(&Entity::Annotation.revision(&revision.root, &id))
-                    .map_err(revisions_error)?
-            } else {
-                self.annotation_revision_state(&revision)?
-                    .is_some_and(|state| state.is_current())
-            };
+            let current = standing.is_current(&root, &id)?;
+            let revision = RevisionReference::exact(root, id);
             if current && visit(revision)?.is_break() {
                 self.check()?;
                 return Ok(ControlFlow::Break(()));

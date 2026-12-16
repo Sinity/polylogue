@@ -2745,6 +2745,7 @@ fn authored_selection_keeps_the_stored_request_and_coverage() {
                     reference: target.clone(),
                     seen_hash: None,
                     quote: None,
+                    reading_version: None,
                 }],
                 &request,
             )

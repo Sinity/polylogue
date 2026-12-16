@@ -23,6 +23,7 @@ fn fact(root: &str, id: &str, kind: AnnotationKind, links: &[(LinkRole, &str)]) 
                 reference: Reference::parse(reference).unwrap(),
                 seen_hash: None,
                 quote: None,
+                reading_version: None,
             })
             .collect(),
     }

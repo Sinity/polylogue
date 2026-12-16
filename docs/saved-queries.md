@@ -1,6 +1,6 @@
 # Saved queries
 
-A query and its reply are stored objects with identities, so they can be cited, reused and compared over time. This page owns those objects: queries, runs, saved queries, saved results, figures, findings, pre-registration and watches, and the verb `save` that writes them, rows on a page and page checkpoints included. The query language is [query.md](query.md); the reference grammar is [references.md](references.md); notice rules and notices are [operations.md](operations.md#notices); the line grammar and the `--all` rule are [interfaces.md](interfaces.md#steps).
+A query and its reply are stored objects with identities, so they can be cited, reused and compared over time. This page owns those objects: queries, runs, saved queries, saved results, figures, findings, pre-registration and watches, and the verb `save` that writes them and rows on a page included. The query language is [query.md](query.md); the reference grammar is [references.md](references.md); notice rules and notices are [operations.md](operations.md#notices); the line grammar and the `--all` rule are [interfaces.md](interfaces.md#steps).
 
 ## Query objects
 
@@ -104,7 +104,7 @@ $ polylogue 'tool_calls since:30d | measure usage' save page:report --saved --as
 
 A [figure](#figures) on a page is saved as a value: `polylogue errors-30d save page:report --as value` shows its value, denominator, unknown count and exactness. A figure's rows are not archive things, so without `--live` it goes on as a fixed query cell showing the figure as it stood when saved; with `--live` it runs each time the page is read.
 
-`save` on a page itself, `polylogue page:flaky-ci save`, writes a **checkpoint**: a saved result of unit `slots` with every reference resolved to an exact revision ([pages.md](pages.md#time-and-checkpoints)). `polylogue page:flaky-ci save --watch` watches the page's changes, named after the page ([Watches](#watches)). So one verb keeps a query, its rows, rows on a page, and a page's checkpoint.
+A page's earlier version is read with `--at`, not saved: nothing is stored for it ([pages.md](pages.md#time-and-checkpoints)). `polylogue page:flaky-ci save --watch` watches the page's changes, named after the page ([Watches](#watches)). So one verb keeps a query, its rows and rows on a page.
 
 ## Saved names
 

@@ -219,6 +219,11 @@ pub struct AnnotationLink {
     /// reader can find the text again after a re-parse moves its offsets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quote: Option<Quote>,
+    /// For a citation of captured text: the parser version that produced
+    /// the cited text when written, so a reader can tell a re-parse from an
+    /// edit of the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading_version: Option<String>,
 }
 
 /// A text quote selector (W3C Web Annotation `TextQuoteSelector`): the exact

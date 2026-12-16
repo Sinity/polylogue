@@ -1077,14 +1077,9 @@ fn message_line(message: &MessageId, view: View) -> String {
     }
 }
 
-fn validate_at(reader: &Reader<'_>, request: &ReadRequest) -> Result<(), Error> {
-    if request.options.annotation_at().is_none() {
-        return Ok(());
-    }
-    if request.options.view == View::Context && request.options.around.is_some_and(|n| n > 0) {
-        return Err(Reason::HistoricalContextTakesNoAround {}.into());
-    }
-    if let Some(position) = request.options.annotation_position() {
+/// A position names this index and is not ahead of it.
+fn check_position(reader: &Reader<'_>, options: &ReadOptions) -> Result<(), Error> {
+    if let Some(position) = options.annotation_position() {
         let current = reader.read_position()?;
         if position.index_instance != current.index_instance {
             return Err(Reason::PositionFromAnotherIndexInstance {}.into());
@@ -1097,6 +1092,33 @@ fn validate_at(reader: &Reader<'_>, request: &ReadRequest) -> Result<(), Error> 
             return Err(Reason::PositionAhead {}.into());
         }
     }
+    Ok(())
+}
+
+/// `--at` of a reading of authored records (a page, its slots and the
+/// annotations they show): a time expression resolved against the accepted
+/// clock and a position checked against this index. The same resolution
+/// every historical reading uses.
+pub fn authored_at(
+    reader: &Reader<'_>,
+    request: &mut ReadRequest,
+    operation: &Context,
+) -> Result<Option<polylogue_model::read::AnnotationAt>, Error> {
+    if let std::borrow::Cow::Owned(resolved) = resolve_at(request, operation)? {
+        *request = resolved;
+    }
+    check_position(reader, &request.options)?;
+    Ok(request.options.annotation_at())
+}
+
+fn validate_at(reader: &Reader<'_>, request: &ReadRequest) -> Result<(), Error> {
+    if request.options.annotation_at().is_none() {
+        return Ok(());
+    }
+    if request.options.view == View::Context && request.options.around.is_some_and(|n| n > 0) {
+        return Err(Reason::HistoricalContextTakesNoAround {}.into());
+    }
+    check_position(reader, &request.options)?;
     let Some(scope) = session::scope(reader, &request.target)? else {
         return Err(Reason::HistoricalReadTarget {}.into());
     };
