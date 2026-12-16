@@ -675,3 +675,22 @@ fn development_commands_have_the_shared_surface() {
     }
     cli.debug_assert();
 }
+
+#[test]
+fn build_preserves_the_compiler_artifact_stream_request() {
+    let args = [
+        "-p",
+        "polylogue",
+        "--bin",
+        "polylogue",
+        "--profile",
+        "profiling",
+        "--message-format=json-render-diagnostics",
+    ];
+    let Cli::Build { args: parsed } =
+        crate::parse(owned(&[&["xtask", "build"][..], &args].concat())).unwrap()
+    else {
+        panic!("expected build")
+    };
+    assert_eq!(parsed, args);
+}

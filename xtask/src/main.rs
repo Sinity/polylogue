@@ -36,10 +36,8 @@ enum Cli {
     /// Formatting and Clippy of every target. Verify workspace-hack when the
     /// shared crates are unlinked.
     Lint,
-    /// Every part of the hosted check in sequence: formatting, the
-    /// workspace-hack verification when unlinked, the Nix checks, Clippy and
-    /// the tests. With `--changed` or `--base` it runs the tests those changes
-    /// can affect. Nix determines which checks need rebuilding.
+    /// Run the full gate including schema history and extension checks.
+    /// With `--changed` or `--base`, select affected Rust tests.
     Check {
         #[command(flatten)]
         base: Base,
