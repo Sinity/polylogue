@@ -176,10 +176,17 @@ impl<'a> Compiler<'a> {
         }
         self.snippet_terms.extend(selection.search.terms.clone());
         if self.explain {
+            // Each clause is lowered after the answer's CTEs and the earlier
+            // clauses', so its CTE names stay distinct when an explanation
+            // joins several clauses; all are split off afterwards.
+            let base = self.ctes.len();
+            let mut spans = vec![];
             for clause in &selection.clauses {
-                let saved_ctes = std::mem::take(&mut self.ctes);
+                let start = self.ctes.len();
                 let result = self.lower(&clause.filter, &scope, cx.inner());
-                let clause_ctes = std::mem::replace(&mut self.ctes, saved_ctes);
+                if result.is_err() {
+                    self.ctes.truncate(base);
+                }
                 let alone = result?;
                 // Some(true) for a `since:` bound, Some(false) for `until:`.
                 let bound = match &clause.filter {
@@ -190,8 +197,16 @@ impl<'a> Compiler<'a> {
                     },
                     _ => None,
                 };
-                why.push((clause.text.clone(), alone, clause_ctes, bound));
+                spans.push((clause.text.clone(), alone, start..self.ctes.len(), bound));
             }
+            let lowered = self.ctes.split_off(base);
+            why = spans
+                .into_iter()
+                .map(|(text, alone, range, bound)| {
+                    let own = lowered[range.start - base..range.end - base].to_vec();
+                    (text, alone, own, bound)
+                })
+                .collect();
         }
         let ranking = top_level.take().map(Ranking::Text);
         Ok(SelectionSql {

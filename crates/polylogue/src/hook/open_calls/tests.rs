@@ -402,7 +402,7 @@ fn a_subagent_command_line_is_the_subagents_by_its_command() {
     let path = directory.path().join("17.ndjson");
     let registry = OpenCalls::new(directory.path().into());
     let call = |tool: &str, agent: Option<&str>, name: &str, input: serde_json::Value| {
-        json!({"harness_pid":17,"provider":"claude-code","event":"PreToolUse","session_id":"main",
+        json!({"harness_pid":17,"at_ns":now_ns(),"provider":"claude-code","event":"PreToolUse","session_id":"main",
             "payload":{"tool_use_id":tool,"agent_id":agent,"tool_name":name,"tool_input":input}})
     };
     append(&path, event("SessionStart", "main", None, None));

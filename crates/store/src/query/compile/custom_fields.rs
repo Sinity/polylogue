@@ -322,30 +322,27 @@ pub(crate) fn since(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
             until: None,
         };
         let rm = &result.m;
-        let answered = if x.cx.requires_match() {
+        if x.cx.requires_match() {
+            // One set of call keys, read from the window's result messages
+            // and the unanswered calls begun in it, so the window drives the
+            // read and a condition beside it tests only the window's calls.
             let reached = c.time_test(&reported, window, true);
-            format!(
+            return Ok(format!(
                 "{call}.pk IN (SELECT {call}_rc.pk FROM message {rm} \
                  JOIN tool_call {call}_rc ON {call}_rc.result_message_id={rm}.id AND {call}_rc.session_pk={rm}.session_pk \
-                 WHERE {reached})"
-            )
-        } else {
-            let reached = c.time_test(&reported, window, false);
-            format!(
-                "(SELECT {reached} FROM message {rm} WHERE {rm}.session_pk={call}.session_pk AND {rm}.id={call}.result_message_id)"
-            )
-        };
-        return Ok(if x.cx.requires_match() {
-            format!(
-                "(({call}.result_message_id IS NOT NULL AND {answered}) \
-                 OR (({call}.result_message_id IS NULL) = 1 AND {call}.at >= {start}))"
-            )
-        } else {
-            format!(
-                "(CASE WHEN {call}.result_message_id IS NOT NULL THEN {answered} \
-                 WHEN {call}.at >= {start} THEN 1 END)"
-            )
-        });
+                 WHERE {reached} \
+                 UNION ALL SELECT {call}_uc.pk FROM tool_call {call}_uc \
+                 WHERE ({call}_uc.result_message_id IS NULL) = 1 AND {call}_uc.at >= {start})"
+            ));
+        }
+        let reached = c.time_test(&reported, window, false);
+        let answered = format!(
+            "(SELECT {reached} FROM message {rm} WHERE {rm}.session_pk={call}.session_pk AND {rm}.id={call}.result_message_id)"
+        );
+        return Ok(format!(
+            "(CASE WHEN {call}.result_message_id IS NOT NULL THEN {answered} \
+             WHEN {call}.at >= {start} THEN 1 END)"
+        ));
     }
     Ok(x.scope
         .a
