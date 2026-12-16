@@ -18,7 +18,7 @@ pub(super) fn target(request: &ReadRequest) -> Option<Result<Reference, Error>> 
     use polylogue_model::ReferenceKind as Kind;
     matches!(
         Reference::written_kind(target, |_| false),
-        Some(Kind::Request | Kind::Run)
+        Some(Kind::Request | Kind::Run | Kind::Alternate)
     )
     .then(|| {
         Reference::parse(target).map_err(|error| {
@@ -143,7 +143,7 @@ fn execute<T>(
                 options: None,
             };
             let facts = LayoutFacts {
-                authored: if matches!(&reference, Reference::Request(_)) {
+                authored: if !is_run {
                     Some(AuthoredSelection {
                         selected: reference.clone(),
                     })
@@ -290,6 +290,7 @@ pub(super) fn stream(
         |record, snapshot, header, footer, facts, _| {
             let (reading, _) = reading(request)?;
             let footer = rows_stream(
+                operation,
                 reader,
                 services,
                 request,

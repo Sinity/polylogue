@@ -202,6 +202,37 @@ pub fn resolve_start(
 }
 
 pub trait ReadServices {
+    fn assess_method(
+        &self,
+        _reader: &Reader<'_>,
+        _operation: &Arc<Context>,
+        method: &polylogue_model::annotation::values::Method,
+    ) -> Result<MethodAssessment, Error> {
+        Ok(MethodAssessment::new(
+            method
+                .conditions
+                .iter()
+                .map(|condition| {
+                    (
+                        condition.name.clone(),
+                        ClaimCheck::Unknown {
+                            reason: "method evaluation unavailable".into(),
+                        },
+                    )
+                })
+                .collect(),
+        ))
+    }
+    fn check_claim(
+        &self,
+        _reader: &Reader<'_>,
+        _operation: &Arc<Context>,
+        _check: &polylogue_model::annotation::values::Check,
+    ) -> ClaimCheck {
+        ClaimCheck::Unknown {
+            reason: "check evaluation unavailable".into(),
+        }
+    }
     fn requests(&self) -> &polylogue_model::user::RequestMetadata;
     /// What this reader's snapshot is missing.
     fn missing(&self, reader: &Reader<'_>) -> polylogue_store::Result<Vec<Missing>>;
@@ -347,6 +378,11 @@ fn reading(request: &ReadRequest) -> Result<(ResolvedRead, Option<&str>), Error>
         ..
     } = request;
     options.validate().map_err(Error::Layout)?;
+    if options.with_vectors && *delivery != ReadDelivery::Bundle {
+        return Err(Error::invalid_query(
+            "--with-vectors needs a directory bundle",
+        ));
+    }
     let format = *format;
     let budget = if *delivery == ReadDelivery::Page {
         Some(PageBudget::default().with_tokens(*budget))
@@ -717,6 +753,9 @@ fn selected_source<'reader, 'pool>(
 }
 
 struct Rendering<'a> {
+    assess_method:
+        &'a dyn Fn(&polylogue_model::annotation::values::Method) -> Result<MethodAssessment, Error>,
+    check_claim: &'a dyn Fn(&polylogue_model::annotation::values::Check) -> ClaimCheck,
     at: polylogue_model::Timestamp,
     target: &'a str,
     options: &'a ReadOptions,
@@ -1465,6 +1504,8 @@ fn rows_page(
     };
     let ready_attachment = |at: &AttachmentPlace| services.attachment_call(reader, at);
     let rendering = Rendering {
+        assess_method: &|method| services.assess_method(reader, operation, method),
+        check_claim: &|check| services.check_claim(reader, operation, check),
         at: operation.invocation().at,
         target: &reading.target,
         options: &reading.options,
@@ -1552,7 +1593,18 @@ pub fn stream(
     operation: &Arc<Context>,
     output: &mut dyn Write,
 ) -> Result<ReadFooter, Error> {
-    let resolved = resolve_at(request, operation)?;
+    let mut resolved = resolve_at(request, operation)?;
+    if resolved.delivery == ReadDelivery::Bundle
+        && let Some([Reference::Page(page)]) = resolved.references.as_deref()
+    {
+        let found = reader
+            .page_at(page, resolved.options.annotation_at())?
+            .ok_or_else(|| Error::not_found(format!("no page:{page}")))?;
+        let record = found.record.fact.reference();
+        let resolved = resolved.to_mut();
+        resolved.target = record.selection_text();
+        resolved.references = Some(vec![record]);
+    }
     let request = resolved.as_ref();
     validate_at(reader, request)?;
     if !request.delivery.streams() {
@@ -1581,6 +1633,7 @@ pub fn stream(
             let record = matches!(snapshot.selection, SelectionProof::Query { .. });
             let execute = || {
                 rows_stream(
+                    operation,
                     reader,
                     services,
                     request,
@@ -1614,6 +1667,7 @@ pub fn stream(
 
 #[allow(clippy::too_many_arguments)]
 fn rows_stream(
+    operation: &Arc<Context>,
     reader: &Reader<'_>,
     services: &impl ReadServices,
     request: &ReadRequest,
@@ -1629,6 +1683,8 @@ fn rows_stream(
 ) -> Result<ReadFooter, Error> {
     let ready_attachment = |at: &AttachmentPlace| services.attachment_call(reader, at);
     let rendering = Rendering {
+        assess_method: &|method| services.assess_method(reader, operation, method),
+        check_claim: &|check| services.check_claim(reader, operation, check),
         at: snapshot.ran_at,
         target: &reading.target,
         options: &reading.options,
@@ -1652,7 +1708,25 @@ fn rows_stream(
         })?;
     }
     let mut blobs = if request.delivery == ReadDelivery::Bundle {
-        Some(blobs::Blobs::new(reader)?)
+        let mut blobs = blobs::Blobs::new(reader)?;
+        // An entire kept result includes its original Save, even if no
+        // occurrence selected a row. A row address never exports its peers.
+        if reading.options.annotations()
+            && let Some(snapshot) = &header.snapshot
+            && let SelectionProof::Fixed { references, .. } = &snapshot.selection
+            && let [result @ Reference::Result { row: None, .. }] = references.as_slice()
+        {
+            authored::reference(reader, result, &mut |record, _facts| {
+                let record = ReadRecord::Original {
+                    record: Box::new(record),
+                    parts: vec![],
+                };
+                stream.record(&record)?;
+                blobs.record(&record, None, &mut stream, &check)?;
+                Ok(true)
+            })?;
+        }
+        Some(blobs)
     } else {
         None
     };
@@ -1674,6 +1748,24 @@ fn rows_stream(
                     stream.record(record)?;
                     if let Some(blobs) = &mut blobs {
                         blobs.record(record, attachments, &mut stream, &check)?;
+                        if let Some(original) = record.record() {
+                            if reading.options.with_vectors
+                                && let polylogue_model::bundle::Record::Message(message) = original
+                            {
+                                blobs.vectors(message, &mut stream, &check)?;
+                            }
+                            authored::related(reader, original, &reading.options, |related| {
+                                if related.reference() == original.reference() {
+                                    return Ok(());
+                                }
+                                let extra = ReadRecord::Original {
+                                    record: Box::new(related),
+                                    parts: vec![],
+                                };
+                                stream.record(&extra)?;
+                                blobs.record(&extra, None, &mut stream, &check)
+                            })?;
+                        }
                     }
                 }
             }

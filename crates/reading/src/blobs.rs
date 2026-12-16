@@ -72,6 +72,30 @@ impl<'reader, 'pool> Blobs<'reader, 'pool> {
             _ => Ok(()),
         }
     }
+    pub(super) fn vectors(
+        &mut self,
+        message: &MessageRecord,
+        stream: &mut Stream<'_>,
+        check: &dyn Fn() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        for text in message.message.blocks.iter().filter_map(Block::text) {
+            check()?;
+            let hash = BlobHash::of(text.as_bytes());
+            let key = format!("vectors:{hash}");
+            if self.seen.metadata(&key)?.is_some() {
+                continue;
+            }
+            for record in self.reader.vectors()?.for_text(hash)? {
+                check()?;
+                stream.record(&ReadRecord::Original {
+                    record: Box::new(Record::Vector(Box::new(record))),
+                    parts: Vec::new(),
+                })?;
+            }
+            self.seen.remember_metadata(&key, b"")?;
+        }
+        Ok(())
+    }
     fn authored(
         &mut self,
         effect: &polylogue_model::authored::AuthoredEffect,

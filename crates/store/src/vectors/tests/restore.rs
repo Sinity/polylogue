@@ -323,3 +323,43 @@ fn seeded_old_revision_and_failed_first_loads_do_not_loop() {
     let loaded = v.bring(&empty).unwrap();
     assert_eq!((loaded.vectors(), loaded.rows_read), (1, 1));
 }
+
+#[test]
+fn bundle_with_vectors_round_trips_without_replacing_a_different_purchase() {
+    let source = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let (a, _first) = Archive::open_or_create(source.path()).unwrap();
+    let (b, _second) = Archive::open_or_create(destination.path()).unwrap();
+    let mut original = Vectors::writer(&a, 256).unwrap();
+    let mut restored = Vectors::writer(&b, 256).unwrap();
+    let hash = polylogue_model::BlobHash::of(b"sample");
+    let mut value = paid(1, 10, &[1., 0.]);
+    value.text_hash = hash.0.to_vec();
+    original.restore(std::slice::from_ref(&value)).unwrap();
+    let records = original.for_text(hash).unwrap();
+    assert_eq!(records.len(), 1);
+    let encoded = serde_json::to_vec(&polylogue_model::bundle::Record::Vector(Box::new(
+        records[0].clone(),
+    )))
+    .unwrap();
+    let polylogue_model::bundle::Record::Vector(record) = serde_json::from_slice(&encoded).unwrap()
+    else {
+        panic!("vector record")
+    };
+    assert_eq!(
+        restored.import_vector(&record).unwrap(),
+        VectorRestoreOutcome::Stored
+    );
+    assert_eq!(
+        restored.import_vector(&record).unwrap(),
+        VectorRestoreOutcome::Present
+    );
+    let mut different = *record;
+    different.purchase.vector = paid(1, 11, &[0., 1.]).vector;
+    different.purchase.embedded_at = 11;
+    assert!(matches!(
+        restored.import_vector(&different).unwrap(),
+        VectorRestoreOutcome::Refused(_)
+    ));
+    assert_eq!(restored.for_text(hash).unwrap(), records);
+}
