@@ -123,18 +123,31 @@ fn script(data: &Path) -> Result<BTreeMap<String, u64>, String> {
     let stderr = child.stderr.take().expect("piped above");
     // Drained beside the output, so neither pipe fills while the other is read.
     let errors = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = std::io::Read::read_to_string(&mut BufReader::new(stderr), &mut text);
-        text
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut BufReader::new(stderr), &mut bytes)?;
+        Ok::<_, std::io::Error>(bytes)
     });
-    let stacks = fold(BufReader::new(stdout).lines().map_while(Result::ok));
+    let mut read_error = None;
+    let stacks = fold(BufReader::new(stdout).lines().map_while(|line| match line {
+        Ok(line) => Some(line),
+        Err(error) => {
+            read_error = Some(error);
+            None
+        }
+    }));
     let status = child.wait().map_err(|e| e.to_string())?;
-    let errors = errors.join().unwrap_or_default();
+    let errors = errors
+        .join()
+        .map_err(|_panic| "perf stderr reader panicked")?
+        .map_err(|error| format!("perf stderr: {error}"))?;
+    if let Some(error) = read_error {
+        return Err(format!("perf stdout: {error}"));
+    }
     if !status.success() {
         return Err(format!(
             "perf script -i {} exited with {status}: {}",
             data.display(),
-            errors.trim()
+            String::from_utf8_lossy(&errors).trim()
         ));
     }
     Ok(stacks)
