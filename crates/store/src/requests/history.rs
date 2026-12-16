@@ -76,10 +76,18 @@ fn reconstruct(request: &Value, shape: &Value, messages: Vec<RequestMessage>) ->
     }
 }
 
+struct RequestSource {
+    session_pk: i64,
+    input_pk: i64,
+    input: String,
+    chain: i64,
+    start: u64,
+}
+
 impl Reader<'_> {
     pub(super) fn request_history(
         &self,
-        source: &Original,
+        event_id: &str,
         request: &Value,
         shape: &ShapeEvidence,
     ) -> Result<History> {
@@ -92,15 +100,28 @@ impl Reader<'_> {
             return Ok(Unavailable("recorded shape hash differs from its content"));
         }
         let conn = self.conn()?;
+        let source=conn.query_row(
+            "SELECT e.session_pk,p.input_pk,i.id,p.chain,p.source_start
+             FROM event e JOIN event_parse p ON p.pk=e.statement_pk JOIN input_key i ON i.pk=p.input_pk
+             WHERE e.id=?1 AND p.source_start IS NOT NULL",
+            [event_id], |r| Ok(RequestSource {session_pk:r.get(0)?,input_pk:r.get(1)?,input:r.get(2)?,chain:r.get(3)?,start:r.get(4)?})
+        ).optional()?;
+        let Some(source) = source else {
+            return Ok(Unavailable("request source coordinates unavailable"));
+        };
         let mut reader = crate::content::Reader::default();
         let mut statement = conn.prepare_cached(&format!(
             "SELECT e.id,e.kind,{SESSION_EVENT_COLUMNS} FROM event e INDEXED BY event_session
              JOIN event_parse p ON p.pk=e.statement_pk JOIN session s ON s.pk=e.session_pk
              WHERE e.session_pk=?1 AND p.input_pk=?2 AND p.chain=?3
-             AND e.kind IN ('api_request','api_request_blob') ORDER BY p.source_start,e.id"
+             AND p.source_start<=?4 AND e.kind IN ('api_request','api_request_blob') ORDER BY p.source_start,e.id"
         ))?;
-        let mut rows =
-            statement.query(params![source.session_pk, source.input_pk, source.chain])?;
+        let mut rows = statement.query(params![
+            source.session_pk,
+            source.input_pk,
+            source.chain,
+            source.start
+        ])?;
         let mut bases = BTreeMap::<String, Option<(Value, Value, Value)>>::new();
         let mut blobs = BTreeMap::new();
         while let Some(row) = rows.next()? {
@@ -191,7 +212,12 @@ impl Reader<'_> {
             }
         }
         if members.iter().any(|h| !resolved.contains_key(*h)) {
-            self.assistant_messages(source, &mut resolved)?;
+            let wanted = members
+                .iter()
+                .copied()
+                .filter(|h| !resolved.contains_key(*h))
+                .collect();
+            self.assistant_messages(&source, &wanted, &mut resolved)?;
         }
         let mut messages = Vec::new();
         for hash in members {
@@ -210,7 +236,8 @@ impl Reader<'_> {
 impl Reader<'_> {
     fn assistant_messages(
         &self,
-        source: &Original,
+        source: &RequestSource,
+        wanted: &HashSet<&str>,
         resolved: &mut BTreeMap<String, RequestMessage>,
     ) -> Result<()> {
         let conn = self.conn()?;
@@ -218,20 +245,25 @@ impl Reader<'_> {
             "WITH originals AS (
                 SELECT m.id,p.message_id,p.source_start AS start,p.source_start+p.source_length AS end
                 FROM message m JOIN message_parse p ON p.pk=m.statement_pk
-                WHERE m.session_pk=?1 AND p.input_pk=?2 AND p.chain=?3 AND m.written_by='model'
+                WHERE m.session_pk=?1 AND p.input_pk=?2 AND p.chain=?3 AND m.written_by='model' AND p.source_start<?4
              )
              SELECT id,start,end FROM originals
              UNION ALL
              SELECT o.id,a.source_start,a.source_start+a.source_length
              FROM originals o JOIN message_alias a ON a.target=o.message_id
-             WHERE a.input_pk=?2 AND a.chain=?3 AND a.source_start>=o.start
+             WHERE a.input_pk=?2 AND a.chain=?3 AND a.source_start<?4 AND a.source_start>=o.start
                AND a.source_start+a.source_length<=o.end ORDER BY 2"
         )?;
-        let mut rows =
-            statement.query(params![source.session_pk, source.input_pk, source.chain])?;
+        let mut rows = statement.query(params![
+            source.session_pk,
+            source.input_pk,
+            source.chain,
+            source.start
+        ])?;
         let store = Arc::new(self.blob_reader()?);
         let catalog = self.archive().paths.inputs_db();
         let mut groups = BTreeMap::<String, (String, BTreeMap<u64, Vec<Value>>)>::new();
+        let mut conflicting = HashSet::new();
         while let Some(row) = rows.next()? {
             self.check()?;
             let start = row.get::<_, u64>(1)?;
@@ -264,13 +296,24 @@ impl Reader<'_> {
             let (_, parts) = groups
                 .entry(id.into())
                 .or_insert_with(|| (reference, BTreeMap::new()));
-            parts.insert(index, blocks.clone());
+            if parts.get(&index).is_some_and(|held| held != blocks) {
+                conflicting.insert(id.to_owned());
+            } else {
+                parts.insert(index, blocks.clone());
+            }
         }
-        for (_, (reference, parts)) in groups {
+        for (id, (reference, parts)) in groups {
+            if conflicting.contains(&id) {
+                continue;
+            }
             let blocks: Vec<_> = parts.into_values().flatten().collect();
             let message = serde_json::json!({"role":"assistant","content":blocks});
+            let hash = digest(&message);
+            if !wanted.contains(hash.as_str()) {
+                continue;
+            }
             resolved
-                .entry(digest(&message))
+                .entry(hash)
                 .or_insert(RequestMessage { reference, message });
         }
         Ok(())
