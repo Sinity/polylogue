@@ -1896,7 +1896,7 @@ impl IndexWriterThread {
                         drained = true;
                         break;
                     };
-                    // Adjacent components share a commit and a WAL copy.
+                    // Adjacent components share a commit and an index log copy.
                     // Keep the next parse or request in its original order.
                     if composing != matches!(next, IndexWriterMessage::ComposeWrite(..)) {
                         next_in_queue = Some(next);
