@@ -1,10 +1,12 @@
 # Run through `cargo run -p xtask -- check`, which also puts temporary files
 # on tmpfs. Each test runs in its own process.
 
-# Each property builds and reads dozens of real archives. Bound concurrent
-# writers across both suites so the local gate can run every generated case.
+# The generated arrival-order properties (crates/store/src/writer/tests/
+# arrival_orders.rs) each store every case's world under several schedules.
+# Two at a time, they keep their full case counts and finish on a busy host
+# instead of being cut off at the default two minutes.
 [test-groups]
-archive-properties = { max-threads = 2 }
+arrival-orders = { max-threads = 2 }
 
 [profile.default]
 # A test still running after two minutes is hung: report it at 30 s and
@@ -19,9 +21,6 @@ filter = 'test(twenty_thousand_generated_worlds)'
 slow-timeout = { period = "5m", terminate-after = 6 }
 
 [[profile.default.overrides]]
-filter = '''
-    (package(polylogue-store) & test(/^writer::tests::arrival_orders::/)) |
-    (package(polylogue) & test(/^daemon::query::tests::language::generated::/))
-'''
-test-group = 'archive-properties'
+filter = 'package(polylogue-store) & test(/^writer::tests::arrival_orders::/)'
+test-group = 'arrival-orders'
 slow-timeout = { period = "60s", terminate-after = 10 }
