@@ -31,11 +31,9 @@ pub(crate) fn run(
         query_records: false,
     };
     // A cancelled follow (its client gone, or the daemon stopping) stops
-    // waiting for the next commit at once. The subscription is the serving
-    // writer's, which a replaced index replaces.
-    let subscribe =
-        || super::wait::Commits::of(d.writer().completion_commits_with_wake(interests, || {}));
-    let mut commits = subscribe();
+    // waiting for the next commit at once.
+    let commits =
+        super::wait::Commits::of(d.writer().completion_commits_with_wake(interests, || {}));
     let mut marks = marks.unwrap_or_default();
     // The index commit number of the last look; before the first look every
     // selected session is looked at.
@@ -65,9 +63,8 @@ pub(crate) fn run(
                         },
                     )
                     .map_err(Failure::io)?;
-                    // Wait for the new writer's commits, and look with a
-                    // reader taken after subscribing, so none is missed.
-                    commits = subscribe();
+                    // Look again from the new index; the subscription
+                    // moved to its writer when it was selected.
                     continue;
                 }
             }

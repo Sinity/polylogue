@@ -1129,6 +1129,22 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
     let index_file = reader.index_identity()?;
     let mut opts = execution_options(reader, &ask, 0)?;
     let mut original_count = None;
+    // A waiting listing has shown nothing yet, so when the index was replaced
+    // while it waited it starts again over the new index as a new run; only a
+    // cursor holds a position that must not move (query.md, Refusals).
+    let mut waiting = waiting;
+    if let Some(started) = waiting.as_deref_mut()
+        && started.as_ref().is_some_and(|started| {
+            let binding = started
+                .run()
+                .binding
+                .original()
+                .expect("a listing begins an original run");
+            !page::read_positions_unchanged(&binding.replay.context, &position, index_file)
+        })
+    {
+        *started = None;
+    }
     let waiting_run = waiting
         .as_deref()
         .and_then(Option::as_ref)
@@ -1181,11 +1197,6 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
             .binding
             .original()
             .expect("a listing begins an original run");
-        if !page::read_positions_unchanged(&binding.replay.context, &position, index_file) {
-            return Err(Failure::stale_cursor(
-                "the index changed while this listing was waiting",
-            ));
-        }
         Some(&binding.replay.context.versions)
     } else {
         None
