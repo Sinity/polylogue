@@ -4,6 +4,8 @@ use crate::JsonExt;
 use crate::{BlobHash, Json, Origin, Reference, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(any(test, feature = "fixture"))]
+pub mod fixture;
 mod number;
 pub(super) mod schema;
 

@@ -784,3 +784,73 @@ fn tagged_reads_current_name_and_value_with_confidence_outside_identity() {
             .is_empty()
     );
 }
+
+#[test]
+fn every_annotation_kind_round_trips_with_its_links() {
+    use polylogue_model::{
+        Author,
+        annotation::{
+            AnnotationFact, AnnotationKind as K, AnnotationLink, LinkRole as L, values::fixture,
+        },
+        authorship::Channel,
+    };
+    let (_dir, _archive, _lock, writer, reads) = setup();
+    let cases = fixture::examples();
+    assert_eq!(cases.len(), K::ALL.len());
+    for &kind in K::ALL {
+        let (_, key, value) = cases.iter().find(|(k, _, _)| *k == kind).unwrap();
+        let link = |role, target: &str| AnnotationLink {
+            role,
+            reference: Reference::parse(target).unwrap(),
+            seen_hash: None,
+            quote: None,
+            reading_version: None,
+        };
+        let session = link(L::About, "session:codex:session");
+        let links = match kind {
+            K::Highlight => vec![link(L::About, "span:message:codex:message#b=0-4")],
+            K::Judgment => vec![link(L::About, "annotation:note@note")],
+            K::Comparison => vec![link(L::About, "session:codex:other"), session],
+            K::Memory => vec![link(L::Scope, "page:project")],
+            K::Slot => vec![link(L::SlotOf, "page:project")],
+            K::Member => vec![session, link(L::MemberOf, "page:project")],
+            K::Withdrawal => vec![link(L::Withdraws, "annotation:note@note")],
+            K::RubricValue => vec![session, link(L::DerivedFrom, "annotation:rubric@rubric")],
+            K::Rubric
+            | K::RubricRun
+            | K::Signal
+            | K::SavedQuery
+            | K::Method
+            | K::Setting
+            | K::Seen
+            | K::Page
+            | K::Role => vec![],
+            _ => vec![session],
+        };
+        let id = kind.as_str().to_owned();
+        let fact = AnnotationFact {
+            id: id.clone(),
+            root: id.clone(),
+            kind,
+            key: key.map(str::to_owned),
+            value: value.clone(),
+            author: Author::Operator,
+            via: Channel::Cli,
+            machine: "synthetic".into(),
+            created_at: None,
+            valid_until: None,
+            links,
+        };
+        writer
+            .archive()
+            .restore_annotation(fact.clone(), None)
+            .unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        let read = reads
+            .reader()
+            .unwrap()
+            .annotation(&RevisionReference::exact(id.clone(), id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.fact, fact, "{kind:?}");
+    }
+}
