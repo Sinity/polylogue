@@ -1,5 +1,14 @@
 use super::*;
 
+#[test]
+fn sessions_waiting_for_composition_are_still_catching_up() {
+    use polylogue_model::missing::MissingKind;
+    let pending = Missing::counted(MissingKind::Composition, 1, false);
+    let live = Missing::files(MissingKind::NewLinesNotRead, "claude-code", 1);
+    assert!(shows_catch_up(&[pending]));
+    assert!(!shows_catch_up(&[live]));
+}
+
 /// The reply without a snapshot, as `answer` composes it while none is read.
 fn unread(
     d: &Daemon,

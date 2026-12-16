@@ -27,9 +27,19 @@ each transition in a staged batch. Run it in a checkout with Git history.
 Use `--changed` or `--base REF` to narrow the Rust tests while developing.
 A Nix-only diff under either option skips Clippy and Rust tests.
 
-Leave unfinished pull requests in draft. The landing queue obtains a signed
-local check for each exact head and tests the combined proposal. Nightly checks
-are advisory. Use `cargo xtask reproduce JOB` to replay a failed gate.
+## Landing
+
+The queue takes ready same-repository pull requests in order, excluding
+drafts and conflicts. It checks each head in a fresh committed snapshot
+inside the locked Nix environment. The required `local-check` status
+identifies the host-signed receipt verified for that commit. The queue
+also checks the proposed merge tree and verifies each squash as it lands.
+The nightly hosted confirmation is advisory.
+
+Use `cargo xtask land --verify NUMBER` to qualify a draft without merging.
+A failed check names a local job. Use `cargo xtask reproduce JOB` to check
+that commit again. Test output and signing keys stay on the host. A new
+head requeues a change that failed alone. Never launch a second queue.
 
 ## A daemon to probe
 
