@@ -288,3 +288,40 @@ fn text_without_a_slot_comment_is_new_and_a_bad_header_is_refused() {
         Err(TextError::WorkingCopy { line: 3, .. })
     ));
 }
+
+#[test]
+fn marker_in_code_or_quote_ignored() {
+    let source = r#"    ::note: indented
+
+> ::note: quoted
+::note: lazy continuation of the quote
+
+~~~md
+::note: fenced
+~~~
+
+\::note: escaped
+
+`::note: inline`
+
+   ::finding: retained
+  second line
+
+@[codex:abcd] delivery
+::finding: retained
+"#;
+    let lines = marker_lines(source);
+    assert_eq!(
+        lines
+            .iter()
+            .map(|line| (line.head, line.occurrence))
+            .collect::<Vec<_>>(),
+        [
+            ("::finding: retained", 0),
+            ("@[codex:abcd] delivery", 0),
+            ("::finding: retained", 1)
+        ]
+    );
+    assert_eq!(lines[0].continuation, "second line");
+    assert_eq!(lines[0].offset, source.find("::finding: retained").unwrap());
+}
