@@ -835,8 +835,10 @@ pub(crate) fn edit(
     })
 }
 
+mod import;
 mod working_copy;
-pub(crate) use working_copy::{check_in, markdown_import};
+pub(crate) use import::markdown_import;
+pub(crate) use working_copy::check_in;
 
 /// Match either a literal reference or a Page name witnessed by the exact
 /// written revision (or initial revision for a root target). Current name

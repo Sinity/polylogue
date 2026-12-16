@@ -309,7 +309,7 @@ fn narrow(source: &Reference, original: &str, text: &str) -> Result<Reference, F
         end: position(&original[..start + text.len()]),
     })
 }
-fn new_item(body: &polylogue_model::markdown::BlockBody) -> Result<Items, Failure> {
+pub(super) fn new_item(body: &polylogue_model::markdown::BlockBody) -> Result<Items, Failure> {
     use polylogue_model::markdown::BlockBody;
     Ok(match body {
         BlockBody::Heading { level, text } => Items::Heading(Heading {
@@ -331,74 +331,5 @@ fn new_item(body: &polylogue_model::markdown::BlockBody) -> Result<Items, Failur
     })
 }
 
-/// File import uses the same typed steps, identity allocation and undo as
-/// an editor submission or a batch of newly authored statements.
-pub(crate) fn markdown_import(
-    stem: &str,
-    source: String,
-    request: &str,
-) -> Result<crate::protocol::line::Rows, Failure> {
-    use crate::protocol::{
-        line::{Rows, Step},
-        steps::ImportLinesStep,
-    };
-    use polylogue_model::markdown::{self, BlockBody};
-    if source.lines().next() == Some("---")
-        && source
-            .lines()
-            .skip(1)
-            .take_while(|line| *line != "---")
-            .any(|line| line.starts_with("record:") || line.starts_with("page:"))
-    {
-        let copy =
-            markdown::parse_working_copy(&source).map_err(|e| Failure::bad_value(e.to_string()))?;
-        return Ok(Rows {
-            selection: Some(format!("page:{}", copy.page)),
-            steps: vec![Step::Edit(EditStep {
-                text: Some(source),
-                ..Default::default()
-            })],
-            ..Default::default()
-        });
-    }
-    let name = markdown::page_name(stem);
-    if !valid_page_name(&name) {
-        return Err(Failure::bad_value("the file name needs a page name"));
-    }
-    let blocks = markdown::markdown_blocks(&markdown::wiki_links(&source));
-    let items = blocks
-        .iter()
-        .map(|block| new_item(&block.body))
-        .collect::<Result<Vec<_>, _>>()?;
-    let count = 1 + items.iter().map(Items::count).sum::<usize>();
-    let page = write_id(request, 1, count);
-    let mut statements = vec![default_page(&name)];
-    let mut parent = None;
-    let mut last = None;
-    for (block, item) in blocks.iter().zip(items) {
-        let first = write_id(request, statements.len() + 1, count);
-        let heading = matches!(block.body, BlockBody::Heading { .. });
-        if heading {
-            parent = None;
-        }
-        let position =
-            polylogue_model::page::position_at_end(&[], None, last.as_ref(), order_suffix(request));
-        statements.extend(item.statements(&page, parent.as_deref(), &first, || position.clone()));
-        last = Some(position);
-        if heading {
-            parent = Some(first);
-        }
-    }
-    let mut lines = String::new();
-    for statement in statements {
-        polylogue_store::annotations::check_statement(&statement)?;
-        lines.push_str(&serde_json::to_string(&statement).map_err(Failure::internal)?);
-        lines.push('\n');
-    }
-    Ok(Rows {
-        steps: vec![Step::ImportLines(ImportLinesStep { lines })],
-        ..Default::default()
-    })
-}
 #[cfg(test)]
 mod tests;

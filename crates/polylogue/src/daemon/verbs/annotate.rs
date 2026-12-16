@@ -233,7 +233,7 @@ impl Verb for Tag {
 }
 
 /// A tag's key and value split at the first `:`.
-fn tag(step: &TagStep) -> Result<NewAnnotation, Failure> {
+pub(super) fn tag(step: &TagStep) -> Result<NewAnnotation, Failure> {
     let (key, value) = match step.name.split_once(':') {
         Some((key, value)) => (key, Some(serde_json::json!({"value": value}))),
         None => (step.name.as_str(), None),

@@ -664,3 +664,27 @@ pub fn wiki_links(source: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+
+/// Rewrite inline Markdown destinations only. An image or code example
+/// containing the same file name is literal text.
+pub fn imported_links(source: &str, resolve: impl Fn(&str) -> Option<String>) -> String {
+    let mut edits = Vec::new();
+    for (event, range) in Parser::new_ext(source, Options::ENABLE_FOOTNOTES).into_offset_iter() {
+        if let Event::Start(Tag::Link {
+            dest_url,
+            link_type: pulldown_cmark::LinkType::Inline,
+            ..
+        }) = event
+            && let Some(target) = resolve(&dest_url)
+            && let Some(index) = source[range.clone()].rfind(dest_url.as_ref())
+        {
+            let at = range.start + index;
+            edits.push((at..at + dest_url.len(), target));
+        }
+    }
+    let mut result = source.to_owned();
+    for (range, target) in edits.into_iter().rev() {
+        result.replace_range(range, &target);
+    }
+    result
+}

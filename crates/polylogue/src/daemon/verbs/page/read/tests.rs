@@ -726,3 +726,28 @@ fn excerpt_trim_narrows_on_checkin_and_retains_the_source() {
         "{narrowed}"
     );
 }
+
+#[test]
+fn markdown_import_binds_files_before_links_and_keeps_front_matter() {
+    let test = test_daemon::start("seed");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("first.md"),"---\ntitle: Release notes\ntags: [review, guide]\naliases: [old]\n---\n# Changes\n\nRead [the guide](second.md).\n\n`[sample](second.md)`\n").unwrap();
+    std::fs::write(dir.path().join("second.md"), "The guide.\n").unwrap();
+    let imported = Call::new("import", json!({"paths":[dir.path()]})).answer(&test.daemon);
+    assert!(
+        serde_json::to_string(&imported)
+            .unwrap()
+            .contains("aliases")
+    );
+    ok(imported);
+    let guide = working_copy(&test, "page:second");
+    let second = polylogue_model::markdown::parse_working_copy(&guide).unwrap();
+    let root = second.record.split_once('@').unwrap().0;
+    let first = working_copy(&test, "page:first");
+    assert!(first.contains("title: Release notes"), "{first}");
+    assert!(first.contains(&format!("[the guide]({root})")), "{first}");
+    assert!(first.contains("`[sample](second.md)`"), "{first}");
+    let tags =
+        Call::new("rows", json!({"selection":"annotations where kind:tag"})).answer(&test.daemon);
+    assert_eq!(tags.value().unwrap()["reply"]["count"], 2);
+}
