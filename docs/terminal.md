@@ -75,7 +75,7 @@ The picker and the web use the same letter for the same act wherever both offer 
 | toggle the preview | `Ctrl-/` |
 | cancel | `Esc` |
 
-Planned, not built: over annotations, three more keys will make the one-key judging loop: each records a judgment of the highlighted annotation at its shown revision and moves to the next row; moving past a row writes nothing, and each judgment prints its undo line when the picker closes ([judging.md](judging.md)).
+Over exact annotation revisions, three more keys are available. Each records a judgment of the highlighted annotation at its shown revision and moves to the next row; moving past a row writes nothing, and each judgment prints its undo line when the picker closes ([judging.md](judging.md)).
 
 | Act, over annotations | Key |
 |---|---|
@@ -83,7 +83,7 @@ Planned, not built: over annotations, three more keys will make the one-key judg
 | reject | `Ctrl-x` |
 | defer | `Ctrl-d` |
 
-These keys are not bound yet. Accept and defer are the web's `a` and `d` with Ctrl; reject is `Ctrl-x` because `Ctrl-r` reads. Every other write is typed on the line: `polylogue review pick judge accept` judges the chosen annotations.
+Accept and defer are the web's `a` and `d` with Ctrl; reject is `Ctrl-x` because `Ctrl-r` reads. Every other write is typed on the line: `polylogue review pick judge accept` judges the chosen annotations.
 
 ## The editor
 

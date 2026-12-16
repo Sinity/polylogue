@@ -55,6 +55,15 @@ impl Fixture {
     }
     fn rows(&self) -> Vec<Candidate> {
         match self.case.as_str() {
+            "review" => ["alpha", "skip", "beta", "gamma"]
+                .into_iter()
+                .enumerate()
+                .map(|(ordinal, name)| Candidate {
+                    ordinal,
+                    reference: format!("annotation:{name}@{name}"),
+                    ..row(name)
+                })
+                .collect(),
             "empty" => vec![],
             "single" => vec![row("Alpha")],
             "repeated" => ["Alpha", "Beta", "Alpha"]
@@ -157,6 +166,10 @@ impl Source for Fixture {
             format!("overview: {name} at {} columns", request.width)
         };
         Ok(text)
+    }
+    fn judge(&self, reference: &str, action: &str) -> Result<String> {
+        self.emit(json!({"judge":action,"on":reference}));
+        Ok(format!("undo {reference}"))
     }
     fn read(&self, reference: &str) -> Result<()> {
         self.emit(json!({"action":"Read","references":[reference],
@@ -868,6 +881,9 @@ impl Source for Scripted {
     async fn preview(&self, _: PreviewRequest) -> Result<String> {
         std::future::pending().await
     }
+    fn judge(&self, _: &str, _: &str) -> Result<String> {
+        panic!("no judgments in the paging test")
+    }
     fn read(&self, _: &str) -> Result<()> {
         Ok(())
     }
@@ -1144,4 +1160,30 @@ fn picker_backtracking_preserves_each_cursor_and_replaces_abandoned_pages() {
         );
     }
     assert!(back.pop().unwrap().is_none());
+}
+
+#[test]
+fn picker_judge_keys_write_and_skip_writes_nothing() {
+    let mut terminal = Terminal::new("review", true, true);
+    terminal.until("^a accept");
+    terminal.send(b"\x01\x0a\x18\x04\x1b");
+    let (_, output, events) = terminal.finish();
+    let judgments = events
+        .into_iter()
+        .filter(|e| e.get("judge").is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        judgments,
+        [
+            json!({"judge":"accept","on":"annotation:alpha@alpha"}),
+            json!({"judge":"reject","on":"annotation:beta@beta"}),
+            json!({"judge":"defer","on":"annotation:gamma@gamma"})
+        ]
+    );
+    for name in ["alpha", "beta", "gamma"] {
+        assert!(
+            output.contains(&format!("undo annotation:{name}@{name}")),
+            "{output}"
+        );
+    }
 }
