@@ -118,7 +118,14 @@ pub fn unanswered_prompt(session_pk: &str) -> String {
 /// of every message and block of the session, or every open call there is.
 pub fn unfinished_tool_call(session_pk: &str) -> String {
     format!(
-        "EXISTS(SELECT 1 FROM tool_call t JOIN block b ON b.pk=t.call_block_pk JOIN message m ON m.pk=b.message_pk WHERE t.session_pk={session_pk} AND {} AND t.result_message_id IS NULL)",
+        "EXISTS(SELECT 1 FROM tool_call t JOIN block b ON b.pk=t.call_block_pk JOIN message m ON m.pk=b.message_pk WHERE t.session_pk={session_pk} AND {})",
+        unfinished_call_on_path(session_pk)
+    )
+}
+
+pub(crate) fn unfinished_call_on_path(session_pk: &str) -> String {
+    format!(
+        "t.result_message_id IS NULL AND {}",
         own_messages("m", Some(&format!("={session_pk}")))
     )
 }

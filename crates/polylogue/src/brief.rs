@@ -1321,6 +1321,7 @@ fn session_item(
     zone: &jiff::tz::TimeZone,
 ) -> BriefItem {
     let id = s.session.id.to_string();
+    let mut refs = vec![format!("session:{id}")];
     let counted = s.session.messages.map_or_else(
         || "messages not counted yet".to_owned(),
         |n| format!("{n} messages"),
@@ -1394,7 +1395,10 @@ fn session_item(
     if !did.is_empty() {
         write!(text, "\n    did: {}", did.join("; ")).expect("writing to String is infallible");
     }
-    if s.open_tool_call() || summary.is_some_and(|w| w.unfinished_tool_call) {
+    if let Some(work) = summary {
+        refs.extend(work.unfinished_calls.iter().map(ToString::to_string));
+    }
+    if s.open_tool_call() || summary.is_some_and(|w| !w.unfinished_calls.is_empty()) {
         open.push("a tool call never finished".to_owned());
     }
     if let Some(w) = s.waiting_on_at(now) {
@@ -1431,7 +1435,7 @@ fn session_item(
             day(s.session.last_activity, zone)
         )),
         text,
-        refs: vec![format!("session:{id}")],
+        refs,
     }
 }
 
@@ -1584,6 +1588,48 @@ fn directory_methods(
         items.push(BriefItem{expansion:None,attribution:Some("archive checks".into()),text:format!("{unknown} methods unassessed. Read conditions with polylogue 'annotations where {reviewed}' read"),refs:vec![]});
     }
     Ok(items)
+}
+
+fn compact_boundary(reader: &Reader<'_>, session: &SessionId) -> Result<BriefItem, StoreError> {
+    use polylogue_store::items::ItemLookup;
+    let mut item = BriefItem {
+        expansion: None,
+        attribution: Some("latest recorded session boundary".into()),
+        text: "no recorded compaction boundary".into(),
+        refs: vec![Reference::Session(session.clone()).to_string()],
+    };
+    let Some(state) = reader.item_state(session)? else {
+        return Ok(item);
+    };
+    let Some(i) = reader.item_find(
+        state.session_pk,
+        ItemLookup::Compaction,
+        0..state.entries,
+        false,
+    )?
+    else {
+        return Ok(item);
+    };
+    let rows = reader.item_window(state.session_pk, i..i + 1, true, 1, |_| true)?;
+    let ids = rows
+        .first()
+        .and_then(|row| row.entry.compaction.as_ref())
+        .map(|boundary| boundary.evicted.as_slice())
+        .unwrap_or_default();
+    // A boundary alone does not say which earlier messages were kept.
+    if let Some((first, rest)) = ids.split_first() {
+        let first = Reference::Message(first.clone()).to_string();
+        item.text = format!("{} recorded messages, first {first}", ids.len());
+        item.refs.push(first);
+        if let Some(last) = rest.last() {
+            let last = Reference::Message(last.clone()).to_string();
+            item.text.push_str(&format!(", last {last}"));
+            item.refs.push(last);
+        }
+    } else {
+        item.text = "not available (the boundary names no dropped messages)".into();
+    }
+    Ok(item)
 }
 
 fn session_start(
@@ -1776,6 +1822,55 @@ fn session_start(
     }
     let mut fit = Fitter::new(budget, header)?;
     fit.refs.extend(prompt_refs);
+    if source == StartSource::Compact
+        && let Some(id) = session
+    {
+        let pull = format!("polylogue session:{id} read");
+        if let Some(Some((reference, plan))) =
+            deadline.section(reader, "latest plan", || reader.latest_plan(id))
+        {
+            fit.section(
+                "Latest recorded plan:",
+                vec![BriefItem {
+                    expansion: None,
+                    attribution: Some("recorded tool input".into()),
+                    text: archive_json(&plan),
+                    refs: vec![reference.to_string()],
+                }],
+                "latest plan",
+                &pull,
+            );
+        }
+        if let Some(Some(summary)) =
+            deadline.section(reader, "recent failures", || reader.session_summary(id))
+        {
+            fit.section(
+                "Failed calls in the latest exchange:",
+                summary
+                    .failed_calls
+                    .into_iter()
+                    .map(|(reference, text)| BriefItem {
+                        expansion: None,
+                        attribution: Some("recorded tool outcome".into()),
+                        text,
+                        refs: vec![reference.to_string()],
+                    })
+                    .collect(),
+                "failed tool calls",
+                &pull,
+            );
+        }
+        if let Some(item) = deadline.section(reader, "compaction boundary", || {
+            compact_boundary(reader, id)
+        }) {
+            fit.section(
+                "Messages dropped by compaction:",
+                vec![item],
+                "compaction boundary",
+                &pull,
+            );
+        }
+    }
 
     fit.section(
         "Notes from the operator:",
@@ -2345,6 +2440,14 @@ fn session_brief(
         .map(Reference::Session)
         .collect();
     note_targets.push(Reference::Session(session.clone()));
+    let summary = deadline
+        .section(reader, "last exchange and files", || {
+            reader.session_summary(session)
+        })
+        .flatten();
+    if let Some(answer) = summary.as_ref().and_then(|s| s.last_answer.as_ref()) {
+        note_targets.push(Reference::Message(answer.message.clone()));
+    }
     let notes = deadline.section(reader, "operator notes", || {
         operator_notes(reader, note_targets, None, context)
     });
@@ -2366,16 +2469,12 @@ fn session_brief(
         })
     });
     let no_goal = ancestry_known && rendered.as_ref().is_some_and(|(goals, _)| goals.is_empty());
+    let no_notes = rendered.as_ref().is_some_and(|(_, notes)| notes.is_empty());
     let (goals, note_items) = rendered.unwrap_or_default();
     let messages = deadline.section(reader, "session messages", || {
         let selected = reader.select_messages(session, true)?;
         Ok((selected.len()?, selected.parents().issues.clone()))
     });
-    let summary = deadline
-        .section(reader, "last exchange and files", || {
-            reader.session_summary(session)
-        })
-        .flatten();
     let session_reference = Reference::Session(session.clone());
     let other_annotations = deadline.section(reader, "annotations by other authors", || {
         unjudged_other_annotations(reader, std::slice::from_ref(&session_reference), context)
@@ -2462,6 +2561,38 @@ fn session_brief(
         fit.pointers
             .push("Goal: no eligible authored goal is recorded".into());
     }
+    if s.instructions.is_none() {
+        fit.pointers
+            .push("Recorded instructions: none recorded".into());
+    }
+    if no_notes {
+        fit.pointers
+            .push("Notes from the operator on it: none recorded".into());
+    }
+    if let Some(summary) = &summary {
+        if summary.last_answer.is_none() {
+            fit.pointers
+                .push("The latest model answer: none recorded".into());
+        }
+        if summary.files_changed == 0 {
+            fit.pointers
+                .push("Recent changed files: none recorded".into());
+        }
+        if summary.failed_calls.is_empty() {
+            fit.pointers
+                .push("Failed calls in the latest exchange: none recorded".into());
+        }
+    } else {
+        for section in [
+            "The latest model answer",
+            "Recent changed files",
+            "Failed calls in the latest exchange",
+        ] {
+            fit.pointers.push(format!(
+                "{section}: not available (session summary unavailable)"
+            ));
+        }
+    }
     fit.section("Recorded goal:", goals, "goal", &pull);
     if let Some(instructions) = &s.instructions {
         fit.section(
@@ -2520,6 +2651,21 @@ fn session_brief(
         &pull,
     );
     if let Some(summary) = summary {
+        fit.section(
+            "Calls without a recorded result:",
+            summary
+                .unfinished_calls
+                .into_iter()
+                .map(|reference| BriefItem {
+                    expansion: None,
+                    attribution: Some("archived call".into()),
+                    text: reference.to_string(),
+                    refs: vec![reference.to_string()],
+                })
+                .collect(),
+            "unfinished calls",
+            &pull,
+        );
         if summary.files_changed > 0 {
             fit.section(
                 &format!("Recent changed files ({} total):", summary.files_changed),
