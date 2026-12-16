@@ -114,7 +114,6 @@ pub enum Framing {
     Lines,
     Json,
     Array,
-    CaptureLog,
     RowDump,
 }
 
@@ -404,7 +403,6 @@ impl Observer {
                 self.merge(whole).map_err(io::Error::other)?;
                 Ok(())
             }
-            Framing::CaptureLog => self.captures(reader),
         }
     }
 
@@ -452,36 +450,6 @@ impl Observer {
                 }
             }
         }
-        Ok(())
-    }
-
-    fn captures(&mut self, mut reader: impl BufRead) -> io::Result<()> {
-        use polylogue_model::capture_log::{HEADER_LEN, Header, MAGIC};
-        let mut magic = Vec::new();
-        reader
-            .by_ref()
-            .take(MAGIC.len() as u64)
-            .read_to_end(&mut magic)?;
-        if magic != MAGIC {
-            return self
-                .json(io::Cursor::new(magic).chain(reader))
-                .map_err(io::Error::other);
-        }
-        let mut whole = Self::new(self.names.clone());
-        while !reader.fill_buf()?.is_empty() {
-            let mut header = [0; HEADER_LEN];
-            reader.read_exact(&mut header)?;
-            let header = Header::decode(&header).map_err(io::Error::other)?;
-            let mut frame = CaptureReader {
-                reader: reader.by_ref().take(header.length),
-                verifier: header.verifier(),
-            };
-            whole.json(&mut frame).map_err(io::Error::other)?;
-            if !frame.verifier.verifies() {
-                return Err(io::Error::other("invalid_capture"));
-            }
-        }
-        self.merge(whole).map_err(io::Error::other)?;
         Ok(())
     }
 
@@ -553,19 +521,6 @@ impl Observer {
                 })
                 .collect(),
         }
-    }
-}
-
-struct CaptureReader<'a, R> {
-    reader: io::Take<R>,
-    verifier: polylogue_model::capture_log::Verifier<'a>,
-}
-
-impl<R: Read> Read for CaptureReader<'_, R> {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        let length = self.reader.read(bytes)?;
-        self.verifier.update(&bytes[..length]);
-        Ok(length)
     }
 }
 

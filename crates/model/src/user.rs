@@ -276,6 +276,12 @@ pub enum UserWrite {
         #[schemars(with = "Vec<crate::Reference>")]
         bases: Vec<crate::RevisionReference>,
         patch: crate::annotation::AnnotationPatch,
+        /// One patch per base, in the order of `bases`, in place of `patch`:
+        /// a working copy's check-in revises each block with its own text.
+        /// Each family still gets one revision, and a stale base is refused
+        /// alone.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        patches: Vec<crate::annotation::AnnotationPatch>,
     },
     WithdrawAnnotations {
         targets: Vec<crate::Reference>,
@@ -1046,6 +1052,15 @@ impl ImportJob {
     /// The state at `now`, and the instance holding an unexpired claim.
     pub fn status(&self, now: i64) -> (ImportJobStatus, Option<&str>) {
         import_job_status(&self.events, now)
+    }
+
+    /// When the latest claim or renewal lapses.
+    pub fn claim_expires(&self) -> Option<i64> {
+        self.events
+            .iter()
+            .rev()
+            .find(|event| matches!(event.kind.as_str(), "claimed" | "verified" | "progress"))
+            .map(|event| event.at.saturating_add(IMPORT_JOB_CLAIM_MS))
     }
 
     /// The totals in the latest event.

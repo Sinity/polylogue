@@ -178,10 +178,7 @@ fn a_capture_is_stored_durably_and_archived_by_the_loop() {
 
 /// Settings that read only a home under `dir`.
 fn config_at(dir: &std::path::Path) -> polylogue_engine::Config {
-    let mut c = crate::test_daemon::engine_config(std::path::PathBuf::from("/synthetic/home"));
-    c.home = dir.join("home");
-    c.tool_dirs.clear();
-    c
+    crate::test_daemon::empty_home(dir.join("home"), 2)
 }
 
 fn host_without_daemon(dir: &std::path::Path) -> Arc<BrowserHost> {
@@ -501,6 +498,25 @@ fn a_import_job_runs_through_the_daemon_and_survives_an_extension_restart() {
         200
     );
     assert_eq!(import_job_report(&host, &id, "ext-2", progress).status, 409);
+    // The check before each provider request writes nothing.
+    let check = |by: &str, generation: &Value| {
+        call(
+            &host,
+            "internal import check",
+            json!({"id": id, "by": by, "generation": generation}),
+        )
+    };
+    let held = check("ext-1", first);
+    assert_eq!(held.status, 200);
+    let remaining = held.json()["expires_in_ms"].as_i64().unwrap();
+    assert!(remaining > 0 && remaining <= polylogue_model::user::IMPORT_JOB_CLAIM_MS);
+    assert_eq!(check("ext-2", first).status, 409);
+    let before = call(&host, "rows", json!({"selection":"import_jobs"})).json();
+    check("ext-1", first);
+    assert_eq!(
+        call(&host, "rows", json!({"selection":"import_jobs"})).json()["reply"]["rows"],
+        before["reply"]["rows"]
+    );
 
     // A restarted worker must verify even if it has all the listed IDs.
     let job = claim("ext-1");
@@ -512,6 +528,9 @@ fn a_import_job_runs_through_the_daemon_and_survives_an_extension_restart() {
     );
     let next = &job["claim"]["generation"];
     assert_ne!(next, first);
+    // A successor claim, even by the same instance, ends the earlier one.
+    assert_eq!(check("ext-1", first).status, 409);
+    assert_eq!(check("ext-1", next).status, 200);
     assert_eq!(job["job"]["captured"], 1);
     // Another instance has nothing to take.
     assert_eq!(claim("ext-2")["job"], Value::Null);

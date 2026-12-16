@@ -115,7 +115,7 @@ struct Construct {
 - Read-time fields, units, measures and aggregates carry the same `Construct` in their registries.
 - The current [derived-data reference](derived.md) is rendered from the declarations and registries; a test fails when a stored table has no declaration or a declaration has no entry.
 - A registration test refuses an `Extracted` or `Judged` declaration without a recorded figure, and an `Exact` or `Parameterized` one without a named test.
-- `help fields [UNIT]` and `help --all` serve the catalog to people and agents through the CLI and MCP `help`. Each field's help is its `represents` sentence; its unknown word is its `unknown` rule.
+- `help fields [UNIT]` and `help --all` serve the catalog to people and agents through the CLI and MCP `help`. Each field's help is its `represents` sentence; its unknown word is its `unknown` rule. A field names its construct, and the first field computed by a construct carries its declaration (`construct_declaration`) without the test and figure references, which belong to `docs/derived.md`.
 
 ### Citation and figures
 
@@ -220,6 +220,7 @@ Hermes uses the platform or tool message ID when both the state database and the
 - A parent issue makes the population incomplete. Strict reads and per-session usage return `incomplete_parents`. The query field `cost_with_parents` is NULL for that session, including in filters and sorts. For a complete population it gives the known priced sum, NULL if nothing is priced. The usage breakdown reports unpriced responses and unknown boundaries separately.
 - Display filters from annotations (tags, `hidden`) never change a population; a measure states how many hidden sessions it includes.
 - A source that cannot assign usage to responses makes the response count and response-based totals of that scope unknown; its recorded reports are still summed as a known part.
+- **Codex per-response usage:** a rollout that records each response's usage (`token_usage_record`, with its response ID) is counted from those records, one report per response ID, so a response a fork inherits in its copied history is counted once, in the session that made it. From the first such record on, the rollout's running-total reports add nothing. A model the catalog does not price leaves that response's cost unknown.
 - **Codex completeness by reconciliation:** `token_count` reports are validated per request (the running total grew by exactly the last counts). A session whose validated reports cover its final running total, with no unconfirmed report, has complete usage and an API-equivalent cost at grain "usage reports"; otherwise it is partial, with the gap in tokens.
 - **Time bounds** select response times (`timed_by: source_record_time`), not session activity. Untimed rows are counted as `untimed` and excluded from bounded sums.
 - A measure that counts messages (`usage`, `outcomes`, `failing`, `transitions`, `daily`, `rhythm`) counts only the messages inside the query's top-level `since:` and `until:`, and a selected session's figures include its whole logical session; each response still counts once.

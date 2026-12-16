@@ -399,10 +399,18 @@ fn restart_after_kill_at_storage_points() {
     );
 }
 
+/// Points reached only when another thread holds a lock at that instant.
+/// The scenario's own snapshot captures race with its shard publication, so
+/// whether a run reaches one depends on scheduling; the wait itself is
+/// driven deterministically in `search_publication.rs`.
+fn contended_point(point: &str) -> bool {
+    point == "search.waiting_for_snapshot"
+}
+
 #[test]
 fn restart_after_kill_at_other_points() {
     check_restarts(
-        |point| !storage_point(point),
+        |point| !storage_point(point) && !contended_point(point),
         &[
             "bytes.rows",
             "export.delivery",

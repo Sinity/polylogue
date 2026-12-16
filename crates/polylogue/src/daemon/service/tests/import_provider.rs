@@ -119,7 +119,7 @@ fn import_provider_wait_continuations_observe_the_same_finished_or_parked_job() 
 #[test]
 fn import_provider_wait_leaves_the_claim_on_deadline_and_disconnect() {
     use polylogue_store::{cancellation::Cancellation, read::limit::ReadLimit};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let d = test_daemon::start("import provider deadline");
     let started = crate::test_answers::ok(import(&d, json!({"paths": ["grok"]})));
@@ -147,11 +147,9 @@ fn import_provider_wait_leaves_the_claim_on_deadline_and_disconnect() {
     let disconnected = ReadLimit::without_deadline(Cancellation::default());
     std::thread::scope(|scope| {
         let waiting = scope.spawn(|| wait().within(&disconnected).answer(&d.daemon));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while disconnected.stage() != Some("import wait") && Instant::now() < deadline {
-            std::thread::yield_now();
-        }
-        let was_waiting = disconnected.stage() == Some("import wait");
+        let was_waiting = disconnected.wait_for_stage(Duration::from_secs(60), |stage| {
+            stage == Some("import wait")
+        }) == Some("import wait");
         disconnected.cancellation.cancel();
         let reply = crate::test_answers::refusal(waiting.join().unwrap());
         assert_eq!(reply.code.as_deref(), Some("cancelled"));

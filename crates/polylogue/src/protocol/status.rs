@@ -585,42 +585,9 @@ impl RunningSessions {
 /// Figures for stored inputs and their index.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct Store {
-    /// Visible logical sessions with a transcript.
-    pub sessions: u64,
-    /// Visible physical sessions with a transcript, counted separately.
-    #[serde(default)]
-    pub sessions_physical: u64,
-    pub messages: u64,
-    pub documents: u64,
-    pub tool_calls: u64,
-    pub inputs: u64,
-    pub revisions: u64,
-    /// Bytes of input content stored, decoded: what the inputs hold, not
-    /// what the segment log takes on disk.
-    pub stored_bytes: u64,
-    /// Stored files by the state of their parse: `parsing`, `repeated`,
-    /// `no_parser`, `done`, `waiting`, `refused`, or `failed` (`files` says
-    /// the same by origin in plain states).
-    pub parse_states: BTreeMap<String, u64>,
-    /// The 20 most frequent unread fields, with --details only.
-    pub unused: Vec<(String, u64)>,
-    /// The number of distinct unread fields.
-    pub unused_fields: u64,
-    /// Unreadable records and field faults by kind.
-    #[serde(default)]
-    pub capture_faults: Vec<polylogue_store::CaptureFault>,
-    /// Texts stored but not yet in the search index: how far search lags
-    /// the writer.
-    pub search_pending: u64,
-    /// The count stopped at its bound. More texts are waiting when this is true.
-    pub search_pending_is_minimum: bool,
-    /// Sessions whose titles and counts are not computed yet.
-    pub summaries_pending: u64,
-    /// Session names whose rows are not composed from their parses yet.
-    pub composition_pending: u64,
-    /// Why this index started empty, as its creation recorded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub index_start: Option<polylogue_store::index::file::IndexStart>,
+    /// The store's figures; `unused` is filled with --details only.
+    #[serde(flatten)]
+    pub figures: polylogue_store::Status,
     /// How the index writer's write-ahead log fared since the daemon started.
     #[serde(default)]
     pub index_log: IndexLog,
@@ -663,27 +630,27 @@ impl IndexLog {
     }
 }
 
+impl std::ops::Deref for Store {
+    type Target = polylogue_store::Status;
+    fn deref(&self) -> &Self::Target {
+        &self.figures
+    }
+}
+
+impl std::ops::DerefMut for Store {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.figures
+    }
+}
+
 impl Store {
-    pub fn from_snapshot(store: polylogue_store::Status, details: bool) -> Self {
+    pub fn from_snapshot(mut figures: polylogue_store::Status, details: bool) -> Self {
+        if !details {
+            figures.unused.clear();
+        }
         Self {
-            sessions: store.sessions,
-            sessions_physical: store.sessions_physical,
-            messages: store.messages,
-            documents: store.documents,
-            tool_calls: store.tool_calls,
-            inputs: store.inputs,
-            revisions: store.revisions,
-            stored_bytes: store.stored_bytes,
-            parse_states: store.parse_states,
-            unused: if details { store.unused } else { Vec::new() },
-            unused_fields: store.unused_fields,
-            capture_faults: store.capture_faults,
-            search_pending: store.search_pending,
-            search_pending_is_minimum: store.search_pending_is_minimum,
-            summaries_pending: store.summaries_pending,
-            composition_pending: store.composition_pending,
+            figures,
             index_log: IndexLog::of(&polylogue_store::writer::record()),
-            index_start: store.index_start,
         }
     }
 }

@@ -608,9 +608,18 @@ pub(crate) fn apply_resolving(
                 Ok(outcome)
             }
         }
-        UserWrite::ReviseAnnotations { bases, patch } => {
-            crate::annotations::revise_preparing(tx, bases, patch, context, &mut resolve_saved)
-        }
+        UserWrite::ReviseAnnotations {
+            bases,
+            patch,
+            patches,
+        } => crate::annotations::revise_preparing(
+            tx,
+            bases,
+            patch,
+            patches,
+            context,
+            &mut resolve_saved,
+        ),
         UserWrite::WithdrawAnnotations { targets, reason } => {
             use polylogue_model::annotation::{
                 AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink,

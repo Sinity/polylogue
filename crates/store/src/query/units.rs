@@ -76,7 +76,7 @@ pub enum Search {
         rows: fn(&Aliases, &Hits<'_>) -> Option<HitRelation>,
     },
     /// Each word is a substring of this column: notes are few and live in
-    /// archive.db, outside the full-text index.
+    /// authored.db, outside the full-text index.
     Substring(&'static str),
 }
 

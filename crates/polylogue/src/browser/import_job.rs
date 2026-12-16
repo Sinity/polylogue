@@ -4,7 +4,7 @@
 
 use super::actions::{ChatActionRefusal, iso, providers_where};
 use polylogue_model::user::NewImportJob;
-use polylogue_model::user::{IMPORT_JOB_CLAIM_MS, ImportJob, ImportJobStatus};
+use polylogue_model::user::{ImportJob, ImportJobStatus};
 use serde::{Deserialize, Serialize};
 
 /// The providers whose conversation lists the extension can page through,
@@ -101,9 +101,7 @@ pub fn view(job: &ImportJob, now: i64) -> JobSummary {
         created_at: iso(job.created_at),
         updated_at: iso(last.map_or(job.created_at, |e| e.at)),
         claimed_by: holder.map(str::to_owned),
-        claim_expires_at: holder
-            .and(last)
-            .and_then(|e| iso(e.at + IMPORT_JOB_CLAIM_MS)),
+        claim_expires_at: holder.and(job.claim_expires()).and_then(iso),
     }
 }
 

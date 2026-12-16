@@ -84,13 +84,7 @@ pub(crate) fn parse_input(
         counts.merge(&step.counts);
         append_output(&mut output, step.output);
     }
-    Ok(ParseStep {
-        output,
-        counts,
-        consumed: bytes.len() as u64,
-        start: 0,
-        repeats_whole_conversations: false,
-    })
+    Ok(ParseStep::whole(output, counts, bytes.len() as u64))
 }
 
 // Exhaustive destructuring keeps new Output fields visible at this aggregation

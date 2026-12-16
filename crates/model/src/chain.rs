@@ -116,7 +116,7 @@ impl<Continuation> ChainState<Continuation> {
 }
 
 /// What the archive says of a chain, and what the origin's declaration
-/// says of its parser. Read from `archive.db` and the origin registry.
+/// says of its parser. Read from the archive and the origin registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainFacts {
     /// The chain's stored length.

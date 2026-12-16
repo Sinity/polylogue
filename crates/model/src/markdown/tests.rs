@@ -211,3 +211,80 @@ fn malformed_known_references_report_the_written_destination() {
     };
     assert_eq!(global, "sinex:ev/opaque");
 }
+
+fn copy() -> WorkingCopy {
+    WorkingCopy {
+        page: "flaky-ci".into(),
+        title: "Why is CI flaky?".into(),
+        record: "page:p1@p1".into(),
+        blocks: vec![
+            Block {
+                slot: Some("s1@s1".into()),
+                body: BlockBody::Heading {
+                    level: 2,
+                    text: "Findings".into(),
+                },
+            },
+            Block {
+                slot: Some("s2@s3".into()),
+                body: BlockBody::Text {
+                    annotation: "annotation:n1@n2".into(),
+                    label: "finding · by agent".into(),
+                    // A slot comment inside a fence is content.
+                    text: "It used `>=`.[^1]\n\n```\n<!-- slot x@y heading -->\n```\n\n[^1]: <span:message:codex:m1#c=0-4>".into(),
+                },
+            },
+            Block {
+                slot: Some("s4@s4".into()),
+                body: BlockBody::Generated {
+                    label: "excerpt".into(),
+                    text: "> quoted".into(),
+                },
+            },
+        ],
+    }
+}
+
+#[test]
+fn a_working_copy_reads_back_as_it_was_printed() {
+    let printed = print_working_copy(&copy());
+    assert_eq!(parse_working_copy(&printed).unwrap(), copy());
+    // Printing what was read prints the same file.
+    assert_eq!(
+        print_working_copy(&parse_working_copy(&printed).unwrap()),
+        printed
+    );
+}
+
+#[test]
+fn working_copy_examples_and_generated_output_cannot_introduce_slots() {
+    let mut page = copy();
+    let BlockBody::Text { text, .. } = &mut page.blocks[1].body else {
+        unreachable!()
+    };
+    *text = "````md\n```\n<!-- slot example@1 heading -->\n````\n\n~~~\n~~~rust\n<!-- slot example@2 text annotation:x@y -->\n~~~".into();
+    let BlockBody::Generated { text, .. } = &mut page.blocks[2].body else {
+        unreachable!()
+    };
+    *text = "<!-- slot included@1 text annotation:a@b -->\nIncluded text".into();
+    page.blocks.push(page.blocks[0].clone());
+    let file = print_working_copy(&page).replace('\n', "\r\n");
+    assert_eq!(parse_working_copy(&file).unwrap(), page);
+}
+
+#[test]
+fn text_without_a_slot_comment_is_new_and_a_bad_header_is_refused() {
+    let printed =
+        print_working_copy(&copy()).replace("## Findings\n", "## Findings\n\nA new paragraph.\n");
+    let read = parse_working_copy(&printed).unwrap();
+    assert_eq!(
+        read.blocks[1].body,
+        BlockBody::New {
+            text: "A new paragraph.".into()
+        }
+    );
+    assert!(matches!(
+        parse_working_copy("---\npage: x\nshape: y\n---\n"),
+        Err(TextError::WorkingCopy { line: 3, .. })
+    ));
+}

@@ -82,6 +82,25 @@ pub struct ImportJobReport {
     pub report: ImportReport,
 }
 
+/// Asks, without writing, whether `by` still holds the job under this claim.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ImportJobCheck {
+    /// The job
+    pub id: String,
+    /// The extension instance holding the job's claim
+    pub by: String,
+    /// The generation its claim returned
+    pub generation: String,
+}
+
+/// The claim is still held; a progress report renews it.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ImportJobHeld {
+    /// Milliseconds until the claim lapses unless renewed.
+    pub expires_in_ms: i64,
+}
+
 /// A report from the current claim. Traversal stays in the browser.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

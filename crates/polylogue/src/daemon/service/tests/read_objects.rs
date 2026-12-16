@@ -148,7 +148,6 @@ fn no_effect_request_read_records_one_object_run_and_roundtrips_through_director
         &destination,
         begin,
         polylogue_model::bundle::Format::Jsonl,
-        false,
     )
     .unwrap();
     sink.push(record).unwrap();

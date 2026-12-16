@@ -296,9 +296,18 @@ pub(crate) trait Row: Sync {
     fn declare(&self, declarations: &mut DeclarationsBuilder, row: &'static Command);
     /// Decodes the arguments and states how they are treated.
     fn policy(&self, arguments: &Value, channel: Channel) -> Result<Policy, Failure>;
-    /// The request answered as one reply, when it would stream.
-    fn without_stream(&self, arguments: &Value) -> Result<Option<Value>, Failure>;
+    /// Decodes the arguments once for a client: their policy on `channel`
+    /// and, when the request would stream, the same request answered as one
+    /// reply.
+    fn inspect(&self, arguments: &Value, channel: Channel) -> Result<Inspection, Failure>;
     fn respond(&self, request: &AcceptedRequest<'_>, events: &dyn Events) -> Answer<Value>;
+}
+
+/// A client's view of one request, from one decode of its arguments.
+pub(crate) struct Inspection {
+    pub policy: Policy,
+    /// The request answered as one reply, when it would stream.
+    pub without_stream: Option<Value>,
 }
 
 struct OperationRow<O>(PhantomData<fn() -> O>);
@@ -327,10 +336,14 @@ impl<O: Operation> Row for OperationRow<O> {
         O::policy(&decode::<O::Arguments>(arguments)?, channel)
     }
 
-    fn without_stream(&self, arguments: &Value) -> Result<Option<Value>, Failure> {
-        O::without_stream(&decode::<O::Arguments>(arguments)?)
-            .map(|arguments| serde_json::to_value(arguments).map_err(Failure::internal))
-            .transpose()
+    fn inspect(&self, arguments: &Value, channel: Channel) -> Result<Inspection, Failure> {
+        let arguments = decode::<O::Arguments>(arguments)?;
+        Ok(Inspection {
+            policy: O::policy(&arguments, channel)?,
+            without_stream: O::without_stream(&arguments)
+                .map(|arguments| serde_json::to_value(arguments).map_err(Failure::internal))
+                .transpose()?,
+        })
     }
 
     fn respond(&self, request: &AcceptedRequest<'_>, events: &dyn Events) -> Answer<Value> {

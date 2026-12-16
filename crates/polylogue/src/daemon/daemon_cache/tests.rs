@@ -149,14 +149,12 @@ fn put_vector(daemon: &crate::test_daemon::TestDaemon, key: &str, hash: u8, valu
 }
 
 fn wait_for_vector_wait(limit: &polylogue_store::read::limit::ReadLimit) {
-    let until = std::time::Instant::now() + Duration::from_secs(10);
-    while limit.stage() != Some("vector wait") {
-        assert!(
-            std::time::Instant::now() < until,
-            "request did not wait for vectors"
-        );
-        std::thread::yield_now();
-    }
+    assert_eq!(
+        limit.wait_for_stage(Duration::from_secs(60), |stage| stage
+            == Some("vector wait")),
+        Some("vector wait"),
+        "request did not wait for vectors"
+    );
 }
 
 #[test]

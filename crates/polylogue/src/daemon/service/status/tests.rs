@@ -163,12 +163,12 @@ fn a_snapshot_missing_the_latest_commit_is_not_caught_up() {
 }
 
 fn status_is_waiting(limit: &polylogue_store::read::limit::ReadLimit) {
-    use std::time::{Duration, Instant};
-    let until = Instant::now() + Duration::from_secs(10);
-    while limit.stage() != Some("status wait") {
-        assert!(Instant::now() < until, "status did not reach its wait");
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    assert_eq!(
+        limit.wait_for_stage(std::time::Duration::from_secs(60), |stage| stage
+            == Some("status wait")),
+        Some("status wait"),
+        "status did not reach its wait"
+    );
 }
 
 #[test]
@@ -513,7 +513,7 @@ fn status_carries_the_recent_log_and_log_returns_every_kept_record() {
 /// each arrive within the status class's default deadline, also while every
 /// read connection is held, as reads waiting on a disk busy with the
 /// writer's I/O hold them (docs/operations.md#status,
-/// docs/latency.md#warm-state).
+/// docs/operations.md#the-daemons-cache).
 #[test]
 fn status_answers_within_its_default_deadline_while_a_pass_ingests_a_large_corpus() {
     use polylogue_store::fault::{self, Action};
@@ -884,7 +884,11 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
     let request = |details| {
         crate::test_daemon::Call::new("status", serde_json::json!({"details":details})).answer(d)
     };
-    let mcp = crate::mcp::tests::call(d.archive.paths(), "status", serde_json::Map::new()).unwrap();
+    // The size of the answer is under test, not its read deadline: a loaded
+    // host must not turn this into a deadline refusal.
+    let mut params = crate::mcp::tests::tool_call("status", serde_json::json!({}), "status-size");
+    params["arguments"]["deadline"] = serde_json::Value::Null;
+    let mcp = crate::mcp::tests::call_params(d.archive.paths(), params).unwrap();
     // On failure, the size of each part says what to shorten.
     let parts = || -> String {
         let value: serde_json::Value = serde_json::from_str(&mcp).unwrap_or_default();

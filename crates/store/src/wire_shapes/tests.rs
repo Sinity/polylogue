@@ -294,6 +294,33 @@ fn drift_reported_new_path_changed_type_and_stopped_optional_field() {
     );
     assert_eq!(stopped.coverage, ParseStatus::Complete);
 }
+/// A stored type whose shape has lost its declaration row is reported as
+/// stored-data damage rather than taking the report down.
+#[test]
+fn a_type_without_a_declared_shape_is_a_stored_data_error() {
+    let mut conn = database();
+    store(
+        &mut conn,
+        source(1, 1, 10, 1),
+        &step(
+            "v1",
+            0..10,
+            true,
+            vec![root(), shape("/body", "string", &["string"])],
+        ),
+    );
+    conn.execute(
+        "DELETE FROM field_shape_declaration WHERE path = '/body'",
+        [],
+    )
+    .unwrap();
+    let error = read(&conn, Scope::current(Some("fixture"))).unwrap_err();
+    assert!(
+        matches!(&error, StoreError::StoredValue { reason, .. } if reason.contains("no declared shape")),
+        "{error:?}"
+    );
+}
+
 #[test]
 fn wire_shape_incomplete_or_unreadable_population_never_establishes_absence() {
     let mut conn = database();

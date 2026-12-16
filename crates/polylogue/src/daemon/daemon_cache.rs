@@ -7,7 +7,7 @@
 //!   older snapshots load their own set without replacing newer values.
 //! - **Query vectors**: the vector for each recent `similar:` text, so a
 //!   repeated or paged query neither reads nor waits again and ranks by the
-//!   same values. A text's vector is the one stored in `embeddings.db` when
+//!   same values. A text's vector is the one stored in `vectors.db` when
 //!   there is one; otherwise, with model calls on, the provider's answer,
 //!   which is stored, so no text is paid for twice. Concurrent reads of one
 //!   text share one lookup and one provider call: one provider call per

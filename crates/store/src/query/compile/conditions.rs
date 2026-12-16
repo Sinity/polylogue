@@ -280,6 +280,8 @@ impl<'a> Compiler<'a> {
         let mut words = vec![];
         let mut output = vec![];
         let mut thinking = vec![];
+        let enclosing = self.time_windowed;
+        self.time_windowed |= since.is_some() || until.is_some();
         for x in conjuncts {
             if combine_bounds && (bound(x, "since").is_some() || bound(x, "until").is_some()) {
                 continue;
@@ -292,9 +294,12 @@ impl<'a> Compiler<'a> {
                 };
                 terms.push((text.to_owned(), quoted, span));
             } else {
-                parts.push(self.lower(x, scope, cx)?);
+                let lowered = self.lower(x, scope, cx);
+                self.time_windowed = enclosing || since.is_some() || until.is_some();
+                parts.push(lowered?);
             }
         }
+        self.time_windowed = enclosing;
         // False for a known time, unknown for a row without one.
         if let Some((since, until)) = empty_window
             && let Some(stored) = fields::time_window(scope.unit, true, &scope.a)
@@ -408,7 +413,7 @@ impl<'a> Compiler<'a> {
         let scoped = plans && matches!(scope.unit, Unit::Sessions | Unit::Messages);
         let parameter_start = self.parameter_count();
         let param = self.text_param(&match_text);
-        let cte = format!("h{}", self.ctes.len() + 1);
+        let cte = format!("h{}", self.next_number());
         let candidates = format!("{cte}_scope_candidates");
         let hits = |scope| {
             rows(

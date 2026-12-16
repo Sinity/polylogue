@@ -222,7 +222,7 @@ pub(crate) fn state(conn: &Connection, input_pk: i64, chain: i64) -> Result<Chai
         .map_or(Ok(ChainState::Unparsed), ParseStateRow::state)
 }
 
-/// The state of chain `chain` of the input `archive.db` names `input`.
+/// The state of chain `chain` of the archived input named `input`.
 pub(crate) fn state_of_input(conn: &Connection, input: &str, chain: i64) -> Result<ChainState> {
     conn.maybe(&ParseStateRow::OF_INPUT_CHAIN, params![input, chain])?
         .map_or(Ok(ChainState::Unparsed), ParseStateRow::state)

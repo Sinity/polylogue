@@ -610,18 +610,10 @@ fn context_origin(tool: &polylogue_sources::locations::Tool, path: &Path) -> &'s
     let database = path
         .extension()
         .is_some_and(|e| e == "db" || e == "sqlite" || e == "vscdb");
-    let parsed = tool
-        .parsed_by
-        .and_then(polylogue_sources::origin::by_name)
-        // A file the parser does not claim is still the tool's: kept as
-        // its context.
-        .filter(|origin| (origin.open)(path).is_some() && origin.claims(path).unwrap_or(false));
     let compressed = tool
         .compressed
         .filter(|_| path.extension().is_some_and(|e| e == "zst"));
-    let name = if let Some(origin) = parsed {
-        origin.name
-    } else if let Some(origin) = compressed {
+    let name = if let Some(origin) = compressed {
         origin
     } else if database {
         polylogue_sources::origin::TOOL_DATABASE

@@ -2,10 +2,10 @@
 //! other was not yet seen, then merged) are a conflict on every reader, and
 //! one write or revision naming every head resolves them.
 use super::*;
-use crate::fixture::writer::{WriterArchive, message_in};
 use polylogue_model::annotation::{AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink};
 use polylogue_model::user::UserWrite;
 use polylogue_model::{Block, Role, Session, SessionId, SessionKind};
+use polylogue_store::fixture::writer::{WriterArchive, message_in};
 
 fn count(fixture: &WriterArchive, text: &str) -> usize {
     let pool = fixture.reads().unwrap();
@@ -70,7 +70,7 @@ fn two_titles_written_apart_show_conflict_until_one_write_names_every_head() {
     let program = compile("annotations where kind:title | fields value", &opts(&[])).unwrap();
     let mut rows = reader.query_rows(&program).unwrap();
     for row in &mut rows {
-        crate::query::execute::present(&program, row).unwrap();
+        polylogue_store::query::execute::present(&program, row).unwrap();
     }
     assert_eq!(rows, [serde_json::json!({"value": "Settled"})]);
     assert_eq!(count(&fixture, "sessions where has:conflict"), 0);

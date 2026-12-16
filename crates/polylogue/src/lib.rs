@@ -1,0 +1,290 @@
+//! The `polylogue` application: daemon, CLI, MCP server, hook command and
+//! browser-extension host. Archive reads and writes go through the daemon;
+//! schema diff compares explicit local artifacts. A command that needs
+//! the daemon exits with code 6 when it is not running.
+
+mod advisory;
+mod auth;
+mod brief;
+mod browser;
+mod cli;
+mod client;
+mod commands;
+mod completion;
+mod config;
+mod daemon;
+mod demo;
+mod embeddings;
+mod explain;
+mod file_names;
+#[doc(hidden)]
+pub mod fuzz;
+mod hook;
+mod hosting;
+mod inbox;
+mod installation;
+mod live_acts;
+mod live_events;
+mod mailbox;
+mod manual;
+mod mcp;
+mod notices;
+mod operation;
+mod protocol;
+mod resume;
+mod row_numbers;
+mod runtime_dir;
+mod socket;
+#[cfg(test)]
+mod test_answers;
+#[cfg(test)]
+mod test_daemon;
+mod wake;
+mod web;
+
+use cli::invocation::Shape;
+use std::process::ExitCode;
+
+/// The unit tests run under the binary's allocator (`main.rs`).
+#[cfg(test)]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// Exit code when the daemon refuses an archive that is not in this build's
+/// format (sysexits' `EX_CONFIG`). Starting again cannot
+/// help, so a service manager should not restart on it (systemd:
+/// `RestartPreventExitStatus=78`).
+pub const EXIT_SCHEMA_REFUSED: u8 = 78;
+
+/// Exit code when the disk failed a sync of the archive (sysexits'
+/// `EX_IOERR`). Writing stops for the rest of the boot, so a service manager
+/// should not restart on it (systemd: `RestartPreventExitStatus=74`).
+pub const EXIT_STORAGE_FAILED: u8 = 74;
+
+/// The whole process: what the binary's `main` runs.
+pub fn main() -> ExitCode {
+    // A panic no `caught` takes is one error record naming its thread, with
+    // its backtrace on the journal lines after it.
+    polylogue_model::install_panic_hook(|thread, panic, backtrace| {
+        polylogue_store::log!(error, "thread {thread} {panic}");
+        for line in backtrace.lines() {
+            polylogue_store::log!(progress, "  {line}");
+        }
+    });
+    let timing = std::env::var_os("POLYLOGUE_TIMING_WORKERS").is_some();
+    polylogue_store::timing::set_workers_enabled(timing);
+    polylogue_store::log::set_performance_enabled(
+        std::env::var_os("POLYLOGUE_LOG_PERFORMANCE").as_deref() == Some(std::ffi::OsStr::new("1")),
+    );
+    let result = run();
+    if timing {
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "pipeline_timings": polylogue_store::timing::stage_seconds().into_iter()
+                    .map(|(stage, seconds)| (stage.name(), seconds))
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+                "workers": polylogue_store::timing::workers(),
+                "process_cpu_seconds": polylogue_store::timing::process_cpu_seconds(),
+                "sqlite_memory_peak_bytes": polylogue_store::timing::sqlite_memory_peak(),
+            })
+        );
+        // C codecs and SQLite use libc rather than Rust's global allocator.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[allow(unsafe_code)]
+        // SAFETY: libc synchronizes its own allocator statistics and takes no pointers.
+        unsafe {
+            libc::malloc_stats();
+        }
+    }
+    result
+}
+
+fn run() -> ExitCode {
+    let process = config::ProcessInputs::capture();
+    if let Ok(paths) = config::Paths::resolve(&process.environment) {
+        protocol::wire::cache_identity_in(paths.runtime);
+    }
+    let arguments = std::env::args_os().collect::<Vec<_>>();
+    let invocation = cli::invocation::scan(&arguments, &process.environment);
+    let start = Start {
+        // A harness treats a non-zero hook exit as a refusal of its tool
+        // call, so a hook that cannot start says why on stderr and exits 0.
+        hook: matches!(invocation.shape, Shape::Hook),
+        json: invocation.json,
+        output: process.output,
+    };
+    // Completion offers what the arguments so far select, readable or not.
+    if let Some(problem) = &invocation.problem
+        && !matches!(invocation.shape, Shape::Completion(_))
+    {
+        return start.failed(&protocol::failure(
+            polylogue_model::Code::BadRequest,
+            problem,
+        ));
+    }
+    let words = &invocation.words;
+    match &invocation.shape {
+        Shape::Completion(completion) => complete(&process, &invocation, completion, &arguments),
+        Shape::NativeHost => {
+            client_pipe_signal();
+            let startup = match load_startup(&process, &invocation, &start) {
+                Ok(startup) => startup,
+                Err(exit) => return exit,
+            };
+            browser::native::run(
+                &startup.engine,
+                startup.config.paths.socket(&startup.config.archive),
+            )
+        }
+        Shape::Help | Shape::Hook | Shape::Command(_) => {
+            let mut argv = vec!["polylogue".to_owned()];
+            argv.extend(words.iter().cloned());
+            // `--help` and `-h` as the first word are `help`.
+            if matches!(invocation.shape, Shape::Help) {
+                argv[1] = "help".into();
+            }
+            let matches = match cli::command().try_get_matches_from(&argv) {
+                Ok(matches) => matches,
+                Err(error) => {
+                    client_pipe_signal();
+                    if start.hook {
+                        return hook_startup_error(error);
+                    }
+                    return cli::parse_error(error, process.output);
+                }
+            };
+            if !keeps_sigpipe_ignored(&matches) {
+                client_pipe_signal();
+            }
+            cli::run_command(
+                &argv[1..],
+                &matches,
+                process.output,
+                || load_client(&process, &invocation, &start),
+                || load_startup(&process, &invocation, &start),
+            )
+        }
+        Shape::Ready(ready) => {
+            client_pipe_signal();
+            cli::run_ready(ready, invocation.json, process.output, || {
+                load_client(&process, &invocation, &start)
+            })
+        }
+        Shape::Line => {
+            client_pipe_signal();
+            let client = match load_client(&process, &invocation, &start) {
+                Ok(client) => client,
+                Err(exit) => return exit,
+            };
+            let parsed = match cli::line::parse(words, cli::run_line::terminal()) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    return cli::fail_with(process.output, invocation.json, &error.failure(), &[]);
+                }
+            };
+            cli::run_line::run(parsed, &client)
+        }
+    }
+}
+
+/// How a failure before any command ran is reported.
+struct Start {
+    hook: bool,
+    json: bool,
+    output: config::OutputConfig,
+}
+
+impl Start {
+    /// Exits with the failure's code from the failure table; a hook exits 0.
+    fn failed(&self, failure: &command_surface::Failure) -> ExitCode {
+        if self.hook {
+            return hook_startup_error(&failure.message);
+        }
+        cli::fail_with(self.output, self.json, failure, &[])
+    }
+}
+
+/// The client's configuration: paths, the archive and output settings.
+fn load_client(
+    process: &config::ProcessInputs,
+    invocation: &cli::invocation::Invocation,
+    start: &Start,
+) -> Result<config::Client, ExitCode> {
+    let client = config::Client::load(process, invocation.overrides.clone())
+        .map_err(|error| start.failed(&error.failure()))?;
+    crate::client::remember_this_process(&process.environment);
+    Ok(client)
+}
+
+/// The whole deployment, for the daemon and the commands that run the
+/// engine in this process.
+fn load_startup(
+    process: &config::ProcessInputs,
+    invocation: &cli::invocation::Invocation,
+    start: &Start,
+) -> Result<config::Startup, ExitCode> {
+    let startup = config::Client::load(process, invocation.overrides.clone())
+        .and_then(|client| config::Startup::extend(client, process))
+        .map_err(|error| start.failed(&error.failure()))?;
+    crate::client::remember_this_process(&process.environment);
+    Ok(startup)
+}
+
+/// Answers a shell's completion callback.
+fn complete(
+    process: &config::ProcessInputs,
+    invocation: &cli::invocation::Invocation,
+    completion: &cli::invocation::Completion,
+    arguments: &[std::ffi::OsString],
+) -> ExitCode {
+    client_pipe_signal();
+    // Unfinished words complete with what the arguments so far select.
+    let client = config::Client::load(process, invocation.overrides.clone()).ok();
+    cli::completion::capture(cli::completion::Context {
+        arguments: completion.arguments.clone(),
+        index: completion.index,
+        archive: client.as_ref().map(|client| client.archive.clone()),
+        paths: client.map(|client| client.paths),
+        prefix: completion.prefix.clone(),
+    });
+    let basename = arguments
+        .first()
+        .and_then(|argument| std::path::Path::new(argument).file_name())
+        .unwrap_or(std::ffi::OsStr::new("polylogue"));
+    let bin_name = basename.to_string_lossy().into_owned();
+    let name = cli::completion::function_name(&bin_name);
+    clap_complete::CompleteEnv::with_factory(move || {
+        cli::command().name(name.clone()).bin_name(bin_name.clone())
+    })
+    .complete();
+    ExitCode::SUCCESS
+}
+
+/// The daemon and `polylogue internal host` write to peers that may go away, so a
+/// closed pipe is an error to them, never a reason to die.
+fn keeps_sigpipe_ignored(matches: &clap::ArgMatches) -> bool {
+    matches!(matches.subcommand_name(), Some("daemon"))
+        || matches!(matches.subcommand(), Some(("internal", internal)) if internal.subcommand_name() == Some("host"))
+}
+
+fn client_pipe_signal() {
+    // SAFETY: main selects the process mode before starting worker threads.
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
+fn hook_startup_error(error: impl std::fmt::Display) -> ExitCode {
+    let text = error.to_string();
+    let line = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    eprintln!("polylogue hook: {}", line.trim_start_matches("error: "));
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests;

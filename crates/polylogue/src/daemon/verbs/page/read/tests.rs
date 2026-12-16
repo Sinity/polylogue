@@ -507,3 +507,62 @@ fn page_as_of_and_page_version_show_the_slots_and_text_that_stood() {
         header.figures
     );
 }
+
+/// The page as its working copy, printed as `read --format markdown` does.
+fn working_copy(test: &TestDaemon, name: &str) -> String {
+    let page = read(line(name, json!({"verb": "read", "budget": 100_000})).answer(&test.daemon));
+    let mut out = Vec::new();
+    polylogue_render::encode_document(
+        &page.document,
+        polylogue_render::Format::Markdown,
+        polylogue_render::EncodeOptions::default(),
+        &mut out,
+    )
+    .unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn a_working_copy_checks_in_block_by_block() {
+    let test = test_daemon::start("seed");
+    let daemon = &test.daemon;
+    for verb in [
+        json!({"verb": "note", "text": "Plan", "as": "page"}),
+        json!({"verb": "note", "text": "First step", "section": "Steps"}),
+        json!({"verb": "note", "text": "Second step", "section": "Steps"}),
+    ] {
+        step(line("page:plan", verb).answer(daemon));
+    }
+    let check_in =
+        |copy: &str| line("page:plan", json!({"verb": "edit", "text": copy})).answer(daemon);
+    let read_out = working_copy(&test, "page:plan");
+
+    // Unchanged, nothing is written.
+    assert!(check_in(&read_out).is_error());
+
+    // Two edited blocks: one revision each, one undo for both.
+    let edited = read_out
+        .replace("## Steps", "## Next steps")
+        .replace("First step", "First step, revised");
+    let StepAnswer::Revised(report) = step(check_in(&edited)) else {
+        panic!("expected a revision report");
+    };
+    assert_eq!((report.written, report.refused.len()), (2, 0));
+    let now = working_copy(&test, "page:plan");
+    assert!(now.contains("## Next steps\n"), "{now}");
+    assert!(now.contains("First step, revised\n"), "{now}");
+    assert!(now.contains("Second step\n"), "{now}");
+
+    // The first copy again, now stale for the first note: that block is
+    // refused alone and the second one commits.
+    let stale = read_out
+        .replace("First step", "First step, from a stale copy")
+        .replace("Second step", "Second step, revised");
+    let StepAnswer::Revised(report) = step(check_in(&stale)) else {
+        panic!("expected a revision report");
+    };
+    assert_eq!((report.written, report.refused.len()), (1, 1));
+    let now = working_copy(&test, "page:plan");
+    assert!(now.contains("First step, revised\n"), "{now}");
+    assert!(now.contains("Second step, revised\n"), "{now}");
+}

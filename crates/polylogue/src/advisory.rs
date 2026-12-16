@@ -196,8 +196,10 @@ fn already_given(
         .and_then(|answer| answer.value.into_rows())
         .map_err(|failure| query::annotations::store_error(&failure, &text))?;
         // History that cannot be read whole may hold this pair: a pair is
-        // offered once, so an unknown answer offers nothing.
-        if !page.incomplete.is_empty() || !page.notes.is_empty() {
+        // offered once, so an unknown answer offers nothing. A note naming
+        // the condition that emptied a complete answer (one per
+        // `emptied_by` entry) says nothing is missing.
+        if !page.incomplete.is_empty() || page.notes.len() > page.emptied_by.len() {
             return Ok(true);
         }
         for row in page.rows {

@@ -55,6 +55,8 @@ pub struct Encoder<'a, W: Write> {
     /// Clock times print in this zone; UTC when the header names none.
     zone: jiff::tz::TimeZone,
     days: Days,
+    /// A page read as Markdown is its working copy.
+    working_copy: bool,
 }
 impl<'a, W: Write> Encoder<'a, W> {
     fn call_text(&self, call: &ReadyCall) -> io::Result<String> {
@@ -74,7 +76,34 @@ impl<'a, W: Write> Encoder<'a, W> {
             first: true,
             zone: header_zone(header),
             days: Days::default(),
+            // Model-facing reads keep the archive notice and the reading
+            // form; a working copy is the file and nothing else.
+            working_copy: format == Format::Markdown
+                && !options.model_facing
+                && matches!(&header.kind, HeaderKind::Record { record_type } if record_type == "page"),
         };
+        if encoder.working_copy {
+            let figure = |name: &str| {
+                header
+                    .figures
+                    .iter()
+                    .find(|figure| figure.name == name)
+                    .and_then(|figure| figure.value.value())
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            let copy = polylogue_model::markdown::WorkingCopy {
+                page: figure("name"),
+                title: header.title.value().cloned().unwrap_or_default(),
+                record: figure("record"),
+                blocks: Vec::new(),
+            };
+            encoder
+                .out
+                .write_all(polylogue_model::markdown::print_working_copy(&copy).as_bytes())?;
+            return Ok(encoder);
+        }
         match format {
             Format::Json => {
                 encoder.out.write_all(b"{\"header\":")?;
@@ -204,6 +233,11 @@ impl<'a, W: Write> Encoder<'a, W> {
     }
 
     fn write_footer(&mut self, footer: &ReadFooter) -> io::Result<()> {
+        // The working copy is the file and nothing else; ready calls are
+        // delivered beside it.
+        if self.working_copy {
+            return Ok(());
+        }
         match self.format {
             Format::Json => {
                 self.out.write_all(b"],\"footer\":")?;

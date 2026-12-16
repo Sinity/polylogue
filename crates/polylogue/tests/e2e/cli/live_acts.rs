@@ -1223,3 +1223,74 @@ fn a_harness_the_fixture_does_not_stand_in_for_is_not_found() {
         "codex_app_server: No such file or directory (os error 2)"
     );
 }
+
+/// A send naming one ended session alone resumes it: the harness's own
+/// headless resume runs once, in the session's recorded directory, with the
+/// message; a repeat of the request repeats the record and runs nothing
+/// (session-control.md, send).
+#[test]
+fn a_send_to_an_ended_session_alone_resumes_it_once() {
+    let root = tempfile::tempdir().unwrap();
+    let checkout = root.path().join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    let log = root.path().join("resumed.log");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s|%s\\n' \"$PWD\" \"$*\" >> '{}'\n",
+        log.display()
+    );
+    let (env, _daemon) = fixture(root.path(), "claude", &script);
+    let id = "0199a1b2-3c4d-7e8f-9012-345678901234";
+    let mut message: Value = serde_json::from_str(&line("u2", id, "Plan the otter")).unwrap();
+    message["cwd"] = json!(checkout);
+    std::fs::write(
+        env.sandbox()
+            .home()
+            .join(format!(".claude/projects/-morrow/{id}.jsonl")),
+        format!("{message}\n"),
+    )
+    .unwrap();
+    wait_status(&env, |status| status["store"]["messages"] == 2);
+    let send = || {
+        let out = cli(
+            &env,
+            &[
+                "--json",
+                "--request-id",
+                "resume-once",
+                &format!("session:claude-code:{id}"),
+                "send",
+                "continue the otter",
+            ],
+        );
+        let value = json(&out);
+        step(&value)["reached"][0]["deliveries"][0].clone()
+    };
+    let row = send();
+    assert_eq!(row["channel"], "resume", "{row}");
+    assert_ne!(row["outcome"], "not_sent", "{row}");
+    // The log also holds the daemon's `--version` probes; a resume run's
+    // text spans several lines after its arguments.
+    let prefix = format!(
+        "{}|--resume={id} -p -- ",
+        checkout.canonicalize().unwrap().display()
+    );
+    let runs = || {
+        let log = std::fs::read_to_string(&log).unwrap_or_default();
+        let resumed = log.matches(&prefix).count();
+        (log, resumed)
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while runs().1 == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no resume run: {row}\n{}",
+            runs().0
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let (text, _) = runs();
+    assert!(text.contains("continue the otter"), "{text}");
+    let repeated = send();
+    assert_eq!(repeated["delivery"], row["delivery"], "{repeated}");
+    assert_eq!(runs().1, 1, "{}", runs().0);
+}

@@ -82,6 +82,37 @@ The parser turns phrases into dates…
 
 The last paragraph has no slot comment: someone just wrote it, and check-in makes it a question and its slot.
 
+## Built today
+
+`polylogue page:flaky-ci read --format markdown > flaky-ci.md` prints the working copy and `polylogue page:flaky-ci edit - < flaky-ci.md` checks it in. One printer and one parser (`crates/model/src/markdown.rs`) write and read it:
+
+```markdown
+---
+page: flaky-ci
+title: Why is CI flaky on Fridays?
+record: page:01JA9XK2MV@01JA9XK2MV
+---
+
+<!-- slot 1ab2@1ab2 heading -->
+## Evidence
+
+<!-- slot 7q2m@7q2n text annotation:3fq7@3fq9 · finding · by agent -->
+weekday_offset() compared with `>=`.[^1]
+
+[^1]: "uses >=" <span:message:codex:01a20000-0005:msg_01a20000a11#c=88-121>
+
+<!-- slot 9kd2@9kd2 generated excerpt -->
+<!-- generated: not checked in -->
+> Found a bug …
+<!-- /generated -->
+```
+
+- Each slot comment names the slot's exact revision; a text slot also names the exact annotation revision it shows. Those are the bases check-in expects.
+- Check-in compares each block with the revision it names and sends only the changed ones, each with its own text, as one request with one undo line: a changed text revises its annotation, a changed heading revises its slot, a changed `title` revises the page record. A block whose base is no longer current is refused alone (`refused` in the reply, naming the current revision); the others commit.
+- Everything up to the next slot comment belongs to a slot, so a paragraph added under a note is part of that note. A slot comment inside a CommonMark code block or a generated region is content. A shorter fence inside a longer example does not end it.
+- Generated regions are never checked in. An unchanged file is refused with `nothing to check in`.
+- Not built yet: new blocks (text before the first slot comment, or after a heading), moves, `fixed`/`current` changes, excerpt narrowing, conflict regions, `import FILE.md` and the terminal editor; the rest of this page describes them.
+
 ## Grammar
 
 - **Header.** YAML front matter with `page` (the name; changing it renames the page), `title`, `template` (honoured only when creating), `about`, `layout`, `brief`, `scope`, `params` and `tags`; `base` is written by Polylogue and names the page root, its revision and the position the file was read at. A file without `base` creates a page, named by `page`, else by the file name; naming a page that exists is refused with its `edit` line. Unknown keys are refused, listing the known ones. The title lives in the header, so the body's top-level sections are `##`; a `#` line is refused with that reason.

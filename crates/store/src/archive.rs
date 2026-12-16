@@ -588,9 +588,6 @@ pub(crate) fn enforce_references(conn: &Connection) -> Result<()> {
 /// Page-cache targets of write connections, in MiB. Process memory also includes
 /// parsed values, queued batches, SQLite temporary work and allocator overhead.
 pub mod cache {
-    /// Default for callers without an archive allowance. Pipeline writers
-    /// take their cache from the process's memory budget.
-    pub const INDEX_WRITER: i64 = 384;
     /// Schema setup and one-off maintenance.
     pub const SETUP: i64 = 16;
 }

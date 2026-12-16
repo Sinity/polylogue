@@ -650,3 +650,15 @@ fn every_verb_example_parses() {
         }
     }
 }
+
+#[test]
+fn empty_standard_input_is_refused_rather_than_read_as_the_usual_rows() {
+    let mut line = parsed(&["-", "note", "--", "-"]);
+    super::super::run_line::read_stdin(&mut line, &mut std::io::Cursor::new(b"\n".as_slice()))
+        .unwrap();
+    let refusal = super::super::run_line::request(&line).unwrap_err();
+    assert_eq!(
+        refusal.failure().code.as_deref(),
+        Some(Code::BadRequest.as_str())
+    );
+}

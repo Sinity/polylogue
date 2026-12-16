@@ -62,7 +62,7 @@ fn session_rows_keep_source_meaning_and_retained_identity() {
 fn mixed_session_coordinates_survive_projection_nesting_and_keyset_pages() {
     let mut fixture = WriterArchive::new();
     for (parent, child) in [("a", "a-tail"), ("b", "b-tail")] {
-        fixture.links.push(crate::fixture::writer::link(
+        fixture.links.push(polylogue_store::fixture::writer::link(
             polylogue_model::LinkKind::Continuation,
             &format!("claude-code:{parent}"),
             &format!("claude-code:{child}"),
@@ -98,7 +98,7 @@ fn mixed_session_coordinates_survive_projection_nesting_and_keyset_pages() {
         loop {
             let page = reader.query_page(&program, after.as_deref()).unwrap();
             for row in &page.rows {
-                let reference = crate::selection::row_reference(&program, row).unwrap();
+                let reference = polylogue_store::selection::row_reference(&program, row).unwrap();
                 selected.push((
                     reference.to_string(),
                     program.session_rows.logical(row).unwrap(),
@@ -121,7 +121,7 @@ fn mixed_session_coordinates_survive_projection_nesting_and_keyset_pages() {
         let short = &after.as_deref().unwrap()[1..];
         assert!(matches!(
             reader.query_page(&program, Some(short)),
-            Err(crate::StoreError::Selection {
+            Err(polylogue_store::StoreError::Selection {
                 code: polylogue_model::Code::InvalidQuery,
                 ..
             })

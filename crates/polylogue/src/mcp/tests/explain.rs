@@ -4,7 +4,7 @@ use super::*;
 fn help_pages_declarations_and_lines_explain_queries() {
     let w = test_daemon::start("grammar discovery");
     let archive = polylogue_store::paths::HomePaths::of(&w.daemon.archive.root);
-    assert!(operations(Tool::Read).any(|command| command.name == "help"));
+    assert!(operations(ToolAccess::Read).any(|command| command.name == "help"));
     let page: serde_json::Value = serde_json::from_str(
         &call(
             &archive,

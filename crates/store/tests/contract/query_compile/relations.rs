@@ -145,7 +145,7 @@ fn rows_with(fixture: &WriterArchive, text: &str, options: &Options) -> Vec<Valu
         .query_rows(&program)
         .unwrap_or_else(|error| panic!("{text}: {error}"));
     for row in &mut rows {
-        crate::query::execute::present(&program, row).unwrap();
+        polylogue_store::query::execute::present(&program, row).unwrap();
     }
     rows
 }
@@ -195,7 +195,7 @@ fn nested_membership_keeps_positional_bindings_and_empty_output_declarations() {
             page.rows.extend(next.rows);
         }
         for row in &mut page.rows {
-            crate::query::execute::present(&program, row).unwrap();
+            polylogue_store::query::execute::present(&program, row).unwrap();
         }
         (plan.query_id(), program.output_schema().clone(), page.rows)
     };
@@ -386,7 +386,7 @@ fn counts_by_tool_skip_unmarked_message_pages() {
     let mut answer = reader.query_rows(&program).unwrap();
     let pages = reader.take_page_reads().unwrap();
     for row in &mut answer {
-        crate::query::execute::present(&program, row).unwrap();
+        polylogue_store::query::execute::present(&program, row).unwrap();
     }
     assert_eq!(answer, [json!({"tool":"Bash","count":128})]);
     assert!(pages < 64, "read {pages} pages for 128 unmarked calls");
@@ -394,8 +394,8 @@ fn counts_by_tool_skip_unmarked_message_pages() {
 
 #[test]
 fn call_counts_keep_visible_messages_unnamed_tools_and_script_children() {
-    use crate::fixture::writer::event;
     use polylogue_model::ToolAction;
+    use polylogue_store::fixture::writer::event;
 
     let mut fixture = WriterArchive::new();
     let branch = "claude-code:branch";
@@ -487,7 +487,7 @@ fn call_counts_keep_visible_messages_unnamed_tools_and_script_children() {
     // A duplicate can appear before summaries have caught up. The message
     // marks in the reader's snapshot decide visibility immediately.
     fixture.writer.stop();
-    let writer = crate::archive::open_write(&fixture.archive.index_db(), 64).unwrap();
+    let writer = polylogue_store::archive::open_write(&fixture.archive.index_db(), 64).unwrap();
     writer
         .execute_batch(
             "UPDATE message SET duplicate_of='claude-code:run' WHERE id='claude-code:on'",
@@ -654,7 +654,7 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
     );
     // A pending session's stored counts are not read: its calls are.
     fixture.writer.stop();
-    let writer = crate::archive::open_write(&fixture.archive.index_db(), 64).unwrap();
+    let writer = polylogue_store::archive::open_write(&fixture.archive.index_db(), 64).unwrap();
     writer
         .execute_batch(
             "INSERT INTO summary_pending(session_pk, from_order)
@@ -680,8 +680,8 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
 
 #[test]
 fn failed_call_counts_follow_late_script_evidence_and_results() {
-    use crate::fixture::writer::event;
     use polylogue_model::{MessageId, ToolAction, ToolOutcome};
+    use polylogue_store::fixture::writer::event;
 
     let id = "claude-code:late";
     let make_message = |name: &str, role, at, parent: Option<&str>, blocks| {
@@ -1260,7 +1260,7 @@ fn direct_and_projected_cwd_prefixes_match_path_components() {
         );
     }
 
-    use crate::{StoreError, read::VisitFrom};
+    use polylogue_store::{StoreError, read::VisitFrom};
     use std::ops::ControlFlow;
 
     let pool = fixture.reads().unwrap();
@@ -1328,7 +1328,7 @@ fn text_matches_read_the_input_alias_beside_order_row() {
 
 #[test]
 fn grouped_references_keep_metadata_not_row_targets() {
-    use crate::{StoreError, selection::RowIdentity};
+    use polylogue_store::{StoreError, selection::RowIdentity};
     use std::ops::ControlFlow;
     let fixture = fixture();
     let pool = fixture.reads().unwrap();
@@ -1341,18 +1341,23 @@ fn grouped_references_keep_metadata_not_row_targets() {
         );
         let mut seen = 0;
         reader
-            .visit_selection::<StoreError>(&prepared, crate::read::VisitFrom::First, None, |row| {
-                assert!(row.target.is_none(), "{text}");
-                assert!(
-                    matches!(
-                        row.identity,
-                        Some(RowIdentity::Group { .. } | RowIdentity::Summary)
-                    ),
-                    "{text}"
-                );
-                seen += 1;
-                Ok(ControlFlow::Continue(()))
-            })
+            .visit_selection::<StoreError>(
+                &prepared,
+                polylogue_store::read::VisitFrom::First,
+                None,
+                |row| {
+                    assert!(row.target.is_none(), "{text}");
+                    assert!(
+                        matches!(
+                            row.identity,
+                            Some(RowIdentity::Group { .. } | RowIdentity::Summary)
+                        ),
+                        "{text}"
+                    );
+                    seen += 1;
+                    Ok(ControlFlow::Continue(()))
+                },
+            )
             .unwrap();
         assert!(seen > 0);
     }

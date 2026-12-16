@@ -373,6 +373,7 @@ fn unreadable_item(slot: &Annotation, error: &str) -> ReadItem {
         kind: ItemKind::Slot {
             slot: Box::new(SlotItem {
                 slot: own,
+                revision: Some(format!("{}@{}", slot.fact.root, slot.fact.id)),
                 parent: None,
                 position: slot
                     .fact
@@ -427,6 +428,7 @@ fn item(
         kind: ItemKind::Slot {
             slot: Box::new(SlotItem {
                 slot: own,
+                revision: Some(format!("{}@{}", fact.root, fact.id)),
                 parent: value.parent.as_ref().map(ToString::to_string),
                 position: value.position.to_string(),
                 mode: value.mode,

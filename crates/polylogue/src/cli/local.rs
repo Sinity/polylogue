@@ -2,8 +2,8 @@
 //! the daemon itself, the MCP server, the hook command, the browser host,
 //! setup outside the archive and completions.
 
-use polylogue_model::JsonExt as _;
 pub mod arguments;
+mod harness;
 mod instructions;
 mod shell;
 
@@ -13,13 +13,11 @@ use std::process::ExitCode;
 
 pub fn daemon(
     _: &Command,
-    v: &command_surface::ParsedCommand,
+    _: &command_surface::ParsedCommand,
+    arguments: arguments::Daemon,
     startup: &crate::config::Startup,
     json: bool,
 ) -> ExitCode {
-    // `validate_local` has checked the arguments against their type.
-    let arguments: arguments::Daemon =
-        serde_json::from_value(v.request.arguments.clone()).unwrap_or_default();
     let run = crate::daemon::server::DaemonRun {
         captures: !arguments.no_sources,
         prepared_index: arguments.prepared_index,
@@ -58,6 +56,7 @@ pub fn daemon(
 pub fn mcp(
     _: &Command,
     _: &command_surface::ParsedCommand,
+    _: arguments::NoArguments,
     client: &crate::config::Client,
     _: bool,
 ) -> ExitCode {
@@ -91,18 +90,11 @@ pub fn mcp(
 
 pub fn hook(
     _: &Command,
-    v: &command_surface::ParsedCommand,
+    _: &command_surface::ParsedCommand,
+    arguments: arguments::Hook,
     startup: &crate::config::Startup,
     _: bool,
 ) -> ExitCode {
-    let arguments: arguments::Hook = match serde_json::from_value(v.request.arguments.clone()) {
-        Ok(arguments) => arguments,
-        Err(error) => {
-            // A non-zero exit would block the harness's tool call.
-            eprintln!("polylogue hook: {error}");
-            return ExitCode::SUCCESS;
-        }
-    };
     crate::hook::run(arguments.harness, &arguments.event, startup)
 }
 
@@ -132,6 +124,7 @@ pub(crate) fn assistant_frame() -> Result<serde_json::Value, crate::daemon::Fail
 pub fn web(
     _: &Command,
     _: &command_surface::ParsedCommand,
+    _: arguments::NoArguments,
     client: &crate::config::Client,
     json: bool,
 ) -> ExitCode {
@@ -141,6 +134,7 @@ pub fn web(
 pub fn browser_host(
     _: &Command,
     _: &command_surface::ParsedCommand,
+    _: arguments::NoArguments,
     startup: &crate::config::Startup,
     _: bool,
 ) -> ExitCode {
@@ -155,23 +149,13 @@ pub fn browser_host(
 /// `--json`). It opens no archive and needs no daemon.
 pub fn discover(
     _: &Command,
-    v: &command_surface::ParsedCommand,
+    _: &command_surface::ParsedCommand,
+    arguments: arguments::Discover,
     startup: &crate::config::Startup,
     json: bool,
 ) -> ExitCode {
     use std::io::Write as _;
     let output = startup.client.output;
-    let arguments: arguments::Discover = match serde_json::from_value(v.request.arguments.clone()) {
-        Ok(arguments) => arguments,
-        Err(error) => {
-            return fail(
-                output,
-                json,
-                polylogue_model::Code::BadRequest,
-                &error.to_string(),
-            );
-        }
-    };
     let root = match std::path::Path::new(&arguments.root).canonicalize() {
         Ok(root) => root,
         Err(error) => {
@@ -227,11 +211,13 @@ pub fn discover(
 pub fn install(
     _: &Command,
     v: &command_surface::ParsedCommand,
+    arguments: arguments::Install,
     startup: &crate::config::Startup,
     json: bool,
 ) -> ExitCode {
     install_with_output(
         v,
+        &arguments,
         startup,
         json,
         &mut std::io::stdout().lock(),
@@ -241,28 +227,18 @@ pub fn install(
 
 fn install_with_output(
     v: &command_surface::ParsedCommand,
+    arguments: &arguments::Install,
     startup: &crate::config::Startup,
     json: bool,
     output: &mut dyn std::io::Write,
     drive: &crate::auth::Drive,
 ) -> ExitCode {
-    let arguments: arguments::Install = match serde_json::from_value(v.request.arguments.clone()) {
-        Ok(arguments) => arguments,
-        Err(error) => {
-            return fail(
-                startup.client.output,
-                json,
-                polylogue_model::Code::BadRequest,
-                &error.to_string(),
-            );
-        }
-    };
     let target = arguments.target.as_str();
     if arguments.instructions {
         return installed(
             startup,
             json,
-            instructions::install(startup, &arguments, json, output),
+            instructions::install(startup, arguments, json, output),
             polylogue_model::Code::BadRequest,
         );
     }
@@ -270,15 +246,15 @@ fn install_with_output(
         return installed(
             startup,
             json,
-            shell::install(startup, &arguments, json, output),
+            shell::install(startup, arguments, json, output),
             polylogue_model::Code::BadRequest,
         );
     }
     if target == "chrome" {
-        return install_chrome(startup, &arguments, json, output);
+        return install_chrome(startup, arguments, json, output);
     }
     if target == "drive" {
-        return install_drive(v, startup, &arguments, json, output, drive);
+        return install_drive(v, startup, arguments, json, output, drive);
     }
     let Some(harness) = crate::hook::Harness::parse(target) else {
         return fail(
@@ -290,75 +266,12 @@ fn install_with_output(
             ),
         );
     };
-    if arguments.dry_run {
-        let not_built = crate::protocol::not_built(
-            &format!("install {target} --dry-run"),
-            "installing.md#installing",
-        );
-        return fail(
-            startup.client.output,
-            json,
-            polylogue_model::Code::NotBuilt,
-            &not_built.message,
-        );
-    }
-    let path = match arguments.settings {
-        Some(path) => std::path::PathBuf::from(path),
-        None => match crate::hook::settings_path(harness, &startup.engine) {
-            Ok(path) => path,
-            Err(message) => {
-                return fail(
-                    startup.client.output,
-                    json,
-                    polylogue_model::Code::BadRequest,
-                    &message,
-                );
-            }
-        },
-    };
-    match crate::hook::install(
-        &path,
-        harness,
-        || crate::hook::probe_version(harness, &startup.config.programs),
-        !arguments.remove,
-    ) {
-        Ok(()) => {
-            let result = if json {
-                writeln!(
-                    output,
-                    "{}",
-                    serde_json::json!({"removed":arguments.remove,"files":[path]})
-                )
-            } else {
-                writeln!(
-                    output,
-                    "{} Polylogue's hooks {} {}",
-                    if arguments.remove {
-                        "removed"
-                    } else {
-                        "installed"
-                    },
-                    if arguments.remove { "from" } else { "in" },
-                    path.display()
-                )
-            };
-            match result {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => fail(
-                    startup.client.output,
-                    json,
-                    polylogue_model::Code::Io,
-                    &error.to_string(),
-                ),
-            }
-        }
-        Err(error) => fail(
-            startup.client.output,
-            json,
-            polylogue_model::Code::Io,
-            &error.to_string(),
-        ),
-    }
+    installed(
+        startup,
+        json,
+        harness::install(startup, arguments, harness, json, output),
+        polylogue_model::Code::BadRequest,
+    )
 }
 
 fn install_drive(
@@ -499,21 +412,6 @@ fn completion_script(shell: &str, program: &str) -> Result<String, String> {
             format!("{registration}{}", shell::picker_script(shell, program))
         })
         .map_err(|error| error.to_string())
-}
-
-/// The action of the command table's template, which every row replaces.
-pub fn no_action(
-    c: &Command,
-    _: &command_surface::ParsedCommand,
-    output: crate::config::OutputConfig,
-    json: bool,
-) -> ExitCode {
-    fail(
-        output,
-        json,
-        polylogue_model::Code::Internal,
-        &format!("`{}` has no action in the command table", c.name),
-    )
 }
 
 /// Chrome's and Chromium's host manifest directories under `config`. An
@@ -781,17 +679,24 @@ fn open_reader(client: &crate::config::Client, json: bool) -> ExitCode {
 /// agent exits (`crate::hosting`).
 pub fn host(
     _: &Command,
-    v: &command_surface::ParsedCommand,
+    _: &command_surface::ParsedCommand,
+    arguments: arguments::Host,
     output: crate::config::OutputConfig,
     json: bool,
 ) -> ExitCode {
-    let harness = v
-        .request
-        .arguments
-        .str("harness")
-        .map(str::to_owned)
-        .unwrap_or_default();
-    let session_id = v.request.arguments.str("session_id").map(str::to_owned);
+    let arguments::Host {
+        harness,
+        socket,
+        cwd,
+        spool,
+        session_id,
+    } = arguments;
+    let harness = match harness {
+        arguments::HostHarness::ClaudeCode => "claude-code",
+        arguments::HostHarness::GeminiCli => "gemini-cli",
+        arguments::HostHarness::Hermes => "hermes",
+    }
+    .to_owned();
     let argv = match crate::hosting::agent_command(&harness, session_id.as_deref()) {
         Ok(argv) => argv,
         Err(unsafe_id) => {
@@ -816,15 +721,10 @@ pub fn host(
             &format!("{harness} is not a harness Polylogue hosts over stdio"),
         );
     };
-    let path = |name: &str| {
-        v.request
-            .arguments
-            .get(name)
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-            .map(std::path::PathBuf::from)
-    };
-    let (Some(socket), Some(cwd)) = (path("socket"), path("cwd")) else {
+    let (Some(socket), Some(cwd)) = (
+        socket.map(std::path::PathBuf::from),
+        cwd.map(std::path::PathBuf::from),
+    ) else {
         return fail(
             output,
             json,
@@ -838,7 +738,7 @@ pub fn host(
         argv,
         cwd,
         socket,
-        spool: path("spool"),
+        spool: spool.map(std::path::PathBuf::from),
         session_id,
     };
     match crate::hosting::serve(&config) {

@@ -391,6 +391,62 @@ fn the_service_manager_sees_each_phase_and_its_steps() {
     );
 }
 
+/// Readiness means the socket answers, never that catch-up has finished
+/// (docs/operations.md, The daemon): a home with many sessions to read is
+/// still being read when the service manager hears READY=1.
+#[test]
+fn ready_is_sent_once_the_socket_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let notify = dir.path().join("notify");
+    let receiver = UnixDatagram::bind(&notify).unwrap();
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let root = dir.path().join("archive");
+    let projects = dir.path().join("home/.claude/projects");
+    let session = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/morrow/claude-code/projects/-home-op-morrow/7f3a2c10-0001-4000-8000-000000000001.jsonl"
+    ))
+    .unwrap();
+    for project in 0..400 {
+        let directory = projects.join(format!("-home-op-project-{project}"));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join(format!("7f3a2c10-0001-4000-8000-{project:012}.jsonl")),
+            &session,
+        )
+        .unwrap();
+    }
+    let mut process = spawn("daemon", &root, Some(&notify), None);
+    let opening = notifications_until(&receiver, "READY=1");
+    assert_eq!(
+        opening[opening.len() - 2],
+        "STATUS=Opening: waiting for the socket to answer",
+        "{opening:?}"
+    );
+    let status = crate::client::call_ready(
+        &daemon_address(&root),
+        &command_surface::Request {
+            operation: "status".into(),
+            arguments: serde_json::json!({}),
+            request_id: "ready".into(),
+            deadline: command_surface::Deadline::Milliseconds(5000),
+            budget_tokens: Default::default(),
+            cursor: None,
+            fresh: false,
+            format: Default::default(),
+        },
+    )
+    .unwrap();
+    let status =
+        serde_json::from_value::<crate::protocol::status::Answer>(status.value().unwrap().clone())
+            .unwrap();
+    assert!(!status.caught_up, "readiness waited for catch-up");
+    send(&process, rustix::process::Signal::TERM);
+    assert!(process.0.wait().unwrap().success());
+}
+
 #[test]
 fn finishing_a_step_only_clears_its_own_progress() {
     let progress = Progress::default();
@@ -666,9 +722,7 @@ fn isolated_signal_child() {
     let root = std::path::PathBuf::from(std::env::var_os("POLYLOGUE_LIFECYCLE_ROOT").unwrap());
     let home = root.parent().unwrap().join("home");
     std::fs::create_dir_all(&home).unwrap();
-    let mut engine = crate::test_daemon::engine_config(home);
-    engine.tool_dirs.clear();
-    engine.workers = 1;
+    let engine = crate::test_daemon::empty_home(home, 1);
     let mut startup = crate::config::Startup::for_test(engine, &root);
     startup.lifecycle = inputs;
     if matches!(mode.as_str(), "worker-exit" | "blocked-status") {
@@ -783,9 +837,7 @@ fn probe_fits_the_watchdog_budget_during_a_vector_load() {
 #[test]
 fn handoff_finishes_an_admitted_reader_before_releasing_the_archive() {
     let directory = tempfile::tempdir().unwrap();
-    let mut config = crate::test_daemon::engine_config(directory.path().to_owned());
-    config.tool_dirs.clear();
-    config.workers = 1;
+    let config = crate::test_daemon::empty_home(directory.path().to_owned(), 1);
     let runtime =
         crate::test_daemon::start_runtime(&directory.path().join("archive"), config).unwrap();
     let daemon = std::sync::Arc::clone(&runtime.daemon);

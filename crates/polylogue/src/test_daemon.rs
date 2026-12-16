@@ -34,6 +34,15 @@ pub(crate) fn engine_config(home: PathBuf) -> Config {
     .expect("valid fixture configuration")
 }
 
+/// Settings for a loop that reads only `home`, with none of the tools'
+/// default directories, and `workers` loop and request workers.
+pub(crate) fn empty_home(home: impl Into<PathBuf>, workers: usize) -> Config {
+    let mut config = engine_config(home.into());
+    config.tool_dirs.clear();
+    config.workers = workers;
+    config
+}
+
 pub(crate) fn start_runtime(
     root: &std::path::Path,
     engine: Config,
@@ -318,17 +327,15 @@ impl TestDaemon {
         self.runtime.shutdown()
     }
 
-    /// Stops the daemon, runs `reset` over its stopped archive, and starts it again.
+    /// Stops the daemon, runs `reset` over its stopped archive, and starts it
+    /// again, ready as a first start is: its first status snapshot read and
+    /// its socket served. Catch-up is awaited separately ([`Self::wait_for`]),
+    /// since `reset` may hold it at a fault point.
     pub(crate) fn restart_after_stop(&mut self, reset: impl FnOnce()) {
         self.stop().unwrap();
         reset();
-        self.runtime = service::start(
-            Arc::clone(&self.daemon.config),
-            self.config.clone(),
-            polylogue_engine::Lifetime::UntilStopped,
-            &Default::default(),
-        )
-        .unwrap();
+        self.runtime =
+            start_with_deployment(Arc::clone(&self.daemon.config), self.config.clone()).unwrap();
         self.daemon = Arc::clone(&self.runtime.daemon);
         self.server = server::Server::start(Arc::clone(&self.daemon)).unwrap();
     }

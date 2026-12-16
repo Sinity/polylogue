@@ -92,7 +92,8 @@ fn slots(env: &crate::Fixture, page: &str, prefix: &str) -> Vec<Value> {
     let text = serde_json::to_string(&reading.document.items)
         .unwrap()
         .replace(&format!("annotation:{prefix}-"), "annotation:")
-        .replace(&format!("@{prefix}-"), "@");
+        .replace(&format!("@{prefix}-"), "@")
+        .replace(&format!("\"{prefix}-"), "\"");
     let mut items: Vec<Value> = serde_json::from_str(&text).unwrap();
     for item in &mut items {
         let slot = item["kind"]["slot"].as_object_mut().unwrap();
@@ -157,10 +158,10 @@ fn the_command_line_and_mcp_build_the_same_page() {
     assert_eq!(by_cli, slots(&env, "by-mcp", "m"));
     assert_eq!(by_cli.len(), 7);
 
-    // The command line prints the page in the linear layout; the session
+    // The terminal reading prints the page in the linear layout; the session
     // card between the excerpt and the embed's own lines is the session
     // reader's.
-    let out = cli(&env, &["page:by-cli", "read", "--format", "markdown"]);
+    let out = cli(&env, &["page:by-cli", "read", "--format", "terminal"]);
     assert!(out.status.success(), "{out:?}");
     let text = String::from_utf8(out.stdout).unwrap();
     let reading = read_page(json(&cli(&env, &["--json", "page:by-cli", "read"])));
@@ -178,7 +179,7 @@ fn the_command_line_and_mcp_build_the_same_page() {
     assert_eq!(
         before,
         format!(
-            "# Why is CI flaky on Fridays?\n\
+            "Why is CI flaky on Fridays?\n\
              page:by-cli · transcript\n\
              name: \"by-cli\"\n\
              record: \"page:c-page-1@c-page-1\"\n\

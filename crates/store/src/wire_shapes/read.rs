@@ -170,7 +170,10 @@ ORDER BY r.origin,t.parser_version,t.record_kind,t.path,json_extract(t.table_key
             row.get(3)?,
             row.get(4)?,
         );
-        let index = shape_keys[&key];
+        // A type whose shape has no declaration row has no shape above.
+        let index = *shape_keys
+            .get(&key)
+            .ok_or_else(|| StoreError::stored_data("wire type has no declared shape"))?;
         report.shapes[index].types.insert(
             row.get(5)?,
             TypeObservation {

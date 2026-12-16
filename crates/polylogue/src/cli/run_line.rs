@@ -167,6 +167,13 @@ pub(crate) fn request(parsed: &ParsedLine) -> Result<RunnableRequest, Refusal> {
             ));
         }
         Some(SelectionWord::Text(text)) => (Some(text.clone()), vec![]),
+        // No selection would mean the usual rows, which `-` did not ask for.
+        Some(SelectionWord::References(references)) if references.is_empty() => {
+            return Err(Refusal::new(
+                Code::BadRequest,
+                "standard input names no references",
+            ));
+        }
         Some(SelectionWord::References(references)) => (None, references.clone()),
         None => (None, vec![]),
     };

@@ -131,6 +131,8 @@ fn a_daemon_over_an_index_from_another_format_says_it_rebuilds_until_it_has() {
     assert_eq!(
         reasons,
         [
+            // Which condition emptied the answer holds over the part indexed.
+            "\"harbour lantern\" emptied the answer: without it 1 rows match",
             "nothing matched in the part of the archive indexed so far",
             sentence
         ]

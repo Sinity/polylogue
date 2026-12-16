@@ -63,6 +63,27 @@ row! {
     }
 }
 
+// Targeted reads of one live job's claim, so checking or reporting does not
+// read its whole history.
+const LATEST_CLAIM: &str = concat!(
+    "SELECT request FROM authored.import_job_event ev WHERE job = ?1 AND kind = 'claimed' ORDER BY ",
+    crate::chat_actions::event_order!("?2", "ev", " DESC"),
+    " LIMIT 1"
+);
+const LATEST_CLAIM_OR_VERIFIED: &str = concat!(
+    "SELECT kind FROM authored.import_job_event ev WHERE job = ?1 AND kind IN ('claimed', 'verified') ORDER BY ",
+    crate::chat_actions::event_order!("?2", "ev", " DESC"),
+    " LIMIT 1"
+);
+const FIRST_VERIFIED: &str = concat!(
+    "SELECT request FROM authored.import_job_event ev WHERE job = ?1 AND kind = 'verified' ORDER BY ",
+    crate::chat_actions::event_order!("?2", "ev", ""),
+    " LIMIT 1"
+);
+const ANY_TRAVERSAL: &str = "SELECT 1 FROM authored.import_job_event WHERE job = ?1
+    AND (provider_position IS NOT NULL OR listed != 0 OR captured != 0 OR unchanged != 0 OR failed != 0)
+    LIMIT 1";
+
 impl Reader<'_> {
     /// Every import job, oldest first.
     pub fn import_jobs(&self) -> Result<Vec<ImportJob>> {
@@ -83,12 +104,21 @@ impl Reader<'_> {
     /// Return only the claim just granted, never a successor's authority.
     pub fn import_claim(&self, id: &str, generation: &str) -> Result<ImportClaim> {
         let conn = self.conn()?;
-        let job = read(conn, id)?.ok_or_else(|| refused("unknown_import_job"))?;
-        check_generation(&job, generation)?;
+        let job = current(conn, id)?.ok_or_else(|| refused("unknown_import_job"))?;
+        check_generation(conn, &job, generation)?;
         Ok(ImportClaim {
             generation: generation.into(),
             binding: binding(conn, &job)?,
         })
+    }
+
+    /// Checks, without writing, that `by` still holds the job under this
+    /// generation, and returns when the claim lapses unless renewed.
+    pub fn import_claim_held(&self, id: &str, by: &str, generation: &str, at: i64) -> Result<i64> {
+        let conn = self.conn()?;
+        let (job, _) = held(conn, id, by, generation, at)?;
+        job.claim_expires()
+            .ok_or_else(|| StoreError::stored_data("a held import job without a claim event"))
     }
 
     pub fn current_import_job(&self, id: &str) -> Result<Option<ImportJob>> {
@@ -253,40 +283,31 @@ pub(crate) fn claim(
 
 /// A new claim (even from the same profile) invalidates earlier reports.
 /// Return whether this generation has already verified a provider page.
-fn check_generation(job: &ImportJob, generation: &str) -> Result<bool> {
-    let mut verified = false;
-    for event in job.events.iter().rev() {
-        match event.kind.as_str() {
-            "verified" => verified = true,
-            "claimed" if event.request == generation && !generation.is_empty() => {
-                return Ok(verified);
-            }
-            "claimed" => break,
-            _ => {}
-        }
+fn check_generation(conn: &Connection, job: &ImportJob, generation: &str) -> Result<bool> {
+    let execution = job.execution.as_str();
+    let latest: Option<String> = conn.value(LATEST_CLAIM, params![job.id, execution])?;
+    if generation.is_empty() || latest.as_deref() != Some(generation) {
+        return Err(refused("not_the_claimant"));
     }
-    Err(refused("not_the_claimant"))
+    let kind: Option<String> = conn.value(LATEST_CLAIM_OR_VERIFIED, params![job.id, execution])?;
+    Ok(kind.as_deref() == Some("verified"))
 }
 
 fn binding(conn: &Connection, job: &ImportJob) -> Result<ImportBinding> {
-    let Some(first) = job.events.iter().find(|event| event.kind == "verified") else {
+    let first: Option<String> =
+        conn.value(FIRST_VERIFIED, params![job.id, job.execution.as_str()])?;
+    let Some(first) = first else {
         // A previously accepted traversal without a comparable first page
         // cannot be retroactively assigned to the current browser.
-        return Ok(
-            if job
-                .events
-                .iter()
-                .any(|e| e.position.is_some() || e.counts != ImportJobCounts::default())
-            {
-                ImportBinding::Unknown
-            } else {
-                ImportBinding::Unbound
-            },
-        );
+        let traversed: Option<i64> = conn.value(ANY_TRAVERSAL, [&job.id])?;
+        return Ok(if traversed.is_some() {
+            ImportBinding::Unknown
+        } else {
+            ImportBinding::Unbound
+        });
     };
     let Some(UserWrite::ImportJobReport { by, report, .. }) =
-        crate::authored_records::stored_request(conn, &first.request)?
-            .map(|receipt| receipt.request.write)
+        crate::authored_records::stored_request(conn, &first)?.map(|receipt| receipt.request.write)
     else {
         return Err(StoreError::stored_data("missing import scope receipt"));
     };
@@ -294,6 +315,30 @@ fn binding(conn: &Connection, job: &ImportJob) -> Result<ImportBinding> {
         Some(scope) => ImportBinding::Provider { scope },
         None => ImportBinding::Local { by },
     })
+}
+
+/// The live job with its latest event, held by `by` under `generation`,
+/// and whether that generation has verified a provider page.
+fn held(
+    conn: &Connection,
+    id: &str,
+    by: &str,
+    generation: &str,
+    at: i64,
+) -> Result<(ImportJob, bool)> {
+    let job = current(conn, id)?.ok_or_else(|| refused("unknown_import_job"))?;
+    if job.execution != polylogue_model::authored::RunsHere::Live {
+        return Err(refused("unknown_import_job"));
+    }
+    let (status, holder) = job.status(at);
+    if status.ended() {
+        return Err(refused("job_ended"));
+    }
+    if holder != Some(by) {
+        return Err(refused("not_the_claimant"));
+    }
+    let verified = check_generation(conn, &job, generation)?;
+    Ok((job, verified))
 }
 
 /// A report from the extension instance holding the claim.
@@ -306,21 +351,10 @@ pub(crate) fn report(
     seq: i64,
     request: &str,
 ) -> Result<()> {
-    let job = read(tx, id)?.ok_or_else(|| refused("unknown_import_job"))?;
-    if job.execution != polylogue_model::authored::RunsHere::Live {
-        return Err(refused("unknown_import_job"));
-    }
     if report.historical_position.is_some() || import_job_report_status(&report.kind).is_none() {
         return Err(refused("unknown_report"));
     }
-    let (status, holder) = job.status(at);
-    if status.ended() {
-        return Err(refused("job_ended"));
-    }
-    if holder != Some(by) {
-        return Err(refused("not_the_claimant"));
-    }
-    let verified = check_generation(&job, &report.generation)?;
+    let (job, verified) = held(tx, id, by, &report.generation, at)?;
     if report.kind == "verified" || verified {
         let matches = match binding(tx, &job)? {
             ImportBinding::Unbound => report

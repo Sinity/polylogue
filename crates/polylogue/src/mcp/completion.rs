@@ -25,6 +25,7 @@ pub(super) async fn answer(
     arguments: crate::protocol::complete::Arguments,
     deadline_ms: Option<i64>,
     cancelled: &CancellationToken,
+    relaunched: bool,
 ) -> Result<CompleteResult, McpError> {
     let deadline = deadline_ms.map_or(command_surface::Deadline::Default, |deadline| {
         command_surface::Deadline::Milliseconds(
@@ -43,6 +44,7 @@ pub(super) async fn answer(
     let structured = match run(
         target,
         request,
+        None,
         deadline_ms,
         cancelled,
         None,
@@ -57,11 +59,29 @@ pub(super) async fn answer(
         serde_json::from_value(structured.clone())
             .map_err(|_| McpError::internal_error("invalid completion answer", None))?;
     let completions = crate::protocol::into_value(answer).map_err(|failure| {
-        McpError::new(
+        let mismatch =
+            failure.code.as_deref() == Some(polylogue_model::Code::DaemonProtocolMismatch.as_str());
+        if mismatch && relaunched {
+            // The installed program was refused too: the daemon is not
+            // the installed build, as a tool call says.
+            let failure = serde_json::to_value(&failure).expect("failure serializes");
+            let daemon = failure["reason"]["fields"]["daemon"]
+                .as_str()
+                .unwrap_or("not recorded")
+                .to_owned();
+            let refusal =
+                crate::protocol::refusal(&polylogue_model::Reason::DaemonNotInstalled { daemon });
+            return McpError::new(rmcp::model::ErrorCode(-32000), refusal.message, None);
+        }
+        let mut error = McpError::new(
             rmcp::model::ErrorCode(-32000),
             failure.message,
             Some(structured),
-        )
+        );
+        if mismatch {
+            mcp_relaunch::mark_refused_error(&mut error);
+        }
+        error
     })?;
     let mut values = Vec::with_capacity(completions.len());
     for completion in &completions {

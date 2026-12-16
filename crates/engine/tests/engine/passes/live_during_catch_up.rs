@@ -48,6 +48,7 @@ fn a_live_change_is_readable_before_catch_up_reads_the_older_inputs() {
     fault::clear();
     // Catch-up is held at its tenth parse while the watched file changes.
     fault::arm("parse", "", Action::Hold, 10, 1);
+    fault::arm("watch.event", "live.jsonl", Action::Record, 0, 1);
     let looping = {
         let status = Arc::clone(&status);
         std::thread::spawn(move || {
@@ -64,6 +65,10 @@ fn a_live_change_is_readable_before_catch_up_reads_the_older_inputs() {
         "live.jsonl",
         &assistant("l1", "live", "written during catch-up"),
     );
+    // Catch-up resumes only once the watcher has queued the change, so the
+    // next page boundary sees it however the host schedules the watcher's
+    // thread; releasing earlier let catch-up run ahead of the notification.
+    fault::wait_recorded("watch.event");
     fault::release();
     let old = |w: &ClaudeHome| {
         w.count("SELECT count(*) AS n FROM session WHERE id LIKE 'claude-code:old%'")

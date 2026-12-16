@@ -12,7 +12,7 @@ inherit = ["HOME", "USER", "PATH", "LANG", "XDG_RUNTIME_DIR", "SCCACHE_CLIENT", 
 unset = ["CARGO_TARGET_DIR", "PYTHONPATH", "PYTHONHOME"]
 
 # `compile` re-checks the same packages after small edits and uses the dev
-# profile's incremental setting. Focused runs reuse the checkout's incremental
+# profile's incremental setting. Focused runs reuse the verification slot's incremental
 # state. Broad checks use the shared compiler cache.
 
 [operations.fast]

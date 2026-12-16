@@ -191,7 +191,7 @@ impl Compiler<'_> {
         let (expression, join, prefix) = match unit {
             Unit::Sessions => {
                 // Each selected session's best message across its logical session.
-                let sessions = format!("n{}", self.ctes.len() + 1);
+                let sessions = format!("n{}", self.next_number());
                 self.ctes.push(format!(
                     "{sessions} AS MATERIALIZED (SELECT xs.pk AS p, {} AS s \
                      FROM (SELECT DISTINCT {}.pk AS pk FROM {selected}) xs)",
@@ -211,7 +211,7 @@ impl Compiler<'_> {
                 )
             }
             Unit::Messages => {
-                let messages = format!("n{}", self.ctes.len() + 1);
+                let messages = format!("n{}", self.next_number());
                 let cte = |selected: &str| {
                     format!(
                         "{messages} AS MATERIALIZED (SELECT xs.pk AS m, {} AS s \
@@ -308,7 +308,9 @@ pub(crate) fn since(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
         // has no known end: it overlaps when it began inside the window,
         // and otherwise may or may not have. Where only matches count, the
         // answered calls are read from the result messages in the window,
-        // a range of message_period, joined back by tool_call_result.
+        // a range of message_period, joined back by tool_call_result (a
+        // CROSS JOIN, so the window's messages lead rather than every
+        // answered call in the archive).
         let call = &x.scope.a.t;
         let start = time::ceil_ms(t.start());
         let result = Aliases {
@@ -326,7 +328,7 @@ pub(crate) fn since(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
             let reached = c.time_test(&reported, window, true);
             format!(
                 "{call}.pk IN (SELECT {call}_rc.pk FROM message {rm} \
-                 JOIN tool_call {call}_rc ON {call}_rc.result_message_id={rm}.id AND {call}_rc.session_pk={rm}.session_pk \
+                 CROSS JOIN tool_call {call}_rc ON {call}_rc.result_message_id={rm}.id AND {call}_rc.session_pk={rm}.session_pk \
                  WHERE {reached})"
             )
         } else {
@@ -896,7 +898,7 @@ pub(crate) fn session_tool_call(
 /// its letters. From three characters the trigram index names the calls
 /// that hold every three-character sequence of the value, in either field
 /// and anywhere in it; the field's own text is then tested against the
-/// value.
+/// value. Under a `since:`/`until:` window only the field's text is tested.
 pub(crate) fn tool_call_text(
     c: &mut Compiler<'_>,
     x: &Call<'_, '_, '_>,
@@ -913,7 +915,10 @@ pub(crate) fn tool_call_text(
         let needle = v.to_lowercase();
         let lowered = c.text_param(&needle);
         let exact = format!("instr(pl_lower({t}.{name}), {lowered}) > 0");
-        if needle.chars().nth(2).is_some() && !needle.contains('\0') {
+        // Under a time window the window's calls are few: testing them
+        // directly reads them alone, where the trigram list would be built
+        // for every call in the archive's history.
+        if !c.time_windowed && needle.chars().nth(2).is_some() && !needle.contains('\0') {
             let holds_all = c.text_param(&crate::search::holds_every_sequence(&needle));
             // Without the field this predicate remains unknown under NOT.
             parts.push(format!(
@@ -1190,6 +1195,27 @@ pub(crate) fn alternate_lang(
     for lang in x.values() {
         let p = c.text_param(&lang);
         clauses.push(format!("EXISTS(SELECT 1 FROM authored.alternate_part vp JOIN authored.alternate v ON v.id=vp.alternate WHERE v.to_lang={p} AND {} AND {})",crate::alternates::current_sql("v"),fields::message_alternate_match("v","vp",&x.scope.a.m)));
+    }
+    any_of(x, clauses)
+}
+
+/// `code_lang:`: a language the source declares for one of the message's
+/// code parts (`attrs.code_languages`), or the language tag of a fenced
+/// block in its text. Untagged code names no language, so it matches none.
+pub(crate) fn code_lang(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    let m = &x.scope.a.m;
+    let mut clauses = Vec::new();
+    for lang in x.values() {
+        let lang = lang.to_lowercase();
+        let declared = c.text_param(&lang);
+        let fence = c.text_param(&format!("```{lang}\n"));
+        clauses.push(format!(
+            "(EXISTS (SELECT 1 FROM json_each({m}.attrs_json, '$.attrs.code_languages') cl \
+             WHERE pl_lower(json_extract(cl.value, '$.language')) = {declared}) \
+             OR EXISTS (SELECT 1 FROM block xb JOIN text tx ON tx.id = xb.text_id \
+             JOIN content_group xg ON xg.id = tx.group_id WHERE xb.message_pk = {m}.pk AND xb.kind = 'text' \
+             AND instr(pl_lower(replace(pl_text_at(pl_group_body(xg.body,xg.at,xg.length), tx.start, tx.length), char(13), '')), {fence}) > 0))"
+        ));
     }
     any_of(x, clauses)
 }
