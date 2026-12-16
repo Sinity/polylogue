@@ -7,8 +7,6 @@
 # instead of being cut off at the default two minutes.
 [test-groups]
 arrival-orders = { max-threads = 2 }
-# Each crash point stages, imports and verifies the same 72 MiB original.
-large-originals = { max-threads = 1 }
 
 [profile.default]
 # A test still running after two minutes is hung: report it at 30 s and
@@ -26,7 +24,3 @@ slow-timeout = { period = "5m", terminate-after = 6 }
 filter = 'package(polylogue-store) & test(/^writer::tests::arrival_orders::/)'
 test-group = 'arrival-orders'
 slow-timeout = { period = "60s", terminate-after = 10 }
-
-[[profile.default.overrides]]
-filter = 'package(polylogue-engine) & test(/^faults::large_originals::/)'
-test-group = 'large-originals'
