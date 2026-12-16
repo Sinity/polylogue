@@ -739,8 +739,22 @@ impl Sample {
     /// Stored replay has no home or exports. Identify the snapshot by its
     /// own archive metadata and report the stored population from status.
     pub(super) fn stored(dir: &Path) -> Result<Self, String> {
-        let hash = devkit::bench::hash_file(&dir.join("archive/archive.json"))
-            .map_err(|e| e.to_string())?;
+        // The archive identity stays the same across captures. Bind a
+        // comparison to the input catalog and its committed log as well.
+        let mut digest = blake3::Hasher::new();
+        for name in ["archive.json", "inputs.db", "inputs.db-wal"] {
+            let file = dir.join("archive").join(name);
+            if name == "inputs.db-wal" && !file.try_exists().map_err(|e| e.to_string())? {
+                continue;
+            }
+            digest.update(name.as_bytes());
+            digest.update(
+                devkit::bench::hash_file(&file)
+                    .map_err(|e| e.to_string())?
+                    .as_bytes(),
+            );
+        }
+        let hash = digest.finalize().to_hex().to_string();
         Ok(Self {
             dir: dir.into(),
             name: "stored archive".into(),

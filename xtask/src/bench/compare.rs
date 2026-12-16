@@ -22,7 +22,9 @@ pub fn load_set(path: &Path) -> Result<Vec<BenchResults>, String> {
     }
     let mut files: Vec<_> = fs::read_dir(path)
         .map_err(|e| format!("{}: {e}", path.display()))?
-        .filter_map(Result::ok)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .into_iter()
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x == "json") && p.is_file())
         .collect();

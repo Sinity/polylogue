@@ -275,12 +275,24 @@ pub(super) fn profile_process(status: &Value, dir: &Path, seconds: f64) -> Resul
     let mut tasks = Vec::new();
     for task in fs::read_dir(root.join("task")).map_err(|e| e.to_string())? {
         let path = task.map_err(|e| e.to_string())?.path();
-        let Ok(sched) = fs::read_to_string(path.join("schedstat")) else {
-            continue;
+        let read = |name| fs::read_to_string(path.join(name));
+        let sample = || -> std::io::Result<Value> {
+            Ok(json!({"tid":path.file_name().and_then(|id|id.to_str()),
+                "scheduler":read("schedstat")?.trim(),
+                "wait_channel":read("wchan")?.trim(),
+                "name":read("comm")?.trim()}))
         };
-        tasks.push(json!({"tid":path.file_name(),"scheduler":sched.trim(),
-            "wait_channel":fs::read_to_string(path.join("wchan")).ok(),
-            "name":fs::read_to_string(path.join("comm")).ok()}));
+        match sample() {
+            Ok(task) => tasks.push(task),
+            // A worker can exit between listing the task and reading it.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        }
     }
     if tasks.is_empty() {
         return Err("no scheduler samples".into());

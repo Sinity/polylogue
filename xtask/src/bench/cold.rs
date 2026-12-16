@@ -1883,7 +1883,7 @@ pub fn run(
         run: run.id.clone(),
         binary: binary_json,
         sample: if args.stored {
-            json!({"archive_metadata_hash":sample.manifest_hash,"stored_bytes":input_bytes,"archive":args.sample})
+            json!({"input_catalog_hash":sample.manifest_hash,"stored_bytes":input_bytes})
         } else {
             sample.to_json()
         },
