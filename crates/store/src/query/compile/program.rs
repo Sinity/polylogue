@@ -158,6 +158,9 @@ impl<'a> Compiler<'a> {
             .map(|&id| (id, units::default_sql(id, &scope.a)))
             .collect();
         let mut where_sql: Vec<String> = applied.iter().map(|(_, sql)| sql.clone()).collect();
+        if let Methods::Condition(target) = self.methods {
+            where_sql.push(custom_fields::method_scope(self, &scope, target)?);
+        }
         let defaults_only = where_sql.clone();
         if let Some(input) = &purpose.within {
             let key = scope.a.expand(units::spec(scope.unit).key);

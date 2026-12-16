@@ -1014,7 +1014,12 @@ impl Reader<'_> {
             plan.bindings().saved_results.keys().map(String::as_str),
         )?;
         self.conn()?;
-        Ok(crate::query::lower_bound(plan, bound, &options)?)
+        Ok(crate::query::compile::lower_with_methods(
+            plan,
+            bound,
+            &options,
+            crate::query::compile::Methods::Read(self),
+        )?)
     }
 }
 /// The saved results with these ids, read from their stored columns; an id

@@ -202,6 +202,27 @@ pub fn resolve_start(
 }
 
 pub trait ReadServices {
+    fn assess_method(
+        &self,
+        _reader: &Reader<'_>,
+        _operation: &Arc<Context>,
+        method: &polylogue_model::annotation::values::Method,
+    ) -> Result<MethodAssessment, Error> {
+        Ok(MethodAssessment::new(
+            method
+                .conditions
+                .iter()
+                .map(|condition| {
+                    (
+                        condition.name.clone(),
+                        ClaimCheck::Unknown {
+                            reason: "method evaluation unavailable".into(),
+                        },
+                    )
+                })
+                .collect(),
+        ))
+    }
     fn check_claim(
         &self,
         _reader: &Reader<'_>,
@@ -727,6 +748,8 @@ fn selected_source<'reader, 'pool>(
 }
 
 struct Rendering<'a> {
+    assess_method:
+        &'a dyn Fn(&polylogue_model::annotation::values::Method) -> Result<MethodAssessment, Error>,
     check_claim: &'a dyn Fn(&polylogue_model::annotation::values::Check) -> ClaimCheck,
     at: polylogue_model::Timestamp,
     target: &'a str,
@@ -1476,6 +1499,7 @@ fn rows_page(
     };
     let ready_attachment = |at: &AttachmentPlace| services.attachment_call(reader, at);
     let rendering = Rendering {
+        assess_method: &|method| services.assess_method(reader, operation, method),
         check_claim: &|check| services.check_claim(reader, operation, check),
         at: operation.invocation().at,
         target: &reading.target,
@@ -1643,6 +1667,7 @@ fn rows_stream(
 ) -> Result<ReadFooter, Error> {
     let ready_attachment = |at: &AttachmentPlace| services.attachment_call(reader, at);
     let rendering = Rendering {
+        assess_method: &|method| services.assess_method(reader, operation, method),
         check_claim: &|check| services.check_claim(reader, operation, check),
         at: snapshot.ran_at,
         target: &reading.target,

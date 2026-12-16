@@ -20,6 +20,7 @@ use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 pub(crate) mod current_revisions;
+mod methods;
 mod saved;
 pub(crate) mod sql;
 pub(crate) use saved::{

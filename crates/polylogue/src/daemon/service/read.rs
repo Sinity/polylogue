@@ -11,6 +11,18 @@ use polylogue_store::{Reader, WriterSender};
 use std::sync::Arc;
 
 impl ReadServices for Daemon {
+    fn assess_method(
+        &self,
+        reader: &Reader<'_>,
+        operation: &Arc<Context>,
+        method: &polylogue_model::annotation::values::Method,
+    ) -> Result<MethodAssessment, Error> {
+        use crate::daemon::query::{self, QueryRequest};
+        let request = QueryRequest::new("", Arc::clone(operation));
+        let opts = query::execution_options(reader, &request, 0)
+            .map_err(|failure| query::annotations::store_error(&failure, "method conditions"))?;
+        Ok(reader.assess_method(method, "here", &opts)?)
+    }
     fn check_claim(
         &self,
         reader: &Reader<'_>,
@@ -137,37 +149,11 @@ fn evaluate(
     if rows.unknown.values().any(|n| *n > 0) {
         return Err("unknown values in query".into());
     }
-    let holds = match expectation {
-        Expectation::Rows(want) => rows.rows.is_empty() != want,
-        Expectation::Count(test) => {
-            let count = rows
-                .count
-                .filter(|_| rows.count_exact != Some(false))
-                .ok_or("exact count unavailable")?;
-            test.holds(&count.into())
-        }
-        Expectation::Aggregate(test) => {
-            if rows.shape != polylogue_query::Shape::Summary
-                || rows.rows.len() != 1
-                || rows.rows[0].len() != 1
-            {
-                return Err("expected one aggregate value".into());
-            }
-            test.holds(
-                rows.rows[0]
-                    .values()
-                    .next()
-                    .and_then(|v| v.as_number())
-                    .ok_or("aggregate is not numeric")?,
-            )
-        }
-    };
-    Ok(if holds {
-        ClaimCheck::Holds
-    } else {
-        ClaimCheck::Fails {
-            rows: rows.rows,
-            more: rows.next.is_some(),
-        }
-    })
+    ClaimCheck::assess(
+        expectation,
+        rows.rows,
+        rows.next.is_some(),
+        rows.count.filter(|_| rows.count_exact != Some(false)),
+        rows.shape == polylogue_query::Shape::Summary,
+    )
 }
