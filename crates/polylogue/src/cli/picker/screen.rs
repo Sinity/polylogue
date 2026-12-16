@@ -115,7 +115,9 @@ impl Screen {
 }
 impl Drop for Screen {
     fn drop(&mut self) {
-        let _ = self.leave();
+        if self.leave().is_err() {
+            eprintln!("polylogue: could not restore the terminal after leaving the picker");
+        }
     }
 }
 

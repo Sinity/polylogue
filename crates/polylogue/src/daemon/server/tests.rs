@@ -1262,7 +1262,7 @@ fn a_local_read_without_process_evidence_cannot_request_model_calls() {
     use serde_json::json;
 
     let d = crate::test_daemon::start("parser text");
-    let _vectors = d.embedding_endpoint();
+    let _vectors: std::net::TcpListener = d.embedding_endpoint();
     let provider = SyntheticProvider::start();
     d.set("embed.endpoint", &provider.origin);
     for arguments in [

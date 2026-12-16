@@ -131,7 +131,10 @@ Besides these, the measured behaviour is interactive reads, the CLI latency clas
 
 The report times daemon startup separately and gives a cold archive up to two minutes to open its socket. The first scenario's first request measures the new process before deliberate warm-up. The report includes pre-start index residency so process startup is not mistaken for evicted file pages. Every later scenario primes its request before measuring 20 warm repetitions by default. A percentile requires the full set of verified replies; incomplete runs still show every attempt and failure. CLI and MCP compare the ordered typed content as well as the expected text. The headless Chrome run follows the rendered navigation and checks that the visible page contains it. Reports keep sample timings, outcomes, answer digests, misses, host load, and both executable revisions in native benchmark history. On Linux the report records daemon and status-worker I/O and CPU over each timed request and the arm as a whole. Those counters can include overlapping background work. The status log's completed slow statements give additional worker context. Run through the existing `measure` operation on isolated copies while leaving the live daemon undisturbed.
 
-When the hosted check needs Rust tests, one builder compiles the suite and runs the checkout launcher test. Four Nextest shards run the remaining tests from the build archive in parallel ([development](development.md)). The builder and each shard publish a JUnit report. Job timings are available in the workflow runs (`gh run list --workflow check`).
+The [landing queue](development.md#landing) runs `cargo xtask check` on the
+host before merge. The nightly GitHub workflow independently runs the same
+command on master and uploads available JUnit reports as `junit-test`.
+Use `gh run list --workflow check.yml` to find those runs.
 
 ### Convergence release acceptance
 

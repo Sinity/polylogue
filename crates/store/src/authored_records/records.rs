@@ -129,7 +129,7 @@ pub(crate) fn delivery_events_from(
         });
         Ok(ControlFlow::Continue(()))
     };
-    let _ = match counter {
+    let _flow = match counter {
         Some(counter) => conn.each(
             &DeliveryEventRow::OF_DELIVERY_AT,
             params![id, counter],
