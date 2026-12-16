@@ -269,7 +269,7 @@ fn install_with_output(
     installed(
         startup,
         json,
-        harness::install(startup, &arguments, harness, json, output),
+        harness::install(startup, arguments, harness, json, output),
         polylogue_model::Code::BadRequest,
     )
 }
