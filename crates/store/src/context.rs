@@ -216,8 +216,8 @@ pub struct SessionSummary {
     pub pull_requests: Vec<String>,
     /// Its last message is a person's prompt with no answer after it.
     pub unanswered_prompt: bool,
-    /// Its newest tool call has no result.
-    pub unfinished_tool_call: bool,
+    /// Calls on the shown path with no recorded result, in transcript order.
+    pub unfinished_calls: Vec<polylogue_model::Reference>,
     /// Failures in the most recent exchange on the shown path.
     pub failed_calls: Vec<(polylogue_model::Reference, String)>,
 }
@@ -229,6 +229,54 @@ pub struct LastAnswer {
 }
 
 impl Reader<'_> {
+    /// The latest plan submitted on the session's shown path. A later
+    /// plan replaces the whole list, including when it clears all steps.
+    pub fn latest_plan(
+        &self,
+        id: &polylogue_model::SessionId,
+    ) -> Result<Option<(polylogue_model::Reference, serde_json::Value)>> {
+        use polylogue_model::{Block, MessageId, Reference};
+        let Some(pk) = self.session_pk(id)? else {
+            return Ok(None);
+        };
+        let message: Option<String> = self
+            .conn()?
+            .prepare_cached(&format!(
+                "SELECT m.id FROM tool_call t JOIN block b ON b.pk=t.call_block_pk
+             JOIN message m ON m.pk=b.message_pk
+             WHERE t.session_pk=?1 AND {} AND t.tool IN ('TodoWrite','update_plan')
+             ORDER BY m.session_order DESC, m.id DESC, b.position DESC LIMIT 1",
+                crate::session_sql::own_messages("m", Some("=?1"))
+            ))?
+            .query_row([pk.0], |row| row.get("id"))
+            .optional()?;
+        let Some(message) = message else {
+            return Ok(None);
+        };
+        let message = MessageId::parse(&message)
+            .map_err(|error| crate::StoreError::stored_data(error.to_string()))?;
+        let Some((record, _)) = self.message_with_block_selection(&message)? else {
+            return Err(crate::StoreError::NotFound(message.to_string()));
+        };
+        for block in record.blocks.into_iter().rev() {
+            if let Block::ToolCall {
+                tool: Some(tool),
+                call_id,
+                input,
+                ..
+            } = block
+                && matches!(tool.as_str(), "TodoWrite" | "update_plan")
+            {
+                let reference = call_id.map_or_else(
+                    || Reference::Message(message.clone()),
+                    |call| Reference::ToolCall(id.clone(), call),
+                );
+                return Ok(Some((reference, input)));
+            }
+        }
+        Err(crate::StoreError::NotFound(format!("plan in {message}")))
+    }
+
     /// What the recorded session did; `None` for no such session.
     pub fn session_summary(
         &self,
@@ -272,35 +320,27 @@ impl Reader<'_> {
             [pk],
             |r| r.get(0),
         )?;
-        let unfinished_tool_call = conn.query_row(
-            &format!("SELECT {}", crate::session_sql::unfinished_tool_call("?1")),
-            [pk],
-            |r| r.get(0),
-        )?;
+        let unfinished = crate::session_sql::unfinished_call_on_path("?1");
         let failures = crate::session_sql::failed_calls("t", "m");
         let own_prompts = crate::session_sql::own_messages("u", Some("= ?1"));
         let mut statement = conn.prepare_cached(&format!(
-            "SELECT t.call_id, m.id, coalesce(t.tool, t.action, 'unnamed tool'), t.exit_code
+            "SELECT t.call_id, m.id AS message, coalesce(t.tool, t.action, 'unnamed tool') AS tool, t.exit_code, t.result_message_id IS NULL AS unfinished
                FROM tool_call t JOIN block b ON b.pk=t.call_block_pk
                JOIN message m ON m.pk=b.message_pk
-              WHERE t.session_pk = ?1 AND {failures}
+              WHERE t.session_pk = ?1 AND (({unfinished}) OR ({failures}
                 AND m.session_order >= coalesce((
                     SELECT u.session_order FROM message u WHERE {own_prompts}
                       AND u.written_by='human' AND coalesce(u.prompt_kind,'prose') <> 'command'
                      ORDER BY u.session_order DESC LIMIT 1
-                ), X'')
-              ORDER BY m.session_order, b.position"
+                ), X'')))
+              ORDER BY m.session_order, m.id, b.position"
         ))?;
+        let mut unfinished_calls = Vec::new();
         let mut failed_calls = Vec::new();
-        for row in statement.query_map([pk], |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-            ))
-        })? {
-            let (call, message, tool, exit) = row?;
+        let mut rows = statement.query([pk])?;
+        while let Some(row) = rows.next()? {
+            let call: Option<String> = row.get("call_id")?;
+            let message: String = row.get("message")?;
             let reference = match call {
                 Some(call) => polylogue_model::Reference::ToolCall(id.clone(), call),
                 None => polylogue_model::Reference::Message(
@@ -308,6 +348,12 @@ impl Reader<'_> {
                         .map_err(|error| crate::StoreError::stored_data(error.to_string()))?,
                 ),
             };
+            if row.get::<_, bool>("unfinished")? {
+                unfinished_calls.push(reference);
+                continue;
+            }
+            let tool: String = row.get("tool")?;
+            let exit: Option<i64> = row.get("exit_code")?;
             let description = exit.map_or_else(
                 || format!("{tool} failed"),
                 |code| format!("{tool} exited with status {code}"),
@@ -321,7 +367,7 @@ impl Reader<'_> {
             commits,
             pull_requests,
             unanswered_prompt,
-            unfinished_tool_call,
+            unfinished_calls,
             failed_calls,
         }))
     }
