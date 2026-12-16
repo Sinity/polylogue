@@ -402,7 +402,7 @@ fn edits_and_judgments_keep_earlier_revisions() {
                 "annotations where kind:judgment current:* about:\"annotation:agent-1@agent-1\""
             )
             .await["count"],
-            2
+            3
         );
         operator_write(
             &f,
