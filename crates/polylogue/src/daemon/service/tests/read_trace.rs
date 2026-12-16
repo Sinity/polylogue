@@ -200,10 +200,11 @@ fn trace_credits_the_exact_conversations_in_an_imported_export() {
 }
 
 #[test]
-fn trace_of_file_line_is_not_built_and_of_a_session_is_invalid() {
+fn trace_refuses_missing_file_evidence_and_invalid_session_targets() {
     let d = test_daemon::start("trace target");
     for (target, code) in [
-        ("file:src/main.rs#L12", "not_built"),
+        ("file:src/main.rs#L12", "not_found"),
+        ("file:src/main.rs#L0", "invalid_query"),
         ("session:claude-code:s1", "invalid_query"),
     ] {
         let failure = crate::test_answers::refusal(read(target).answer(&d.daemon));

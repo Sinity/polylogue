@@ -507,6 +507,16 @@ pub(super) fn lay_out(
     let mut footer = ReadFooter::default();
 
     still_wanted(reader)?;
+    if options.view == View::Changes
+        && entry.entry.kind == EntryKind::Event
+        && !entry
+            .entry
+            .event_kind
+            .as_deref()
+            .is_some_and(|kind| kind.starts_with(polylogue_model::live::HOOK_PREFIX))
+    {
+        return Ok(laid);
+    }
     let inherited = composed.parts[entry.part].inherited;
     let key = match &entry.entry.key {
         EntryKey::Message { message, .. } => EntryKey::header(message),
@@ -915,6 +925,22 @@ fn project_layout(
             .retain(|item| row.block_ordinals.binary_search(&item.block).is_ok());
     }
     let mut facts = facts;
+    if options.view == View::Changes
+        && let Record::Event(row) = &record
+    {
+        // Keep each observation at its event, never on an adjacent message
+        // whose relationship to the hook the harness did not establish.
+        if let Some(value) = polylogue_model::live::hook_repository_state(&row.event.data) {
+            facts.cards.push(Card::Fields {
+                title: format!("Repository at {}", row.event.kind),
+                figures: vec![Figure {
+                    name: "repository".into(),
+                    value,
+                    unit: None,
+                }],
+            });
+        }
+    }
     if options.annotations() {
         layout_facts::annotate(reader, &record, &mut facts, at, options.annotation_at())?;
     }

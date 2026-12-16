@@ -13,6 +13,12 @@ pub struct TraceCard {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TraceStep {
+    /// The file revision named by a recorded read and the requested one-based line.
+    FileRead {
+        path: String,
+        commit: String,
+        line: usize,
+    },
     Record {
         reference: Reference,
     },

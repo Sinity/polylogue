@@ -3,36 +3,48 @@ use super::*;
 use polylogue_model::Reason;
 use polylogue_model::{BlobHash, Reference};
 
-fn not_built(target: &str) -> Error {
-    let mut failure = command_surface::Failure::new(
-        command_surface::FailureKind::NotBuilt,
-        format!(
-            "trace of {target} is not built yet; record-to-bytes tracing supports messages, blocks, tool calls and text spans"
-        ),
-    );
-    failure.code = Some(polylogue_model::Code::NotBuilt.as_str().into());
-    Error::Operation(failure)
-}
-
 fn prepare(
     reader: &Reader<'_>,
     request: &ReadRequest,
 ) -> Result<(ResolvedRead, ReadRecord, BlobHash), Error> {
-    if request.target.starts_with("file:") {
-        return Err(not_built("file-line lineage"));
-    }
-    let item = Reference::parse(&request.target).map_err(|error| Reason::BadReference {
-        text: request.target.clone(),
-        problem: error.to_string(),
-    })?;
-    if !item.is_message_item() {
-        return Err(Error::invalid_query(format!(
-            "trace reads a message, block, tool call, text span or file line, not {item}"
-        )));
-    }
-    let card = reader
-        .record_chain(&item)?
-        .ok_or_else(|| Error::not_found(&item))?;
+    let card = if let Some(file) = request.target.strip_prefix("file:") {
+        let (spec, line) = file
+            .rsplit_once("#L")
+            .ok_or_else(|| Error::invalid_query("file trace needs a line number"))?;
+        let line = line
+            .parse::<usize>()
+            .ok()
+            .filter(|line| *line > 0)
+            .ok_or_else(|| Error::invalid_query("invalid file line"))?;
+        let constrained = spec
+            .contains('@')
+            .then(|| Reference::parse(&format!("file:{spec}")))
+            .transpose()
+            .map_err(|error| Reason::BadReference {
+                text: request.target.clone(),
+                problem: error.to_string(),
+            })?;
+        let (path, commit) = match &constrained {
+            Some(Reference::File { path, commit }) => (path.as_str(), Some(commit.as_str())),
+            _ => (spec, None),
+        };
+        reader
+            .file_line_trace(path, commit, line)?
+            .ok_or_else(|| Error::not_found(&request.target))?
+    } else {
+        let item = Reference::parse(&request.target).map_err(|error| Reason::BadReference {
+            text: request.target.clone(),
+            problem: error.to_string(),
+        })?;
+        if !item.is_message_item() {
+            return Err(Error::invalid_query(format!(
+                "trace reads a message, block, tool call, text span or file line, not {item}"
+            )));
+        }
+        reader
+            .record_chain(&item)?
+            .ok_or_else(|| Error::not_found(&item))?
+    };
     let digest = BlobHash::of(&serde_json::to_vec(&card).map_err(Error::internal)?);
     let message = card
         .chain
@@ -49,7 +61,7 @@ fn prepare(
     reading.references = None;
     let record = ReadRecord::Presentation {
         parts: vec![ReadPart::Item(ReadItem {
-            source: Source::record(item.to_string()),
+            source: Source::record(card.item.to_string()),
             kind: ItemKind::Card {
                 card: Box::new(Card::Trace(Box::new(card))),
             },
