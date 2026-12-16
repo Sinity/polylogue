@@ -627,3 +627,27 @@ fn check_out_edit_check_in_preserves_moved_slots_and_inserts_new_text_once() {
     assert!(current.contains(first.split_once('@').unwrap().0));
     assert!(!current.contains("My proposal"));
 }
+
+#[test]
+fn markdown_import_and_checkout_checkin() {
+    let test = test_daemon::start("seed");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plan.md");
+    let import = || Call::new("import", json!({"paths":[path]})).answer(&test.daemon);
+    std::fs::write(
+        &path,
+        "# Plan\n\nSee [[Next steps]].\n\nA source.[^a]\n\n[^a]: [Outside](https://example.org/)\n",
+    )
+    .unwrap();
+    ok(import());
+    let copy = working_copy(&test, "page:plan");
+    let parsed = polylogue_model::markdown::parse_working_copy(&copy).unwrap();
+    assert_eq!(parsed.blocks.len(), 3, "{copy}");
+    assert!(copy.contains("[Next steps](page:next-steps)"), "{copy}");
+    assert!(copy.contains("[Outside](https://example.org/)"), "{copy}");
+    std::fs::write(&path, copy.replace("A source.", "Another source.")).unwrap();
+    ok(import());
+    let revised = working_copy(&test, "page:plan");
+    assert!(revised.contains("Another source."), "{revised}");
+    assert_eq!(revised.matches("Another source.").count(), 1);
+}

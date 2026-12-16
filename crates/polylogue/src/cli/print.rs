@@ -656,6 +656,7 @@ fn plan(found: &crate::resume::Plan) -> String {
 /// `import`: stored paths or the provider job.
 pub fn import(answer: &protocol::import::Answer, style: TextStyle) -> String {
     match answer {
+        protocol::import::Answer::Page(answer) => line(answer, style),
         protocol::import::Answer::Files(report) => {
             if report.imported.is_empty() && report.already_stored.is_empty() {
                 return json(report, style);

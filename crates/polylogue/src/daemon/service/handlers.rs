@@ -544,6 +544,32 @@ fn import_files(
         .iter()
         .map(|path| call.path(path, "import path"))
         .collect::<Result<Vec<_>, _>>()?;
+    if arguments.origin.is_none()
+        && let [file] = paths.as_slice()
+        && file
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
+            })
+        && !file.is_dir()
+    {
+        let source = std::fs::read_to_string(file).map_err(|error| {
+            Failure::bad_value(format!("cannot read {}: {error}", file.display()))
+        })?;
+        let stem = file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| Failure::bad_value("expected a Markdown file name"))?;
+        let mut rows = crate::daemon::verbs::page::markdown_import(
+            stem,
+            source,
+            &super::line::step_request(call.request_id, 0),
+        )?;
+        rows.dry_run = arguments.dry_run;
+        return super::line::Line::run(rows, call)
+            .map(|a| a.map(|page| protocol::import::Answer::Page(Box::new(page))));
+    }
     let d = call.daemon;
     let invocation = call.invocation;
     let Ok(inbox) = d.loop_tx.lock().map(|tx| tx.clone()) else {

@@ -558,6 +558,7 @@ fn repeated(rows: &Rows, call: &Call<'_>) -> Result<command_surface::RunnableReq
     {
         return Ok(request);
     }
+    request.operation = "rows".into();
     request.arguments = serde_json::to_value(rows).map_err(Failure::internal)?;
     Ok(request)
 }
@@ -1123,7 +1124,7 @@ fn chosen(
     })
 }
 
-fn step_request(line: &str, index: usize) -> String {
+pub(super) fn step_request(line: &str, index: usize) -> String {
     format!("{line}-{}", index + 1)
 }
 

@@ -148,6 +148,7 @@ pub mod import {
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
     #[serde(untagged)]
     pub enum Answer {
+        Page(Box<super::line::LineAnswer>),
         Files(Box<polylogue_engine::ImportReport>),
         Provider(crate::protocol::browser::ImportJobAnswer),
     }

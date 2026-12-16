@@ -469,12 +469,7 @@ fn parse_blocks(lines: &[&str], at: usize) -> Result<Vec<Block>, TextError> {
     for (comment, body) in parts {
         let text = body.join("\n").trim_matches('\n').trim_end().to_owned();
         let Some((line, words)) = comment else {
-            if !text.is_empty() {
-                blocks.push(Block {
-                    slot: None,
-                    body: BlockBody::New { text },
-                });
-            }
+            blocks.extend(markdown_blocks(&text));
             continue;
         };
         let slot = words
@@ -500,14 +495,7 @@ fn parse_blocks(lines: &[&str], at: usize) -> Result<Vec<Block>, TextError> {
                     },
                 });
                 let after = after.trim_matches('\n').trim_end();
-                if !after.is_empty() {
-                    blocks.push(Block {
-                        slot: None,
-                        body: BlockBody::New {
-                            text: after.to_owned(),
-                        },
-                    });
-                }
+                blocks.extend(markdown_blocks(after));
                 continue;
             }
             Some("text") => BlockBody::Text {
@@ -552,6 +540,115 @@ fn parse_blocks(lines: &[&str], at: usize) -> Result<Vec<Block>, TextError> {
         });
     }
     Ok(blocks)
+}
+
+/// Split only unmarked material. An existing note may contain any number
+/// of paragraphs, headings and code samples.
+pub fn markdown_blocks(source: &str) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    let mut depth = 0;
+    for (event, range) in Parser::new_ext(source, Options::ENABLE_FOOTNOTES).into_offset_iter() {
+        if matches!(event, Event::End(_)) {
+            depth -= 1;
+            continue;
+        }
+        let top = depth == 0;
+        if matches!(event, Event::Start(_)) {
+            depth += 1;
+        }
+        if !top {
+            continue;
+        }
+        let raw = source[range].trim_end();
+        if raw.is_empty() {
+            continue;
+        }
+        let body = match event {
+            Event::Start(Tag::Heading { level, .. }) => BlockBody::Heading {
+                level: level as u8,
+                text: raw
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .trim_start_matches('#')
+                    .trim()
+                    .to_owned(),
+            },
+            Event::Start(Tag::FootnoteDefinition(label)) => {
+                let mut attached = false;
+                for Block { body, .. } in &mut blocks {
+                    if let BlockBody::New { text } = body
+                        && text.contains(&format!("[^{label}]"))
+                    {
+                        text.push_str("\n\n");
+                        text.push_str(raw);
+                        attached = true;
+                    }
+                }
+                if attached {
+                    continue;
+                }
+                BlockBody::New { text: raw.into() }
+            }
+            _ => BlockBody::New { text: raw.into() },
+        };
+        blocks.push(Block { slot: None, body });
+    }
+    blocks
+}
+
+/// Normalize a file stem or wiki title to a Page name.
+pub fn page_name(title: &str) -> String {
+    title
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Rewrite wiki links in prose only. CommonMark keeps literal brackets in
+/// inline code, fenced examples and link destinations out of these ranges.
+pub fn wiki_links(source: &str) -> String {
+    let mut text = source.to_owned();
+    let mut prose: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut literal = 0;
+    for (event, range) in Parser::new_ext(source, Options::ENABLE_FOOTNOTES).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. }) => literal += 1,
+            Event::End(TagEnd::CodeBlock | TagEnd::Link | TagEnd::Image) => literal -= 1,
+            Event::Text(_) if literal == 0 => {
+                if let Some(last) = prose.last_mut()
+                    && last.end == range.start
+                {
+                    last.end = range.end;
+                } else {
+                    prose.push(range);
+                }
+            }
+            _ => {}
+        }
+    }
+    for range in prose.into_iter().rev() {
+        let mut rest = &source[range.clone()];
+        let mut out = String::new();
+        while let Some((before, after)) = rest.split_once("[[")
+            && let Some((target, tail)) = after.split_once("]]")
+        {
+            out.push_str(before);
+            let (name, label) = target.split_once('|').unwrap_or((target, target));
+            let name = page_name(name);
+            if name.is_empty() || before.ends_with('\\') {
+                out.push_str(&format!("[[{target}]]"));
+            } else {
+                out.push_str(&format!("[{label}](page:{name})"));
+            }
+            rest = tail;
+        }
+        out.push_str(rest);
+        text.replace_range(range, &out);
+    }
+    text
 }
 
 #[cfg(test)]
