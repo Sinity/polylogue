@@ -278,16 +278,16 @@ fn a_response_without_visible_text_ends_the_pending_prompt() {
     let id = "chatgpt:unavailable";
     let prompt = message_in(
         id,
-        "prompt",
+        "chatgpt:prompt",
         Role::User,
         T0,
         vec![Block::Text { text: "oak".into() }],
     );
-    let mut empty = message_in(id, "empty", Role::Assistant, T0 + 1, vec![]);
+    let mut empty = message_in(id, "chatgpt:empty", Role::Assistant, T0 + 1, vec![]);
     empty.model = Some("unknown-model".into());
     let mut reply = message_in(
         id,
-        "reply",
+        "chatgpt:reply",
         Role::Assistant,
         T0 + 2,
         vec![Block::Text {
