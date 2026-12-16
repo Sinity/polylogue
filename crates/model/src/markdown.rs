@@ -3,6 +3,8 @@
 use crate::{Reference, ReferenceError, annotation::LinkRole};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use std::collections::HashMap;
+mod markers;
+pub use markers::{MarkerLine, marker_lines};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextLink {

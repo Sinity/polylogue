@@ -61,6 +61,9 @@ macro_rules! verbs {
 
             /// The smallest tool that may run this step.
             pub fn access(&self) -> ToolAccess {
+                if crate::daemon::service::line::sends::acts(self) {
+                    return ToolAccess::Act;
+                }
                 match self {
                     $(Self::$variant(_) => <$verb as Verb>::ACCESS,)+
                 }
