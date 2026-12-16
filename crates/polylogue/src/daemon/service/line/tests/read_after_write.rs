@@ -11,15 +11,10 @@ use polylogue_store::{
 use polylogue_testkit::{Morrow, MorrowSet};
 use std::time::Duration;
 
-#[test]
-fn checkout_after_a_write_reads_the_alternate_search_entry() {
-    let morrow = Morrow::build(MorrowSet::Main);
-    let runtime = test_daemon::start_runtime(&morrow.root, morrow.config()).unwrap();
-    let daemon = &runtime.daemon;
-    let writer = &daemon.writer();
+fn translation(daemon: &crate::daemon::service::Daemon) -> NewAlternate {
     let source = "message:claude-code:c1000000-0000-4000-8000-000000000001";
     let part = "block:claude-code:c1000000-0000-4000-8000-000000000001#0";
-    let alternate = {
+    {
         let reader = daemon.reads.reader().unwrap();
         let hash = |text| {
             reader
@@ -42,8 +37,70 @@ fn checkout_after_a_write_reads_the_alternate_search_entry() {
                 body: "Załóż bibliotekę do parsowania dat.".into(),
             }],
         }
-    };
+    }
+}
 
+#[test]
+fn translated_message_keeps_the_original_beside_its_mapped_block() {
+    let d = test_daemon::start_over_morrow(&|_| {});
+    let daemon = &d.daemon;
+    let mut alternate = translation(daemon);
+    let message = alternate.source.clone();
+    let mut next = alternate.parts[0].clone();
+    next.body = "Druga część.".into();
+    alternate.parts.push(next);
+    daemon
+        .writer()
+        .archive()
+        .submit(
+            operator_request("translated".into(), UserWrite::Alternate { alternate }),
+            None,
+        )
+        .unwrap();
+    let original = "Set up a new Rust library crate";
+    for selection in [
+        &message[..],
+        "session:claude-code:7f3a2c10-0001-4000-8000-000000000001",
+    ] {
+        for (key, beside) in [
+            ("translation:pl", false),
+            ("translation:pl", true),
+            ("none", false),
+        ] {
+            let text = crate::mcp::tests::call(
+                daemon.archive.paths(),
+                "rows",
+                json!({
+                    "selection":selection,"steps":[{"verb":"read","alternate":key,"beside":beside}]
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            )
+            .unwrap();
+            assert_eq!(text.contains(original), key == "none" || beside, "{text}");
+            assert_eq!(text.contains("Załóż bibliotekę"), key != "none", "{text}");
+            if beside {
+                assert!(text.contains("| Original | Alternate |"), "{text}");
+            }
+            if key != "none" {
+                assert!(text.contains("translation:pl"), "{text}");
+                assert!(
+                    text.find("Załóż").unwrap() < text.find("Druga część").unwrap(),
+                    "{text}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn checkout_after_a_write_reads_the_alternate_search_entry() {
+    let morrow = Morrow::build(MorrowSet::Main);
+    let runtime = test_daemon::start_runtime(&morrow.root, morrow.config()).unwrap();
+    let daemon = &runtime.daemon;
+    let writer = &daemon.writer();
+    let alternate = translation(daemon);
     let index = rusqlite::Connection::open(daemon.archive.index_db()).unwrap();
     index.execute_batch("BEGIN IMMEDIATE").unwrap();
     let written = writer

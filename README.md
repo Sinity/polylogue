@@ -79,7 +79,7 @@ tools ([agents](docs/agents.md#mcp-server)).
 
 - [`docs/`](docs/README.md): the design, one page per area, starting with
   [architecture](docs/architecture.md).
-- [`docs/derived.md`](docs/derived.md): the derived-data reference, rendered
+- `polylogue help derived`: the derived-data reference, rendered
   from the declarations. Use `polylogue --help` and the MCP schemas for the
   commands in the current build.
 - [`AGENTS.md`](AGENTS.md): how work is done in this repository, its layout and

@@ -135,7 +135,16 @@ pub(crate) fn complete(
             reader.completion_values(bare_field, &value.prefix)?
         };
         for (rank, item) in found.iter().enumerate() {
-            counts.insert(item.value.clone(), item.count);
+            if bare_field == "project" {
+                let unit = if item.count == 1 {
+                    "session"
+                } else {
+                    "sessions"
+                };
+                descriptions.insert(item.value.clone(), format!("{} tagged {unit}", item.count));
+            } else {
+                counts.insert(item.value.clone(), item.count);
+            }
             value_order.entry(item.value.clone()).or_insert(rank);
         }
         fill_values(&mut catalog, &value.field, &found);
@@ -148,7 +157,11 @@ pub(crate) fn complete(
         if let Some(help) = descriptions.get(&value) {
             candidate.help = help.clone();
         } else if let Some(count) = counts.get(&value) {
-            candidate.help = format!("{count} occurrences");
+            candidate.help = if *count == 1 {
+                "1 occurrence".into()
+            } else {
+                format!("{count} occurrences")
+            };
         }
     }
     if requirements.value.is_some() {

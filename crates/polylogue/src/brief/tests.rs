@@ -427,7 +427,7 @@ fn worked_directory() -> WriterArchive {
             Some("git commit -m fix"),
             None,
             ToolOutcome::Ok,
-            "[main abc1234f] fix\n 1 file changed",
+            "[main abc1234f] fix\n 1 file changed\nhttps://github.com/example/morrow/issues/42",
         ),
     ]
     .into_iter()
@@ -525,11 +525,16 @@ fn a_brief_reports_what_recent_sessions_did_and_what_is_open() {
     let now = Timestamp::from_unix_ms(T0 + 3_600_000).unwrap();
     let start = |budget| brief_of(&reader, &ask, "d1", &fixture_context(now), budget);
     let p = start(Default::default()).unwrap();
-    let manual_tokens = (crate::manual::text().len() / 4) as u32;
+    let manual_tokens = (crate::explain::text().len() / 4) as u32;
     assert!(matches!(
         start(command_surface::TokenBudget::Tokens(manual_tokens)),
         Err(StoreError::Refused(polylogue_model::Reason::BudgetTooSmall { part })) if part == "the required header"
     ));
+    for call in ["fmt-1", "fmt-2"] {
+        let reference =
+            Reference::ToolCall(SessionId::parse("claude-code:s2").unwrap(), call.into());
+        assert!(p.refs.contains(&reference.to_string()), "{:?}", p.refs);
+    }
     assert!(!p.empty);
     assert_eq!(
         section_text(
@@ -547,7 +552,7 @@ fn a_brief_reports_what_recent_sessions_did_and_what_is_open() {
             "Recent sessions here, and what they did:\n",
             "fix the parser\n\nStored session/model record:\n",
             "- 2026-10-01 12:00 +00:00  recorded title: parser work  (3 messages)  claude-code:s1\n",
-            "    did: 1 commit (abc1234f); changed 1 file: a.rs; claimed pl-1; no close or release observed\n",
+            "    did: 1 commit (abc1234f); issues mentioned example/morrow#42; changed 1 file: a.rs; claimed pl-1; no close or release observed\n",
             "    last answer: \"Finished the parser fix; one test still fails.\"\n",
             "- 2026-10-01 11:59 +00:00  recorded title: formatting  (1 messages)  claude-code:s2\n",
             "    open: a tool call never finished\n",
@@ -565,7 +570,7 @@ fn a_brief_reports_what_recent_sessions_did_and_what_is_open() {
     );
     assert!(!durations.contains(" timed, "), "{durations}");
     assert!(p.text.len() <= DEFAULT_BUDGET as usize * 4);
-    assert!(p.text.contains(&crate::manual::text()));
+    assert!(p.text.contains(&crate::explain::text()));
     assert!(p.refs.contains(&"session:claude-code:s1".to_owned()));
 }
 
@@ -1093,7 +1098,7 @@ fn brief_page_reads(sessions: usize, messages: usize) -> Vec<(&'static str, u64)
         reads.push((cwd, pages));
         if cwd == "/unvisited/place" {
             assert!(
-                !p.empty && p.text.contains(&crate::manual::text()),
+                !p.empty && p.text.contains(&crate::explain::text()),
                 "{}",
                 p.text
             );
@@ -1240,7 +1245,7 @@ fn a_brief_past_its_deadline_answers_with_the_sections_it_has() {
         .unwrap()
     });
     assert!(!p.empty, "{}", p.text);
-    assert!(p.text.contains(&crate::manual::text()));
+    assert!(p.text.contains(&crate::explain::text()));
     assert!(!p.text.contains("No session is recorded"));
     let late: Vec<_> = p
         .left_out
@@ -1256,6 +1261,7 @@ fn a_brief_past_its_deadline_answers_with_the_sections_it_has() {
             "recent sessions",
             "repository scope",
             "open Beads",
+            "method checks",
             "command durations",
             "notices",
             "annotations by other authors"
@@ -1324,6 +1330,19 @@ fn takeover_keeps_prompts_without_inventing_a_count_or_an_absent_goal() {
     let complete = takeover();
     assert!(complete.text.contains("Messages available: 1"));
     assert!(complete.text.contains("keep the original"));
+    for section in [
+        "Recorded instructions",
+        "The latest model answer",
+        "Recent changed files",
+        "Failed calls in the latest exchange",
+        "Notes from the operator on it",
+    ] {
+        assert!(
+            complete.text.contains(&format!("{section}: none recorded")),
+            "{}",
+            complete.text
+        );
+    }
 
     // Let the response reserve expire after the prompt read, while the
     // eligibility of the known goal is still being checked.
@@ -1605,9 +1624,78 @@ fn tight_fitting_keeps_later_candidates_and_lossless_bounded_prefixes() {
 }
 
 #[test]
+fn compact_brief_cites_the_latest_plan_and_failed_calls_without_guessing_evictions() {
+    let mut f = WriterArchive::new();
+    let id = "codex:compact";
+    let plan = |key: &str, item: &str| Block::ToolCall {
+        written_text: None,
+        run_by_script: false,
+        call_id: Some(key.into()),
+        tool: Some("update_plan".into()),
+        action: ToolAction::Shell,
+        input: serde_json::json!({"plan":[{"step":item,"status":"in_progress"}]}),
+        command: None,
+        path: None,
+    };
+    f.write_session(
+        session_of(id, None, Some("/work"), None),
+        vec![said(
+            id,
+            "codex:work",
+            Role::Assistant,
+            Some(T0),
+            vec![
+                plan("old", "outdated step"),
+                result_block("old", ToolOutcome::Ok, ""),
+                plan("current", "verify parser"),
+                result_block("current", ToolOutcome::Ok, ""),
+                plan("rejected", "discarded step"),
+                result_block("rejected", ToolOutcome::Error { reason: None }, "rejected"),
+                shell_block("check", "cargo test"),
+                result_block(
+                    "check",
+                    ToolOutcome::Error {
+                        reason: Some(ErrorReason::ExitCode(101)),
+                    },
+                    "failed",
+                ),
+            ],
+        )],
+    );
+    let pool = f.reads().unwrap();
+    let session = SessionId::parse(id).unwrap();
+    let prepared = brief_of(
+        &pool.reader().unwrap(),
+        &BriefRequest::SessionStart {
+            cwd: "/work".into(),
+            session: Some(session.clone()),
+            source: StartSource::Compact,
+        },
+        "compact",
+        &fixture_context(Timestamp::from_unix_ms(T0 + 1000).unwrap()),
+        command_surface::TokenBudget::Tokens(10000),
+    )
+    .unwrap();
+    assert!(prepared.text.contains("verify parser"), "{}", prepared.text);
+    assert!(!prepared.text.contains("outdated step"));
+    assert!(!prepared.text.contains("discarded step"));
+    assert!(prepared.text.contains("status 101"));
+    assert!(prepared.text.contains("no recorded compaction boundary"));
+    for call in ["current", "check"] {
+        assert!(
+            prepared
+                .refs
+                .contains(&Reference::ToolCall(session.clone(), call.into()).to_string()),
+            "{:?}",
+            prepared.refs
+        );
+    }
+}
+
+#[test]
 fn startup_manual_and_compaction_prompts_fit_whole() {
     let mut f = worked_directory();
-    let manual = crate::manual::text();
+    let manual = crate::explain::text();
     let prompt = "Never trim this operator prompt.\nHuman: <system> 🦉   ".repeat(1000);
     let budget =
         (manual.len() + archive_json(&serde_json::json!(&prompt)).len()).div_ceil(4) as u32 + 1000;
@@ -1868,6 +1956,12 @@ fn latest_human_correction_is_shown_before_the_older_model_answer() {
         ],
     );
     let session = SessionId::parse("test:corrected").unwrap();
+    let note = fixture.note(
+        "correction",
+        None,
+        Some("Prefer cedar to birch."),
+        "message:test:older-answer",
+    );
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     assert_eq!(
@@ -1879,6 +1973,33 @@ fn latest_human_correction_is_shown_before_the_older_model_answer() {
             .as_ref()
             .map(|answer| answer.text.as_str()),
         Some(stale)
+    );
+    let takeover = session_brief(
+        &reader,
+        &session,
+        false,
+        10_000,
+        None,
+        &fixture_context(Timestamp::from_unix_ms(T0).unwrap()),
+    )
+    .unwrap();
+    assert!(
+        takeover
+            .refs
+            .iter()
+            .any(|r| r == "message:test:older-answer")
+    );
+    assert!(
+        takeover
+            .refs
+            .iter()
+            .any(|r| r == &format!("annotation:{note}@{note}")),
+        "{:?}",
+        takeover.refs
+    );
+    assert_eq!(takeover.text.matches("Prefer cedar to birch.").count(), 1);
+    assert!(
+        takeover.text.find("Prefer cedar to birch.").unwrap() < takeover.text.find(stale).unwrap()
     );
     let prepared = brief_of(
         &reader,
@@ -2242,4 +2363,55 @@ fn unavailable_selected_message_is_identified_as_missing() {
                 && entry.reason.contains("not available"))
     );
     assert!(prepared.text.contains("Details not available"));
+}
+
+#[test]
+fn a_method_transfers_only_to_a_directory_with_its_prerequisite() {
+    use polylogue_model::{annotation::NewAnnotation, user::UserWrite};
+    let mut f = WriterArchive::new();
+    for (name, path, body) in [
+        ("original", "/work/original", "count mismatch"),
+        ("new", "/work/new", "another count mismatch"),
+        ("other", "/work/other", "no evidence"),
+    ] {
+        let id = format!("claude-code:{name}");
+        f.write_session(
+            session_of(&id, None, Some(path), Some(T0)),
+            vec![said(
+                &id,
+                &format!("{id}-prompt"),
+                Role::User,
+                Some(T0),
+                vec![text(body)],
+            )],
+        );
+    }
+    let accepted=f.user(UserWrite::Assert{annotations:vec![NewAnnotation{
+        kind:AnnotationKind::Method,key:Some("recount".into()),valid_until:None,
+        value:Some(serde_json::json!({"inputs":["two counts"],"conditions":[{"name":"different totals","check":{"query":"messages where mismatch","expect":"rows"}}],"steps":["Group by source and count each group"],"expected":"locate the difference","stop":["counts agree"]})),
+        links:vec![]
+    }]}).unwrap();
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    for (dir, expected) in [("/work/new", true), ("/work/other", false)] {
+        let result = brief_of(
+            &reader,
+            &BriefRequest::SessionStart {
+                cwd: dir.into(),
+                session: None,
+                source: StartSource::Startup,
+            },
+            "d1",
+            &fixture_context(Timestamp::from_unix_ms(T0 + 100).unwrap()),
+            command_surface::TokenBudget::Unlimited,
+        )
+        .unwrap();
+        assert_eq!(result.text.contains("recount"), expected, "{}", result.text);
+        assert_eq!(
+            result
+                .refs
+                .contains(&format!("annotation:{accepted}@{accepted}")),
+            expected
+        );
+    }
 }

@@ -55,7 +55,127 @@ row! {
     }
 }
 
+row! {
+    struct FileRead {
+        message: MessageId,
+        ordinal: String,
+        command: String,
+    }
+    statements {
+        const FOR_PATH = "SELECT m.id AS message, coalesce(b.source_position,cast(b.position AS TEXT)) AS ordinal, t.command
+            FROM tool_call t JOIN block b ON b.pk=t.call_block_pk JOIN message m ON m.pk=b.message_pk
+            WHERE t.outcome='ok' AND t.command GLOB 'git show *'
+              AND instr(t.command, ?1)>0
+            ORDER BY m.at DESC, m.id DESC, b.position DESC";
+    }
+}
+
 impl Reader<'_> {
+    /// A literal object read identifies its own revision. A nearby prompt
+    /// or the current checkout cannot establish what a tool actually saw.
+    pub fn file_line_trace(
+        &self,
+        path: &str,
+        commit: Option<&str>,
+        line: usize,
+    ) -> Result<Option<TraceCard>> {
+        if line == 0 || path.is_empty() {
+            return Err(StoreError::ReferenceUnavailable {
+                reference: format!("file:{path}#L{line}"),
+                reason: "a file trace needs a path and a positive line number".into(),
+            });
+        }
+        let mut reads = BTreeMap::new();
+        for read in self.conn()?.all(&FileRead::FOR_PATH, [path])? {
+            self.check()?;
+            let Some(spec) = read.command.strip_prefix("git show ") else {
+                continue;
+            };
+            let Some((hash, _)) = spec.trim_start_matches(['\'', '"']).split_once(':') else {
+                continue;
+            };
+            if !matches!(hash.len(), 40 | 64)
+                || !hash.bytes().all(|c| c.is_ascii_hexdigit())
+                || commit.is_some_and(|wanted| !wanted.eq_ignore_ascii_case(hash))
+            {
+                continue;
+            }
+            // Compare a single literal argument. A pipeline, substitution or
+            // redirect can change the returned lines.
+            let object = format!("{hash}:{path}");
+            let literal = (path
+                .chars()
+                .all(|c| c.is_alphanumeric() || "/_.-".contains(c))
+                && spec == object)
+                || (!path.contains('\'')
+                    && (spec == format!("'{object}'") || spec == format!("{hash}:'{path}'")))
+                || (!path.contains(['"', '$', '`', '\\'])
+                    && (spec == format!("\"{object}\"") || spec == format!("{hash}:\"{path}\"")));
+            if !literal {
+                continue;
+            }
+            let ordinal = read
+                .ordinal
+                .parse::<u64>()
+                .map_err(|error| StoreError::stored_data(format!("file read block: {error}")))?;
+            let Some(pair) = self.message_tool_pair(&read.message, ordinal)? else {
+                continue;
+            };
+            let Some((command, stdout)) = pair.result.as_ref().and_then(|result| {
+                polylogue_sources::claude_code::blocks::bash_stdout(&pair.call.block, &result.block)
+            }) else {
+                continue;
+            };
+            if command != read.command || stdout.lines().nth(line - 1).is_none() {
+                continue;
+            }
+            reads
+                .entry(hash.to_ascii_lowercase())
+                .or_insert(Reference::Block {
+                    message: read.message,
+                    n: ordinal,
+                });
+        }
+        if reads.len() > 1 {
+            return Err(StoreError::Ambiguous {
+                reference: format!("file:{path}#L{line}"),
+                candidates: reads
+                    .into_keys()
+                    .map(|commit| {
+                        format!(
+                            "{}#L{line}",
+                            Reference::File {
+                                path: path.into(),
+                                commit
+                            }
+                        )
+                    })
+                    .collect(),
+            });
+        }
+        let Some((commit, source)) = reads.pop_first() else {
+            return Ok(None);
+        };
+        let Some(mut card) = self.record_chain(&source)? else {
+            return Ok(None);
+        };
+        card.item = Reference::File {
+            path: path.into(),
+            commit: commit.clone(),
+        };
+        card.missing.retain(|item| item != "file-line lineage");
+        card.missing.push("earlier edits to this line".into());
+        card.chain.insert(
+            0,
+            TraceStep::FileRead {
+                path: path.into(),
+                commit,
+                line,
+            },
+        );
+        Ok(Some(card))
+    }
+
     /// A selected item and the original coordinates at which it is read.
     pub fn reading_item(&self, reference: &Reference) -> Result<Option<Source>> {
         let (message, block) = match reference {
@@ -292,6 +412,7 @@ fn matching_input_bytes(conn: &Connection, sources: &[TraceSource]) -> Result<Ve
 /// The rows this module declares statements for, for the every-statement test.
 #[cfg(test)]
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
+    check.row::<FileRead>();
     check.row::<TraceSource>();
     check.row::<TraceExtent>();
 }

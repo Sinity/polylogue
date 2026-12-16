@@ -175,8 +175,8 @@ pub fn validate_links<'a>(
         return Err(InvalidAnnotation::RevisionFamilies);
     }
     // A relation is a statement about the revision it relates to.
-    if let Some((role, reference)) = relations
-        .into_iter()
+    if let Some(&(role, reference)) = relations
+        .iter()
         .find(|(_, reference)| !about.contains(reference))
     {
         return Err(InvalidAnnotation::RelationWithoutAbout {
@@ -205,6 +205,16 @@ pub fn validate_links<'a>(
         About::Span if !matches!(about.as_slice(), [Reference::Span { .. }]) => {
             Some("exactly one span")
         }
+        About::SessionOrReply => match about.as_slice() {
+            [Reference::Session(_)] => None,
+            [target]
+                if exact_annotation(target)
+                    && relations.contains(&(LinkRole::RepliesTo, target)) =>
+            {
+                None
+            }
+            _ => Some("one session or the exact annotation revision it answers"),
+        },
         About::Session if !matches!(about.as_slice(), [Reference::Session(_)]) => {
             Some("exactly one session")
         }

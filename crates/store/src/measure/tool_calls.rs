@@ -2,9 +2,11 @@
 //! the commands whose latest run in a repository failed.
 
 use super::Selection;
+use crate::row::{Rows as _, Statement, row};
 use crate::{Reader, Result};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
+use std::ops::ControlFlow;
 
 /// Tool outcomes kept apart: they never collapse into one success figure.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -252,35 +254,25 @@ pub struct FailingCommand {
 /// Every repository's unresolved commands in the selection, most recent first.
 pub fn failing_commands(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<FailingCommand>> {
     let (cond, params) = selection.condition();
-    let no_match_programs = polylogue_model::command::NO_MATCH_PROGRAMS
-        .iter()
-        .map(|program| format!("'{program}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let runs = crate::session_sql::command_runs(&cond);
+    let order = crate::session_sql::RUN_ORDER;
+    // A session's latest known clock positions its untimed successors among
+    // other sessions. Preserve the actual (possibly absent) time in the reply.
     let sql = format!(
-        "WITH runs AS (
-           SELECT coalesce(s.repo_root, 'cwd:' || s.cwd) AS repository, s.repo AS repo,
-                  t.command_norm AS command, t.outcome, t.exit_code, coalesce(t.at, m.at) AS at,
-                  t.pk AS call, s.id AS session
-           FROM tool_call t JOIN block b ON b.pk = t.call_block_pk
-           JOIN message m ON m.pk = b.message_pk JOIN session s ON s.pk = t.session_pk
-           WHERE t.command_norm IS NOT NULL AND t.outcome IN ('ok', 'error')
-             AND NOT (t.exit_code IS 1 AND (
-                 substr(t.command_norm, 1, instr(t.command_norm || ' ', ' ') - 1)
-                   IN ({no_match_programs}) OR t.command_norm = 'git grep'))
-             AND coalesce(s.repo_root, s.cwd) IS NOT NULL AND {cond}),
+        "WITH runs AS ({runs}), placed AS (
+           SELECT *, max(at) OVER (PARTITION BY session,command ORDER BY {order}) AS anchor
+           FROM runs WHERE repository IS NOT NULL),
          ranked AS (
-           SELECT *, row_number() OVER (PARTITION BY repository, command
-                                         ORDER BY at DESC NULLS LAST, call DESC) AS rn,
-                  max(CASE WHEN outcome = 'ok' THEN at END)
-                    OVER (PARTITION BY repository, command) AS last_ok
-           FROM runs)
-         SELECT repository, repo, command, at, session, exit_code, last_ok,
-                (SELECT count(*) FROM runs r WHERE r.repository = ranked.repository
-                   AND r.command = ranked.command AND r.outcome = 'error'
-                   AND (ranked.last_ok IS NULL OR r.at > ranked.last_ok))
-         FROM ranked WHERE rn = 1 AND outcome = 'error'
-         ORDER BY at DESC NULLS LAST, repository, command"
+           SELECT *, lead(outcome) OVER w AS following,
+                  sum(outcome='ok') OVER w AS successes,
+                  max(CASE WHEN outcome='ok' THEN at END) OVER w AS last_ok
+           FROM placed WINDOW w AS (PARTITION BY repository,command ORDER BY anchor,session,{order})),
+         counted AS (
+           SELECT *, sum(outcome='error') OVER (PARTITION BY repository,command,successes) AS failures
+           FROM ranked)
+         SELECT repository,repo,command,at,session,exit_code,last_ok,failures
+         FROM counted WHERE following IS NULL AND outcome='error'
+         ORDER BY at DESC NULLS LAST,repository,command"
     );
     let mut stmt = reader.conn()?.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(params), |r| {
@@ -296,4 +288,237 @@ pub fn failing_commands(reader: &Reader<'_>, selection: &Selection) -> Result<Ve
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+row! {
+    struct AttemptPair {
+        session: String,
+        cwd: Option<String>,
+        command: String,
+        first_message: String,
+        first_position: i64,
+        first_call: Option<String>,
+        first_at: Option<i64>,
+        message: String,
+        position: i64,
+        call_id: Option<String>,
+        at: Option<i64>,
+        outcome: String,
+        session_pk: i64,
+        first_order: Vec<u8>,
+        session_order: Vec<u8>,
+        first_ordinal: String,
+    }
+}
+
+row! {
+    #[derive(Serialize)]
+    pub struct Edit {
+        pub message: String,
+        pub position: i64,
+        pub path: Option<String>,
+    }
+    statements {
+        const BETWEEN = "SELECT m.id AS message,b.position,t.path FROM message m JOIN block b ON b.message_pk=m.pk
+           JOIN tool_call t ON t.call_block_pk=b.pk
+         WHERE m.session_pk=?1 AND (m.session_order,m.id,b.position)>(?2,?3,?4)
+           AND (m.session_order,m.id,b.position)<(?5,?6,?7)
+           AND t.action IN ('file_edit','file_write')
+         ORDER BY m.session_order,m.id,b.position";
+    }
+}
+
+row! {
+    struct Charges {
+        model_cost_nusd: Option<i64>,
+        unpriced_responses: u64,
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct RunRef {
+    pub message: String,
+    pub position: i64,
+    pub call_id: Option<String>,
+    pub at: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Rerun {
+    pub session: String,
+    pub cwd: Option<String>,
+    pub command: String,
+    pub failed: RunRef,
+    pub next_attempt: RunRef,
+    pub outcome: &'static str,
+    pub elapsed_ms: Option<i64>,
+    pub parties: Option<Vec<super::time::PartyTime>>,
+    pub error_line: Option<String>,
+    pub matched_terms: usize,
+    pub edits: Vec<Edit>,
+    pub model_cost_nusd: Option<i64>,
+    pub unpriced_responses: u64,
+}
+
+fn attempt_pairs(runs: &str) -> Statement<AttemptPair> {
+    let order = crate::session_sql::RUN_ORDER;
+    Statement::built(format!(
+        "WITH runs AS ({runs}), pairs AS (
+          SELECT *, lag(outcome) OVER w AS prior, lag(session_order) OVER w AS first_order,
+             lag(message) OVER w AS first_message,lag(position) OVER w AS first_position,
+             lag(ordinal) OVER w AS first_ordinal,lag(call_id) OVER w AS first_call,lag(at) OVER w AS first_at
+          FROM runs WINDOW w AS (PARTITION BY session,command ORDER BY {order}))
+         SELECT session,cwd,command,first_message,first_position,first_call,first_at,
+                message,position,call_id,at,outcome,session_pk,first_order,session_order,first_ordinal
+         FROM pairs WHERE prior='error' ORDER BY session,{order}"
+    ))
+}
+
+fn charges() -> Statement<Charges> {
+    Statement::built(format!(
+        "SELECT sum({cost}) AS model_cost_nusd, count(*)-count({cost}) AS unpriced_responses FROM message m
+         WHERE m.session_pk=?1 AND (m.session_order,m.id)>(?2,?3)
+           AND (m.session_order,m.id)<=(?4,?5)
+           AND {response}",
+        cost = crate::cost::COST,
+        response = super::usage::own_responses()
+    ))
+}
+
+#[cfg(test)]
+pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
+    check.row::<Edit>();
+    let pairs = attempt_pairs(&crate::session_sql::command_runs("1"));
+    crate::row::check_reads::<AttemptPair>("reruns", &check.conn.prepare(pairs.sql()).unwrap())
+        .unwrap();
+    crate::row::check_reads::<Charges>(
+        "rerun charges",
+        &check.conn.prepare(charges().sql()).unwrap(),
+    )
+    .unwrap();
+}
+
+/// Each edge of a failure chain. A pass ends the chain without implying
+/// which intervening action, if any, caused it.
+pub fn reruns(reader: &Reader<'_>, selection: &Selection, query: &str) -> Result<Vec<Rerun>> {
+    let (cond, params) = selection.condition();
+    let runs = crate::session_sql::command_runs(&cond);
+    let conn = reader.conn()?;
+    let pairs = attempt_pairs(&runs);
+    // Charge the response asking for the next attempt once, excluding the original
+    // failed request. Two calls in a single response add no new charge.
+    let costs = charges();
+    let terms = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut timeline = None;
+    let mut result = Vec::new();
+    // The visit pairs every failed call with its rerun; it never stops early.
+    let _flow = conn.each(&pairs, rusqlite::params_from_iter(params), |row| {
+        let failed = RunRef {
+            message: row.first_message,
+            position: row.first_position,
+            call_id: row.first_call,
+            at: row.first_at,
+        };
+        let next_attempt = RunRef {
+            message: row.message,
+            position: row.position,
+            call_id: row.call_id,
+            at: row.at,
+        };
+        let session_pk = row.session_pk;
+        let start = row.first_order;
+        let end = row.session_order;
+        let command = row.command;
+        let mut error_line = None;
+        let mut matched_terms = 0;
+        if !terms.is_empty() {
+            let message = polylogue_model::MessageId::parse(&failed.message)
+                .map_err(|e| crate::StoreError::stored_data(e.to_string()))?;
+            let ordinal = row.first_ordinal.parse().map_err(|error| {
+                crate::StoreError::stored_data(format!(
+                    "invalid call ordinal {:?}: {error}",
+                    row.first_ordinal
+                ))
+            })?;
+            error_line = reader
+                .message_tool_pair_header(&message, ordinal)?
+                .and_then(|pair| pair.error_line);
+            let text =
+                format!("{} {}", command, error_line.as_deref().unwrap_or_default()).to_lowercase();
+            let words = text
+                .split(|c: char| !c.is_alphanumeric())
+                .collect::<std::collections::BTreeSet<_>>();
+            matched_terms = terms
+                .iter()
+                .filter(|term| words.contains(term.as_str()))
+                .count();
+            if matched_terms == 0 || row.outcome != "ok" {
+                return Ok(ControlFlow::Continue(()));
+            }
+        }
+        let parties = if let Some((a, b)) = failed.at.zip(next_attempt.at).filter(|(a, b)| b >= a) {
+            let intervals = match &timeline {
+                Some((pk, intervals)) if *pk == session_pk => intervals,
+                _ => {
+                    &timeline
+                        .insert((session_pk, super::time::Timeline::read(conn, session_pk)?))
+                        .1
+                }
+            };
+            Some(intervals.between(a, b))
+        } else {
+            None
+        };
+        let changes = conn.all(
+            &Edit::BETWEEN,
+            rusqlite::params![
+                session_pk,
+                start,
+                failed.message,
+                failed.position,
+                end,
+                next_attempt.message,
+                next_attempt.position
+            ],
+        )?;
+        let Charges {
+            model_cost_nusd,
+            unpriced_responses,
+        } = conn.one(
+            &costs,
+            rusqlite::params![session_pk, start, failed.message, end, next_attempt.message],
+        )?;
+        result.push(Rerun {
+            session: row.session,
+            cwd: row.cwd,
+            command,
+            parties,
+            error_line,
+            matched_terms,
+            elapsed_ms: failed
+                .at
+                .zip(next_attempt.at)
+                .and_then(|(a, b)| b.checked_sub(a))
+                .filter(|d| *d >= 0),
+            failed,
+            next_attempt,
+            outcome: if row.outcome == "ok" {
+                "later passed"
+            } else {
+                "failed again"
+            },
+            edits: changes,
+            model_cost_nusd,
+            unpriced_responses,
+        });
+        Ok(ControlFlow::Continue(()))
+    })?;
+    if !terms.is_empty() {
+        result.sort_by_key(|r| std::cmp::Reverse((r.matched_terms, r.failed.at)));
+    }
+    Ok(result)
 }

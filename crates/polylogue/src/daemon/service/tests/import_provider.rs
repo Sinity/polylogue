@@ -21,12 +21,30 @@ fn import_provider_cancel_stops_job() {
     // Starting again while it runs shows the same job.
     let again = crate::test_answers::ok(import(&d, json!({"paths": ["chatgpt"]})));
     assert_eq!(again["job"]["id"], id.as_str());
-    assert_eq!(claim(&d, "ext-1")["job"]["id"], id.as_str());
+    let claimed = claim(&d, "ext-1");
+    assert_eq!(claimed["job"]["id"], id.as_str());
+    let check = || {
+        Call::new(
+            "internal import check",
+            json!({"id":id,"by":"ext-1","generation":claimed["claim"]["generation"]}),
+        )
+        .answer(&d.daemon)
+    };
+    assert!(
+        crate::test_answers::ok(check())["expires_in_ms"]
+            .as_i64()
+            .unwrap()
+            > 0
+    );
 
     let cancelled =
         crate::test_answers::ok(import(&d, json!({"paths": ["chatgpt"], "cancel": true})));
     assert_eq!(cancelled["job"]["id"], id.as_str());
     assert_eq!(cancelled["job"]["status"], "cancelled");
+    assert_eq!(
+        crate::test_answers::refusal(check()).code.as_deref(),
+        Some("job_ended")
+    );
     // Nothing is left to hand out or to cancel.
     assert_eq!(claim(&d, "ext-1")["job"], Value::Null);
     let refused =

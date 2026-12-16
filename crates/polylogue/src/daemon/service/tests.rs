@@ -99,6 +99,42 @@ fn encoded(page: &polylogue_model::read::ReadPage, format: polylogue_render::For
 }
 
 #[test]
+fn changes_view_shows_repository_at_each_recorded_prompt() {
+    let seed = |home: &std::path::Path| {
+        let spool = test_daemon::engine_config(home.to_owned())
+            .spool_dir(polylogue_sources::hook_spool::ORIGIN);
+        std::fs::create_dir_all(&spool).unwrap();
+        let mut records = String::new();
+        for (n, observation) in [
+            serde_json::json!({"repo_state":{"head":"a".repeat(40),"branch":"main","changed_paths":["src/main.rs"],"status_digest":"example"}}),
+            serde_json::json!({"unstated":["repository state: earlier deadline"]}),
+            serde_json::json!({"repo_state":{"head":"b".repeat(40),"branch":"main","changed_paths":[],"status_digest":"empty"}}),
+            serde_json::json!({"repo_state":{"unavailable":"checkout offline"}}),
+        ].into_iter().enumerate() {
+            let mut record = serde_json::json!({
+                "at_ns":1_790_856_000_000_000_000u64 + n as u64 * 1_000_000_000,
+                "event":"UserPromptSubmit", "provider":"claude-code","session_id":"s1",
+                "payload":{"session_id":"s1","prompt":"do not include this prose"}
+            });
+            record.as_object_mut().unwrap().extend(observation.as_object().unwrap().clone());
+            records.push_str(&record.to_string());
+            records.push('\n');
+        }
+        std::fs::write(spool.join("session-events.ndjson"), records).unwrap();
+    };
+    let d = test_daemon::start_with_sources_and_workers("prompt", &seed, 0, 2);
+    let page = typed(read(&d.daemon, "changes", "json", None, None));
+    let rendered = encoded(&page, polylogue_render::Format::Markdown);
+    let first = rendered.find(&"a".repeat(40)).expect("first prompt HEAD");
+    let second = rendered.find(&"b".repeat(40)).expect("second prompt HEAD");
+    let earlier = rendered.find("earlier deadline").unwrap();
+    assert!(first < earlier && earlier < second);
+    assert!(rendered.contains("checkout offline"));
+    assert!(rendered.contains("src/main.rs"));
+    assert!(!rendered.contains("do not include this prose"));
+}
+
+#[test]
 fn a_read_honours_its_view_format_and_budget() {
     use polylogue_model::read::{ItemKind, View};
     let w = test_daemon::start("a prompt long enough to need two pages of one token each");

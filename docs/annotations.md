@@ -70,7 +70,7 @@ Kinds are one closed declaration in the `model` crate. Each states the key's mea
 | `tag` | tag name | optional `{value?, confidence?}` | one per (about, key, value) | anything | `tag` | `::tag` |
 | `highlight` | colour name | optional text | many | a `span:` | `note --as highlight` | `::highlight` |
 | `title` | — | text | one per about | a session | `note --as title` (with `--rename`, also renamed in the provider for a web chat) | `::title` |
-| `outcome` | — | `solved`, `partial` or `abandoned` | one per about | a session | `note --as outcome` | `::outcome` |
+| `outcome` | — | `solved`, `partial` or `abandoned` | one per about | a session or the exact revision it answers with `replies_to` ([forecasts](judging.md#forecasts)) | `note --as outcome` | `::outcome` |
 | `hidden` | — | optional reason | one per about | a session | `note --as hidden` | — |
 | `claim` | optional label | text, optional `check` ([Checked claims](#checked-claims)) | many | anything | `note --as claim` | `::claim` |
 | `finding` | optional label | text | many | anything; `derived_from` the `result:` or `query:` it rests on | `note --as finding` | `::finding` |
@@ -205,7 +205,7 @@ The archive commits each authored step and its association to the accepted line 
 |---|---|---|---|
 | `note`, `claim`, `finding`, `decision`, `lesson`, `question`, `goal`, `problem`, `handoff`, `correction` | what it is about | the text | `polylogue @2 note 'flaky because the clock is real' --as finding` |
 | `title` | a session | the title | `polylogue latest note 'Back off on 429' --as title` |
-| `outcome` | a session | `solved`, `partial` or `abandoned` | `polylogue latest note solved --as outcome` |
+| `outcome` | a session or the exact revision it answers | `solved`, `partial` or `abandoned` | `polylogue latest note solved --as outcome` |
 | `hidden` | a session | why it is hidden | `polylogue @4 note 'test run' --as hidden` |
 | `highlight` | a `span:` reference | the colour | `polylogue span:message:01JB7Q2M#c=10-80 note yellow --as highlight` |
 | `translation:LANG`, `transliteration:LANG`, `simplification`, `summary` | a message, or a session or page with `--parts FILE\|-` (one part per message or per annotation the page shows, as lines) | the text, or `''` with `--parts` | `polylogue @3 note '' --as translation:pl --parts parts.jsonl` |
@@ -255,13 +255,31 @@ On rows that are not annotations or alternates, the refusal gives an executable 
 
 ### Annotation lines
 
-A batch of different annotations about different rows is a file of annotation lines brought in with `polylogue import FILE`: each JSON line names its kind, key, value, links and optional request ID; each line is checked first, bad lines are reported by number and not written, and good lines share one request and one origin, so the returned undo command withdraws just the revisions they created. Moving user state between archives (`read --to DIR`, then `import`) is [primary-mode.md](primary-mode.md#moving-user-state).
+Use `polylogue import-lines - < notes.jsonl` or a single `import-lines` step with
+`lines` containing the same newline-delimited JSON. Each nonblank line
+names its own targets. For example,
+
+```sh
+polylogue import-lines '{"kind":"finding","value":"Clock drift","links":[{"role":"about","reference":"session:codex:example"}]}'
+```
+
+The reply lists accepted line numbers and individual input errors. The
+line request binds the input digest. Only valid statements enter the
+authored step. They share the caller's authorship, one request ID and one
+undo command. Invalid JSON, values, links and Markdown are refused before
+submission. Constraints that depend on the archive, such as a changed
+revision or a missing rubric, are checked together in the writer transaction.
+For moving existing user state see [bundle import](primary-mode.md#moving-user-state).
 
 ## Checked claims
 
 A `claim` or `finding` may carry `--check QUERY --expect E`, where `E` is `rows`, `no_rows`, `count OP N` or `agg OP N`. The check is evaluated at read over the current archive and shown beside the annotation everywhere as `holds`, `fails` (with the rows it returned), `unknown` (the reply was incomplete or depends on data not collected) or `unchecked`.
 
-- A check is a fact about the archive, not a verdict; `holds` accepts nothing.
+- Annotation readings key checks by revision ID beside the immutable record.
+  They use the viewer’s query context. A failing check shows the first eight
+  result rows and whether more exist. Run the stored query to continue.
+  An aggregate comparison requires one scalar summary. A check never accepts
+  a proposal.
 - `status` counts operator-accepted claims whose check now fails.
 - A `claim` or `question` may carry `outcomes: [{observation, implies}]`: the possible results of the next check and what each would mean.
 - "Claim" in Polylogue means this kind and nothing else. A task someone has taken in a task tracker is a "task".
@@ -404,7 +422,7 @@ The client process gathers its identity and sends it as `caller` in the request 
 
 | Channel | Author |
 |---|---|
-| **MCP**, the agents' primary channel (`polylogue mcp`, a child of the harness) | At start: `CLAUDE_CODE_SESSION_ID` gives `claude-code:<id>`; `CODEX_THREAD_ID` gives `codex:<id>`; `HERMES_SESSION_ID` is resolved through Hermes's state database; otherwise the parent executable names the harness, giving `agent:<origin>`. When hooks are installed, the hook spool's latest `SessionStart` for the server's parent pid wins over the start-up variable, so resumed and cleared sessions are followed. Per call, for Claude Code: `_meta["claudecode/toolUseId"]` is joined to the spooled `PreToolUse` with that `tool_use_id`; when that event carries `agent_id`, the author is the subagent's session (`claude-code:agent-<agent_id>`; for Codex, `codex:<agent_id>`), otherwise its `session_id`, by the one rule that decides whose a hook event is ([session-control.md](session-control.md#the-mailbox)); `self` in that call names the same session. When that rule decides no session (a subagent of a harness without a subagent rule), the author is `agent:<harness>` and `self` names no session: the call is never taken for the session the process started under. MCP writes are never `operator`. |
+| **MCP**, the agents' primary channel (`polylogue mcp`, a child of the harness) | At start: `CLAUDE_CODE_SESSION_ID` gives `claude-code:<id>`; `CODEX_THREAD_ID` gives `codex:<id>`; `HERMES_SESSION_ID` is resolved through Hermes's state database; otherwise the parent executable names the harness, giving `agent:<origin>`. A persistent connection follows the parent's latest recorded `SessionStart` across resumes and clears when the process start is known, the harness is unambiguous and the call names no session. That observation supersedes the startup variable only for the same process lifetime. A reused PID cannot inherit it. After `SessionEnd` there is no current session until the next start. A matching open tool call takes precedence, including a subagent's call. These rules apply both to the author of a write and to `self` in a brief. Per call, for Claude Code: `_meta["claudecode/toolUseId"]` is joined to the spooled `PreToolUse` with that `tool_use_id`; when that event carries `agent_id`, the author is the subagent's session (`claude-code:agent-<agent_id>`; for Codex, `codex:<agent_id>`), otherwise its `session_id`, by the one rule that decides whose a hook event is ([session-control.md](session-control.md#the-mailbox)); `self` in that call names the same session. When that rule decides no session (a subagent of a harness without a subagent rule), the author is `agent:<harness>` and `self` names no session: the call is never taken for the session the process started under. MCP writes are never `operator`. |
 | **CLI**, the second channel | Harness identities come from the environment (`CLAUDE_CODE_SESSION_ID` with `CLAUDE_PID`; `CODEX_THREAD_ID` with `CODEX_TOOL_CALL_ID`; `HERMES_SESSION_ID`; `GEMINI_CLI=1`, which has no session). With several present, the nearest harness ancestor in the process tree wins; with several and no harness ancestor, `unattributed`. A harness ancestor is recognised by its executable or by the harness variables it set in the processes below it (an ancestor whose own environment lacks the `CLAUDECODE`, `CODEX_THREAD_ID`, `HERMES_SESSION_ID` or `GEMINI_CLI=1` its children carry), and the harness pid is that ancestor's. A CLI write from a Claude subagent's Bash call is attributed to the main session: Claude Code exports no tool-call ID to the commands it runs, and several subagents' Bash calls can be open at once in one process, so nothing ties the command to its call. A subagent that wants a write recorded as its own makes it over MCP. With no harness identity, a controlling terminal gives `operator`; no terminal gives `script:<unit>` when the process's cgroup names a unit, else `unattributed`. |
 | **Web UI and HTTP API** | For a request that writes, the daemon finds the process holding the other end of the connection (TCP has no peer credential: the connection's entry in `/proc/net/tcp` names the socket, and the process with a descriptor on it holds it) and reads its evidence as it reads a Unix socket peer's. Harness variables or a harness ancestor give that agent; a process with no harness identity, as a browser has, gives `operator`; a process that cannot be found (it exited, `/proc` hides it, or the connection comes from another machine to a listener bound off loopback) gives `unattributed`. `via: web` in each case. Nothing the request says counts: a `session` named in its body binds `self` only. A request that only reads records no author. Agents are directed to MCP. |
 | **Browser extension** | `operator`, `via: extension`, for acts in the extension's own UI. Acts it performs for a request (a turn sent to a web chat, a provider import) carry the requester's author from the request record ([extension.md](extension.md#authorship-from-the-extension)). |

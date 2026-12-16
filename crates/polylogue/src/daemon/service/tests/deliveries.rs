@@ -267,6 +267,17 @@ fn a_brief_and_its_receipt_answer_while_the_writer_is_held_and_commit_after() {
     assert!(recorded(&d));
 }
 
+fn assert_only_compaction_boundary(compact: &serde_json::Value) {
+    let prepared = &compact["prepared"];
+    let text = prepared["text"].as_str().unwrap();
+    assert!(text.contains("no recorded compaction boundary"), "{text}");
+    assert_eq!(
+        prepared["refs"],
+        serde_json::json!(["session:claude-code:newcomer"])
+    );
+    assert_eq!(prepared["left_out"], serde_json::json!([]));
+}
+
 #[test]
 fn a_compaction_brief_right_after_a_startup_brief_reports_only_what_changed_since() {
     let d = daemon_with_a_project();
@@ -291,10 +302,8 @@ fn a_compaction_brief_right_after_a_startup_brief_reports_only_what_changed_sinc
     let text = compact["prepared"]["text"].as_str().unwrap();
     assert!(text.contains("Changes since your last brief at"), "{text}");
     assert!(!text.contains("claude-code:s9"), "{text}");
-    assert!(text.contains("Nothing changed."), "{text}");
-    assert!(text.contains(&crate::manual::text()), "{text}");
-    assert_eq!(compact["prepared"]["refs"], serde_json::json!([]));
-    assert_eq!(compact["prepared"]["left_out"], serde_json::json!([]));
+    assert!(text.contains(&crate::explain::text()), "{text}");
+    assert_only_compaction_boundary(&compact);
     // The protected compaction manual is still handed over without a delta.
     assert_eq!(compact["prepared"]["empty"], false, "{text}");
     pause.release();
@@ -601,8 +610,7 @@ fn a_pending_brief_does_not_hide_a_note_committed_after_it_was_prepared() {
         !compact_text.contains("the otter release needs release notes"),
         "{compact_text}"
     );
-    assert_eq!(compact["prepared"]["refs"], serde_json::json!([]));
-    assert_eq!(compact["prepared"]["left_out"], serde_json::json!([]));
+    assert_only_compaction_boundary(&compact);
     let text = resume["prepared"]["text"].as_str().unwrap();
     assert!(
         text.contains("the otter release needs release notes"),
@@ -764,13 +772,12 @@ fn a_receipt_sent_while_the_writer_is_busy_is_committed_by_the_stop_and_read_by_
     assert_eq!(status["pending_writes"]["delivery_outcomes"], 1);
     let compact = brief(&d, "busy-delivery-compact", StartSource::Compact);
     assert!(
-        compact["prepared"]["text"]
+        !compact["prepared"]["text"]
             .as_str()
             .unwrap()
-            .contains("Nothing changed.")
+            .contains("the otter release needs a signed tag")
     );
-    assert_eq!(compact["prepared"]["refs"], serde_json::json!([]));
-    assert_eq!(compact["prepared"]["left_out"], serde_json::json!([]));
+    assert_only_compaction_boundary(&compact);
     // Release the writer only once shutdown has cancelled normal reads.
     let stop = d.daemon.archive.stop().clone();
     let pause = std::sync::Mutex::new(Some(pause));

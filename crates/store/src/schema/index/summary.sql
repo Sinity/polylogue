@@ -138,3 +138,14 @@ CREATE TABLE pull_request_link (
   row_key           BLOB,
   PRIMARY KEY (session_pk, repo, number)
 ) STRICT, WITHOUT ROWID;
+
+-- First tool output mentioning a GitHub issue, including failed checks.
+CREATE TABLE issue_link (
+  session_pk        INTEGER NOT NULL REFERENCES session(pk),
+  repo              TEXT NOT NULL,
+  number            INTEGER NOT NULL,
+  evidence_block_pk INTEGER NOT NULL REFERENCES block(pk) ON DELETE CASCADE,
+  row_key           BLOB NOT NULL,
+  PRIMARY KEY (session_pk, repo, number)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX issue_link_block ON issue_link(evidence_block_pk);

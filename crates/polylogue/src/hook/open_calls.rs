@@ -25,6 +25,7 @@ struct Process {
     primary: Cursor,
     fallback: Cursor,
     calls: BTreeMap<String, Open>,
+    latest_start: Option<OpenCall>,
 }
 
 /// An open tool call and, for a shell call, the command it runs.
@@ -37,6 +38,8 @@ struct Open {
 /// Whose an open tool call is.
 #[derive(Clone)]
 enum OpenCall {
+    /// The process changed session without restarting its MCP client.
+    Started(AgentSession),
     /// The session its hook event belongs to for authorship.
     Session(HookCall),
     /// A call of `harness` whose session no rule decides: a subagent of a
@@ -47,6 +50,7 @@ enum OpenCall {
 impl OpenCall {
     fn harness(&self) -> &Harness {
         match self {
+            Self::Started(session) => &session.harness,
             Self::Session(call) => &call.identity.session.harness,
             Self::Undecided(harness) => harness,
         }
@@ -130,9 +134,16 @@ impl OpenCalls {
     pub fn author(&self, caller: &CallerEvidence, via: Via) -> CallAuthor {
         let open = caller
             .harness_pid
-            .and_then(|pid| self.open_call(&ProcessKey::for_pid(pid), caller));
+            .and_then(|pid| self.open_call(&ProcessKey::for_pid(pid), caller, via == Via::Mcp));
         let mut hook = None;
         let authorship = match open {
+            Some(OpenCall::Started(session)) => {
+                let current = CallerEvidence {
+                    session: Some(session),
+                    ..caller.clone()
+                };
+                command_surface::author_of(&current, via, None)
+            }
             Some(OpenCall::Session(call)) => {
                 let authorship = command_surface::author_of(caller, via, Some(&call.identity));
                 hook = Some(call);
@@ -180,9 +191,9 @@ impl OpenCalls {
         key: &ProcessKey,
         caller: &CallerEvidence,
     ) -> Option<HookIdentity> {
-        match self.open_call(key, caller)? {
+        match self.open_call(key, caller, false)? {
             OpenCall::Session(call) => Some(call.identity),
-            OpenCall::Undecided(_) => None,
+            OpenCall::Undecided(_) | OpenCall::Started(_) => None,
         }
     }
 
@@ -192,19 +203,27 @@ impl OpenCalls {
     /// in one process at once), the one open shell call whose command is
     /// the caller's tool command. Several calls running the same command
     /// select none.
-    fn open_call(&self, key: &ProcessKey, caller: &CallerEvidence) -> Option<OpenCall> {
-        if caller.tool_call_id.is_none() && caller.tool_command.is_none() {
+    fn open_call(&self, key: &ProcessKey, caller: &CallerEvidence, mcp: bool) -> Option<OpenCall> {
+        // A PID without a lifetime cannot establish a new process session.
+        let follow_start = mcp
+            && key.start().is_some()
+            && caller.call_session.is_none()
+            && !caller.ambiguous_harness
+            && caller.harness.is_some();
+        if !follow_start && caller.tool_call_id.is_none() && caller.tool_command.is_none() {
             return None;
         }
         let mut processes = self.processes.locked();
         let process = processes.entry(key.clone()).or_default();
-        if !process.read(&self.directory, key).ok()? {
-            // The active file was replaced or truncated. Rebuild the open
-            // calls from the complete lines still present.
+        if let Err(error) = process.refresh(&self.directory, key) {
+            // A partial spool read cannot establish a session for a write.
             *process = Process::default();
-            if !process.read(&self.directory, key).ok()? {
-                return None;
-            }
+            polylogue_store::log!(
+                warning,
+                "reading hook calls for process {}: {error}",
+                key.pid()
+            );
+            return caller.harness.clone().map(OpenCall::Undecided);
         }
         let selected = match (&caller.tool_call_id, &caller.tool_command) {
             (Some(tool), _) => process.calls.get(tool).map(|open| open.call.clone()),
@@ -220,6 +239,13 @@ impl OpenCalls {
             }
             (None, None) => None,
         };
+        let selected = selected.or_else(|| {
+            if follow_start {
+                process.latest_start.clone()
+            } else {
+                None
+            }
+        });
         selected.filter(|call| {
             caller
                 .harness
@@ -230,6 +256,19 @@ impl OpenCalls {
 }
 
 impl Process {
+    fn refresh(&mut self, directory: &Path, key: &ProcessKey) -> io::Result<()> {
+        if self.read(directory, key)? {
+            return Ok(());
+        }
+        // The active file was replaced or truncated. Rebuild from the
+        // complete lines still present, never from the old process state.
+        *self = Self::default();
+        if !self.read(directory, key)? {
+            return Err(io::Error::other("hook spool changed during reread"));
+        }
+        Ok(())
+    }
+
     fn read(&mut self, directory: &Path, key: &ProcessKey) -> io::Result<bool> {
         let pid = key.pid();
         let mut events = Vec::new();
@@ -311,6 +350,12 @@ impl Process {
         match event.event.as_str() {
             "SessionStart" | "SessionEnd" => {
                 self.calls.clear();
+                self.latest_start = identity.map(|call| match call {
+                    OpenCall::Session(call) if event.event == "SessionStart" => {
+                        OpenCall::Started(call.process_session)
+                    }
+                    other => OpenCall::Undecided(other.harness().clone()),
+                });
             }
             "PreToolUse" => {
                 if let (Some(tool), Some(call)) = (tool, identity) {

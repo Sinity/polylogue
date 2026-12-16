@@ -318,7 +318,7 @@ impl Reader<'_> {
             return Ok(None);
         };
         let conn = self.conn()?;
-        let piece = block_piece(conn, result.pk)?;
+        let piece = conn.one(&crate::content::ContentPiece::BLOCK, [result.pk])?;
         let data = piece.data_length.is_some();
         let block = crate::ordered_blocks::body(
             conn,
@@ -433,7 +433,7 @@ impl Reader<'_> {
         let mut block = if full {
             crate::ordered_blocks::one_with(conn, fact.pk.0, true)?
         } else {
-            let piece = block_piece(conn, fact.pk)?;
+            let piece = conn.one(&crate::content::ContentPiece::BLOCK, [fact.pk])?;
             crate::ordered_blocks::body(conn, &mut crate::content::Reader::default(), piece, false)?
         };
         if !full {
@@ -568,21 +568,10 @@ fn tool_pair_fact(
 
 #[cfg(test)]
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
+    check.row::<crate::content::ContentPiece>();
     check.row::<BlockAt>();
     check.row::<CallAndResult>();
 }
 
 #[cfg(test)]
 mod tests;
-
-/// Where a block's piece is stored.
-fn block_piece(
-    conn: &rusqlite::Connection,
-    block: BlockPk,
-) -> Result<crate::content::ContentPiece> {
-    Ok(conn.query_row(
-        "SELECT content_group,content_start,content_length,data_length FROM block WHERE pk=?1",
-        [block],
-        |row| crate::content::ContentPiece::of(row, 0),
-    )?)
-}

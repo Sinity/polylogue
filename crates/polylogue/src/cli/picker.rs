@@ -73,6 +73,7 @@ pub struct PreviewRequest {
 pub trait Source: Send + Sync + 'static {
     fn page(&self, request: PageRequest) -> impl Future<Output = Result<Page>> + Send;
     fn preview(&self, request: PreviewRequest) -> impl Future<Output = Result<String>> + Send;
+    fn judge(&self, reference: &str, action: &str) -> Result<String>;
     fn read(&self, reference: &str) -> Result<()>;
     /// Replaces the terminal's row list, in displayed order, with its question.
     fn shown(&self, selection: &str, rows: &[Candidate]) -> Result<()>;
@@ -107,6 +108,7 @@ enum Command {
     Next,
     Previous,
     Mark,
+    Judge(&'static str),
     Enter,
     Read,
     Print,
@@ -175,6 +177,9 @@ fn keys() -> &'static [Key] {
             });
         }
         for (letter, label, command) in [
+            ('a', "^a accept", Judge("accept")),
+            ('x', "^x reject", Judge("reject")),
+            ('d', "^d defer", Judge("defer")),
             ('r', "^r read", Read),
             ('p', "^p print", Print),
             ('e', "^e query/fuzzy", Mode),
@@ -198,10 +203,20 @@ fn keys() -> &'static [Key] {
     })
 }
 
-fn footer(enter: &str) -> String {
+pub(crate) fn footer(enter: &str) -> String {
+    visible_footer(enter, false)
+}
+
+fn exact_annotation(row: &Candidate) -> bool {
+    matches!(polylogue_model::Reference::parse(&row.reference),Ok(polylogue_model::Reference::Annotation(r)) if r.revision.is_some())
+}
+
+fn visible_footer(enter: &str, judging: bool) -> String {
     keys()
         .iter()
-        .filter(|key| !key.label.is_empty())
+        .filter(|key| {
+            !key.label.is_empty() && (judging || !matches!(key.command, Command::Judge(_)))
+        })
         .map(|key| {
             if matches!(key.command, Command::Enter) {
                 format!(
@@ -383,6 +398,7 @@ struct State {
     cursor: Option<Cursor>,
     back: BackPages,
     marked: Vec<(usize, String)>,
+    judgments: Vec<String>,
     preview: bool,
     overview: Overview,
     /// Why the last action failed.
@@ -401,6 +417,7 @@ impl State {
             cursor,
             back: BackPages::default(),
             marked: Vec::new(),
+            judgments: Vec::new(),
             preview: true,
             overview: Overview::Absent,
             message: String::new(),
@@ -604,9 +621,11 @@ fn run<S: Source>(
     screen.enter()?;
     let result = interact(source, &options, screen, &runtime, &mut state);
     let restored = screen.leave();
-    let choice = result?;
     restored?;
-    Ok(choice)
+    if !state.judgments.is_empty() {
+        screen.print(&state.judgments)?;
+    }
+    result
 }
 
 fn interact<S: Source>(
@@ -673,6 +692,18 @@ fn interact<S: Source>(
             }
             Some(Command::Next | Command::Previous) => {
                 state.move_row(matches!(command, Some(Command::Next)), &source, runtime)?;
+            }
+            Some(Command::Judge(action)) => {
+                if let Some(row) = state.highlighted().filter(|row| exact_annotation(row)) {
+                    match source.judge(&row.reference, action) {
+                        Ok(reply) => {
+                            state.judgments.extend(reply.lines().map(str::to_owned));
+                            state.message.clear();
+                            state.move_row(true, &source, runtime)?;
+                        }
+                        Err(error) => state.message = error.message.clone(),
+                    }
+                }
             }
             Some(Command::Mark) => {
                 if let Some(row) = state.highlighted().cloned() {
@@ -802,7 +833,12 @@ fn draw(
             "terminal too small to display picker rows",
         ));
     }
-    let mut footer = wrapped(&screen::safe_line(&footer(&options.enter)), width);
+    let labels = if state.highlighted().is_some_and(exact_annotation) {
+        visible_footer(&options.enter, true)
+    } else {
+        footer(&options.enter)
+    };
+    let mut footer = wrapped(&screen::safe_line(&labels), width);
     footer.truncate(usize::from(height) - 4);
     let available = (height as usize).saturating_sub(footer.len() + 3);
     let preview_lines = if state.preview {

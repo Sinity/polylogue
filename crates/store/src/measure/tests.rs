@@ -183,6 +183,173 @@ fn session(id: &str) -> Session {
     Session::new(SessionId::parse(id).unwrap(), SessionKind::Main)
 }
 
+#[test]
+fn origins_share_the_rate_in_force_when_each_response_was_written() {
+    let root = tempfile::tempdir().unwrap();
+    let overrides = serde_json::from_value(json!({"synthetic-price": [
+        {"input": 1, "output": 2},
+        {"effective": "2026-01-01", "input": 3, "output": 4}
+    ]}))
+    .unwrap();
+    let catalog = polylogue_model::Catalog::builtin().with_overrides(overrides);
+    let mut w =
+        WriterArchive::priced_at(&root.path().join("archive"), std::sync::Arc::new(catalog));
+    let boundary = 1_767_225_600_000;
+    for (id, name) in [
+        ("claude-code:a", "synthetic-price"),
+        ("codex:b", "vendor/synthetic-price"),
+    ] {
+        let messages = [boundary - 1, boundary]
+            .into_iter()
+            .map(|at| model_message(id, &format!("{id}-{at}"), name, at, &tokens(10, 0, None, 2)))
+            .collect();
+        w.write_session(session(id), messages);
+    }
+    let pool = w.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    for id in ["claude-code:a", "codex:b"] {
+        let report = usage(&reader, &only(&w, id)).unwrap();
+        // Ten input and two output tokens at each rate, per origin.
+        assert_eq!(report.api_cost.known, Some(Amount(14_000 + 38_000)));
+    }
+}
+
+#[test]
+fn measured_and_visible_web_usage_stay_separate() {
+    let mut w = WriterArchive::new();
+    for (id, metered) in [
+        ("chatgpt:estimated", false),
+        ("chatgpt:measured", true),
+        ("claude-code:unmeasured", false),
+    ] {
+        let mut answer = message_in(
+            id,
+            &format!("{id}-answer"),
+            Role::Assistant,
+            T0 + 1,
+            vec![Block::Text {
+                text: "cedar".into(),
+            }],
+        );
+        answer.model = Some("claude-opus-4-1".into());
+        if metered {
+            answer.usage = tokens(10, 0, Some(5), 8);
+        }
+        w.write_session(
+            session(id),
+            vec![
+                message_in(
+                    id,
+                    &format!("{id}-prompt"),
+                    Role::User,
+                    T0,
+                    vec![Block::Text { text: "oak".into() }],
+                ),
+                answer,
+            ],
+        );
+    }
+    let pool = w.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let report = usage(&reader, &Selection::default()).unwrap();
+    assert_eq!(report.tokens.input.tokens, 10);
+    assert_eq!(report.tokens.output.tokens, 8);
+    assert_eq!(report.assumed_cache_lifetime, 1);
+    let estimate = report.estimated.unwrap();
+    assert_eq!(estimate.sessions, 1);
+    assert_eq!(estimate.validity, "estimated");
+    assert!(!estimate.cost_complete);
+    // Each one-word block has a token for the word and one for its boundary.
+    assert_eq!((estimate.input, estimate.output), (2, 2));
+    // $15 and $75 per million tokens. Neither side is counted twice.
+    assert_eq!(estimate.api_cost, Some(Amount(180_000)));
+    assert_eq!(report.api_cost.known, Some(Amount(843_750)));
+    assert!(
+        usage(&reader, &only(&w, "chatgpt:measured"))
+            .unwrap()
+            .estimated
+            .is_none()
+    );
+}
+
+#[test]
+fn a_response_without_visible_text_ends_the_pending_prompt() {
+    let mut w = WriterArchive::new();
+    let id = "chatgpt:unavailable";
+    let prompt = message_in(
+        id,
+        "chatgpt:prompt",
+        Role::User,
+        T0,
+        vec![Block::Text { text: "oak".into() }],
+    );
+    let mut empty = message_in(id, "chatgpt:empty", Role::Assistant, T0 + 1, vec![]);
+    empty.model = Some("unknown-model".into());
+    let mut reply = message_in(
+        id,
+        "chatgpt:reply",
+        Role::Assistant,
+        T0 + 2,
+        vec![Block::Text {
+            text: "cedar".into(),
+        }],
+    );
+    reply.model = Some("claude-opus-4-1".into());
+    w.write_session(session(id), vec![prompt, empty, reply]);
+    let pool = w.reads().unwrap();
+    let estimate = usage(&pool.reader().unwrap(), &Selection::default())
+        .unwrap()
+        .estimated
+        .unwrap();
+    assert_eq!(estimate.input, 2);
+    // Only the visible output has a price on the second model.
+    assert_eq!(estimate.api_cost, Some(Amount(150_000)));
+}
+
+#[test]
+fn a_web_alias_does_not_establish_an_api_price() {
+    let mut w = WriterArchive::new();
+    let mut answer = message_in(
+        "chatgpt:alias",
+        "chatgpt:alias-answer",
+        Role::Assistant,
+        T0,
+        vec![Block::Text { text: "oak".into() }],
+    );
+    answer.model = Some("sonnet".into());
+    w.write_session(session("chatgpt:alias"), vec![answer]);
+    let pool = w.reads().unwrap();
+    let report = usage(&pool.reader().unwrap(), &Selection::default()).unwrap();
+    let estimate = report.estimated.unwrap();
+    assert!(estimate.output > 0);
+    assert_eq!(estimate.api_cost, None);
+    assert_eq!(report.api_cost.known, None);
+}
+
+#[test]
+fn an_explicit_zero_long_lifetime_is_not_an_assumption() {
+    let mut w = WriterArchive::new();
+    let mut counts = tokens(10, 0, Some(5), 8);
+    counts.cache_write_long = Some(0);
+    w.write_session(
+        session("claude-code:known"),
+        vec![model_message(
+            "claude-code:known",
+            "claude-code:answer",
+            "claude-opus-4-1",
+            T0,
+            &counts,
+        )],
+    );
+    let pool = w.reads().unwrap();
+    assert_eq!(
+        usage(&pool.reader().unwrap(), &Selection::default())
+            .unwrap()
+            .assumed_cache_lifetime,
+        0
+    );
+}
+
 fn in_dir(id: &str, cwd: &str) -> Session {
     Session {
         cwd: vec![cwd.into()],
@@ -1158,4 +1325,43 @@ fn measured_order_seeks_the_requested_ordinal_and_releases_failed_scopes() {
     ));
     assert_eq!(attempt(false).unwrap(), (5, 6));
     assert_eq!(attempt(false).unwrap(), (5, 6));
+}
+
+#[test]
+fn recorded_retries_survive_missing_and_equal_times() {
+    let mut w = WriterArchive::new();
+    let s = "test:retry";
+    let mut messages = shell_runs(
+        s,
+        "test:retry-call",
+        T0,
+        &[
+            ("cargo test", Some(1)),
+            ("cargo test", Some(0)),
+            ("cargo test", Some(1)),
+            ("cargo test", Some(0)),
+        ],
+    );
+    for m in &mut messages[2..4] {
+        m.at = polylogue_model::Timestamp::from_unix_ms(T0);
+    }
+    for m in &mut messages[6..] {
+        m.at = None;
+        m.at_quality = polylogue_model::TimeQuality::Unknown;
+        m.at_precision = None;
+        m.at_until = None;
+    }
+    w.write_session(in_dir(s, "/work/morrow"), messages);
+    let pool = w.reads().unwrap();
+    let r = pool.reader().unwrap();
+    assert!(
+        tool_calls::failing_commands(&r, &Selection::default())
+            .unwrap()
+            .is_empty()
+    );
+    let pairs = tool_calls::reruns(&r, &Selection::default(), "").unwrap();
+    assert_eq!(pairs.len(), 2);
+    assert_eq!(pairs[0].elapsed_ms, Some(0));
+    assert_eq!(pairs[1].elapsed_ms, None);
+    assert_eq!(pairs[1].outcome, "later passed");
 }

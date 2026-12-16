@@ -67,13 +67,11 @@ pub(super) fn snapshot(
         }
     }
     if records_repo_state(event) {
-        match payload.str("cwd") {
-            Some(cwd) => match repo_state(Path::new(cwd), deadline) {
-                Ok(state) => result["repo_state"] = state,
-                Err(reason) => unstated.push(reason),
-            },
-            None => unstated.push("repository state: no source cwd".into()),
-        }
+        let observation = payload
+            .str("cwd")
+            .ok_or_else(|| "repository state: no source cwd".to_owned())
+            .and_then(|cwd| repo_state(Path::new(cwd), deadline));
+        result["repo_state"] = observation.unwrap_or_else(|reason| json!({"unavailable":reason}));
     }
     if !unstated.is_empty() {
         result["unstated"] = json!(unstated);

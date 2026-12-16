@@ -10,7 +10,9 @@ use crate::{layout_facts, output};
 use crate::{operation::Context, records::SelectedRecord};
 use polylogue_model::{SessionId, bundle::Record, read::*};
 use polylogue_store::items::ItemLookup;
-use polylogue_store::requests::{RecordedRequest, RequestAttribution, RequestMatch, ShapeEvidence};
+use polylogue_store::requests::{
+    DigestMatch, History, RecordedRequest, RequestAttribution, RequestMatch, ShapeEvidence,
+};
 use polylogue_store::{Reader, assets::AttachmentExport};
 use std::collections::HashSet;
 
@@ -263,6 +265,71 @@ fn request_items(recorded: &RecordedRequest) -> Vec<ReadItem> {
             ),
         },
     }];
+    match &recorded.history {
+        History::Unavailable(reason) => out.push(ReadItem {
+            source: Source::record(&recorded.request.reference),
+            kind: ItemKind::Omission {
+                count: ValueState::Unavailable {
+                    reason: reason.to_string(),
+                },
+                unit: "request messages".into(),
+                why: reason.to_string(),
+                continue_call: None,
+            },
+        }),
+        History::Reconstructed {
+            messages,
+            digest,
+            instructions,
+        } => {
+            let status = match digest {
+                DigestMatch::Matches => {
+                    "Recorded request digest matches the reconstructed context."
+                }
+                DigestMatch::Differs => {
+                    "Recorded request digest differs from the reconstructed context."
+                }
+                DigestMatch::Absent => "No request digest was recorded.",
+            };
+            out.push(ReadItem {
+                source: Source::record(&recorded.request.reference),
+                kind: ItemKind::Text {
+                    text: status.into(),
+                },
+            });
+            for file in instructions {
+                use polylogue_store::requests::InstructionRevision;
+                let evidence = match &file.revision {
+                    InstructionRevision::Unknown => "no matching captured revision".to_owned(),
+                    InstructionRevision::Ambiguous => {
+                        "multiple matching captured revisions".to_owned()
+                    }
+                    InstructionRevision::Exact {
+                        input,
+                        number,
+                        chain,
+                    } => format!("matches input {input}, revision {number}, chain {chain}"),
+                };
+                out.push(ReadItem{
+                    source:Source::record(&file.reference),
+                    kind:ItemKind::Text{text:format!("Included in the recorded request: {} ({}), {evidence}. Model use is unknown.",file.path,file.scope)},
+                });
+            }
+            for (index, message) in messages.iter().enumerate() {
+                let role = message.message["role"].as_str().unwrap_or("unknown");
+                let content = &message.message["content"];
+                let text = content
+                    .as_str()
+                    .map_or_else(|| content.to_string(), str::to_owned);
+                out.push(ReadItem {
+                    source: Source::record(&message.reference),
+                    kind: ItemKind::Text {
+                        text: format!("Request message {} ({role}): {text}", index + 1),
+                    },
+                });
+            }
+        }
+    }
     let hash = request["shapeHash"].as_str();
     let (source, count, why) = match &recorded.shape {
         ShapeEvidence::Missing => (
@@ -469,6 +536,7 @@ pub(super) fn lay_out(
     reading: &Runs,
     entry: &PageEntry,
     options: &ReadOptions,
+    alternates: &[String],
     at: polylogue_model::Timestamp,
     cache: &mut Option<PreparedRecord>,
     bounded: bool,
@@ -506,6 +574,16 @@ pub(super) fn lay_out(
     let mut footer = ReadFooter::default();
 
     still_wanted(reader)?;
+    if options.view == View::Changes
+        && entry.entry.kind == EntryKind::Event
+        && !entry
+            .entry
+            .event_kind
+            .as_deref()
+            .is_some_and(|kind| kind.starts_with(polylogue_model::live::HOOK_PREFIX))
+    {
+        return Ok(laid);
+    }
     let inherited = composed.parts[entry.part].inherited;
     let key = match &entry.entry.key {
         EntryKey::Message { message, .. } => EntryKey::header(message),
@@ -533,13 +611,15 @@ pub(super) fn lay_out(
             attachments = output::attachments(reader, &mut raw)?;
             Some(raw)
         } else {
+            let mut facts = LayoutFacts {
+                inherited: inherited && matches!(&key, EntryKey::Message { .. }),
+                ..Default::default()
+            };
+            layout_facts::present(reader, &record, &mut facts, options, alternates)?;
             project_layout(
                 reader,
                 record,
-                LayoutFacts {
-                    inherited: inherited && matches!(&key, EntryKey::Message { .. }),
-                    ..Default::default()
-                },
+                facts,
                 options,
                 at,
                 &selected,
@@ -912,6 +992,22 @@ fn project_layout(
             .retain(|item| row.block_ordinals.binary_search(&item.block).is_ok());
     }
     let mut facts = facts;
+    if options.view == View::Changes
+        && let Record::Event(row) = &record
+    {
+        // Keep each observation at its event, never on an adjacent message
+        // whose relationship to the hook the harness did not establish.
+        if let Some(value) = polylogue_model::live::hook_repository_state(&row.event.data) {
+            facts.cards.push(Card::Fields {
+                title: format!("Repository at {}", row.event.kind),
+                figures: vec![Figure {
+                    name: "repository".into(),
+                    value,
+                    unit: None,
+                }],
+            });
+        }
+    }
     if options.annotations() {
         layout_facts::annotate(reader, &record, &mut facts, at, options.annotation_at())?;
     }

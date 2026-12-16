@@ -234,5 +234,13 @@ pub const SESSION_LINEAGE: Construct = Construct {
     figures: &[],
 };
 
-#[cfg(test)]
-mod tests;
+/// Stored and read-time products in the public reference.
+pub const PRODUCTS: &[Construct] = &[
+    SESSION_LINEAGE,
+    SESSION_COUNTS,
+    SESSION_SPAN,
+    SESSION_TIME,
+    OUTLOOK,
+    FACETS,
+    COMPARE,
+];

@@ -246,7 +246,7 @@ fn measure_ends_a_session_query() {
             .unwrap()
             .everything
     );
-    assert!(compile_err("messages | measure usage").contains("session query"));
+    assert!(compile_err("messages | measure usage").contains("session or annotation query"));
     assert!(compile_err("sessions | measure usage | sort by cost").contains("last transform"));
 }
 
@@ -345,7 +345,6 @@ fn not_built_what(text: &str) -> String {
 fn a_bare_unbuilt_unit_name_is_refused_and_a_quoted_one_searched() {
     for (text, unit) in [
         ("pastes", "pastes"),
-        ("  prices", "prices"),
         ("commits since:1d", "commits"),
         ("attachments | count", "attachments"),
     ] {
@@ -363,6 +362,8 @@ fn a_bare_unbuilt_unit_name_is_refused_and_a_quoted_one_searched() {
     for text in [
         "\"pastes\"",
         "sessions where \"pastes\"",
+        "  prices",
+        "prices where name:claude-opus-4-1",
         "pasteboard",
         "since:1d pastes",
     ] {

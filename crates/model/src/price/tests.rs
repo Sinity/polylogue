@@ -257,6 +257,21 @@ fn one_hour_writes_without_the_write_total_are_unknown() {
 }
 
 #[test]
+fn equal_rates_from_different_sources_change_the_catalog_hash() {
+    let base = Catalog::builtin();
+    let mut rows: BTreeMap<String, Rows> = serde_json::from_value(serde_json::json!({
+        "local-model": {"input": 1, "output": 2}
+    }))
+    .unwrap();
+    let first = base.with_overrides(rows.clone());
+    rows.insert(
+        "claude-opus-4-1".into(),
+        base.models["claude-opus-4-1"].clone(),
+    );
+    assert_ne!(first.hash(), base.with_overrides(rows).hash());
+}
+
+#[test]
 fn an_override_replaces_its_models_row_and_adds_new_models() {
     let rows: BTreeMap<String, Rows> = serde_json::from_value(serde_json::json!({
         "claude-opus-4-1": {"input": 1, "output": 2},
@@ -467,4 +482,33 @@ fn an_effort_suffix_names_the_base_model() {
     // Only a known effort is removed, and only to a priced base.
     assert!(c.price("claude-sonnet-5-5-turbo", None).is_none());
     assert!(c.price("gemini-4-neon-medium", None).is_none());
+}
+
+#[test]
+fn an_exact_effort_price_takes_precedence_even_before_its_first_day() {
+    let c = catalog(
+        r#"{
+        "claude-example":{"input":1,"output":0},
+        "claude-example-high":[{"effective":"2026-01-01","input":3,"output":0}]
+    }"#,
+    );
+    let measured = usage(1_000, None, None, 0);
+    let day = "2026-01-01T00:00:00Z"
+        .parse::<jiff::Timestamp>()
+        .unwrap()
+        .as_millisecond();
+    for model in ["claude-example-high", "vendor/claude-example-high[1m]"] {
+        assert_eq!(
+            c.price_response(Some(model), Some(day - 1), &measured),
+            Err(Unpriced::NoRowAtItsTime)
+        );
+        assert_eq!(
+            c.cost_nusd(Some(model), Some(day), &measured),
+            Some(3_000_000)
+        );
+    }
+    assert_eq!(
+        c.cost_nusd(Some("claude-example-medium"), Some(day), &measured),
+        Some(1_000_000)
+    );
 }

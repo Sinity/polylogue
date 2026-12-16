@@ -6,13 +6,9 @@ given build is described by CLI help, MCP tool schemas and module
 documentation. How work is done in this repository is in
 [`AGENTS.md`](../AGENTS.md).
 
-Three files here are inputs to the current build rather than design pages:
-[agent-manual.md](agent-manual.md), the card the current MCP server sends as
-its instructions, [agent-guide.md](agent-guide.md), the guide the current
-build appends to its operation reference, and the generated
-[derived-data reference](derived.md). Their locations are inputs to the
-runtime and its tests. The target card and tool descriptions are
-[agents.md](agents.md#mcp-server).
+Use `polylogue help --all` for the operation reference and `polylogue help
+derived` for the products calculated from stored data. The agent instructions
+and guide live with [the help renderer](../crates/polylogue/src/explain/).
 
 ## Pages
 

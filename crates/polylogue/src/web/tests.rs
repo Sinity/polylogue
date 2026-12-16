@@ -779,20 +779,27 @@ fn owned_http_shutdown_closes_partial_peers_and_releases_daemon() {
     let daemon = test_daemon::start("HTTP lifecycle fixture");
     let weak = Arc::downgrade(&daemon.daemon);
     let mut server = start_on(Arc::clone(&daemon.daemon), 0).unwrap();
-    let _idle = std::net::TcpStream::connect(("127.0.0.1", server.origin.port)).unwrap();
+    let idle = std::net::TcpStream::connect(("127.0.0.1", server.origin.port)).unwrap();
     let mut partial = std::net::TcpStream::connect(("127.0.0.1", server.origin.port)).unwrap();
     partial
         .write_all(b"GET /api/v1/status HTTP/1.1\r\n")
         .unwrap();
-    let (done, stopped) = std::sync::mpsc::sync_channel(1);
-    let thread = std::thread::spawn(move || {
-        done.send(server.shutdown()).unwrap();
-    });
-    stopped
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .expect("HTTP worker kept idle clients open")
-        .unwrap();
-    thread.join().unwrap();
+    // Joining the worker requests a stop again. It must not restart the
+    // drain timer or give partial requests a second grace period.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+    server.stop_by(deadline);
+    server.shutdown().unwrap();
+    assert_eq!(*server.stop.borrow(), Some(deadline));
+    assert!(std::time::Instant::now() < deadline + std::time::Duration::from_secs(2));
+    for mut peer in [idle, partial] {
+        use std::io::Read;
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        let mut response = Vec::new();
+        if let Err(error) = peer.read_to_end(&mut response) {
+            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+        }
+    }
     drop(daemon);
     assert!(weak.upgrade().is_none());
 }

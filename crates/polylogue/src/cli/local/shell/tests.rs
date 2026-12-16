@@ -208,3 +208,73 @@ fn install_shell_wrapper_function_names_replace_unsafe_program_characters() {
         assert_eq!(output.stdout, b"wrapper-ready\n", "{shell}: {output:?}");
     }
 }
+
+#[test]
+fn alt_p_inserts_both_references_before_the_cursor_suffix() {
+    use rustix::pty::{OpenptFlags, grantpt, ioctl_tiocgptpeer, openpt, unlockpt};
+    use std::io::Write as _;
+
+    for shell in ["zsh", "fish"] {
+        let home = tempfile::tempdir().unwrap();
+        let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+        let master = openpt(flags).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let terminal = std::fs::File::from(ioctl_tiocgptpeer(&master, flags).unwrap());
+        let mut input = std::fs::File::from(master);
+        let script = super::picker_script(shell, "plg");
+        let (options, line) = if shell == "zsh" {
+            (
+                ["-f", "-i", "-c"],
+                format!(
+                    r#"
+                bindkey -e
+                plg() {{ print -l session:codex:a session:codex:b }}
+                {script}
+                line=''
+                vared line
+                print -r -- "$line" > result
+            "#
+                ),
+            )
+        } else {
+            (
+                ["--no-config", "-i", "-c"],
+                format!(
+                    r#"
+                function plg
+                    printf '%s\n' session:codex:a session:codex:b
+                end
+                {script}
+                read line
+                printf '%s\n' "$line" > result
+            "#
+                ),
+            )
+        };
+        let child = Command::new("setsid")
+            .args(["--ctty", "--wait", "timeout", "10", shell])
+            .args(options)
+            .arg(line)
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .env("TERM", "xterm")
+            // The pseudo-terminal has no emulator to answer device queries.
+            .env("fish_features", "no-query-term")
+            .current_dir(home.path())
+            .stdin(terminal.try_clone().unwrap())
+            .stdout(terminal.try_clone().unwrap())
+            .stderr(terminal)
+            .spawn()
+            .unwrap();
+        // Leave the final x to the right of the cursor. Never execute the line.
+        input.write_all(b"before x\x02\x1bp\r").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{shell}: {}", output.status);
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("result")).unwrap(),
+            "before session:codex:a session:codex:b x\n",
+            "{shell}"
+        );
+    }
+}

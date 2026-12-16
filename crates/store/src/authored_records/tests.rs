@@ -217,3 +217,134 @@ fn historical_import_receipt_preserves_the_original_request_and_cursor() {
         Some("0:28")
     );
 }
+
+#[test]
+fn saved_rows_settings_seen_marks_alternates_and_delivery_replay_once() {
+    use crate::fixture::{
+        authored::operator_request,
+        writer::{WriterArchive, message},
+    };
+    use polylogue_model::{
+        AlternateKind, AlternateRelation, BlobHash, NewAlternate, NewAlternatePart, Role,
+        annotation::AnnotationKind,
+        user::{Save, SeenMark},
+    };
+    let mut w = WriterArchive::new();
+    w.write(
+        "reader",
+        vec![message("first", "reader", Role::User, 1, vec![])],
+    );
+    let pool = w.reads().unwrap();
+    let at = pool.reader().unwrap().read_position().unwrap();
+    let writes = [
+        (
+            "setting",
+            UserWrite::SetSetting {
+                key: "browser.actions".into(),
+                value: "on".into(),
+                machine: None,
+            },
+        ),
+        (
+            "mark",
+            UserWrite::MarkSeen {
+                marks: vec![SeenMark {
+                    target: "session:claude-code:reader".into(),
+                    item: None,
+                    at,
+                }],
+            },
+        ),
+        (
+            "kept",
+            UserWrite::Save(Box::new(Save {
+                name: Some("before".into()),
+                query: "sessions".into(),
+                rows_json: r#"{"unit":"sessions","columns":[],"rows":[]}"#.into(),
+                read_position: r#"{"now":1}"#.into(),
+                denominator: None,
+                watch: None,
+                outcomes: None,
+            })),
+        ),
+        (
+            "translation",
+            UserWrite::Alternate {
+                alternate: NewAlternate {
+                    base: None,
+                    source: "message:codex:source".into(),
+                    source_hash: BlobHash([1; 32]),
+                    kind: AlternateKind::Translation,
+                    from_lang: Some("en".into()),
+                    to_lang: Some("pl".into()),
+                    method: None,
+                    parts: vec![NewAlternatePart {
+                        of: "block:codex:source#0".into(),
+                        of_hash: BlobHash([2; 32]),
+                        relation: AlternateRelation::Translates,
+                        body: "test".into(),
+                    }],
+                },
+            },
+        ),
+    ];
+    for (id, write) in writes {
+        let request = operator_request(id.into(), write);
+        let original = w
+            .writer
+            .archive()
+            .user(crate::writer::CheckedRequest {
+                request: request.clone(),
+                scope: None,
+                preparation: Some(crate::user_writes::PreparationContext::new(vec![
+                    "codex".into(),
+                ])),
+                parent: None,
+            })
+            .unwrap();
+        let retry = w.writer.archive().user(request).unwrap();
+        assert!(!original.repeat && retry.repeat);
+        assert_eq!(retry.id, original.id);
+    }
+    let mut records = accepted();
+    pool.reader()
+        .unwrap()
+        .visit_authored(&mut |p| {
+            records.push(p.clone());
+            Ok(())
+        })
+        .unwrap();
+    let effect = |id: &str| &records.iter().find(|p| p.request.id == id).unwrap().effect;
+    assert_eq!(
+        effect("setting").annotations[0].kind,
+        AnnotationKind::Setting
+    );
+    assert_eq!(effect("mark").annotations[0].kind, AnnotationKind::Seen);
+    assert_eq!(
+        effect("kept").annotations[0].kind,
+        AnnotationKind::SavedQuery
+    );
+    assert_eq!(effect("kept").saved_rows[0].query, "sessions");
+    assert_eq!(
+        effect("translation").alternates.alternate_parts[0].body,
+        "test"
+    );
+    assert_eq!(
+        effect("request-05").deliveries[0].delivery.prepared.text,
+        "synthetic brief"
+    );
+    let mut conn = restored(&records.iter().collect::<Vec<_>>());
+    let once = authored_rows(&conn);
+    for (i, p) in records.iter().enumerate() {
+        assert_eq!(
+            stored_request(&conn, &p.request.id).unwrap().as_ref(),
+            Some(p)
+        );
+        let tx = conn.transaction().unwrap();
+        let retry = restore(&tx, p, 100 + i as i64).unwrap();
+        assert!(retry.repeat);
+        assert_eq!(retry.id, p.outcome.id);
+        tx.commit().unwrap();
+    }
+    assert_eq!(authored_rows(&conn), once);
+}

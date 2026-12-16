@@ -517,7 +517,8 @@ fn a_write_without_rows_suggests_no_line() {
 
 #[test]
 fn an_unbuilt_unit_name_is_refused_instead_of_searched() {
-    for unit in ["pastes", "attachments", "prices", "commits"] {
+    assert_eq!(parsed(&["prices"]).first, FirstWord::Unit);
+    for unit in ["pastes", "attachments", "commits"] {
         let error = refused(&[unit]);
         assert_eq!(error.code, Code::NotBuilt, "{unit}");
         assert!(error.candidates.iter().any(|name| name == "sessions"));
@@ -629,9 +630,31 @@ fn a_deadline_written_as_a_duration_is_refused_with_its_milliseconds() {
 }
 
 #[test]
+fn every_listed_command_has_an_example() {
+    // Keep the example block short enough to scan (docs/terminal.md, Help).
+    for row in crate::commands::COMMANDS
+        .iter()
+        .filter(|row| row.cli == crate::commands::Cli::Subcommand)
+    {
+        assert!((1..=4).contains(&row.examples.len()), "{}", row.name);
+        for line in row.examples {
+            let (words, _) = shell_arguments(line);
+            let argv: Vec<_> = std::iter::once("polylogue")
+                .chain(words.iter().map(String::as_str))
+                .collect();
+            let (command, _) =
+                crate::cli::parse(&argv).unwrap_or_else(|error| panic!("{line}: {error}"));
+            assert_eq!(command.name, row.name, "{line}");
+        }
+    }
+}
+
+#[test]
 fn every_verb_example_parses() {
     for verb in crate::daemon::verbs::declarations().verbs() {
-        for line in crate::daemon::verbs::examples(verb.verb()) {
+        let examples = crate::daemon::verbs::examples(verb.verb());
+        assert!((1..=4).contains(&examples.len()), "{}", verb.verb());
+        for line in examples {
             let (words, bytes) = shell_arguments(line);
             let mut parsed =
                 parse(&words, true).unwrap_or_else(|error| panic!("{line}: {}", error.message));
@@ -661,4 +684,11 @@ fn empty_standard_input_is_refused_rather_than_read_as_the_usual_rows() {
         refusal.failure().code.as_deref(),
         Some(Code::BadRequest.as_str())
     );
+}
+
+#[test]
+fn annotation_lines_take_targets_from_standard_input() {
+    let input = parsed(&["import-lines", "-"]);
+    assert!(input.selection.is_none());
+    assert_eq!(input.steps[0].stdin.as_deref(), Some("lines"));
 }

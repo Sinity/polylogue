@@ -401,16 +401,26 @@ impl Walk<'_, '_, '_, '_> {
                     .raw
                     .push(documents::raw_record(reader, &row.document.id)?);
             }
-            if options.annotations()
-                && let records::SelectedRecord::Original(original) = &record
-            {
-                layout_facts::annotate(
-                    reader,
-                    original,
-                    &mut facts,
-                    rendering.at,
-                    options.annotation_at(),
-                )?;
+            if let records::SelectedRecord::Original(original) = &record {
+                layout_facts::present(reader, original, &mut facts, options, rendering.alternates)?;
+                if options.annotations() {
+                    if !matches!(options.view, View::Raw) {
+                        super::authored::observations(
+                            reader,
+                            rendering.at,
+                            original,
+                            &mut facts,
+                            rendering,
+                        )?;
+                    }
+                    layout_facts::annotate(
+                        reader,
+                        original,
+                        &mut facts,
+                        rendering.at,
+                        options.annotation_at(),
+                    )?;
+                }
             }
             polylogue_store::read::limit::ReadLimit::set_stage("read layout");
             let Some(mut record) = output::project(record, options, &facts, mixed, footer)? else {

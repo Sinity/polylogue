@@ -40,7 +40,10 @@ fn every_declared_statement_prepares_and_names_its_struct_fields() {
         failures: Vec::new(),
     };
     check.row::<InputRefRow>();
+    crate::items::declared_rows(&mut check);
+    crate::ordered_blocks::declared_rows(&mut check);
     crate::read::declared_rows(&mut check);
+    crate::measure::tool_calls::declared_rows(&mut check);
     crate::parse_state::declared_rows(&mut check);
     crate::lineage::declared_rows(&mut check);
     crate::documents::declared_rows(&mut check);
@@ -57,6 +60,7 @@ fn every_declared_statement_prepares_and_names_its_struct_fields() {
     crate::authored_records::declared_rows(&mut check);
     crate::import_jobs::declared_rows(&mut check);
     crate::tool_databases::declared_rows(&mut check);
+    check.row::<crate::summary::links::ResultBody>();
 
     // The vector statements name `vectors.<table>`: the file is attached
     // under that name on a `:memory:` main, as the vector handle opens it.

@@ -49,7 +49,7 @@ pub struct Server {
     /// What a browser opens, without the token.
     pub origin: access::Origin,
     listening: Listening,
-    stop: tokio::sync::watch::Sender<bool>,
+    stop: tokio::sync::watch::Sender<Option<std::time::Instant>>,
     thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
     directory: std::path::PathBuf,
     token: Option<String>,
@@ -58,7 +58,17 @@ pub struct Server {
 impl Server {
     /// Stops accepting connections without waiting for those in progress.
     pub fn request_stop(&self) {
-        self.stop.send_replace(true);
+        self.stop_by(std::time::Instant::now() + crate::daemon::service::STOP_WAIT);
+    }
+
+    fn stop_by(&self, deadline: std::time::Instant) {
+        self.stop.send_if_modified(|current| {
+            if current.is_some_and(|prior| prior <= deadline) {
+                return false;
+            }
+            *current = Some(deadline);
+            true
+        });
     }
 
     pub fn shutdown(&mut self) -> std::io::Result<()> {
@@ -294,7 +304,7 @@ fn start_on(daemon: Arc<Daemon>, port: u16) -> std::io::Result<Server> {
         token: token.clone(),
         port,
     });
-    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let (stop, stopped) = tokio::sync::watch::channel(None);
     let mut server = Server {
         origin: origin.clone(),
         listening: Arc::clone(&listening),
@@ -311,16 +321,17 @@ fn start_on(daemon: Arc<Daemon>, port: u16) -> std::io::Result<Server> {
     });
     let requests = web.daemon.requests.clone();
     server.thread = Some(polylogue_model::spawn_named("polylogue-http", move || {
+        let deadline = stopped.clone();
         let stop_deadline = || {
-            requests
-                .stop_deadline()
-                .unwrap_or_else(|| std::time::Instant::now() + crate::daemon::service::STOP_WAIT)
+            let local = deadline.borrow().unwrap_or_else(std::time::Instant::now);
+            requests.stop_deadline().map_or(local, |at| at.min(local))
         };
         let stop_signal = {
             let mut stopped = stopped.clone();
             async move {
-                // Losing the stop sender also means the server must shut down.
-                stopped.wait_for(|stop| *stop).await.ok();
+                if stopped.wait_for(Option::is_some).await.is_err() {
+                    polylogue_store::log!(warning, "HTTP server owner dropped before shutdown");
+                }
             }
         };
         let result = runtime.block_on(async move {
@@ -343,9 +354,10 @@ fn start_on(daemon: Arc<Daemon>, port: u16) -> std::io::Result<Server> {
             // the deadline the socket drain and the wait for running
             // requests share.
             let past_deadline = async move {
-                // Losing the stop sender also means the server must shut down.
-                stopped.wait_for(|stop| *stop).await.ok();
-                tokio::time::sleep_until(tokio::time::Instant::from_std(stop_deadline())).await;
+                // A closed channel has no owner left to wait for a drain.
+                if stopped.wait_for(Option::is_some).await.is_ok() {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(stop_deadline())).await;
+                }
             };
             tokio::select! {
                 result = serve => result,

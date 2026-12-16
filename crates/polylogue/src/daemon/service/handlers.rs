@@ -3,8 +3,8 @@
 //! `daemon::verbs`, acts on live sessions in `acts`, the browser extension's
 //! in `browser`.
 use super::{
-    Failure, advisory_silence, context, delivery_event, error, ok, query_targets_in,
-    repeated_request, status, store_error, write, write_from_read,
+    Failure, advisory_silence, context, delivery_event, error, query_targets_in, repeated_request,
+    status, store_error, write, write_from_read,
 };
 use crate::brief::BriefRequest;
 use crate::cli::print;
@@ -331,17 +331,16 @@ impl Operation for Status {
 pub(crate) struct Help;
 impl Operation for Help {
     type Arguments = protocol::help::Arguments;
-    type Reply = Value;
+    type Reply = crate::explain::HelpPage;
     fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
         Ok(Policy {
             pages: true,
             ..Policy::READ
         })
     }
-    const PRINT: fn(&Value, TextStyle) -> String = crate::explain::print;
-    fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Value>, Failure> {
-        let arguments = serde_json::to_value(arguments).map_err(Failure::internal)?;
-        crate::explain::help(&arguments, call.cursor).map(ok)
+    const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::explain::print;
+    fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure> {
+        crate::explain::page(arguments, call.cursor).map(Answer::ok)
     }
 }
 
@@ -544,6 +543,20 @@ fn import_files(
         .iter()
         .map(|path| call.path(path, "import path"))
         .collect::<Result<Vec<_>, _>>()?;
+    if arguments.origin.is_none()
+        && let Some((mut rows, notes)) = crate::daemon::verbs::page::markdown_import(
+            &paths,
+            &super::line::step_request(call.request_id, 0),
+        )?
+    {
+        rows.dry_run = arguments.dry_run;
+        let mut answer = super::line::Line::run(rows, call)?
+            .map(|page| protocol::import::Answer::Page(Box::new(page)));
+        for note in notes {
+            answer = answer.with_note(note);
+        }
+        return Ok(answer);
+    }
     let d = call.daemon;
     let invocation = call.invocation;
     let Ok(inbox) = d.loop_tx.lock().map(|tx| tx.clone()) else {
@@ -658,6 +671,10 @@ pub(crate) fn save_selection(
         .as_ref()
         .and_then(|selection| selection.run.clone())
     {
+        if let Some(selected) = &selection.retained {
+            kept["output_metadata"]["question"] =
+                serde_json::json!(selected.binding.replay.context.query.to_string());
+        }
         kept["run"] = serde_json::json!(polylogue_model::Reference::Run(run));
     }
     drop(reader);

@@ -202,6 +202,37 @@ pub fn resolve_start(
 }
 
 pub trait ReadServices {
+    fn assess_method(
+        &self,
+        _reader: &Reader<'_>,
+        _operation: &Arc<Context>,
+        method: &polylogue_model::annotation::values::Method,
+    ) -> Result<MethodAssessment, Error> {
+        Ok(MethodAssessment::new(
+            method
+                .conditions
+                .iter()
+                .map(|condition| {
+                    (
+                        condition.name.clone(),
+                        ClaimCheck::Unknown {
+                            reason: "method evaluation unavailable".into(),
+                        },
+                    )
+                })
+                .collect(),
+        ))
+    }
+    fn check_claim(
+        &self,
+        _reader: &Reader<'_>,
+        _operation: &Arc<Context>,
+        _check: &polylogue_model::annotation::values::Check,
+    ) -> ClaimCheck {
+        ClaimCheck::Unknown {
+            reason: "check evaluation unavailable".into(),
+        }
+    }
     fn requests(&self) -> &polylogue_model::user::RequestMetadata;
     /// What this reader's snapshot is missing.
     fn missing(&self, reader: &Reader<'_>) -> polylogue_store::Result<Vec<Missing>>;
@@ -717,6 +748,10 @@ fn selected_source<'reader, 'pool>(
 }
 
 struct Rendering<'a> {
+    assess_method:
+        &'a dyn Fn(&polylogue_model::annotation::values::Method) -> Result<MethodAssessment, Error>,
+    check_claim: &'a dyn Fn(&polylogue_model::annotation::values::Check) -> ClaimCheck,
+    alternates: &'a [String],
     at: polylogue_model::Timestamp,
     target: &'a str,
     options: &'a ReadOptions,
@@ -1143,6 +1178,10 @@ pub fn views(page: &ReadPage, options: &ReadOptions) -> impl Iterator<Item = Rea
         if view == header.view || view == View::Transcript {
             return true;
         }
+        // A comparison needs at least two distinct rows.
+        if view == View::Compare {
+            return false;
+        }
         if view == View::Trace {
             return message && trace_accepts_alternate(options);
         }
@@ -1465,6 +1504,9 @@ fn rows_page(
     };
     let ready_attachment = |at: &AttachmentPlace| services.attachment_call(reader, at);
     let rendering = Rendering {
+        assess_method: &|method| services.assess_method(reader, operation, method),
+        check_claim: &|check| services.check_claim(reader, operation, check),
+        alternates: &reading.alternates,
         at: operation.invocation().at,
         target: &reading.target,
         options: &reading.options,
@@ -1581,6 +1623,7 @@ pub fn stream(
             let record = matches!(snapshot.selection, SelectionProof::Query { .. });
             let execute = || {
                 rows_stream(
+                    operation,
                     reader,
                     services,
                     request,
@@ -1614,6 +1657,7 @@ pub fn stream(
 
 #[allow(clippy::too_many_arguments)]
 fn rows_stream(
+    operation: &Arc<Context>,
     reader: &Reader<'_>,
     services: &impl ReadServices,
     request: &ReadRequest,
@@ -1629,6 +1673,9 @@ fn rows_stream(
 ) -> Result<ReadFooter, Error> {
     let ready_attachment = |at: &AttachmentPlace| services.attachment_call(reader, at);
     let rendering = Rendering {
+        assess_method: &|method| services.assess_method(reader, operation, method),
+        check_claim: &|check| services.check_claim(reader, operation, check),
+        alternates: &reading.alternates,
         at: snapshot.ran_at,
         target: &reading.target,
         options: &reading.options,

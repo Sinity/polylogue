@@ -441,14 +441,14 @@ fn visit_content(
             source,
             kind: ItemKind::Other {
                 type_name: "annotation".into(),
-                data: json!({"record":row}),
+                data: annotation_data(json!({"record":row}), facts),
             },
         },
         Record::Authored(row) if options.annotations() => ReadItem {
             source,
             kind: ItemKind::Other {
                 type_name: "authored".into(),
-                data: json!({"record":row,"selection":facts.authored}),
+                data: annotation_data(json!({"record":row,"selection":facts.authored}), facts),
             },
         },
         _ => return Ok(true),
@@ -952,6 +952,31 @@ fn presentation_text_visible(block: &Block, options: &ReadOptions) -> bool {
                 }
         )
 }
+/// Keep a mapped body together in the same text item so the pager still
+/// sees one source and can split an arbitrarily long translation.
+fn beside(original: &str, alternate: &str) -> String {
+    let mut table = String::from("| Original | Alternate |\n| --- | --- |");
+    let mut left = original.split('\n');
+    let mut right = alternate.split('\n');
+    let cell = |text: &str| {
+        text.replace('\\', "\\\\")
+            .replace('|', "\\|")
+            .replace('\r', "&#13;")
+    };
+    loop {
+        let pair = (left.next(), right.next());
+        if pair == (None, None) {
+            break;
+        }
+        table.push_str("\n| ");
+        table.push_str(&cell(pair.0.unwrap_or_default()));
+        table.push_str(" | ");
+        table.push_str(&cell(pair.1.unwrap_or_default()));
+        table.push_str(" |");
+    }
+    table
+}
+
 fn presentation_block<'a>(
     block: &'a Block,
     source: &Source,
@@ -974,7 +999,12 @@ fn presentation_block<'a>(
     };
     match facts.alternates.apply(source, text, options)? {
         Cow::Borrowed(_) => Ok(Cow::Borrowed(block)),
-        Cow::Owned(text) => {
+        Cow::Owned(replacement) => {
+            let text = if options.beside {
+                beside(text, &replacement)
+            } else {
+                replacement
+            };
             let mut presented = block.clone();
             match &mut presented {
                 Block::Text { text: field }
@@ -1029,7 +1059,7 @@ fn alternate_indicator(
                         ""
                     },
                     if alternate.mark.stale {
-                        " · stale"
+                        " · alternate of an earlier text"
                     } else {
                         ""
                     }
@@ -1122,4 +1152,33 @@ pub(crate) fn event_indicator(event: &polylogue_model::Event) -> Option<(Indicat
         }
         _ => None,
     }
+}
+
+fn annotation_data(mut data: serde_json::Value, facts: &LayoutFacts) -> serde_json::Value {
+    if !facts.methods.is_empty() {
+        data["methods"] = json!(facts.methods);
+    }
+    if !facts.resolutions.is_empty() {
+        data["resolutions"] = json!(facts.resolutions);
+        data["calibration_count"] = json!(
+            facts
+                .resolutions
+                .values()
+                .filter(|r| matches!(
+                    r,
+                    polylogue_model::read::ForecastResolution::Eligible { .. }
+                ))
+                .count()
+        );
+    }
+    if !facts.rubric_progress.is_empty() {
+        data["rubric_progress"] = json!(facts.rubric_progress);
+    }
+    if !facts.registrations.is_empty() {
+        data["registrations"] = json!(facts.registrations);
+    }
+    if !facts.checks.is_empty() {
+        data["checks"] = json!(facts.checks);
+    }
+    data
 }

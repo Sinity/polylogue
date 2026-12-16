@@ -72,6 +72,23 @@ impl Policy {
     pub(crate) fn latency(&self, row: &Command) -> command_surface::LatencyClass {
         self.latency.unwrap_or(row.latency)
     }
+
+    /// A transport waits through a committed write, but its preceding reads
+    /// have the same time as those of a read-only request.
+    pub(crate) fn read_duration(
+        &self,
+        deadline: Deadline,
+        class: command_surface::LatencyClass,
+    ) -> Option<std::time::Duration> {
+        match (self.bound, deadline) {
+            (ReadTimeLimit::None, _) | (ReadTimeLimit::CallerOnly, Deadline::Default) => None,
+            _ => deadline.duration(Some(
+                crate::commands::deadlines()
+                    .get(class)
+                    .unwrap_or_else(super::execution::default_read_deadline),
+            )),
+        }
+    }
 }
 
 /// How long a request's reads may run.
@@ -767,14 +784,7 @@ pub(crate) fn limit(
     if policy.bound == ReadTimeLimit::None {
         return ReadLimit::without_deadline(cancellation);
     }
-    let declared = crate::commands::deadlines().get(class);
-    let duration = match (policy.bound, deadline) {
-        (ReadTimeLimit::CallerOnly, Deadline::Default) => None,
-        (_, Deadline::Default) => {
-            Some(declared.unwrap_or_else(super::execution::default_read_deadline))
-        }
-        (_, deadline) => deadline.duration(declared),
-    };
+    let duration = policy.read_duration(deadline, class);
     let now = std::time::Instant::now();
     let cap = (policy.late == DeadlineAnswer::AnswerEmpty).then(|| now + crate::advisory::BUDGET);
     let limit = match [

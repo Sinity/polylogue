@@ -181,7 +181,7 @@ fn install_harness_dry_run_prints_every_file_and_writes_nothing() {
     std::fs::write(home.join(".claude.json"), "{\"numStartups\": 3}\n").unwrap();
     let before = tree(&home);
     let skill = |content: &str| {
-        content.starts_with("---\nname: polylogue\n") && content.ends_with(&crate::manual::text())
+        content.starts_with("---\nname: polylogue\n") && content.ends_with(&crate::explain::text())
     };
     for (harness, roles) in [
         ("claude-code", vec!["hooks", "MCP server", "skill"]),

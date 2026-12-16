@@ -451,6 +451,18 @@ impl<'a, W: Write> Encoder<'a, W> {
             ItemKind::LinkIssue { issue } => {
                 self.line(&format!("Parents incomplete: {issue}"))?;
             }
+            ItemKind::Comparison { prompt, columns } => {
+                if let Some(prompt) = prompt {
+                    self.line(prompt)?;
+                }
+                for column in columns {
+                    self.line(&column.label)?;
+                    self.literal(
+                        column.answer.as_deref().unwrap_or("No answer recorded"),
+                        "text",
+                    )?;
+                }
+            }
             ItemKind::Other { type_name, data } => {
                 self.line(type_name)?;
                 self.literal(&serde_json::to_string_pretty(data)?, "json")?;
@@ -709,6 +721,7 @@ pub(crate) fn trace_lines(card: &polylogue_model::read::TraceCard) -> Vec<String
     let mut lines = vec![format!("Trace: {}", card.item)];
     for step in &card.chain {
         lines.push(match step {
+            TraceStep::FileRead {path,commit,line} => format!("Read {path} line {line} at commit {commit}"),
             TraceStep::Record{reference}=>format!("Record: {reference}"),
             TraceStep::InputRecord {
                 input, chain, start, end, route, shown,
@@ -1736,12 +1749,18 @@ pub(crate) fn saved_query_item_lines(
             ),
             revision.text.clone(),
         ],
-        SavedQueryItem::SavedResult(kept) => vec![format!(
-            "Saved result: {} · {} rows · {}",
-            kept.result,
-            kept.rows,
-            polylogue_model::local_minute(kept.at, zone)
-        )],
+        SavedQueryItem::SavedResult(kept) => {
+            let mut lines = vec![format!(
+                "Saved result: {} · {} rows · {}",
+                kept.result,
+                kept.rows,
+                polylogue_model::local_minute(kept.at, zone)
+            )];
+            if let Some(evidence) = &kept.registration {
+                lines.push(evidence.to_string());
+            }
+            lines
+        }
         SavedQueryItem::Watch { reference } => vec![reference.as_ref().map_or_else(
             || "Watch: none".into(),
             |reference| format!("Watch: {reference}"),

@@ -225,44 +225,60 @@ impl QuotaSamples {
     }
 }
 
-/// Reads every quota reading and builds the report for `now`. `known` names
-/// the tools that have a subscription quota and the limits each has
-/// whether or not a sample named them.
-pub fn quota(reader: &Reader<'_>, now: i64, known: &[(&str, &[QuotaLimit])]) -> Result<Quota> {
-    let conn = reader.conn()?;
-    let mut samples = QuotaSamples {
-        tools: known.iter().map(|(t, _)| (*t).to_owned()).collect(),
-        ..QuotaSamples::default()
-    };
+pub(super) fn visit_samples(
+    reader: &Reader<'_>,
+    selection: &Selection<'_>,
+    mut visit: impl FnMut(&str, Option<i64>, Option<i64>, &QuotaSample),
+) -> Result<()> {
     {
-        let mut stmt = conn.prepare(
+        let (condition, params) = selection.condition();
+        let mut stmt = reader.conn()?.prepare(&format!(
             "SELECT s.origin, m.at, json_extract(m.attrs_json, '$.production.quota')
              FROM message m JOIN session s ON s.pk = m.session_pk
-             WHERE m.at IS NOT NULL
+             WHERE {condition} AND m.at IS NOT NULL
                AND json_extract(m.attrs_json, '$.production.quota') IS NOT NULL
-             ORDER BY m.at",
-        )?;
-        let rows = stmt.query_map([], |r| <(String, i64, String)>::try_from(r))?;
+             ORDER BY m.at"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params), |r| {
+            <(String, i64, String)>::try_from(r)
+        })?;
         for row in rows {
             let (tool, at, sample) = row?;
             let sample: QuotaSample = serde_json::from_str(&sample)?;
-            samples.add(&tool, Some(at), Some(at), &sample);
+            visit(&tool, Some(at), Some(at), &sample);
         }
     }
     super::reports::visit::<polylogue_model::QuotaReport>(
         reader,
-        &Selection::default(),
+        selection,
         polylogue_model::reports::QUOTA_REPORT,
         |tool, recorded_at, value| {
             // Unknown emission time sorts before timed records; no provider
             // timing is inferred from it.
-            samples.add(
+            visit(
                 tool,
                 recorded_at,
                 value.measured_at.map(Timestamp::unix_ms),
                 &value.sample,
             );
             Ok(())
+        },
+    )
+}
+
+/// Reads every quota reading and builds the report for `now`. `known` names
+/// the tools that have a subscription quota and the limits each has
+/// whether or not a sample named them.
+pub fn quota(reader: &Reader<'_>, now: i64, known: &[(&str, &[QuotaLimit])]) -> Result<Quota> {
+    let mut samples = QuotaSamples {
+        tools: known.iter().map(|(t, _)| (*t).to_owned()).collect(),
+        ..QuotaSamples::default()
+    };
+    visit_samples(
+        reader,
+        &Selection::default(),
+        |tool, at, measured, sample| {
+            samples.add(tool, at, measured, sample);
         },
     )?;
     let QuotaSamples {

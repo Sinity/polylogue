@@ -13,7 +13,7 @@
 use crate::{Result, StoreError};
 mod groups;
 use crate::row::{Rows as _, row};
-pub(crate) use groups::{PreparedText, PreparedTexts, column, joined, read};
+pub(crate) use groups::{PreparedText, PreparedTexts, joined, read};
 use rusqlite::{Connection, TransactionBehavior, params};
 
 /// The row of a complete text hash: the stored one, or a new row holding

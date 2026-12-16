@@ -53,6 +53,11 @@ pub(crate) const COST: &str = cost_sql!();
 pub(crate) fn register(conn: &Connection, catalog: Arc<Catalog>) -> rusqlite::Result<()> {
     // Deterministic for the connection: its catalog is fixed when it opens.
     let flags = FunctionFlags::SQLITE_UTF8.union(FunctionFlags::SQLITE_DETERMINISTIC);
+    let prices = Arc::clone(&catalog);
+    conn.create_scalar_function("pl_prices", 0, flags, move |_| {
+        serde_json::to_string(&prices.price_rows().collect::<Vec<_>>())
+            .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))
+    })?;
     conn.create_scalar_function("pl_cost", 10, flags, move |ctx| {
         let model: Option<String> = ctx.get(0)?;
         let at: Option<i64> = ctx.get(1)?;
