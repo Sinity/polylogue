@@ -293,11 +293,9 @@ fn morrow_unknown_prices_count_original_responses_and_keep_cost_unknown() {
     // L7's last response, Oct 8 at 07:12 UTC.
     let last = 1_791_443_520_000;
     assert_eq!(opus.newest_at, Some(last));
-    let selection = Selection {
-        since: Some(last),
-        until: Some(last + 1),
-        ..Default::default()
-    };
+    let mut selection = Selection::default();
+    selection.since = Some(last);
+    selection.until = Some(last + 1);
     let report = usage(&reader, &selection).unwrap();
     assert_eq!(report.api_cost.known, None);
     assert_eq!(report.api_cost.unpriced_messages, 1);
