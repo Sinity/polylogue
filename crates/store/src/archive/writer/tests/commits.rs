@@ -1161,3 +1161,38 @@ fn standalone_bodies_waiting_together_share_one_sync_and_one_identity() {
     );
     assert_eq!(w.writer.archive_position().inputs, before + 2);
 }
+
+#[test]
+fn a_first_observation_at_another_path_reuses_the_same_inputs_bytes() {
+    for bytes in [b"".as_slice(), b"abc".as_slice()] {
+        let w = crate::fixture::writer::WriterArchive::new();
+        let capture = |path: &str| {
+            step(
+                &w.archive,
+                &w.writer,
+                "file",
+                path,
+                crate::Change::First,
+                bytes,
+                bytes.len() as u64,
+            )
+        };
+        let original = capture("/source/original");
+        let alias = capture("/source/alias");
+        assert_eq!(alias.chain, original.chain);
+        assert_eq!(
+            rows(
+                &w.archive,
+                "SELECT count(*) FROM inputs.revision WHERE input='file' AND kind='first'"
+            ),
+            2
+        );
+        assert_eq!(
+            rows(
+                &w.archive,
+                "SELECT count(DISTINCT path_bytes) FROM inputs.observation WHERE input='file'"
+            ),
+            2
+        );
+    }
+}

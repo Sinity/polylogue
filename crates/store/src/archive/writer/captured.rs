@@ -777,24 +777,25 @@ fn input_rows_at(
             rows.revision = Some(revision(next, RevisionKind::Appended, chain));
             (next, chain, offset)
         }
-        // A rewrite whose bytes are exactly an earlier chain's continues that
-        // chain: a revision of it with no new extent, instead of a second
-        // chain of the same bytes.
-        (Change::Rewritten, false, Some(_))
-            if !b.input.route.is_imported()
-                && let Some(earlier) = same_as_earlier_chain(tx, b, agreement)? =>
-        {
-            rows.revision = Some(revision(next, RevisionKind::Rewritten, earlier));
-            (next, earlier, None)
-        }
-        (change, _, _) => {
+        (change, _, latest) => {
             let produced = match (change, b.input.route.is_imported()) {
                 (_, true) => RevisionKind::Imported,
                 (Change::First, _) => RevisionKind::First,
                 _ => RevisionKind::Rewritten,
             };
-            rows.revision = Some(revision(next, produced, next));
-            (next, next, Some(0))
+            // A new location is a first observation, even when this input
+            // already has a chain containing the exact bytes.
+            if latest.is_some()
+                && matches!(change, Change::First | Change::Rewritten)
+                && !b.input.route.is_imported()
+                && let Some(earlier) = same_as_earlier_chain(tx, b, agreement)?
+            {
+                rows.revision = Some(revision(next, produced, earlier));
+                (next, earlier, None)
+            } else {
+                rows.revision = Some(revision(next, produced, next));
+                (next, next, Some(0))
+            }
         }
     };
     if let (Some(new_blob), Some(offset)) = (&b.new_blob, offset) {
@@ -1157,10 +1158,12 @@ impl WriterThread {
             let compared = recorded
                 .agreement(Some(latest), new_blob.size, &lengths, compare)
                 .and_then(|prefix| {
-                    // New chains keep the newest longest prefix. A rewrite can
+                    // New chains keep the newest longest prefix. A full read can
                     // instead reuse a complete earlier chain hidden by a tie.
-                    if matches!(group[position].batch().change, Change::Rewritten)
-                        && prefix.agrees_to == new_blob.size
+                    if matches!(
+                        group[position].batch().change,
+                        Change::First | Change::Rewritten
+                    ) && prefix.agrees_to == new_blob.size
                         && prefix
                             .begins_like
                             .is_some_and(|peer| lengths[&peer] > new_blob.size)
