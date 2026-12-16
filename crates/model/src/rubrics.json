@@ -1,6 +1,6 @@
 {
   "delegation.discourse": {
-    "instructions": "Evidence-backed discourse role and applicability for one delegation attempt.",
+    "instructions": "Classify how the work was delegated and cite evidence of the instructions and constraints.",
     "unit_query": "sessions",
     "fields": [
       {
@@ -134,7 +134,7 @@
     "rationale": true
   },
   "seed.activity": {
-    "instructions": "Primary activity at an explicit session or structural segment grain. The target ref declares the grain: session is session-level; message/block are segment-level.",
+    "instructions": "Identify the primary activity in this session, message or block.",
     "unit_query": "sessions",
     "fields": [
       {
@@ -177,7 +177,7 @@
     "rationale": true
   },
   "seed.goal-event": {
-    "instructions": "Actor-declared prospective goal events. This construct never infers abandonment or unresolved state; unresolved_inactive(H) belongs to the goal graph with a named horizon/frame/evaluation receipt.",
+    "instructions": "Record the goal event the actor declared. Silence alone does not establish abandonment or resolution.",
     "unit_query": "messages",
     "fields": [
       {
@@ -248,7 +248,7 @@
     "rationale": true
   },
   "seed.outcome-evidence": {
-    "instructions": "Observed outcome evidence, kept distinct from prospective goal events. Structural, rule-derived, and judged authority remain explicit provenance; historical backfill is marked rather than rewritten as prospective truth.",
+    "instructions": "Record observed evidence of the outcome and who or what established it. Distinguish retrospective reports from evidence recorded at the time.",
     "unit_query": "messages",
     "fields": [
       {
@@ -313,7 +313,7 @@
     "rationale": true
   },
   "seed.knowledge-artifact": {
-    "instructions": "Evidence-linked decisions, lessons, preferences, fact candidates/established facts under a named authority, and commitments.",
+    "instructions": "Identify a decision, lesson, preference, fact or commitment and cite its source and authority.",
     "unit_query": "messages",
     "fields": [
       {
@@ -376,7 +376,7 @@
     "rationale": true
   },
   "seed.reusability": {
-    "instructions": "Purpose-specific snippet, recipe, or demo reusability judgment.",
+    "instructions": "Judge whether the cited material can be reused as a snippet, recipe or demo.",
     "unit_query": "messages",
     "fields": [
       {

@@ -40,22 +40,22 @@ pub(super) fn start(
                 annotations: stored,
             } = previous.write
             else {
-                return Err(unproved_receipt(call));
+                return Err(unproven_retry(call));
             };
             let run = stored
                 .last()
                 .and_then(|a| a.value.as_ref())
-                .ok_or_else(|| unproved_receipt(call))?;
+                .ok_or_else(|| unproven_retry(call))?;
             let run: RubricRun = serde_json::from_value(run.clone()).map_err(Failure::internal)?;
             let Some(reference @ Reference::Annotation(_)) = run.rubric else {
-                return Err(unproved_receipt(call));
+                return Err(unproven_retry(call));
             };
             let Reference::Annotation(revision) = &reference else {
                 unreachable!()
             };
             let fact = stored_annotation(reader, revision)?.fact;
             if fact.kind != AnnotationKind::Rubric || fact.key.as_ref() != Some(name) {
-                return Err(unproved_receipt(call));
+                return Err(unproven_retry(call));
             }
             if let [definition, _] = stored {
                 annotations.push(definition.clone());

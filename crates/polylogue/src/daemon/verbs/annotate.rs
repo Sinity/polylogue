@@ -282,14 +282,14 @@ fn each(
             resolved,
         } = &receipt.request.write
         else {
-            return Err(unproved_receipt(call));
+            return Err(unproven_retry(call));
         };
         if !receipt.bound
             && (query != *stored_query
                 || annotation != *stored
                 || !super::page::recorded_references_match(&reader, selected, resolved)?)
         {
-            return Err(unproved_receipt(call));
+            return Err(unproven_retry(call));
         }
         return query_annotation_reply(
             call,
@@ -370,7 +370,7 @@ impl Verb for Edit {
                     write: UserWrite::ReviseAnnotations { bases, .. },
                     written,
                 }) => Some((bases.as_slice(), written)),
-                Some(_) => return Err(unproved_receipt(call)),
+                Some(_) => return Err(unproven_retry(call)),
                 None => None,
             };
             if let Some(page) = super::page::selected(selection)?
@@ -385,7 +385,7 @@ impl Verb for Edit {
                 if let Some(([base], written)) = recorded
                     && !reader.historical_annotation_base_is_unique(base, written)?
                 {
-                    return Err(unproved_receipt(call));
+                    return Err(unproven_retry(call));
                 }
                 return super::page::edit(&step, page, reader, recorded.map(|(bases, _)| bases));
             }
@@ -399,13 +399,13 @@ impl Verb for Edit {
                             && (selected.revision.is_none() || selected == base)
                     })
                 {
-                    return Err(unproved_receipt(call));
+                    return Err(unproven_retry(call));
                 }
                 for (selected, base) in annotations.iter().zip(bases) {
                     if selected.revision.is_none()
                         && !reader.historical_annotation_base_is_unique(base, written)?
                     {
-                        return Err(unproved_receipt(call));
+                        return Err(unproven_retry(call));
                     }
                 }
                 annotations.clone_from_slice(bases);
@@ -481,7 +481,7 @@ fn edit_write(
     })
 }
 
-pub(super) fn unproved_receipt(call: &Call<'_>) -> Failure {
+pub(super) fn unproven_retry(call: &Call<'_>) -> Failure {
     polylogue_store::StoreError::Conflict(call.request_id.into()).into()
 }
 
@@ -519,10 +519,10 @@ pub(super) fn write_once<W: Into<StepWrite>>(
             }),
         )?;
         let StepWrite::Ready(expected) = expected.into() else {
-            return Err(unproved_receipt(call));
+            return Err(unproven_retry(call));
         };
         if expected.intent() != previous.intent() {
-            return Err(unproved_receipt(call));
+            return Err(unproven_retry(call));
         }
         Ok(Some(receipt.committed))
     };
@@ -707,11 +707,11 @@ impl Verb for Withdraw {
             let targets = match previous.map(|previous| previous.write) {
                 Some(UserWrite::WithdrawAnnotations { targets, .. }) => {
                     if !super::page::withdrawal_matches(reader, &selected, targets)? {
-                        return Err(unproved_receipt(call));
+                        return Err(unproven_retry(call));
                     }
                     targets.clone()
                 }
-                Some(_) => return Err(unproved_receipt(call)),
+                Some(_) => return Err(unproven_retry(call)),
                 None => super::page::withdrawn(selected, reader)?,
             };
             if targets.is_empty() {
@@ -775,7 +775,7 @@ impl Verb for Judge {
         };
         write_once(call, |reader, previous| {
             if previous.is_some() && reference.revision.is_none() {
-                return Err(unproved_receipt(call));
+                return Err(unproven_retry(call));
             }
             let found = stored_annotation(reader, reference)?;
             if !found.fact.author.is_agent() {

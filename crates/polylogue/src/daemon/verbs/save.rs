@@ -31,7 +31,7 @@ impl Verb for Save {
             if !receipt.bound {
                 // An old Save record does not establish the accepted saved rows
                 // and values. Its frozen result remains readable through its own ID.
-                return Err(super::annotate::unproved_receipt(call));
+                return Err(super::annotate::unproven_retry(call));
             }
             return reply(command_surface::Answer::ok(receipt.committed), call);
         }
