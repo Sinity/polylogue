@@ -577,18 +577,29 @@ fn the_codex_reader_writes_each_thread_status_change_once() {
     let mut reader = CodexStatus::new(socket.clone(), Default::default());
     set(&format!(r#"["{thread}"]"#), r#"{"type":"idle"}"#);
     // No control socket: no connection and no lines.
-    assert!(reader.read(now()).is_empty());
+    assert!(
+        reader
+            .read(now(), &crossbeam_channel::never())
+            .unwrap()
+            .is_empty()
+    );
     let server = fake_codex(dir.path(), Vec::new());
     assert_eq!(
-        words(&reader.read(now())),
+        words(&reader.read(now(), &crossbeam_channel::never()).unwrap()),
         vec![(thread.to_owned(), "idle".to_owned())]
     );
-    assert!(reader.read(now()).is_empty(), "no change, no line");
+    assert!(
+        reader
+            .read(now(), &crossbeam_channel::never())
+            .unwrap()
+            .is_empty(),
+        "no change, no line"
+    );
     set(
         &format!(r#"["{thread}"]"#),
         r#"{"type":"active","activeFlags":["waitingOnApproval"]}"#,
     );
-    let lines = reader.read(now());
+    let lines = reader.read(now(), &crossbeam_channel::never()).unwrap();
     assert_eq!(
         words(&lines),
         vec![(thread.to_owned(), "waitingOnApproval".to_owned())]
@@ -599,12 +610,17 @@ fn the_codex_reader_writes_each_thread_status_change_once() {
     );
     set("[]", r#"{"type":"idle"}"#);
     assert_eq!(
-        words(&reader.read(now())),
+        words(&reader.read(now(), &crossbeam_channel::never()).unwrap()),
         vec![(thread.to_owned(), "notLoaded".to_owned())]
     );
     drop(server);
     std::fs::remove_file(&socket).unwrap();
-    assert!(reader.read(now()).is_empty());
+    assert!(
+        reader
+            .read(now(), &crossbeam_channel::never())
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// A `thread/status/changed` notification becomes one line, unless the status
@@ -641,6 +657,70 @@ fn the_codex_reader_turns_status_notifications_into_lines() {
         reader.next_change(Duration::from_millis(50), now(), &running),
         WaitOutcome::Quiet
     );
+}
+
+#[test]
+fn stopping_during_a_loaded_page_neither_reads_more_nor_publishes_partial_status() {
+    use super::fake_codex::FakeCodex;
+    let dir = tempfile::tempdir().unwrap();
+    let (stop, stopped) = crossbeam_channel::bounded(1);
+    let (requested, requests) = crossbeam_channel::unbounded();
+    let server = FakeCodex::start(&dir.path().join("control.sock"), vec![], move |request| {
+        let method = request["method"].as_str().unwrap();
+        requested.send(method.to_owned()).unwrap();
+        match method {
+            "thread/loaded/list" if request["params"]["cursor"].is_null() => {
+                stop.send(()).unwrap();
+                json!({"data": ["first"], "nextCursor": "more"})
+            }
+            "thread/loaded/list" => json!({"data": [], "nextCursor": null}),
+            _ => json!({}),
+        }
+    });
+    let mut reader = CodexStatus::new(server.socket.clone(), Default::default());
+    assert_eq!(reader.read(now(), &stopped), None);
+    assert_eq!(
+        requests.try_iter().collect::<Vec<_>>(),
+        ["initialize", "thread/loaded/list"]
+    );
+    assert_eq!(reader.reach.reason(), None);
+}
+
+#[test]
+fn codex_reuses_a_healthy_connection_and_resumes_after_a_disconnect() {
+    use super::fake_codex::FakeCodex;
+    let dir = tempfile::tempdir().unwrap();
+    let (opened, connections) = crossbeam_channel::unbounded();
+    let server = FakeCodex::start(&dir.path().join("control.sock"), vec![], move |request| {
+        match request["method"].as_str() {
+            Some("initialize") => {
+                opened.send(()).unwrap();
+                json!({})
+            }
+            Some("thread/loaded/list") => {
+                json!({"data": ["0199a1b2-3c4d-7e8f-9012-345678901234"], "nextCursor": null})
+            }
+            _ => json!({"thread": {"status": {"type": "idle"}}}),
+        }
+    });
+    let mut reader = CodexStatus::new(server.socket.clone(), Default::default());
+    let running = crossbeam_channel::never();
+    assert_eq!(reader.read(now(), &running).unwrap().len(), 1);
+    assert!(reader.read(now(), &running).unwrap().is_empty());
+    assert_eq!(connections.try_iter().count(), 1);
+    server.close_connections();
+    assert_eq!(
+        reader.next_change(Duration::from_secs(5), now(), &running),
+        WaitOutcome::Closed
+    );
+    assert!(reader.reach.reason().is_some());
+    reader.retry_at = Some(Instant::now() + Duration::from_secs(60));
+    assert!(reader.read(now(), &running).unwrap().is_empty());
+    assert_eq!(connections.try_iter().count(), 0);
+    reader.retry_at = Some(Instant::now());
+    assert!(reader.read(now(), &running).unwrap().is_empty());
+    assert_eq!(connections.try_iter().count(), 1);
+    assert_eq!(reader.reach.reason(), None);
 }
 
 /// A stop ends the reader's wait for a status change at once, connected or
@@ -691,7 +771,12 @@ fn a_codex_socket_of_another_transport_is_refused_by_name() {
     );
     let reach = CodexReach::default();
     let mut reader = CodexStatus::new(socket.clone(), reach.clone());
-    assert!(reader.read(now()).is_empty());
+    assert!(
+        reader
+            .read(now(), &crossbeam_channel::never())
+            .unwrap()
+            .is_empty()
+    );
     let reason = reach.unavailable(&socket).expect("the failure is recorded");
     assert!(reason.contains("WebSocket"), "{reason}");
     assert_eq!(reach.unavailable(&dir.path().join("other.sock")), None);
@@ -700,7 +785,12 @@ fn a_codex_socket_of_another_transport_is_refused_by_name() {
     std::fs::write(dir.path().join("threads"), "[]").unwrap();
     reader.backoff = Duration::ZERO;
     reader.retry_at = None;
-    assert!(reader.read(now()).is_empty());
+    assert!(
+        reader
+            .read(now(), &crossbeam_channel::never())
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(reach.reason(), None);
     drop(server);
 }
@@ -1007,4 +1097,66 @@ fn raw_byte_paths_and_failed_reads_keep_the_commit_range() {
     let lines = watcher.read(std::slice::from_ref(&edited), now());
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0]["payload"]["commit"], head);
+}
+
+/// No account, turns or user sessions. Disconnect only the test client's socket.
+#[test]
+#[ignore = "requires an installed codex with app-server --listen unix://"]
+fn a_disposable_codex_app_server_reconnects_and_stops() {
+    use std::process::{Child, Command, Stdio};
+    struct Server(Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let socket = home.path().join("control.sock");
+    let mut server = Server(
+        Command::new("codex")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", home.path())
+            .env("CODEX_HOME", home.path())
+            .current_dir(home.path())
+            .args(["app-server", "--listen"])
+            .arg(format!("unix://{}", socket.display()))
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !socket.exists() {
+        assert_eq!(server.0.try_wait().unwrap(), None);
+        assert!(Instant::now() < deadline, "no app-server socket");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut reader = CodexStatus::new(socket, Default::default());
+    let (stop, stopped) = crossbeam_channel::bounded(0);
+    assert_eq!(reader.read(now(), &stopped), Some(vec![]));
+    let first = reader.connection.as_ref().expect("connected");
+    assert!(first.user_agent.contains("codex"));
+    let handle = std::sync::Arc::clone(&first.socket);
+    assert_eq!(reader.read(now(), &stopped), Some(vec![]));
+    assert!(std::sync::Arc::ptr_eq(
+        &handle,
+        &reader.connection.as_ref().unwrap().socket
+    ));
+    polylogue_model::unpoisoned(handle.lock())
+        .get_ref()
+        .shutdown(std::net::Shutdown::Both)
+        .unwrap();
+    assert_eq!(
+        reader.next_change(Duration::from_secs(5), now(), &stopped),
+        WaitOutcome::Closed
+    );
+    let retry = reader.retry_at.unwrap();
+    std::thread::sleep(retry.saturating_duration_since(Instant::now()));
+    assert_eq!(reader.read(now(), &stopped), Some(vec![]));
+    assert!(reader.connection.is_some());
+    assert!(reader.reach.reason().is_none());
+    drop(stop);
+    assert_eq!(reader.read(now(), &stopped), None);
 }
