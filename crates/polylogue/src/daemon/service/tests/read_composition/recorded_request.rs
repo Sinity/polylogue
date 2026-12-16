@@ -467,3 +467,75 @@ fn recorded_request_labels_historical_time_candidates_and_exposes_ties() {
     let latest = read(d, &format!("session:claude-code:{SESSION}"));
     assert_eq!(omission(&latest), omission(&tied));
 }
+
+#[test]
+fn recorded_request_keeps_only_the_named_prefix_when_clocks_tie() {
+    let home = ClaudeHome::new();
+    let blob = |hash: &str, text: &str| {
+        json!({
+            "type":"api-request-blob","sessionId":SESSION,"hash":hash,
+            "message":{"role":"user","content":text}
+        })
+    };
+    let first = blob(
+        "526f8903db2144b3c6987a571a2595d44b6ea723d6137e9abc2feefa0042eab9",
+        "Retained",
+    );
+    let last = blob(
+        "ea7a31c5b2c7b8fa7c8838c5603d6fb360b407e7d867420e8cd30ef54d5417c2",
+        "Replacement",
+    );
+    let shape_hash = "8a76dede2322cf82694e92cf9132071a294b547c8203f6e1d8c203fe2ff590b3";
+    let mut a = request(SESSION, "q1", shape_hash, "model-a", TIED);
+    a["tail"] = json!([
+        "526f8903db2144b3c6987a571a2595d44b6ea723d6137e9abc2feefa0042eab9",
+        "d34a9bfa98a4d6a4854b90d3e4cbb8936dd4899f0c4bd593fc8c5c2ff10b89d9"
+    ]);
+    a["requestDigest"] = json!("5f1aba0074df2ff10c4ac25b2e11876344a92b9cadb3ab5e98dce9537a86fe15");
+    let mut b = request(SESSION, "q2", shape_hash, "model-a", TIED);
+    b["base"] = json!("q1");
+    b["keep"] = json!(1);
+    b["tail"] = json!(["ea7a31c5b2c7b8fa7c8838c5603d6fb360b407e7d867420e8cd30ef54d5417c2"]);
+    b["cacheControl"] = json!([{"path":["system",0],"value":{"type":"ephemeral"}}]);
+    b["requestDigest"] = json!("0c8fb9198982f0a7ceea3d5e45c818fd6cc9c52568c462414924172c2724ec16");
+    append(
+        &home,
+        FILE,
+        &[
+            prompt("prompt-a", "", EARLY),
+            shape(SESSION, shape_hash, "System A", "tool_a"),
+            first.clone(),
+            blob(
+                "d34a9bfa98a4d6a4854b90d3e4cbb8936dd4899f0c4bd593fc8c5c2ff10b89d9",
+                "Discarded",
+            ),
+            a,
+            last.clone(),
+            b,
+            response("answer", "prompt-a", "provider", Some("q2"), Some(LATE)),
+        ],
+    );
+    let runtime = captured(&home, 1 << 16);
+    let page = read(&runtime.daemon, &message("answer"));
+    let pool = home.reads();
+    let reader = pool.reader().unwrap();
+    item_with_text(
+        &page,
+        "Recorded request digest matches the reconstructed context.",
+    );
+    evidence(
+        &reader,
+        item_with_text(&page, "Request message 1 (user): Retained"),
+        &first,
+    );
+    evidence(
+        &reader,
+        item_with_text(&page, "Request message 2 (user): Replacement"),
+        &last,
+    );
+    assert!(
+        !page
+            .iter()
+            .any(|item| matches!(&item.kind,ItemKind::Text{text} if text.contains("Discarded")))
+    );
+}

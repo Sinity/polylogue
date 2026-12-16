@@ -10,7 +10,9 @@ use crate::{layout_facts, output};
 use crate::{operation::Context, records::SelectedRecord};
 use polylogue_model::{SessionId, bundle::Record, read::*};
 use polylogue_store::items::ItemLookup;
-use polylogue_store::requests::{RecordedRequest, RequestAttribution, RequestMatch, ShapeEvidence};
+use polylogue_store::requests::{
+    DigestMatch, History, RecordedRequest, RequestAttribution, RequestMatch, ShapeEvidence,
+};
 use polylogue_store::{Reader, assets::AttachmentExport};
 use std::collections::HashSet;
 
@@ -263,6 +265,49 @@ fn request_items(recorded: &RecordedRequest) -> Vec<ReadItem> {
             ),
         },
     }];
+    match &recorded.history {
+        History::Unavailable(reason) => out.push(ReadItem {
+            source: Source::record(&recorded.request.reference),
+            kind: ItemKind::Omission {
+                count: ValueState::Unavailable {
+                    reason: reason.to_string(),
+                },
+                unit: "request messages".into(),
+                why: reason.to_string(),
+                continue_call: None,
+            },
+        }),
+        History::Reconstructed { messages, digest } => {
+            let status = match digest {
+                DigestMatch::Matches => {
+                    "Recorded request digest matches the reconstructed context."
+                }
+                DigestMatch::Differs => {
+                    "Recorded request digest differs from the reconstructed context."
+                }
+                DigestMatch::Absent => "No request digest was recorded.",
+            };
+            out.push(ReadItem {
+                source: Source::record(&recorded.request.reference),
+                kind: ItemKind::Text {
+                    text: status.into(),
+                },
+            });
+            for (index, message) in messages.iter().enumerate() {
+                let role = message.message["role"].as_str().unwrap_or("unknown");
+                let content = &message.message["content"];
+                let text = content
+                    .as_str()
+                    .map_or_else(|| content.to_string(), str::to_owned);
+                out.push(ReadItem {
+                    source: Source::record(&message.reference),
+                    kind: ItemKind::Text {
+                        text: format!("Request message {} ({role}): {text}", index + 1),
+                    },
+                });
+            }
+        }
+    }
     let hash = request["shapeHash"].as_str();
     let (source, count, why) = match &recorded.shape {
         ShapeEvidence::Missing => (

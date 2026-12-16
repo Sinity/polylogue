@@ -11,6 +11,9 @@ use serde_json::value::RawValue;
 use std::io::BufReader;
 use std::sync::Arc;
 
+mod history;
+pub use history::{DigestMatch, History, RequestMessage};
+
 const CLAUDE_CODE: &str = polylogue_sources::claude_code::ORIGIN;
 
 #[derive(Debug)]
@@ -87,6 +90,7 @@ enum Membership {
 pub struct RecordedRequest {
     pub request: InputEventRecord,
     pub shape: ShapeEvidence,
+    pub history: History,
     pub attribution: RequestMatch,
 }
 
@@ -235,6 +239,7 @@ impl Reader<'_> {
             None => ShapeEvidence::Missing,
         };
         Ok(Recorded(Box::new(RecordedRequest {
+            history: self.request_history(&original, &request.event.data, &shape)?,
             request,
             shape,
             attribution,
