@@ -127,10 +127,13 @@ pub fn recognize(_: &Path, head: &crate::document::Head<'_>) -> bool {
         }
     }
     let (mut tag, mut format) = (false, false);
-    let _ = serde::Deserializer::deserialize_map(
+    // Recognition reads a prefix. A truncated body after both identifying
+    // fields must still reach the bundle parser for a proper refusal.
+    serde::Deserializer::deserialize_map(
         &mut serde_json::Deserializer::from_slice(head),
         Header(&mut tag, &mut format),
-    );
+    )
+    .ok();
     tag && format
 }
 pub fn open(_: &Path) -> Option<Parse> {

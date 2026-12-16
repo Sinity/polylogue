@@ -67,7 +67,8 @@ fn stop_during_a_pass_keeps_committed_rows() {
     daemon.daemon.writer().flush_rows().unwrap();
     // The held parser returns once the stop is made; the stop does not wait
     // for the queued sessions.
-    let _release = daemon.daemon.archive.stop().on_cancel(fault::release);
+    let _release: polylogue_store::cancellation::CancellationWake =
+        daemon.daemon.archive.stop().on_cancel(fault::release);
     daemon.stop().unwrap();
     fault::clear();
 
@@ -176,7 +177,8 @@ fn missing_index_serves_committed_rows_during_replay_and_resumes_them() {
         &Default::default(),
     )
     .unwrap();
-    let _release = runtime.daemon.archive.stop().on_cancel(fault::release);
+    let _release: polylogue_store::cancellation::CancellationWake =
+        runtime.daemon.archive.stop().on_cancel(fault::release);
     assert!(fault::wait_held_within(Duration::from_secs(30)));
     let ids = ["claude-code:s1", "claude-code:second"].map(|id| SessionId::parse(id).unwrap());
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -585,11 +587,12 @@ fn a_stop_during_derivation_leaves_the_session_due_and_restart_derives_it() {
     .unwrap();
     while pause.wait().is_err() {}
     let pause = std::sync::Mutex::new(Some(pause));
-    let _release = daemon.daemon.archive.stop().on_cancel(move || {
-        if let Some(pause) = pause.lock().unwrap().take() {
-            pause.release();
-        }
-    });
+    let _release: polylogue_store::cancellation::CancellationWake =
+        daemon.daemon.archive.stop().on_cancel(move || {
+            if let Some(pause) = pause.lock().unwrap().take() {
+                pause.release();
+            }
+        });
     daemon.stop().unwrap();
     assert_eq!(
         pending_summaries(&root),
@@ -629,7 +632,8 @@ fn a_stop_during_an_import_is_not_reported_done_and_importing_again_finishes_it(
     fault::clear();
     // The second item holds until the stop is made.
     fault::arm("parse", "conversations.json", Action::Hold, 1, 1);
-    let _release = daemon.daemon.archive.stop().on_cancel(fault::release);
+    let _release: polylogue_store::cancellation::CancellationWake =
+        daemon.daemon.archive.stop().on_cancel(fault::release);
     let mut client = crate::socket::connect(&daemon.daemon.address().socket).unwrap();
     let request = command_surface::Request {
         operation: "import".into(),

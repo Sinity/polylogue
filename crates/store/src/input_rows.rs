@@ -153,7 +153,9 @@ impl ObservationEffect {
             .length()
             .map(i64::try_from)
             .transpose()
-            .map_err(|_| crate::StoreError::internal("an observed length past i64"))?;
+            .map_err(|error| {
+                crate::StoreError::internal(format!("an observed length past i64: {error}"))
+            })?;
         Ok(match self {
             Self::Stored {
                 produced, revision, ..
@@ -192,10 +194,10 @@ impl ObservationEffect {
         if revision.is_some_and(|n| n < 1) || chain.is_some_and(|n| n < 1) {
             return Err(refused());
         }
-        let length = length
-            .map(u64::try_from)
-            .transpose()
-            .map_err(|_| refused())?;
+        // Report the whole inconsistent observation, including its negative length.
+        let Ok(length) = length.map(u64::try_from).transpose() else {
+            return Err(refused());
+        };
         Ok(match (class, revision, chain, length) {
             (ObservationClass::Deleted, None, None, None) => Self::Deleted,
             (ObservationClass::Back, Some(revision), None, Some(length)) => {
@@ -471,9 +473,9 @@ impl InputRows {
         let mut blob_start = 0;
         let mut next = None;
         for extent in &self.extents {
-            let start = u64::try_from(extent.offset).map_err(|_| inconsistent())?;
-            let size = u64::try_from(extent.length).map_err(|_| inconsistent())?;
-            let offset = u64::try_from(extent.blob_offset).map_err(|_| inconsistent())?;
+            let start = crate::to_u64(extent.offset, "negative capture extent source offset")?;
+            let size = crate::to_u64(extent.length, "negative capture extent length")?;
+            let offset = crate::to_u64(extent.blob_offset, "negative capture extent blob offset")?;
             let at = start
                 .checked_sub(source_read.range.start)
                 .ok_or_else(inconsistent)?;

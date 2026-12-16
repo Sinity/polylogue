@@ -118,7 +118,12 @@ impl Drop for SurvivingHost {
             stop_agent(pid);
         }
         if let Some(server) = self.server.take() {
-            let _ = server.join();
+            let joined = server.join();
+            if !std::thread::panicking() {
+                joined
+                    .unwrap()
+                    .expect("host fixture did not shut down cleanly");
+            }
         }
     }
 }

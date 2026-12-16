@@ -211,7 +211,8 @@ impl CatchUp {
 
     /// Commits what the writer has taken, so a read sees it.
     pub(crate) fn commit(&mut self, report: &mut Report) -> Result<(), EngineError> {
-        let _doing = polylogue_store::activity::doing("waiting for the writer");
+        let _doing: polylogue_store::activity::ActivityGuard =
+            polylogue_store::activity::doing("waiting for the writer");
         let written = self.writer.flush_rows()?;
         report.record_writes(written);
         self.take_results(self.stopping, report)?;
@@ -479,7 +480,8 @@ impl CatchUp {
             if !current {
                 work.after = Some(chain.walked);
                 work.plan.clear();
-                let _ = self.wake.try_send(());
+                // One pending wake covers every chain. A closed loop needs none.
+                self.wake.try_send(()).ok();
                 continue;
             }
             let chain = work.plan.pop_front().expect("ready chain");

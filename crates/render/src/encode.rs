@@ -735,10 +735,10 @@ pub(crate) fn trace_lines(card: &polylogue_model::read::TraceCard) -> Vec<String
                 }
                 if !field_groups.is_empty() {
                     let groups = field_groups.iter().map(|group| group.as_str()).collect::<Vec<_>>();
-                    let _ = write!(line, " (contributes {})", groups.join(", "));
+                    write!(line, " (contributes {})", groups.join(", ")).expect("writing to a String");
                 }
                 if let (Some(message), Some(session)) = (stated_message, stated_session) {
-                    let _ = write!(line, " · stated message:{message} in session:{session}");
+                    write!(line, " · stated message:{message} in session:{session}").expect("writing to a String");
                 }
                 line
             }

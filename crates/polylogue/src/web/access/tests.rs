@@ -168,10 +168,9 @@ fn reader_location_uses_the_written_origin_and_requires_a_live_own_listener() {
         io::ErrorKind::NotFound
     );
     write_access_files(dir.path(), Some("synthetic-reader-token"), &loopback(0)).unwrap();
-    assert_eq!(
-        reader_url_in(dir.path()).unwrap_err().to_string(),
-        "no reader listens on the recorded port"
-    );
+    let error = reader_url_in(dir.path()).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+    assert_eq!(error.to_string(), "no reader listens on the recorded port");
 }
 
 #[test]

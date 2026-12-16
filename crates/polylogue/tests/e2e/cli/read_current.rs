@@ -24,7 +24,7 @@ fn typed_read_pages_unicode_once_and_writes_a_bundle() {
     std::fs::create_dir_all(&project).unwrap();
     let expected = "A synthetic λ🙂 prompt across source and transport boundaries.";
     std::fs::write(project.join("typed.jsonl"), line("u1", "typed", expected)).unwrap();
-    let _daemon = start_daemon(&fixture);
+    let _daemon: crate::cli::Daemon = start_daemon(&fixture);
     wait_status(&fixture, |status| status["store"]["messages"] == 1);
     let target = "session:claude-code:typed";
     let whole = typed_page(&cli(
