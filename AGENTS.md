@@ -100,13 +100,12 @@ when relevant, and retire disposable run data.
 
 Branch from `origin/master`; stage explicit paths, preserve others' changes
 (the repository's worktrees share a stash), and explain why in commits.
-Master requires `quick` and the landing queue's `check`. A pull request's
-`quick` runs no tests (check.yml skips them); test evidence for a head comes
-from `gh workflow run check.yml --ref <branch> -f rev=<sha>` or the `check`
-operation. The queue tests the combined staging tree and lands ready PRs.
-It runs as the `land_queue` operation; never start `cargo xtask land
---queue` by hand, and don't rebase solely to refresh a ready branch. Leave
-unfinished work as a draft PR, which the queue skips. Keep hooks and
+Master requires `local-check` on the exact pull request head. Only a
+host-verified signed receipt for a clean committed snapshot in the
+locked Nix environment authorizes that status. The queue also checks
+the combined tree before merging. Nightly confirmation is advisory.
+Run the queue only through the declared `land_queue` operation.
+Leave unfinished work as a draft PR, which the queue skips. Keep hooks and
 protection; fix a broken default branch. One PR can deliver many related
 changes. Its description gives the outcome, why, verification and material
 limits. An index that has caught up locally does not mean the provider's
