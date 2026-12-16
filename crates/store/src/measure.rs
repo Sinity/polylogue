@@ -18,6 +18,7 @@ pub enum Paging {
 pub mod comparison;
 pub mod daily;
 pub mod facets;
+pub mod judging;
 pub mod outlook;
 pub mod quota;
 mod reports;
@@ -52,6 +53,7 @@ pub enum Access {
 /// include structural descendants, deduplicated even for overlapping roots.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Grain {
+    Annotations,
     Sessions,
     Messages,
 }
@@ -103,7 +105,7 @@ impl Selection<'_> {
         if let Members::Ordered { single, .. } = self.members {
             return Ok(single);
         }
-        let (condition, params) = self.session_condition("s.pk")?;
+        let (condition, params) = self.member_condition("s.pk")?;
         Ok(reader.conn()?.query_row(
             &format!(
                 "SELECT CASE WHEN count(*)=1 THEN min(pk) END FROM session s WHERE {condition}"
@@ -123,7 +125,7 @@ impl Selection<'_> {
                 vec![],
             ));
         }
-        let (condition, params) = self.session_condition("s.pk")?;
+        let (condition, params) = self.member_condition("s.pk")?;
         Ok((
             format!("FROM session s WHERE {condition} ORDER BY s.id"),
             params,
@@ -160,10 +162,10 @@ impl Selection<'_> {
         (clauses.join(" AND "), params)
     }
 
-    /// The SQL condition on a session primary key column, for figures read
+    /// The SQL condition on a selected primary key column, for figures read
     /// from per-session facts. Those facts have no message times, so a
     /// time-bounded selection is refused.
-    fn session_condition(&self, column: &str) -> Result<(String, Vec<rusqlite::types::Value>)> {
+    fn member_condition(&self, column: &str) -> Result<(String, Vec<rusqlite::types::Value>)> {
         if self.since.is_some() || self.until.is_some() || self.undated {
             return Err(polylogue_model::Reason::MeasureTakesNoTimeBounds {}.into());
         }
@@ -334,7 +336,9 @@ impl Reader<'_> {
         if grain == Grain::Messages {
             (scope.since, scope.until) = (measure.since, measure.until);
         }
-        if measure.everything && !matches!(access, Access::Page(Paging::Sessions | Paging::Facets))
+        if grain != Grain::Annotations
+            && measure.everything
+            && !matches!(access, Access::Page(Paging::Sessions | Paging::Facets))
         {
             return run(&scope);
         }

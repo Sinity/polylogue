@@ -173,6 +173,9 @@ impl<'a> Compiler<'a> {
             .map(|&id| (id, units::default_sql(id, &scope.a)))
             .collect();
         let mut where_sql: Vec<String> = applied.iter().map(|(_, sql)| sql.clone()).collect();
+        if let Methods::Condition(target) = self.methods {
+            where_sql.push(custom_fields::method_scope(self, &scope, target)?);
+        }
         let defaults_only = where_sql.clone();
         if let Some(input) = &purpose.within {
             let key = scope.a.expand(units::spec(scope.unit).key);
@@ -331,9 +334,10 @@ impl<'a> Compiler<'a> {
         if rest.iter().any(|argument| !matches!(argument, ExtensionArgument::Optional(values) if values.is_empty())) {
             return Err(not_built("measure by"));
         }
-        if selection.unit != Unit::Sessions {
+        if !matches!(selection.unit, Unit::Sessions | Unit::Annotations) {
             return Err(QueryError::Invalid {
-                message: "`| measure WHAT` follows a session query and ends it".into(),
+                message: "`| measure WHAT` follows a session or annotation query and ends it"
+                    .into(),
                 position: span.start,
             });
         }

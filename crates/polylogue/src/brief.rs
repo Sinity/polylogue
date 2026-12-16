@@ -782,6 +782,7 @@ fn attributed_note(
 
 /// One line (or a few) of a brief section, with what it cites.
 enum Expansion {
+    Page(Box<BriefItem>),
     Row(Reference),
     Annotation(polylogue_model::RevisionReference),
     Session(Box<ScopeSession>),
@@ -1088,6 +1089,23 @@ impl Fitter {
                     continue;
                 };
                 if available.left == 0 {
+                    continue;
+                }
+                // Replace a contents entry only when the whole cited page fits.
+                if let Some(Expansion::Page(full)) = &item.expansion {
+                    let bytes = full.text.len();
+                    if available.replace(entry(item, start).len(), entry(full, bytes).len(), 0) {
+                        let Some(Expansion::Page(full)) = item.expansion.take() else {
+                            unreachable!()
+                        };
+                        *item = *full;
+                        *length = Some(bytes);
+                    } else {
+                        self.left_out.push(LeftOut {
+                            item: item.refs.join(" "),
+                            reason: "full page exceeds budget, showing contents".into(),
+                        });
+                    }
                     continue;
                 }
                 let expanded = match expand(item) {
@@ -1527,6 +1545,62 @@ fn compact_directory(
     })
 }
 
+fn directory_methods(
+    brief: &BriefContext<'_, '_>,
+    cwd: &Path,
+) -> Result<Vec<BriefItem>, StoreError> {
+    use crate::daemon::query::{self, QueryRequest};
+    use polylogue_model::read::Applicability;
+    let reader = brief.reader;
+    let reviewed = "kind:method current:true (author:operator OR (agent:true judged:accepted))";
+    let candidates = annotations::list(reader, reviewed, brief.context)?;
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let request = QueryRequest::new("", std::sync::Arc::clone(brief.context));
+    let mut options = query::execution_options(reader, &request, 0)
+        .map_err(|failure| annotations::store_error(&failure, reviewed))?;
+    options.here = Some(
+        crate::daemon::here::scope(cwd, reader)
+            .map_err(|failure| annotations::store_error(&failure, reviewed))?,
+    );
+    let mut items = Vec::new();
+    let mut unknown = 0;
+    for note in candidates {
+        if note
+            .fact
+            .valid_until
+            .is_some_and(|until| until <= Timestamp::from(brief.context.clock.now))
+        {
+            continue;
+        }
+        let reference = note.fact.reference().to_string();
+        let method = serde_json::from_value(note.fact.value.unwrap_or_default())
+            .map_err(StoreError::stored_data)?;
+        match reader.assess_method(&method, "here", &options)?.state {
+            Applicability::Applicable => items.push(BriefItem {
+                expansion: None,
+                attribution: Some(format!(
+                    "{} via {}",
+                    note.fact.author,
+                    note.fact.via.as_str()
+                )),
+                text: format!(
+                    "{} · polylogue {reference} read",
+                    note.fact.key.unwrap_or_default()
+                ),
+                refs: vec![reference],
+            }),
+            Applicability::Unassessed => unknown += 1,
+            Applicability::NotApplicable => {}
+        }
+    }
+    if unknown > 0 {
+        items.push(BriefItem{expansion:None,attribution:Some("archive checks".into()),text:format!("{unknown} methods unassessed. Read conditions with polylogue 'annotations where {reviewed}' read"),refs:vec![]});
+    }
+    Ok(items)
+}
+
 fn session_start(
     brief: &BriefContext<'_, '_>,
     cwd: &Path,
@@ -1729,6 +1803,19 @@ fn session_start(
         "operator notes",
         &operator_notes_command,
     );
+    if let Some(pages) = deadline.section(reader, "pages", || pages::scoped(brief, &targets)) {
+        fit.section("Pages here:", pages, "pages", "polylogue pages");
+    }
+    if let Some(methods) =
+        deadline.section(reader, "method checks", || directory_methods(brief, cwd))
+    {
+        fit.section(
+            "Methods that apply here:",
+            methods,
+            "methods",
+            "polylogue 'annotations where kind:method applies:here' read",
+        );
+    }
     if let Some(live) = live {
         fit.section(
             "Other agents working here now:",
@@ -2069,6 +2156,13 @@ fn rows_brief(
     let mut fitter = Fitter::new(budget, first_line("rows brief", brief.delivery_id))?;
     let mut rows = Vec::new();
     for reference in references {
+        if let Reference::Page(page) = reference {
+            let stored = reader
+                .page(page)?
+                .ok_or_else(|| StoreError::NotFound(reference.to_string()))?;
+            rows.push(pages::entry_for(brief, &stored, true)?);
+            continue;
+        }
         let line = format!(
             "polylogue {} read",
             polylogue_render::shell_quote(&reference.to_string())
@@ -3047,6 +3141,7 @@ fn search_brief(
     })
 }
 
+mod pages;
 mod recall;
 
 #[cfg(test)]

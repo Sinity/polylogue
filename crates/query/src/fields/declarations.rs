@@ -5,6 +5,30 @@
 macro_rules! polylogue_field_declarations {
     ($declare:ident) => {
         $declare! {
+            AnnotationsReferencedBy = sp(Annotations,"referenced_by","Rows placed by page:NAME, including nested pages").reference_argument()
+                => Rule::NONE.custom(custom::pages::referenced_by),
+            SlotsReferencedBy = sp(Slots,"referenced_by","Rows placed by page:NAME, including nested pages").reference_argument()
+                => Rule::NONE.custom(custom::pages::referenced_by),
+            PagesReferencedBy = sp(Pages,"referenced_by","Rows placed by page:NAME, including nested pages").reference_argument()
+                => Rule::NONE.custom(custom::pages::referenced_by),
+            MessagesReferencedBy = sp(Messages,"referenced_by","Rows placed by page:NAME, including nested pages").reference_argument()
+                => Rule::NONE.custom(custom::pages::referenced_by),
+            SessionsReferencedBy = sp(Sessions,"referenced_by","Rows placed by page:NAME, including nested pages").reference_argument()
+                => Rule::NONE.custom(custom::pages::referenced_by),
+            BlocksReferencedBy = sp(Blocks,"referenced_by","Rows placed by page:NAME, including nested pages").reference_argument()
+                => Rule::NONE.custom(custom::pages::referenced_by),
+            DocumentsReferencedBy = sp(Documents,"referenced_by","Rows placed by page:NAME, including nested pages").reference_argument()
+                => Rule::NONE.custom(custom::pages::referenced_by),
+            EventsReferencedBy = sp(Events,"referenced_by","Rows placed by page:NAME, including nested pages").reference_argument()
+                => Rule::NONE.custom(custom::pages::referenced_by),
+            DeliveriesReferencedBy = sp(Deliveries,"referenced_by","Rows placed by page:NAME, including nested pages").reference_argument()
+                => Rule::NONE.custom(custom::pages::referenced_by),
+            ResultsReferencedBy = sp(Results,"referenced_by","Rows placed by page:NAME, including nested pages").reference_argument()
+                => Rule::NONE.custom(custom::pages::referenced_by),
+            AlternatesReferencedBy = sp(Alternates,"referenced_by","Rows placed by page:NAME, including nested pages").reference_argument()
+                => Rule::NONE.custom(custom::pages::referenced_by),
+            ToolCallsReferencedBy = sp(ToolCalls,"referenced_by","Rows placed by page:NAME, including nested pages").reference_argument()
+                => Rule::NONE.custom(custom::pages::referenced_by),
             SessionsEndsOpen = f(Sessions,"ends_open",Bool,"")
                 => Rule::NONE.sql_fn(|a| session_sql::ends_open(&a.s)),
             SessionsTriageScore = f(Sessions,"triage_score",Number,"")
@@ -1247,6 +1271,10 @@ macro_rules! polylogue_field_declarations {
                     "tag, note, title, decision, claim, …",
                 )
                 => Rule::NONE.sql("{r}.kind"),
+            AnnotationsOn = f(Annotations,"on",Match,"dimension of a comparison")
+                => Rule::NONE.sql("CASE WHEN {r}.kind='comparison' THEN {r}.key END"),
+            AnnotationsRubricRun = f(Annotations,"rubric_run",Match,"run that produced a rubric value")
+                => Rule::NONE.sql("(SELECT a.id FROM authored.annotation_link l JOIN authored.annotation a ON l.ref=pl_reference('annotation',a.root,a.id) WHERE l.annotation={r}.id AND l.role='origin' AND a.kind='rubric_run')"),
             AnnotationsKey = f(Annotations, "key", Match, "") => Rule::NONE.sql("{r}.key"),
             AnnotationsValue = f(Annotations, "value", Substring, "").json() => Rule::NONE.sql("{r}.value"),
             AnnotationsAuthor = f(
@@ -1267,6 +1295,8 @@ macro_rules! polylogue_field_declarations {
                     "the operator's judgment of this revision: accepted, rejected, deferred or conflict",
                 ).stored_unknown("unknown")
                 => Rule::NONE.sql_fn(notes_judged),
+            AnnotationsApplies = sp(Annotations,"applies","method conditions hold in here, repo:NAME or cwd:PATH").reference_argument()
+                => Rule::NONE.custom(custom::applies),
             AnnotationsAbout = sp(
                     Annotations,
                     "about",

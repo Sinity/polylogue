@@ -217,6 +217,13 @@ pub struct MessageHeader {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct ComparedAnswer {
+    pub label: String,
+    pub answer: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ReadItem {
     pub source: Source,
     pub kind: ItemKind,
@@ -224,6 +231,10 @@ pub struct ReadItem {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ItemKind {
+    Comparison {
+        prompt: Option<String>,
+        columns: Vec<ComparedAnswer>,
+    },
     LinkIssue {
         issue: super::ParentIssue,
     },
@@ -346,6 +357,38 @@ pub struct SlotItem {
     pub shows: SlotContent,
 }
 
+/// Operator judgments concern just the revision displayed in this slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PageReview {
+    Proposed,
+    Accepted,
+    Rejected,
+    Deferred,
+    Conflict,
+}
+
+impl PageReview {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Proposed => "proposed",
+            Self::Accepted => "accepted by operator",
+            Self::Rejected => "rejected by operator",
+            Self::Deferred => "deferred by operator",
+            Self::Conflict => "conflicting operator judgments",
+        }
+    }
+}
+
+/// The last unambiguous operator-authored or accepted text on this revision's ancestry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AcceptedText {
+    pub annotation: String,
+    pub author: Author,
+    pub text: String,
+    pub citations: Vec<Citation>,
+}
+
 /// What a slot shows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -358,6 +401,10 @@ pub enum SlotContent {
         annotation_kind: String,
         author: Author,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review: Option<PageReview>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accepted: Option<Box<AcceptedText>>,
         /// Each place the text cites, with how its source stands now.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         citations: Vec<Citation>,

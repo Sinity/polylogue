@@ -722,12 +722,9 @@ impl Binder<'_> {
             Reference::Message(_) | Reference::MessageRange { .. } | Reference::Block { .. }
             | Reference::Document(_) | Reference::Event(_) | Reference::Span { .. }
             | Reference::Annotation(_) | Reference::Delivery(_) | Reference::ToolCall(..)
-            | Reference::Alternate { .. } => Ok(Filter::Rows { reference: Box::new(reference), span }),
+            | Reference::Page(_) | Reference::Alternate { .. } => Ok(Filter::Rows { reference: Box::new(reference), span }),
             Reference::Request(_) => Err(not_built("accepted request objects have no query row-domain producer")),
             Reference::Run(_) => Err(not_built("run references require their acknowledged execution binding")),
-            Reference::Page(_) => Err(not_built(
-                "a page: reference as a condition (read the page with `page:NAME read`, or list it with `pages where name:NAME`)",
-            )),
             Reference::File { .. } => Err(not_built("file:<path>@<commit> references (commits are not a unit yet)")),
             Reference::Result { .. } => Err(QueryError::Invalid {
                 message: "result:<id> is a source: start the query with it (`result:<id> | count`); it cannot be a condition".into(),

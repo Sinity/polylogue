@@ -304,6 +304,30 @@ fn notes(type_name: &str, data: &serde_json::Value, rendering: &Rendering<'_>) -
                 @if let Some(at) = note["created_at"].as_str() { " · " @match serde_json::from_value::<polylogue_model::Timestamp>(note["created_at"].clone()) { Ok(at) => { time { (polylogue_model::local_minute(at, rendering.zone)) } }, Err(_) => { (at) } } }
             }
             (note_value(&note["value"]))
+            @if let Some(state)=data["methods"][id]["state"].as_str(){
+                p class="meta" {"Method · " (state)}
+                @if let Some(conditions)=data["methods"][id]["conditions"].as_object(){
+                    ul { @for (name,result) in conditions { li {(name) " · " (result["state"].as_str().unwrap_or_default())
+                        @if let Some(reason)=result["reason"].as_str() {" · " (reason)}
+                    }}}
+                }
+            }
+            @if let Some(state)=data["resolutions"][id]["state"].as_str(){
+                p class="meta" { "Calibration · " (state) }
+            }
+            @if let Some(remaining)=data["rubric_progress"][id]["remaining"].as_u64() {
+                p { (data["rubric_progress"][id]["answered"]) " answered · " (remaining) " remaining" }
+            }
+            @if let Ok(registration) = serde_json::from_value::<polylogue_model::saved_queries::Registration>(data["registrations"][id].clone()) {
+                p class="meta" { (registration) }
+            }
+            @if let Some(state) = data["checks"][id]["state"].as_str() {
+                p class="meta" { "Check · " (state) }
+                @if let Some(rows) = data["checks"][id]["rows"].as_array() {
+                    @for row in rows { pre { (row) } }
+                    @if data["checks"][id]["more"] == true { p { "More rows available" } }
+                }
+            }
             @if let Some(links) = note["links"].as_array().filter(|links| !links.is_empty()) {
                 ul class="note-links" { @for link in links { @if let Some(target) = link["reference"].as_str() { li { (link["role"].as_str().unwrap_or("about")) " " (reference(target, rendering)) } } } }
             }
@@ -322,7 +346,7 @@ fn saved_query_item(item: &SavedQueryItem, rendering: &Rendering<'_>) -> Result<
                 p { "Revision " (revision.revision) ": " (reference(&revision.reference, rendering)) " · " (reference(&revision.hash, rendering)) " · " (&revision.author) " · " (revision.saved_at.map_or_else(|| "time unknown".into(), |at| polylogue_model::local_minute(at, zone))) }
                 p { a href=(format!("/search?q={}", encode_url_component(&revision.text))) { code { (&revision.text) } } }
             },
-            SavedQueryItem::SavedResult(kept) => { p { "Saved result: " (reference(&kept.result, rendering)) " · " (kept.rows) " rows · " (polylogue_model::local_minute(kept.at, zone)) } },
+            SavedQueryItem::SavedResult(kept) => { p { "Saved result: " (reference(&kept.result, rendering)) " · " (kept.rows) " rows · " (polylogue_model::local_minute(kept.at, zone)) } @if let Some(evidence)=&kept.registration { p { (evidence) } } },
             SavedQueryItem::Watch { reference: watch } => { p { "Watch: " @if let Some(watch) = watch { (reference(watch, rendering)) } @else { "none" } } },
             SavedQueryItem::Dependent { reference: dependent, .. } => { p { "Dependent: " (reference(dependent, rendering)) } },
         } } @else { @for line in crate::encode::saved_query_item_lines(item, zone) { p { (line) } } }
@@ -451,6 +475,12 @@ fn item_markup(
             ItemKind::Call { call } => { details class="tool-call" open[call.input.is_some() || call.output.is_some()] { summary { (call_line(call)) } @if let Some(error)=&call.error_line { p class="error" { (error) } } @if let Some(input)=&call.input { pre class="input" { (serde_json::to_string_pretty(input).expect("JSON serializes")) } } @if let Some(output)=&call.output { pre class="output" { (output) } } @if let Some(excerpt)=&call.output_excerpt { @for part in &excerpt.parts { @match part { OutputPart::Text {text,..}=>{ pre { (text) } }, OutputPart::Omission {lines,characters,..}=>{ p class="omission" { (crate::encode::skipped_text(*lines, *characters)) } } } } @if let Some(open)=&excerpt.open { (ready(open, commands)?) } } @if let Some(e)=&call.edit { (edit(e)) } @if let Some(child)=&call.child { (card(&Card::Delegation { card:child.clone() }, rendering)?) } } },
             ItemKind::Attachment { attachment,supplied_by,availability,link,inline_bytes,verified_hash,open } => { @if let Some(src)=inline_image(attachment,inline_bytes.as_deref(),verified_hash.as_ref(),inline_limit) { img src=(src) alt=(attachment.name.as_deref().unwrap_or("attachment")); } p class="attachment" { "▣ " @if let Some(url)=link.as_deref().filter(|url|safe_url(url)) { a href=(url) { (attachment.name.as_deref().unwrap_or("attachment")) } } @else { (attachment.name.as_deref().unwrap_or("attachment")) } " (" (crate::encode::attachment_details(attachment)) ")" @for note in attachment_notes(supplied_by, availability) { " · " (note) } @if let Some(open)=open { " " (ready(open, commands)?) } } },
             ItemKind::LinkIssue { issue } => { aside class="indicator link-issue" { "Parents incomplete: " (issue) } },
+            ItemKind::Comparison{prompt,columns} => {
+                table { @if let Some(prompt)=prompt { caption { (prompt) } }
+                    thead { tr { @for column in columns { th { (&column.label) } } } }
+                    tbody { tr { @for column in columns { td { pre { (column.answer.as_deref().unwrap_or("No answer recorded")) } } } } }
+                }
+            },
             ItemKind::Other { type_name,data } => { @match notes(type_name, data, rendering) {
                 Some(notes) => { (notes) details { summary { "Stored record" } pre { (serde_json::to_string_pretty(data).expect("JSON serializes")) } } },
                 None => { details { summary { (type_name) } pre { (serde_json::to_string_pretty(data).expect("JSON serializes")) } } },

@@ -7,6 +7,13 @@ pub(crate) fn membership(
     reference: &Reference,
     bind: &mut dyn FnMut(String) -> String,
 ) -> Option<String> {
+    if let Reference::Page(page) = reference {
+        return page_members(
+            unit,
+            &bind(page.root.clone()),
+            page.revision.clone().map(bind).as_deref(),
+        );
+    }
     if let Reference::Span { container, .. } = reference {
         return membership(unit, container, bind);
     }
@@ -154,4 +161,57 @@ pub(crate) fn message_sessions(message: &str) -> (&'static str, &str) {
          ORDER BY session.id",
         message,
     )
+}
+
+/// Each reachable page contributes its current slots once, even in a cycle.
+/// A session slot is a session, never an implicit expansion to its messages.
+fn page_members(unit: Unit, name: &str, revision: Option<&str>) -> Option<String> {
+    let selected = if let Some(id) = revision {
+        format!("pg.root={name} AND pg.id={id}")
+    } else {
+        format!(
+            "(pg.root={name} OR pl_lower(pg.key)=pl_lower({name}) OR {name}='*') AND pg.id IN (SELECT id FROM current_records)"
+        )
+    };
+    let members=match unit {
+        Unit::Slots=>"SELECT slot_key FROM placed",
+        Unit::Annotations=>"SELECT slot_key FROM placed UNION SELECT n.rowid FROM authored.annotation n JOIN placed p
+            ON p.target=pl_reference('annotation',n.root,n.id)
+            OR (p.target=pl_reference('annotation',n.root) AND n.id IN (SELECT id FROM current_records))",
+        Unit::Pages=>"SELECT n.rowid FROM authored.annotation n JOIN placed p
+            ON p.target IN (pl_reference('page',n.root),pl_reference('page',n.key),pl_reference('page',n.root,n.id)) WHERE n.kind='page'",
+        Unit::Sessions=>"SELECT s.pk FROM session s JOIN placed p ON p.target='session:'||s.id",
+        Unit::Messages=>"SELECT m.pk FROM message m JOIN placed p ON m.id=pl_reference_message(p.target)
+            UNION SELECT m.pk FROM placed p JOIN message f ON f.id=pl_range_endpoint(p.target,0)
+            JOIN message l ON l.id=pl_range_endpoint(p.target,1) AND l.session_pk=f.session_pk
+            JOIN message m ON m.session_pk=f.session_pk AND (m.session_order,m.id)>=(f.session_order,f.id)
+            AND (m.session_order,m.id)<=(l.session_order,l.id)",
+        Unit::Blocks=>"SELECT b.pk FROM placed p JOIN message m ON m.id=pl_reference_message(p.target)
+            JOIN block b ON b.message_pk=m.pk AND coalesce(b.source_position,cast(b.position as text))=pl_reference_block(p.target)",
+        Unit::ToolCalls=>"SELECT t.pk FROM placed p JOIN session s ON s.id=pl_reference_session(p.target)
+            JOIN tool_call t ON t.session_pk=s.pk AND t.call_id=pl_reference_call(p.target)",
+        Unit::Documents=>"SELECT d.pk FROM document d JOIN placed p ON p.target='document:'||d.id",
+        Unit::Events=>"SELECT e.pk FROM event e JOIN placed p ON p.target='event:'||e.id",
+        Unit::Deliveries=>"SELECT d.rowid FROM authored.delivery d JOIN placed p ON p.target='delivery:'||d.id",
+        Unit::Results=>"SELECT r.rowid FROM authored.saved_result r JOIN placed p ON p.target='result:'||r.id",
+        Unit::Alternates=>"SELECT a.rowid FROM authored.alternate a JOIN placed p ON p.target IN (pl_reference('alternate',a.root),pl_reference('alternate',a.root,a.id))",
+        _=>return None,
+    };
+    let target = super::units::slot_target("slot");
+    Some(format!("WITH RECURSIVE current_records(id) AS (
+        SELECT id FROM authored.revision_standing WHERE kind='annotation' AND state='current'
+    ), edges(owner,slot_key,target) AS (
+        SELECT parent.ref,slot.rowid,{target} FROM authored.annotation slot
+        JOIN current_records live ON live.id=slot.id
+        JOIN authored.annotation_link parent ON parent.annotation=slot.id AND parent.role='slot_of'
+        WHERE slot.kind='slot'
+    ), reached(root) AS (
+        SELECT pg.root FROM authored.annotation pg WHERE pg.kind='page' AND {selected}
+        UNION
+        SELECT child.root FROM reached JOIN edges e ON e.owner=pl_reference('page',reached.root)
+        JOIN authored.annotation child ON child.kind='page' AND child.id IN (SELECT id FROM current_records)
+          AND e.target IN (pl_reference('page',child.root),pl_reference('page',child.key),pl_reference('page',child.root,child.id))
+    ), placed AS (
+        SELECT e.slot_key,e.target FROM reached JOIN edges e ON e.owner=pl_reference('page',reached.root)
+    ) {members}"))
 }

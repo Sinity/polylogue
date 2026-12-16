@@ -79,6 +79,7 @@ impl<'a, W: Write> Encoder<'a, W> {
             // Model-facing reads keep the archive notice and the reading
             // form; a working copy is the file and nothing else.
             working_copy: format == Format::Markdown
+                && header.view == polylogue_model::read::View::Transcript
                 && !options.model_facing
                 && matches!(&header.kind, HeaderKind::Record { record_type } if record_type == "page"),
         };
@@ -450,6 +451,18 @@ impl<'a, W: Write> Encoder<'a, W> {
             }
             ItemKind::LinkIssue { issue } => {
                 self.line(&format!("Parents incomplete: {issue}"))?;
+            }
+            ItemKind::Comparison { prompt, columns } => {
+                if let Some(prompt) = prompt {
+                    self.line(prompt)?;
+                }
+                for column in columns {
+                    self.line(&column.label)?;
+                    self.literal(
+                        column.answer.as_deref().unwrap_or("No answer recorded"),
+                        "text",
+                    )?;
+                }
             }
             ItemKind::Other { type_name, data } => {
                 self.line(type_name)?;
@@ -1736,12 +1749,18 @@ pub(crate) fn saved_query_item_lines(
             ),
             revision.text.clone(),
         ],
-        SavedQueryItem::SavedResult(kept) => vec![format!(
-            "Saved result: {} · {} rows · {}",
-            kept.result,
-            kept.rows,
-            polylogue_model::local_minute(kept.at, zone)
-        )],
+        SavedQueryItem::SavedResult(kept) => {
+            let mut lines = vec![format!(
+                "Saved result: {} · {} rows · {}",
+                kept.result,
+                kept.rows,
+                polylogue_model::local_minute(kept.at, zone)
+            )];
+            if let Some(evidence) = &kept.registration {
+                lines.push(evidence.to_string());
+            }
+            lines
+        }
         SavedQueryItem::Watch { reference } => vec![reference.as_ref().map_or_else(
             || "Watch: none".into(),
             |reference| format!("Watch: {reference}"),

@@ -64,6 +64,8 @@ stored_names! {
         Live => "live",
         Raw => "raw",
         Trace => "trace",
+        Compare => "compare",
+        Contents => "contents",
     }
 }
 impl View {
@@ -81,7 +83,12 @@ impl View {
             }
             Self::Dialogue => &[Text],
             Self::Changes => &[ToolCall, ToolResult],
-            Self::Overview | Self::Tree | Self::Live | Self::Trace => &[],
+            Self::Overview
+            | Self::Tree
+            | Self::Live
+            | Self::Trace
+            | Self::Compare
+            | Self::Contents => &[],
         }
     }
     pub fn keeps_message(self, message: &Message) -> bool {
@@ -91,7 +98,12 @@ impl View {
         match self {
             Self::Dialogue => !crate::is_harness_message(role, prompt_kind),
             Self::Transcript | Self::Context | Self::Changes | Self::Raw => true,
-            Self::Overview | Self::Tree | Self::Live | Self::Trace => false,
+            Self::Overview
+            | Self::Tree
+            | Self::Live
+            | Self::Trace
+            | Self::Compare
+            | Self::Contents => false,
         }
     }
 }
@@ -132,6 +144,15 @@ pub struct ReadOptions {
     /// The reading view
     #[serde(default)]
     pub view: View,
+    /// Match answers on their prompt
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align: Option<String>,
+    /// Compare a kept result using labels and hiding source metadata
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blind: bool,
+    /// Reproduce the blind label order
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
     /// Item kinds to show, beyond the view's own
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub show: Vec<String>,
@@ -462,6 +483,17 @@ impl ReadOptions {
         self.check_words()?;
         let prose = matches!(self.view, View::Transcript | View::Context);
         for (supplied, option, accepted) in [
+            (
+                self.align.is_some() && self.view != View::Compare,
+                "align",
+                "compare",
+            ),
+            (self.blind && self.view != View::Compare, "blind", "compare"),
+            (
+                self.seed.is_some() && !self.blind,
+                "seed",
+                "blind comparison",
+            ),
             (
                 self.names(ShowKind::Tools) && !prose,
                 "tools",

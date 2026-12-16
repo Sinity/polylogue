@@ -53,6 +53,31 @@ pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
     conn.create_scalar_function("pl_reference_message", 1, FLAGS, |ctx| {
         Ok(parsed(ctx)?.and_then(|reference| reference.message().map(ToString::to_string)))
     })?;
+    conn.create_scalar_function("pl_range_endpoint", 2, FLAGS, |ctx| {
+        let last: bool = ctx.get(1)?;
+        Ok(parsed(ctx)?.and_then(|reference| match reference {
+            Reference::MessageRange { first, last: end } => {
+                Some(if last { end } else { first }.to_string())
+            }
+            _ => None,
+        }))
+    })?;
+    conn.create_scalar_function("pl_reference_block", 1, FLAGS, |ctx| {
+        Ok(parsed(ctx)?.and_then(|reference| match reference {
+            Reference::Block { n, .. } => Some(n.to_string()),
+            Reference::Span { container, .. } => match *container {
+                Reference::Block { n, .. } => Some(n.to_string()),
+                _ => None,
+            },
+            _ => None,
+        }))
+    })?;
+    conn.create_scalar_function("pl_reference_call", 1, FLAGS, |ctx| {
+        Ok(parsed(ctx)?.and_then(|reference| match reference {
+            Reference::ToolCall(_, id) => Some(id),
+            _ => None,
+        }))
+    })?;
     conn.create_scalar_function("pl_reference_page", 1, FLAGS, |ctx| {
         Ok(parsed(ctx)?.and_then(|reference| match reference {
             Reference::Page(RevisionReference {
