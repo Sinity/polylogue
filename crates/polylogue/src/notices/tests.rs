@@ -62,7 +62,7 @@ fn annotation(author: polylogue_model::Author) -> polylogue_model::annotation::A
 #[test]
 fn signal_annotation_claims_never_supply_an_active_author_or_revision_epoch() {
     use polylogue_model::{Author, Origin};
-    let config = crate::config::NoticeDeployment::default().rule_configuration();
+    let config = signal_delivery::outlets::Outlets::default().configuration();
     let expected = Definition {
         family: "family".into(),
         rule: serde_json::from_value(json!({"name":"waiting","query":"sessions","interrupt":true}))
@@ -84,7 +84,7 @@ fn signal_annotation_claims_never_supply_an_active_author_or_revision_epoch() {
 
 #[test]
 fn signal_definition_uses_typed_fact_and_deployment_validation() {
-    let config = crate::config::NoticeDeployment::default().rule_configuration();
+    let config = signal_delivery::outlets::Outlets::default().configuration();
     let mut candidate = annotation(polylogue_model::Author::Operator);
     assert_eq!(
         definition(&candidate, &config).unwrap(),
@@ -161,10 +161,14 @@ fn refreshing_rules_on_a_new_machine_does_not_advance_authored_history() {
             .authored
     };
     let before = position();
-    refresh_rules(&fixture.daemon, operation(&fixture.daemon).unwrap()).unwrap();
+    evaluate::Worker::default()
+        .refresh(&fixture.daemon, operation(&fixture.daemon).unwrap())
+        .unwrap();
     assert!(load(&fixture.daemon).unwrap().is_none());
     at.fetch_add(30_000, Ordering::SeqCst);
-    refresh_rules(&fixture.daemon, operation(&fixture.daemon).unwrap()).unwrap();
+    evaluate::Worker::default()
+        .refresh(&fixture.daemon, operation(&fixture.daemon).unwrap())
+        .unwrap();
     assert!(load(&fixture.daemon).unwrap().is_none());
     assert_eq!(position(), before);
 }
@@ -389,7 +393,9 @@ fn completion_commit_wakes_rules_while_operation_clock_is_stopped() {
         polylogue_model::WallClock::fixed(jiff::Timestamp::from_millisecond(FIXED).unwrap()),
     );
     fixture.pause_notices();
-    refresh_rules(&fixture.daemon, operation(&fixture.daemon).unwrap()).unwrap();
+    evaluate::Worker::default()
+        .refresh(&fixture.daemon, operation(&fixture.daemon).unwrap())
+        .unwrap();
     assert!(load(&fixture.daemon).unwrap().is_none());
     *fixture.daemon.notice_rules.lock().unwrap() = None;
     let stop = fixture.daemon.archive.stop().child();
@@ -557,7 +563,9 @@ fn unavailable_dependencies_keep_the_annotation_pending() {
     let before = checkpoint.identity().unwrap();
     at.fetch_add(2 * shared_signals::HOUR, Ordering::SeqCst);
     // An empty current-looking annotation read does not show a withdrawal or closure.
-    refresh_rules(&fixture.daemon, operation(&fixture.daemon).unwrap()).unwrap();
+    evaluate::Worker::default()
+        .refresh(&fixture.daemon, operation(&fixture.daemon).unwrap())
+        .unwrap();
     assert_eq!(
         load(&fixture.daemon).unwrap().unwrap().identity().unwrap(),
         before
@@ -580,7 +588,9 @@ fn unavailable_dependencies_keep_the_annotation_pending() {
             },
         ))
         .unwrap();
-    refresh_rules(&fixture.daemon, operation(&fixture.daemon).unwrap()).unwrap();
+    evaluate::Worker::default()
+        .refresh(&fixture.daemon, operation(&fixture.daemon).unwrap())
+        .unwrap();
     assert_eq!(
         load(&fixture.daemon).unwrap().unwrap().identity().unwrap(),
         before
@@ -659,4 +669,235 @@ fn signal_rules_report_when_they_last_fired() {
         firings.into_iter().collect::<Vec<_>>(),
         [("stalled".to_owned(), 2_000), ("waiting".to_owned(), 9_000)]
     );
+}
+
+#[test]
+fn authored_rule_replaces_shipped_and_withdrawal_restores_it() {
+    let defaults = evaluate::defaults();
+    let waiting = defaults
+        .iter()
+        .find(|r| r.rule.name == "agent waiting on you")
+        .unwrap();
+    let mut edited = waiting.clone();
+    edited.version.id = "authored:choice".into();
+    edited.author = shared_signals::Author::Operator;
+    edited.rule.enabled = false;
+    let effective = shared_signals::effective_rules(&defaults, &[edited]).unwrap();
+    assert!(
+        !effective
+            .iter()
+            .any(|r| r.rule.name == waiting.rule.name && r.rule.enabled)
+    );
+    let restored = shared_signals::effective_rules(&defaults, &[]).unwrap();
+    assert!(restored.contains(waiting));
+}
+
+#[test]
+fn waiting_session_notifies_after_five_minutes_once() {
+    let mut fixture = crate::test_daemon::start("synthetic");
+    fixture.pause_notices();
+    let context = operation(&fixture.daemon).unwrap();
+    let reader = fixture.daemon.reads.reader().unwrap();
+    let attention = local_attention(&reader, &context).unwrap();
+    let mut checkpoint = initial(&fixture.daemon, &context, &attention).unwrap();
+    let at = context.clock.now.as_millisecond();
+    let calendar = DayCalendar::new(context.clock.day.clone());
+    let rule = evaluate::defaults()
+        .into_iter()
+        .find(|r| r.rule.name == "agent waiting on you")
+        .unwrap();
+    let observation = |at, rows| shared_signals::Evaluation {
+        at,
+        rule: rule.version.clone(),
+        complete: true,
+        value: None,
+        rows,
+    };
+    let row = shared_signals::Row {
+        occurrence: shared_signals::Occurrence {
+            id: "session:one".into(),
+            period: "waiting".into(),
+        },
+        reference: "session:one".into(),
+        observed: at + 1,
+        start: None,
+        end: None,
+        origin: shared_signals::Origin::Source,
+        evidence: json!({"waiting":true}),
+    };
+    let mut step = |at, rows| {
+        evaluate::advance(
+            &mut checkpoint,
+            vec![rule.clone()],
+            vec![observation(at, rows)],
+            at,
+            &calendar,
+            false,
+        )
+        .unwrap()
+        .deliveries
+    };
+    assert!(step(at, vec![]).is_empty());
+    assert!(step(at + 1, vec![row.clone()]).is_empty());
+    assert!(step(at + 300_000, vec![row.clone()]).is_empty());
+    let fired = step(at + 300_001, vec![row.clone()]);
+    assert_eq!(fired.len(), 1);
+    assert!(!fired[0].decision.interrupts());
+    assert!(step(at + 600_001, vec![row]).is_empty());
+}
+
+#[test]
+fn rows_seen_before_adoption_do_not_fire() {
+    let mut fixture = crate::test_daemon::start("existing session");
+    fixture.pause_notices();
+    let d = &fixture.daemon;
+    let response = crate::test_daemon::Call::new(
+        "rows",
+        json!({
+            "selection":"sessions","steps":[{"verb":"save","name":"new-sessions","watch":true}]
+        }),
+    )
+    .by_operator()
+    .answer(d);
+    assert!(response.value().is_some(), "{response:?}");
+    let mut worker = evaluate::Worker::default();
+    let (_, pending) = worker.refresh(d, operation(d).unwrap()).unwrap();
+    assert!(pending.is_empty());
+    let checkpoint = load(d).unwrap().expect("watch baseline installed");
+    assert!(
+        checkpoint
+            .rules
+            .iter()
+            .any(|r| r.rule.name == "new-sessions"),
+        "{:?}",
+        d.notice_rules.lock().unwrap()
+    );
+    let mut restored = evaluate::Worker::default();
+    assert!(
+        restored
+            .refresh(d, operation(d).unwrap())
+            .unwrap()
+            .1
+            .is_empty()
+    );
+    assert!(d.reads.reader().unwrap().last_firings().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn evaluation_wakes_on_commit_and_next_due_only() {
+    let mut fixture = crate::test_daemon::start("existing session");
+    fixture.pause_notices();
+    let d = &fixture.daemon;
+    let mut worker = evaluate::Worker::default();
+    let (due, initial) = worker.refresh(d, operation(d).unwrap()).unwrap();
+    assert!(initial.is_empty() && due.is_none());
+    let deadline = std::time::Duration::from_millis(100);
+    assert!(
+        tokio::time::timeout(deadline, desktop::wait_until(due, 0))
+            .await
+            .is_err()
+    );
+    tokio::time::timeout(deadline, desktop::wait_until(Some(30), 30))
+        .await
+        .unwrap();
+}
+
+async fn run_outlet(
+    settings: signal_delivery::outlets::OutletSettings,
+    action: bool,
+) -> (String, Vec<Event>) {
+    use signal_delivery::outlets::{Loopback, Outlets};
+    let mut fixture = crate::test_daemon::start_with_outlets(
+        Outlets::new(settings, &["claude", "codex"], Loopback::Refused).unwrap(),
+    );
+    fixture.pause_notices();
+    let d = &fixture.daemon;
+    let context = operation(d).unwrap();
+    let (prior, mut checkpoint) = load_or_initial(d, &d.reads.reader().unwrap(), &context).unwrap();
+    let at = context.clock.now.as_millisecond();
+    let mut delivery =
+        polylogue_store::fixture::notices::pending_delivery("synthetic", "one", at, false)
+            .metadata
+            .delivery;
+    let mut rule = evaluate::defaults().remove(0);
+    rule.version = delivery.fired.trigger.rule.clone();
+    rule.rule.name = "synthetic".into();
+    rule.rule.duration = shared_signals::Duration(0);
+    if action {
+        rule.rule.deliver = shared_signals::Deliver::Action;
+        rule.rule.command = Some("run".into());
+        delivery.fired.channel = shared_signals::Channel::Action;
+    } else {
+        rule.rule.deliver = shared_signals::Deliver::Value;
+        rule.rule.target = Some("result".into());
+    }
+    checkpoint.rules = vec![rule];
+    let id = delivery.id().to_owned();
+    let pending = outlets::commit(d, &context, prior, checkpoint, vec![delivery]).unwrap();
+    let (requests, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    outlets::deliver(d, &context, pending, &requests)
+        .await
+        .unwrap();
+    let mut events = vec![];
+    d.reads
+        .reader()
+        .unwrap()
+        .visit_notices(|stored| {
+            assert_eq!(stored.id, id);
+            events.extend(stored.events.into_iter().map(|e| e.event));
+            Ok(())
+        })
+        .unwrap();
+    (id, events)
+}
+
+#[tokio::test]
+async fn polylogue_value_rule_writes_target() {
+    use signal_delivery::outlets::{OutletSettings, ValueTarget};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("value");
+    let mut settings = OutletSettings::default();
+    settings
+        .values
+        .insert("result".into(), ValueTarget::File { path: path.clone() });
+    let (id, events) = run_outlet(settings, false).await;
+    let output: shared_signals::Delivery =
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(output.id(), id);
+    assert_eq!(output.fired.value, Some(2.0));
+    assert!(events.iter().any(|e|matches!(e,Event::Outlet{receipt} if receipt.outcome==shared_signals::AttemptResult::Delivered)));
+}
+
+#[tokio::test]
+async fn polylogue_action_rule_runs_command_with_deadline() {
+    use signal_delivery::outlets::OutletSettings;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("attempt");
+    let mut settings = OutletSettings {
+        deadline_ms: 500,
+        ..Default::default()
+    };
+    settings.actions.insert(
+        "run".into(),
+        shared_signals::notifications::RouteCommand {
+            program: "/bin/sh".into(),
+            arguments: vec![
+                "-c".into(),
+                r#"printf '%s' "$1" >> "$0"; exec sleep 30"#.into(),
+                path.display().to_string(),
+            ],
+        },
+    );
+    let (id, events) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run_outlet(settings, true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        format!("delivery:{id}")
+    );
+    assert!(!events.is_empty());
+    assert!(events.iter().all(|e|matches!(e,Event::Outlet{receipt} if receipt.outcome==shared_signals::AttemptResult::Unknown)));
 }
