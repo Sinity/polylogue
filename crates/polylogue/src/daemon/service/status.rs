@@ -90,8 +90,7 @@ impl Snapshot {
         restart();
         let store = reader.status(&contracts).map_err(text);
         restart();
-        let notices = serde_json::from_value(crate::notices::recent(reader, now))
-            .map_err(|problem| problem.to_string());
+        let notices = crate::notices::recent(reader, now).map_err(text);
         let running = reader.running_candidates(now).map_err(text);
         let quota = polylogue_store::measure::quota::current_cached(
             reader,
@@ -528,10 +527,6 @@ fn compose(
     let now = d.clock.now_ms();
     let loop_status = loop_status(d, details);
     let notice_rules = d.notice_rules.locked().clone();
-    let (notice_rules, notice_rules_error) = match serde_json::from_value(notice_rules) {
-        Ok(notice_rules) => (notice_rules, None),
-        Err(problem) => (None, Some(format!("notice rules: {problem}"))),
-    };
     let (vectors, vectors_error) = split(vectors);
     let work = shown_work(polylogue_store::activity::stages(), details);
     let mut problems = Vec::new();
@@ -568,7 +563,6 @@ fn compose(
             .iter()
             .map(|path| format!("{}: cannot be read", path.display())),
     );
-    problems.extend(notice_rules_error);
     let prices = crate::protocol::status::Prices::in_force(
         d.archive.price_hash(),
         &d.archive.price_catalog().version,

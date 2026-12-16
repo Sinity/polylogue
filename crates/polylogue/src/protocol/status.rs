@@ -482,13 +482,8 @@ pub struct UnusableRule {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum Notices {
-    Measured {
-        last_day: usize,
-        latest: Vec<Notice>,
-    },
-    Unavailable {
-        error: String,
-    },
+    Measured { last_day: u64, latest: Vec<Notice> },
+    Unavailable { error: String },
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -497,6 +492,7 @@ pub struct Notice {
     pub at: polylogue_model::Timestamp,
     pub text: String,
     pub events: Vec<String>,
+    pub outlets: Vec<polylogue_model::notice::Event>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

@@ -38,10 +38,12 @@ async fn a_signal_checkpoint_failure_survives_worker_join_and_releases_the_archi
     let error = runtime.shutdown().unwrap_err();
     let held: serde_json::Value = serde_json::from_str(&error.to_string()).unwrap();
     assert_eq!(held["reason"], expected);
-    assert_eq!(
-        runtime.daemon.notice_rules.lock().unwrap()["held"][0]["reason"],
-        expected
-    );
+    let status = runtime.daemon.notice_rules.lock().unwrap();
+    let Some(crate::protocol::status::NoticeRules::Held { held }) = status.as_ref() else {
+        panic!("{status:?}")
+    };
+    assert_eq!(held[0].reason, expected);
+    drop(status);
     // Returning the worker failure must not skip engine/writer teardown or the
     // exclusive claim. Failed startup leaves the original checkpoint untouched.
     let (reopened, _claim) = polylogue_store::Archive::open_or_create(&root).unwrap();

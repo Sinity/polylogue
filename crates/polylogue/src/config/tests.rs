@@ -82,7 +82,7 @@ fn explicit_configuration_selects_its_auxiliary_files_without_changing_xdg_paths
     std::fs::write(selected.join("polylogue.toml"), "archive='archive'\n").unwrap();
     std::fs::write(
         selected.join("notices.toml"),
-        "[action_commands.refresh]\nprogram='bin/refresh'\narguments=['two words']\n",
+        "[outlets.actions.refresh]\nprogram='/bin/refresh'\narguments=['two words']\n",
     )
     .unwrap();
     let process = process(root.path());
@@ -95,11 +95,11 @@ fn explicit_configuration_selects_its_auxiliary_files_without_changing_xdg_paths
     assert_eq!(startup.config.paths.config, root.path().join("config"));
     assert_eq!(startup.config.paths.home, root.path().join("home"));
     assert!(startup.mode_refusal.is_none());
-    let command = &startup.config.notices.action_commands["refresh"];
-    assert_eq!(command.program, selected.join("bin/refresh"));
-    assert_eq!(command.arguments, ["two words"]);
+    let command = &serde_json::to_value(&startup.config.notices).unwrap()["actions"]["refresh"];
+    assert_eq!(command["program"], "/bin/refresh");
+    assert_eq!(command["arguments"], serde_json::json!(["two words"]));
     let notices = selected.join("notices.toml");
-    std::fs::write(&notices, "[notifications]\ndeadline_ms==100").unwrap();
+    std::fs::write(&notices, "[outlets]\ndeadline_ms==100").unwrap();
     match loaded(&process, options()) {
         Err(Error::Invalid(message)) => assert_eq!(
             message,
@@ -397,74 +397,57 @@ fn output_and_grammar_inputs_need_no_deployment_or_machine_identity() {
     assert!(!format!("{environment:?}").contains("synthetic-secret"));
 }
 #[test]
-fn outlets_use_typed_arguments_and_stable_resolved_identity() {
+fn outlets_use_typed_arguments_and_refuse_unsupported_targets() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("notices.toml");
-    std::fs::write(&path, "[notifications]\naway_command={program='./bin/../notify',arguments=['a b','literal;$HOME']}\n[value_targets.answer]\npath='./state/../answer'\n[action_commands.refresh]\nprogram='bin/refresh'\narguments=['--mode','once']\n").unwrap();
-    let config = NoticeDeployment::read(&path).unwrap();
-    assert_eq!(
-        config
-            .notifications
-            .away_command
-            .as_ref()
-            .unwrap()
-            .arguments,
-        ["a b", "literal;$HOME"]
-    );
-    assert_eq!(
-        config.notifications.away_command.as_ref().unwrap().program,
-        root.path().join("notify")
-    );
-    assert_eq!(
-        config.value_targets["answer"].path,
-        root.path().join("answer")
-    );
-    assert!(
-        config
-            .rule_configuration()
-            .action_commands
-            .contains("refresh")
-    );
-    assert_eq!(
-        config.identity().unwrap(),
-        NoticeDeployment::read(&path).unwrap().identity().unwrap()
-    );
-    let before = config.identity().unwrap();
     std::fs::write(
         &path,
-        "[action_commands.refresh]\nprogram='bin/refresh'\narguments=['--mode','twice']\n",
+        r#"[outlets]
+away_command={program='/bin/notify',arguments=['a b','literal;$HOME']}
+[outlets.values.answer]
+kind='file'
+path='/state/answer'
+[outlets.actions.refresh]
+program='/bin/refresh'
+arguments=['--mode','once']
+"#,
     )
     .unwrap();
-    assert_ne!(
-        NoticeDeployment::read(&path).unwrap().identity().unwrap(),
-        before
+    let config = notices::read(&path).unwrap();
+    let away = config.notifications().away_command.unwrap();
+    assert_eq!(away.arguments, ["a b", "literal;$HOME"]);
+    assert_eq!(away.program, PathBuf::from("/bin/notify"));
+    assert!(config.configuration().value_targets.contains("answer"));
+    assert!(config.configuration().action_commands.contains("refresh"));
+    assert_eq!(
+        serde_json::to_value(&config).unwrap()["values"]["answer"]["path"],
+        "/state/answer"
     );
-    std::fs::write(&path, "[notifications]\nroute='command'\n").unwrap();
-    match NoticeDeployment::read(&path).unwrap_err() {
-        Error::Invalid(message) => assert_eq!(
-            message,
-            format!(
-                "{}: TOML parse error at line 2, column 1\n  |\n2 | route='command'\n  | ^^^^^\nunknown field `route`, expected one of `away_command`, `open_command`, `deadline_ms`\n",
-                path.display()
-            )
-        ),
-        error => panic!("expected an unknown notification field, got {error:?}"),
-    }
-    for (text, expected) in [
+    for (text, reason) in [
+        ("[outlets]\nroute='command'", "unknown field `route`"),
+        ("[outlets]\naway_command={program=' '}", "absolute program"),
         (
-            "[notifications]\naway_command={program=' '}\n",
-            "configured command program cannot be blank",
+            "[outlets.values.answer]\nkind='file'\npath=''",
+            "absolute file path",
         ),
         (
-            "[value_targets.answer]\npath=''\n",
-            "value target path cannot be blank",
+            "[outlets.actions.run]\nprogram='bin/run'",
+            "absolute program",
+        ),
+        (
+            "[outlets.actions.run]\nprogram='/bin/codex'",
+            "starts an agent",
+        ),
+        (
+            "[outlets.values.answer]\nkind='loopback'\nurl='http://127.0.0.1/'",
+            "loopback",
         ),
     ] {
         std::fs::write(&path, text).unwrap();
-        match NoticeDeployment::read(&path).unwrap_err() {
-            Error::Invalid(message) => assert_eq!(message, expected),
-            error => panic!("expected invalid notices configuration, got {error:?}"),
-        }
+        let Error::Invalid(message) = notices::read(&path).unwrap_err() else {
+            panic!("expected invalid deployment")
+        };
+        assert!(message.contains(reason), "{message}");
     }
 }
 #[test]
@@ -499,8 +482,22 @@ fn fixture_configuration_uses_explicit_engine_inputs_and_has_no_external_outlets
     assert_eq!(startup.client.clock.now(), engine.clock.now());
     assert_eq!(startup.config.standalone_day().unwrap().zone_name(), "UTC");
     assert!(startup.config.notification_bus_address.is_none());
-    assert!(startup.config.notices.action_commands.is_empty());
-    assert!(startup.config.notices.value_targets.is_empty());
+    assert!(
+        startup
+            .config
+            .notices
+            .configuration()
+            .action_commands
+            .is_empty()
+    );
+    assert!(
+        startup
+            .config
+            .notices
+            .configuration()
+            .value_targets
+            .is_empty()
+    );
 }
 
 #[test]
@@ -603,7 +600,7 @@ fn synthetic_archive_gets_an_explicit_day_without_operator_outlets() {
     assert_eq!(separate.archive, root.path().join("sample"));
     assert_eq!(separate.standalone_day().unwrap(), &day);
     assert!(separate.notification_bus_address.is_none());
-    assert!(separate.notices.action_commands.is_empty());
+    assert!(separate.notices.configuration().action_commands.is_empty());
     match startup
         .config
         .standalone_for_archive("relative".into(), day)
