@@ -40,6 +40,7 @@ fn every_declared_statement_prepares_and_names_its_struct_fields() {
         failures: Vec::new(),
     };
     check.row::<InputRefRow>();
+    crate::items::declared_rows(&mut check);
     crate::read::declared_rows(&mut check);
     crate::parse_state::declared_rows(&mut check);
     crate::lineage::declared_rows(&mut check);
