@@ -179,7 +179,10 @@ and candidate executables. Supply absolute paths with `--deployed` and
 name the same root as `--archive`. Keep these reports private. They can
 contain statement text, file names and diagnostic output.
 
-* `bench pulse` compares short fresh rebuild windows on the full cut.
+* `bench pulse` first resumes the existing index for up to 15 seconds to
+  expose costly statements on a populated database. It reads completed
+  slow statements with `status --details --log`, then compares short fresh
+  rebuild windows on the full cut.
   It also imports the same 500 messages after 1,000 and 10,000 unrelated
   messages, restarting the daemon between setup and the measured import.
 * `bench lap --slice DIR --initial N` rebuilds a smaller stored archive

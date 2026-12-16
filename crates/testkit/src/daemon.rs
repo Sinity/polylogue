@@ -219,7 +219,8 @@ fn wait_for_status(
     // instead of turning it into a timeout.
     command.args(["--deadline", &deadline, "--json", "status", "--wait", &wait]);
     if details {
-        command.arg("--details");
+        // Completed slow statements are included only with the retained log.
+        command.args(["--details", "--log"]);
     }
     if let Some(after) = after {
         command.arg("--after-changes").arg(after.to_string());

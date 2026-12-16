@@ -418,6 +418,13 @@ fn verdict(name: &str, run: impl FnOnce() -> Result<Run, String>) -> ExitCode {
 pub fn pulse(a: Pulse) -> ExitCode {
     verdict("pulse", || {
         let pair = &a.pair;
+        // A fresh index can be too small to expose a scan in the first
+        // seconds. Resume the actual lab cut before timing fresh copies.
+        let binary = pair.binary.as_deref().ok_or("missing --binary")?;
+        let resumed = resume(pair, binary, 15)?;
+        if let Some(reason) = writer_cost(&resumed) {
+            return Err(reason);
+        }
         let fresh = paired(
             pair,
             Window {
@@ -491,6 +498,17 @@ fn nightly(a: &Full) -> Result<ExitCode, String> {
 /// A nightly cut has no operator-supplied count. Let the deployed daemon
 /// settle the existing index on a separate copy of the same frozen archive.
 fn reference(pair: &Pair) -> Result<u64, String> {
+    let status = resume(pair, &pair.deployed, 120)?;
+    if status["caught_up"] != true {
+        return Err("deployed reference has not settled, supply an independent count".into());
+    }
+    status["store"]["messages"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| "missing reference count".into())
+}
+
+fn resume(pair: &Pair, binary: &Path, seconds: u64) -> Result<Value, String> {
     let root = tempfile::tempdir().map_err(|e| e.to_string())?;
     let dir = root.path();
     let archive = dir.join("archive");
@@ -498,7 +516,7 @@ fn reference(pair: &Pair) -> Result<u64, String> {
     let mut environment = daemon::environment(dir, &dir.join("home"), &dir.join("state"))?;
     let _runtime = daemon::short_runtime(&mut environment)?;
     let client = daemon::Client {
-        binary: pair.deployed.clone(),
+        binary: binary.into(),
         archive,
         environment,
     };
@@ -508,15 +526,9 @@ fn reference(pair: &Pair) -> Result<u64, String> {
         &dir.join("reference.log"),
         std::time::Duration::from_secs(60),
     )?;
-    let status = client.wait_status(std::time::Duration::from_secs(120), None)?;
-    if status["caught_up"] != true {
-        return Err("deployed reference has not settled, supply an independent count".into());
-    }
+    let status = client.wait_status(std::time::Duration::from_secs(seconds), None)?;
     server.stop()?;
-    status["store"]["messages"]
-        .as_u64()
-        .filter(|n| *n > 0)
-        .ok_or_else(|| "missing reference count".into())
+    Ok(status)
 }
 
 pub fn full(a: Full) -> ExitCode {
