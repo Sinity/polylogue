@@ -371,7 +371,7 @@ impl Verb for Edit {
                     .as_deref()
                     .filter(|text| text.starts_with("---\n"))
             {
-                return super::page::check_in(copy, page, reader);
+                return super::page::check_in(copy, page, reader, call.request_id);
             }
             if let Some(page) = super::page::selected(selection)? {
                 if let Some(([base], written)) = recorded
@@ -470,6 +470,7 @@ fn edit_write(
         bases: references,
         patch,
         patches,
+        additions: Vec::new(),
     })
 }
 

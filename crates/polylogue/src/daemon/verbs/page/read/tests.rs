@@ -566,3 +566,64 @@ fn a_working_copy_checks_in_block_by_block() {
     assert!(now.contains("First step, revised\n"), "{now}");
     assert!(now.contains("Second step, revised\n"), "{now}");
 }
+
+#[test]
+fn check_out_edit_check_in_preserves_moved_slots_and_inserts_new_text_once() {
+    use polylogue_model::markdown::{Block, BlockBody, parse_working_copy, print_working_copy};
+    let test = test_daemon::start("seed");
+    for verb in [
+        json!({"verb":"note","text":"Plan","as":"page"}),
+        json!({"verb":"note","text":"First step","section":"Steps"}),
+        json!({"verb":"note","text":"Second step","section":"Steps"}),
+    ] {
+        step(line("page:plan", verb).answer(&test.daemon));
+    }
+    let mut copy = parse_working_copy(&working_copy(&test, "page:plan")).unwrap();
+    let first = copy.blocks[1].slot.clone().unwrap();
+    let source = print_working_copy(&copy);
+    step(
+        line(
+            "page:plan",
+            json!({"verb":"edit","text":source.replace("First step","Elsewhere")}),
+        )
+        .answer(&test.daemon),
+    );
+    copy.blocks.swap(1, 2);
+    copy.blocks.insert(
+        1,
+        Block {
+            slot: None,
+            body: BlockBody::New {
+                text: "Before both".into(),
+            },
+        },
+    );
+    let edited = print_working_copy(&copy).replace("First step", "My proposal");
+    let action = || {
+        line("page:plan", json!({"verb":"edit","text":edited}))
+            .id("check-in")
+            .answer(&test.daemon)
+    };
+    for repeat in [false, true] {
+        let answer = action();
+        assert_eq!(
+            answer.value().unwrap()["reply"]["steps"][0]["outcome"]["undo"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let StepAnswer::Revised(report) = step(answer) else {
+            panic!("expected edit")
+        };
+        assert_eq!(report.repeat, repeat);
+        assert_eq!(report.refused.len(), 1);
+        assert_eq!(report.written, 3);
+    }
+    let current = working_copy(&test, "page:plan");
+    assert_eq!(current.matches("Before both").count(), 1);
+    assert!(current.find("Before both").unwrap() < current.find("Second step").unwrap());
+    assert!(current.find("Second step").unwrap() < current.find("Elsewhere").unwrap());
+    assert!(current.contains(first.split_once('@').unwrap().0));
+    assert!(!current.contains("My proposal"));
+}

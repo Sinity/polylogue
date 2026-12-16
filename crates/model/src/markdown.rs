@@ -265,7 +265,11 @@ pub enum BlockBody {
         label: String,
         text: String,
     },
-    /// What the slot shows for reading only (an excerpt, a card, query
+    /// The quote is editable only by narrowing its original source.
+    Excerpt {
+        text: String,
+    },
+    /// What the slot shows for reading only (a card, query
     /// rows); edits to it are not checked in.
     Generated {
         label: String,
@@ -330,6 +334,16 @@ pub fn print_block(block: &Block) -> String {
                 }
                 out.push_str(text.trim_end());
                 out.push('\n');
+            }
+            BlockBody::Excerpt { text } => {
+                if let Some(slot) = &slot {
+                    out.push_str(&format!("<!-- slot {slot} excerpt -->\n"));
+                }
+                for line in text.split('\n') {
+                    out.push_str("> ");
+                    out.push_str(line);
+                    out.push('\n');
+                }
             }
             BlockBody::Generated { label, text } => {
                 if let Some(slot) = &slot {
@@ -504,6 +518,19 @@ fn parse_blocks(lines: &[&str], at: usize) -> Result<Vec<Block>, TextError> {
                 label: rest(3),
                 text,
             },
+            Some("excerpt") => BlockBody::Excerpt {
+                text: body
+                    .join("\n")
+                    .trim_matches('\n')
+                    .lines()
+                    .map(|s| {
+                        s.strip_prefix("> ")
+                            .or_else(|| s.strip_prefix('>'))
+                            .ok_or_else(|| error(line, "keep the excerpt as a quote"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+                    .join("\n"),
+            },
             Some("generated") => BlockBody::Generated {
                 label: rest(2),
                 text: text
@@ -515,7 +542,7 @@ fn parse_blocks(lines: &[&str], at: usize) -> Result<Vec<Block>, TextError> {
             _ => {
                 return Err(error(
                     line,
-                    "a slot comment says heading, text or generated after the slot",
+                    "a slot comment says heading, text, excerpt or generated after the slot",
                 ));
             }
         };

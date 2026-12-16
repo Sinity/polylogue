@@ -167,7 +167,7 @@ fn edit(
     mut edit_file: impl FnMut(&std::path::Path, &str) -> Result<String, String>,
 ) -> Result<(), String> {
     let daemon = crate::client::Address::of(&client.paths, &client.archive);
-    let is_page = req.arguments["selection"]
+    let mut is_page = req.arguments["selection"]
         .as_str()
         .is_some_and(|s| matches!(Reference::parse(s), Ok(Reference::Page(_))));
     let mut read = req.clone();
@@ -212,11 +212,20 @@ fn edit(
             }
             let mut changed = Vec::new();
             if is_page {
-                if let Err(error) = polylogue_model::markdown::parse_working_copy(&edited) {
-                    eprintln!("{}", polylogue_render::terminal::escape(&error.to_string()));
-                    before = edited;
-                    continue;
-                }
+                let copy = match polylogue_model::markdown::parse_working_copy(&edited) {
+                    Ok(copy) => copy,
+                    Err(error) => {
+                        eprintln!("{}", polylogue_render::terminal::escape(&error.to_string()));
+                        before = edited;
+                        continue;
+                    }
+                };
+                changed.extend(copy.blocks.into_iter().filter_map(|b| match b.body {
+                    BlockBody::Text {
+                        annotation, text, ..
+                    } => Some((annotation, text)),
+                    _ => None,
+                }));
                 req.arguments["steps"][0]["text"] = json!(edited);
             } else {
                 changed = match changes(&notes, &edited) {
@@ -248,8 +257,12 @@ fn edit(
                 StepOutcome::Done {
                     reply: StepAnswer::Revised(report),
                     ..
-                } if !is_page => {
+                } => {
+                    // Only the refused proposals remain editable. Replaying
+                    // the original page would insert its new paragraphs twice.
                     notes = retry(changed, &report.refused)?;
+                    is_page = false;
+                    req.arguments["steps"][0] = json!({"verb":"edit"});
                     before = print_notes(&notes);
                 }
                 StepOutcome::Failed { error, .. }
