@@ -1534,9 +1534,10 @@ impl IndexWriterThread {
     /// again, each copy waiting up to
     /// [`crate::archive::LOG_RESTART_WAIT`] for such readers, so the log
     /// stays under that limit plus one batch and what somebody waits for.
-    /// The readers it waits for are the summary folds and search batches,
-    /// which hold their snapshot for seconds at most and never wait for
-    /// the writer while they hold it, and readers' queries. After the
+    /// The readers it waits for are the summary folds, search batches and
+    /// the composition of one component, which hold their snapshot for
+    /// seconds at most and never wait for the writer while they hold it,
+    /// and readers' queries. After the
     /// limit's `hold` the writer goes on and says why.
     fn after_log_copy(&mut self, done: log_copy::Copied) {
         if done.busy {

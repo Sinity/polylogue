@@ -212,8 +212,8 @@ impl Worker {
         Ok(())
     }
 
-    /// Composes every marked component of one snapshot and sends each to
-    /// the writer, composing in lent workers while it waits for them.
+    /// Composes every marked component and sends each to the writer,
+    /// composing in lent workers while it waits for them.
     /// `every`: compose every component, also those still settling.
     fn round(&mut self, every: bool) -> Result<Round> {
         self.open()?;
@@ -223,37 +223,43 @@ impl Worker {
         result
     }
 
+    /// Each component is composed on a snapshot of its own, taken when its
+    /// composition starts and released when it ends: the writer's copy of
+    /// the index log waits for readers that hold a snapshot for seconds,
+    /// and a round over every component of a filling index takes minutes.
     fn round_on(&mut self, conn: &Connection, every: bool) -> Result<Round> {
         let lent = self.queue.summary_workers.locked().clone();
-        let snapshot = conn.unchecked_transaction()?;
-        let components = super::session_rows::component::marked_components(&snapshot)?;
-        let latest: Option<i64> =
-            snapshot.query_row("SELECT max(marked_at) FROM compose_pending", [], |r| {
-                r.get(0)
-            })?;
-        let mut due = Vec::with_capacity(components.len());
+        let mut due = Vec::new();
         let mut still_failed = BTreeSet::new();
         let mut settling = 0;
-        for names in components {
-            let input = ComposeInput::of_names(&snapshot, names)?;
-            if !every
-                && input
-                    .marks()
-                    .values()
-                    .any(|mark| Some(mark.marked_at()) == latest)
-            {
-                settling += 1;
-                continue;
+        {
+            let snapshot = conn.unchecked_transaction()?;
+            let components = super::session_rows::component::marked_components(&snapshot)?;
+            let latest: Option<i64> =
+                snapshot.query_row("SELECT max(marked_at) FROM compose_pending", [], |r| {
+                    r.get(0)
+                })?;
+            for names in components {
+                let input = ComposeInput::of_names(&snapshot, names)?;
+                if !every
+                    && input
+                        .marks()
+                        .values()
+                        .any(|mark| Some(mark.marked_at()) == latest)
+                {
+                    settling += 1;
+                    continue;
+                }
+                if self
+                    .failed
+                    .get(input.names())
+                    .is_some_and(|marks| marks == input.marks())
+                {
+                    still_failed.insert(input.names().clone());
+                    continue;
+                }
+                due.push((input.names().clone(), input.marks().clone()));
             }
-            if self
-                .failed
-                .get(input.names())
-                .is_some_and(|marks| marks == input.marks())
-            {
-                still_failed.insert(input.names().clone());
-                continue;
-            }
-            due.push(input);
         }
         self.failed.retain(|names, _| still_failed.contains(names));
         let mut round = Round {
@@ -266,10 +272,8 @@ impl Worker {
             VecDeque::new();
         let mut replies = Vec::new();
         let mut failed = Vec::new();
-        for input in due {
+        for (names, marks) in due {
             self.stopping.check()?;
-            let names = input.names().clone();
-            let marks = input.marks().clone();
             if in_flight.len() < slots
                 && let Some(lent) = &lent
                 && let Some(running) = self.lend(lent, names.clone())
@@ -277,7 +281,11 @@ impl Worker {
                 in_flight.push_back((names, marks, running));
                 continue;
             }
-            match composed(&input) {
+            let rows = conn
+                .unchecked_transaction()
+                .map_err(StoreError::from)
+                .and_then(|snapshot| composed(&ComposeInput::of_names(&snapshot, names.clone())?));
+            match rows {
                 Ok(rows) => replies.push(self.send(rows)?),
                 Err(error) => failed.push((names, marks, error)),
             }
@@ -304,7 +312,6 @@ impl Worker {
                 Err(error) => failed.push((names, marks, error)),
             }
         }
-        drop(snapshot);
         for (names, marks, error) in failed {
             if self.stopping.is_cancelled() {
                 return Err(StoreError::WriterGone);

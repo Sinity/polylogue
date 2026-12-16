@@ -354,7 +354,9 @@ pub(super) fn apply_composed(
         .iter()
         .map(|rows| rows.messages.len() as u64)
         .collect();
-    let tx = index.transaction()?;
+    // Like any unit, it writes the main database first, so it waits for the
+    // write lock where a transaction that has read cannot.
+    let tx = crate::unit::Unit::begin(index)?;
     let counter = crate::archive::bump_counter(&tx)?;
     let changes = ChangeSummary::default();
     let context = super::session_rows::Context {
