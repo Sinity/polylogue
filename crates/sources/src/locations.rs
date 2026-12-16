@@ -215,8 +215,8 @@ pub fn unrecognized_pattern(relative: &Path) -> String {
 
 /// A file found at one of [`TOOLS`]' locations, from its full path. The
 /// home is where the path's start ends in the tool's default home (or one
-/// of its profiles); a home moved by its variable is found as the start
-/// that leaves the longest path matching a location.
+/// of its profiles); otherwise prefer a literal repository instruction
+/// before inferring a relocated home from the longest matching path.
 pub fn tool_side_file(path: &Path) -> Option<SideFile> {
     let names: Vec<&str> = path
         .components()
@@ -225,7 +225,7 @@ pub fn tool_side_file(path: &Path) -> Option<SideFile> {
             _ => None,
         })
         .collect();
-    let mut best: Option<((bool, isize), &Tool, &Location, usize)> = None;
+    let mut best: Option<((u8, isize), &Tool, &Location, usize)> = None;
     for start in 0..names.len() {
         let relative: PathBuf = names[start..].iter().collect();
         let matched = Matched::of(&relative);
@@ -237,12 +237,12 @@ pub fn tool_side_file(path: &Path) -> Option<SideFile> {
             else {
                 continue;
             };
-            // A deeper home is the more specific one; without a home, the
-            // longest relative path.
             let rank = if tool.is_home(&names[..start]) {
-                (false, -(start as isize))
+                (0, -(start as isize))
+            } else if location.in_repository {
+                (1, start as isize)
             } else {
-                (true, start as isize)
+                (2, start as isize)
             };
             if best.as_ref().is_none_or(|(known, ..)| rank < *known) {
                 best = Some((rank, tool, location, start));

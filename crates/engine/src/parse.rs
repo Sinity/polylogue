@@ -1257,15 +1257,16 @@ pub(crate) fn input_key(id: impl Into<String>, origin: &OriginSpec, imported: bo
 
 /// A parsed origin whose parser does not read the recorded path.
 fn unread_path(origin: &OriginSpec, path: &std::path::Path) -> Option<String> {
-    (origin.support == polylogue_sources::Support::Parsed && (origin.open)(path).is_none()).then(
-        || {
-            format!(
-                "no {} parser reads the recorded path {}",
-                origin.name,
-                path.display()
-            )
-        },
-    )
+    (origin.support == polylogue_sources::Support::Parsed
+        && origin.native_document(path).is_none()
+        && (origin.open)(path).is_none())
+    .then(|| {
+        format!(
+            "no {} parser reads the recorded path {}",
+            origin.name,
+            path.display()
+        )
+    })
 }
 
 /// Whether a chain's state holds rows that reading it from its first byte

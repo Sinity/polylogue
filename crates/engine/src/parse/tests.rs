@@ -1077,3 +1077,37 @@ fn two_instruction_paths_share_one_captured_input_and_keep_both_observations() {
         assert_eq!(doc.authorship, polylogue_model::DocumentAuthorship::Unknown);
     }
 }
+
+#[test]
+fn reparse_tool_context_replaces_only_projected_documents() {
+    use polylogue_store::writer::Again;
+    let home = ClaudeHome::new();
+    let root = home.home.join(".codex");
+    std::fs::create_dir_all(root.join("shell_snapshots")).unwrap();
+    std::fs::write(root.join("AGENTS.md"), "Check the orchard.").unwrap();
+    std::fs::write(root.join("shell_snapshots/example.sh"), "echo orchard").unwrap();
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 1024);
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
+    assert_eq!(
+        engine
+            .writer
+            .again(Again::Origin("tool-context".into()))
+            .unwrap(),
+        1
+    );
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
+    assert_eq!(
+        engine
+            .writer
+            .again(Again::OriginWaiting("tool-context".into()))
+            .unwrap(),
+        0
+    );
+    let rows = engine
+        .reads
+        .reader()
+        .unwrap()
+        .query("SELECT count(*) AS n FROM document", &[])
+        .unwrap();
+    assert_eq!(rows[0]["n"], 1);
+}
