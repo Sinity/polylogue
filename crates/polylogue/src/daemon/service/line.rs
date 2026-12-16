@@ -558,6 +558,7 @@ fn repeated(rows: &Rows, call: &Call<'_>) -> Result<command_surface::RunnableReq
     {
         return Ok(request);
     }
+    request.operation = "rows".into();
     request.arguments = serde_json::to_value(rows).map_err(Failure::internal)?;
     Ok(request)
 }
@@ -684,6 +685,18 @@ fn check(rows: &Rows, given: &LineSubject) -> Result<(), Failure> {
         }
         return Ok(());
     }
+    if rows
+        .steps
+        .iter()
+        .any(|step| matches!(step, Step::ImportLines(_)))
+    {
+        if *given != LineSubject::None || rows.steps.len() != 1 {
+            return Err(Failure::bad_request(
+                "import-lines takes its targets from its lines and runs alone",
+            ));
+        }
+        return Ok(());
+    }
     if *given == LineSubject::None {
         match rows.steps.as_slice() {
             [] => return Err(Failure::bad_request("a listing needs a selection")),
@@ -775,10 +788,17 @@ fn prepare<'a>(
     let intended = if !rows.dry_run && rows.access() > ToolAccess::Read {
         // The reply's format is how the caller reads the answer, not what
         // the line does: a retry asking for JSON is the same line.
-        let request = command_surface::RunnableRequest {
+        let mut request = command_surface::RunnableRequest {
             format: Default::default(),
             ..repeated(rows, call)?
         };
+        // The accepted identity must bind even malformed lines, but their
+        // contents must never enter the archive. The step holds only valid facts.
+        if let [Step::ImportLines(input)] = rows.steps.as_slice() {
+            request.arguments["steps"][0]["lines"] = serde_json::Value::String(
+                polylogue_model::BlobHash::of(input.lines.as_bytes()).to_string(),
+            );
+        }
         Some(UserWrite::ResolveLine {
             request: serde_json::to_value(request).map_err(Failure::internal)?,
             session: call.invocation.calling_session().map(str::to_owned),
@@ -942,13 +962,14 @@ fn resolve(given: LineSubject, rows: &Rows, call: &Call<'_>) -> Result<Selection
         LineSubject::Query(text) => Some(text.clone()),
         _ => None,
     };
-    // A fixed Page placement binds the exact saved result itself.
-    let places_result = matches!(
+    // Fixed placements and rubric runs name the kept result itself.
+    let binds_result = matches!(
         &given,
         LineSubject::Reference(Reference::Result { row: None, .. })
-    ) && matches!(steps, [Step::Save(save)] if save.places() && save.fixed && !save.live);
+    ) && (matches!(steps, [Step::Save(save)] if save.places() && save.fixed && !save.live)
+        || matches!(steps,[Step::Note(note)] if note.kind.as_deref()==Some("rubric_run")));
     let result_rows = matches!(&given, LineSubject::Reference(Reference::Result { .. }))
-        && !places_result
+        && !binds_result
         && (steps.len() > 1 || steps.iter().any(|step| step.access() > ToolAccess::Read));
     // Keeping rows as a saved result retains them; placing them on a page
     // takes their references only.
@@ -1109,7 +1130,7 @@ fn chosen(
     })
 }
 
-fn step_request(line: &str, index: usize) -> String {
+pub(super) fn step_request(line: &str, index: usize) -> String {
     format!("{line}-{}", index + 1)
 }
 

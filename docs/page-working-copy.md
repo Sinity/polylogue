@@ -101,17 +101,17 @@ weekday_offset() compared with `>=`.[^1]
 
 [^1]: "uses >=" <span:message:codex:01a20000-0005:msg_01a20000a11#c=88-121>
 
-<!-- slot 9kd2@9kd2 generated excerpt -->
-<!-- generated: not checked in -->
+<!-- slot 9kd2@9kd2 excerpt -->
 > Found a bug …
-<!-- /generated -->
+— user, time unknown · message:codex:example · current
 ```
 
 - Each slot comment names the slot's exact revision; a text slot also names the exact annotation revision it shows. Those are the bases check-in expects.
 - Check-in compares each block with the revision it names and sends only the changed ones, each with its own text, as one request with one undo line: a changed text revises its annotation, a changed heading revises its slot, a changed `title` revises the page record. A block whose base is no longer current is refused alone (`refused` in the reply, naming the current revision); the others commit.
 - Everything up to the next slot comment belongs to a slot, so a paragraph added under a note is part of that note. A slot comment inside a CommonMark code block or a generated region is content. A shorter fence inside a longer example does not end it.
 - Generated regions are never checked in. An unchanged file is refused with `nothing to check in`.
-- Not built yet: new blocks (text before the first slot comment, or after a heading), moves, `fixed`/`current` changes, excerpt narrowing, conflict regions, `import FILE.md` and the terminal editor; the rest of this page describes them.
+- The editor and `import FILE.md` check in new paragraphs before the first slot or after a heading, moved slots and narrowed current excerpts. The source line identifies the original. The writer checks the quote against the stored reference and hash, independent of edits to that line.
+- Changing `fixed` or `current` and editing conflict regions are planned.
 
 ## Grammar
 
@@ -119,7 +119,7 @@ weekday_offset() compared with `>=`.[^1]
 - **Slot comments.** An HTML comment on its own line directly before an element: `<!-- slot ID [rN] [WORD]… -->`. Check-in reads the slot ID (a short prefix unique within the page), the base revision `rN`, `fixed` or `current`, and `N parts` (the element count of a note with several elements); every other word (kind, author, `proposed`, `also on …`) is written for the reader and ignored. Comments are invisible in rendered Markdown.
 - **Text.** A paragraph, list, quotation, table or fenced block is one element, and one element is one slot unless its slot comment says `N parts`. A paragraph may open with the markup prefix `::kind(args): ` for kinds other than `note`; the arguments are the markup's (`reverse_if=`, `replies_to=`, `evidence=` …, [annotations.md](annotations.md#markup)).
 - **Links, citations, embeds and inclusions** are the Markdown forms of [page-text.md](page-text.md#the-four-relations). A slot's footnote definitions follow its element, before the next slot comment; labels are unique within the file and numbered page-wide.
-- **Excerpt.** A quotation whose last line is a source line, `— LABEL <REF> [b3:HASH]`. The label and hash are written by Polylogue and ignored on check-in.
+- **Excerpt.** A quotation followed by `— LABEL · REF · STATE`. The slot owns the reference and hash. Its printed source line is for the reader.
 - **Embed or inclusion.** A paragraph holding only `![caption](REF "form")`.
 - **Query.** A fenced block whose info string is `query [FORM] [saved result:ID]`; its content is the question.
 - **Generated regions.** `<!-- generated: … -->` … `<!-- /generated -->` after an embed, query or section inclusion: rows, cards and included sections, written for reading and never checked in.

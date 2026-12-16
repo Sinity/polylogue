@@ -116,3 +116,74 @@ pub(super) fn related(
     }
     Ok(())
 }
+
+pub(super) fn observations(
+    reader: &Reader<'_>,
+    at: polylogue_model::Timestamp,
+    record: &Record,
+    facts: &mut LayoutFacts,
+    rendering: &super::Rendering<'_>,
+) -> Result<(), Error> {
+    use polylogue_model::{annotation::AnnotationKind, read::ClaimCheck};
+    let annotations = match record {
+        Record::Authored(row) => row.prepared.effect.annotations.as_slice(),
+        Record::Annotation(row) => std::slice::from_ref(&row.annotation),
+        _ => return Ok(()),
+    };
+    for note in annotations {
+        if note.kind == AnnotationKind::Method {
+            let method = serde_json::from_value(note.value.clone().unwrap_or_default())
+                .map_err(|error| Error::BadValue(error.to_string()))?;
+            facts
+                .methods
+                .insert(note.id.clone(), (rendering.assess_method)(&method)?);
+            continue;
+        }
+        if note.kind == AnnotationKind::RubricRun
+            && let Some(progress) = reader.rubric_progress(note)?
+        {
+            facts.rubric_progress.insert(note.id.clone(), progress);
+        }
+        if note.kind == AnnotationKind::Forecast {
+            facts
+                .resolutions
+                .insert(note.id.clone(), reader.forecast_resolution(note)?);
+        }
+        let question = note
+            .value
+            .as_ref()
+            .and_then(|v| match note.kind {
+                AnnotationKind::Forecast | AnnotationKind::Finding | AnnotationKind::Claim => {
+                    v.pointer("/check/query")
+                }
+                _ => None,
+            })
+            .and_then(|v| v.as_str())
+            .and_then(|s| Reference::parse(s).ok())
+            .and_then(|r| r.query_id());
+        if let Some(id) = question {
+            facts
+                .registrations
+                .insert(note.id.clone(), reader.registration(id, at)?);
+        }
+        if !matches!(note.kind, AnnotationKind::Claim | AnnotationKind::Finding) {
+            continue;
+        }
+        let result = match note
+            .value
+            .as_ref()
+            .and_then(|value| value.get("check"))
+            .filter(|v| !v.is_null())
+        {
+            None => ClaimCheck::Unchecked,
+            Some(value) => serde_json::from_value(value.clone()).map_or(
+                ClaimCheck::Unknown {
+                    reason: "malformed check".into(),
+                },
+                |check| (rendering.check_claim)(&check),
+            ),
+        };
+        facts.checks.insert(note.id.clone(), result);
+    }
+    Ok(())
+}

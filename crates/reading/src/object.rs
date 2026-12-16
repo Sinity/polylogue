@@ -290,6 +290,7 @@ pub(super) fn stream(
         |record, snapshot, header, footer, facts, _| {
             let (reading, _) = reading(request)?;
             let footer = rows_stream(
+                operation,
                 reader,
                 services,
                 request,

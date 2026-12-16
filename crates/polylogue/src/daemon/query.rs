@@ -437,6 +437,7 @@ fn describe_saved(
     let output_metadata = polylogue_model::saved_result::OutputMetadata::captured(schema, None);
     polylogue_query::SavedResultSource {
         output_metadata: polylogue_model::saved_result::OutputMetadata {
+            question: None,
             rows: output_metadata.rows.clone(),
             matches: matches.and_then(|part| part.schema.clone()),
         },
@@ -1354,6 +1355,10 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
             context,
         };
         let resolved = crate::protocol::query::ResolvedQuery {
+            registration: run
+                .as_ref()
+                .map(|_| reader.registration(query_id, evaluation.clock.now.into()))
+                .transpose()?,
             context: evaluation.run_context(),
             times: program.resolved_times.clone(),
             query: run.as_ref().map(|_| polylogue_model::Reference::Query {

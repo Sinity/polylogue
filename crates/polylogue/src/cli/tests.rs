@@ -525,7 +525,7 @@ fn help_without_a_topic_answers_without_the_daemon() {
         verbs,
         [
             "look      read   pick   brief",
-            "annotate  note TEXT   tag NAME   edit [TEXT]   withdraw   judge VERDICT   save [NAME]",
+            "annotate  note TEXT   import-lines LINES   tag NAME   edit [TEXT]   withdraw   judge VERDICT   save [NAME]",
             "act       send TEXT   answer VALUE   interrupt   resume",
         ]
     );

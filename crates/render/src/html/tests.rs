@@ -299,6 +299,7 @@ fn a_saved_query_links_its_references_and_shows_a_resave_as_its_command() {
         )),
         item(SavedQueryItem::SavedResult(
             polylogue_model::saved_queries::SavedResultSummary {
+                registration: None,
                 result: "result:r1".into(),
                 rows: 3,
                 at: serde_json::from_value(json!("2026-10-07T10:00:00Z")).unwrap(),
