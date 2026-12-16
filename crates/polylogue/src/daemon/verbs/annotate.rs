@@ -16,6 +16,9 @@ use polylogue_model::user::{StepWrite, UserWrite};
 use polylogue_model::{Reference, RevisionReference, Timestamp};
 use serde_json::Value;
 
+mod lines;
+pub(crate) use lines::Annotate;
+
 pub(crate) struct Note;
 impl Verb for Note {
     type Step = NoteStep;
@@ -71,6 +74,12 @@ enum OnPage<'a> {
 fn on_page<'a>(step: &'a NoteStep, selection: &'a Selection) -> Result<OnPage<'a>, Failure> {
     let page = super::page::selected(selection)?;
     let kind = step.kind.as_deref();
+    if (step.check.is_some() || step.expect.is_some()) && !matches!(kind, Some("claim" | "finding"))
+    {
+        return Err(Failure::bad_value(
+            "--check and --expect belong to claims and findings",
+        ));
+    }
     match (page, kind, step.section.as_deref()) {
         (Some(page), Some("page"), _) => Ok(OnPage::Record(page)),
         (Some(page), Some("heading"), _) => Ok(OnPage::Heading(page)),
@@ -99,6 +108,8 @@ fn note(step: &NoteStep) -> Result<NewAnnotation, Failure> {
         text,
         kind,
         key,
+        check,
+        expect,
         evidence,
         replies_to,
         supports,
@@ -147,7 +158,22 @@ fn note(step: &NoteStep) -> Result<NewAnnotation, Failure> {
     Ok(NewAnnotation {
         kind,
         key: key.clone(),
-        value: Some(Value::String(text.clone())),
+        value: Some(match (check, expect) {
+            (None, None) => Value::String(text.clone()),
+            (Some(query), Some(expect)) => {
+                let check = polylogue_model::annotation::values::Check {
+                    query: query.clone(),
+                    expect: expect.clone(),
+                };
+                check.validate().map_err(Failure::bad_value)?;
+                serde_json::json!({"text":text,"check":check})
+            }
+            _ => {
+                return Err(Failure::bad_value(
+                    "give --check QUERY and --expect together",
+                ));
+            }
+        }),
         valid_until,
         links,
     })
@@ -329,6 +355,7 @@ impl Verb for Edit {
     const ROWS: RowRule = RowRule::Things;
     const ACCESS: ToolAccess = ToolAccess::Write;
     fn run(step: EditStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
+        validate_replacements(&step, selection)?;
         write_once(call, |reader, previous| {
             let recorded = match previous {
                 Some(PreviousWrite {
@@ -354,7 +381,7 @@ impl Verb for Edit {
                 }
                 return super::page::edit(&step, page, reader, recorded.map(|(bases, _)| bases));
             }
-            let text = text(&step, selection)?;
+            let text = texts(&step, selection)?;
             let mut annotations = annotations("edit", selection)?;
             if let Some((bases, written)) = recorded {
                 if annotations.len() != bases.len()
@@ -391,7 +418,8 @@ impl Verb for Edit {
                 selection.described()
             ));
         }
-        text(step, selection)?;
+        validate_replacements(step, selection)?;
+        texts(step, selection)?;
         annotations("edit", selection)?;
         Ok(format!(
             "would write a new revision of {}",
@@ -403,7 +431,7 @@ impl Verb for Edit {
 fn edit_write(
     mut references: Vec<RevisionReference>,
     key: Option<String>,
-    text: &str,
+    text: &[String],
     reader: &polylogue_store::Reader<'_>,
     authorship: &polylogue_model::authorship::Authorship,
 ) -> Result<UserWrite, Failure> {
@@ -411,31 +439,37 @@ fn edit_write(
         return Err(Failure::bad_request("bases must not be empty"));
     }
     let key = key.map_or(Change::Keep, Change::Set);
-    let mut edited = None;
-    for reference in &mut references {
+    let mut patches = Vec::with_capacity(references.len());
+    for (index, reference) in references.iter_mut().enumerate() {
         let fact = stored_annotation(reader, reference)?.fact;
         if fact.kind == AnnotationKind::Setting
             && let Some(key) = fact.key.as_deref()
         {
             polylogue_model::settings::authorize_change(key, &authorship.author)?;
         }
-        let value = edited_value(&fact, text)?;
-        if edited.as_ref().is_some_and(|previous| previous != &value) {
-            return Err(Failure::bad_value(
-                "edit cannot merge bases with different authored fields",
-            ));
-        }
-        edited = Some(value);
+        patches.push(AnnotationPatch {
+            key: key.clone(),
+            value: Change::Set(edited_value(
+                &fact,
+                &text[if text.len() == 1 { 0 } else { index }],
+            )?),
+            ..AnnotationPatch::default()
+        });
         *reference = RevisionReference::exact(fact.root, fact.id);
     }
+    // Preserve the shared patch for identical edits, including explicit
+    // conflict resolution across heads in the same uniqueness slot.
+    let patch = if patches.iter().all(|patch| patch == &patches[0]) {
+        let patch = patches.swap_remove(0);
+        patches.clear();
+        patch
+    } else {
+        AnnotationPatch::default()
+    };
     Ok(UserWrite::ReviseAnnotations {
         bases: references,
-        patch: AnnotationPatch {
-            key,
-            value: Change::Set(edited.expect("the selection has at least one base")),
-            ..AnnotationPatch::default()
-        },
-        patches: Vec::new(),
+        patch,
+        patches,
     })
 }
 
@@ -486,6 +520,7 @@ pub(super) fn write_once<W: Into<StepWrite>>(
     };
     let reply = |receipt| written_step(command_surface::Answer::ok(receipt), call);
     if let Some(receipt) = committed(&reader)? {
+        drop(reader);
         return reply(receipt);
     }
     let write = prepare(&reader, None)?;
@@ -493,7 +528,8 @@ pub(super) fn write_once<W: Into<StepWrite>>(
     match wrote(write.into(), call, Some(scope)) {
         Err(failure) if failure.error.code.as_deref() == Some("conflict") => {
             // Equal lines can prepare in parallel; whichever commits first owns the result.
-            match committed(&call.reader()?)? {
+            let raced = committed(&call.reader()?)?;
+            match raced {
                 Some(receipt) => reply(receipt),
                 None => Err(failure),
             }
@@ -546,8 +582,27 @@ fn stored_annotation(
 
 /// The new text. Without it the daemon has no editor to open, so the
 /// refusal gives the lines that do the same by hand (docs/annotations.md).
-fn text(step: &EditStep, selection: &Selection) -> Result<String, Failure> {
-    step.text.clone().ok_or_else(|| {
+fn validate_replacements(step: &EditStep, selection: &Selection) -> Result<(), Failure> {
+    if !step.replacements.is_empty()
+        && (step.text.is_some()
+            || step.replacements.len() != selection.references()?.len()
+            || !selection
+                .references()?
+                .iter()
+                .all(|r| matches!(r, Reference::Annotation(base) if base.revision.is_some())))
+    {
+        return Err(Failure::bad_request(
+            "edit needs one replacement per exact annotation revision and no common text",
+        ));
+    }
+    Ok(())
+}
+
+fn texts(step: &EditStep, selection: &Selection) -> Result<Vec<String>, Failure> {
+    if !step.replacements.is_empty() {
+        return Ok(step.replacements.clone());
+    }
+    step.text.clone().map(|text|vec![text]).ok_or_else(|| {
         let target = selection
             .query_text()
             .map(|text| polylogue_render::shell_quote(&text))
@@ -597,6 +652,7 @@ fn written_step(
     if let command_surface::Outcome::Ok(committed) | command_surface::Outcome::Empty(committed) =
         &answer.outcome
         && let Some(unrevised) = &committed.outcome.unrevised
+        && !unrevised.is_empty()
     {
         let reader = call.reader()?;
         for base in unrevised {

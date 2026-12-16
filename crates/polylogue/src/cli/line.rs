@@ -746,7 +746,7 @@ pub(crate) fn parse(args: &[String], terminal: bool) -> Result<ParsedLine, Refus
     if parsed.first == FirstWord::Verb
         && !matches!(
             parsed.steps.first().map(|step| step.verb),
-            Some("read" | "resume" | "brief")
+            Some("read" | "resume" | "brief" | "annotate")
         )
     {
         let verb = parsed.steps.first().unwrap().verb;

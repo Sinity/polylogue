@@ -52,3 +52,34 @@ fn direct_annotation(
     }));
     visit(record, LayoutFacts::default())
 }
+
+pub(super) fn check_claims(
+    record: &Record,
+    facts: &mut LayoutFacts,
+    evaluate: &dyn Fn(
+        &polylogue_model::annotation::values::Check,
+    ) -> polylogue_model::read::ClaimCheck,
+) {
+    use polylogue_model::{annotation::AnnotationKind, read::ClaimCheck};
+    let annotations = match record {
+        Record::Authored(row) => row.prepared.effect.annotations.as_slice(),
+        Record::Annotation(row) => std::slice::from_ref(&row.annotation),
+        _ => return,
+    };
+    for note in annotations {
+        if !matches!(note.kind, AnnotationKind::Claim | AnnotationKind::Finding) {
+            continue;
+        }
+        let result = match note
+            .value
+            .as_ref()
+            .and_then(|value| value.get("check"))
+            .filter(|v| !v.is_null())
+        {
+            None => ClaimCheck::Unchecked,
+            Some(value) => serde_json::from_value(value.clone())
+                .map_or(ClaimCheck::Unknown, |check| evaluate(&check)),
+        };
+        facts.checks.insert(note.id.clone(), result);
+    }
+}

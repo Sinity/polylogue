@@ -34,6 +34,7 @@ pub(crate) mod seen;
 pub(crate) mod settings;
 pub(crate) mod standing_at;
 mod write;
+pub use write::check_statement;
 pub(crate) use write::{WriteContext, revise_preparing, write_parts_preparing, write_preparing};
 
 row! {

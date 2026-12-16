@@ -662,3 +662,10 @@ fn empty_standard_input_is_refused_rather_than_read_as_the_usual_rows() {
         Some(Code::BadRequest.as_str())
     );
 }
+
+#[test]
+fn annotation_lines_take_targets_from_standard_input() {
+    let input = parsed(&["annotate", "-"]);
+    assert!(input.selection.is_none());
+    assert_eq!(input.steps[0].stdin.as_deref(), Some("lines"));
+}

@@ -304,6 +304,13 @@ fn notes(type_name: &str, data: &serde_json::Value, rendering: &Rendering<'_>) -
                 @if let Some(at) = note["created_at"].as_str() { " · " @match serde_json::from_value::<polylogue_model::Timestamp>(note["created_at"].clone()) { Ok(at) => { time { (polylogue_model::local_minute(at, rendering.zone)) } }, Err(_) => { (at) } } }
             }
             (note_value(&note["value"]))
+            @if let Some(state) = data["checks"][id]["state"].as_str() {
+                p class="meta" { "Check · " (state) }
+                @if let Some(rows) = data["checks"][id]["rows"].as_array() {
+                    @for row in rows { pre { (row) } }
+                    @if data["checks"][id]["more"] == true { p { "More rows available" } }
+                }
+            }
             @if let Some(links) = note["links"].as_array().filter(|links| !links.is_empty()) {
                 ul class="note-links" { @for link in links { @if let Some(target) = link["reference"].as_str() { li { (link["role"].as_str().unwrap_or("about")) " " (reference(target, rendering)) } } } }
             }

@@ -170,3 +170,94 @@ fn annotation_targets_are_distinct_while_the_line_keeps_each_occurrence() {
         [b, a, b]
     );
 }
+
+#[test]
+fn bulk_edit_preserves_independent_checks_and_reads_evaluate_current_rows() {
+    let d = test_daemon::start("synthetic input");
+    let create = |id: &str, expect: &str| {
+        let reply = crate::test_answers::step(line(
+            &d,
+            id,
+            json!({
+                "selection":"session:claude-code:s1",
+                "steps":[{"verb":"note","as":"claim","text":"Before","check":"sessions","expect":expect}]
+            }),
+        ));
+        let StepAnswer::WroteEach(outcome) = reply else {
+            panic!("{reply:?}")
+        };
+        format!("annotation:{}", outcome.id.unwrap())
+    };
+    let a = create("positive", "rows");
+    let b = create("negative", "no_rows");
+    let edit = json!({"references":[a,b],"steps":[{"verb":"edit","text":"After"}]});
+    for repeated in [false, true] {
+        let reply = crate::test_answers::step(line(&d, "both", edit.clone()));
+        let StepAnswer::Revised(outcome) = reply else {
+            panic!("{reply:?}")
+        };
+        assert_eq!((outcome.written, outcome.repeat), (2, repeated));
+    }
+    for (address, expect, state) in [(&a, "rows", "holds"), (&b, "no_rows", "fails")] {
+        let current = fact(&d, address);
+        assert_eq!(
+            current.value,
+            Some(json!({"text":"After","check":{"query":"sessions","expect":expect}}))
+        );
+        let reply = crate::test_answers::step(line(
+            &d,
+            &format!("read-{expect}"),
+            json!({
+                "selection":address,"steps":[{"verb":"read"}]
+            }),
+        ));
+        let StepAnswer::Read(page) = reply else {
+            panic!("{reply:?}")
+        };
+        let result = page
+            .document
+            .items
+            .iter()
+            .find_map(|item| match &item.kind {
+                polylogue_model::read::ItemKind::Other { data, .. } => data.get("checks"),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(result[&current.id]["state"], state);
+    }
+}
+
+#[test]
+fn annotation_lines_isolate_bad_input_and_undo_once() {
+    let d = two_sessions();
+    let input = [
+        r#"{"kind":"note","value":"first","links":[{"role":"about","reference":"session:claude-code:s1"}]}"#,
+        r#"{"kind":"note","author":"operator","value":"refused-private","links":[]}"#,
+        r#"{"kind":"outcome","value":"invalid","links":[{"role":"about","reference":"session:claude-code:s1"}]}"#,
+        r#"{"kind":"finding","value":"second","links":[{"role":"about","reference":"session:claude-code:s2"}]}"#,
+    ].join("\n");
+    let request = json!({"steps":[{"verb":"annotate","lines":input}]});
+    for repeat in [false, true] {
+        let result = steps(&d, "import-lines", request.clone());
+        let outcome = &result[0]["outcome"];
+        assert_eq!(outcome["status"], "done", "{result:?}");
+        assert_eq!(outcome["undo"].as_array().unwrap().len(), 1);
+        let reply = &outcome["reply"]["reply"];
+        assert_eq!(reply["accepted"], json!([1, 4]));
+        assert_eq!(reply["refused"][0]["line"], 2);
+        assert_eq!(reply["refused"][1]["line"], 3);
+        assert_eq!(reply["outcome"]["repeat"], repeat);
+    }
+    let reader = d.daemon.reads.reader().unwrap();
+    for id in ["import-lines", "import-lines-1"] {
+        let written = reader.user_request(id).unwrap().unwrap();
+        assert!(
+            !serde_json::to_string(&written)
+                .unwrap()
+                .contains("refused-private")
+        );
+    }
+    drop(reader);
+    assert_eq!(count(&d, "annotations where kind:note"), 1);
+    assert_eq!(count(&d, "annotations where kind:finding"), 1);
+}

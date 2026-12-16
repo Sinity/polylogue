@@ -255,13 +255,31 @@ On rows that are not annotations or alternates, the refusal gives an executable 
 
 ### Annotation lines
 
-A batch of different annotations about different rows is a file of annotation lines brought in with `polylogue import FILE`: each JSON line names its kind, key, value, links and optional request ID; each line is checked first, bad lines are reported by number and not written, and good lines share one request and one origin, so the returned undo command withdraws just the revisions they created. Moving user state between archives (`read --to DIR`, then `import`) is [primary-mode.md](primary-mode.md#moving-user-state).
+Use `polylogue annotate - < notes.jsonl` or a single `annotate` step with
+`lines` containing the same newline-delimited JSON. Each nonblank line
+names its own targets. For example,
+
+```json
+{"kind":"finding","value":"Clock drift","links":[{"role":"about","reference":"session:codex:example"}]}
+```
+
+The reply lists accepted line numbers and individual input errors. The
+line request binds the input digest. Only valid statements enter the
+authored step. They share the caller's authorship, one request ID and one
+undo command. Invalid JSON, values, links and Markdown are refused before
+submission. Constraints that depend on the archive, such as a changed
+revision or a missing rubric, are checked together in the writer transaction.
+For moving existing user state see [bundle import](primary-mode.md#moving-user-state).
 
 ## Checked claims
 
 A `claim` or `finding` may carry `--check QUERY --expect E`, where `E` is `rows`, `no_rows`, `count OP N` or `agg OP N`. The check is evaluated at read over the current archive and shown beside the annotation everywhere as `holds`, `fails` (with the rows it returned), `unknown` (the reply was incomplete or depends on data not collected) or `unchecked`.
 
-- A check is a fact about the archive, not a verdict; `holds` accepts nothing.
+- Annotation readings key checks by revision ID beside the immutable record.
+  They use the viewer’s query context. A failing check shows the first eight
+  result rows and whether more exist. Run the stored query to continue.
+  An aggregate comparison requires one scalar summary. A check never accepts
+  a proposal.
 - `status` counts operator-accepted claims whose check now fails.
 - A `claim` or `question` may carry `outcomes: [{observation, implies}]`: the possible results of the next check and what each would mean.
 - "Claim" in Polylogue means this kind and nothing else. A task someone has taken in a task tracker is a "task".

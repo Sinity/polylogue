@@ -118,7 +118,7 @@ fn next_lines(via: command_surface::Via, next: Vec<command_surface::Next>) -> St
 /// Use model-facing Markdown only for the MCP channel. Over MCP the page
 /// ends with the call that reads the next page; the command line prints
 /// its `continue:` line apart from the page.
-fn read(page: &polylogue_model::read::ReadPage, via: command_surface::Via) -> String {
+pub(super) fn read(page: &polylogue_model::read::ReadPage, via: command_surface::Via) -> String {
     let mut bytes = Vec::new();
     polylogue_render::encode_document(
         &page.document,
@@ -231,6 +231,31 @@ pub(crate) fn step_reply(
         StepAnswer::WroteEach(report) => wrote_each(report, verb),
         StepAnswer::Revised(report) => revised(report),
         StepAnswer::Wrote(outcome) => wrote(outcome, verb),
+        StepAnswer::Annotated {
+            outcome,
+            accepted,
+            refused,
+        } => {
+            let mut out = outcome
+                .as_ref()
+                .map(|value| wrote(value, verb))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "{} accepted, {} refused",
+                accepted.len(),
+                refused.len()
+            );
+            for issue in refused {
+                let _ = writeln!(
+                    out,
+                    "line {}: {}",
+                    issue.line,
+                    polylogue_render::terminal::escape(&issue.reason)
+                );
+            }
+            out
+        }
         StepAnswer::Attachment(page) => json(page, style),
     }
 }

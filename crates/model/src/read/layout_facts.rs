@@ -128,6 +128,9 @@ pub struct LayoutFacts {
     pub context: Option<ContextState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authored: Option<AuthoredSelection>,
+    /// Current observations keyed by the exact annotation revision.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub checks: BTreeMap<String, ClaimCheck>,
     #[serde(default)]
     pub before: Vec<PreparedIndicator>,
     #[serde(default)]
@@ -170,4 +173,16 @@ pub struct AttachmentFacts {
     /// The store has resolved access and supplied original content bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_bytes: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ClaimCheck {
+    Unchecked,
+    Unknown,
+    Holds,
+    Fails {
+        rows: Vec<serde_json::Map<String, serde_json::Value>>,
+        more: bool,
+    },
 }

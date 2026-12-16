@@ -145,6 +145,7 @@ verbs! {
     Pick(PickStep) => Pick;
     Brief(BriefStep) => brief::Brief;
     Note(NoteStep, boxed) => annotate::Note;
+    Annotate(AnnotateStep) => annotate::Annotate;
     Tag(TagStep) => annotate::Tag;
     Edit(EditStep) => annotate::Edit;
     Withdraw(WithdrawStep) => annotate::Withdraw;

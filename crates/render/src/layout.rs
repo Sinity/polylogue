@@ -441,14 +441,14 @@ fn visit_content(
             source,
             kind: ItemKind::Other {
                 type_name: "annotation".into(),
-                data: json!({"record":row}),
+                data: annotation_data(json!({"record":row}), facts),
             },
         },
         Record::Authored(row) if options.annotations() => ReadItem {
             source,
             kind: ItemKind::Other {
                 type_name: "authored".into(),
-                data: json!({"record":row,"selection":facts.authored}),
+                data: annotation_data(json!({"record":row,"selection":facts.authored}), facts),
             },
         },
         _ => return Ok(true),
@@ -1122,4 +1122,11 @@ pub(crate) fn event_indicator(event: &polylogue_model::Event) -> Option<(Indicat
         }
         _ => None,
     }
+}
+
+fn annotation_data(mut data: serde_json::Value, facts: &LayoutFacts) -> serde_json::Value {
+    if !facts.checks.is_empty() {
+        data["checks"] = json!(facts.checks);
+    }
+    data
 }

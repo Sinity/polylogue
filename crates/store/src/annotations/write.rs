@@ -46,20 +46,21 @@ fn exact_fact(conn: &Connection, reference: &Reference) -> Result<AnnotationFact
         .ok_or_else(|| StoreError::NotFound(reference.to_string()))
 }
 
-fn validate_value(
-    conn: &Connection,
-    request: &UserRequest,
-    statement: &mut NewAnnotation,
-    live_value: bool,
-    mode: SettingMode,
-    saved: &mut SavedResolver<'_>,
-) -> Result<(values::Value, Option<Reference>)> {
+/// Check one independent input line before recording a batch. Resolution
+/// against other revisions remains the accepting transaction's job.
+pub fn check_statement(statement: &NewAnnotation) -> Result<()> {
+    let mut prepared = statement.clone();
+    text_and_relations(&mut prepared)?;
+    shape(&prepared).map(|_| ())
+}
+
+fn shape(statement: &NewAnnotation) -> Result<values::Value> {
     statement
         .validate_links()
         .map_err(|error| Reason::BadAnnotationLinks {
             problem: error.to_string(),
         })?;
-    let mut value = values::decode(
+    let value = values::decode(
         statement.kind,
         statement.key.as_deref(),
         statement.value.as_ref(),
@@ -81,6 +82,18 @@ fn validate_value(
             problem: error.to_string(),
         })?;
     }
+    Ok(value)
+}
+
+fn validate_value(
+    conn: &Connection,
+    request: &UserRequest,
+    statement: &mut NewAnnotation,
+    live_value: bool,
+    mode: SettingMode,
+    saved: &mut SavedResolver<'_>,
+) -> Result<(values::Value, Option<Reference>)> {
+    let mut value = shape(statement)?;
     if let values::Value::Setting(setting) = &mut value {
         **setting = setting
             .as_ref()

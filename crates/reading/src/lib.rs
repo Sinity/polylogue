@@ -202,6 +202,14 @@ pub fn resolve_start(
 }
 
 pub trait ReadServices {
+    fn check_claim(
+        &self,
+        _reader: &Reader<'_>,
+        _operation: &Arc<Context>,
+        _check: &polylogue_model::annotation::values::Check,
+    ) -> ClaimCheck {
+        ClaimCheck::Unknown
+    }
     fn requests(&self) -> &polylogue_model::user::RequestMetadata;
     /// What this reader's snapshot is missing.
     fn missing(&self, reader: &Reader<'_>) -> polylogue_store::Result<Vec<Missing>>;
@@ -717,6 +725,7 @@ fn selected_source<'reader, 'pool>(
 }
 
 struct Rendering<'a> {
+    check_claim: &'a dyn Fn(&polylogue_model::annotation::values::Check) -> ClaimCheck,
     at: polylogue_model::Timestamp,
     target: &'a str,
     options: &'a ReadOptions,
@@ -1465,6 +1474,7 @@ fn rows_page(
     };
     let ready_attachment = |at: &AttachmentPlace| services.attachment_call(reader, at);
     let rendering = Rendering {
+        check_claim: &|check| services.check_claim(reader, operation, check),
         at: operation.invocation().at,
         target: &reading.target,
         options: &reading.options,
@@ -1581,6 +1591,7 @@ pub fn stream(
             let record = matches!(snapshot.selection, SelectionProof::Query { .. });
             let execute = || {
                 rows_stream(
+                    operation,
                     reader,
                     services,
                     request,
@@ -1614,6 +1625,7 @@ pub fn stream(
 
 #[allow(clippy::too_many_arguments)]
 fn rows_stream(
+    operation: &Arc<Context>,
     reader: &Reader<'_>,
     services: &impl ReadServices,
     request: &ReadRequest,
@@ -1629,6 +1641,7 @@ fn rows_stream(
 ) -> Result<ReadFooter, Error> {
     let ready_attachment = |at: &AttachmentPlace| services.attachment_call(reader, at);
     let rendering = Rendering {
+        check_claim: &|check| services.check_claim(reader, operation, check),
         at: snapshot.ran_at,
         target: &reading.target,
         options: &reading.options,

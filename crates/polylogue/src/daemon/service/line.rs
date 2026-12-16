@@ -684,6 +684,18 @@ fn check(rows: &Rows, given: &LineSubject) -> Result<(), Failure> {
         }
         return Ok(());
     }
+    if rows
+        .steps
+        .iter()
+        .any(|step| matches!(step, Step::Annotate(_)))
+    {
+        if *given != LineSubject::None || rows.steps.len() != 1 {
+            return Err(Failure::bad_request(
+                "annotate takes its targets from its lines and runs alone",
+            ));
+        }
+        return Ok(());
+    }
     if *given == LineSubject::None {
         match rows.steps.as_slice() {
             [] => return Err(Failure::bad_request("a listing needs a selection")),
@@ -775,10 +787,17 @@ fn prepare<'a>(
     let intended = if !rows.dry_run && rows.access() > ToolAccess::Read {
         // The reply's format is how the caller reads the answer, not what
         // the line does: a retry asking for JSON is the same line.
-        let request = command_surface::RunnableRequest {
+        let mut request = command_surface::RunnableRequest {
             format: Default::default(),
             ..repeated(rows, call)?
         };
+        // The accepted identity must bind even malformed lines, but their
+        // contents must never enter the archive. The step holds only valid facts.
+        if let [Step::Annotate(input)] = rows.steps.as_slice() {
+            request.arguments["steps"][0]["lines"] = serde_json::Value::String(
+                polylogue_model::BlobHash::of(input.lines.as_bytes()).to_string(),
+            );
+        }
         Some(UserWrite::ResolveLine {
             request: serde_json::to_value(request).map_err(Failure::internal)?,
             session: call.invocation.calling_session().map(str::to_owned),

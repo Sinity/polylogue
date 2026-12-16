@@ -141,6 +141,8 @@ fn record_statement(
     let NoteStep {
         text,
         kind: _,
+        check: _,
+        expect: _,
         key,
         evidence,
         replies_to,

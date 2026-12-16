@@ -396,11 +396,25 @@ pub fn parse_working_copy(source: &str) -> Result<WorkingCopy, TextError> {
             .cloned()
             .ok_or_else(|| error(1, &format!("the header has no {key}")))
     };
-    let mut copy = WorkingCopy {
+    let copy = WorkingCopy {
         page: take("page")?,
         title: take("title")?,
         record: take("record")?,
-        blocks: Vec::new(),
+        blocks: parse_blocks(&lines, at)?,
+    };
+    Ok(copy)
+}
+
+/// The same body grammar for standalone notes and Page working copies.
+pub fn parse_note_blocks(source: &str) -> Result<Vec<Block>, TextError> {
+    parse_blocks(&source.lines().collect::<Vec<_>>(), 0)
+}
+
+fn parse_blocks(lines: &[&str], at: usize) -> Result<Vec<Block>, TextError> {
+    let mut blocks = Vec::new();
+    let error = |line: usize, problem: &str| TextError::WorkingCopy {
+        line,
+        problem: problem.into(),
     };
     // Each part: the slot comment's line and words (none before the first
     // comment) and the lines under it.
@@ -442,7 +456,7 @@ pub fn parse_working_copy(source: &str) -> Result<WorkingCopy, TextError> {
         let text = body.join("\n").trim_matches('\n').trim_end().to_owned();
         let Some((line, words)) = comment else {
             if !text.is_empty() {
-                copy.blocks.push(Block {
+                blocks.push(Block {
                     slot: None,
                     body: BlockBody::New { text },
                 });
@@ -464,7 +478,7 @@ pub fn parse_working_copy(source: &str) -> Result<WorkingCopy, TextError> {
                     return Err(error(line, "a heading slot holds one `#` line"));
                 }
                 let after = lines.collect::<Vec<_>>().join("\n");
-                copy.blocks.push(Block {
+                blocks.push(Block {
                     slot: Some(slot),
                     body: BlockBody::Heading {
                         level: level as u8,
@@ -473,7 +487,7 @@ pub fn parse_working_copy(source: &str) -> Result<WorkingCopy, TextError> {
                 });
                 let after = after.trim_matches('\n').trim_end();
                 if !after.is_empty() {
-                    copy.blocks.push(Block {
+                    blocks.push(Block {
                         slot: None,
                         body: BlockBody::New {
                             text: after.to_owned(),
@@ -505,12 +519,12 @@ pub fn parse_working_copy(source: &str) -> Result<WorkingCopy, TextError> {
                 ));
             }
         };
-        copy.blocks.push(Block {
+        blocks.push(Block {
             slot: Some(slot),
             body,
         });
     }
-    Ok(copy)
+    Ok(blocks)
 }
 
 #[cfg(test)]
