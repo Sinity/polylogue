@@ -410,7 +410,7 @@ fn the_extension_claims_and_reports_actions_the_operator_queued() {
     // integration test covers the actual peer classification.
     let decide = |value: &str, author| {
         crate::test_daemon::Call::new("internal chat answer", json!({"id":held_id,"value":value}))
-            .id(&format!("popup-{value}"))
+            .id(&format!("chat-answer/{held_id}/{value}"))
             .authorship(polylogue_model::authorship::Authorship {
                 author,
                 via: polylogue_model::authorship::Channel::Extension,

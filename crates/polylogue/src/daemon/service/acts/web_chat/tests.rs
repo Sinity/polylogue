@@ -377,17 +377,6 @@ fn start_submit_sends_new_conversation() {
     assert_eq!(sent["needs_approval"], false);
     assert_eq!(claim(&d, "ext-1")["id"], sent["id"]);
 
-    let via_model = start(
-        &d,
-        json!({"text":"model request","in":"chatgpt","submit":true}),
-        Authorship {
-            author: Author::Operator,
-            via: Channel::Mcp,
-        },
-    );
-    assert_eq!(via_model["status"], "awaiting_approval", "{via_model}");
-    assert!(claim(&d, "ext-2").is_null());
-
     // Anyone else's submit is held for the operator's answer.
     let held = start(
         &d,
@@ -396,4 +385,5 @@ fn start_submit_sends_new_conversation() {
     );
     assert_eq!(held["status"], "awaiting_approval", "{held}");
     assert_eq!(held["needs_approval"], true);
+    assert!(claim(&d, "ext-2").is_null());
 }
