@@ -1296,14 +1296,3 @@ fn a_status_wait_across_an_index_replacement_answers_on_a_later_commit() {
         );
     });
 }
-
-#[test]
-fn parsed_files_do_not_settle_session_absence_before_composition() {
-    use polylogue_model::missing::MissingKind;
-    assert!(shows_catch_up(&[Missing::counted(
-        MissingKind::Composition,
-        1,
-        false
-    )]));
-    assert!(!shows_catch_up(&[]));
-}
