@@ -994,7 +994,12 @@ mod tests;
 
 pub(crate) fn source_version(hash: &[u8]) -> Result<polylogue_model::BlobHash> {
     Ok(polylogue_model::BlobHash(hash.try_into().map_err(
-        |_length| crate::StoreError::stored_data("a message source version is not a BLAKE3 hash"),
+        |error| {
+            crate::StoreError::stored_data(format!(
+                "a message source version is not a BLAKE3 hash ({} bytes): {error}",
+                hash.len()
+            ))
+        },
     )?))
 }
 

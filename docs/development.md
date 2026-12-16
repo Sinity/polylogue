@@ -37,17 +37,21 @@ A Nix-only diff under either option skips Clippy and Rust tests.
 
 ## Landing
 
-The queue takes ready same-repository pull requests in order, excluding
-drafts and conflicts. It checks each head in a fresh committed snapshot
-inside the locked Nix environment. The required `local-check` status
-identifies the signed check result for that commit. The queue
-also checks the proposed merge tree and verifies each squash as it lands.
-The nightly hosted confirmation is advisory.
+Leave pull requests in draft until review passes. The queue checks each
+head in a clean copy of the commit inside the locked Nix environment. The
+host verifies the signed result before reporting `local-check`. Nightly
+hosted checks are advisory.
 
-Use `cargo xtask land --verify NUMBER` to qualify a draft without merging.
-A failed check names a local job. Use `cargo xtask reproduce TASK_NUMBER/JOB_ID` to check
-that commit again. Test output and signing keys stay on the host. A new
-head requeues a change that failed alone. Never launch a second queue.
+The queue verifies the proposed merge tree. For one pull request it uses
+a protected squash merge and compares the resulting tree. For several it
+fast-forwards master once to the signed, tested commit, then closes the
+included pull requests with a link to that commit. A failed check is
+attributed to a change only after the base passes.
+
+Use `cargo xtask land --verify NUMBER` to check a draft without merging.
+To repeat a failed check, use `cargo xtask reproduce TASK_NUMBER/JOB_ID`
+with the complete identifier in the queue comment. A new head requeues a
+change that failed alone. Never launch a second queue.
 
 ## A daemon to probe
 

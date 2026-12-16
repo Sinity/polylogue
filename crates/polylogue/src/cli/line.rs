@@ -276,9 +276,12 @@ fn listing_option(
     let (word, assigned) = split_option(&args[*index]);
     match word {
         "--page-size" => {
-            listing.page_size = Some(value(args, index, assigned)?.parse().map_err(
-                |_parse_error| Refusal::new(Code::BadValue, "--page-size needs a positive integer"),
-            )?)
+            listing.page_size = Some(value(args, index, assigned)?.parse().map_err(|error| {
+                Refusal::new(
+                    Code::BadValue,
+                    format!("--page-size needs a positive integer: {error}"),
+                )
+            })?)
         }
         "--fields" => {
             listing.fields = value(args, index, assigned)?

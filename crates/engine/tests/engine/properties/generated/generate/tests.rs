@@ -350,8 +350,7 @@ fn the_gives_way_step_makes_a_parse_give_its_worker_up() {
             ScheduleStep::GivesWay { file: 0, end },
         ],
     };
-    let _engine: (polylogue_engine::Engine, polylogue_store::ArchiveLock) =
-        deliver(&home, &files, &schedule);
+    let (_engine, _archive_lock) = deliver(&home, &files, &schedule);
     assert!(
         GAVE_WAY.load(std::sync::atomic::Ordering::Relaxed) > 0,
         "no task gave its worker up"
@@ -384,8 +383,7 @@ fn a_new_index_with_a_parse_that_fails_once_serves_at_once() {
     steps.extend([ScheduleStep::Store, ScheduleStep::NewIndexFailsOnce]);
     let schedule = Schedule { chunk: 512, steps };
     let began = std::time::Instant::now();
-    let _engine: (polylogue_engine::Engine, polylogue_store::ArchiveLock) =
-        deliver_beside(&home, &files, &schedule, Some("broken.jsonl"));
+    let (_engine, _archive_lock) = deliver_beside(&home, &files, &schedule, Some("broken.jsonl"));
     assert!(
         began.elapsed() < std::time::Duration::from_secs(20),
         "the delivery took {:?}",
