@@ -137,6 +137,14 @@ fn run(directory: &Path, startup: &crate::config::Startup) -> Result<Tour, Strin
             command_surface::Via::Cli,
             runtime.daemon.archive.stop().child(),
         );
+        // A printed command retries the same write. Attribute the in-process
+        // call to the CLI user just as the archive's socket does on replay.
+        let author = runtime
+            .daemon
+            .callers
+            .author(&crate::client::this_process(), command_surface::Via::Cli);
+        caller.authorship = author.authorship.into();
+        caller.calling_session = author.session.map(|session| session.to_string());
         caller.cwd = Some(directory.clone());
         let (_, answer) =
             crate::daemon::handler::answer_collected(&runtime.daemon, request, &caller);
