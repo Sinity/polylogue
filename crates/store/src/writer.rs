@@ -1265,7 +1265,7 @@ impl IndexWriterThread {
             // in the open transaction, after the marked components the
             // batch reaches. The file count locks protect its publication,
             // which starts only at the outer commit.
-            let defer = self.defers_composition(batch.waited_for || batch.continues);
+            let defer = self.defers_composition();
             let compose = |writer: &mut Self| {
                 let mut meter = record::WorkMeter::compose(&writer.index);
                 let foreground = pending.finish(
@@ -1420,24 +1420,19 @@ impl IndexWriterThread {
         self.queue.summary_workers.locked().is_some()
     }
 
-    /// Whether this writer commits a batch with its composition pending: a
-    /// writer filling an index from empty with lent workers does, unless
-    /// somebody waits to read the batch. A serving index composes at once:
-    /// applying a whole component would summarize its sessions again from
-    /// their first row on every append.
-    fn defers_composition(&self, waited_for: bool) -> bool {
+    /// Ordinary batches compose their changed destinations in the writer.
+    /// Fixtures can still exercise recovery of earlier pending marks.
+    fn defers_composition(&self) -> bool {
         #[cfg(any(test, feature = "fixture"))]
-        if self
-            .queue
-            .composition_deferred
-            .load(std::sync::atomic::Ordering::Relaxed)
         {
-            return true;
+            self.queue
+                .composition_deferred
+                .load(std::sync::atomic::Ordering::Relaxed)
         }
-        !waited_for
-            && self.queue_lends_workers()
-            && crate::index::file::IndexStart::recorded(&self.index)
-                .is_ok_and(|start| start.is_some())
+        #[cfg(not(any(test, feature = "fixture")))]
+        {
+            false
+        }
     }
 
     /// Whether a session is marked with its composition pending.
@@ -3049,7 +3044,7 @@ impl IndexWriterThread {
                 &tx,
                 &mut meter.messages,
                 &self.foreground_summaries,
-                self.defers_composition(true),
+                self.defers_composition(),
             )?;
             meter.composed();
             let started = std::time::Instant::now();
