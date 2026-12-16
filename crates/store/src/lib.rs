@@ -549,6 +549,7 @@ fn bundle_code(issue: &polylogue_model::bundle::BundleError) -> polylogue_model:
         | BundleError::Time(_)
         | BundleError::InvalidEventIdentity
         | BundleError::EventReferenceMismatch
+        | BundleError::InvalidVector
         | BundleError::InvalidEventAssociation => Code::BadRequest,
     }
 }
