@@ -359,12 +359,17 @@ impl WriterArchive {
     pub(crate) fn with_memory_budget(budget: crate::archive::MemoryBudget) -> Self {
         let dir = tempfile::tempdir().expect("temporary directory");
         let root = dir.path().join("archive");
-        Self::open(
+        let archive = Self::open(
             dir,
             &root,
             polylogue_model::Catalog::builtin_shared(),
             budget,
-        )
+        );
+        // A serving index, as after a daemon's first catch-up: it keeps
+        // every derived column as each write changes it.
+        archive.writer.index_filled();
+        archive.writer.flush().expect("flush the filled index");
+        archive
     }
 
     /// An archive at `root`, for a test that serves it once this value is
@@ -707,6 +712,17 @@ impl WriterArchive {
     /// composition finds a session's parent readers by it alone.
     fn assert_statements_apart(&self) {
         let index = rusqlite::Connection::open(self.archive.paths.index_db()).unwrap();
+        // A fill from empty sets `apart` at its end.
+        let filling: bool = index
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE key='index_start')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if filling {
+            return;
+        }
         let wrong: Vec<(String, String, Option<i64>, Option<i64>)> = index
             .prepare(
                 "SELECT p.session_id, p.message_id, p.apart, expected FROM (

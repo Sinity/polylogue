@@ -2165,13 +2165,33 @@ impl IndexWriterThread {
                 }
             }
             if std::mem::take(&mut filled) {
-                match crate::index::file::clear_start(&self.index) {
+                // The fill's end starts keeping each statement's `apart`,
+                // which the fill left unset, in the same transaction.
+                let cleared = (|| -> Result<bool> {
+                    let tx = crate::unit::Unit::begin(&self.index)?;
+                    let cleared = crate::index::file::clear_start(&tx)?;
+                    if cleared {
+                        let started = std::time::Instant::now();
+                        let apart = session_rows::messages::fill_statements_apart(&tx)?;
+                        crate::log!(
+                            info,
+                            "writer: the filled index marks {apart} statements apart in {:.3} s",
+                            started.elapsed().as_secs_f64()
+                        );
+                    }
+                    tx.commit()?;
+                    Ok(cleared)
+                })();
+                match cleared {
                     Ok(true) => self
                         .commits
                         .locked()
                         .committed(crate::completion::CommittedParts::CONTENT),
                     Ok(false) => {}
-                    Err(error) => crate::log!(warning, "writer: index start: {error}"),
+                    Err(error) => {
+                        self.after_failed_unit(&error, &[]);
+                        crate::log!(warning, "writer: index start: {error}");
+                    }
                 }
             }
             for reply in pending_counts.drain(..) {

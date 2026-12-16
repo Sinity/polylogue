@@ -28,7 +28,7 @@ pub(crate) mod component;
 mod events;
 mod insert;
 mod links;
-mod messages;
+pub(super) mod messages;
 mod pending;
 pub(crate) use events::event_parses;
 #[cfg(test)]

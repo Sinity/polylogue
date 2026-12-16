@@ -631,8 +631,9 @@ CREATE TABLE message_parse (
   -- that row is in a session other than the one the statement's session is
   -- shown as, or there is none; 1 when it states other content than the
   -- selected statement; NULL otherwise. Kept equal to the view
-  -- `statement_apart` by its triggers.
-  apart             INTEGER DEFAULT 2 CHECK (apart IN (1, 2)),
+  -- `statement_apart` by its triggers once the index has filled; a fill
+  -- from empty leaves it NULL and sets it in one pass at its end.
+  apart             INTEGER CHECK (apart IN (1, 2)),
   UNIQUE (input_pk, chain, message_id, session_id)
 ) STRICT;
 CREATE INDEX message_parse_id ON message_parse(pl_id_key(message_id));
@@ -915,7 +916,9 @@ FROM session_alias a WHERE a.session_id <> a.alias;
 -- What `message_parse.apart` holds for each statement, from the facts it
 -- follows: the statement's membership, session and content, its message's
 -- session and selected statement, and the binding of the statement's
--- session. The triggers below keep the column equal to it.
+-- session. The triggers below keep the column equal to it, except while
+-- the index fills from empty (`meta.index_start`): composition then reads
+-- the view's joins, and the fill's end sets the column in one pass.
 CREATE VIEW statement_apart AS
 SELECT p.pk,
        CASE WHEN m.pk IS NULL OR m.session_pk IS NOT (SELECT s.pk FROM session s WHERE s.id = coalesce(
@@ -926,7 +929,14 @@ SELECT p.pk,
 FROM message_parse p
 LEFT JOIN message m ON m.pk = p.message_pk
 LEFT JOIN message_parse selected ON selected.pk = m.statement_pk;
+CREATE TRIGGER message_parse_apart_added AFTER INSERT ON message_parse
+WHEN NOT EXISTS (SELECT 1 FROM meta WHERE key = 'index_start')
+BEGIN
+  UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = NEW.pk)
+  WHERE pk = NEW.pk;
+END;
 CREATE TRIGGER message_parse_apart AFTER UPDATE OF message_pk, session_id, hash ON message_parse
+WHEN NOT EXISTS (SELECT 1 FROM meta WHERE key = 'index_start')
 BEGIN
   UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
   WHERE pk = NEW.pk
@@ -937,12 +947,14 @@ BEGIN
     AND apart IS NOT (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk);
 END;
 CREATE TRIGGER message_apart_added AFTER INSERT ON message
+WHEN NOT EXISTS (SELECT 1 FROM meta WHERE key = 'index_start')
 BEGIN
   UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
   WHERE message_pk = NEW.pk
     AND apart IS NOT (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk);
 END;
 CREATE TRIGGER message_apart_moved AFTER UPDATE OF session_pk, statement_pk ON message
+WHEN NOT EXISTS (SELECT 1 FROM meta WHERE key = 'index_start')
 BEGIN
   UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
   WHERE message_pk = NEW.pk
@@ -950,14 +962,16 @@ BEGIN
 END;
 -- A binding follows the distinct pairs of an alias and its claimant.
 CREATE TRIGGER session_alias_apart_added AFTER INSERT ON session_alias
-WHEN (SELECT count(*) FROM session_alias WHERE alias = NEW.alias AND session_id = NEW.session_id) = 1
+WHEN NOT EXISTS (SELECT 1 FROM meta WHERE key = 'index_start')
+  AND (SELECT count(*) FROM session_alias WHERE alias = NEW.alias AND session_id = NEW.session_id) = 1
 BEGIN
   UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
   WHERE session_id = NEW.alias
     AND apart IS NOT (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk);
 END;
 CREATE TRIGGER session_alias_apart_removed AFTER DELETE ON session_alias
-WHEN NOT EXISTS (SELECT 1 FROM session_alias WHERE alias = OLD.alias AND session_id = OLD.session_id)
+WHEN NOT EXISTS (SELECT 1 FROM meta WHERE key = 'index_start')
+  AND NOT EXISTS (SELECT 1 FROM session_alias WHERE alias = OLD.alias AND session_id = OLD.session_id)
 BEGIN
   UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
   WHERE session_id = OLD.alias
