@@ -125,7 +125,7 @@ So `seen_by:2026-10-03T14:30` shows #4 with 3 own messages, and
 
 ## Tokens and cost
 
-Prices used (from the example price table in `examples/prices.toml`, USD per
+Prices used (from the example price table in `examples/morrow/prices.json`, USD per
 million tokens):
 
 | Model | Input | Output | Cache read | Cache write |
@@ -191,6 +191,27 @@ unchanged. Time: 2026-10-08, local. "L1" etc. are names used here only.
 | L7 | `claude-code:agent-a7f3a2c1000000107` | team `morrow-review`, name `tests`, subagent of L5 (`toolu_1502`); receives one peer message from `lint` (`written_by: model`, `from_session` = L6) | 5 | 0 | 0 | 0.03 | 0.03 |
 | L8 | `claude-code:7f3a2c10-0108-4000-8000-000000000108` | "Weekday fix", 10:00–10:15; its first 3 message records copy 0199 | 3 | 3 | 0 | 0.24 | 0.24 |
 | 0199 | `claude-code:7f3a2c10-0199-4000-8000-000000000199` | no file of its own; known only through the first 3 message records in L8's file | 3 | 0 | 2 | 0.12 | 0.12 |
+
+Exact nano-USD from the response counters and example rates, counting the
+final observation of each response once. Only spawned descendants add to the
+tree. In particular L5 forks from L1 and contributes nothing to L1.
+
+| Session | Own | Tree | Subagents |
+|---|---:|---:|---:|
+| #1 | 1,262,000,000 | 1,262,000,000 | 0 |
+| #2 | 2,850,000,000 | 3,010,600,000 | 160,600,000 |
+| #3 | 160,600,000 | 160,600,000 | 0 |
+| #4 | 1,590,000,000 | 1,590,000,000 | 0 |
+| L1 | 760,000,000 | 936,400,000 | 176,400,000 |
+| L1-side | 30,400,000 | 30,400,000 | 0 |
+| L2 | 97,200,000 | 146,000,000 | 48,800,000 |
+| L3 | 48,800,000 | 48,800,000 | 0 |
+| L4 | 48,800,000 | 48,800,000 | 0 |
+| L5 | 595,500,000 | 662,700,000 | 67,200,000 |
+| L6 | 33,600,000 | 33,600,000 | 0 |
+| L7 | 33,600,000 | 33,600,000 | 0 |
+| L8 | 240,671,500 | 240,671,500 | 0 |
+| 0199 | 120,328,500 | 120,328,500 | 0 |
 
 The home has 14 sessions: #1–#4 plus L1–L8, L1-side and 0199.
 "Own msgs" counts messages in the session that originated them; "Copies
