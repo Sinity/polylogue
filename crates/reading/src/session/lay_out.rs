@@ -506,6 +506,21 @@ pub(super) fn lay_out(
     let mut footer = ReadFooter::default();
 
     still_wanted(reader)?;
+    if options.view == View::Changes
+        && entry.entry.kind == EntryKind::Event
+        && !matches!(
+            entry.entry.event_kind.as_deref(),
+            Some(
+                "hook_user_prompt_submit"
+                    | "hook_before_agent"
+                    | "hook_pre_llm_call"
+                    | "hook_stop"
+                    | "hook_after_agent"
+            )
+        )
+    {
+        return Ok(laid);
+    }
     let inherited = composed.parts[entry.part].inherited;
     let key = match &entry.entry.key {
         EntryKey::Message { message, .. } => EntryKey::header(message),
@@ -912,6 +927,40 @@ fn project_layout(
             .retain(|item| row.block_ordinals.binary_search(&item.block).is_ok());
     }
     let mut facts = facts;
+    if options.view == View::Changes
+        && let Record::Event(row) = &record
+    {
+        // Keep each observation at its event, never on an adjacent message
+        // whose relationship to the hook the harness did not establish.
+        let state = row.event.data.get("repo_state");
+        let reason = row
+            .event
+            .data
+            .get("unstated")
+            .and_then(|v| v.as_array())
+            .and_then(|reasons| {
+                reasons
+                    .iter()
+                    .filter_map(|r| r.as_str())
+                    .find(|r| r.starts_with("repository state:"))
+            });
+        if state.is_some() || reason.is_some() {
+            let value = match state {
+                Some(value) => ValueState::known(value.clone()),
+                None => ValueState::Unavailable {
+                    reason: reason.unwrap_or_default().to_owned(),
+                },
+            };
+            facts.cards.push(Card::Fields {
+                title: format!("Repository at {}", row.event.kind),
+                figures: vec![Figure {
+                    name: "repository".into(),
+                    value,
+                    unit: None,
+                }],
+            });
+        }
+    }
     if options.annotations() {
         layout_facts::annotate(reader, &record, &mut facts, at, options.annotation_at())?;
     }

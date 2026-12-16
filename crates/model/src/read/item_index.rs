@@ -410,7 +410,7 @@ impl ShowProfile {
             }
             View::Overview | View::Tree | View::Live | View::Trace => false,
         };
-        if !kept || (entry.kind == EntryKind::Event && self.view == View::Changes) {
+        if !kept {
             return false;
         }
         if entry.active_path == Some(false) && !self.branches {
@@ -431,7 +431,9 @@ impl ShowProfile {
         // The changes view reads what changed files and what ran.
         if self.view == View::Changes {
             return match entry.kind {
-                EntryKind::Header => Some(entry.tokens_line),
+                // The index class cannot distinguish which events contain
+                // repository observations. Layout selects their recorded facts.
+                EntryKind::Event | EntryKind::Header => Some(entry.tokens_line),
                 // Laid out as the call's line, with its edit when it has one.
                 EntryKind::Call
                     if entry
