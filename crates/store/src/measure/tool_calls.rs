@@ -415,7 +415,8 @@ pub fn reruns(reader: &Reader<'_>, selection: &Selection, query: &str) -> Result
         .collect::<std::collections::BTreeSet<_>>();
     let mut timeline = None;
     let mut result = Vec::new();
-    let _ = conn.each(&pairs, rusqlite::params_from_iter(params), |row| {
+    // The visit pairs every failed call with its rerun; it never stops early.
+    let _flow = conn.each(&pairs, rusqlite::params_from_iter(params), |row| {
         let failed = RunRef {
             message: row.first_message,
             position: row.first_position,
@@ -437,10 +438,12 @@ pub fn reruns(reader: &Reader<'_>, selection: &Selection, query: &str) -> Result
         if !terms.is_empty() {
             let message = polylogue_model::MessageId::parse(&failed.message)
                 .map_err(|e| crate::StoreError::stored_data(e.to_string()))?;
-            let ordinal = row
-                .first_ordinal
-                .parse()
-                .map_err(|_| crate::StoreError::stored_data("invalid call ordinal"))?;
+            let ordinal = row.first_ordinal.parse().map_err(|error| {
+                crate::StoreError::stored_data(format!(
+                    "invalid call ordinal {:?}: {error}",
+                    row.first_ordinal
+                ))
+            })?;
             error_line = reader
                 .message_tool_pair_header(&message, ordinal)?
                 .and_then(|pair| pair.error_line);

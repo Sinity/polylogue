@@ -142,7 +142,7 @@ fn evaluate(
     let rows = answer
         .value
         .into_rows()
-        .map_err(|_| "check did not return rows")?;
+        .map_err(|failure| format!("check did not return rows: {}", failure.message))?;
     if !rows.incomplete.is_empty() {
         return Err("incomplete index".into());
     }

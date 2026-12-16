@@ -245,19 +245,21 @@ pub(crate) fn step_reply(
                 .as_ref()
                 .map(|value| wrote(value, verb))
                 .unwrap_or_default();
-            let _ = writeln!(
+            writeln!(
                 out,
                 "{} accepted, {} refused",
                 accepted.len(),
                 refused.len()
-            );
+            )
+            .expect("writing to String is infallible");
             for issue in refused {
-                let _ = writeln!(
+                writeln!(
                     out,
                     "line {}: {}",
                     issue.line,
                     polylogue_render::terminal::escape(&issue.reason)
-                );
+                )
+                .expect("writing to String is infallible");
             }
             out
         }
@@ -360,7 +362,7 @@ pub fn saved(report: &protocol::line::SaveReport, _style: TextStyle) -> String {
     }
     text.push('\n');
     if let Some(evidence) = &report.saved_rows.registration {
-        let _ = writeln!(text, "{evidence}");
+        writeln!(text, "{evidence}").expect("writing to String is infallible");
     }
     if let Some(watch) = &report.watch {
         if watch.new_rule && !report.repeat {

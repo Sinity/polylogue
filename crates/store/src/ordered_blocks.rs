@@ -113,7 +113,8 @@ pub(crate) fn visit_text(
     mut visit: impl FnMut(Block) -> Result<ControlFlow<()>>,
 ) -> Result<()> {
     let mut reader = Reader::default();
-    let _ = connection.each(&BlockRow::SESSION_TEXT, [session], |row| {
+    // The caller's `visit` decided whether to stop; it needs no report back.
+    let _flow = connection.each(&BlockRow::SESSION_TEXT, [session], |row| {
         visit(decode(connection, &mut reader, row, false)?)
     })?;
     Ok(())
@@ -147,7 +148,8 @@ pub(crate) fn message(
     reader: &mut Reader,
 ) -> Result<Vec<Block>> {
     let mut blocks = Vec::new();
-    let _ = connection.each(&BlockRow::MESSAGE, [message_pk], |row| {
+    // The visit keeps every block of the message; it never stops early.
+    let _flow = connection.each(&BlockRow::MESSAGE, [message_pk], |row| {
         blocks.push(decode(connection, reader, row, structured)?);
         Ok(ControlFlow::Continue(()))
     })?;

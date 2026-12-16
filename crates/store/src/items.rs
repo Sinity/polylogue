@@ -227,7 +227,8 @@ pub(crate) fn read_entries(
         TranscriptLine::BACKWARD
     };
     let mut run = ItemRun::new(conn, session_pk);
-    let _ = conn.each(
+    // Stopping at `limit` is read from `run.rows`, not from the walk.
+    let _flow = conn.each(
         &statement,
         params![session_pk, range.start, range.end],
         |row| {
@@ -806,7 +807,8 @@ impl Reader<'_> {
         let conn = self.conn()?;
         let mut out = Vec::new();
         // Gaps between call lines can contain other messages.
-        let _ = conn.each(&TranscriptLine::CALL, params![session_pk, call_id], |row| {
+        // The visit reads every call line; it never stops early.
+        let _flow = conn.each(&TranscriptLine::CALL, params![session_pk, call_id], |row| {
             #[cfg(any(test, feature = "fixture"))]
             ENTRIES_DECODED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut run = ItemRun::new(conn, session_pk);
@@ -828,7 +830,8 @@ impl Reader<'_> {
             return Ok(places);
         }
         let conn = self.conn()?;
-        let _ = conn.each(
+        // The visit reads every call place; it never stops early.
+        let _flow = conn.each(
             &CallPlace::BY_IDS,
             params![session_pk, serde_json::to_string(call_ids)?],
             |row| {

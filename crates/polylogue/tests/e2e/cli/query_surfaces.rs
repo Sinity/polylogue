@@ -613,16 +613,15 @@ fn morrow_retries_cite_the_failed_call_edit_and_pass_on_every_surface() {
     );
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     let mut mcp = Mcp::start(&env);
-    for surface in ["cli", "socket", "mcp"] {
-        let reply = listing(
-            value(surface_answer(
-                &env,
-                &mut mcp,
-                surface,
-                "sessions | measure reruns",
-            ))
-            .unwrap(),
+    let ask = |mcp: &mut Mcp, selection: &str| {
+        let request = parity::request(
+            &uuid::Uuid::now_v7().to_string(),
+            json!({ "selection": selection }),
         );
+        parity::answers(&env, mcp, &request)
+    };
+    for (surface, answer) in ask(&mut mcp, "sessions | measure reruns") {
+        let reply = listing(value(answer).unwrap());
         let pairs = reply["data"].as_array().unwrap();
         let pair = pairs
             .iter()
@@ -642,17 +641,11 @@ fn morrow_retries_cite_the_failed_call_edit_and_pass_on_every_surface() {
             .map(|p| p["ms"].as_i64().unwrap())
             .sum();
         assert_eq!(Some(total), pair["elapsed_ms"].as_i64());
-        let lookup = listing(
-            value(surface_answer(
-                &env,
-                &mut mcp,
-                surface,
-                "sessions | measure reruns:tomorrow_at_noon",
-            ))
-            .unwrap(),
-        );
+    }
+    for (surface, answer) in ask(&mut mcp, "sessions | measure reruns:tomorrow_at_noon") {
+        let lookup = listing(value(answer).unwrap());
         let hits = lookup["data"].as_array().unwrap();
-        assert_eq!(hits.len(), 1, "{lookup}");
+        assert_eq!(hits.len(), 1, "{surface}: {lookup}");
         assert_eq!(hits[0]["failed"]["call_id"], "toolu_0206");
         assert_eq!(hits[0]["next_attempt"]["call_id"], "toolu_0208");
     }
