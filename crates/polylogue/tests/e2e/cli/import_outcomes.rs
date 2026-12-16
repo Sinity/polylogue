@@ -189,7 +189,7 @@ fn file_import_reports_what_was_stored_and_logs_failures() {
     // Only the original directory members belong to the repeated request.
     std::fs::remove_file(third).unwrap();
     drop(daemon);
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     retry();
 }
 
@@ -239,7 +239,7 @@ fn eof_with_unreadable_import_records_is_partial_after_restart() {
     assert_eq!(known["record_outcomes"][0]["unreadable"], 0);
 
     drop(daemon);
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let out = cli(
         &env,
         &[
@@ -285,7 +285,7 @@ fn file_import_reports_a_mistyped_origin_once() {
         &home,
         &dir.path().join("config"),
     );
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let args = ["import", export.to_str().unwrap(), "--origin", "nosuch"];
 
     let out = cli(&env, &args);
@@ -318,7 +318,7 @@ fn import_prints_a_runnable_next_call() {
         &home,
         &dir.path().join("config"),
     );
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let out = cli(&env, &["import", "grok", "--wait", "1ms"]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let imported = String::from_utf8(out.stdout).unwrap();

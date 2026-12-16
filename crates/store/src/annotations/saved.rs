@@ -508,7 +508,7 @@ impl crate::Reader<'_> {
             });
         }
         let mut kept = Vec::new();
-        let _ = conn.each(&SavedResultSummaryRow::OF_NAME, [name], |row| {
+        let _flow = conn.each(&SavedResultSummaryRow::OF_NAME, [name], |row| {
             kept.push(SavedResultSummary {
                 result: Reference::Result {
                     id: row.id.clone(),

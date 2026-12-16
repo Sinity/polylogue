@@ -1,6 +1,6 @@
 # Words this repository replaced, each with what to write instead.
 # Format: word or phrase -> replacement. Checked by `cargo xtask check` and
-# `cargo xtask fast` through devkit::vocabulary::check; a line containing
+# `cargo xtask lint` through devkit::vocabulary::check; a line containing
 # `plain-words: allow` is skipped, for names an outside or stored format fixes.
 #
 # "handoff" stays: it is an annotation kind operators write.

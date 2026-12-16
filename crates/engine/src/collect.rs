@@ -393,7 +393,8 @@ pub(crate) fn scan_with_known(
     };
     let mut rows = BTreeMap::new();
     for (root, tool) in areas {
-        let _doing = activity::doing_on("walking source files", root.display().to_string());
+        let _doing: activity::ActivityGuard =
+            activity::doing_on("walking source files", root.display().to_string());
         let mut files = Vec::new();
         let before = scan.unreadable.len();
         let mut status = Accessibility::Accessible;

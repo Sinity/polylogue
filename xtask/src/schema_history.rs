@@ -120,6 +120,15 @@ pub(crate) fn check(base: &str) -> Result<(), String> {
     check_transition(Path::new("."), base, "HEAD")
 }
 
+/// A queue batch may publish any prefix. An ordinary commit has one transition.
+pub(crate) fn check_head(root: &Path) -> Result<(), String> {
+    if git(root, &["show", "-s", "--format=%ae", "HEAD"])?.trim() == QUEUE_AUTHOR {
+        check_staging(root)
+    } else {
+        check("HEAD^1")
+    }
+}
+
 /// Each squash can become a published commit, so check each actual transition
 /// through the fixed first parent of the first staged squash.
 pub(crate) fn check_staging(root: &Path) -> Result<(), String> {

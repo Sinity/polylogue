@@ -176,7 +176,7 @@ fn field_text(selection: &str) -> String {
             text.push(c);
         } else {
             for unit in c.encode_utf16(&mut units) {
-                let _ = write!(text, "\\u{unit:04x}");
+                write!(text, "\\u{unit:04x}").expect("writing to a String");
             }
         }
     }

@@ -208,12 +208,20 @@ fn serve(mut stream: std::net::TcpStream, state: &Mutex<State>) {
             None => answer(&state, &target),
         }
     };
-    let _ = write!(
+    if let Err(error) = write!(
         stream,
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         reply.len()
-    );
-    let _ = stream.write_all(&reply);
+    )
+    .and_then(|()| stream.write_all(&reply))
+    {
+        // The client may cancel a request after reading just the headers.
+        use std::io::ErrorKind;
+        assert!(
+            matches!(error.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted),
+            "fake Drive reply: {error}"
+        );
+    }
 }
 
 fn answer(state: &State, target: &str) -> (&'static str, Vec<u8>) {

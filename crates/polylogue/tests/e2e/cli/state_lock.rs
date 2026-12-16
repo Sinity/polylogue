@@ -133,7 +133,7 @@ fn another_archives_daemon_is_refused_the_held_state_directory_and_starts_with_i
 {
     let dir = tempfile::tempdir().unwrap();
     let (live, scratch) = two_archives(dir.path());
-    let _live = start_daemon(&live);
+    let _live: crate::cli::Daemon = start_daemon(&live);
     assert_eq!(holder(&state(&live)), live.archive().display().to_string());
 
     let refused = scratch
@@ -161,7 +161,7 @@ fn another_archives_daemon_is_refused_the_held_state_directory_and_starts_with_i
     let own = dir.path().join("scratch-state");
     let mut command = scratch.command();
     command.arg("--state-home").arg(&own);
-    let _scratch = serving(command, &[]);
+    let _scratch: crate::cli::Daemon = serving(command, &[]);
     assert_eq!(holder(&own), scratch.archive().display().to_string());
     assert_eq!(holder(&state(&live)), live.archive().display().to_string());
 }
@@ -177,7 +177,7 @@ fn a_killed_holder_leaves_the_state_directory_free() {
     assert_eq!(holder(&state(&live)), live.archive().display().to_string());
     let mut command = scratch.command();
     command.arg("--state-home").arg(state(&live));
-    let _scratch = serving(command, &[]);
+    let _scratch: crate::cli::Daemon = serving(command, &[]);
     assert_eq!(
         holder(&state(&live)),
         scratch.archive().display().to_string()
@@ -204,7 +204,7 @@ fn a_daemon_without_sources_takes_no_lock_and_writes_nothing_into_the_spool() {
 
     let mut command = scratch.command();
     command.arg("--state-home").arg(state(&live));
-    let _scratch = serving(command, &["--no-sources"]);
+    let _scratch: crate::cli::Daemon = serving(command, &["--no-sources"]);
     // The writers sample every second; three seconds see several passes.
     let until = Instant::now() + Duration::from_secs(3);
     while Instant::now() < until {
@@ -215,7 +215,7 @@ fn a_daemon_without_sources_takes_no_lock_and_writes_nothing_into_the_spool() {
 
     // The directory is free for a daemon that reads sources, whose writers
     // record the same entry.
-    let _live = start_daemon(&live);
+    let _live: crate::cli::Daemon = start_daemon(&live);
     assert_eq!(holder(&state(&live)), live.archive().display().to_string());
     let until = Instant::now() + Duration::from_secs(30);
     while spool_files(&state(&live)).is_empty() {

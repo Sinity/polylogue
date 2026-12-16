@@ -131,18 +131,22 @@ fn git_status(cwd: &Path, deadline: Instant) -> Result<Vec<u8>, String> {
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => {
-                return reader
-                    .join()
-                    .map_err(|_| "repository state: the output reader panicked".to_owned())?
-                    .map_err(|error| format!("repository state: {error}"));
+                let Ok(output) = reader.join() else {
+                    return Err("repository state: the output reader panicked".to_owned());
+                };
+                return output.map_err(|error| format!("repository state: {error}"));
             }
             Ok(Some(status)) => {
                 return Err(format!("repository state: git status failed ({status})"));
             }
             Ok(None) if Instant::now() >= deadline => {
                 // Killing git closes its output, which ends the reader.
-                let _ = child.kill();
-                let _ = child.wait();
+                child
+                    .kill()
+                    .map_err(|error| format!("repository state: could not stop git: {error}"))?;
+                child
+                    .wait()
+                    .map_err(|error| format!("repository state: could not reap git: {error}"))?;
                 return Err("repository state: git did not answer before the deadline".into());
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(1)),
@@ -228,7 +232,8 @@ fn git_identity(
     if known.as_ref() != Some(&next)
         && let Some(path) = cache
     {
-        let _ = save_roots(&path, &next);
+        // Cache misses recompute the roots from git. The identity is already complete.
+        save_roots(&path, &next).ok();
     }
     if identity.root_commits.is_empty() {
         return Err("git identity: history reaches no root commit".to_owned());

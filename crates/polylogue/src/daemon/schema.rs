@@ -198,7 +198,7 @@ fn observe_input(
     observers: &mut BTreeMap<String, (Observer, Vec<Selection>)>,
     summary: &mut SelectionSummary,
 ) -> Result<(), StoreError> {
-    check()?;
+    gate.idle()?;
     summary.selected_inputs += 1;
     summary.selected_bytes += stored.length;
     let read = std::cell::Cell::new(0);
@@ -225,22 +225,23 @@ fn observe_input(
         if stored.format == polylogue_sources::browser_capture::ORIGIN {
             return Err("browser_capture_format");
         }
-        gate.idle().map_err(|_| "input_read")?;
+        // Selection.unreadable carries only fixed codes. Error text from a
+        // chain or decoder can contain source bytes or paths.
         // Check the chain's extents and take a read-only blob handle, then
         // release the SQL reader before reading any payload bytes. The chain
         // reads its extents in its own transaction, which it ends whenever
         // the read waits for foreground work.
         let bytes = {
-            let reader = pool.reader().map_err(|_| "input_read")?;
+            let reader = pool.reader().ok().ok_or("input_read")?;
             let chain = reader
                 .stored_chain(&stored.input, stored.chain, stored.length)
-                .map_err(|_| "stored_bytes_unavailable")?;
-            let blobs = Arc::new(
-                reader
-                    .blob_reader()
-                    .map_err(|_| "stored_bytes_unavailable")?,
-            );
-            chain.reader(blobs)
+                .ok()
+                .ok_or("stored_bytes_unavailable")?;
+            let blobs = reader
+                .blob_reader()
+                .ok()
+                .ok_or("stored_bytes_unavailable")?;
+            chain.reader(Arc::new(blobs))
         };
         let mut bytes = BufReader::new(IdleRead {
             source: bytes,
@@ -256,8 +257,9 @@ fn observe_input(
             // their observation path ends in .zst. Only an origin declared as
             // another's compressed form is decompressed; framing never
             // follows the filename alone.
-            let decoded =
-                zstd::stream::read::Decoder::new(bytes).map_err(|_| "unreadable_input")?;
+            let decoded = zstd::stream::read::Decoder::new(bytes)
+                .ok()
+                .ok_or("unreadable_input")?;
             observe_bytes(
                 &mut one,
                 BufReader::new(decoded),
@@ -295,25 +297,24 @@ fn observe_bytes(
             Parse::Lines(_) => Framing::Lines,
             Parse::CaptureLog(_) => return Err("browser_capture_format"),
             Parse::Document(_) | Parse::Export(_) => {
+                // Selection reports the failed stage without disclosing content.
                 loop {
-                    let buf = bytes.fill_buf().map_err(|_| "input_read")?;
+                    let buf = bytes.fill_buf().ok().ok_or("input_read")?;
                     let spaces = buf.iter().take_while(|b| b.is_ascii_whitespace()).count();
                     if spaces == 0 {
-                        break;
+                        break if buf.first() == Some(&b'[') {
+                            Framing::Array
+                        } else {
+                            Framing::Json
+                        };
                     }
                     bytes.consume(spaces);
-                }
-                if bytes.fill_buf().map_err(|_| "input_read")?.first() == Some(&b'[') {
-                    Framing::Array
-                } else {
-                    Framing::Json
                 }
             }
         }
     };
-    observer
-        .read(bytes, framing)
-        .map_err(|_| "unreadable_input")
+    // Decode errors can quote the offending value.
+    observer.read(bytes, framing).ok().ok_or("unreadable_input")
 }
 
 pub(super) fn unread(

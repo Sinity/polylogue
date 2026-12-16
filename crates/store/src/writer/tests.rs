@@ -20,7 +20,8 @@ impl WriterSender {
     ) -> Result<u64> {
         let (reply, wait) = sync_channel(1);
         self.send_chain(input, chain, length, parse, reply)?;
-        wait.recv().map_err(|_| StoreError::WriterGone)?
+        wait.recv()
+            .map_err(|std::sync::mpsc::RecvError| StoreError::WriterGone)?
     }
 }
 
@@ -1849,7 +1850,7 @@ fn a_user_write_wakes_an_idle_writer_while_the_bulk_queue_lock_is_held() {
                         machine: None,
                     },
                 ));
-            let _ = done.send(outcome.is_ok());
+            done.send(outcome.is_ok()).unwrap();
         }
     });
     // Bounds a hang only; a woken writer commits a setting in milliseconds.

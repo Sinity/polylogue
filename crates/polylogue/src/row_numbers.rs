@@ -181,8 +181,12 @@ pub(crate) fn select(word: &str, shown: &ShownRows) -> Result<Vec<String>, Strin
                 .ok_or_else(|| format!("row @{number} has no hit {hit}; use @{number}"))?;
             references.push(reference.clone());
         } else if let Some((first, last)) = part.split_once('-') {
-            let first: usize = first.parse().map_err(|_| "invalid row range")?;
-            let last: usize = last.parse().map_err(|_| "invalid row range")?;
+            let first: usize = first
+                .parse()
+                .map_err(|error| format!("invalid row range: {error}"))?;
+            let last: usize = last
+                .parse()
+                .map_err(|error| format!("invalid row range: {error}"))?;
             if first == 0 || last < first {
                 return Err(format!("@{first}-{last} is not a row range"));
             }
@@ -201,9 +205,17 @@ pub(crate) fn select(word: &str, shown: &ShownRows) -> Result<Vec<String>, Strin
     }
     Ok(references)
 }
+fn remove_listing(path: &Path) {
+    if let Err(error) = fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("polylogue: row numbers may refer to an older list: {error}");
+    }
+}
+
 pub(crate) fn invalidate(paths: &crate::config::Paths, root: &Path) {
     if let Some(path) = rows_file(paths, root) {
-        let _ = fs::remove_file(path);
+        remove_listing(&path);
     }
 }
 
@@ -211,10 +223,10 @@ pub(crate) fn remember_listing(paths: &crate::config::Paths, root: &Path, shown:
     let Some(path) = rows_file(paths, root) else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     replace_listing(&path, shown, |path, bytes| {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
         polylogue_engine::atomic_write::write_atomic(path, bytes, None)
     });
 }
@@ -230,7 +242,7 @@ fn replace_listing(
         .map_err(std::io::Error::other)
         .and_then(|bytes| write(path, &bytes));
     if written.is_err() {
-        let _ = fs::remove_file(path);
+        remove_listing(path);
     }
 }
 pub(crate) fn last_listing(paths: &crate::config::Paths, root: &Path) -> Result<ShownRows, String> {

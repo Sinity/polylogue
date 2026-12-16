@@ -83,7 +83,7 @@ fn the_daemon_starts_an_empty_index_over_one_from_another_schema_and_serves() {
         drop(conn);
         drop(lock);
         let env = crate::Fixture::new(&root, &home, &dir.path().join("config"));
-        let _daemon = start_daemon(&env);
+        let _daemon: crate::cli::Daemon = start_daemon(&env);
         // The empty home fills at once, and the record of why the index
         // started empty goes when the fill ends (docs/operations.md, What
         // it shows); the log keeps why.

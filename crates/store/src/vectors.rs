@@ -336,7 +336,7 @@ impl ProviderCalls {
         if totals.through == through {
             return Ok(totals);
         }
-        let _ = conn.each(&ModelSent::AFTER, params![start, totals.through], |row| {
+        let _flow = conn.each(&ModelSent::AFTER, params![start, totals.through], |row| {
             let key = (row.provider.clone(), row.model.clone());
             if let Some(total) = totals.models.get_mut(&key) {
                 total.add(&row)?;
@@ -571,7 +571,7 @@ impl Vectors {
             &format!("IN ({placeholders})"),
             1,
         ));
-        let _ = self
+        let _flow = self
             .conn
             .each(&statement, rusqlite::params_from_iter(arguments), |row| {
                 out.entry(row.text_hash)
@@ -621,7 +621,7 @@ impl Vectors {
                 .iter()
                 .copied()
                 .chain(page.iter().map(|hash| hash as &dyn ToSql));
-            let _ = self
+            let _flow = self
                 .conn
                 .each(&statement, rusqlite::params_from_iter(args), |row| {
                     visit(row);
@@ -664,9 +664,10 @@ impl Vectors {
             let held = stored.get(hash);
             let mut absent = HashSet::new();
             for chunk in 0..*chunks {
-                let chunk = u32::try_from(chunk).map_err(|_| {
-                    StoreError::internal("embedding chunk identity is out of range")
-                })?;
+                let chunk = crate::ResultExt::or_internal(
+                    u32::try_from(chunk),
+                    "embedding chunk identity is out of range",
+                )?;
                 if !held.is_some_and(|held| held.contains(&chunk)) {
                     absent.insert(chunk);
                 }
@@ -952,7 +953,7 @@ impl Vectors {
     fn read_after(&self, mut extension: search::Extension, through: i64) -> Result<LoadedVectors> {
         let (key, keys) = extension.space();
         crate::fault::check("vectors.read", &key)?;
-        let _ = self
+        let _flow = self
             .conn
             .each(&SpaceVector::AFTER_ID, params![keys, through], |row| {
                 let dims = usize::try_from(row.dims).unwrap_or(0);

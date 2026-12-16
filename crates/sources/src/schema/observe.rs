@@ -535,11 +535,10 @@ impl<R: BufRead> Parser<R> {
                     for item in bytes.iter_mut().take(length).skip(1) {
                         *item = self.byte()?;
                     }
-                    std::str::from_utf8(&bytes[..length])
-                        .map_err(|_| invalid())?
-                        .chars()
-                        .next()
-                        .expect("character")
+                    let Ok(text) = std::str::from_utf8(&bytes[..length]) else {
+                        return Err(invalid());
+                    };
+                    text.chars().next().expect("character")
                 }
             };
             if keep {
