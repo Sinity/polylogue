@@ -1337,9 +1337,7 @@ fn takeover_keeps_prompts_without_inventing_a_count_or_an_absent_goal() {
         "Notes from the operator on it",
     ] {
         assert!(
-            complete
-                .text
-                .contains(&format!("{section}: not available (")),
+            complete.text.contains(&format!("{section}: none recorded")),
             "{}",
             complete.text
         );

@@ -35,6 +35,38 @@ fn now_ns() -> String {
 }
 
 #[test]
+fn a_persistent_mcp_connection_follows_the_latest_start_of_its_parent() {
+    let directory = tempfile::tempdir().unwrap();
+    let pid = std::process::id();
+    let key = ProcessKey::for_pid(pid);
+    let path = spool::path(directory.path(), &key);
+    let registry = OpenCalls::new(directory.path().into());
+    let mut caller = caller_details(None);
+    caller.harness_pid = Some(pid);
+    let observe = |kind, session| {
+        let mut row = event(kind, session, None, None);
+        row["harness_pid"] = json!(pid);
+        row["harness_start"] = json!(key.start());
+        append(&path, row);
+    };
+    for session in ["first", "resumed"] {
+        observe("SessionStart", session);
+        let author = registry.author(&caller, Via::Mcp);
+        assert_eq!(
+            author.session,
+            AgentSession::parse(&format!("claude-code:{session}"))
+        );
+        assert_eq!(
+            author.authorship.author.to_string(),
+            format!("agent:claude-code:{session}")
+        );
+        assert!(author.hook.is_none());
+    }
+    observe("SessionEnd", "resumed");
+    assert!(registry.author(&caller, Via::Mcp).session.is_none());
+}
+
+#[test]
 fn caller_tool_call_selects_the_worker_session() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("17.ndjson");

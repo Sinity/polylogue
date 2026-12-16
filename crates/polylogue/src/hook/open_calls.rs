@@ -25,6 +25,7 @@ struct Process {
     primary: Cursor,
     fallback: Cursor,
     calls: BTreeMap<String, Open>,
+    latest_start: Option<OpenCall>,
 }
 
 /// An open tool call and, for a shell call, the command it runs.
@@ -37,6 +38,8 @@ struct Open {
 /// Whose an open tool call is.
 #[derive(Clone)]
 enum OpenCall {
+    /// The process changed session without restarting its MCP client.
+    Started(AgentSession),
     /// The session its hook event belongs to for authorship.
     Session(HookCall),
     /// A call of `harness` whose session no rule decides: a subagent of a
@@ -47,6 +50,7 @@ enum OpenCall {
 impl OpenCall {
     fn harness(&self) -> &Harness {
         match self {
+            Self::Started(session) => &session.harness,
             Self::Session(call) => &call.identity.session.harness,
             Self::Undecided(harness) => harness,
         }
@@ -130,9 +134,16 @@ impl OpenCalls {
     pub fn author(&self, caller: &CallerEvidence, via: Via) -> CallAuthor {
         let open = caller
             .harness_pid
-            .and_then(|pid| self.open_call(&ProcessKey::for_pid(pid), caller));
+            .and_then(|pid| self.open_call(&ProcessKey::for_pid(pid), caller, via == Via::Mcp));
         let mut hook = None;
         let authorship = match open {
+            Some(OpenCall::Started(session)) => {
+                let current = CallerEvidence {
+                    session: Some(session),
+                    ..caller.clone()
+                };
+                command_surface::author_of(&current, via, None)
+            }
             Some(OpenCall::Session(call)) => {
                 let authorship = command_surface::author_of(caller, via, Some(&call.identity));
                 hook = Some(call);
@@ -180,9 +191,9 @@ impl OpenCalls {
         key: &ProcessKey,
         caller: &CallerEvidence,
     ) -> Option<HookIdentity> {
-        match self.open_call(key, caller)? {
+        match self.open_call(key, caller, false)? {
             OpenCall::Session(call) => Some(call.identity),
-            OpenCall::Undecided(_) => None,
+            OpenCall::Undecided(_) | OpenCall::Started(_) => None,
         }
     }
 
@@ -192,8 +203,14 @@ impl OpenCalls {
     /// in one process at once), the one open shell call whose command is
     /// the caller's tool command. Several calls running the same command
     /// select none.
-    fn open_call(&self, key: &ProcessKey, caller: &CallerEvidence) -> Option<OpenCall> {
-        if caller.tool_call_id.is_none() && caller.tool_command.is_none() {
+    fn open_call(&self, key: &ProcessKey, caller: &CallerEvidence, mcp: bool) -> Option<OpenCall> {
+        // A PID without a lifetime cannot establish a new process session.
+        let follow_start = mcp
+            && key.start().is_some()
+            && caller.call_session.is_none()
+            && !caller.ambiguous_harness
+            && caller.harness.is_some();
+        if !follow_start && caller.tool_call_id.is_none() && caller.tool_command.is_none() {
             return None;
         }
         let mut processes = self.processes.locked();
@@ -220,6 +237,13 @@ impl OpenCalls {
             }
             (None, None) => None,
         };
+        let selected = selected.or_else(|| {
+            if follow_start {
+                process.latest_start.clone()
+            } else {
+                None
+            }
+        });
         selected.filter(|call| {
             caller
                 .harness
@@ -311,6 +335,12 @@ impl Process {
         match event.event.as_str() {
             "SessionStart" | "SessionEnd" => {
                 self.calls.clear();
+                self.latest_start = identity.map(|call| match call {
+                    OpenCall::Session(call) if event.event == "SessionStart" => {
+                        OpenCall::Started(call.process_session)
+                    }
+                    other => OpenCall::Undecided(other.harness().clone()),
+                });
             }
             "PreToolUse" => {
                 if let (Some(tool), Some(call)) = (tool, identity) {

@@ -1530,7 +1530,7 @@ fn compact_boundary(reader: &Reader<'_>, session: &SessionId) -> Result<BriefIte
     let mut item = BriefItem {
         expansion: None,
         attribution: Some("latest recorded session boundary".into()),
-        text: "not available (no recorded compaction boundary)".into(),
+        text: "no recorded compaction boundary".into(),
         refs: vec![Reference::Session(session.clone()).to_string()],
     };
     let Some(state) = reader.item_state(session)? else {
@@ -2475,25 +2475,24 @@ fn session_brief(
     }
     if s.instructions.is_none() {
         fit.pointers
-            .push("Recorded instructions: not available (no start instructions recorded)".into());
+            .push("Recorded instructions: none recorded".into());
     }
     if no_notes {
         fit.pointers
-            .push("Notes from the operator on it: not available (no eligible notes found)".into());
+            .push("Notes from the operator on it: none recorded".into());
     }
     if let Some(summary) = &summary {
         if summary.last_answer.is_none() {
             fit.pointers
-                .push("The latest model answer: not available (no answer recorded)".into());
+                .push("The latest model answer: none recorded".into());
         }
         if summary.files_changed == 0 {
             fit.pointers
-                .push("Recent changed files: not available (no changes recorded)".into());
+                .push("Recent changed files: none recorded".into());
         }
         if summary.failed_calls.is_empty() {
-            fit.pointers.push(
-                "Failed calls in the latest exchange: not available (no failures recorded)".into(),
-            );
+            fit.pointers
+                .push("Failed calls in the latest exchange: none recorded".into());
         }
     } else {
         for section in [
