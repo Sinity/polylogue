@@ -219,12 +219,12 @@ const SHARED_PIECES: &str = "SELECT content_group,content_start,content_length F
        AND typeof(block_shape)='integer' AND content_length=?3";
 const STATED_KEYS: &str =
     "SELECT message_id,content_group,content_start FROM message_parse WHERE session_id=?1";
-const PARENT_CONSUMERS: &str =
-    "SELECT p.message_id,p.content_group,p.content_start FROM message_parse p
-     LEFT JOIN message m ON m.pk=p.message_pk
-     LEFT JOIN message_parse selected ON selected.pk=m.statement_pk
-     WHERE p.session_id=?1 AND (m.session_pk IS NOT (SELECT pk FROM session WHERE id=?2)
-                               OR (?3 AND p.hash IS NOT selected.hash))";
+/// The statements of a session that read its parent facts: those whose
+/// message is shown elsewhere or nowhere (`apart` 2) and, for ancestry, those
+/// stating other content than their message's selected statement (1).
+const PARENT_CONSUMERS: &str = "SELECT message_id,content_group,content_start
+     FROM message_parse INDEXED BY message_parse_apart
+     WHERE session_id=?1 AND apart IS NOT NULL AND apart>=?2";
 const SHOWN_KEYS: &str = "SELECT m.id,p.message_id,p.session_id FROM message m
      LEFT JOIN message_parse p ON p.pk=m.statement_pk WHERE m.session_pk=?1";
 
@@ -316,16 +316,13 @@ fn known_statements(
 pub(super) fn visit_stated_keys(
     conn: &Connection,
     session: &str,
-    shown: &str,
     scope: MessageScope,
     mut visit: impl FnMut(&str, ContentPlace) -> Result<()>,
 ) -> Result<()> {
     let (sql, args) = match scope {
         MessageScope::Whole => (STATED_KEYS, params![session]),
-        _ => (
-            PARENT_CONSUMERS,
-            params![session, shown, scope == MessageScope::Ancestry],
-        ),
+        MessageScope::Ancestry => (PARENT_CONSUMERS, params![session, 1]),
+        MessageScope::Membership => (PARENT_CONSUMERS, params![session, 2]),
     };
     let mut query = conn.prepare_cached(sql)?;
     let mut rows = query.query(args)?;

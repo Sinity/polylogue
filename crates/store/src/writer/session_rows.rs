@@ -695,7 +695,7 @@ impl<'c> CompositionWork<'_, 'c> {
         let stated = self.ids.stated(session)?;
         let renamed = stated.iter().any(|name| name != session);
         for name in stated {
-            messages::visit_stated_keys(self.context.tx, &name, session, scope, |id, place| {
+            messages::visit_stated_keys(self.context.tx, &name, scope, |id, place| {
                 let change = ChangedMessage { place: Some(place) };
                 if renamed {
                     let shown = self.ids.named_in(session, id)?;

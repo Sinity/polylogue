@@ -627,6 +627,12 @@ CREATE TABLE message_parse (
   text_keys         TEXT NOT NULL DEFAULT '{}', -- local block positions to text keys
   block_shape       ANY NOT NULL DEFAULT 0,
   message_pk        INTEGER REFERENCES message(pk) ON DELETE SET NULL,
+  -- How the statement stands apart from its message's shown row: 2 when
+  -- that row is in a session other than the one the statement's session is
+  -- shown as, or there is none; 1 when it states other content than the
+  -- selected statement; NULL otherwise. Kept equal to the view
+  -- `statement_apart` by its triggers.
+  apart             INTEGER DEFAULT 2 CHECK (apart IN (1, 2)),
   UNIQUE (input_pk, chain, message_id, session_id)
 ) STRICT;
 CREATE INDEX message_parse_id ON message_parse(pl_id_key(message_id));
@@ -637,6 +643,8 @@ CREATE INDEX message_parse_source ON message_parse(input_pk, chain, source_start
 CREATE INDEX message_parse_group ON message_parse(content_group);
 CREATE INDEX message_parse_response ON message_parse(input_pk, chain, response_key) WHERE response_key IS NOT NULL;
 CREATE INDEX message_parse_content_name ON message_parse(input_pk, chain, content_name, source_start) WHERE content_name IS NOT NULL;
+-- The statements a change to their session's parent facts can reach.
+CREATE INDEX message_parse_apart ON message_parse(session_id, apart) WHERE apart IS NOT NULL;
 
 -- The selected source and each field donor must belong to this message
 -- at commit. The deferred pairs allow the owners to change places without
@@ -903,6 +911,58 @@ SELECT a.alias, a.session_id AS claimant,
                            AND c.session_id <> c.alias)
             THEN a.alias ELSE a.session_id END AS session_id
 FROM session_alias a WHERE a.session_id <> a.alias;
+
+-- What `message_parse.apart` holds for each statement, from the facts it
+-- follows: the statement's membership, session and content, its message's
+-- session and selected statement, and the binding of the statement's
+-- session. The triggers below keep the column equal to it.
+CREATE VIEW statement_apart AS
+SELECT p.pk,
+       CASE WHEN m.pk IS NULL OR m.session_pk IS NOT (SELECT s.pk FROM session s WHERE s.id = coalesce(
+                 (SELECT b.session_id FROM session_binding b WHERE b.alias = p.session_id LIMIT 1),
+                 p.session_id))
+            THEN 2
+            WHEN p.hash IS NOT selected.hash THEN 1 END AS apart
+FROM message_parse p
+LEFT JOIN message m ON m.pk = p.message_pk
+LEFT JOIN message_parse selected ON selected.pk = m.statement_pk;
+CREATE TRIGGER message_parse_apart AFTER UPDATE OF message_pk, session_id, hash ON message_parse
+BEGIN
+  UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
+  WHERE pk = NEW.pk
+    AND apart IS NOT (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk);
+  UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
+  WHERE message_pk = NEW.message_pk AND OLD.hash IS NOT NEW.hash
+    AND NEW.pk = (SELECT statement_pk FROM message WHERE pk = NEW.message_pk)
+    AND apart IS NOT (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk);
+END;
+CREATE TRIGGER message_apart_added AFTER INSERT ON message
+BEGIN
+  UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
+  WHERE message_pk = NEW.pk
+    AND apart IS NOT (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk);
+END;
+CREATE TRIGGER message_apart_moved AFTER UPDATE OF session_pk, statement_pk ON message
+BEGIN
+  UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
+  WHERE message_pk = NEW.pk
+    AND apart IS NOT (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk);
+END;
+-- A binding follows the distinct pairs of an alias and its claimant.
+CREATE TRIGGER session_alias_apart_added AFTER INSERT ON session_alias
+WHEN (SELECT count(*) FROM session_alias WHERE alias = NEW.alias AND session_id = NEW.session_id) = 1
+BEGIN
+  UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
+  WHERE session_id = NEW.alias
+    AND apart IS NOT (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk);
+END;
+CREATE TRIGGER session_alias_apart_removed AFTER DELETE ON session_alias
+WHEN NOT EXISTS (SELECT 1 FROM session_alias WHERE alias = OLD.alias AND session_id = OLD.session_id)
+BEGIN
+  UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
+  WHERE session_id = OLD.alias
+    AND apart IS NOT (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk);
+END;
 
 -- Every session ID a session is shown as: its own unless it binds to
 -- another session, and each alias that binds to it (`session_binding`).

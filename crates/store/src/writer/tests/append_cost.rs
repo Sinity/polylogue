@@ -115,7 +115,6 @@ fn summarizing_an_append_folds_the_tail_not_the_session() {
 
 /// Composing one append reads what changed, not the session again.
 #[test]
-#[ignore = "a new message sets Ancestry scope, and PARENT_CONSUMERS then joins every statement of the session to its shown row"]
 fn composing_an_append_reads_the_tail_not_the_session() {
     let (short_steps, _) = work_for_one_append(5);
     let (long_steps, _) = work_for_one_append(400);
