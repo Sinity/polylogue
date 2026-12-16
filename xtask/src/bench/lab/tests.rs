@@ -10,6 +10,17 @@ fn slow_writer_names_the_index_scan_and_lock_wait() {
 }
 
 #[test]
+fn nested_foreign_key_check_counts_as_one_scan() {
+    let mut status = json!({"slow_statements":[
+        {"connection":"writer","sql":"PRAGMA foreign_key_check","seconds":0.7},
+        {"connection":"writer","sql":"SELECT * FROM pragma_foreign_key_check","seconds":0.7}
+    ]});
+    assert!(writer_cost(&status).is_none());
+    status["slow_statements"][0]["seconds"] = json!(1.4);
+    assert!(writer_cost(&status).unwrap().contains("1.40s"));
+}
+
+#[test]
 fn a_faster_candidate_can_still_scan_too_many_rows() {
     let tmp = tempfile::tempdir().unwrap();
     let run = |rate, messages, scans: u64| Run {

@@ -110,7 +110,7 @@ fn writer_cost(status: &Value) -> Option<String> {
     fn rows(v: &Value) -> impl Iterator<Item = &Value> {
         v.as_array().into_iter().flatten()
     }
-    let mut check = 0.;
+    let mut check = 0_f64;
     let mut lock = None;
     for row in rows(&status["slow_statements"])
         .chain(rows(&status["threads"]).flat_map(|t| rows(&t["statements"])))
@@ -118,10 +118,15 @@ fn writer_cost(status: &Value) -> Option<String> {
         if row["connection"] != "writer" {
             continue;
         }
-        let sql = row["sql"].as_str()?.to_ascii_lowercase();
+        let Some(sql) = row["sql"].as_str() else {
+            continue;
+        };
+        let sql = sql.to_ascii_lowercase();
         let time = row["seconds"].as_f64().unwrap_or_default();
-        if sql.contains("pragma_foreign_key_check") {
-            check += time;
+        // SQLite traces both the table-valued SELECT and its inner PRAGMA.
+        // The same scan can also appear in both status sections.
+        if sql.contains("pragma_foreign_key_check") || sql.trim() == "pragma foreign_key_check" {
+            check = check.max(time);
         }
         if sql.contains("update main.meta set value = value") {
             lock = Some(lock.unwrap_or(0.) + time);
