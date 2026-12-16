@@ -238,7 +238,19 @@ impl<W: Write> Encoder<'_, W> {
                 author,
                 text,
                 citations,
+                review,
             } => {
+                if let Some(state) = review {
+                    self.line(state.label())?;
+                    if *state == polylogue_model::read::PageReview::Rejected {
+                        return self.line(&format!("polylogue {annotation} read"));
+                    }
+                    if *state != polylogue_model::read::PageReview::Accepted {
+                        for action in ["judge accept", "judge reject", "edit"] {
+                            self.line(&format!("polylogue {annotation} {action}"))?;
+                        }
+                    }
+                }
                 writeln!(self.out, "{}", terminal::escape(text))?;
                 self.line(&format!("— {annotation_kind} by {author} · {annotation}"))?;
                 for line in citation_lines(citations) {

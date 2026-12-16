@@ -828,9 +828,9 @@ impl Verb for Judge {
                     return Err(unproven_retry(call));
                 }
                 let found = stored_annotation(reader, reference)?;
-                if !found.fact.author.is_agent() {
+                if found.fact.author == polylogue_model::Author::Operator {
                     return Err(Failure::bad_request(
-                        "only annotations agents wrote are judged; revise or withdraw the operator's own",
+                        "revise or withdraw the operator's own annotations instead of judging them",
                     ));
                 }
                 let judgment = NewAnnotation {

@@ -357,6 +357,29 @@ pub struct SlotItem {
     pub shows: SlotContent,
 }
 
+/// Operator judgments concern just the revision displayed in this slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PageReview {
+    Proposed,
+    Accepted,
+    Rejected,
+    Deferred,
+    Conflict,
+}
+
+impl PageReview {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Proposed => "proposed",
+            Self::Accepted => "accepted by operator",
+            Self::Rejected => "rejected by operator",
+            Self::Deferred => "deferred by operator",
+            Self::Conflict => "conflicting operator judgments",
+        }
+    }
+}
+
 /// What a slot shows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -369,6 +392,8 @@ pub enum SlotContent {
         annotation_kind: String,
         author: Author,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review: Option<PageReview>,
         /// Each place the text cites, with how its source stands now.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         citations: Vec<Citation>,

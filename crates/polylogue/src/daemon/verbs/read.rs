@@ -46,6 +46,13 @@ impl Verb for Read {
         if step.follow {
             return Err(Reason::FollowStreams {}.into());
         }
+        if step.options.view == polylogue_model::read::View::Contents
+            && super::page::selected(selection)?.is_none()
+        {
+            return Err(Failure::bad_request(
+                "read --view contents needs one page:NAME",
+            ));
+        }
         if let LineSubject::Reference(Reference::Attachment {
             message,
             block,

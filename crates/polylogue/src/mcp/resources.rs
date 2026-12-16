@@ -12,11 +12,20 @@ pub(super) fn templates() -> Vec<ResourceTemplate> {
             ResourceTemplate::new(format!("polylogue://{kind}/{{id}}"), kind)
                 .with_mime_type("text/markdown")
         })
+        .chain([
+            ResourceTemplate::new("polylogue://page/{id}/contents", "page contents")
+                .with_mime_type("text/markdown"),
+        ])
         .collect()
 }
 
 fn arguments(uri: &str) -> Option<Value> {
     let (kind, encoded) = uri.strip_prefix("polylogue://")?.split_once('/')?;
+    let encoded = if kind == "page" {
+        encoded.strip_suffix("/contents")?
+    } else {
+        encoded
+    };
     if encoded.is_empty() || encoded.contains(['/', '?', '#']) {
         return None;
     }
@@ -28,6 +37,9 @@ fn arguments(uri: &str) -> Option<Value> {
         ("session", Reference::Session(_)) | ("annotation", Reference::Annotation(_)) => {
             Some(json!({"references":[reference.to_string()],"steps":[{"verb":"read"}]}))
         }
+        ("page", Reference::Page(_)) => Some(
+            json!({"references":[reference.to_string()],"steps":[{"verb":"read","view":"contents"}]}),
+        ),
         ("result", Reference::Result { row: None, .. }) => {
             Some(json!({"selection":reference.to_string()}))
         }
