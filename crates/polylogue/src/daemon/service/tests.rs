@@ -555,6 +555,8 @@ mod attachments;
 
 mod judgments;
 
+mod occurrences;
+
 mod saved;
 
 mod archive_outcomes;
@@ -688,6 +690,7 @@ mod read_failures;
 
 mod read_trace;
 
+mod edits;
 mod import_provider;
 mod import_refusals;
 mod tags;

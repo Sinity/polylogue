@@ -6,9 +6,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The terminal this process talks to (`pts-3`), from the first standard
-/// stream that is one.
+/// The terminal this process talks to, from the first standard stream
+/// that is one: its device (`pts-3`) and which use of that device this is.
+/// A device is reused once its terminal closes. The session the terminal
+/// controls tells a later use from this one; a stream whose terminal is not
+/// its controlling one falls back to the device node's change time, which
+/// devpts sets when it allocates the device.
 fn terminal() -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
     let mut path = [0u8; libc::PATH_MAX as usize];
     for fd in [2, 0, 1] {
         // SAFETY: the buffer is writable and its size is supplied to ttyname_r.
@@ -16,14 +21,50 @@ fn terminal() -> Option<String> {
         if unsafe { libc::ttyname_r(fd, path.as_mut_ptr().cast(), path.len()) } != 0 {
             continue;
         }
-        if let Ok(name) = std::ffi::CStr::from_bytes_until_nul(&path)
-            && let Ok(name) = name.to_str()
-            && let Some(device) = name.strip_prefix("/dev/")
+        let Ok(name) = std::ffi::CStr::from_bytes_until_nul(&path) else {
+            continue;
+        };
+        let Some(device) = name
+            .to_str()
+            .ok()
+            .and_then(|name| name.strip_prefix("/dev/"))
+        else {
+            continue;
+        };
+        // SAFETY: tcgetsid only reads the descriptor's terminal.
+        #[allow(unsafe_code)]
+        let session = unsafe { libc::tcgetsid(fd) };
+        if let Ok(session) = u32::try_from(session)
+            && let Some(leader) = crate::live_events::identity(session)
         {
-            return Some(device.replace('/', "-"));
+            return Some(terminal_key(device, &leader));
+        }
+        if let Ok(node) = fs::metadata(format!("/dev/{device}")) {
+            return Some(format!(
+                "{}-c{}.{}",
+                device.replace('/', "-"),
+                node.ctime(),
+                node.ctime_nsec()
+            ));
         }
     }
     None
+}
+
+/// The file-name key of a terminal device serving the session `leader` leads.
+fn terminal_key(device: &str, leader: &polylogue_model::live::ProcessIdentity) -> String {
+    let boot: String = leader
+        .boot
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(8)
+        .collect();
+    format!(
+        "{}-{boot}-{}-{}",
+        device.replace('/', "-"),
+        leader.pid,
+        leader.start
+    )
 }
 
 fn rows_file(paths: &crate::config::Paths, root: &Path) -> Option<PathBuf> {

@@ -114,6 +114,54 @@ fn status_is_not_caught_up_when_it_cannot_read_completeness() {
     assert!(!value.caught_up);
 }
 
+/// A snapshot read before the writer's latest commit is not caught up,
+/// however recent; its headline is the caught-up one, since live
+/// sessions commit continuously.
+#[test]
+fn a_snapshot_missing_the_latest_commit_is_not_caught_up() {
+    let daemon = crate::test_daemon::start("synthetic source");
+    // The summary worker commits on its own after the pass; settled first
+    // so the commit count below stays the latest.
+    daemon.wait_for(|status| {
+        status["caught_up"] == true && status["store"]["summaries_pending"] == 0
+    });
+    let d = &daemon.daemon;
+    let made = d.writer().commits_made();
+    assert!(made > 0);
+    let compose_from = |commits_read| {
+        let snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), commits_read);
+        let mut reply = compose(
+            d,
+            crate::protocol::status::FiguresFrom::Snapshot {
+                read_at: snapshot.read_at,
+            },
+            Some(&snapshot),
+            StatusParts {
+                vectors: None,
+                whole_log: false,
+                details: false,
+                changes: 0,
+            },
+        );
+        headline::set(&mut reply, d.clock.now_ms());
+        let value = reply.value().unwrap();
+        (
+            value.caught_up,
+            value.headline.state,
+            value.headline.line.clone(),
+        )
+    };
+    let (caught_up, settled_state, _) = compose_from(made);
+    assert!(caught_up);
+    let (caught_up, state, line) = compose_from(made - 1);
+    assert!(!caught_up);
+    assert_ne!(
+        settled_state,
+        crate::protocol::status::HeadlineState::Working
+    );
+    assert_eq!(state, settled_state, "{line}");
+}
+
 fn status_is_waiting(limit: &polylogue_store::read::limit::ReadLimit) {
     use std::time::{Duration, Instant};
     let until = Instant::now() + Duration::from_secs(10);
@@ -1125,4 +1173,122 @@ fn commits_after_a_snapshot_read_wait_for_a_pause_in_proportion_to_the_read() {
         read_of(std::time::Duration::from_secs(2)),
         end + REFRESH_GAP
     );
+}
+
+fn stage(name: &str, ended: bool) -> polylogue_store::activity::Stage {
+    let at = polylogue_model::Timestamp::from_unix_ms(1_000).expect("time");
+    polylogue_store::activity::Stage {
+        name: name.into(),
+        reason: None,
+        unit: None,
+        done: 0,
+        total: None,
+        started: Some(at),
+        ended: ended.then_some(at),
+        last_progress: None,
+        subject: None,
+        reached: None,
+        per_second: None,
+        rate_seconds: None,
+        left_seconds: None,
+        estimate_from: None,
+        children: Vec::new(),
+    }
+}
+
+#[test]
+fn a_running_stage_shows_each_ended_part_name_once() {
+    let mut running = stage("importing", false);
+    for _ in 0..116 {
+        running.children.push(stage("reading the file", true));
+        running.children.push(stage("summarizing", true));
+    }
+    running.children.push(stage("reading the file", false));
+    let shown = shown_work(vec![running.clone()], false);
+    let names: Vec<_> = shown[0]
+        .children
+        .iter()
+        .map(|child| (child.name.as_str(), child.ended.is_some()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("reading the file", true),
+            ("summarizing", true),
+            ("reading the file", false)
+        ]
+    );
+    assert_eq!(shown_work(vec![running], true)[0].children.len(), 233);
+}
+
+/// A summary left out while its session was changing counts once it is
+/// due, with no commit to read the snapshot again: a stuck worker shows.
+#[test]
+fn a_summary_past_due_counts_without_a_new_snapshot() {
+    use polylogue_model::missing::MissingKind::SessionDetails;
+    let due = [1_000, 3_000];
+    assert!(with_summaries_due(Vec::new(), &due, 999).is_empty());
+    assert_eq!(
+        with_summaries_due(Vec::new(), &due, 1_000),
+        [Missing::counted(SessionDetails, 1, false)]
+    );
+    assert_eq!(
+        with_summaries_due(
+            vec![Missing::counted(SessionDetails, 4, false)],
+            &due,
+            5_000
+        ),
+        [Missing::counted(SessionDetails, 6, false)]
+    );
+}
+
+/// `status --wait` for a change made only after an index replacement
+/// answers on that change, not at its wait's end.
+#[test]
+fn a_status_wait_across_an_index_replacement_answers_on_a_later_commit() {
+    use crate::test_daemon::Call;
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+
+    let daemon = crate::test_daemon::start("synthetic source");
+    let d = &daemon.daemon;
+    let mut first = Call::new("status", json!({"wait":"60s"}));
+    first.request.deadline = command_surface::Deadline::None;
+    let before = crate::protocol::into_value(first.answer(d)).unwrap();
+    let mut rebuild = Call::new("rebuild-index", json!({}));
+    rebuild.request.deadline = command_surface::Deadline::None;
+    crate::test_answers::ok(rebuild.answer(d));
+    let mut settled = Call::new("status", json!({"wait":"60s"}));
+    settled.request.deadline = command_surface::Deadline::None;
+    let settled = crate::protocol::into_value(settled.answer(d)).unwrap();
+    assert!(
+        settled["changes"].as_u64() >= before["changes"].as_u64(),
+        "{settled}"
+    );
+    std::thread::scope(|scope| {
+        let started = Instant::now();
+        let waiting = scope.spawn(|| {
+            let mut wait = Call::new(
+                "status",
+                json!({"wait":"60s", "after_changes":settled["changes"]}),
+            );
+            wait.request.deadline = command_surface::Deadline::None;
+            crate::protocol::into_value(wait.answer(d)).unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        std::fs::write(
+            daemon.home.join(".claude/projects/-p/s2.jsonl"),
+            polylogue_testkit::claude_user("u2", "s2", "after the replacement"),
+        )
+        .unwrap();
+        let answer = waiting.join().unwrap();
+        assert!(
+            answer["changes"].as_u64() > settled["changes"].as_u64(),
+            "{answer}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "status waited out its wait: {answer}"
+        );
+    });
 }

@@ -279,3 +279,43 @@ fn cancelled_import_does_not_admit_a_new_source() {
     ));
     assert_eq!(fixture.count("SELECT COUNT(*) AS n FROM inputs.input"), 0);
 }
+
+#[test]
+fn a_malformed_member_is_refused_with_its_attempts_and_syntax_position_beside_stored_neighbours() {
+    let w = ClaudeHome::new();
+    let dir = w.dir.path().join("staged");
+    let session = dir.join(".pi/agent/sessions/2026/11/run.jsonl");
+    std::fs::create_dir_all(session.parent().unwrap()).unwrap();
+    std::fs::write(&session, br#"{"type":"session","version":3,"id":"run","timestamp":"2026-11-01T00:00:00Z","cwd":"/example"}"#).unwrap();
+    let malformed = dir.join("broken.json");
+    let text = br#"{"a": [1, 2,}"#;
+    std::fs::write(&malformed, text).unwrap();
+    let fake = dir.join("x.zip");
+    std::fs::write(&fake, b"not a zip archive at all").unwrap();
+    let (mut e, _lock) = engine(&w, 64);
+    let report = e.import(std::slice::from_ref(&dir)).unwrap();
+    assert_eq!(report.imported, [session]);
+    let refusal = |path: &Path| {
+        report
+            .refused
+            .iter()
+            .find(|r| r.path == path)
+            .unwrap_or_else(|| panic!("{} not refused: {report:?}", path.display()))
+    };
+    let broken = refusal(&malformed);
+    let syntax = broken.syntax.as_ref().expect("a syntax position");
+    assert_eq!(text[syntax.byte as usize], b'}', "{syntax:?}");
+    assert_eq!(syntax.line, 1);
+    // The structures named are those recognition tried on these bytes,
+    // not the whole catalogue: no tool layout ends in `broken.json`.
+    assert!(!broken.structures_tried.is_empty());
+    assert!(
+        !broken
+            .structures_tried
+            .iter()
+            .any(|tried| tried.starts_with("live tool layout")),
+        "{:?}",
+        broken.structures_tried
+    );
+    assert!(refusal(&fake).syntax.is_none());
+}

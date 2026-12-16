@@ -199,26 +199,6 @@ fn time_comparison_and_facets_page_with_the_query_cursor() {
             }
             match page["next"].as_str() {
                 Some(next) => {
-                    // The test helper puts the typed outcome beside the document.
-                    let mut document = page.clone();
-                    document.as_object_mut().unwrap().remove("outcome");
-                    assert!(
-                        crate::commands::declarations()
-                            .render_text(
-                                "rows",
-                                &command_surface::Answer::ok(
-                                    serde_json::to_value(
-                                        crate::protocol::line::LineAnswer::Listing(Box::new(
-                                            serde_json::from_value(document).unwrap()
-                                        ))
-                                    )
-                                    .unwrap()
-                                ),
-                                command_surface::TextStyle::Plain
-                            )
-                            .unwrap()
-                            .contains(&format!("--cursor {next}"))
-                    );
                     cursor = Some(next.into());
                 }
                 None => break page["count"].as_u64().unwrap(),
@@ -904,4 +884,40 @@ fn concurrent_members_count_their_shared_time_once() {
         .clone();
     assert_eq!(once["members_untimed"], 1);
     assert_eq!(once["active_ms"], 0);
+}
+
+#[test]
+fn latest_keeps_the_measurement_window() {
+    // The newest session has a response before the window and one inside.
+    const S: &str = "claude-code:latest-window";
+    let archive = written(vec![(
+        session_with(S, SessionKind::Main, None, None, at(1, 9)),
+        vec![
+            priced(
+                msg(S, "claude-code:early", Role::Assistant, "early", at(1, 9)),
+                HAIKU,
+                100 * 250,
+            ),
+            priced(
+                msg(S, "claude-code:late", Role::Assistant, "late", at(1, 11)),
+                HAIKU,
+                10 * 250,
+            ),
+        ],
+    )]);
+    let window = "since:2026-10-01T10:00:00Z until:2026-10-01T23:00:00Z";
+    let plain = q(
+        &archive,
+        &format!("sessions where {window} | measure usage"),
+    );
+    let latest = q(
+        &archive,
+        &format!("sessions where latest {window} | measure usage"),
+    );
+    assert_eq!(plain["data"]["known_response_messages"], 1, "{plain}");
+    assert_eq!(
+        latest["data"]["known_response_messages"], plain["data"]["known_response_messages"],
+        "{latest}"
+    );
+    assert_eq!(latest["data"]["api_cost"], plain["data"]["api_cost"]);
 }

@@ -1,6 +1,6 @@
 {
   "formats": {
-    "authored": 6,
+    "authored": 7,
     "inputs": 6,
     "queries": 1,
     "vectors": 2
@@ -12,11 +12,11 @@
     ],
     [
       "parse",
-      13
+      12
     ],
     [
       "summary",
-      4
+      3
     ],
     [
       "live",
@@ -28,7 +28,7 @@
     ],
     [
       "search",
-      3
+      2
     ]
   ]
 }

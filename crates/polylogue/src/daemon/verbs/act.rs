@@ -23,6 +23,8 @@ pub(crate) struct Send;
 impl Verb for Send {
     type Step = SendStep;
     const NAME: &'static str = "send";
+    const EXAMPLES: &'static [&'static str] =
+        &["polylogue session:codex:019d0f2a send 'rebase on master first'"];
     const ROWS: RowRule = RowRule::Things;
     const ACCESS: ToolAccess = ToolAccess::Act;
     fn run(step: SendStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
@@ -49,8 +51,15 @@ impl Verb for Send {
                 let session = if let Some(name) = target.strip_prefix("role:") {
                     acts::role(d, call.invocation, name)?;
                     match acts::role_instance(d, name, now)? {
-                        Some(session) => session,
-                        None => {
+                        acts::RoleInstance::Running(session) => session,
+                        acts::RoleInstance::Starting(session) => {
+                            return Ok(format!(
+                                "would send {:?} to {target}: refused: {}",
+                                step.text,
+                                acts::instance_starting(name, &session).error.message
+                            ));
+                        }
+                        acts::RoleInstance::None => {
                             let delivery = if let Err(why) = acts::may_wake(call.invocation) {
                                 format!("refused: unsupported: {why}")
                             } else if acts::role_cwd(d, name)?.is_some() {
@@ -294,6 +303,7 @@ pub(crate) struct Answer;
 impl Verb for Answer {
     type Step = AnswerStep;
     const NAME: &'static str = "answer";
+    const EXAMPLES: &'static [&'static str] = &["polylogue session:codex:019d0f2a answer allow"];
     const ROWS: RowRule = RowRule::Things;
     const ACCESS: ToolAccess = ToolAccess::Act;
     fn run(step: AnswerStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
@@ -368,6 +378,7 @@ pub(crate) struct Interrupt;
 impl Verb for Interrupt {
     type Step = InterruptStep;
     const NAME: &'static str = "interrupt";
+    const EXAMPLES: &'static [&'static str] = &["polylogue session:codex:019d0f2a interrupt"];
     const ROWS: RowRule = RowRule::Things;
     const ACCESS: ToolAccess = ToolAccess::Act;
     fn run(_: InterruptStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {

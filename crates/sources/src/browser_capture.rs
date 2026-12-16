@@ -15,7 +15,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("browser-capture", 7);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("browser-capture", 8);
 
 mod files;
 
@@ -456,6 +456,19 @@ fn project(capture: &Json, bytes: &[u8], sink: &mut Sink<'_>) {
     let mut elsewhere = false;
     sink.records
         .set_wire_origin(native.map(|(_, origin)| origin));
+    // An observation names the conversation its receipt acknowledges;
+    // provider JSON for another conversation publishes nothing. In a
+    // historical capture the collector's ID is only metadata, and the
+    // provider JSON names the conversation.
+    let declared = observation
+        .and(capture.pointer("/session/provider_session_id"))
+        .and_then(Json::as_str)
+        .and_then(|native| session_id(origin, native));
+    // Provider JSON is decoded apart from what this document already
+    // holds, so a payload for another conversation leaves no rows.
+    let held = native
+        .filter(|_| declared.is_some())
+        .map(|_| std::mem::take(&mut *sink.out));
     match (native.map(|(shape, _)| shape), raw) {
         (Some(NativeShape::CodexCloud), Some(raw)) => {
             if let Err(error) = crate::codex_cloud::task(raw, sink) {
@@ -495,6 +508,21 @@ fn project(capture: &Json, bytes: &[u8], sink: &mut Sink<'_>) {
                 &RecordOutcome::unreadable("neither provider JSON nor turns"),
             ),
         },
+    }
+    if let Some(held) = held {
+        let parsed = std::mem::replace(&mut *sink.out, held);
+        if declared
+            .as_ref()
+            .is_some_and(|declared| parsed.sessions.iter().any(|s| &s.id != declared))
+        {
+            elsewhere = true;
+            sink.records.record(
+                "session",
+                &RecordOutcome::skipped("the provider payload is not the captured conversation"),
+            );
+        } else {
+            append(sink.out, parsed);
+        }
     }
     sink.records.set_wire_origin(None);
     let session = sink.out.sessions.last().map(|s| s.id.clone()).or_else(|| {
@@ -556,6 +584,34 @@ fn project(capture: &Json, bytes: &[u8], sink: &mut Sink<'_>) {
     if observation.is_none() {
         attach_files(capture, origin, first_message, sink);
     }
+}
+
+/// Adds a decoded payload's rows after those the document already holds.
+fn append(out: &mut Output, parsed: Output) {
+    let Output {
+        sessions,
+        messages,
+        documents,
+        fragments,
+        events,
+        links,
+        aliases,
+        copies,
+        background,
+        blobs,
+        repo_lookups,
+    } = parsed;
+    out.sessions.extend(sessions);
+    out.messages.extend(messages);
+    out.documents.extend(documents);
+    out.fragments.extend(fragments);
+    out.events.extend(events);
+    out.links.extend(links);
+    out.aliases.extend(aliases);
+    out.copies.extend(copies);
+    out.background.extend(background);
+    out.blobs.extend(blobs);
+    out.repo_lookups.extend(repo_lookups);
 }
 
 /// Why a capture's normalized turns are not this conversation's: its page
@@ -867,27 +923,40 @@ fn attach_files(capture: &Json, origin: &str, first_message: usize, sink: &mut S
         else {
             continue;
         };
-        let mut matched = false;
-        for block in &mut row.message.blocks {
-            for x in block.attachments_mut() {
-                let same = match (x.source_id.as_deref(), file_id) {
-                    (Some(s), Some(f)) => s == f || f.ends_with(s) || s.ends_with(f),
-                    _ => name.is_some() && x.name.as_deref() == name,
-                };
-                if same {
-                    matched = true;
-                    if x.blob.is_none() {
-                        match stored {
-                            Ok(Some((hash, size))) => {
-                                x.blob = Some(hash);
-                                x.size = size.or(x.size);
-                                x.failure = None;
-                            }
-                            Err(failure) => x.failure = Some(failure),
-                            Ok(None) => {}
-                        }
-                    }
+        // The receipt names an attachment by its file ID, compared after
+        // the provider's pointer scheme; without one, by its name. Bytes go
+        // only to the one attachment it names.
+        let file_id = file_id.map(provider_file_id);
+        let mut named: Vec<&mut Attachment> = row
+            .message
+            .blocks
+            .iter_mut()
+            .flat_map(|block| block.attachments_mut())
+            .filter(|x| match (x.source_id.as_deref(), file_id) {
+                (Some(s), Some(f)) => provider_file_id(s) == f,
+                _ => name.is_some() && x.name.as_deref() == name,
+            })
+            .collect();
+        let matched = !named.is_empty();
+        if named.len() > 1 {
+            sink.records.record(
+                "attachment",
+                &RecordOutcome::unreadable(format!(
+                    "the receipt names {} attachments of its message",
+                    named.len()
+                )),
+            );
+            continue;
+        }
+        if let Some(x) = named.pop().filter(|x| x.blob.is_none()) {
+            match stored {
+                Ok(Some((hash, size))) => {
+                    x.blob = Some(hash);
+                    x.size = size.or(x.size);
+                    x.failure = None;
                 }
+                Err(failure) => x.failure = Some(failure),
+                Ok(None) => {}
             }
         }
         if !matched {
@@ -899,6 +968,15 @@ fn attach_files(capture: &Json, origin: &str, first_message: usize, sink: &mut S
             row.message.blocks.extend(attachment(a, direction, stored));
         }
     }
+}
+
+/// A provider file ID without the pointer scheme a receipt or export may
+/// give it (`file-service://file-1`, `sediment://file-1`).
+fn provider_file_id(id: &str) -> &str {
+    ["file-service://", "sediment://"]
+        .iter()
+        .find_map(|scheme| id.strip_prefix(scheme))
+        .unwrap_or(id)
 }
 
 #[cfg(test)]

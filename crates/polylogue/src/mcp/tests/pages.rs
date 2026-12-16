@@ -1040,6 +1040,7 @@ fn two_requests_making_one_page_place_on_the_page_that_exists() {
         UserWrite::ResolveLine {
             request: json!({"operation":"rows", "arguments":{"selection":MESSAGE,
                 "steps":[{"verb":"save","name":"page:foo"}]}}),
+            session: None,
             resolved: Some(vec![target.clone()]),
             retained: None,
         },
@@ -1368,6 +1369,7 @@ fn competing_saved_slot_bodies_are_readable_evidence_but_never_placements() {
                 reference,
                 seen_hash: None,
                 quote: None,
+                reading_version: None,
             })
             .collect(),
         };
@@ -1445,6 +1447,14 @@ fn competing_saved_slot_bodies_are_readable_evidence_but_never_placements() {
         pages.rows(
             "unambiguous-links",
             &format!("links where page:accepted target:{SESSION} | fields page")
+        ),
+        [json!({"page":"accepted"})],
+    );
+    // A page name matches without regard to case, as `pages where name:` does.
+    assert_eq!(
+        pages.rows(
+            "unambiguous-links-case",
+            &format!("links where page:Accepted target:{SESSION} | fields page")
         ),
         [json!({"page":"accepted"})],
     );

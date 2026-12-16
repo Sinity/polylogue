@@ -331,30 +331,37 @@ fn annotation_reference(root: &str) -> String {
     .to_string()
 }
 
+/// What a role address finds among the sessions Polylogue started for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RoleInstance {
+    /// The newest instance that runs and whose first turn reached it.
+    Running(SessionId),
+    /// The newest instance may run, but its first turn is not known to have
+    /// reached it: no message goes to it and no other instance starts.
+    Starting(SessionId),
+    /// No instance may run.
+    None,
+}
+
 /// The newest running instance of a role: the newest session Polylogue
 /// started for it that it still hosts or whose live state is running.
-pub(crate) fn role_instance(
-    d: &Daemon,
-    name: &str,
-    now: i64,
-) -> Result<Option<SessionId>, Failure> {
+pub(crate) fn role_instance(d: &Daemon, name: &str, now: i64) -> Result<RoleInstance, Failure> {
     let reader = d.reads.reader()?;
     for started in reader.sessions_started_with(&role_reference(name))? {
         let Ok(id) = SessionId::parse(&started.session) else {
             continue;
         };
-        // An instance whose first turn (the role's instructions) is not
-        // known to have reached it is no instance to send to.
-        let instructed = reader
+        let outcome = reader
             .delivery(&started.first_turn)?
-            .and_then(|(row, _)| row.outcome)
-            .is_some_and(|outcome| {
-                matches!(
-                    outcome,
-                    DeliveryOutcome::Delivered | DeliveryOutcome::InConversation
-                )
-            });
-        if !instructed {
+            .and_then(|(row, _)| row.outcome);
+        // A first turn not yet answered, or given to the harness with
+        // nothing confirming it, may still reach a running instance.
+        let instructed = matches!(
+            outcome,
+            Some(DeliveryOutcome::Delivered | DeliveryOutcome::InConversation)
+        );
+        let uncertain = matches!(outcome, None | Some(DeliveryOutcome::Unknown));
+        if !instructed && !uncertain {
             continue;
         }
         // A second instance starts only once the first is known to have
@@ -365,10 +372,22 @@ pub(crate) fn role_instance(
             running(d, &reader, &id, state.as_ref()),
             Running::Stopped | Running::Absent
         ) {
-            return Ok(Some(id));
+            return Ok(if instructed {
+                RoleInstance::Running(id)
+            } else {
+                RoleInstance::Starting(id)
+            });
         }
     }
-    Ok(None)
+    Ok(RoleInstance::None)
+}
+
+/// The refusal of a role address while its newest instance may run with
+/// its first turn unconfirmed.
+pub(crate) fn instance_starting(name: &str, session: &SessionId) -> Failure {
+    Failure::refused(format!(
+        "instance_starting: the role {name}'s instance {session} may be running, but its first turn is not known to have reached it; retry once it settles"
+    ))
 }
 
 /// Where a role's new instance runs when an address starts one: where its
@@ -408,8 +427,9 @@ fn recipients(
     if let Some(name) = address.strip_prefix("role:") {
         let role = role(d, invocation, name)?;
         return Ok(match role_instance(d, name, now)? {
-            Some(session) => Recipients::Sessions(vec![session]),
-            None => Recipients::NewInstance(role),
+            RoleInstance::Running(session) => Recipients::Sessions(vec![session]),
+            RoleInstance::Starting(session) => return Err(instance_starting(name, &session)),
+            RoleInstance::None => Recipients::NewInstance(role),
         });
     }
     if let Ok(session) = SessionId::parse(address) {
@@ -1238,6 +1258,11 @@ pub(crate) fn send(
         return Err(Reason::MessageNeedsText {}.into());
     }
     let _act = d.acts.act_lock(request_id);
+    // A role address is decided, and any instance it starts launched, one
+    // send at a time: a send arriving during a launch then finds it.
+    let _role = address(target)
+        .strip_prefix("role:")
+        .map(|name| d.acts.act_lock(&format!("\0role:{name}")));
     let now = now(d);
     let author_name = invocation.authorship.author.to_string();
     // An accepted request repeats what it did: the role instance it started,
@@ -2079,11 +2104,14 @@ pub(crate) fn answer(
         &reach.probe(&d.acts, session),
     ) {
         Ok(chosen) => chosen,
+        // Nothing is recorded: no answer was accepted. The reason is the
+        // one a send or an interrupt records for the same channel refusal.
         Err(refusal) => {
-            return Ok(error(
-                polylogue_model::Code::Refused,
-                format!("{}: {}", refusal.reason, refusal.detail),
-            ));
+            return Ok(Failure::refusal(Reason::ActNotSent {
+                delivery: request_id.to_owned(),
+                reason: refused(&refusal, reach.state),
+            })
+            .answer());
         }
     };
     // A hosted session's requests come to Polylogue's connection; an
@@ -2373,8 +2401,14 @@ fn interrupt_reply(
 ) -> Result<Answer<InterruptReply>, Failure> {
     let state = act_state(record, Waiting::Nowhere)?;
     if state.outcome == ActOutcome::NotSent {
-        let why = match (&state.reason, &state.note) {
-            (Some(reason), _) => reason.to_string(),
+        let why = match (state.reason, &state.note) {
+            (Some(reason), _) => {
+                return Ok(Failure::refusal(Reason::ActNotSent {
+                    delivery: record.id.clone(),
+                    reason,
+                })
+                .answer());
+            }
             (None, Some(note)) => note.clone(),
             (None, None) => "why it was not sent is not recorded".into(),
         };
@@ -3453,7 +3487,7 @@ pub(crate) fn briefing(
             reader: &reader,
             pending_deliveries: &[],
             coverage: None,
-            delivery_id: c.request_id,
+            delivery_id: Some(c.request_id),
             context: &operation,
             ranking_identity: None,
             near: None,

@@ -566,3 +566,180 @@ fn malformed_sidecar_after_a_valid_entry_never_publishes_the_prefix() {
     );
     assert!(engine.run_until_idle().unwrap().errors.is_empty());
 }
+
+/// A container's directory entries are recorded even when the member
+/// handed on first is refused, each at its own position, and the refused
+/// member keeps its place in the listing with no input.
+#[test]
+fn directories_survive_a_refused_first_member() {
+    let w = ClaudeHome::new();
+    let path = w.dir.path().join("takeout.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    let at = |year| {
+        zip::write::SimpleFileOptions::default()
+            .last_modified_time(zip::DateTime::from_date_and_time(year, 1, 1, 0, 0, 0).unwrap())
+    };
+    zip.add_directory("Takeout/", at(2025)).unwrap();
+    zip.add_directory("Takeout/Mail/", at(2025)).unwrap();
+    zip.start_file("Takeout/Mail/message.json", at(2026))
+        .unwrap();
+    zip.write_all(b"{\"synthetic\":true}").unwrap();
+    zip.add_directory("Takeout/NotebookLM/", at(2025)).unwrap();
+    zip.start_file("Takeout/NotebookLM/data.bin", at(2020))
+        .unwrap();
+    zip.write_all(b"synthetic notebook bytes").unwrap();
+    zip.finish().unwrap();
+    let (mut engine, _lock) = engine(&w, 1024);
+    let report = engine.import(std::slice::from_ref(&path)).unwrap();
+    assert_eq!(
+        report
+            .members
+            .iter()
+            .map(|member| member.class.as_str())
+            .filter(|class| *class == "refused")
+            .count(),
+        1
+    );
+    let reader = engine.reads.reader().unwrap();
+    let directories: Vec<(i64, String)> = reader
+        .query(
+            "SELECT position, CAST(path_bytes AS TEXT) AS path FROM inputs.container_member
+             WHERE kind = 'directory' ORDER BY position",
+            &[],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            (
+                row["position"].as_i64().unwrap(),
+                row["path"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        directories,
+        [
+            (0, "Takeout/".to_owned()),
+            (1, "Takeout/Mail/".to_owned()),
+            (3, "Takeout/NotebookLM/".to_owned()),
+        ]
+    );
+    drop(reader);
+    let files: Vec<(i64, bool)> = listing(&engine)
+        .into_iter()
+        .filter(|(_, kind, _, _)| kind == "file")
+        .map(|(position, _, _, stored)| (position, stored))
+        .collect();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files.iter().filter(|(_, stored)| !stored).count(), 1);
+}
+
+/// Every entry of a container's listing, in order: kind, path and whether
+/// an input carries it.
+fn listing(engine: &Engine) -> Vec<(i64, String, String, bool)> {
+    engine
+        .reads
+        .reader()
+        .unwrap()
+        .query(
+            "SELECT position, kind, CAST(path_bytes AS TEXT) AS path, input IS NOT NULL AS stored
+             FROM inputs.container_member ORDER BY container, position",
+            &[],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            (
+                row["position"].as_i64().unwrap(),
+                row["kind"].as_str().unwrap().to_owned(),
+                row["path"].as_str().unwrap().to_owned(),
+                row["stored"].as_i64().unwrap() == 1,
+            )
+        })
+        .collect()
+}
+
+fn containers(engine: &Engine) -> i64 {
+    engine
+        .reads
+        .reader()
+        .unwrap()
+        .query("SELECT count(*) AS n FROM inputs.container", &[])
+        .unwrap()[0]["n"]
+        .as_i64()
+        .unwrap()
+}
+
+/// A container none of whose members is stored is still recorded, with its
+/// directories and its refused members, and the same bytes imported again
+/// add nothing.
+#[test]
+fn a_container_with_no_stored_member_keeps_its_listing() {
+    let w = ClaudeHome::new();
+    let directories_only = w.dir.path().join("folders.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&directories_only).unwrap());
+    zip.add_directory("Export/", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.add_directory("Export/Empty/", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.finish().unwrap();
+    let refused_only = w.dir.path().join("refused.tar");
+    let mut tar = tar::Builder::new(std::fs::File::create(&refused_only).unwrap());
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Directory);
+    header.set_size(0);
+    header.set_mode(0o755);
+    header.set_mtime(0);
+    tar.append_data(&mut header, "Notes/", std::io::empty())
+        .unwrap();
+    let body = b"synthetic unrecognised bytes";
+    let mut header = tar::Header::new_gnu();
+    header.set_size(body.len() as u64);
+    header.set_mode(0o644);
+    header.set_mtime(0);
+    tar.append_data(&mut header, "Notes/data.bin", body.as_slice())
+        .unwrap();
+    tar.into_inner().unwrap();
+
+    let (mut engine, _lock) = engine(&w, 1024);
+    let paths = [directories_only, refused_only];
+    let report = engine.import(&paths).unwrap();
+    assert_eq!(
+        report
+            .members
+            .iter()
+            .filter(|member| member.class == "refused")
+            .count(),
+        1
+    );
+    assert_eq!(containers(&engine), 2);
+    let mut recorded = listing(&engine);
+    recorded.sort();
+    assert_eq!(
+        recorded,
+        [
+            (0, "directory".to_owned(), "Export/".to_owned(), false),
+            (0, "directory".to_owned(), "Notes/".to_owned(), false),
+            (1, "directory".to_owned(), "Export/Empty/".to_owned(), false),
+            (1, "file".to_owned(), "Notes/data.bin".to_owned(), false),
+        ]
+    );
+    let length: i64 = engine
+        .reads
+        .reader()
+        .unwrap()
+        .query(
+            "SELECT length FROM inputs.container_member WHERE kind = 'file'",
+            &[],
+        )
+        .unwrap()[0]["length"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(length, body.len() as i64);
+
+    engine.import(&paths).unwrap();
+    assert_eq!(containers(&engine), 2);
+    let mut again = listing(&engine);
+    again.sort();
+    assert_eq!(again, recorded);
+}

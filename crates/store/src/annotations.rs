@@ -15,6 +15,7 @@ use polylogue_model::{
     authorship::Channel,
 };
 use rusqlite::{Connection, params};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
@@ -31,6 +32,7 @@ pub use pages::StoredPage;
 mod read;
 pub(crate) mod seen;
 pub(crate) mod settings;
+pub(crate) mod standing_at;
 mod write;
 pub(crate) use write::{WriteContext, revise_preparing, write_parts_preparing, write_preparing};
 
@@ -60,9 +62,10 @@ row! {
         reference: String,
         seen_hash: Option<Vec<u8>>,
         quote: Option<String>,
+        reading_version: Option<String>,
     }
     statements {
-        const OF_ANNOTATION = "SELECT role,ref AS reference,seen_hash,quote
+        const OF_ANNOTATION = "SELECT role,ref AS reference,seen_hash,quote,reading_version
             FROM authored.annotation_link WHERE annotation=?1 ORDER BY role,ref";
     }
 }
@@ -157,6 +160,7 @@ fn links(conn: &Connection, id: &str) -> Result<Vec<AnnotationLink>> {
                 .quote
                 .map(|quote| serde_json::from_str::<Quote>(&quote))
                 .transpose()?,
+            reading_version: row.reading_version,
         });
         Ok(ControlFlow::Continue(()))
     })?;
@@ -256,8 +260,9 @@ fn slots_of(conn: &Connection, fact: &AnnotationFact) -> Result<Vec<UniqueSlot>>
 }
 
 /// The shared graph uses string keys. Qualify both fields because Plan
-/// uses a new revision ID as its family key too. The suffix is opaque:
-/// splitting only the first colon preserves order and every native name.
+/// uses a new revision ID as its family key too. The native ID follows the
+/// first colon with `%` and `@` escaped, as `authored::write_id` writes
+/// them, so every key is a valid revision ID whatever the stored ID holds.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Entity {
     Annotation,
@@ -272,17 +277,40 @@ impl Entity {
         }
     }
     pub(crate) fn key(self, id: &str) -> String {
-        format!("{}:{id}", self.name())
+        let mut key = String::with_capacity(self.name().len() + 1 + id.len());
+        key.push_str(self.name());
+        key.push(':');
+        for c in id.chars() {
+            match c {
+                '%' => key.push_str("%25"),
+                '@' => key.push_str("%40"),
+                c => key.push(c),
+            }
+        }
+        key
     }
-    fn split(key: &str) -> (Self, &str) {
-        match key.split_once(':') {
+    fn split(key: &str) -> (Self, Cow<'_, str>) {
+        let (entity, raw) = match key.split_once(':') {
             Some(("annotation", raw)) => (Self::Annotation, raw),
             Some(("alternate", raw)) => (Self::Alternate, raw),
             _ => unreachable!("only graph keys constructed by Entity enter CurrentRevisions"),
+        };
+        if !raw.contains('%') {
+            return (entity, Cow::Borrowed(raw));
         }
+        let mut native = String::with_capacity(raw.len());
+        let mut rest = raw;
+        while let Some(at) = rest.find('%') {
+            native.push_str(&rest[..at]);
+            let (escape, tail) = rest[at..].split_at(3);
+            native.push(if escape == "%40" { '@' } else { '%' });
+            rest = tail;
+        }
+        native.push_str(rest);
+        (entity, Cow::Owned(native))
     }
     fn revision(self, root: &str, id: &str) -> Revision {
-        Revision::new(self.key(root), self.key(id))
+        Revision::new(self.key(root), self.key(id)).expect("an encoded graph key is a valid ID")
     }
     fn target(self, revision: &RevisionReference) -> Target {
         match &revision.revision {
@@ -305,7 +333,7 @@ impl Entity {
     }
 }
 
-fn native(key: &str) -> &str {
+fn native(key: &str) -> Cow<'_, str> {
     Entity::split(key).1
 }
 
@@ -313,7 +341,7 @@ fn annotation_roots(keys: BTreeSet<String>) -> BTreeSet<String> {
     keys.into_iter()
         .filter_map(|key| {
             let (entity, root) = Entity::split(&key);
-            (entity == Entity::Annotation).then(|| root.to_owned())
+            (entity == Entity::Annotation).then(|| root.into_owned())
         })
         .collect()
 }
@@ -423,7 +451,7 @@ fn check_revision_links(conn: &Connection, record: &authored::Header) -> Result<
                 reference(child)
             ),
         };
-    let arriving = Revision::new(&record.root, &record.rev);
+    let arriving = record.revision();
     let mut identity =
         conn.prepare_cached("SELECT root,kind FROM authored.annotation WHERE id=?1")?;
     for base in &record.revises {
@@ -463,7 +491,7 @@ fn check_revision_links(conn: &Connection, record: &authored::Header) -> Result<
         let (root, id, kind, claimed) = <(String, String, String, String)>::try_from(row)?;
         let child = Entity::Annotation.revision(&root, &id);
         if claimed != target {
-            return Err(wrong_family(&child, &claimed, native(&record.root)).into());
+            return Err(wrong_family(&child, &claimed, &native(&record.root)).into());
         }
         if kind != record.kind {
             return Err(polylogue_model::Reason::RevisionChangesKind {}.into());
@@ -506,13 +534,14 @@ fn insert(
     ])?;
     for link in &annotation.links {
         conn.execute(
-            "INSERT INTO authored.annotation_link(annotation,role,ref,seen_hash,quote) VALUES(?1,?2,?3,?4,?5)",
+            "INSERT INTO authored.annotation_link(annotation,role,ref,seen_hash,quote,reading_version) VALUES(?1,?2,?3,?4,?5,?6)",
             params![
                 annotation.id,
                 link.role.as_str(),
                 link.reference.to_string(),
                 link.seen_hash.map(|hash| hash.0.to_vec()),
                 link.quote.as_ref().map(serde_json::to_string).transpose()?,
+                link.reading_version,
             ],
         )?;
     }
@@ -534,14 +563,14 @@ fn exact(root: &str, revision: &str) -> Reference {
 
 fn reference(revision: &Revision) -> Reference {
     let (entity, root) = Entity::split(&revision.root);
-    entity.reference(root, Some(native(&revision.rev)))
+    entity.reference(&root, Some(&native(&revision.rev)))
 }
 
 fn target_reference(target: &Target) -> Reference {
     match target {
         Target::Root(key) => {
             let (entity, root) = Entity::split(key);
-            entity.reference(root, None)
+            entity.reference(&root, None)
         }
         Target::Revision(revision) => reference(revision),
     }
@@ -678,9 +707,9 @@ impl Links for StoredLinks<'_> {
             Entity::Alternate => &RevisionRow::ALTERNATES,
         };
         let mut result = Vec::new();
-        let _ = self.conn.each(statement, [root], |row| {
+        let _ = self.conn.each(statement, [root.as_ref()], |row| {
             if self.in_view(row.created_at) && self.committed(row.commit_number) {
-                result.push(entity.revision(root, &row.id));
+                result.push(entity.revision(&root, &row.id));
             }
             Ok(ControlFlow::Continue(()))
         })?;
@@ -697,7 +726,7 @@ impl Links for StoredLinks<'_> {
                     .all(&RevisionRow::OF_BASE, params![root, native(&revision.rev)])?
                     .into_iter()
                     .filter(|row| self.in_view(row.created_at) && self.committed(row.commit_number))
-                    .map(|row| entity.revision(root, &row.id))
+                    .map(|row| entity.revision(&root, &row.id))
                     .collect())
             }
         }
@@ -726,7 +755,7 @@ impl Links for StoredLinks<'_> {
                     .all(&RevisionRow::BASE_OF, params![root, native(&record.rev)])?
                     .into_iter()
                     .filter(|row| self.in_view(row.created_at) && self.committed(row.commit_number))
-                    .map(|row| entity.revision(root, &row.id))
+                    .map(|row| entity.revision(&root, &row.id))
                     .collect())
             }
         }

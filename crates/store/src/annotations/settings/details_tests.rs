@@ -37,6 +37,7 @@ fn revision(
                 )),
                 seen_hash: None,
                 quote: None,
+                reading_version: None,
             })
             .collect(),
     }
@@ -154,6 +155,7 @@ fn setting_details_follow_declared_choices_and_keep_unknown_time_and_withdrawn_r
                     )),
                     seen_hash: None,
                     quote: None,
+                    reading_version: None,
                 }],
             },
             None,

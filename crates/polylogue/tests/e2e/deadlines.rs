@@ -1,7 +1,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
 use std::process::Output;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn answer(
     args: &[&str],
@@ -20,22 +20,11 @@ fn answer(
     let socket = fixture.socket();
     std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
     let listener = UnixListener::bind(socket).unwrap();
-    listener.set_nonblocking(true).unwrap();
     let peer = std::thread::spawn(move || {
-        let until = Instant::now() + Duration::from_secs(5);
-        let (mut stream, _) = loop {
-            match listener.accept() {
-                Ok(accepted) => break accepted,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(
-                        Instant::now() < until,
-                        "CLI never connected to the fake peer"
-                    );
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => panic!("accept: {error}"),
-            }
-        };
+        // The CLI connects when it starts, however long that takes on a
+        // busy host; if it exits without connecting, the test connects
+        // instead and sends nothing.
+        let (mut stream, _) = listener.accept().unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -44,6 +33,7 @@ fn answer(
             .unwrap();
         let mut request = String::new();
         BufReader::new(&stream).read_line(&mut request).unwrap();
+        assert!(!request.is_empty(), "CLI never connected to the fake peer");
         let request: serde_json::Value = serde_json::from_str(&request).unwrap();
         let mut envelope = request;
         let caller: command_surface::CallerEvidence =
@@ -72,6 +62,9 @@ fn answer(
         .args(args)
         .output()
         .unwrap();
+    if !peer.is_finished() {
+        drop(std::os::unix::net::UnixStream::connect(fixture.socket()));
+    }
     peer.join().unwrap();
     output
 }

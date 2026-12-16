@@ -1,0 +1,1 @@
+[{"role":"user","content":[{"type":"text","text":"Two pictures."},{"type":"image_url","image_url":{"url":"data:image/png;base64,not base64!"}},{"type":"image_url","image_url":{"url":"data:image/png;base64,aGk="}}]}]

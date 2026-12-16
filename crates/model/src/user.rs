@@ -251,6 +251,10 @@ pub enum UserWrite {
     /// A line's accepted intent and fixed population, shared by every step and retry.
     ResolveLine {
         request: serde_json::Value,
+        /// The calling session the transport bound `self` to; the same
+        /// request from another session is another line.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
         resolved: Option<Vec<crate::Reference>>,
         retained: Option<Box<LineSelection>>,
     },
@@ -425,8 +429,11 @@ impl UserWrite {
     /// The caller's content, without data resolved when the write runs.
     pub fn intent(&self) -> Self {
         let mut intent = match self {
-            Self::ResolveLine { request, .. } => Self::ResolveLine {
+            Self::ResolveLine {
+                request, session, ..
+            } => Self::ResolveLine {
                 request: request.clone(),
+                session: session.clone(),
                 resolved: None,
                 retained: None,
             },
@@ -504,6 +511,28 @@ impl AssertQueryOutcome {
             already: already.iter().map(ToString::to_string).collect(),
         }
     }
+}
+
+/// An `edit` over several rows: one revision per family. A row whose base
+/// was no longer current is refused alone, naming the current revisions;
+/// the other rows commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReviseOutcome {
+    pub id: String,
+    pub repeat: bool,
+    /// Revisions the request created.
+    pub written: usize,
+    /// Selected rows that were not revised because their base was stale.
+    pub refused: Vec<StaleBase>,
+}
+
+/// A selected revision that is no longer current, and what is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StaleBase {
+    pub reference: String,
+    pub current: Vec<String>,
 }
 
 /// One user write with the request that carries it.
@@ -734,13 +763,60 @@ impl ChatStatus {
     }
 }
 
+crate::stored_names! {
+    /// What a chat action event records, besides a [`ChatFailure`], whose
+    /// name is the event's kind. The writer, the fold, its SQL aggregate and
+    /// the views read these names and no others.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ChatEventKind {
+        /// Queued needing the operator's approval.
+        AwaitingApproval => "awaiting_approval",
+        /// Queued for the extension.
+        Queued => "queued",
+        Approved => "approved",
+        Declined => "declined",
+        /// The operator released an action blocked before submission.
+        Resumed => "resumed",
+        Claimed => "claimed",
+        Renew => "renew",
+        /// Archived inputs only: an older extension's renewal, which with
+        /// phase `sending` began submission.
+        Progress => "progress",
+        BeginSubmit => "begin_submit",
+        Drafted => "drafted",
+        Submitted => "submitted",
+        OutcomeUnknown => "outcome_unknown",
+    }
+}
+
+impl ChatEventKind {
+    /// Whether the event is the holder's: it renews an unexpired claim.
+    pub fn holds_claim(self) -> bool {
+        matches!(
+            self,
+            Self::Claimed | Self::Renew | Self::Progress | Self::BeginSubmit
+        )
+    }
+
+    /// Whether the event spent permission to submit.
+    pub fn began_submission(self, phase: &str) -> bool {
+        self == Self::BeginSubmit || (self == Self::Progress && phase == "sending")
+    }
+
+    /// Whether the event is an operator's answer.
+    pub fn is_answer(self) -> bool {
+        matches!(self, Self::Approved | Self::Declined | Self::Resumed)
+    }
+}
+
 /// Terminal and uncertain outcomes in the retained event history.
 pub fn chat_outcome(kind: &str) -> Option<ChatStatus> {
-    Some(match kind {
-        "drafted" => ChatStatus::Drafted,
-        "submitted" => ChatStatus::Submitted,
-        "outcome_unknown" => ChatStatus::OutcomeUnknown,
-        _ => match ChatFailure::from_name(kind)? {
+    Some(match ChatEventKind::from_name(kind) {
+        Some(ChatEventKind::Drafted) => ChatStatus::Drafted,
+        Some(ChatEventKind::Submitted) => ChatStatus::Submitted,
+        Some(ChatEventKind::OutcomeUnknown) => ChatStatus::OutcomeUnknown,
+        Some(_) => return None,
+        None => match ChatFailure::from_name(kind)? {
             ChatFailure::RateLimited
             | ChatFailure::AuthChallenge
             | ChatFailure::SafetyLocked
@@ -775,14 +851,15 @@ impl ChatAction {
         let Some(event) = self
             .events
             .iter()
-            .find(|e| matches!(e.kind.as_str(), "approved" | "declined"))
+            .rev()
+            .find(|e| ChatEventKind::from_name(&e.kind).is_some_and(ChatEventKind::is_answer))
         else {
             return format!("the chat action {id} is not held for an answer");
         };
-        let decision = if event.kind == "approved" {
-            "allowed"
-        } else {
-            "denied"
+        let decision = match event.kind.as_str() {
+            "approved" => "allowed",
+            "resumed" => "released",
+            _ => "denied",
         };
         let by = event.by.as_deref().unwrap_or("someone");
         format!("already_answered: the held turn {id} was {decision} by {by}")
@@ -826,35 +903,52 @@ impl<S: Clone + Eq> ChatState<S> {
     }
 
     pub fn observe(&mut self, kind: &str, phase: &str, by: Option<S>, at: i64) {
+        use ChatEventKind as K;
         let expires = at.saturating_add(CHAT_CLAIM_MS);
-        match kind {
-            "approved" => self.status = ChatStatus::Queued,
-            "declined" => self.status = ChatStatus::Cancelled,
-            "claimed"
+        let Some(named) = K::from_name(kind) else {
+            if let Some(next) = chat_outcome(kind) {
+                self.status = next;
+                self.claim = None;
+            }
+            return;
+        };
+        match named {
+            K::Approved => self.status = ChatStatus::Queued,
+            // The operator releases an action refused before submission,
+            // blocked or final. Approval stays in its history.
+            K::Resumed
+                if self.sending_by.is_none()
+                    && matches!(self.status, ChatStatus::Blocked | ChatStatus::Failed) =>
+            {
+                self.status = ChatStatus::Queued;
+            }
+            K::Declined => self.status = ChatStatus::Cancelled,
+            K::Claimed
                 if self.sending_by.is_none()
                     && matches!(self.status, ChatStatus::Queued | ChatStatus::Claimed) =>
             {
                 self.status = ChatStatus::Claimed;
                 self.claim = by.map(|by| (by, expires));
             }
-            "progress" | "renew" | "begin_submit" => {
+            K::Renew | K::Progress | K::BeginSubmit => {
                 if self.status == ChatStatus::Claimed
                     && let Some((holder, until)) = &mut self.claim
                     && by.as_ref() == Some(&*holder)
                     && at <= *until
                 {
-                    if kind == "begin_submit" || (kind == "progress" && phase == "sending") {
+                    if named.began_submission(phase) {
                         self.sending_by.get_or_insert_with(|| holder.clone());
                     }
                     *until = expires;
                 }
             }
-            _ => {
+            K::Drafted | K::Submitted | K::OutcomeUnknown => {
                 if let Some(next) = chat_outcome(kind) {
                     self.status = next;
                     self.claim = None;
                 }
             }
+            K::AwaitingApproval | K::Queued | K::Resumed | K::Claimed => {}
         }
     }
 

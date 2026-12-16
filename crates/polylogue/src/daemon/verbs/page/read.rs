@@ -8,13 +8,13 @@ use crate::protocol::line::StepAnswer;
 use crate::protocol::not_built;
 use crate::protocol::steps::ReadStep;
 use polylogue_model::annotation::values::{self, SlotForm, SlotMode};
-use polylogue_model::annotation::{Annotation, LinkRole, TargetState};
+use polylogue_model::annotation::{Annotation, AnnotationLink, LinkRole, TargetState};
 use polylogue_model::page::{PlacedSlot, SlotBody, reading_order};
 use polylogue_model::read::{
-    Card, CursorError, CursorSeal, Figure, HeaderKind, ItemKind, ItemPlace, PageBudget,
-    ReadDirection, ReadFooter, ReadFraming, ReadHeader, ReadItem, ReadOptions, ReadPageSnapshot,
-    ReadRecordKind, ReadRecordLocator, SelectionKey, SelectionLocator, SlotContent, SlotItem,
-    Source, TimeValue, ValueState, View, options_digest,
+    AnnotationAt, Card, Citation, CursorError, CursorSeal, Figure, HeaderKind, ItemKind, ItemPlace,
+    PageBudget, ReadDirection, ReadFooter, ReadFraming, ReadHeader, ReadItem, ReadOptions,
+    ReadPageSnapshot, ReadRecordKind, ReadRecordLocator, SelectionKey, SelectionLocator,
+    SlotContent, SlotItem, Source, TimeValue, ValueState, View, options_digest,
 };
 use polylogue_model::{BlobHash, Code, Reference, RevisionReference, Timestamp, WrittenBy};
 use polylogue_reading::operation::Context;
@@ -52,11 +52,12 @@ fn check(step: &ReadStep) -> Result<(), Failure> {
     }
     let plain = ReadOptions {
         view: step.options.view,
+        at: step.options.at.clone(),
         ..ReadOptions::default()
     };
     if step.options != plain || step.delivery.streams() {
         return Err(not_built(
-            "ranges, past states, show and hide words, and streams of a page read",
+            "ranges, show and hide words, and streams of a page read",
             "pages.md#reading",
         )
         .into());
@@ -98,11 +99,17 @@ fn render(
     deadline: command_surface::Deadline,
 ) -> Result<StepDone, Failure> {
     let reader = call.reader()?;
-    let page = reader.page(reference)?.ok_or_else(|| {
-        Failure::not_found(format!(
-            "no page {0}; make it with `polylogue {0} note 'TITLE' --as page`",
-            printed(reference)
-        ))
+    // A page read at a past position shows the page, its slots and the
+    // revisions they showed as they stood then.
+    let as_of = polylogue_reading::authored_at(&reader, request, context)?;
+    let page = reader.page_at(reference, as_of)?.ok_or_else(|| {
+        Failure::not_found(match &request.options.at {
+            Some(at) => format!("no page {} at {at}", printed(reference)),
+            None => format!(
+                "no page {0}; make it with `polylogue {0} note 'TITLE' --as page`",
+                printed(reference)
+            ),
+        })
     })?;
     // A record or a slot stored in a shape this build does not read is
     // shown with the reason, as far as it can be read; the rest of the page
@@ -112,7 +119,7 @@ fn render(
     let mut unreadable = Vec::new();
     let slots = reading_order(
         reader
-            .page_slots(&page.root)?
+            .page_slots_at(&page.root, as_of)?
             .into_iter()
             .filter_map(|slot| match PlacedSlot::new(slot.clone()) {
                 Ok(placed) => Some(placed),
@@ -131,6 +138,9 @@ fn render(
         figure("brief", field("brief")),
         figure("slots", slots.len() + unreadable.len()),
     ];
+    if let Some(at) = &request.options.at {
+        figures.push(figure("at", at.to_string()));
+    }
     if let Err(error) = page.record.fact.validate() {
         figures.push(figure(
             "unreadable",
@@ -139,6 +149,17 @@ fn render(
     }
     let mut notes = Vec::new();
     match &page.current {
+        None if !page.competing.is_empty() => figures.push(figure(
+            "state",
+            format!(
+                "one of competing current revisions of the page record: {}",
+                page.competing
+                    .iter()
+                    .map(|id| printed(&RevisionReference::exact(page.root.clone(), id.clone())))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )),
         None => figures.push(figure("state", "withdrawn")),
         Some(current) if current.fact.id != page.record.fact.id => {
             figures.push(figure(
@@ -255,7 +276,7 @@ fn render(
             first + offset
         };
         let shown = if let Some(slot) = slots.get(index) {
-            item(&reader, &evaluation, call.limit, slot)?
+            item(&reader, &evaluation, call.limit, slot, as_of)?
         } else {
             let (slot, error) = &unreadable[index - slots.len()];
             unreadable_item(slot, error)
@@ -382,6 +403,7 @@ fn item(
     context: &Arc<Context>,
     limit: &ReadLimit,
     slot: &PlacedSlot,
+    as_of: Option<AnnotationAt>,
 ) -> Result<ReadItem, Failure> {
     let fact = &slot.annotation.fact;
     let value = &slot.slot;
@@ -395,7 +417,7 @@ fn item(
         .and_then(|body| body.target())
         .map_or_else(|| own.clone(), ToString::to_string);
     let shown = match body {
-        Ok(body) => shows(reader, context, limit, slot, body),
+        Ok(body) => shows(reader, context, limit, slot, body, as_of),
         Err(error) => Ok(SlotContent::Unsupported {
             reason: error.to_string(),
         }),
@@ -450,6 +472,7 @@ fn shows(
     limit: &ReadLimit,
     slot: &PlacedSlot,
     body: SlotBody<'_>,
+    as_of: Option<AnnotationAt>,
 ) -> Result<SlotContent, Failure> {
     let target = match body {
         SlotBody::Heading(heading) => {
@@ -470,7 +493,7 @@ fn shows(
     };
     let card = slot.slot.form == Some(SlotForm::Card);
     match target {
-        Reference::Annotation(revision) => annotation(reader, revision, card),
+        Reference::Annotation(revision) => annotation(reader, revision, card, as_of),
         Reference::Message(_) | Reference::Block { .. } | Reference::Span { .. } if !card => {
             excerpt(reader, &slot.annotation, target)
         }
@@ -489,7 +512,7 @@ fn shows(
             },
         }),
         // A name no page carries is a wanted page: the slot waits for it.
-        Reference::Page(page) => Ok(match reader.page(page)? {
+        Reference::Page(page) => Ok(match reader.page_at(page, as_of)? {
             Some(found) => {
                 let title = match found.record.fact.validate() {
                     Ok(values::Value::Page(record)) => record.title,
@@ -497,9 +520,9 @@ fn shows(
                 };
                 let mut figures = vec![
                     figure("page", format!("page:{}", found.name())),
-                    figure("slots", reader.page_slots(&found.root)?.len()),
+                    figure("slots", reader.page_slots_at(&found.root, as_of)?.len()),
                 ];
-                if found.current.is_none() {
+                if found.current.is_none() && found.competing.is_empty() {
                     figures.push(figure("state", "withdrawn"));
                 }
                 SlotContent::Card {
@@ -525,13 +548,15 @@ fn annotation(
     reader: &Reader<'_>,
     revision: &RevisionReference,
     card: bool,
+    as_of: Option<AnnotationAt>,
 ) -> Result<SlotContent, Failure> {
-    let Some(found) = reader.annotation(revision)? else {
+    let Some(found) = reader.annotation_at(revision, as_of)? else {
         // A family with no current revision was withdrawn; one never stored
         // may still arrive.
         let first = RevisionReference::exact(revision.root.clone(), revision.root.clone());
         return Ok(SlotContent::Absent {
-            state: if revision.revision.is_none() && reader.annotation(&first)?.is_some() {
+            state: if revision.revision.is_none() && reader.annotation_at(&first, as_of)?.is_some()
+            {
                 TargetState::Withdrawn
             } else {
                 TargetState::Waiting
@@ -564,8 +589,99 @@ fn annotation(
             annotation_kind: fact.kind.as_str().into(),
             author: fact.author,
             text,
+            citations: fact
+                .links
+                .iter()
+                .filter(|link| link.role == LinkRole::Cites)
+                .map(|link| citation(reader, link, as_of))
+                .collect::<Result<_, _>>()?,
         }
     })
+}
+
+/// How one citation stands now: the cited text is read again and compared
+/// with the hash stored when it was cited. Nothing about the state is stored.
+/// At a past position a cited annotation is the revision that stood then;
+/// captured text is read as the index holds it now.
+fn citation(
+    reader: &Reader<'_>,
+    link: &AnnotationLink,
+    as_of: Option<AnnotationAt>,
+) -> Result<Citation, Failure> {
+    let target = &link.reference;
+    let mut shown = Citation {
+        reference: target.to_string(),
+        state: TargetState::Current,
+        quote: link.quote.as_ref().map(|quote| quote.exact.clone()),
+        now: None,
+        cited_under: link.reading_version.clone(),
+        read_under: None,
+        reason: None,
+    };
+    if !target.holds_text() {
+        shown.state = match target {
+            Reference::Page(page) if reader.page_at(page, as_of)?.is_none() => TargetState::Waiting,
+            // Held elsewhere: Polylogue cannot check it.
+            Reference::Url(_)
+            | Reference::File { .. }
+            | Reference::Repo(_)
+            | Reference::Cwd(_)
+            | Reference::Sinex(_) => TargetState::Outside,
+            // Held here without text to compare.
+            _ => TargetState::Current,
+        };
+        return Ok(shown);
+    }
+    if let Reference::Annotation(revision) = target
+        && reader.annotation_at(revision, as_of)?.is_none()
+    {
+        let first = RevisionReference::exact(revision.root.clone(), revision.root.clone());
+        shown.state =
+            if revision.revision.is_none() && reader.annotation_at(&first, as_of)?.is_some() {
+                TargetState::Withdrawn
+            } else {
+                TargetState::Waiting
+            };
+        return Ok(shown);
+    }
+    let mut text = String::new();
+    let found = match reader.visit_reference_text(target, |piece| {
+        text.push_str(piece);
+        Ok(ControlFlow::Continue(()))
+    }) {
+        Ok(found) => found,
+        Err(error) => {
+            let failure = Failure::from(error);
+            if ends_the_read(&failure) {
+                return Err(failure);
+            }
+            shown.state = TargetState::Missing;
+            shown.reason = Some(failure.error.message);
+            return Ok(shown);
+        }
+    };
+    if found.is_none() {
+        shown.state = TargetState::Waiting;
+        return Ok(shown);
+    }
+    // A citation whose target was not stored when written has no hash yet:
+    // it is taken as current until the hash on arrival exists.
+    if link
+        .seen_hash
+        .is_some_and(|seen| seen != BlobHash(*blake3::hash(text.as_bytes()).as_bytes()))
+    {
+        shown.state = TargetState::Changed;
+        // The text now is shown beside the quote for passages, not for a
+        // whole session or range.
+        if target.message().is_some() {
+            shown.now = Some(text);
+        }
+        let now = reader.reading_version(target)?;
+        if now != shown.cited_under {
+            shown.read_under = now;
+        }
+    }
+    Ok(shown)
 }
 
 /// Captured text quoted exactly: the text the reference names now, who

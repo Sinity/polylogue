@@ -470,6 +470,22 @@ impl Reference {
             _ => None,
         }
     }
+    /// Whether the archive holds text for this reference, so a link to it
+    /// records the text's hash and its state is checked at read. Any other
+    /// reference is outside: never checked.
+    pub fn holds_text(&self) -> bool {
+        matches!(
+            self,
+            Self::Session(_)
+                | Self::Message(_)
+                | Self::Block { .. }
+                | Self::Document(_)
+                | Self::MessageRange { .. }
+                | Self::Span { .. }
+                | Self::Annotation(_)
+                | Self::Alternate { .. }
+        )
+    }
     /// The message this names, or holds the block, attachment or span it names.
     pub fn message(&self) -> Option<&MessageId> {
         match self {

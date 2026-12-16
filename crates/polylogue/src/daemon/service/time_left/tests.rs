@@ -87,13 +87,20 @@ fn capped_queue_has_a_lower_bound_without_a_rate_or_stall() {
 }
 
 #[test]
-fn a_growing_summary_queue_has_no_drain_estimate() {
+fn a_summary_queue_with_nothing_applied_is_stalled() {
     let start = Instant::now();
     let mut samples = Samples::default();
     for s in (0..=300).step_by(10) {
-        // Each burst adds more than the worker clears between bursts.
-        let pending = 10_000 + if s % 20 == 0 { s } else { s + 200 };
-        let measured = measure(None, None, 0, Some(pending), None, &[], Some(&samples));
+        let pending = 10_000 + s;
+        let measured = measure(
+            None,
+            None,
+            0,
+            Some((pending, 50)),
+            None,
+            &[],
+            Some(&samples),
+        );
         samples.record(start + Duration::from_secs(s), measured);
     }
     let left = samples.time_left(start + Duration::from_secs(300));
@@ -103,9 +110,33 @@ fn a_growing_summary_queue_has_no_drain_estimate() {
     assert!(
         summaries
             .words
-            .starts_with("the queue for titles and counts has not shrunk"),
+            .starts_with("no titles and counts computed for"),
         "{summaries:?}"
     );
+}
+
+/// Live sessions mark themselves again as soon as they are summarized: the
+/// queue stays the same size while the worker applies 4 a second.
+#[test]
+fn a_refilled_summary_queue_shows_the_summaries_applied() {
+    let start = Instant::now();
+    let mut samples = Samples::default();
+    for s in (0..=300).step_by(10) {
+        let measured = measure(
+            None,
+            None,
+            0,
+            Some((1_200, s * 4)),
+            None,
+            &[],
+            Some(&samples),
+        );
+        samples.record(start + Duration::from_secs(s), measured);
+    }
+    let left = samples.time_left(start + Duration::from_secs(300));
+    let summaries = only(&left);
+    assert_eq!(summaries.per_second, Some(4.));
+    assert_eq!(summaries.left_seconds, Some([300, 300]));
 }
 
 /// The rate halving in the last third of the window widens the range: the
@@ -183,7 +214,7 @@ fn no_progress_says_so_instead_of_a_number() {
     assert_eq!(kind.left_seconds, None);
     assert_eq!(
         kind.words,
-        "the queue for titles and counts has not shrunk for 5 min (50 sessions)"
+        "no titles and counts computed for 5 min (50 sessions)"
     );
 }
 

@@ -3,7 +3,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hermes", 3);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hermes", 4);
 
 pub mod snapshot;
 
@@ -117,7 +117,7 @@ pub fn open(path: &Path) -> Option<Parse> {
     {
         Some(verification::open())
     } else if path.extension().is_some_and(|s| s == "json") {
-        Some(trajectory::open())
+        Some(trajectory::open(path))
     } else {
         observer::open(path)
     }

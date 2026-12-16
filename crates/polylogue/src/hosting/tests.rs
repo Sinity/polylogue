@@ -1,6 +1,7 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 
+use super::fixture::ACP_AGENT;
 use super::wire::HostHello;
 use crate::live_acts::Report;
 use std::sync::mpsc;
@@ -23,29 +24,6 @@ fn first_prompt(client: &HostedStdio) -> Result<Reply, SendFailure> {
         None,
     )
 }
-
-/// A fixture ACP agent: answers `initialize` and `session/new`, and for
-/// each prompt counts it in `prompts`, asks a permission, and finishes the
-/// prompt once the permission is answered.
-const ACP_AGENT: &str = r#"#!/bin/sh
-count="$1"
-n=0
-prompt=
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\("[^"]*"\).*/\1/p')
-  case "$line" in
-    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
-    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1"}}\n' "$id" ;;
-    *'"method":"session/prompt"'*)
-      n=$((n+1)); echo "$n" > "$count"; prompt=$id
-      printf '{"jsonrpc":"2.0","id":90%s,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t%s"},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"},{"optionId":"no","name":"Reject","kind":"reject_once"}]}}\n' "$n" "$n" ;;
-    *'"optionId":"yes"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt" ;;
-    *'"optionId":"no"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"prompt failed"}}\n' "$prompt" ;;
-    *'"method":"session/cancel"'*) echo cancel >> "$count.cancel" ;;
-    *'"outcome":"cancelled"'*) echo cancelled >> "$count.cancel"; printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$prompt" ;;
-  esac
-done
-"#;
 
 /// A fixture Claude Code in stream-json mode: each user message asks to
 /// run a tool; an allowed tool finishes the turn; an interrupt is noted.

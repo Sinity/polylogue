@@ -1,0 +1,3 @@
+{"sessions":[{"id":"codex:019a0000-0000-7000-8000-000000000009","kind":"main","messages":[{"id":null,"role":"user","at":"2026-03-01T10:00:02Z","parent":null,"text":"Two pictures."}]}],
+ "attachments":[{"name":null,"media_type":"image/png","stored_size":null,"failure":"invalid_base64"},{"name":null,"media_type":"image/png","stored_size":2,"failure":null}],
+ "counts":{"records":2,"used":{"response_item/message":1,"session_meta":1},"skipped":{},"unreadable":{}}}

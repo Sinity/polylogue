@@ -99,3 +99,37 @@ fn a_rebuild_reads_each_stored_byte_once() {
     );
     assert_eq!(rebuilt.messages_written, 40 * 30);
 }
+
+/// A file truncated to a prefix of its stored bytes and then written again
+/// on the same inode, still short of what is stored, holds only stored
+/// bytes: it keeps its chain and stores nothing (docs/archive.md, stored
+/// inputs).
+#[test]
+fn regrowth_after_truncation_within_the_stored_bytes_keeps_the_chain() {
+    use std::os::unix::fs::MetadataExt;
+    let w = ClaudeHome::new();
+    let (mut engine, _lock) = w.engine(64 << 20);
+    let lines: Vec<String> = (0..3)
+        .map(|n| user(&format!("u{n}"), "regrown", &format!("line {n}")))
+        .collect();
+    w.append("regrown.jsonl", &lines.concat());
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
+    let path = w.file("regrown.jsonl");
+    let inode = fs::metadata(&path).unwrap().ino();
+    let chains = || w.count("SELECT count(DISTINCT chain) AS n FROM inputs.revision");
+    assert_eq!(chains(), 1);
+
+    for prefix in [&lines[..1], &lines[..2]] {
+        fs::write(&path, prefix.concat()).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        let report = engine.run_until_idle().unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(
+            report.bytes_stored,
+            0,
+            "{} lines are stored bytes",
+            prefix.len()
+        );
+        assert_eq!(chains(), 1, "{} lines keep the chain", prefix.len());
+    }
+}

@@ -859,10 +859,19 @@ fn drain(mut app: StartedServers, handoff: bool) -> io::Result<()> {
     if handoff {
         app.runtime.daemon.requests.refuse();
         app.socket.request_stop();
+        if let Some(web) = &mut app.web {
+            web.request_stop();
+        }
         steps.next("finishing accepted requests for the next index");
         app.runtime.finish_requests();
     }
     app.runtime.stop_accepting();
+    // Both transports stop accepting before either is joined, so requests
+    // on each keep their reply paths until the one stop deadline.
+    app.socket.request_stop();
+    if let Some(web) = &mut app.web {
+        web.request_stop();
+    }
     steps.next("socket drain");
     let mut failure = app.socket.shutdown().err();
     if let Some(web) = &mut app.web {

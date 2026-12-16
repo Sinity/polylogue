@@ -130,6 +130,13 @@ fn hook_brief_records_one_delivery() {
     delivered(&d, &reply);
     after_queued_writes(&d);
     assert_eq!(deliveries(&d), 1);
+    // Its time is the daemon's own instant.
+    let request = crate::test_daemon::Call::new(
+        "rows",
+        serde_json::json!({"selection": "deliveries where at.precision:instant at.time_quality:intrinsic"}),
+    );
+    let listed = crate::test_answers::listing(request.answer(&d.daemon));
+    assert_eq!(listed.value().expect("a listing")["count"], 1);
     let reader = d.daemon.reads.reader().unwrap();
     let (row, body) = reader.delivery(&id).unwrap().unwrap();
     assert_eq!(body, text);
@@ -800,3 +807,5 @@ fn a_receipt_sent_while_the_writer_is_busy_is_committed_by_the_stop_and_read_by_
     );
     assert_eq!(status["pending_writes"]["delivery_outcomes"], 0);
 }
+
+mod restored;

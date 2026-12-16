@@ -31,30 +31,38 @@ use std::sync::Arc;
 pub struct Web {
     pub daemon: Arc<Daemon>,
     pub key: String,
-    pub token: String,
+    /// The access token every route but sign-in and the assets asks for.
+    /// Only a listener off loopback has one: on loopback the listener
+    /// admits only the operator's own processes, which is the same guard.
+    pub token: Option<String>,
     pub port: u16,
 }
 
 /// The listener as `status` reports it, set while the web reader serves.
 pub type Listening = Arc<std::sync::Mutex<Option<crate::protocol::status::WebListener>>>;
 
-/// Owns the HTTP runtime. Dropping it aborts network input in progress and
-/// joins blocking application handlers before the application itself stops.
+/// Owns the HTTP runtime. Stopping it stops accepting connections and lets
+/// requests in progress send their replies until the daemon's one stop
+/// deadline; then it aborts network input still in progress and joins
+/// blocking application handlers before the application itself stops.
 pub struct Server {
     /// What a browser opens, without the token.
     pub origin: access::Origin,
     listening: Listening,
-    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    stop: tokio::sync::watch::Sender<bool>,
     thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
     directory: std::path::PathBuf,
-    token: String,
+    token: Option<String>,
 }
 
 impl Server {
+    /// Stops accepting connections without waiting for those in progress.
+    pub fn request_stop(&self) {
+        self.stop.send_replace(true);
+    }
+
     pub fn shutdown(&mut self) -> std::io::Result<()> {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
+        self.request_stop();
         let result = self.thread.take().map_or(Ok(()), |thread| {
             thread
                 .join()
@@ -73,11 +81,11 @@ impl Server {
                 );
             }
         }
-        if std::fs::read_to_string(self.directory.join("token"))
-            .ok()
-            .as_deref()
-            == Some(&self.token)
-        {
+        // Another daemon may have written the files since; leave its own.
+        let ours = std::fs::read_to_string(self.directory.join("origin"))
+            .is_ok_and(|origin| origin == self.origin.to_string())
+            && std::fs::read_to_string(self.directory.join("token")).ok() == self.token;
+        if ours {
             let _ = std::fs::remove_file(self.directory.join("token"));
             let _ = std::fs::remove_file(self.directory.join("port"));
             let _ = std::fs::remove_file(self.directory.join("origin"));
@@ -107,6 +115,15 @@ pub struct Reader {
 }
 
 impl Reader {
+    /// Stops waiting for the address and stops the server accepting
+    /// connections, without waiting for requests in progress.
+    pub fn request_stop(&mut self) {
+        drop(self.stop.take());
+        if let Some(server) = self.serving.locked().as_ref() {
+            server.request_stop();
+        }
+    }
+
     pub fn shutdown(&mut self) -> std::io::Result<()> {
         drop(self.stop.take());
         if let Some(thread) = self.waiting.take() {
@@ -223,9 +240,18 @@ fn start_on(daemon: Arc<Daemon>, port: u16) -> std::io::Result<Server> {
         let _entered = runtime.enter();
         tokio::net::TcpListener::from_std(listener)?
     };
-    let token = match &daemon.config.http.token {
-        Some(token) => token.expose().to_owned(),
-        None => access::new_token()?,
+    // Off loopback the configuration requires a token file
+    // (`config::OFF_LOOPBACK`); on loopback the peer check guards instead.
+    let token = if bind.is_loopback() {
+        None
+    } else {
+        let token = daemon
+            .config
+            .http
+            .token
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other(crate::config::OFF_LOOPBACK))?;
+        Some(token.expose().to_owned())
     };
     let directory = daemon.config.paths.runtime_dir(&daemon.archive.root);
     let uid = access::my_uid().ok_or_else(|| std::io::Error::other("cannot read this uid"))?;
@@ -256,32 +282,66 @@ fn start_on(daemon: Arc<Daemon>, port: u16) -> std::io::Result<Server> {
         token: token.clone(),
         port,
     });
-    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
     let mut server = Server {
         origin: origin.clone(),
         listening: Arc::clone(&listening),
-        stop: Some(stop),
+        stop,
         thread: None,
         directory,
         token,
     };
-    access::write_access_files(&server.directory, &server.token, &origin)?;
+    access::write_access_files(&server.directory, server.token.as_deref(), &origin)?;
     *listening.locked() = Some(crate::protocol::status::WebListener {
         origin: origin.to_string(),
         tls: origin.tls,
         certificate_problem: None,
     });
+    let requests = web.daemon.requests.clone();
     server.thread = Some(polylogue_model::spawn_named("polylogue-http", move || {
+        let stop_deadline = || {
+            requests
+                .stop_deadline()
+                .unwrap_or_else(|| std::time::Instant::now() + crate::daemon::service::STOP_WAIT)
+        };
+        let stop_signal = {
+            let mut stopped = stopped.clone();
+            async move {
+                let _ = stopped.wait_for(|stop| *stop).await;
+            }
+        };
         let result = runtime.block_on(async move {
+            let serve = axum::serve(
+                OwnerListener::start(
+                    listener,
+                    std::net::SocketAddr::new(bind, port),
+                    uid,
+                    stop_request,
+                    acceptor,
+                    certificates,
+                ),
+                router(web).into_make_service_with_connect_info::<connection::Peer>(),
+            )
+            .with_graceful_shutdown(stop_signal)
+            .into_future();
+            let mut stopped = stopped;
+            // After the stop, connections in progress send their replies
+            // (a request the stop cancelled answers `shutting_down`) until
+            // the deadline the socket drain and the wait for running
+            // requests share.
+            let past_deadline = async move {
+                let _ = stopped.wait_for(|stop| *stop).await;
+                tokio::time::sleep_until(tokio::time::Instant::from_std(stop_deadline())).await;
+            };
             tokio::select! {
-                result = axum::serve(OwnerListener::start(listener, std::net::SocketAddr::new(bind, port), uid, stop_request, acceptor, certificates), router(web).into_make_service_with_connect_info::<connection::Peer>()).into_future() => result,
-                _ = stopped => Ok(()),
+                result = serve => result,
+                () = past_deadline => Ok(()),
             }
         });
-        // Async network tasks are aborted; requests answering in blocking
-        // tasks have been cancelled by the daemon's stop and get the
-        // daemon's bound to end.
-        runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+        // Network tasks still running at the deadline are aborted; blocking
+        // handlers, cancelled by the daemon's stop, get what is left of it.
+        runtime
+            .shutdown_timeout(stop_deadline().saturating_duration_since(std::time::Instant::now()));
         result
     })?);
     Ok(server)
@@ -428,7 +488,7 @@ pub fn router(web: Arc<Web>) -> Router {
 }
 
 /// The sign-in page and the static assets are open; everything else needs
-/// the token.
+/// the token where the listener has one.
 fn open_route(path: &str) -> bool {
     path == "/auth" || path.starts_with("/assets/")
 }
@@ -457,6 +517,9 @@ fn opens_a_page(headers: &HeaderMap) -> bool {
 }
 
 fn has_token(web: &Web, headers: &HeaderMap) -> bool {
+    let Some(token) = &web.token else {
+        return true;
+    };
     let bearer = bearer_token(headers);
     let cookie = access::cookie_token(
         headers.get(header::COOKIE).and_then(|v| v.to_str().ok()),
@@ -464,7 +527,7 @@ fn has_token(web: &Web, headers: &HeaderMap) -> bool {
     );
     bearer
         .or(cookie)
-        .is_some_and(|t| access::same_secret(t, &web.token))
+        .is_some_and(|t| access::same_secret(t, token))
 }
 
 /// Host check, credentials, POST origin check, and the headers every
@@ -480,7 +543,8 @@ async fn guarded(web: Arc<Web>, req: HttpRequest, next: Next) -> HttpResponse {
         |listen| listen.ip(),
     );
     let listen = std::net::SocketAddr::new(bind, web.port);
-    if !access::host_allowed(host, listen) {
+    let tls = web.daemon.config.http.tls.is_some();
+    if !access::host_allowed(host, listen, tls) {
         return http_refusal(
             &web,
             StatusCode::MISDIRECTED_REQUEST,
@@ -524,18 +588,18 @@ async fn guarded(web: Arc<Web>, req: HttpRequest, next: Next) -> HttpResponse {
     if req.method() == Method::POST {
         // Off loopback the reader's origin is the name the request reached;
         // under TLS its scheme is https.
-        let scheme = if web.daemon.config.http.tls.is_some() {
-            "https://"
-        } else {
-            "http://"
-        };
+        let scheme = if tls { "https://" } else { "http://" };
         let ok = origin
             .and_then(|o| o.strip_prefix(scheme))
             .is_some_and(|o| {
-                access::host_allowed(Some(o), listen)
-                    && (listen.ip().is_loopback() || Some(o) == host)
+                access::host_allowed(Some(o), listen, tls)
+                    && (listen.ip().is_loopback() || access::same_authority(o, host, tls))
             });
-        let bearer_only = origin.is_none() && bearer_token(headers).is_some();
+        // A browser always sends the origin of a POST; a client that is
+        // not a browser sends none and is admitted by the peer check on
+        // loopback, or by its bearer header.
+        let bearer_only =
+            origin.is_none() && (web.token.is_none() || bearer_token(headers).is_some());
         if !ok && !bearer_only {
             return http_refusal(
                 &web,
@@ -1022,13 +1086,17 @@ async fn day(
     answer_page(&strip, &details, || {
         let replies = std::array::from_fn(|i| &asked[i].answer.value().unwrap()["reply"]);
         let commands = std::array::from_fn(|i| asked[i].command.as_str());
-        pages::day(date, &replies, &commands).with_tool_call(asked[0].tool_call.clone())
+        let next = std::array::from_fn(|i| asked[i].answer.envelope.next.as_slice());
+        pages::day(date, &replies, &next, &commands).with_tool_call(asked[0].tool_call.clone())
     })
 }
 
 /// Sign-in is answered before any credential: its frame says nothing of
-/// the daemon.
-async fn auth_page() -> HttpResponse {
+/// the daemon. A listener without a token has nothing to sign in to.
+async fn auth_page(State(web): State<Arc<Web>>) -> HttpResponse {
+    if web.token.is_none() {
+        return Redirect::to("/").into_response();
+    }
     Html(pages::auth().render(&maud::html! {})).into_response()
 }
 
@@ -1063,7 +1131,10 @@ async fn auth_exchange(
             .into_response();
     }
     let token = form.map(|Form(form)| form.token).unwrap_or_default();
-    if !access::same_secret(&token, &web.token) {
+    let Some(expected) = &web.token else {
+        return (StatusCode::NOT_FOUND, "this reader needs no sign-in").into_response();
+    };
+    if !access::same_secret(&token, expected) {
         return (
             StatusCode::UNAUTHORIZED,
             "the access token is missing or stale",
@@ -1073,7 +1144,7 @@ async fn auth_exchange(
     let cookie = format!(
         "{}={}; Path=/; HttpOnly; SameSite=Strict{}",
         access::cookie_name(&web.key),
-        web.token,
+        expected,
         secure(&web)
     );
     let mut r = StatusCode::NO_CONTENT.into_response();

@@ -294,7 +294,10 @@ fn kind_left(m: &Measured, samples: &[Sample], now: Instant) -> KindLeft {
         Rates::Stalled(seconds) => {
             let span = minutes(seconds.max(60.) as u64);
             match m.kind {
-                WorkKind::SessionDetails | WorkKind::Search => {
+                WorkKind::SessionDetails => {
+                    format!("no {what} computed for {span} ({counted})")
+                }
+                WorkKind::Search => {
                     format!("the queue for {what} has not shrunk for {span} ({counted})")
                 }
                 WorkKind::Parsing => format!("no messages written for {span} ({counted})"),
@@ -440,12 +443,14 @@ fn rate_number(rate: f64) -> String {
 /// What a snapshot measures of each kind. Reading's pending messages are
 /// estimated from the stored bytes not read yet and the messages written
 /// per byte read in this run (from the first sample on); before any file is
-/// read in this run, from the archive's messages per byte read.
+/// read in this run, from the archive's messages per byte read. `summaries`
+/// is the sessions waiting for their summaries and those this process has
+/// applied.
 pub(crate) fn measure(
     files: Option<&polylogue_store::read::FileCounts>,
     archive_messages: Option<u64>,
     messages_written: u64,
-    summaries_pending: Option<u64>,
+    summaries: Option<(u64, u64)>,
     search_pending: Option<(u64, bool)>,
     work: &[polylogue_store::activity::Stage],
     previous: Option<&Samples>,
@@ -511,11 +516,13 @@ pub(crate) fn measure(
             });
         }
     }
-    // The difference between two samples is net drain, including arrivals.
-    if let Some(sessions) = summaries_pending.filter(|n| *n > 0) {
+    // Summaries applied, not the net change of the queue: a session still
+    // being written is marked again as soon as it is summarized, so a queue
+    // refilled as fast as it drains still shows the work done.
+    if let Some((sessions, finished)) = summaries.filter(|(n, _)| *n > 0) {
         measured.push(Measured {
             kind: WorkKind::SessionDetails,
-            done: -(sessions as f64),
+            done: finished as f64,
             pending: sessions as f64,
             estimated: false,
             at_least: false,
@@ -523,6 +530,7 @@ pub(crate) fn measure(
             read_bytes: 0,
         });
     }
+    // The difference between two samples is net drain, including arrivals.
     if let Some((texts, at_least)) = search_pending.filter(|(n, _)| *n > 0) {
         measured.push(Measured {
             kind: WorkKind::Search,

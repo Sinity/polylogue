@@ -186,3 +186,24 @@ fn a_reply_folds_the_files_of_every_origin_into_one_item() {
     );
     assert!(folded(Vec::new(), None).is_empty());
 }
+
+#[test]
+fn a_count_of_one_reads_in_the_singular() {
+    use MissingKind::*;
+    assert_eq!(
+        Missing::counted(SessionDetails, 1, false).sentence(),
+        "titles and message counts of 1 session are still being computed"
+    );
+    assert_eq!(
+        Missing::counted(SearchText, 1, false).sentence(),
+        "1 text is not in the search index yet, so a search can miss matches in it; search fills newest first"
+    );
+    assert_eq!(
+        Missing::files(FilesNotRead, "codex", 1).sentence(),
+        "1 codex file is stored but not parsed yet; it is being parsed now, newest first"
+    );
+    assert_eq!(
+        Missing::counted(SearchText, 2, false).sentence(),
+        "2 texts are not in the search index yet, so a search can miss matches in them; search fills newest first"
+    );
+}

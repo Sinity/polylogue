@@ -7,7 +7,9 @@ pub(crate) mod pages;
 
 use super::*;
 use polylogue_model::{CallOutcome, LINK_KIND_NAMES, LINK_REASON_NAMES, query_objects::RunOutcome};
-use polylogue_query::filter::{SpecialCondition, Test, TimeTest, closed_set_message};
+use polylogue_query::filter::{
+    FieldTest, Filter, SpecialCondition, Test, TimeTest, closed_set_message,
+};
 
 /// A special field's compile rule.
 pub(crate) type CustomFieldRule =
@@ -68,8 +70,14 @@ impl Call<'_, '_, '_> {
             .unwrap_or_default()
     }
 
-    fn unknown(&self) -> bool {
-        matches!(self.special(), Some(SpecialCondition::Unknown))
+    /// `F:unknown` is the field's `missing` test and `F:known` its
+    /// complement; `None` for any other value.
+    fn presence(&self, missing: impl FnOnce() -> String) -> Option<String> {
+        match self.special() {
+            Some(SpecialCondition::Unknown) => Some(missing()),
+            Some(SpecialCondition::Known) => Some(format!("NOT ({})", missing())),
+            _ => None,
+        }
     }
 
     fn bad(&self, value: String, message: String) -> QueryError {
@@ -126,6 +134,25 @@ pub(super) fn similar_misplaced(span: Span) -> QueryError {
 }
 
 impl Compiler<'_> {
+    /// A top-level `since:` or `until:` on sessions also bounds the
+    /// messages a measure reads. Conditions joined by AND narrow: the
+    /// latest start and the earliest end win. The window rounds as the
+    /// condition does, so a measure reads the messages of the sessions it
+    /// selects.
+    pub(super) fn measure_bound(&mut self, name: &str, t: &Time) {
+        match name {
+            "since" => {
+                let start = time::ceil_ms(t.start());
+                self.session_window.0 = Some(self.session_window.0.map_or(start, |s| s.max(start)));
+            }
+            "until" => {
+                let bound = time::ceil_ms(t.until_bound());
+                self.session_window.1 = Some(self.session_window.1.map_or(bound, |u| u.min(bound)));
+            }
+            _ => {}
+        }
+    }
+
     /// The similarities of the rows `where_sql` selects from `scope` to the
     /// `similar:` text, using the texts of each row's `unit`. A text's similarity is
     /// looked up for the selected rows' texts, never for the archive's
@@ -260,45 +287,64 @@ pub(crate) fn since(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
     }
     let t = x.time(c)?;
     if x.cx.answer().is_some() && x.unit == Unit::Sessions {
-        // Conditions joined by AND narrow: the latest start wins. The
-        // window rounds as the condition does, so a measure reads the
-        // messages of the sessions it selects.
-        let start = time::ceil_ms(t.start());
-        c.session_window.0 = Some(c.session_window.0.map_or(start, |s| s.max(start)));
+        c.measure_bound("since", &t);
     }
     let window = units::spec(x.unit)
         .since
         .ok_or_else(|| c.unknown_field(x.name, x.unit, x.span))?;
     if let Some(stored) = fields::time_window(x.unit, true, &x.scope.a) {
-        let test = c.time_test(
-            &stored,
-            time::TimePredicate::Overlap {
-                since: Some(t.start()),
-                until: None,
-            },
-            x.cx.requires_match(),
-        );
         if x.unit != Unit::ToolCalls {
-            return Ok(test);
+            return Ok(c.time_test(
+                &stored,
+                time::TimePredicate::Overlap {
+                    since: Some(t.start()),
+                    until: None,
+                },
+                x.cx.requires_match(),
+            ));
         }
-        // A call without a result has no known end: it overlaps the window
-        // when it began inside it, and otherwise may or may not have. A
-        // call's own time is its message's start, so where only matches
-        // count, the calls with a result are a range of the call's time
-        // widened by the longest message period, which tool_call_outcome_time
-        // (with an outcome) or tool_call_result_time seeks beside the calls
-        // without one.
+        // An answered call ends with its result: it overlaps the window
+        // when its result message's period does. A call without a result
+        // has no known end: it overlaps when it began inside the window,
+        // and otherwise may or may not have. Where only matches count, the
+        // answered calls are read from the result messages in the window,
+        // a range of message_period, joined back by tool_call_result.
         let call = &x.scope.a.t;
         let start = time::ceil_ms(t.start());
-        return Ok(match stored.longest() {
-            Some(longest) if x.cx.requires_match() => format!(
-                "(((({call}.result_message_id IS NULL) = 0 AND {call}.at >= {start} - {longest}) AND {test}) \
+        let result = Aliases {
+            m: format!("{call}_rm"),
+            ..x.scope.a.clone()
+        };
+        let reported =
+            fields::stored_time(Unit::Messages, "at", &result).expect("messages store their time");
+        let window = time::TimePredicate::Overlap {
+            since: Some(t.start()),
+            until: None,
+        };
+        let rm = &result.m;
+        let answered = if x.cx.requires_match() {
+            let reached = c.time_test(&reported, window, true);
+            format!(
+                "{call}.pk IN (SELECT {call}_rc.pk FROM message {rm} \
+                 JOIN tool_call {call}_rc ON {call}_rc.result_message_id={rm}.id AND {call}_rc.session_pk={rm}.session_pk \
+                 WHERE {reached})"
+            )
+        } else {
+            let reached = c.time_test(&reported, window, false);
+            format!(
+                "(SELECT {reached} FROM message {rm} WHERE {rm}.session_pk={call}.session_pk AND {rm}.id={call}.result_message_id)"
+            )
+        };
+        return Ok(if x.cx.requires_match() {
+            format!(
+                "(({call}.result_message_id IS NOT NULL AND {answered}) \
                  OR (({call}.result_message_id IS NULL) = 1 AND {call}.at >= {start}))"
-            ),
-            _ => format!(
-                "(CASE WHEN {call}.result_message_id IS NOT NULL THEN {test} \
+            )
+        } else {
+            format!(
+                "(CASE WHEN {call}.result_message_id IS NOT NULL THEN {answered} \
                  WHEN {call}.at >= {start} THEN 1 END)"
-            ),
+            )
         });
     }
     Ok(x.scope
@@ -310,8 +356,7 @@ pub(crate) fn since(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
 pub(crate) fn until(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
     let t = x.time(c)?;
     if x.cx.answer().is_some() && x.unit == Unit::Sessions {
-        let bound = time::ceil_ms(t.until_bound());
-        c.session_window.1 = Some(c.session_window.1.map_or(bound, |u| u.min(bound)));
+        c.measure_bound("until", &t);
     }
     let window = units::spec(x.unit)
         .until
@@ -330,6 +375,42 @@ pub(crate) fn until(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
     Ok(x.scope.a.expand(window).replace("{v}", &bound.to_string()))
 }
 
+impl Compiler<'_> {
+    /// The cutoff of an annotation selection's top-level `seen_by:`: its
+    /// rows' standing (`current`, `withdrawn`) is read as of then too, the
+    /// one interpretation its membership has.
+    pub(super) fn seen_by_cutoff(
+        &self,
+        selection: &polylogue_query::selection::Selection,
+    ) -> Result<Option<i64>, QueryError> {
+        fn top<'f>(filter: &'f Filter, out: &mut Vec<&'f Filter>) {
+            match filter {
+                Filter::All(all) => all.iter().for_each(|f| top(f, out)),
+                other => out.push(other),
+            }
+        }
+        if selection.unit != Unit::Annotations {
+            return Ok(None);
+        }
+        let mut conjuncts = vec![];
+        if let Some(filter) = &selection.filter {
+            top(filter, &mut conjuncts);
+        }
+        for filter in conjuncts {
+            if let Filter::Field(FieldTest {
+                field,
+                test: Test::Time(TimeTest::Within(at)),
+                ..
+            }) = filter
+                && field.declaration().name == "seen_by"
+            {
+                return Ok(Some(self.resolved(at).end_ms()?));
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// `seen_by:T`: what Polylogue had seen by T, read with today's
 /// parsers and prices. Rows count when their bytes were first
 /// seen by then; notes as each family stood then.
@@ -346,7 +427,7 @@ pub(crate) fn seen_by(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<Stri
                 c.annotation_cutoffs.push(end);
             }
             format!(
-                "EXISTS(SELECT 1 FROM temp.annotation_history ah WHERE ah.cutoff={end} AND ah.id={r}.id AND ah.root={r}.root AND ah.current=1)",
+                "EXISTS(SELECT 1 FROM temp.annotation_history ah WHERE ah.cutoff={end} AND ah.id={r}.id AND ah.root={r}.root AND ah.state='current')",
                 r = x.row()
             )
         }
@@ -405,8 +486,8 @@ pub(crate) fn changes_after(
 
 pub(crate) fn repo(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
     let s = x.s();
-    if x.unknown() {
-        return Ok(format!("({s}.repo IS NULL AND {s}.repo_root IS NULL)"));
+    if let Some(presence) = x.presence(|| format!("({s}.repo IS NULL AND {s}.repo_root IS NULL)")) {
+        return Ok(presence);
     }
     let mut parts = vec![];
     for v in x.values() {
@@ -420,8 +501,8 @@ pub(crate) fn repo(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String,
         let tail_git = c.text_param(&format!("%/{}.git", like_escape(&v)));
         parts.push(format!(
             "CASE WHEN {s}.repo IS NOT NULL OR {s}.repo_root IS NOT NULL THEN \
-             (COALESCE(lower(rtrim({s}.repo, '/')) = {p} OR lower(rtrim({s}.repo, '/')) LIKE {tail} ESCAPE '\\' \
-             OR lower({s}.repo) LIKE {tail_git} ESCAPE '\\', 0) OR COALESCE({s}.repo_root = {p}, 0)) END"
+             (COALESCE(pl_lower(rtrim({s}.repo, '/')) = {p} OR pl_lower(rtrim({s}.repo, '/')) LIKE {tail} ESCAPE '\\' \
+             OR pl_lower({s}.repo) LIKE {tail_git} ESCAPE '\\', 0) OR COALESCE({s}.repo_root = {p}, 0)) END"
         ));
     }
     // Ordinary repository names remain unknown without repository metadata.
@@ -534,7 +615,7 @@ pub(crate) fn pr(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, Q
         Some(repo) => {
             let p = c.text_param(&repo.to_lowercase());
             format!(
-                "EXISTS (SELECT 1 FROM pull_request_link pl WHERE pl.session_pk = {s}.pk AND pl.number = {n} AND lower(pl.repo) = {p})"
+                "EXISTS (SELECT 1 FROM pull_request_link pl WHERE pl.session_pk = {s}.pk AND pl.number = {n} AND pl_lower(pl.repo) = {p})"
             )
         }
         None => format!(
@@ -563,10 +644,12 @@ pub(crate) fn cwd(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, 
 
 pub(crate) fn model(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
     let s = x.s();
-    if x.unknown() {
-        return Ok(format!(
+    if let Some(presence) = x.presence(|| {
+        format!(
             "NOT EXISTS (SELECT 1 FROM message x WHERE x.session_pk = {s}.pk AND x.model IS NOT NULL)"
-        ));
+        )
+    }) {
+        return Ok(presence);
     }
     let vs: Vec<String> = x
         .values()
@@ -580,7 +663,7 @@ pub(crate) fn model(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
     // nor its NOT matches (three-valued).
     Ok(format!(
         "CASE WHEN EXISTS (SELECT 1 FROM message x WHERE x.session_pk = {s}.pk AND x.model IS NOT NULL) \
-         THEN EXISTS (SELECT 1 FROM message x WHERE x.session_pk = {s}.pk AND lower(x.model) IN ({})) END",
+         THEN EXISTS (SELECT 1 FROM message x WHERE x.session_pk = {s}.pk AND pl_lower(x.model) IN ({})) END",
         vs.join(", ")
     ))
 }
@@ -653,9 +736,9 @@ pub(crate) fn tag(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, 
         parts.push(format!(
             "EXISTS (SELECT 1 FROM authored.annotation tn JOIN authored.annotation_link tt ON tt.annotation = tn.id AND tt.role = 'about' \
              WHERE tn.kind = 'tag' AND tt.ref = 'session:' || {s}.id AND {} \
-             AND ((tn.key IS NULL AND lower(json_extract(tn.value,'$.value')) = {p}) \
-               OR lower(tn.key) || ':' || lower(json_extract(tn.value,'$.value')) = {p} \
-               OR (json_extract(tn.value,'$.value') IS NULL AND lower(tn.key) = {p})))",
+             AND ((tn.key IS NULL AND pl_lower(json_extract(tn.value,'$.value')) = {p}) \
+               OR pl_lower(tn.key) || ':' || pl_lower(json_extract(tn.value,'$.value')) = {p} \
+               OR (json_extract(tn.value,'$.value') IS NULL AND pl_lower(tn.key) = {p})))",
             fields::current_annotation("tn")
         ));
     }
@@ -700,11 +783,8 @@ pub(crate) fn parent(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<Strin
 
 pub(crate) fn root(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
     let root = crate::lineage::lineage_column_sql(&format!("{}.pk", x.s()), "root");
-    if x.unknown() {
-        return Ok(format!("{root} IS NULL"));
-    }
-    if matches!(x.special(), Some(SpecialCondition::Known)) {
-        return Ok(format!("{root} IS NOT NULL"));
+    if let Some(presence) = x.presence(|| format!("{root} IS NULL")) {
+        return Ok(presence);
     }
     Ok(c.session_reference(&root, "id", &x.value()?, false))
 }
@@ -823,8 +903,8 @@ pub(crate) fn tool_call_text(
 ) -> Result<String, QueryError> {
     let t = &x.scope.a.t;
     let name = x.name;
-    if x.unknown() {
-        return Ok(format!("{t}.{name} IS NULL"));
+    if let Some(presence) = x.presence(|| format!("{t}.{name} IS NULL")) {
+        return Ok(presence);
     }
     let mut parts = vec![];
     for v in x.values() {
@@ -864,7 +944,7 @@ pub(crate) fn mcp_server(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<S
         return Err(x.need_value());
     }
     Ok(format!(
-        "({t}.tool LIKE 'mcp\\_\\_%' ESCAPE '\\' AND instr(substr({t}.tool, 6), '__') > 0 AND lower(substr({t}.tool, 6, instr(substr({t}.tool, 6), '__') - 1)) IN ({}))",
+        "({t}.tool LIKE 'mcp\\_\\_%' ESCAPE '\\' AND instr(substr({t}.tool, 6), '__') > 0 AND pl_lower(substr({t}.tool, 6, instr(substr({t}.tool, 6), '__') - 1)) IN ({}))",
         vs.join(", "),
         t = x.scope.a.t
     ))

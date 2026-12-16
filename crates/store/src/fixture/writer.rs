@@ -517,6 +517,30 @@ impl WriterArchive {
         self.writer.summarize().expect("summarize");
     }
 
+    /// As [`WriterArchive::write_from`], the input an export of `format`
+    /// read by the export route, named by its bytes (`input` names only its
+    /// path).
+    pub fn write_export_from(
+        &mut self,
+        input: &str,
+        format: &str,
+        s: Session,
+        messages: Vec<Message>,
+    ) {
+        // An import is named by its complete bytes: those the commit stores
+        // for `records` records.
+        let records = messages.len() as u64;
+        let mut bytes = vec![b'r'; usize::try_from(records).unwrap()];
+        bytes.push(b'\n');
+        let id = polylogue_model::BlobHash::of(&bytes).to_string();
+        let path = format!("/p/{input}");
+        let output = session_output(s, messages, 0);
+        let mut batch = step(&id, format, &path, output, 0, records);
+        batch.input.route = polylogue_model::Route::Export;
+        self.write_step(batch, None, true);
+        self.writer.summarize().expect("summarize");
+    }
+
     /// As [`WriterArchive::write`], leaving the session behind: the derive
     /// step is the caller's.
     pub fn write_underived(&mut self, session: &str, messages: Vec<Message>) {
@@ -769,6 +793,19 @@ impl WriterArchive {
         self.flush_parses(derive);
     }
 
+    /// Ends the quiet interval of every pending summary, as if its session
+    /// had stopped changing long ago: the marks then count as missing work.
+    pub fn end_summary_quiet_intervals(&self) {
+        rusqlite::Connection::open(self.archive.paths.index_db())
+            .unwrap()
+            .execute(
+                "UPDATE summary_pending SET observed_at = -1,
+                   waiting_since = CASE WHEN waiting_since IS NULL THEN NULL ELSE -1 END",
+                [],
+            )
+            .unwrap();
+    }
+
     pub fn corrupt_document_block(&self, ordinal: u64) {
         let index = rusqlite::Connection::open(self.archive.paths.index_db()).unwrap();
         assert_eq!(
@@ -861,12 +898,40 @@ impl WriterArchive {
                 reference: polylogue_model::Reference::parse(target).expect("an annotation target"),
                 seen_hash: None,
                 quote: None,
+                reading_version: None,
             }],
         };
         self.writer
             .archive()
             .restore_annotation(fact, None)
             .expect("restore the annotation");
+        id
+    }
+
+    /// A revision of the page `root` named `name`, as another machine wrote
+    /// it through the restore path: beside a revision of the same root
+    /// written elsewhere, both are current (a conflict); its ID.
+    pub fn restore_page(&self, root: &str, name: &str, title: &str) -> String {
+        use polylogue_model::annotation::{AnnotationFact, AnnotationKind};
+        let at = self.next_request_time();
+        let id = crate::user_writes::new_request_id();
+        let fact = AnnotationFact {
+            id: id.clone(),
+            root: root.to_owned(),
+            kind: AnnotationKind::Page,
+            key: Some(name.to_owned()),
+            value: Some(serde_json::json!({ "title": title, "layout": "linear", "brief": "off" })),
+            author: polylogue_model::Author::Operator,
+            via: polylogue_model::authorship::Channel::Cli,
+            machine: "another-machine".into(),
+            created_at: Some(Timestamp::from_unix_ms(at).expect("a request time")),
+            valid_until: None,
+            links: vec![],
+        };
+        self.writer
+            .archive()
+            .restore_annotation(fact, None)
+            .expect("restore the page");
         id
     }
 

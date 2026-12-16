@@ -717,7 +717,10 @@ pub(super) fn page(
             Ok::<_, Error>(opened)
         })
         .transpose()?;
-    let reading = SessionReading::open(reader, request, operation, scope, opened.as_ref())?;
+    let mut reading = SessionReading::open(reader, request, operation, scope, opened.as_ref())?;
+    // The options as executed, with a relative `at` resolved, so a page's
+    // own links stay within this reading; the page budget counts them.
+    reading.header.options = Some(Box::new(request.options.clone()));
     let (page, marks) = cut::page(
         reader,
         services,

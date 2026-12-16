@@ -39,18 +39,12 @@ pub(crate) struct Projection {
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct State {
     value: Value,
-    /// Calls and failed calls of the shown messages that are not code
-    /// calls, and those that are.
-    calls: (i64, i64),
-    code_calls: (i64, i64),
-    /// A call of the session, shown or not, was run by a script.
-    script: bool,
 }
 
 impl OrderedSummary for Counts {
     type State = State;
     const NAME: &'static str = "counts";
-    const VERSION: i64 = 3;
+    const VERSION: i64 = 4;
 
     fn step(
         state: &mut State,
@@ -63,7 +57,6 @@ impl OrderedSummary for Counts {
                 state.value.compactions += i64::from(e.kind == "compaction");
             }
             SessionRow::Message(m) => {
-                state.script |= m.calls.iter().any(|c| c.run_by_script);
                 if m.own {
                     let v = &mut state.value;
                     let human = m.written_by == "human";
@@ -78,15 +71,6 @@ impl OrderedSummary for Counts {
                     v.model_words += model_words;
                     v.words += human_words + model_words;
                     v.thinking_messages += i64::from(m.blocks.iter().any(|b| b.kind == "thinking"));
-                    for call in &m.calls {
-                        let tally = if call.is_code() {
-                            &mut state.code_calls
-                        } else {
-                            &mut state.calls
-                        };
-                        tally.0 += 1;
-                        tally.1 += i64::from(call.outcome == "error");
-                    }
                 }
             }
         }
@@ -95,14 +79,9 @@ impl OrderedSummary for Counts {
 
     fn end(state: &State, cx: &Context<'_>, out: &mut Output) -> Result<()> {
         let mut value = state.value.clone();
-        let (calls, errors) = if state.script {
-            state.calls
-        } else {
-            (
-                state.calls.0 + state.code_calls.0,
-                state.calls.1 + state.code_calls.1,
-            )
-        };
+        // Which calls count depends on later rows (a code cell's result),
+        // so they are read whole, by the one rule every reader uses.
+        let (calls, errors) = counted_calls(cx.conn, cx.session_pk)?;
         value.tool_calls = calls;
         value.errors = errors;
         let tool_errors = if errors == 0 {
@@ -177,6 +156,18 @@ pub(crate) fn compute(conn: &Connection, pk: i64) -> Result<Value> {
         tool_calls,
         errors,
     })
+}
+
+/// The session's calls that count as actions, and the failed ones.
+fn counted_calls(conn: &Connection, pk: i64) -> Result<(i64, i64)> {
+    let calls = CountPopulation::Calls;
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT {} {}",
+            calls.aggregates(),
+            calls.source("=?1")
+        ))?
+        .query_row([pk], |r| <(_, _)>::try_from(r))?)
 }
 
 /// The session's counts: the stored ones when they are current, else

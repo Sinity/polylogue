@@ -28,6 +28,7 @@ pub(crate) mod chat_actions;
 mod commit_positions;
 pub mod completion;
 mod container_members;
+pub use container_members::UnstoredMember;
 mod content;
 pub mod context;
 pub(crate) mod cost;
@@ -418,7 +419,7 @@ impl StoreError {
             Self::ScopeChanged => Code::ScopeChanged,
             Self::IndexBuilding(_) => Code::IndexBuilding,
             Self::Conflict(_) => Code::Conflict,
-            Self::Stale { .. } => Code::Stale,
+            Self::Stale { .. } => Code::Conflict,
             Self::Ambiguous { .. } => Code::Ambiguous,
             Self::IncompleteParents(_) => Code::IncompleteParents,
             Self::NotFound(_) => Code::NotFound,

@@ -934,6 +934,133 @@ fn a_follow_shows_what_a_session_appends_and_ends_with_its_marks() {
 }
 
 #[test]
+fn a_follow_across_an_index_replacement_says_so_and_goes_on_from_the_new_index() {
+    let daemon = crate::test_daemon::start("followed before replacement");
+    let d = &daemon.daemon;
+    let mut stream = crate::socket::connect(&d.address().socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    stream
+        .write_all(
+            request_line(
+                "rows",
+                serde_json::json!({"selection":"sessions","steps":[{"verb":"read","follow":true}]}),
+                "follow-replacement",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut records = follow_records(stream.try_clone().unwrap());
+    let first = records
+        .by_ref()
+        .find(|record| record["kind"] == "marks")
+        .expect("the first look ends with its marks");
+    let before = first["marks"]["index_instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!before.is_empty(), "{first}");
+    let mut rebuild = crate::test_daemon::Call::new("rebuild-index", serde_json::json!({}));
+    rebuild.request.deadline = command_surface::Deadline::None;
+    crate::test_answers::ok(rebuild.answer(d));
+    let session = daemon.home.join(".claude/projects/-p/s1.jsonl");
+    let append = |uuid: &str, text: &str| {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&session)
+            .unwrap()
+            .write_all(polylogue_testkit::claude_user(uuid, "s1", text).as_bytes())
+            .unwrap();
+    };
+    append("u2", "appended across the replacement");
+    let replaced = records
+        .by_ref()
+        .find(|record| record["kind"] == "replaced")
+        .expect("the replacement is a line of its own");
+    let after = replaced["index_instance"].as_str().unwrap().to_owned();
+    assert_ne!(after, before, "{replaced}");
+    let marks = records
+        .by_ref()
+        .find(|record| record["kind"] == "marks")
+        .expect("the batch after the replacement ends with marks");
+    assert_eq!(marks["marks"]["index_instance"], after, "{marks}");
+    // Following goes on in the new index from its present state.
+    append("u3", "appended after the replacement");
+    let next = records
+        .by_ref()
+        .find(|record| record["kind"] == "message" && record["message"] == "claude-code:u3");
+    assert!(next.is_some(), "the next appended message was followed");
+    drop(records);
+    drop(stream);
+}
+
+#[test]
+fn a_follow_sends_a_whole_batch_to_a_client_that_reads_after_the_archive_goes_quiet() {
+    let mut daemon = crate::test_daemon::start("followed in bulk");
+    daemon.pause_notices();
+    let d = &daemon.daemon;
+    let mut stream = crate::socket::connect(&d.address().socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    stream
+        .write_all(
+            request_line(
+                "rows",
+                serde_json::json!({"selection":"sessions","steps":[{"verb":"read","follow":true}]}),
+                "follow-bulk",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut records = follow_records(stream.try_clone().unwrap());
+    assert!(
+        records.by_ref().any(|record| record["kind"] == "marks"),
+        "the first look ends with its marks"
+    );
+    // One commit brings more records than the socket holds; the client
+    // reads none of them until the archive has gone quiet.
+    const APPENDED: usize = 4_000;
+    let lines: String = (0..APPENDED)
+        .map(|n| polylogue_testkit::claude_user(&format!("bulk-{n}"), "s1", "bulk"))
+        .collect();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(daemon.home.join(".claude/projects/-p/s1.jsonl"))
+        .unwrap()
+        .write_all(lines.as_bytes())
+        .unwrap();
+    daemon.wait_for(|status| {
+        status["store"]["messages"]
+            .as_u64()
+            .is_some_and(|messages| messages > APPENDED as u64)
+    });
+    let last = format!("claude-code:bulk-{}", APPENDED - 1);
+    let mut seen = false;
+    let marks = records.by_ref().find(|record| {
+        seen |= record["kind"] == "message" && record["message"] == last.as_str();
+        seen && record["kind"] == "marks"
+    });
+    assert!(marks.is_some(), "the batch and its marks arrived whole");
+    drop(records);
+    drop(stream);
+}
+
+#[test]
+fn a_reply_waiting_for_its_client_does_not_hold_back_idle_priority_work() {
+    let daemon = daemon_with_a_large_session(1);
+    let d = &daemon.daemon;
+    let stalled = stalled_stream(d);
+    // Idle-priority work takes its turn while the reply still waits for
+    // its client to read.
+    let turn = d.requests.background().unwrap();
+    assert_eq!(d.requests.running(), 1, "the reply is still being sent");
+    drop(turn);
+    assert_eq!(last_event(stalled), "complete");
+}
+
+#[test]
 fn a_follow_whose_client_hangs_up_ends_at_once_and_waits_without_a_reader() {
     let mut daemon = crate::test_daemon::start("follow hang-up");
     // Nothing commits while the follow waits: only its client can end it.
@@ -1363,3 +1490,5 @@ fn writer_start_failure_holds_the_next_start_before_any_opening_step() {
     );
     assert_eq!(std::fs::read(path).unwrap(), report);
 }
+
+mod accept_failures;

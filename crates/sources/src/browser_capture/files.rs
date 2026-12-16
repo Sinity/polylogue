@@ -23,7 +23,7 @@ pub fn files(bytes: &[u8]) -> Result<Json, String> {
         body,
         &mut Sink::new(&mut output, &mut records, 0..bytes.len() as u64),
     );
-    records.finish().map_err(|e| e.to_string())?;
+    let counts = records.finish().map_err(|e| e.to_string())?;
     let event = output
         .events
         .iter()
@@ -33,6 +33,14 @@ pub fn files(bytes: &[u8]) -> Result<Json, String> {
     let provider = session.str("provider");
     let conversation = session.str("provider_session_id");
     let mut slots = event.and_then(|e| e.array("slots")).into_iter().flatten();
+    // The parser refused a provider conversation the capture does not name.
+    if let Some(reason) = counts
+        .unreadable
+        .keys()
+        .find_map(|key| key.strip_prefix("conversation: "))
+    {
+        return Err(reason.to_owned());
+    }
     if output.sessions.len() != 1 {
         return Err(NO_SINGLE_CONVERSATION.into());
     }
@@ -123,6 +131,12 @@ fn records(raw: &Json) -> HashMap<&str, Option<(String, &Json)>> {
     records
 }
 
+/// Where the sandbox link `url` first stands in `text` as a whole link, not
+/// as the start of a longer one.
+fn link_at(text: &str, url: &str) -> Option<usize> {
+    crate::chatgpt::sandbox_links(text).find_map(|(at, link)| (link == url).then_some(at))
+}
+
 /// Consume successive occurrences of each source value within its own
 /// field. A new text block cannot renumber either the field or its files.
 fn coordinate(
@@ -137,13 +151,11 @@ fn coordinate(
             .flatten()
             .enumerate()
         {
-            if let Some(start) = text.as_str().and_then(|s| s.find(url)) {
+            if let Some(start) = text.as_str().and_then(|s| link_at(s, url)) {
                 return Some((format!("/content/parts/{i}"), start as u64));
             }
         }
-        return msg["content"]
-            .str("text")?
-            .find(url)
+        return link_at(msg["content"].str("text")?, url)
             .map(|at| ("/content/text".into(), at as u64));
     }
     if file.url.is_some()

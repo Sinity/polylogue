@@ -56,6 +56,7 @@ fn kinds(lines: &[Line]) -> Vec<String> {
             Line::ToolCall { tool, call_id, .. } => {
                 format!("tool {tool} {}", call_id.as_deref().unwrap_or(""))
             }
+            Line::Replaced { .. } => "replaced".into(),
             Line::Marks { .. } => "marks".into(),
         })
         .collect()
@@ -99,6 +100,7 @@ fn following_shows_each_new_row_and_state_change_once() {
     assert_eq!(text, "00:00:00 s → waiting: permission");
     // Marks travel through the client and back unchanged.
     let marks = Marks {
+        index_instance: "instance".into(),
         sessions: [("s".to_owned(), mark)].into_iter().collect(),
     };
     let line = Line::Marks {

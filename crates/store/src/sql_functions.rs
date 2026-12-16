@@ -20,7 +20,7 @@
 //! - `pl_glob(text, pattern)`: the shared language's glob match;
 //! - `pl_random(text_key, decimal_seed)`: a seeded integer order value;
 //! - `pl_percentile(x, p)`, `pl_integer_percentile(x, p)`: nearest-rank
-//!   percentiles of the known values;
+//!   percentiles of the known values; a `p` outside 0 to 100 is refused;
 //! - `pl_day(ms)`, `pl_week(ms)`, `pl_month(ms)`, `pl_weekday(ms)`,
 //!   `pl_month_day(ms)`, `pl_hour(ms)`, `pl_year(ms)`: calendar labels and
 //!   numbers of an instant on the logical day ([`register_calendar`]);
@@ -319,6 +319,10 @@ struct Percentile<T> {
     order: fn(&T, &T) -> std::cmp::Ordering,
 }
 
+fn percentile_out_of_range(p: impl std::fmt::Display) -> rusqlite::Error {
+    rusqlite::Error::UserFunctionError(format!("percentile {p} lies outside 0 to 100").into())
+}
+
 impl<T> rusqlite::functions::Aggregate<(Vec<T>, u64), Option<T>> for Percentile<T>
 where
     T: rusqlite::types::FromSql
@@ -338,9 +342,15 @@ where
         }
         // Kept in thousandths of a percent: a whole percentile ranks
         // exactly, a fractional one at its thousandth rounded up.
+        // A percentile outside 0..=100 is refused, as the shared language's
+        // nearest_rank refuses it, never clamped to the nearest end.
         acc.1 = match ctx.get_raw(1) {
-            rusqlite::types::ValueRef::Integer(p) => p.clamp(0, 100) as u64 * 1000,
-            _ => (ctx.get::<f64>(1)?.clamp(0.0, 100.0) * 1000.0).ceil() as u64,
+            rusqlite::types::ValueRef::Integer(p @ 0..=100) => p as u64 * 1000,
+            rusqlite::types::ValueRef::Integer(p) => return Err(percentile_out_of_range(p)),
+            _ => match ctx.get::<f64>(1)? {
+                p if (0.0..=100.0).contains(&p) => (p * 1000.0).ceil() as u64,
+                p => return Err(percentile_out_of_range(p)),
+            },
         };
         Ok(())
     }

@@ -62,6 +62,7 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
     chrome, host, instance, outbox, log, scheduler: capturer.scheduler,
     baseline: (tabId, id, scope) => capturer.baseline(tabId, id, scope),
     capture: (tabId, confirm) => capturer.confirm(tabId, confirm),
+    reply: (tabId, turn) => capturer.reply(tabId, turn),
   });
 
   async function remember(provider, conversation, last) {
@@ -161,7 +162,7 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
     }
     const daemonUp = status.daemon === "running";
     const jobs = daemonUp ? (await host.call("rows", { selection: "import_jobs" }).catch(() => null))?.reply?.rows || [] : [];
-    const actions = daemonUp ? (await host.call("rows", { selection: "chat_actions where state:awaiting_approval" }).catch(() => null))?.reply?.rows || [] : [];
+    const actions = daemonUp ? (await host.call("rows", { selection: "chat_actions where state:(awaiting_approval|blocked)" }).catch(() => null))?.reply?.rows || [] : [];
     const { problems } = await session.get({ problems: [] });
     return {
       status,
@@ -173,7 +174,9 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
         ...jobs.filter((job) => !JOB_ENDED.includes(job.state)),
         ...jobs.filter((job) => JOB_ENDED.includes(job.state)).slice(0, JOBS_ENDED_SHOWN),
       ],
-      approvals: actions.filter((action) => action.state === "awaiting_approval"),
+      // Held turns, and actions a provider refused before submission: neither
+      // is sent until the operator answers.
+      approvals: actions.filter((action) => ["awaiting_approval", "blocked"].includes(action.state)),
       problems,
       settings: await settings(),
       version: chrome.runtime.getManifest().version,
@@ -214,6 +217,7 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
 
   async function tick() {
     await capturer.deliver().catch((error) => log(`Captures could not be stored: ${error.message}`));
+    await capturer.resumeFiles().catch((error) => log(`File retrieval: ${error.message}`));
     if (await reloadForHostRevision().catch(async (error) => {
       await log(`Extension could not reload: ${error.message}`);
       return false;

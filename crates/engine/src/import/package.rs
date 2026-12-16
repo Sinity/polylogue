@@ -101,19 +101,21 @@ impl PendingMember {
         archive: &HomePaths,
         mut source: impl Read,
         in_container: Option<InContainer>,
+        expected: u64,
     ) -> std::io::Result<Self> {
-        let (bytes, format) = polylogue_store::staging::prepare_write(archive, |output| {
-            // The longest container signature is four bytes. Feed them
-            // back into the encoder so these are exactly the staged bytes.
-            let mut magic = Vec::with_capacity(4);
-            source.by_ref().take(4).read_to_end(&mut magic)?;
-            std::io::copy(&mut magic.as_slice().chain(source), output)?;
-            Ok(Container::of(&path, &magic))
-        })
-        .map_err(|error| match error {
-            polylogue_store::StoreError::Io(error) => error,
-            error => std::io::Error::other(error),
-        })?;
+        let (bytes, format) =
+            polylogue_store::staging::prepare_write(archive, expected, |output| {
+                // The longest container signature is four bytes. Feed them
+                // back into the encoder so these are exactly the staged bytes.
+                let mut magic = Vec::with_capacity(4);
+                source.by_ref().take(4).read_to_end(&mut magic)?;
+                std::io::copy(&mut magic.as_slice().chain(source), output)?;
+                Ok(Container::of(&path, &magic))
+            })
+            .map_err(|error| match error {
+                polylogue_store::StoreError::Io(error) => error,
+                error => std::io::Error::other(error),
+            })?;
         Ok(Self {
             path,
             body: Received::Prepared(bytes),
@@ -142,6 +144,7 @@ impl PendingMember {
             &self.path,
             &mut bytes.reader().map_err(std::io::Error::other)?,
             named,
+            &mut Vec::new(),
         )?;
         if self.origin.is_none()
             && let Some(name) = named
@@ -170,10 +173,11 @@ impl PendingMember {
             Received::File(hash, facts) => {
                 // A package kept a top-level container as an opaque file.
                 let mut file = SourceFile::open(&self.path)?;
-                let (bytes, length) = polylogue_store::staging::prepare_write(archive, |output| {
-                    Ok(std::io::copy(&mut file, output)?)
-                })
-                .map_err(std::io::Error::other)?;
+                let (bytes, length) =
+                    polylogue_store::staging::prepare_write(archive, facts.size, |output| {
+                        Ok(std::io::copy(&mut file, output)?)
+                    })
+                    .map_err(std::io::Error::other)?;
                 unchanged(&file.0, facts, length)?;
                 if bytes.hash() != hash {
                     return Err(std::io::Error::other(
@@ -205,6 +209,9 @@ impl PendingMember {
 pub(super) enum Walked {
     Top(Vec<(PathBuf, polylogue_model::BlobHash)>),
     Member(Box<Member>),
+    /// A container's directory entries when none of its members was handed
+    /// on: the first directory is the place, the others ride with it.
+    Listing(Box<InContainer>),
 }
 
 /// Walks the files of `path` and hands each member to `sink` as soon as it
@@ -324,7 +331,7 @@ fn prepare_source(path: PathBuf, archive: &HomePaths) -> std::io::Result<Pending
         });
     }
     source.rewind()?;
-    let pending = PendingMember::prepare(path, archive, &mut source, None)?;
+    let pending = PendingMember::prepare(path, archive, &mut source, None, before.size)?;
     unchanged(&source.0, before, pending.identity().1)?;
     Ok(pending)
 }
@@ -595,9 +602,14 @@ fn expand(
                 ));
                 continue;
             }
-            let child =
-                PendingMember::prepare(child_path, archive, magic.as_slice().chain(limited), None)
-                    .map_err(read_failed)?;
+            let child = PendingMember::prepare(
+                child_path,
+                archive,
+                magic.as_slice().chain(limited),
+                None,
+                expected,
+            )
+            .map_err(read_failed)?;
             if child.identity().1 != expected {
                 return Err(wrong_length());
             }
@@ -643,6 +655,7 @@ fn expand(
                 archive,
                 &mut entry,
                 None,
+                length,
             )?;
             children.push((
                 ListedMember {
@@ -666,6 +679,20 @@ fn expand(
         unchanged(&descriptor, facts, facts.size)?;
     }
     let mut pending = Vec::new();
+    let place = |position, kind: &str, path_bytes, modified_at| InContainer {
+        container: hash,
+        format: container.format().into(),
+        container_length: length,
+        member_count,
+        position,
+        kind: kind.into(),
+        path_bytes,
+        stored_length: None,
+        checksum: None,
+        modified_at,
+        within: within.clone(),
+        directories: Vec::new(),
+    };
     for (listed, mut child) in children {
         child.in_container = Some(InContainer {
             container: hash,
@@ -679,19 +706,58 @@ fn expand(
             checksum: listed.checksum,
             modified_at: listed.modified_at,
             within: within.clone(),
-            directories: std::mem::take(&mut directories),
+            directories: Vec::new(),
         });
         pending.push(child);
     }
+    // The container's directory entries travel with the first of its
+    // members handed on, or with the first entry of a container nested in
+    // it, whichever order the members take.
+    let mut directories = Some(directories).filter(|directories| !directories.is_empty());
+    let mut carry = |walked: &mut Walked| {
+        let mut level = match walked {
+            Walked::Member(member) => member.in_container.as_mut(),
+            Walked::Listing(place) => Some(&mut **place),
+            Walked::Top(_) => None,
+        };
+        while let Some(place) = level {
+            if place.container == hash {
+                if let Some(directories) = directories.take() {
+                    place.directories.extend(directories);
+                }
+                break;
+            }
+            level = place.within.as_deref_mut();
+        }
+    };
     seen.ancestors.push(hash);
-    let walked = if let Container::Zip = container {
-        hand_on_zip(pending, &root, &mut file, archive, origin, seen, sink)
-    } else {
-        drop(file);
-        expand_members(pending, &root, archive, origin, seen, sink)
+    let walked = {
+        let mut sink = |mut walked: Walked| {
+            carry(&mut walked);
+            sink(walked)
+        };
+        if let Container::Zip = container {
+            hand_on_zip(pending, &root, &mut file, archive, origin, seen, &mut sink)
+        } else {
+            drop(file);
+            expand_members(pending, &root, archive, origin, seen, &mut sink)
+        }
     };
     seen.ancestors.pop();
-    walked
+    walked?;
+    // A container holding only directories still has its listing recorded.
+    if let Some(mut directories) = directories {
+        let first = directories.remove(0);
+        let mut listing = place(
+            first.position,
+            "directory",
+            first.path_bytes,
+            first.modified_at,
+        );
+        listing.directories = directories;
+        sink(Walked::Listing(Box::new(listing)))?;
+    }
+    Ok(())
 }
 
 /// A ZIP archive's second pass: its level classified, its files and nested
@@ -732,6 +798,7 @@ fn hand_on_zip(
             archive,
             member.take(place.length.saturating_add(1)),
             stub.in_container,
+            place.length,
         )?;
         if child.identity() != (place.hash, place.length) {
             return Err(std::io::Error::other(

@@ -1,6 +1,6 @@
 [package]
 name = "polylogue-testkit"
-description = "Test archives built through the real import path"
+description = "Test archives built through the real import path, and the shipped daemon driven as a black box"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,8 +10,12 @@ publish.workspace = true
 # whether selected alone or as part of the workspace.
 [dependencies]
 blake3.workspace = true
+clap = { workspace = true, features = ["derive"] }
+command-surface.workspace = true
+libc.workspace = true
 polylogue-engine = { workspace = true, features = ["faults", "fixture"] }
 polylogue-model = { workspace = true, features = ["fixture"] }
+polylogue-sandbox.workspace = true
 polylogue-store = { workspace = true, features = ["faults", "fixture"] }
 serde_json.workspace = true
 tempfile.workspace = true

@@ -12,7 +12,9 @@ Type-check a package and its tests with `cargo check --locked -p PACKAGE --tests
 
 For store unit tests use `cargo xtask test -p polylogue-store --lib`. These use the child-process helpers in `polylogue-sandbox` without building the engine or a second copy of the store. The query integration cases use archives built through the engine and share its test binary. Run them with `cargo xtask test -p polylogue-engine --test engine -E 'test(/^store::/)'`.
 
-Focused jobs use incremental compilation in the checkout's persistent target. The first build writes compiler state and later edits reuse it. The development shell calls rustc directly for these builds. Use `--cached` before the test selection for a shared compiler-cache build or `--target-dir /path/to/target` to select another target. Broad checks use the shared compiler cache.
+Focused jobs keep incremental compiler state in the checkout's persistent target. The shell runs incremental units directly and uses the shared compiler cache for eligible dependencies in the same build. Use `--cached` before the test selection to disable incremental compilation for a one-off batch, as broad checks do. Use `--target-dir /path/to/target` to select another target.
+
+For related edits, combine cases in a warm checkout, for example `cargo xtask test -p polylogue-store --lib -E 'test(first_case) | test(second_case)'`. Select the package and target first. A name filter alone can still build unrelated test binaries. For quick feedback, a recent pass on a nearby revision can justify skipping a rerun after an unrelated edit. Hosted checks cover the integrated changes.
 
 AgentCTL jobs that use the default development shell share its cached Nix environment within each checkout. The shell hook still runs for every job and selects the target and compiler wrapper. On machines without AgentCTL, the launcher uses `nix develop`.
 
@@ -46,9 +48,9 @@ Hosted jobs can reuse master's saved build for unchanged packages. On a master p
 
 ## Landing
 
-Resolve review threads after answering their findings, then mark the pull request ready. Apply `hold` and comment with the reason to keep it open. While the landing queue is running, let it merge the pull request. Its batch accepts open, green pull requests from this repository that target master and have no draft, hold, unresolved review or conflict. Forks are handled separately because hosted staging has repository secrets.
+Keep unfinished work as a draft; mark the pull request ready when it is. While the landing queue is running, let it merge the pull request. Its batch accepts open, green pull requests from this repository that target master and are neither drafts nor conflicting. Forks are handled separately because hosted staging has repository secrets.
 
-`cargo xtask land --queue` (devkit's landing script, which Sinex and the shared repository run too) takes up to eight ready pull requests oldest first and tests their combined tree on master's tip. It leaves out a pull request if it conflicts with an earlier one in the batch. Each hosted run records its exact staging branch, commit and requested revision. The queue waits for a new run to report those details before it trusts the result. On Linux with `flock`, a replacement controller in the same checkout can resume the hosted run for the same base, ordered source heads and staged trees. Independent controllers use separate staging branches and commits.
+The queue runs as the `land_queue` operation; do not start a second copy. `cargo xtask land --queue` (devkit's landing script, which Sinex and the shared repository run too) takes up to eight ready pull requests oldest first and tests their combined tree on master's tip. It leaves out a pull request if it conflicts with an earlier one in the batch. Each hosted run records its exact staging branch, commit and requested revision. The queue waits for a new run to report those details before it trusts the result. On Linux with `flock`, a second controller in the same repository exits; a replacement controller can resume the hosted run for the same base, ordered source heads and staged trees.
 
 After the check, changed or no longer ready pull requests wait for the next cycle. An unchanged green batch gets `check` on its heads and is squash-merged in order with the exact heads it tested. If master moved while the batch was tested, the queue tests again. A red batch splits in half. A single red pull request gets one numbered rerun. If that also fails, the queue posts a failed `check` on its head, comments with the failures and waits for its head to change. A pull request with nothing run on its head is listed as `no check`: GitHub runs no check on a branch that conflicts with master.
 
@@ -152,6 +154,8 @@ cargo xtask bench profile --tool samply cold --sample "$samples/1G-seed1" \
   --binary "${CARGO_TARGET_DIR:-target}/profiling/polylogue"
 samply load "$run_directory/profile.json.gz-0"
 ```
+
+Under perf, the run then folds each `perf.data-N` through `perf script` into `perf.folded-N` beside it: one line per distinct stack, outermost frame first, led by the kind of daemon thread that ran it (`parse` for `polylogue-parse-3`, `main` for the main thread), then its sample count, the input flame-graph tools take. `perf-hot.json` gives each kind of thread its share of the samples and its twenty hottest frames, by own samples and by samples anywhere on the stack. The daemon names its threads for the stage they run, so this is where each phase spends its CPU; the command prints it after the run's figures. When the tool is not on `PATH`, or `kernel.perf_event_paranoid` is above what it needs, the command refuses with that reason before anything runs and writes nothing.
 
 The development shell provides `perf`, `samply` and `sqlite3_analyzer` (table and index sizes of a kept archive's databases). At `perf_event_paranoid` 2, `--tool perf` records user-space cycles and user call chains for the daemon it launches. Samply needs 1 or lower. Kernel stacks and time spent off the CPU need a lower setting or `sudo` for that run. In hosted runs use the matching unstripped binary or matching build-ID debug output. Compare CPU stacks with the daemon's own phase times and the unit's I/O accounting, so time spent waiting for storage is visible.
 

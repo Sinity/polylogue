@@ -19,7 +19,7 @@ use crate::document::first_byte;
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("chatgpt", 7);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("chatgpt", 9);
 pub const EXPORT_PART: crate::origin::ParserPart =
     crate::origin::ParserPart::new("chatgpt-export", 2);
 
@@ -246,6 +246,16 @@ static MESSAGE_FIELDS: Fields = Fields::new(
         ("metadata.async_task_id", Rule::Read(T::String)),
         ("metadata.async_task_title", Rule::Read(T::String)),
         ("metadata.async_task_type", Rule::Read(T::String)),
+        (
+            "metadata.async_task_original_message_id",
+            Rule::Read(T::String),
+        ),
+        ("metadata.async_task_conversation_id", Rule::Read(T::String)),
+        ("metadata.async_task_created_at", Rule::Read(T::String)),
+        (
+            "metadata.is_async_task_result_message",
+            Rule::Read(T::Boolean),
+        ),
         ("recipient", Rule::Read(T::String)),
         ("channel", Rule::Kept("message attrs channel")),
     ],
@@ -685,8 +695,10 @@ impl<'a> Tree<'a> {
     }
 
     /// The call a `role: tool` node answers: the first ancestor that is
-    /// not itself a tool message. Several results of one call chain off
-    /// each other, and all of them answer the same call.
+    /// not itself a tool message, when that message is a tool call (it
+    /// addresses a recipient). Several results of one call chain off each
+    /// other, and all of them answer the same call. A result above which
+    /// stands a message that made no call answers no known call.
     fn answered_call(&self, node: &str) -> Option<&str> {
         let mut seen = HashSet::new();
         let mut at = self.parent(node);
@@ -694,7 +706,12 @@ impl<'a> Tree<'a> {
             if self.author_role(n) != Some("tool")
                 && let Some(name) = self.message_native(n)
             {
-                return Some(name);
+                let calls = self.author_role(n) != Some("user")
+                    && self.nodes[n]
+                        .get("message")
+                        .and_then(|m| m.str("recipient"))
+                        .is_some_and(|r| !r.is_empty() && r != "all");
+                return calls.then_some(name);
             }
             if !seen.insert(n) {
                 return None;
@@ -816,7 +833,7 @@ fn message(
         }
     }
 
-    if let Some(task) = research_task(meta) {
+    if let Some(task) = async_task(meta) {
         blocks.push(task);
     }
 
@@ -896,7 +913,11 @@ fn conversation_facts(conv: &Json, native: &str) -> Json {
     Json::Object(facts)
 }
 
-fn research_task(meta: &Json) -> Option<Block> {
+/// An asynchronous task's facts on the message that started it or carries
+/// its result. The kind is only what the source states, so an untyped
+/// result stays untyped; the originating request is named by its message ID
+/// even when that message is not in this input.
+fn async_task(meta: &Json) -> Option<Block> {
     let mut data = serde_json::Map::new();
     for (name, key) in [
         ("id", "async_task_id"),
@@ -907,11 +928,32 @@ fn research_task(meta: &Json) -> Option<Block> {
             data.insert(name.into(), Json::String(value.into()));
         }
     }
+    if let Some(request) = meta
+        .str("async_task_original_message_id")
+        .and_then(|native| message_id(ORIGIN, native))
+    {
+        data.insert("request".into(), Json::String(request.to_string()));
+    }
+    for (name, key) in [
+        ("conversation", "async_task_conversation_id"),
+        ("created_at", "async_task_created_at"),
+    ] {
+        if let Some(value) = meta.str(key).filter(|value| !value.is_empty()) {
+            data.insert(name.into(), Json::String(value.into()));
+        }
+    }
+    if meta
+        .get("is_async_task_result_message")
+        .and_then(Json::as_bool)
+        == Some(true)
+    {
+        data.insert("result".into(), Json::Bool(true));
+    }
     if data.is_empty() {
         return None;
     }
     Some(Block::Other {
-        type_name: "research_task".into(),
+        type_name: "async_task".into(),
         data: Json::Object(data),
     })
 }
@@ -1193,23 +1235,12 @@ fn metadata_attachments(meta: &Json, direction: AttachmentDirection) -> Vec<Bloc
 /// as its URL and the message and link as its source ID, since the
 /// provider's download takes both. A link to a directory names no file.
 fn sandbox_files(native: &str, blocks: &[Block]) -> Vec<Block> {
-    const LINK: &str = "sandbox:/mnt/data/";
     let mut links: Vec<&str> = Vec::new();
     for block in blocks {
         let Block::Text { text } = block else {
             continue;
         };
-        let mut rest = text.as_str();
-        while let Some(at) = rest.find(LINK) {
-            let link = &rest[at..];
-            let end = link
-                .find(|c: char| {
-                    c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | '<' | '>')
-                })
-                .unwrap_or(link.len());
-            // Prose punctuation after a bare link is not part of it.
-            let found = link[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '*', '`']);
-            rest = &link[end.max(LINK.len())..];
+        for (_, found) in sandbox_links(text) {
             if !found.ends_with('/') && !links.contains(&found) {
                 links.push(found);
             }
@@ -1227,6 +1258,24 @@ fn sandbox_files(native: &str, blocks: &[Block]) -> Vec<Block> {
             })
         })
         .collect()
+}
+
+/// The sandbox links in `text` (`sandbox:/mnt/data/report.md`), each with
+/// its byte position: a link ends at whitespace or closing markup, without
+/// prose punctuation after it.
+pub(crate) fn sandbox_links(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    const LINK: &str = "sandbox:/mnt/data/";
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let at = from + text[from..].find(LINK)?;
+        let link = &text[at..];
+        let end = link
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | '<' | '>'))
+            .unwrap_or(link.len());
+        let found = link[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '*', '`']);
+        from = at + end.max(LINK.len());
+        Some((at, found))
+    })
 }
 
 /// What a ChatGPT tool does, by the recipient name a message is addressed
@@ -1285,23 +1334,33 @@ fn tool_result(
     if let Some(shot) = content.get("screenshot").filter(|s| s.is_object()) {
         attachments.push(asset(shot, direction));
     }
-    for part in content
-        .array("parts")
-        .into_iter()
-        .flatten()
-        .filter(|p| p.is_object())
-    {
-        if let Block::Image(a) | Block::File(a) = part_block(part, direction) {
-            attachments.push(a);
+    // Each part decoded once, in order: text parts (strings and
+    // transcripts) make the output, media parts its attachments, and a part
+    // neither holds keeps the content as the result's data.
+    let mut texts: Vec<String> = Vec::new();
+    let mut unrepresented = false;
+    for part in content.array("parts").into_iter().flatten() {
+        match part {
+            Json::String(text) => texts.push(text.clone()),
+            part if part.is_object() => match part_block(part, direction) {
+                Block::Image(a) | Block::File(a) => attachments.push(a),
+                Block::Text { text } => texts.push(text),
+                _ => unrepresented = true,
+            },
+            _ => unrepresented = true,
         }
     }
     let browsing = web_result(kind, content);
     let output = match &browsing {
         Some(data) => data.str("text").map(str::to_owned),
+        None if content.array("parts").is_some() => {
+            let joined = texts.join("\n");
+            (!joined.is_empty()).then_some(joined)
+        }
         None => content_text(content),
     };
     let data = browsing.or_else(|| match kind {
-        "text" | "execution_output" | "multimodal_text" => None,
+        "text" | "execution_output" | "multimodal_text" if !unrepresented => None,
         _ => Some(content.clone()),
     });
     Block::ToolResult {

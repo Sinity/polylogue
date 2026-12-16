@@ -7,18 +7,22 @@ use query_language::{
     scope::{NodePath, Origin, Typing},
 };
 
-pub(super) fn normalize(query: &mut Query, typing: &Typing) -> Result<(), QueryError> {
-    visit(query, typing, NodePath::default(), true)
+pub(super) fn normalize(
+    query: &mut Query,
+    typing: &Typing,
+    origins: &[String],
+) -> Result<(), QueryError> {
+    visit(query, typing, NodePath::default(), Some(origins))
 }
 pub(super) fn check(query: &mut Query, typing: &Typing) -> Result<(), QueryError> {
-    visit(query, typing, NodePath::default(), false)
+    visit(query, typing, NodePath::default(), None)
 }
 
 fn visit(
     node: &mut Query,
     typing: &Typing,
     path: NodePath,
-    normalize: bool,
+    normalize: Option<&[String]>,
 ) -> Result<(), QueryError> {
     query_language::depth::deeper(|| {
         match &mut node.source {
@@ -77,7 +81,7 @@ fn condition(
     c: &mut Condition,
     typing: &Typing,
     path: NodePath,
-    normalize: bool,
+    normalize: Option<&[String]>,
 ) -> Result<(), QueryError> {
     query_language::depth::deeper(|| {
         let at = path.field("kind");
@@ -140,7 +144,7 @@ fn extension(
     arguments: &mut [ExtensionArgument],
     typing: &Typing,
     path: NodePath,
-    normalize: bool,
+    normalize: Option<&[String]>,
 ) -> Result<(), QueryError> {
     query_language::depth::deeper(|| {
         for (index, argument) in arguments.iter_mut().enumerate() {
@@ -170,19 +174,24 @@ fn comparison_value(
     operand: &NodePath,
     value: &mut Value,
     position: usize,
-    normalize: bool,
+    normalize: Option<&[String]>,
 ) -> Result<(), QueryError> {
     query_language::depth::deeper(|| {
-        let Some(typed) = typing.operand(operand) else {
+        // A field whose type stays unknown carries no declared kind to check;
+        // a path that names no operand is a mistake in this walk.
+        let Some(typed) = typing
+            .operand(operand)
+            .map_err(|missing| QueryError::invalid(missing.to_string()))?
+        else {
             return Ok(());
         };
-        if normalize {
+        if let Some(origins) = normalize {
             if let Origin::Catalog { unit, field } = &typed.result.origin
                 && let Some(unit) = Unit::from_name(unit)
                 && let Some(field) = crate::fields::lookup(unit, field)
                 && field.declaration().reference_argument
             {
-                reference_value(value, field, position)?;
+                reference_value(value, field, origins, position)?;
             }
             return Ok(());
         }
@@ -218,41 +227,47 @@ fn comparison_value(
     })
 }
 
-/// A reference value is compared in its canonical spelling. Text with no kind
+/// A reference value is compared in its canonical spelling, an origin's
+/// short session form included. Text with no kind
 /// or an unknown kind is left as written; a value that names a known kind and
 /// is malformed matches nothing and is refused.
 fn reference_value(
     value: &mut Value,
     field: crate::fields::FieldId,
+    origins: &[String],
     position: usize,
 ) -> Result<(), QueryError> {
     match value {
-        Value::Scalar { text, .. } => match polylogue_model::Reference::parse(text) {
-            Ok(polylogue_model::Reference::Annotation(revision))
-                if field == crate::fields::FieldId::AnnotationsRoot =>
-            {
-                *text = revision.root;
+        Value::Scalar { text, .. } => {
+            match polylogue_model::Reference::parse_with_origins(text, |prefix| {
+                origins.iter().any(|origin| origin == prefix)
+            }) {
+                Ok(polylogue_model::Reference::Annotation(revision))
+                    if field == crate::fields::FieldId::AnnotationsRoot =>
+                {
+                    *text = revision.root;
+                }
+                // Root IDs remain opaque. Only an annotation reference names the
+                // family through its public reference instead of its raw root ID.
+                _ if field == crate::fields::FieldId::AnnotationsRoot => {}
+                Ok(reference) => *text = reference.to_string(),
+                Err(
+                    polylogue_model::ReferenceError::NoKind(_)
+                    | polylogue_model::ReferenceError::UnknownKind(_),
+                ) => {}
+                Err(error) => {
+                    return Err(QueryError::BadValue {
+                        field: field.declaration().name.to_owned(),
+                        value: text.clone(),
+                        position,
+                        message: error.to_string(),
+                    });
+                }
             }
-            // Root IDs remain opaque. Only an annotation reference names the
-            // family through its public reference instead of its raw root ID.
-            _ if field == crate::fields::FieldId::AnnotationsRoot => {}
-            Ok(reference) => *text = reference.to_string(),
-            Err(
-                polylogue_model::ReferenceError::NoKind(_)
-                | polylogue_model::ReferenceError::UnknownKind(_),
-            ) => {}
-            Err(error) => {
-                return Err(QueryError::BadValue {
-                    field: field.declaration().name.to_owned(),
-                    value: text.clone(),
-                    position,
-                    message: error.to_string(),
-                });
-            }
-        },
+        }
         Value::Set { values } => {
             for value in values {
-                reference_value(value, field, position)?;
+                reference_value(value, field, origins, position)?;
             }
         }
         _ => {}

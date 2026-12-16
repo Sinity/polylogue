@@ -6,7 +6,7 @@
 
 import "../capture_state.js";
 import { ProviderScheduler } from "./provider.js";
-import { askPage, PageError } from "./tabs.js";
+import { askPage, chatTabs, PageError, providerOf } from "./tabs.js";
 
 const captureState = globalThis.polylogueCaptureState;
 const KIND = "browser_llm_session";
@@ -108,6 +108,14 @@ async function coversPage(snapshot, shown) {
   return true;
 }
 
+/** Whether the active branch ends in a finished reply after `turn`. */
+export function replySettled(snapshot, turn) {
+  const branch = activeBranch(snapshot);
+  const last = snapshot?.mapping?.[snapshot.current_node]?.message;
+  return Boolean(branch?.has(turn) && last && last.id !== turn
+    && last.author?.role === "assistant" && last.status === "finished_successfully");
+}
+
 function userTurns(snapshot) {
   return Object.values(snapshot?.mapping || {}).map((node) => node?.message)
     .filter((message) => message?.id && message.author?.role === "user");
@@ -187,6 +195,12 @@ export class Capturer {
     return { ids: userTurns(snapshot).map((message) => message.id), scope: page.info.scope ?? null, project: snapshot.gizmo_id ?? null };
   }
 
+  /** Captures the conversation a chat action wrote into; `settled` once
+   * its reply to `turn` is finished, with that capture's file retrieval. */
+  reply(tabId, { conversation, turn, scope }) {
+    return this.capture(tabId, "chatgpt", { id: conversation, reason: "chat action", scope, replyTo: turn });
+  }
+
   async confirm(tabId, confirm) {
     const deadline = Date.now() + 30_000;
     do {
@@ -198,7 +212,7 @@ export class Capturer {
     throw new CaptureError("provider_turn_receipt_timeout");
   }
 
-  async fetchAndStore(tabId, provider, { id = null, reason = "changed", force = false, confirm = null, before = null, scope = null, shown = null } = {}) {
+  async fetchAndStore(tabId, provider, { id = null, reason = "changed", force = false, confirm = null, before = null, scope = null, shown = null, replyTo = null } = {}) {
     const capturedAt = new Date();
     const page = await this.conversation(tabId, provider, id, scope, before, reason === "import_job");
     if (page.status !== 200) throw refused(page);
@@ -251,17 +265,32 @@ export class Capturer {
     // Resume interrupted retrieval only in the observed account. An older
     // receipt is independent of any newer observation of this conversation.
     for (const row of pending) if (!prior || row.key > prior.key) prior = row;
-    let item = !force && matching.find((row) => row.id === prior.id && row.fingerprint === fingerprint);
+    // A capture still waiting for the host is the latest observation; the
+    // next one is compared with it, not with an older acknowledged one.
+    const queued = (await this.outbox.queued(provider, conversation)).at(-1);
+    let item = null;
+    if (queued && (!prior || queued.key > prior.key)) {
+      if (!force && queued.scope === account && queued.fingerprint === fingerprint) {
+        const result = (await this.deliver()).get(queued.id);
+        if (!result?.receipt) {
+          return { outcome: result?.refused ? "refused" : "waiting", provider, conversation, confirmedTurn: null };
+        }
+        item = result;
+      }
+      prior = queued;
+    }
+    item ||= !force && matching.find((row) => row.id === prior.id && row.fingerprint === fingerprint);
     for (const row of matching) if (row !== item) this.retrieve(row, work);
     let outcome = "unchanged";
     if (force || !item) {
       if (!force && prior?.fingerprint === fingerprint) {
         const state = await this.held(provider, conversation);
         if (captureState.holdsCapture(state)) {
-          if (work.background && prior.receipt && [captureState.IN_ARCHIVE_FILES_DOWNLOADING, captureState.IN_ARCHIVE_FILES_MISSING].includes(state)) {
-            return { outcome, provider, conversation, observed, files: this.retrieve(prior, work) };
+          const settled = replyTo ? { settled: replySettled(snapshot, replyTo) } : {};
+          if ((work.background || replyTo) && prior.receipt && [captureState.IN_ARCHIVE_FILES_DOWNLOADING, captureState.IN_ARCHIVE_FILES_MISSING].includes(state)) {
+            return { outcome, provider, conversation, observed, files: this.retrieve(prior, work), ...settled };
           }
-          return { outcome, provider, conversation, observed, confirmedTurn: null };
+          return { outcome, provider, conversation, observed, confirmedTurn: null, ...settled };
         }
       }
       const { version, version_name: revision } = this.chrome.runtime.getManifest();
@@ -284,7 +313,7 @@ export class Capturer {
     }
     const files = this.retrieve(item, work);
     return { outcome, provider, conversation, confirmedTurn, evidence, observed, receipt: item.receipt, reported: item.reported,
-      ...(work.background && { files }) };
+      ...((work.background || replyTo) && { files }), ...(replyTo && { settled: replySettled(snapshot, replyTo) }) };
   }
 
   retrieve(item, work) {
@@ -302,16 +331,45 @@ export class Capturer {
     await Promise.all(this.downloading.values());
   }
 
+  /** Lists the files an accepted capture refers to, once. */
+  async listFiles(item) {
+    if (item.files) return;
+    const { receipt, conversation, provider, scope } = item;
+    const listed = await this.host.inspect(receipt);
+    if (listed.conversation?.provider !== provider || listed.conversation?.id !== conversation
+      || (listed.scope ?? null) !== scope || !Array.isArray(listed.files)) throw new CaptureError("wrong_capture");
+    item.files = listed.files.filter((file) => !file.inline).map((file) => ({ file, id: crypto.randomUUID() }));
+    await this.outbox.attempts(item);
+  }
+
+  /** Continues file retrieval for every accepted capture, including ones
+   * delivered after their page closed: a capture with no files is retired;
+   * downloads go through an open tab of the same provider, whose answers are
+   * checked against the capture's account. */
+  async resumeFiles() {
+    const unfinished = await this.outbox.unfinished();
+    if (!unfinished.length) return;
+    const tabs = await chatTabs(this.chrome);
+    for (const item of unfinished) {
+      if (this.downloading.has(item.id)) continue;
+      const tab = tabs.find((candidate) => providerOf(candidate.url) === item.provider);
+      if (tab) {
+        void this.retrieve(item, { tabId: tab.id, background: true });
+        continue;
+      }
+      try {
+        await this.listFiles(item);
+        if (item.files.every((attempt) => attempt.done)) await this.outbox.complete(item.id);
+      } catch (error) {
+        this.log(`File discovery for a ${item.provider} capture is waiting: ${error.code || error.message}`);
+      }
+    }
+  }
+
   async fetchFiles(item, work) {
     const { id, receipt, conversation, provider, scope } = item;
     const resumed = Boolean(item.files);
-    if (!item.files) {
-      const listed = await this.host.inspect(receipt);
-      if (listed.conversation?.provider !== provider || listed.conversation?.id !== conversation
-        || (listed.scope ?? null) !== scope || !Array.isArray(listed.files)) throw new CaptureError("wrong_capture");
-      item.files = listed.files.filter((file) => !file.inline).map((file) => ({ file, id: crypto.randomUUID() }));
-      await this.outbox.attempts(item);
-    }
+    await this.listFiles(item);
     let stored = false;
     for (const attempt of item.files) {
       if (attempt.done) continue;

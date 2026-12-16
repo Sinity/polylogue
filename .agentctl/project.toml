@@ -1,4 +1,6 @@
 schema = 1
+# Which pool an operation queues in, its deadline and unit limits are the
+# host's scheduling: Sinnix declares them (sinnix.services.agentctl.operations).
 [project]
 id = "polylogue"
 display_name = "Polylogue"
@@ -14,75 +16,64 @@ unset = ["CARGO_TARGET_DIR", "PYTHONPATH", "PYTHONHOME"]
 # state. Broad checks use the shared compiler cache.
 
 [operations.fast]
+source = "snapshot"
 description = "Formatting and strict Clippy"
 exec = ["dev/shell", "cargo", "run", "--locked", "--quiet", "-p", "xtask", "--", "fast"]
-pool = "compile"
 environment = { CARGO_INCREMENTAL = "0" }
 result = "exit"
-timeout_seconds = 1800
 
 [operations.compile]
+source = "snapshot"
 description = "Type-check while writing: selected packages and targets, e.g. -p <package> --tests; pass further Cargo check arguments"
 exec = ["dev/shell", "cargo", "check", "--locked"]
 arguments = "required"
-pool = "compile"
 result = "exit"
-timeout_seconds = 1800
 
 [operations.check]
+source = "snapshot"
 description = "Formatting, Clippy and all tests in one batch build: to reproduce a failure the hosted check reported, or to verify a batch of changes"
 exec = ["dev/verify", "check"]
-pool = "bulk"
 environment = { CARGO_INCREMENTAL = "0" }
 result = "exit"
-timeout_seconds = 7200
 cache = "none"
 
 [operations.scenarios]
+source = "snapshot"
 description = "End-to-end runs of the real daemon, CLI and MCP server over synthetic archives"
 exec = ["dev/shell", "cargo", "run", "--locked", "-p", "xtask", "--", "scenarios"]
-pool = "bulk"
 environment = { CARGO_INCREMENTAL = "0" }
 result = "exit"
-timeout_seconds = 1800
 cache = "none"
 
 [operations.focused]
+source = "snapshot"
 description = "Run selected tests incrementally. Optional --cached, --target-dir PATH or --disk-fixtures (override private tmpfs), then -p, a test target and -E"
 exec = ["dev/verify", "test"]
 arguments = "required"
-pool = "normal"
 environment = { CARGO_INCREMENTAL = "1", DEVKIT_RUN_RESULT = "json" }
 result = "json"
-timeout_seconds = 3600
 
 [operations.land_queue]
 description = "The landing queue: test ready pull requests in batches on master's tip and merge green batches (cargo xtask land --queue)"
 exec = ["dev/shell", "cargo", "run", "--locked", "--quiet", "-p", "xtask", "--", "land", "--queue"]
-# Long-lived and light (gh and git calls only): the pool for long-running
-# development dependencies, no time limit.
-pool = "service"
 result = "exit"
-timeout_seconds = 0
 cache = "none"
+# Two queues would test and land the same pull requests twice.
+singleton = true
 
 [operations.package]
 description = "Full locked Nix checks: package, source, modules and services"
 exec = ["nix", "flake", "check", "--print-build-logs"]
-pool = "bulk"
 environment = { CARGO_INCREMENTAL = "0" }
 result = "exit"
-timeout_seconds = 1800
 cache = "none"
 
 [operations.exec]
 description = "Run a command in the Nix development shell"
 exec = ["dev/shell"]
 arguments = "required"
-pool = "bulk"
 environment = { CARGO_INCREMENTAL = "0" }
 result = "exit"
-timeout_seconds = 1800
 cache = "none"
 
 [operations.measure]
@@ -90,27 +81,21 @@ description = "A measurement in the one-at-a-time measure queue: a benchmark (ca
 # Paid embedding calls stay off.
 exec = ["dev/shell", "env", "-u", "VOYAGE_API_KEY"]
 arguments = "required"
-pool = "measure"
 environment = { CARGO_INCREMENTAL = "0" }
 result = "exit"
-timeout_seconds = 10800
 cache = "none"
 
 [operations.fmt]
 description = "Format the workspace"
 exec = ["env", "CARGO_TARGET_DIR=target", "nix", "develop", ".#format", "--command", "cargo", "fmt", "--all"]
-pool = "interactive"
 result = "exit"
-timeout_seconds = 300
 cache = "none"
 
 [operations.lock]
 description = "Update selected Cargo.lock entries, e.g. -- -p serde"
 exec = ["env", "CARGO_TARGET_DIR=target", "dev/shell", "cargo", "update"]
 arguments = "required"
-pool = "interactive"
 result = "exit"
-timeout_seconds = 300
 cache = "none"
 
 [operations.extension]
@@ -118,25 +103,19 @@ environment = { CARGO_TARGET_DIR = "target" }
 description = "Run extension npm commands: ci, test -- <files>, run validate, run build"
 exec = ["dev/shell", "npm", "--prefix", "extension", "--cache", "extension/.npm-cache"]
 arguments = "required"
-pool = "normal"
 result = "exit"
-timeout_seconds = 900
 cache = "none"
 
 [operations.extension_package]
 description = "Build extension artifacts and check Nix formatting"
 exec = ["nix", "build", "--no-link", "--print-build-logs", "--print-out-paths", ".#polylogue-extension", ".#checks.x86_64-linux.nix-fmt"]
 environment = { CARGO_TARGET_DIR = "target" }
-pool = "normal"
 result = "exit"
-timeout_seconds = 900
 cache = "none"
 
 [operations.codex]
 description = "Run one Codex worker in this checkout: codex-worker <effort> <prompt-file> <output-schema> <output-dir> [model]"
 exec = ["codex-worker"]
 arguments = "required"
-pool = "codex"
 result = "exit"
-timeout_seconds = 28800
 cache = "none"

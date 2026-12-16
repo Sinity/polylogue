@@ -629,10 +629,14 @@ fn dry_run_classifies_members_and_stores_nothing() {
         .iter()
         .map(|member| (member.path.clone(), member.class.as_str()))
         .collect();
-    assert_eq!(classes, [(path, "parsed"), (unknown.clone(), "refused")]);
+    assert_eq!(
+        classes,
+        [(path.clone(), "parsed"), (unknown.clone(), "refused")]
+    );
     assert_eq!(report.refused.len(), 1);
     assert_eq!(report.refused[0].path, unknown);
-    assert!(report.imported.is_empty() && report.already_stored.is_empty());
+    assert_eq!(report.imported, [path]);
+    assert!(report.already_stored.is_empty());
     assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.input"), 0);
 }
 

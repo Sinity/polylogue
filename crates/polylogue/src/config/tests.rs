@@ -444,7 +444,7 @@ fn outlets_use_typed_arguments_and_stable_resolved_identity() {
         Error::Invalid(message) => assert_eq!(
             message,
             format!(
-                "{}: TOML parse error at line 2, column 1\n  |\n2 | route='command'\n  | ^^^^^\nunknown field `route`, expected `away_command` or `deadline_ms`\n",
+                "{}: TOML parse error at line 2, column 1\n  |\n2 | route='command'\n  | ^^^^^\nunknown field `route`, expected one of `away_command`, `open_command`, `deadline_ms`\n",
                 path.display()
             )
         ),
@@ -817,4 +817,27 @@ fn the_explicit_runtime_overrides_the_login_temporary_directory() {
         Paths::resolve(&env).unwrap().runtime,
         Path::new("/example/runtime")
     );
+}
+
+#[test]
+fn a_named_configuration_that_does_not_exist_is_refused_by_its_path() {
+    let root = tempfile::tempdir().unwrap();
+    let process = process(root.path());
+    let refused = loaded(
+        &process,
+        Overrides {
+            config_file: Some("absent/polylogue.toml".into()),
+            ..Overrides::default()
+        },
+    )
+    .err()
+    .expect("a named configuration that does not exist is refused");
+    assert!(
+        matches!(&refused, Error::File { path, source }
+            if *path == root.path().join("absent/polylogue.toml")
+                && source.kind() == std::io::ErrorKind::NotFound),
+        "{refused}"
+    );
+    // The conventional file stays optional.
+    assert!(loaded(&process, Overrides::default()).is_ok());
 }

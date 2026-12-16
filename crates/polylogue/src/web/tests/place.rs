@@ -69,12 +69,8 @@ fn results_page_both_ways_and_say_which_rows_they_show() {
 
         let second = page(&r, &link(&first, "Next").unwrap()).await;
         assert_eq!(range(&second), format!("Rows {}–{}", size + 1, 2 * size));
-        let first_call = linked_request(&link(&second, "First").unwrap());
-        assert_eq!(
-            first_call.arguments,
-            serde_json::json!({"selection":"messages","fields":["+messages"]})
-        );
-        assert_eq!(first_call.cursor, None);
+        // The second page's way back already is the first page.
+        assert_eq!(link(&second, "First"), None);
         // Back from the second page is the first page's rows and range.
         let start = page(&r, &link(&second, "Previous").unwrap()).await;
         assert_eq!(rows(&start), rows(&first));
@@ -99,6 +95,12 @@ fn results_page_both_ways_and_say_which_rows_they_show() {
             rows(&page(&r, &link(&back, "Next").unwrap()).await),
             rows(&third)
         );
+        let first_call = linked_request(&link(&third, "First").unwrap());
+        assert_eq!(
+            first_call.arguments,
+            serde_json::json!({"selection":"messages","fields":["+messages"]})
+        );
+        assert_eq!(first_call.cursor, None);
         assert_eq!(
             rows(&page(&r, &link(&third, "First").unwrap()).await),
             rows(&first)
@@ -459,6 +461,30 @@ fn session_range_jumps_keep_historical_annotations() {
     });
 }
 
+/// A session's jumps keep the reading's display choices and the instant a
+/// relative `at` resolved to, replacing only the range.
+#[test]
+fn session_jumps_keep_the_reading_they_were_read_from() {
+    let r = reader();
+    rt().block_on(async {
+        let body = page(&r, "/s/claude-code%3As1?show=inherited&at=today").await;
+        let jumps = html_elements(&body, "<nav class=\"read-jumps\"", "</nav>")[0];
+        let start = link(jumps, "Start").unwrap();
+        assert!(start.contains("show=inherited"), "{start}");
+        assert!(!start.contains("at=today"), "{start}");
+        let at = start
+            .split("at=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap();
+        assert!(at.starts_with("20"), "the resolved instant: {start}");
+        let form = html_elements(jumps, "<form method=\"get\" action=\"/s/", "</form>")[0];
+        assert!(form.contains("name=\"show\" value=\"inherited\""), "{form}");
+    });
+}
+
 #[test]
 fn only_the_page_asked_for_is_where_sign_in_returns_to() {
     let r = reader();
@@ -518,13 +544,13 @@ fn listing_links_execute_with_the_accepted_options_and_exact_identity() {
         let first = page(&r, tail).await;
         let next = link(&first, "Next").unwrap();
         let accepted = linked_request(tail);
-        assert_eq!(linked_request(&link(&first, "Rerun").unwrap()), accepted);
         let mut continued = linked_request(&next);
         let cursor = continued.cursor.take().expect("signed cursor");
         assert_eq!(continued, accepted);
         let second = page(&r, &next).await;
         assert_eq!(range(&second), "Rows 2–2");
-        assert_eq!(linked_request(&link(&second, "First").unwrap()), accepted);
+        // Its previous page is the first, so it needs no separate link.
+        assert_eq!(link(&second, "First"), None);
         let previous = link(&second, "Previous").unwrap();
         let mut back = linked_request(&previous);
         assert_ne!(back.cursor.take().unwrap(), cursor);

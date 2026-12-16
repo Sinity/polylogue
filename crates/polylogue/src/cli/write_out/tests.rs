@@ -517,7 +517,9 @@ fn a_client_read_deadline_keeps_the_timeout_and_next_request() {
             }
             assert_eq!(
                 error.hint.as_deref(),
-                Some("rerun with `--deadline none`, or narrow to one session")
+                Some(
+                    "rerun without a deadline (`deadline: null`; `--deadline none` on the command line), or narrow to one session"
+                )
             );
             assert_eq!(answer.envelope.next.len(), 1);
             let mut expected = call;

@@ -44,6 +44,11 @@ struct Snapshot {
     unpriced_read: std::time::Instant,
     /// What the index has not caught up on.
     missing: polylogue_store::Result<Vec<Missing>>,
+    /// When each pending summary not in `missing`, because its session was
+    /// still changing, becomes due (Unix ms): a reply composed later counts
+    /// those past due without a commit to read the snapshot again, so a
+    /// stuck summary worker shows.
+    summaries_due: Vec<i64>,
     /// Every stored file's state by origin.
     files: Result<polylogue_store::read::FileCounts, String>,
     /// Some of the chains whose parse failed, with the reasons their
@@ -68,7 +73,10 @@ impl Snapshot {
         let text = |error: polylogue_store::StoreError| error.to_string();
         let scope = reader.scope_token();
         // Measures the counts once; the file counts reuse it.
-        let missing = reader.missing(&contracts);
+        let (missing, summaries_due) = match reader.missing_and_summaries_due(&contracts) {
+            Ok(now) => (Ok(now.missing), now.summaries_due),
+            Err(error) => (Err(error), Vec::new()),
+        };
         let files = reader.file_counts(&contracts).map_err(text);
         let _ = reader.restart();
         let missing_context = crate::hook::missing_context(reader).ok();
@@ -117,6 +125,7 @@ impl Snapshot {
             missing_context,
             store,
             notices,
+            summaries_due,
             running,
             quota,
             unpriced_models,
@@ -237,7 +246,12 @@ impl StatusSnapshot {
                 snapshot.files.as_ref().ok(),
                 store.map(|store| store.messages),
                 polylogue_store::writer::record().messages,
-                store.map(|store| store.summaries_pending),
+                snapshot.missing.as_ref().ok().map(|missing| {
+                    (
+                        session_details(missing),
+                        polylogue_store::writer::record().summaries_finished,
+                    )
+                }),
                 store.map(|store| (store.search_pending, store.search_pending_is_minimum)),
                 &polylogue_store::activity::stages(),
                 Some(&progress),
@@ -415,6 +429,41 @@ fn with_stage_time_left(missing: &mut [Missing], stages: &[Stage]) {
     }
 }
 
+/// How long after a snapshot was read the headline still says up to date
+/// while the writer commits after it. Live sessions commit continuously, so a
+/// snapshot that shows every commit is rarely read; one is read again at
+/// most [`REFRESH_GAP`] after the last ended, and this allows that and as
+/// long again for the read itself.
+const CAUGHT_UP_WITHIN_MS: i64 = 2 * REFRESH_GAP.as_millis() as i64;
+
+/// The sessions whose details `missing` counts as still being computed.
+fn session_details(missing: &[Missing]) -> u64 {
+    missing
+        .iter()
+        .find(|item| item.kind == polylogue_model::missing::MissingKind::SessionDetails)
+        .and_then(|item| item.count)
+        .unwrap_or(0)
+}
+
+/// `missing` with the pending summaries of `due` (Unix ms) that are due by
+/// `now` counted among the session details still being computed.
+fn with_summaries_due(mut missing: Vec<Missing>, due: &[i64], now: i64) -> Vec<Missing> {
+    use polylogue_model::missing::MissingKind;
+    let late = due.iter().filter(|at| **at <= now).count() as u64;
+    if late == 0 {
+        return missing;
+    }
+    match missing
+        .iter_mut()
+        .find(|item| item.kind == MissingKind::SessionDetails)
+    {
+        Some(item) if !item.at_least => item.count = Some(item.count.unwrap_or(0) + late),
+        Some(_) => {}
+        None => missing.push(Missing::counted(MissingKind::SessionDetails, late, false)),
+    }
+    missing
+}
+
 /// The problems status names from the file counts: files that could not be
 /// read, of an origin this version does not know, or of a kind an origin's
 /// reader does not read. Files of a tool with no reader yet are counted in
@@ -476,9 +525,12 @@ fn compose(
     let (vectors, vectors_error) = split(vectors);
     let work = shown_work(polylogue_store::activity::stages(), details);
     let mut problems = Vec::new();
-    let mut missing = match snapshot.map(|snapshot| &snapshot.missing) {
-        Some(Ok(missing)) => d.missing_at(missing.clone(), &loop_status),
-        Some(Err(problem)) => {
+    let mut missing = match snapshot.map(|snapshot| (&snapshot.missing, snapshot)) {
+        Some((Ok(missing), snapshot)) => d.missing_at(
+            with_summaries_due(missing.clone(), &snapshot.summaries_due, now),
+            &loop_status,
+        ),
+        Some((Err(problem), _)) => {
             problems.push(format!("what the index has not caught up on: {problem}"));
             Vec::new()
         }
@@ -579,6 +631,7 @@ fn compose(
         figures_from,
         changes,
         caught_up: false,
+        caught_up_recently: false,
         sources: None,
         missing: Vec::new(),
         time_left,
@@ -605,18 +658,22 @@ fn compose(
         recent_log: recent_log(whole_log, details),
         threads: Vec::new(),
         slow_statements: Vec::new(),
+        slow_reads: Vec::new(),
     };
     if let Some(snapshot) = snapshot {
         fill_from_snapshot(d, &mut status, snapshot, details, now, &mut problems);
-        status.caught_up = !status.loop_status.busy
+        let settled = !status.loop_status.busy
             && snapshot.missing.is_ok()
             && status.store.is_some()
             && status
                 .files
                 .as_ref()
                 .is_some_and(|files| !files.from_previous_run)
-            && !polylogue_model::missing::degrades(&missing)
-            && snapshot.commits_read >= d.writer().commits_made();
+            && !polylogue_model::missing::degrades(&missing);
+        status.caught_up = settled && snapshot.commits_read >= d.writer().commits_made();
+        status.caught_up_recently = settled
+            && !status.caught_up
+            && now.saturating_sub(snapshot.read_at.unix_ms()) <= CAUGHT_UP_WITHIN_MS;
     }
     status.missing = missing;
     finish(status, whole_log, details, problems)
@@ -740,7 +797,7 @@ fn fill_from_snapshot(
     status.session_starts_without_context = snapshot.missing_context.clone();
 }
 
-/// Adds the threads and slow statements to `status`, with each worker's
+/// Adds the threads, slow reads and slow statements to `status`, with each worker's
 /// problem among the problems, and gives the reply its outcome: degraded by
 /// a problem or by missing work, with the missing work's notes as notes.
 fn finish(
@@ -750,6 +807,7 @@ fn finish(
     mut problems: Vec<String>,
 ) -> command_surface::Answer<crate::protocol::status::Answer> {
     status.threads = polylogue_store::activity::threads(crate::protocol::status::STATEMENTS_AFTER);
+    status.slow_reads = crate::daemon::execution::slow_reads();
     if whole_log {
         status.slow_statements = polylogue_store::activity::slow_statements();
     }
@@ -880,7 +938,9 @@ fn recent_log(whole: bool, details: bool) -> Vec<polylogue_store::log::Record> {
 
 /// The stages an answer carries: all of them with `--details`; otherwise
 /// every running stage, and of those that ended in the last minute only the
-/// newest of each name, without its parts (their times are in the log).
+/// newest of each name, without its parts (their times are in the log). A
+/// running stage's parts are shown the same way: a stage that runs one part
+/// per session or file shows each part name once, not one line per run.
 fn shown_work(
     stages: Vec<polylogue_store::activity::Stage>,
     details: bool,
@@ -888,16 +948,30 @@ fn shown_work(
     if details {
         return stages;
     }
-    let mut shown: Vec<polylogue_store::activity::Stage> = Vec::new();
-    for mut stage in stages.into_iter().rev() {
+    let mut shown = newest_ended_of_each_name(stages);
+    for stage in &mut shown {
         if stage.ended.is_some() {
-            if shown
+            stage.children.clear();
+        } else {
+            let children = std::mem::take(&mut stage.children);
+            stage.children = newest_ended_of_each_name(children);
+        }
+    }
+    shown
+}
+
+/// `stages` in their order, with only the newest ended stage of each name.
+fn newest_ended_of_each_name(
+    stages: Vec<polylogue_store::activity::Stage>,
+) -> Vec<polylogue_store::activity::Stage> {
+    let mut shown: Vec<polylogue_store::activity::Stage> = Vec::new();
+    for stage in stages.into_iter().rev() {
+        if stage.ended.is_some()
+            && shown
                 .iter()
                 .any(|kept| kept.ended.is_some() && kept.name == stage.name)
-            {
-                continue;
-            }
-            stage.children.clear();
+        {
+            continue;
         }
         shown.push(stage);
     }

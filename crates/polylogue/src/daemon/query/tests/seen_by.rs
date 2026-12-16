@@ -46,3 +46,40 @@ fn seen_by_reads_the_rows_polylogue_had_then() {
     let refused = query(&home, &format!("sessions where seen_by:{then}")).unwrap_err();
     assert_eq!(refused.code(), "invalid_query");
 }
+
+/// A note written and then withdrawn, read as of between the two: as it
+/// stood then, current and not withdrawn, in its membership, its
+/// projected standing and a condition on it alike.
+#[test]
+fn an_annotation_read_as_of_a_time_stands_as_it_stood_then() {
+    let w = morrow();
+    // The fixture's requests are a millisecond apart: read as of the
+    // note's own time, before its withdrawal.
+    w.note(
+        "note",
+        None,
+        Some("an early note"),
+        "session:claude-code:7f3a2c10-0002-4000-8000-000000000002",
+    );
+    let note = q(&w, "annotations where kind:note")["rows"][0].clone();
+    let reference = note["reference"].as_str().unwrap().to_owned();
+    let written = note["created_at"].as_str().unwrap().to_owned();
+    w.user(polylogue_model::user::UserWrite::WithdrawAnnotations {
+        targets: vec![polylogue_model::Reference::parse(&reference).unwrap()],
+        reason: None,
+    })
+    .unwrap();
+    assert_eq!(q(&w, "annotations where kind:note")["outcome"], "empty");
+    let then = format!("annotations where kind:note seen_by:{written}");
+    let v = q(
+        &w,
+        &format!("{then} | fields reference, current, withdrawn"),
+    );
+    assert_eq!(
+        v["rows"],
+        json!([{"reference": reference, "current": true, "withdrawn": false}]),
+        "{v}"
+    );
+    assert_eq!(q(&w, &format!("{then} current:true"))["count"], 1);
+    assert_eq!(q(&w, &format!("{then} withdrawn:true"))["outcome"], "empty");
+}

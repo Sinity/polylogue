@@ -9,6 +9,12 @@ publish.workspace = true
 [features]
 fixture = []
 
+# Documentation outside the package that named tests read: a change to one
+# of these files selects those tests in a changed-file test run.
+[package.metadata.devkit.read-by-tests]
+"../../docs/derived.md" = ["the_docs_derived_page_equals_the_declarations"]
+"../../docs/live-sessions.md" = ["the_docs_channel_table_equals_the_declarations"]
+
 [dependencies]
 command-surface.workspace = true
 shared-signals.workspace = true

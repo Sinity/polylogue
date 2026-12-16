@@ -218,6 +218,63 @@ fn prompt_mirrors_keep_inline_images_in_both_orders_across_appends() {
     }
 }
 
+/// The local images a prompt names are attachments of that prompt: a
+/// standalone event's `local_images` and a typed `local_image` part each
+/// give an image referring to the path. When the mirrored item carries the
+/// same image inline, the path names that image rather than adding another.
+#[test]
+fn local_images_are_attachments_of_their_prompt() {
+    let event = |local: Value| {
+        record(
+            "event_msg",
+            json!({"type": "user_message", "message": "image probe", "images": [], "local_images": local}),
+        )
+    };
+    let image_urls = |p: &Value| -> Vec<(Value, bool)> {
+        blocks(p)
+            .into_iter()
+            .filter(|b| b["type"] == "image")
+            .map(|b| {
+                (
+                    b["url"].clone(),
+                    b.get("blob").is_some_and(|v| !v.is_null()),
+                )
+            })
+            .collect()
+    };
+    let alone = run(&[
+        meta(json!({})),
+        event(json!(["shot.png", {"path": "/work/b.png"}])),
+    ]);
+    assert_eq!(
+        image_urls(&alone),
+        [(json!("shot.png"), false), (json!("/work/b.png"), false)]
+    );
+    let mut typed = user("image probe");
+    typed["payload"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type": "local_image", "path": "/work/c.png"}));
+    assert_eq!(
+        image_urls(&run(&[meta(json!({})), typed])),
+        [(json!("/work/c.png"), false)]
+    );
+    for order in [false, true] {
+        let mut records = vec![event(json!(["shot.png"])), image_prompt("prompt-item")];
+        if order {
+            records.reverse();
+        }
+        records.insert(0, meta(json!({})));
+        let p = run(&records);
+        assert_eq!(messages(&p).len(), 1);
+        assert_eq!(
+            image_urls(&p),
+            [(json!("shot.png"), true)],
+            "item first: {order}"
+        );
+    }
+}
+
 #[test]
 fn distinct_equal_text_prompts_keep_each_occurrence() {
     let p = run(&[
@@ -253,6 +310,45 @@ fn json_tool_output_gives_the_exit_code() {
         outcome(r#"{"output":"x","metadata":{"exit_code":3}}"#)["reason"]["detail"],
         3
     );
+}
+
+/// An output written as a JSON object states its status the same way as
+/// the same object written as a string.
+#[test]
+fn an_object_output_states_its_status_like_its_string_form() {
+    let object_outcome = |tool: &str, value: Value| {
+        let p = run(&[
+            meta(json!({})),
+            call("c1", tool),
+            record(
+                "response_item",
+                json!({"type": "function_call_output", "call_id": "c1", "output": value}),
+            ),
+        ]);
+        blocks(&p)
+            .into_iter()
+            .find(|b| b["type"] == "tool_result")
+            .unwrap()["outcome"]
+            .clone()
+    };
+    for value in [
+        json!({"output": "x", "metadata": {"exit_code": 3}}),
+        json!({"output": "x", "metadata": {"exit_code": 0}}),
+        json!({"output": "x", "timed_out": true}),
+        json!({"output": "x", "success": false}),
+    ] {
+        assert_eq!(
+            object_outcome("exec_command", value.clone()),
+            outcome(&value.to_string()),
+            "{value}"
+        );
+        let failed = value["metadata"]["exit_code"] != json!(0);
+        assert_eq!(
+            object_outcome("view_image", value.clone())["kind"] == "ok",
+            !failed,
+            "{value}"
+        );
+    }
 }
 
 #[test]

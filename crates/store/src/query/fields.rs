@@ -149,12 +149,31 @@ pub(crate) struct StoredTime {
     pub periods: Option<PeriodIndex>,
     pub bytes: String,
     pub storage: TimeStorage,
+    /// A time Polylogue's own clock recorded: intrinsic, to the instant.
+    pub own_clock: bool,
 }
 
 impl StoredTime {
+    /// An instant computed by `expr`, such as an aggregate of times: its
+    /// own period, so a time test reads it as it reads a stored instant.
+    pub(crate) fn instant(expr: String) -> Self {
+        StoredTime {
+            until: "NULL".into(),
+            precision: "'instant'".into(),
+            periods: None,
+            bytes: "NULL".into(),
+            storage: TimeStorage::Tuple,
+            own_clock: false,
+            at: expr,
+        }
+    }
+
     fn attribute(&self, attribute: TimeAttribute) -> String {
         match attribute {
             TimeAttribute::Precision => self.precision.clone(),
+            TimeAttribute::Quality if self.own_clock => {
+                format!("iif({} IS NULL, NULL, 'intrinsic')", self.at)
+            }
             TimeAttribute::Quality => format!(
                 "pl_time_attribute({}, '{}', 'quality')",
                 self.bytes,
@@ -253,6 +272,37 @@ pub(crate) fn stored_time(unit: Unit, field: &str, a: &Aliases) -> Option<Stored
             "(SELECT {r}_time.at_details FROM document_parse {r}_time WHERE {r}_time.document_id={r}.id AND {r}_time.input_pk={r}.input_pk AND {r}_time.chain={r}.source_chain)".to_owned(),
             TimeStorage::Tuple,
         ),
+        // The time of the message reporting the call's result: its
+        // recorded period and accuracy; none for a call without one.
+        (ToolCalls, "result_at") => {
+            let result = |column: &str| {
+                format!(
+                    "(SELECT {{t}}_result.{column} FROM message {{t}}_result \
+                     WHERE {{t}}_result.session_pk={{t}}.session_pk AND {{t}}_result.id={{t}}.result_message_id)"
+                )
+            };
+            return Some(StoredTime {
+                at: a.expand("{t}.result_at"),
+                until: a.expand(&result("at_until")),
+                precision: a.expand(&result("at_precision")),
+                periods: None,
+                bytes: a.expand(&result("at_time")),
+                storage: TimeStorage::Tuple,
+                own_clock: false,
+            });
+        }
+        // When the daemon prepared the delivery, by its own clock.
+        (Deliveries, "at") => {
+            return Some(StoredTime {
+                at: a.expand("{r}.at"),
+                until: "NULL".into(),
+                precision: a.expand("iif({r}.at IS NULL, NULL, 'instant')"),
+                periods: None,
+                bytes: "NULL".into(),
+                storage: TimeStorage::Tuple,
+                own_clock: true,
+            });
+        }
         _ => return None,
     };
     Some(StoredTime {
@@ -262,6 +312,7 @@ pub(crate) fn stored_time(unit: Unit, field: &str, a: &Aliases) -> Option<Stored
         periods,
         bytes: a.expand(&bytes),
         storage,
+        own_clock: false,
     })
 }
 pub(crate) fn time_window(unit: Unit, since: bool, a: &Aliases) -> Option<StoredTime> {
@@ -415,6 +466,9 @@ pub struct Aliases {
     pub t: String,
     pub cb: String,
     pub row: String,
+    /// An annotation selection read as of this cutoff (`seen_by:`): its
+    /// rows' standing is read as it stood then, not today.
+    pub as_of: Option<i64>,
 }
 
 impl Aliases {
@@ -426,6 +480,7 @@ impl Aliases {
             t: "t".into(),
             cb: "cb".into(),
             row: "r".into(),
+            as_of: None,
         }
     }
 
@@ -448,6 +503,7 @@ impl Aliases {
             t: format!("t{n}"),
             cb: format!("cb{n}"),
             row: format!("r{n}"),
+            as_of: None,
         }
     }
 }
@@ -500,7 +556,7 @@ fn sessions_title(a: &Aliases) -> String {
 
 fn sessions_outcome(a: &Aliases) -> String {
     format!(
-        "(SELECT CASE WHEN count(*)=0 THEN '{missing}' WHEN count(*)=1 THEN min(lower(CASE json_type(n.value) WHEN 'text' THEN json_extract(n.value,'$') ELSE json_extract(n.value,'$.text') END)) ELSE NULL END FROM authored.annotation n JOIN authored.annotation_link nt ON nt.annotation=n.id AND nt.role='about' WHERE n.kind='outcome' AND nt.ref='session:' || {s}.id AND {live})",
+        "(SELECT CASE WHEN count(*)=0 THEN '{missing}' WHEN count(*)=1 THEN min(pl_lower(CASE json_type(n.value) WHEN 'text' THEN json_extract(n.value,'$') ELSE json_extract(n.value,'$.text') END)) ELSE NULL END FROM authored.annotation n JOIN authored.annotation_link nt ON nt.annotation=n.id AND nt.role='about' WHERE n.kind='outcome' AND nt.ref='session:' || {s}.id AND {live})",
         missing = polylogue_query::fields::NO_SESSION_OUTCOME,
         s = a.s,
         live = current_annotation("n"),
@@ -631,7 +687,7 @@ pub(crate) fn sessions_peers(a: &Aliases, now: i64) -> String {
 }
 
 fn notes_current(a: &Aliases) -> String {
-    format!("({})", current_annotation(&a.row))
+    format!("({})", standing(a, "current"))
 }
 
 /// The operator's judgment of this exact revision: the key of the current
@@ -646,7 +702,20 @@ fn notes_judged(a: &Aliases) -> String {
 }
 
 fn notes_withdrawn(a: &Aliases) -> String {
-    format!("({})", withdrawn_annotation(&a.row))
+    format!("({})", standing(a, "withdrawn"))
+}
+
+/// Whether the annotation row stands in `state`: today, or as of the
+/// selection's `seen_by:` cutoff, as its membership is read.
+fn standing(a: &Aliases, state: &str) -> String {
+    match a.as_of {
+        Some(cutoff) => format!(
+            "EXISTS(SELECT 1 FROM temp.annotation_history ah WHERE ah.cutoff={cutoff} AND ah.id={r}.id AND ah.root={r}.root AND ah.state='{state}')",
+            r = a.row
+        ),
+        None if state == "current" => current_annotation(&a.row),
+        None => withdrawn_annotation(&a.row),
+    }
 }
 
 pub use crate::annotations::sql::{current_annotation, withdrawn_annotation};
@@ -664,10 +733,25 @@ pub fn first_seen_of(m: &str) -> String {
     )
 }
 
+macro_rules! open_call {
+    () => {
+        "({t}.result_message_id IS NULL AND {t}.outcome = 'unknown' \
+         AND coalesce(json_extract({s}.live_facts, '$.open_call.call_id') = {t}.call_id, 0))"
+    };
+}
+
 /// A stored `unknown` call with no result that the session's live state
 /// names as its open call: the `pending` outcome, decided when read.
-pub(crate) const OPEN_CALL: &str = "({t}.result_message_id IS NULL AND {t}.outcome = 'unknown' \
-     AND coalesce(json_extract({s}.live_facts, '$.open_call.call_id') = {t}.call_id, 0))";
+pub(crate) const OPEN_CALL: &str = open_call!();
+
+/// A call's outcome as a column shows, sorts and groups it: `pending` for
+/// the open call and no value for a stored `unknown`, as its condition
+/// reads it.
+pub(crate) const CALL_OUTCOME_VALUE: &str = concat!(
+    "NULLIF(CASE WHEN ",
+    open_call!(),
+    " THEN 'pending' ELSE {t}.outcome END, 'unknown')"
+);
 
 pub(crate) fn call_outcome(a: &Aliases) -> String {
     format!(

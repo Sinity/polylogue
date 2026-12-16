@@ -194,3 +194,18 @@ fn unaddressable_rows_keep_their_place_and_refuse_whole_ranges() {
         ["@1", "@3"]
     );
 }
+
+/// A pts device reused by a later terminal session keeps no earlier list.
+#[test]
+fn a_reused_terminal_device_is_a_different_terminal() {
+    let leader = |pid, start| polylogue_model::live::ProcessIdentity {
+        boot: "0f1e-2d3c-4b5a".into(),
+        pid,
+        start,
+    };
+    let first = terminal_key("pts/3", &leader(100, 5000));
+    assert_eq!(first, "pts-3-0f1e2d3c-100-5000");
+    assert_ne!(first, terminal_key("pts/3", &leader(100, 9000)));
+    assert_ne!(first, terminal_key("pts/3", &leader(101, 5000)));
+    assert_ne!(first, terminal_key("pts/4", &leader(100, 5000)));
+}

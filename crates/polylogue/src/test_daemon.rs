@@ -274,8 +274,9 @@ impl TestDaemon {
     /// so far, as a caller waiting for all summaries does
     /// (docs/measures.md, changes arriving together); otherwise background
     /// changes wait for a quiet interval before they are summarized and every
-    /// test start would wait that long. A caught-up answer means the pass that made `ok` hold
-    /// has also derived from its rows. A state that never comes is ended by
+    /// test start would wait that long. Once `ok` holds it asks once more, so
+    /// the rows of the pass that made it hold are derived too. A state that
+    /// never comes is ended by
     /// the test runner's timeout.
     pub(crate) fn wait_for(&self, ok: impl Fn(&serde_json::Value) -> bool) {
         let mut summarized_after = None;
@@ -291,6 +292,9 @@ impl TestDaemon {
             let status = crate::protocol::into_value(request.answer(&self.daemon))
                 .unwrap_or_else(|failure| panic!("status failed: {failure:?}"));
             if status["caught_up"] == true && ok(&status) {
+                // The pass that made `ok` hold may have committed rows after
+                // the last summary request; summarize them before returning.
+                self.daemon.writer().summarize().unwrap();
                 return;
             }
             self.daemon.status.wait_past(

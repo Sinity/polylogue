@@ -407,3 +407,17 @@ fn a_daemon_with_its_web_reader_off_serves_its_socket_without_it() {
     );
     assert_eq!(status["web"], serde_json::Value::Null);
 }
+
+/// The sandbox stands in for exactly the programs the declared harnesses run.
+#[test]
+fn the_sandbox_stands_in_for_every_declared_harness_program() {
+    let mut declared: Vec<&str> = polylogue_model::live::channel::HARNESSES
+        .iter()
+        .map(|harness| harness.program)
+        .collect();
+    declared.sort_unstable();
+    declared.dedup();
+    let mut stood_in = polylogue_sandbox::HARNESS_PROGRAMS.to_vec();
+    stood_in.sort_unstable();
+    assert_eq!(stood_in, declared);
+}

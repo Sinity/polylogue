@@ -137,8 +137,63 @@ impl<'a> Compiler<'a> {
                 }
             })
         }
-        let mut conjuncts = vec![];
-        flatten(all, &mut conjuncts);
+        let mut flat = vec![];
+        flatten(all, &mut flat);
+        // Conditions through one single-valued relation (`session.`) test
+        // the same related row: they are one conjunction there, so its
+        // time window and search terms combine as they do on that row.
+        let mut merged: Vec<Filter> = vec![];
+        let mut conjuncts: Vec<&Filter> = vec![];
+        let single = |prefix: &str| {
+            units::spec(scope.unit)
+                .relation(prefix)
+                .is_some_and(|rel| !matches!(rel.via, Via::Exists { .. }))
+        };
+        let mut related: Vec<(&str, Unit, Span, Vec<Filter>)> = vec![];
+        for filter in &flat {
+            match filter {
+                Filter::Related {
+                    prefix,
+                    target,
+                    filter,
+                    span,
+                } if single(prefix) => match related.iter_mut().find(|r| r.0 == prefix.as_str()) {
+                    Some(group) => group.3.push((**filter).clone()),
+                    None => {
+                        related.push((prefix.as_str(), *target, *span, vec![(**filter).clone()]))
+                    }
+                },
+                _ => {}
+            }
+        }
+        for (prefix, target, span, filters) in &related {
+            if filters.len() > 1 {
+                merged.push(Filter::Related {
+                    prefix: (*prefix).to_owned(),
+                    target: *target,
+                    filter: Box::new(Filter::All(filters.clone())),
+                    span: *span,
+                });
+            }
+        }
+        let mut placed = std::collections::HashSet::new();
+        for filter in flat {
+            match filter {
+                Filter::Related { prefix, .. } if single(prefix) => {
+                    if !placed.insert(prefix.as_str()) {
+                        continue;
+                    }
+                    match merged
+                        .iter()
+                        .find(|m| matches!(m, Filter::Related { prefix: p, .. } if p == prefix))
+                    {
+                        Some(group) => conjuncts.push(group),
+                        None => conjuncts.push(filter),
+                    }
+                }
+                _ => conjuncts.push(filter),
+            }
+        }
         // AND is commutative: field conditions are lowered in one order
         // whatever order they were written in, so every spelling of a
         // conjunction is one statement. Other conditions keep their places,
@@ -173,6 +228,21 @@ impl<'a> Compiler<'a> {
                     .map(|(_, x)| (*x).clone())
                     .collect(),
             );
+            // The newest session is chosen among the others' rows, but its
+            // top-level time bounds still bound what a measure reads.
+            if cx.answer().is_some() {
+                for x in &conjuncts {
+                    if let Filter::Field(FieldTest {
+                        field,
+                        test: Test::Time(TimeTest::Within(at)),
+                        ..
+                    }) = x
+                    {
+                        let at = self.resolved(at);
+                        self.measure_bound(field.declaration().name, &at);
+                    }
+                }
+            }
             let inner = RowContext {
                 unit: Unit::Sessions,
                 a: self.fresh(),
@@ -188,43 +258,31 @@ impl<'a> Compiler<'a> {
             }) if field.declaration().name == name => Some(at.clone()),
             _ => None,
         };
-        let combine_bounds = time_bounds.is_some()
-            && conjuncts.iter().any(|x| bound(x, "since").is_some())
-            && conjuncts.iter().any(|x| bound(x, "until").is_some());
         // `since:` and `until:` together ask for overlap with one window,
         // whichever stored times they test (a session's last activity and
         // its start). An empty window overlaps nothing.
-        let latest_since = conjuncts
+        let since = conjuncts
             .iter()
             .filter_map(|x| bound(x, "since"))
             .map(|at| self.resolved(&at).start())
             .max();
-        let earliest_until = conjuncts
+        let until = conjuncts
             .iter()
             .filter_map(|x| bound(x, "until"))
             .map(|at| self.resolved(&at).until_bound())
             .min();
-        let empty_window = latest_since
-            .zip(earliest_until)
-            .filter(|(since, until)| time::ceil_ms(*since) >= time::ceil_ms(*until));
-        let mut since = None;
-        let mut until = None;
+        let window = since.zip(until);
+        let combine_bounds = time_bounds.is_some() && window.is_some();
+        let empty_window = window
+            .filter(|(since, until)| time::ceil_ms(*since) >= time::ceil_ms(*until))
+            .filter(|_| !combine_bounds);
         let mut parts = vec![];
         let mut words = vec![];
         let mut output = vec![];
         let mut thinking = vec![];
         for x in conjuncts {
-            if combine_bounds {
-                if let Some(at) = bound(x, "since") {
-                    let at = self.resolved(&at).start();
-                    since = Some(since.map_or(at, |old: jiff::Timestamp| old.max(at)));
-                    continue;
-                }
-                if let Some(at) = bound(x, "until") {
-                    let at = self.resolved(&at).until_bound();
-                    until = Some(until.map_or(at, |old: jiff::Timestamp| old.min(at)));
-                    continue;
-                }
+            if combine_bounds && (bound(x, "since").is_some() || bound(x, "until").is_some()) {
+                continue;
             }
             if let Some((index, (text, quoted, span))) = search_term(x, scope.unit) {
                 let terms = match index {
@@ -876,7 +934,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn time_comparison(value: Time, op: Op) -> Result<time::TimePredicate, QueryError> {
+    pub(super) fn time_comparison(value: Time, op: Op) -> Result<time::TimePredicate, QueryError> {
         use query_language::time::{TimeCondition as C, TimeRange};
         use time::TimePredicate as P;
         let (condition, invert) = match (op, value) {
@@ -1054,7 +1112,7 @@ impl<'a> Compiler<'a> {
                 known.as_str()
             }
             Some(word) => {
-                known = format!("NULLIF(lower({expr}), '{word}')");
+                known = format!("NULLIF(pl_lower({expr}), '{word}')");
                 known.as_str()
             }
             None => expr,
@@ -1068,7 +1126,7 @@ impl<'a> Compiler<'a> {
                 let listed = if closed {
                     format!("{expr} IN ({})", ps.join(", "))
                 } else {
-                    format!("lower({expr}) IN ({})", ps.join(", "))
+                    format!("pl_lower({expr}) IN ({})", ps.join(", "))
                 };
                 match (*unknown, values.is_empty()) {
                     (false, _) => listed,
@@ -1078,7 +1136,7 @@ impl<'a> Compiler<'a> {
             }
             Test::TextCompare(op, value) => {
                 let p = self.text_param(value);
-                format!("lower({expr}) {} {p}", op.sql())
+                format!("pl_lower({expr}) {} {p}", op.sql())
             }
             Test::PrefixCompare(op, value) => {
                 let p = self.text_param(value);

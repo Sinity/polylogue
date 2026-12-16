@@ -7,8 +7,11 @@
 //! unsettled. Consecutive rows with no start clock contribute counts and
 //! ordering constraints. If a message or call starts before the settled
 //! message, the run starts again from the first row.
-//! Which code calls count depends on whether the session holds a call run
-//! by a script, so the fold keeps both calculations and chooses at the end.
+//! Which code cells count depends on the calls a script ran between a cell
+//! and its result (`session_sql::counts_as_action`), which later rows
+//! decide. In a session no script ran a call in, every cell counts and the
+//! fold is the answer; otherwise the end reads the session whole by that
+//! rule, as the counts summary does.
 use super::Output;
 use super::ordered::{CallRow, Context, MessageRow, OrderedSummary, ResumeCheck, SessionRow};
 use crate::Result;
@@ -32,10 +35,9 @@ const UNSETTLED_TAIL: usize = 32;
 
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct State {
-    /// Code calls counted, for a session without a script call.
+    /// Every call counted: the answer while no script ran a call.
     with_code: SpanCalculation,
-    /// Code calls left out, for a session with one.
-    without_code: SpanCalculation,
+    /// A call of the session, shown or not, was run by a script.
     script: bool,
     /// The earliest and latest event time, the clocks of a session
     /// without messages of its own.
@@ -289,7 +291,7 @@ impl SpanCalculation {
 impl OrderedSummary for SessionSpan {
     type State = State;
     const NAME: &'static str = "session_span";
-    const VERSION: i64 = 3;
+    const VERSION: i64 = 4;
 
     fn step(
         state: &mut State,
@@ -308,13 +310,10 @@ impl OrderedSummary for SessionSpan {
             }
             SessionRow::Message(m) => {
                 state.script |= m.calls.iter().any(|c| c.run_by_script);
-                if m.own {
-                    if let ResumeCheck::Restart = state.with_code.add(m, |_| true) {
-                        return Ok(ResumeCheck::Restart);
-                    }
-                    if let ResumeCheck::Restart = state.without_code.add(m, |c| !c.is_code()) {
-                        return Ok(ResumeCheck::Restart);
-                    }
+                if m.own
+                    && let ResumeCheck::Restart = state.with_code.add(m, |_| true)
+                {
+                    return Ok(ResumeCheck::Restart);
                 }
             }
         }
@@ -323,15 +322,15 @@ impl OrderedSummary for SessionSpan {
 
     fn rest(state: &mut State) {
         state.with_code.settle();
-        state.without_code.settle();
     }
 
-    fn end(state: &State, _: &Context<'_>, out: &mut Output) -> Result<()> {
-        let part = if state.script {
-            &state.without_code
-        } else {
-            &state.with_code
-        };
+    fn end(state: &State, cx: &Context<'_>, out: &mut Output) -> Result<()> {
+        if state.script {
+            let span = crate::measure::time::compute(cx.conn, cx.session_pk, CLUSTER_GAP_MS)?;
+            out.span = Some(Box::new(span));
+            return Ok(());
+        }
+        let part = &state.with_code;
         let whole = part.whole();
         let whole = match state.events {
             Some((first, last)) if whole.is_empty() => Prefix::of_events(first, last),

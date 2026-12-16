@@ -31,6 +31,13 @@ fn message_text_parts(
 }
 
 /// Only deliveries accepted here may inform live control or a brief.
+/// A recent notice: its delivery, its text and its outlets' receipts.
+pub type RecentNotice = (
+    DeliveryRow,
+    String,
+    Vec<polylogue_model::notice::EventRecord>,
+);
+
 const ACCEPTED_HERE: &str = "(SELECT * FROM authored.delivery WHERE execution = 'live')";
 
 /// `col` of the event that decides delivery `r`'s state
@@ -366,32 +373,37 @@ impl Reader<'_> {
         Ok(out)
     }
 
-    /// Prompts people typed in a session, oldest first (harness text and
-    /// slash commands left out).
+    /// Prompts people typed in a session, oldest first: the messages
+    /// [`Self::latest_prompt`] chooses from (own active path, no duplicate
+    /// copies, harness text and slash commands left out), a user message of
+    /// unknown authorship kept and said so.
     pub fn prompts(&self, session: &str) -> Result<Vec<Prompt>> {
         let conn = self.conn()?;
         crate::read::require_composed(conn, session)?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT m.id, m.at, pl_group_body(g.body,g.at,g.length), t.start, t.length
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT m.id, m.at, pl_group_body(g.body,g.at,g.length), t.start, t.length, m.written_by
                FROM session s
                JOIN message m ON m.session_pk = s.pk
                JOIN block b ON b.message_pk = m.pk AND b.kind = 'text'
                JOIN text t ON t.id = b.text_id
                JOIN content_group g ON g.id = t.group_id
-              WHERE s.id = ?1 AND m.written_by = 'human'
+              WHERE s.id = ?1 AND {}
+                AND (m.written_by = 'human' OR (m.role = 'user' AND m.written_by = 'unknown'))
                 AND coalesce(m.prompt_kind, 'prose') = 'prose'
               ORDER BY m.session_order, m.id, b.position",
-        )?;
+            crate::session_sql::own_messages("m", None)
+        ))?;
         let rows = stmt.query_and_then([session], |r| {
             Ok::<_, crate::StoreError>((
                 r.get::<_, String>(0)?,
                 r.optional_time_ms(1)?,
                 crate::text_rows::joined(r, 2)?,
+                r.get::<_, String>(5)?,
             ))
         })?;
         let mut out: Vec<Prompt> = Vec::new();
         for row in rows {
-            let (message_id, at, text) = row?;
+            let (message_id, at, text, written_by) = row?;
             match out.last_mut() {
                 // Several text blocks of one message are one prompt.
                 Some(last) if last.message_id == message_id => {
@@ -399,7 +411,7 @@ impl Reader<'_> {
                     last.text.push_str(&text);
                 }
                 _ => out.push(Prompt {
-                    written_by: "human".into(),
+                    written_by,
                     message_id,
                     at,
                     text,
@@ -466,7 +478,9 @@ impl Reader<'_> {
         self.deliveries("WHERE d.recipient_id = ?1", session)
     }
 
-    /// Newest committed handover of one of the requested kinds. Apply the
+    /// Newest committed handover of one of the requested kinds accepted in
+    /// this archive. A restored handover's read position counts another
+    /// archive's commits, so it cannot start a local delta. Apply the
     /// deciding outcome before limiting, and expand only the selected record.
     pub fn last_handover(
         &self,
@@ -487,7 +501,7 @@ impl Reader<'_> {
             .join(",");
         let id: Option<String> = self.conn()?.scalar_optional(
             &format!(
-                "SELECT d.id FROM authored.delivery d WHERE d.recipient_id=?1
+                "SELECT d.id FROM {ACCEPTED_HERE} d WHERE d.recipient_id=?1
              AND d.event IN (SELECT value FROM json_each(?2)) AND {} IN ({handed_over})
              ORDER BY d.commit_number DESC LIMIT 1",
                 deciding_delivery_event("d", "outcome")
@@ -769,12 +783,9 @@ impl Reader<'_> {
     }
 
     /// Signal notices recorded since `since` (Unix ms), newest first, with
-    /// their text and what happened to each.
-    pub fn notices_since(
-        &self,
-        since: i64,
-        latest: usize,
-    ) -> Result<(u64, Vec<(DeliveryRow, String)>)> {
+    /// their text and what happened to each: the delivery's events and the
+    /// receipts of the notice's own outlets, such as the desktop.
+    pub fn notices_since(&self, since: i64, latest: usize) -> Result<(u64, Vec<RecentNotice>)> {
         let conn = self.conn()?;
         let count = conn.scalar(
             "SELECT count(*) FROM authored.delivery WHERE sender='notice' AND at >= ?1",
@@ -789,8 +800,9 @@ impl Reader<'_> {
             .collect::<rusqlite::Result<_>>()?;
         let mut out = Vec::new();
         for id in ids {
-            if let Some(found) = self.delivery(&id)? {
-                out.push(found);
+            if let Some((row, text)) = self.delivery(&id)? {
+                let events = crate::notices::events(conn, &id)?;
+                out.push((row, text, events));
             }
         }
         Ok((count, out))

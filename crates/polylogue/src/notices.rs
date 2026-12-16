@@ -51,7 +51,7 @@ const LATEST_NOTICES: usize = 3;
 pub fn recent(reader: &polylogue_store::Reader<'_>, now: i64) -> Value {
     match reader.notices_since(now.saturating_sub(86_400_000), LATEST_NOTICES) {
         Ok((count, found)) => {
-            json!({"last_day":count,"latest":found.iter().map(|(row,text)|json!({"id":row.id,"at":row.at,"text":text,"events":row.events})).collect::<Vec<_>>()})
+            json!({"last_day":count,"latest":found.iter().map(|(row,text,outlets)|json!({"id":row.id,"at":row.at,"text":text,"events":row.events,"outlets":outlets.iter().map(|record|&record.event).collect::<Vec<_>>()})).collect::<Vec<_>>()})
         }
         Err(error) => json!({"error":error.to_string()}),
     }

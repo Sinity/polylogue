@@ -91,32 +91,46 @@ fn listing_navigation_retains_the_accepted_envelope_and_hit_positions() {
     original.deadline = command_surface::Deadline::None;
     original.budget_tokens = command_surface::TokenBudget::Unlimited;
     let answer = Call::from_request(&original).answer(&d.daemon);
+    use crate::protocol::query::paging;
     let crate::protocol::line::LineAnswer::Listing(listing) =
         crate::cli::run_line::decoded(&answer).unwrap()
     else {
         panic!()
     };
-    let navigation = listing.navigation().unwrap();
-    assert_eq!(navigation.first.request, original);
+    let labels: Vec<_> = answer
+        .envelope
+        .next
+        .iter()
+        .map(|n| n.label.as_str())
+        .collect();
+    assert_eq!(labels, [paging::NEXT, paging::EXPLAIN]);
+    assert_eq!(answer.envelope.shown, Some(1));
+    assert_eq!(
+        answer.envelope.count,
+        Some(command_surface::Count::exact(2))
+    );
     let mut toggle = original.clone();
     toggle.arguments["why"] = json!(true);
-    assert_eq!(navigation.why.request, toggle);
-    let next = &navigation.next.as_ref().unwrap().request;
+    assert_eq!(
+        paging::call(&answer.envelope.next, paging::EXPLAIN),
+        Some(&toggle)
+    );
+    let next = paging::call(&answer.envelope.next, paging::NEXT).unwrap();
     original.cursor = listing.next().map(str::to_owned);
     assert_eq!(next, &original);
     let second = Call::from_request(next).answer(&d.daemon);
-    let crate::protocol::line::LineAnswer::Listing(listing) =
-        crate::cli::run_line::decoded(&second).unwrap()
-    else {
-        panic!()
-    };
-    let back = &listing
-        .navigation()
-        .unwrap()
-        .previous
-        .as_ref()
-        .unwrap()
-        .request;
+    let labels: Vec<_> = second
+        .envelope
+        .next
+        .iter()
+        .map(|n| n.label.as_str())
+        .collect();
+    assert_eq!(
+        labels,
+        [paging::PREVIOUS, paging::EXPLAIN_FROM_FIRST],
+        "the page before the second is the first"
+    );
+    let back = paging::call(&second.envelope.next, paging::PREVIOUS).unwrap();
     let first = crate::test_answers::ok(Call::from_request(back).answer(&d.daemon));
     assert_eq!(
         first["reply"]["references"],
@@ -266,9 +280,7 @@ fn failing_step_stops_line_and_prints_undo() {
     assert_eq!(statuses, ["done", "failed", "not_run"]);
     assert_eq!(
         steps[0]["outcome"]["undo"],
-        json!([
-            r"printf '%s\n' 'annotation:line-1@line-1' | polylogue --request-id line-1-undo - withdraw"
-        ])
+        json!(["polylogue --request-id line-1-undo -- 'annotation:line-1@line-1' withdraw"])
     );
     assert_eq!(steps[1]["outcome"]["error"]["kind"], "bad_request");
     assert_eq!(steps[1]["request_id"], "line-2");
@@ -282,7 +294,7 @@ fn query_selection_write_needs_all() {
     assert_eq!(refused.code.as_deref(), Some("needs_all"));
     assert_eq!(
         refused.message,
-        "2 sessions of \"sessions\" match; a write or act on all of them needs --all"
+        "2 sessions of \"sessions\" match; a write or act on all of them needs all (`all: true`, `--all` on the command line)"
     );
     assert_eq!(refused.candidates().len(), 2);
     // The refusal carries the same line with `all` set, ready to run.
@@ -346,7 +358,7 @@ fn three_named_sessions_brief_as_one_index() {
         .as_str()
         .unwrap();
     assert!(
-        text.starts_with("[polylogue session index delivery:"),
+        text.starts_with("[polylogue session index: refs in entry map]"),
         "{text}"
     );
     assert!(
@@ -878,7 +890,7 @@ fn stream_prefix_failure_keeps_undo_and_does_not_start_a_read() {
         assert_eq!(
             reports[0]["outcome"]["undo"],
             json!([
-                r"printf '%s\n' 'annotation:prefix-1@prefix-1' | polylogue --request-id prefix-1-undo - withdraw"
+                "polylogue --request-id prefix-1-undo -- 'annotation:prefix-1@prefix-1' withdraw"
             ])
         );
         assert_eq!(reports[0]["outcome"]["reply"]["reply"]["repeat"], retry);
@@ -1732,7 +1744,12 @@ fn picker_global_stream_supplies_native_targets_and_hits() {
         candidates[0]["hit"].as_str().unwrap()
     );
     assert_eq!(
-        rows.navigation.unwrap().next.unwrap().request.cursor,
+        crate::protocol::query::paging::call(
+            &listing.envelope.next,
+            crate::protocol::query::paging::NEXT
+        )
+        .unwrap()
+        .cursor,
         rows.next
     );
 }
@@ -2041,6 +2058,24 @@ fn saved_occurrences_keep_repetitions_while_the_named_question_is_a_union() {
     let result = reports[0]["outcome"]["reply"]["reply"]["saved_rows"]["result"]
         .as_str()
         .unwrap();
+    // A cut and a sort of the kept rows keep each occurrence once.
+    for (text, expected) in [
+        (format!("{result} | limit 1"), vec!["claude-code:s2"]),
+        (
+            format!("{result} | limit 3"),
+            vec!["claude-code:s2", "claude-code:s1", "claude-code:s2"],
+        ),
+        (
+            format!("{result} | sort by id"),
+            vec!["claude-code:s1", "claude-code:s2", "claude-code:s2"],
+        ),
+        (
+            format!("{result} | sort by id | limit 2"),
+            vec!["claude-code:s1", "claude-code:s2"],
+        ),
+    ] {
+        assert_eq!(ids(&listing_value(&d, &text)), expected, "{text}");
+    }
     let refused = refusal(line(
         &d,
         "duplicates-need-all",
@@ -2086,4 +2121,85 @@ fn a_line_is_held_to_the_class_of_its_steps_and_selection() {
         class(json!({"selection": "origin:claude-code"})),
         Some(LatencyClass::Search)
     );
+}
+
+/// A listing waiting when the installed index is replaced wakes on a commit
+/// made after the replacement, long before its wait ends.
+#[test]
+fn a_waiting_listing_across_an_index_replacement_returns_on_a_later_commit() {
+    let d = test_daemon::start("first prompt");
+    std::thread::scope(|scope| {
+        let started = std::time::Instant::now();
+        let waiting = scope.spawn(|| {
+            Call::new(
+                "rows",
+                json!({"selection": "sessions where id:claude-code:s2", "wait": "1m"}),
+            )
+            .id("wait-across-replacement")
+            .answer(&d.daemon)
+        });
+        while d.daemon.requests.running() == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let mut rebuild = Call::new("rebuild-index", json!({}));
+        rebuild.request.deadline = command_surface::Deadline::None;
+        crate::test_answers::ok(rebuild.answer(&d.daemon));
+        std::fs::write(
+            d.home.join(".claude/projects/-p/s2.jsonl"),
+            polylogue_testkit::claude_user("u2", "s2", "second prompt"),
+        )
+        .unwrap();
+        let answer = waiting.join().unwrap();
+        let listing = answer
+            .value()
+            .unwrap_or_else(|| panic!("{answer:?}"))
+            .clone();
+        assert_eq!(
+            listing["reply"]["rows"][0]["id"], "claude-code:s2",
+            "{listing}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "the listing waited out its wait"
+        );
+    });
+}
+
+/// A listing waiting across an index replacement still stops at once when
+/// its request is cancelled.
+#[test]
+fn cancelling_a_listing_waiting_across_an_index_replacement_wakes_it() {
+    use polylogue_store::{cancellation::CancelOnDrop, read::limit::ReadLimit};
+    let d = test_daemon::start("first prompt");
+    let limit = ReadLimit::without_deadline(Default::default());
+    let request = Call::new(
+        "rows",
+        json!({"selection": "sessions where id:claude-code:never", "wait": "1m"}),
+    )
+    .within(&limit);
+    std::thread::scope(|scope| {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let _stop = CancelOnDrop::new(limit.cancellation.clone());
+        let daemon = &d.daemon;
+        scope.spawn(move || {
+            let _ = send.send(request.answer(daemon));
+        });
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while limit.stage() != Some("listing wait") {
+            assert!(
+                std::time::Instant::now() < until,
+                "the listing did not wait"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let mut rebuild = Call::new("rebuild-index", json!({}));
+        rebuild.request.deadline = command_surface::Deadline::None;
+        crate::test_answers::ok(rebuild.answer(&d.daemon));
+        limit.cancellation.cancel();
+        let reply = receive
+            .recv_timeout(std::time::Duration::from_secs(4))
+            .expect("cancellation did not wake the listing");
+        assert_eq!(refusal(reply).code.as_deref(), Some("cancelled"));
+    });
 }

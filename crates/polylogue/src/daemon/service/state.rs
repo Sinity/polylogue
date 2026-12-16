@@ -311,9 +311,28 @@ impl Daemon {
         &self,
         reader: &polylogue_store::Reader<'_>,
     ) -> polylogue_store::Result<Vec<polylogue_model::missing::Missing>> {
+        let missing = reader.missing_during_catch_up(&polylogue_engine::parser_contracts())?;
+        self.reply_missing(reader, missing)
+    }
+
+    /// [`Self::missing`] for a reply to `session` itself, which is being
+    /// written as it asks: its own pending summary is left out.
+    pub(crate) fn missing_leaving_out(
+        &self,
+        reader: &polylogue_store::Reader<'_>,
+        session: &polylogue_model::SessionId,
+    ) -> polylogue_store::Result<Vec<polylogue_model::missing::Missing>> {
+        let missing = reader
+            .missing_during_catch_up_leaving_out(&polylogue_engine::parser_contracts(), session)?;
+        self.reply_missing(reader, missing)
+    }
+
+    fn reply_missing(
+        &self,
+        reader: &polylogue_store::Reader<'_>,
+        missing: Vec<polylogue_model::missing::Missing>,
+    ) -> polylogue_store::Result<Vec<polylogue_model::missing::Missing>> {
         let loop_status = self.status.get();
-        let contracts = polylogue_engine::parser_contracts();
-        let missing = reader.missing_during_catch_up(&contracts)?;
         let mut missing = self.missing_at(missing, &loop_status);
         let stages = polylogue_store::activity::stages();
         super::status::with_time_left(&mut missing, &stages, &self.status_snapshot.time_left());

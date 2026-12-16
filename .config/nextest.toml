@@ -1,6 +1,13 @@
 # Run through `cargo run -p xtask -- check`, which also puts temporary files
 # on tmpfs. Each test runs in its own process.
 
+# The generated arrival-order properties (crates/store/src/writer/tests/
+# arrival_orders.rs) each store every case's world under several schedules.
+# Two at a time, they keep their full case counts and finish on a busy host
+# instead of being cut off at the default two minutes.
+[test-groups]
+arrival-orders = { max-threads = 2 }
+
 [profile.default]
 # A test still running after two minutes is hung: report it at 30 s and
 # terminate it after four periods.
@@ -13,8 +20,7 @@ fail-fast = false
 filter = 'test(twenty_thousand_generated_worlds)'
 slow-timeout = { period = "5m", terminate-after = 6 }
 
-# The composition properties over 256 generated worlds each store every
-# world twice and compose each of its components apart from the writer.
 [[profile.default.overrides]]
-filter = 'test(/composition_deferred_gives_the_same_rows|composition_apart_from_the_writer/)'
-slow-timeout = { period = "2m", terminate-after = 5 }
+filter = 'package(polylogue-store) & test(/^writer::tests::arrival_orders::/)'
+test-group = 'arrival-orders'
+slow-timeout = { period = "60s", terminate-after = 10 }

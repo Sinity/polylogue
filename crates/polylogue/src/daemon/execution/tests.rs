@@ -49,6 +49,75 @@ fn completed_read_diagnostics_keep_stages_and_hide_caller_text() {
     assert!(!line.contains(identifier));
 }
 
+/// A slow read is kept for status with the stage times its journal line
+/// prints, and a burst keeps only the most recent.
+#[test]
+fn slow_reads_reach_status_with_the_journal_stage_times_and_stay_bounded() {
+    let limit = ReadLimit::without_deadline(Default::default());
+    limit.scope(|| {
+        ReadLimit::set_stage("read resolve");
+        std::thread::sleep(Duration::from_millis(5));
+        ReadLimit::set_stage("page");
+        std::thread::sleep(Duration::from_millis(2));
+    });
+    let line = read_record(
+        Duration::from_millis(1500),
+        "kept read",
+        "request one",
+        false,
+        &limit,
+    )
+    .unwrap();
+    let kept = slow_reads();
+    let read = kept
+        .iter()
+        .rev()
+        .find(|read| read.operation == "kept read")
+        .unwrap();
+    assert_eq!(read.milliseconds, 1500.0);
+    assert_eq!(
+        read.stages
+            .iter()
+            .map(|stage| stage.stage.as_str())
+            .collect::<Vec<_>>(),
+        ["read resolve", "page"]
+    );
+    for stage in &read.stages {
+        let printed = format!("{} {:.1} ms", stage.stage, stage.milliseconds);
+        assert!(line.contains(&printed), "{printed} not in {line}");
+    }
+    assert!(line.ends_with(&read.summary()) || line.contains(&read.summary()));
+    // A read under a second is not kept.
+    read_record(
+        Duration::from_millis(10),
+        "fast read",
+        "request two",
+        false,
+        &limit,
+    );
+    assert!(
+        slow_reads()
+            .iter()
+            .all(|read| read.operation != "fast read")
+    );
+    for n in 0..SLOW_READS_KEPT + 10 {
+        read_record(
+            Duration::from_secs(2),
+            &format!("burst {n}"),
+            "burst",
+            false,
+            &limit,
+        );
+    }
+    let kept = slow_reads();
+    assert_eq!(kept.len(), SLOW_READS_KEPT);
+    assert_eq!(
+        kept.last().unwrap().operation,
+        format!("burst {}", SLOW_READS_KEPT + 9)
+    );
+    assert_eq!(kept.first().unwrap().operation, "burst 10");
+}
+
 #[test]
 fn history_acknowledgement_after_a_deadline_keeps_the_phase_that_stopped() {
     let limit = ReadLimit::new(Duration::ZERO, Default::default());
@@ -362,7 +431,9 @@ fn deadline_hint_not_repeating_existing_bound() {
         assert_eq!(error.suggestion(), None, "{query}");
         assert_eq!(
             error.hint.as_deref(),
-            Some("rerun with `--deadline none`, or narrow to one session"),
+            Some(
+                "rerun without a deadline (`deadline: null`; `--deadline none` on the command line), or narrow to one session"
+            ),
             "{query}"
         );
     }
@@ -402,7 +473,7 @@ fn deadline_hint_uses_stopped_stage() {
         } else {
             (
                 None,
-                "rerun with `--deadline none`, or narrow to one session",
+                "rerun without a deadline (`deadline: null`; `--deadline none` on the command line), or narrow to one session",
             )
         };
         assert_eq!(error.suggestion(), suggestion.as_ref(), "{stage}");
@@ -433,7 +504,9 @@ fn context_deadline_hint_names_the_context_form() {
         assert_eq!(error.suggestion(), None, "{stage:?}");
         assert_eq!(
             error.hint.as_deref(),
-            Some("rerun with `--deadline none`, or narrow to one session"),
+            Some(
+                "rerun without a deadline (`deadline: null`; `--deadline none` on the command line), or narrow to one session"
+            ),
             "{stage:?}"
         );
     }
@@ -582,7 +655,9 @@ fn a_query_that_expires_waiting_for_a_reader_is_not_offered_without_a_deadline()
     assert!(!offers(&ranked), "{ranked:?}");
     assert_ne!(
         ranked.failure().and_then(|failure| failure.hint.as_deref()),
-        Some("rerun with `--deadline none`, or narrow to one session"),
+        Some(
+            "rerun without a deadline (`deadline: null`; `--deadline none` on the command line), or narrow to one session"
+        ),
         "{ranked:?}"
     );
     assert!(offers(&statement), "{statement:?}");

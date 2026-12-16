@@ -303,7 +303,7 @@ fn memory_limit_events_are_read_from_the_cgroup_counts() {
         }
     );
     assert_eq!(
-        events.add(events),
+        events + events,
         daemon::MemoryEvents {
             high: 24,
             max: 6,
@@ -961,7 +961,7 @@ fn observation(
 }
 
 #[test]
-fn milestones_wait_for_the_imports_and_two_settled_polls() {
+fn milestones_wait_for_the_imports_and_convergence_for_caught_up() {
     let complete = status(true, "complete", "complete", "complete", 0);
     let observations = [
         observation(
@@ -1125,7 +1125,7 @@ fn accounting_adds_costs_and_keeps_the_highest_peak() {
         written_bytes: Some(4),
     };
     assert_eq!(
-        a.add(b),
+        a + b,
         daemon::Accounting {
             cpu_seconds: Some(3.0),
             memory_peak: Some(5),
@@ -1133,7 +1133,7 @@ fn accounting_adds_costs_and_keeps_the_highest_peak() {
             written_bytes: Some(4)
         }
     );
-    assert_eq!(a.add(b).since(a).read_bytes, Some(1));
+    assert_eq!((a + b).since(a).read_bytes, Some(1));
 }
 
 #[test]
@@ -1478,24 +1478,17 @@ fn later_checks_of_the_folders_are_not_missing_work_once_the_first_ended() {
     done.as_object_mut().unwrap().remove("missing");
     assert!(
         cold::Judged {
-            status: &done,
-            walked: false
+            status: &checking,
+            walked: true
         }
-        .converged()
+        .parsed()
     );
     assert!(
         !cold::Judged {
             status: &checking,
             walked: false
         }
-        .converged()
-    );
-    assert!(
-        cold::Judged {
-            status: &checking,
-            walked: true
-        }
-        .converged()
+        .parsed()
     );
     assert!(!cold::walked([&checking]));
     assert!(cold::walked([&checking, &done]));
@@ -1861,11 +1854,12 @@ fn the_tail_counts_against_its_band_and_a_session_over_its_share_is_reported() {
 
 #[test]
 fn the_writer_s_record_becomes_named_figures() {
-    let log = "<6>polylogue: stopping: started\n<6>polylogue: writer: 810 transactions, 391467 messages (363204 composed on the writer), 6103288 rows, 15265239 statements (39.0 per message), 633232716 VM steps (1618 per message), 1758893 pages written (4.49 per message); parse rows 62.959 s, compose 152.364 s, commit 193.243 s; 7085 folds read 618502 session rows; 449 checkpoints copied 1804410 pages in 371.702 s\n";
+    let log = "<6>polylogue: stopping: started\n<6>polylogue: writer: 810 transactions, 391467 messages (28263 new, 363204 reconsidered), 6103288 rows, 15265239 statements (39.0 per message), 633232716 VM steps (1618 per message), 1758893 pages written (4.49 per message); parse rows 62.959 s, compose 152.364 s, commit 193.243 s; 7085 folds read 618502 session rows; 449 checkpoints copied 1804410 pages in 371.702 s\n";
     let record = daemon::writer_record(log);
     assert_eq!(record["transactions"], 810.0);
     assert_eq!(record["messages"], 391_467.0);
-    assert_eq!(record["composed_on_the_writer"], 363_204.0);
+    assert_eq!(record["new_messages"], 28_263.0);
+    assert_eq!(record["reconsidered_messages"], 363_204.0);
     assert_eq!(record["statements"], 15_265_239.0);
     assert_eq!(record["vm_steps"], 633_232_716.0);
     assert_eq!(record["pages_written"], 1_758_893.0);
@@ -1879,9 +1873,15 @@ fn the_writer_s_record_becomes_named_figures() {
     assert!(!record.contains_key("per_message"));
     assert!(daemon::writer_record("no record").is_empty());
     let newer = daemon::writer_record(
-        "<6>polylogue: writer: 3953 transactions, 5 batches, 7 groups of parsed rows, 383377 messages (353099 composed on the writer), 4729592 rows, 11312770 statements (29.5 per message, 4.7 writing parse rows), 597124120 VM steps (1558 per message, 745 writing parse rows), 1997627 pages written (5.21 per message), 12 sessions composed whole; parse rows 56.396 s; content groups decoded on the writer 897256 (2.34 per message), on the summary thread 898200; 6134 folds read 3463746 session rows; pages by transaction: 998 in 5 batches, 45 in 4 others\n",
+        "<6>polylogue: writer: 3953 transactions, 5 batches (1 lost to a unit's failure), 7 groups of parsed rows (2 refused), 383377 messages (30278 new, 353099 reconsidered), 4729592 rows, 11312770 statements (29.5 per message, 4.7 writing parse rows), 597124120 VM steps (1558 per message, 745 writing parse rows), 1997627 pages written (5.21 per message), 12 sessions composed whole; parse rows 56.396 s; content groups decoded on the writer 897256 (2.34 per message), on the summary thread 898200; 6134 folds read 3463746 session rows; pages by transaction: 998 in 5 batches, 45 in 4 others\n",
     );
     assert_eq!(newer["batches"], 5.0);
+    assert_eq!(newer["batches_lost"], 1.0);
+    assert_eq!(newer["groups_refused"], 2.0);
+    assert_eq!(
+        newer["new_messages"] + newer["reconsidered_messages"],
+        newer["messages"]
+    );
     assert_eq!(newer["sessions_composed_whole"], 12.0);
     assert_eq!(newer["rows"], 4_729_592.0);
     assert_eq!(newer["statements"], 11_312_770.0);
@@ -1945,7 +1945,6 @@ fn pending_composition_keeps_a_run_from_counting_as_composed_searched_or_summari
     assert!(!judged.composed());
     assert!(!judged.searched());
     assert!(!judged.summarized());
-    assert!(!judged.converged());
 }
 
 #[test]
@@ -2009,6 +2008,20 @@ fn a_reparse_marks_the_chains_of_the_named_formats_or_every_chain() {
 }
 
 #[test]
+fn the_writer_s_record_separates_new_from_reconsidered_messages() {
+    // The shutdown record of a full reindex run, as the writer prints it.
+    let record = daemon::writer_record(
+        "<6>polylogue: writer: 789 transactions, 283 batches (0 lost to a unit's failure), 7829 groups of parsed rows (0 refused), 5158030 messages (4207644 new, 950386 reconsidered), 78207020 rows, 139781798 statements (27.1 per message, 4.8 writing parse rows), 19989211367 VM steps (3875 per message, 789 writing parse rows), 20065544 pages written (3.89 per message), 2 sessions composed whole; parse rows 345.413 s, compose 871.680 s, commit 114.310 s; content groups decoded on the writer 5470369 (1.06 per message), for summaries 80241; message headers 1342729 decoded, 5101847 reused; 1223537 full message values read, 3936426 prepared projections reused, peak charge 203062221 bytes; 18845 folds read 5706813 session rows; 107 borrowed folds read 3466 rows; 289 checkpoints copied 40671983 pages in 401.229 s, 156 stopped short by a reader, 8 truncations refused by a reader, largest log 1338249216 bytes, work held 1.319 s for the log; pages by transaction: 19660982 in 283 batches, 2617 in 7 of summaries alone, 1159 in 84 of search settles alone, 183716 in 132 following the archive, 217070 in 283 others; batches ended by: 0 a reader, 10 a request, 0 a sender, 0 nothing coming, 0 no catch-up in them, 271 their size or age, 2 no group arriving\n",
+    );
+    assert_eq!(record["new_messages"], 4_207_644.0);
+    assert_eq!(record["reconsidered_messages"], 950_386.0);
+    assert_eq!(record["messages"], 5_158_030.0);
+    assert_eq!(record["batches"], 283.0);
+    assert_eq!(record["batches_lost"], 0.0);
+    assert_eq!(record["groups_refused"], 0.0);
+}
+
+#[test]
 fn a_log_mark_counts_bytes_and_excludes_an_earlier_daemon() {
     use std::io::Write;
     let dir = tempfile::tempdir().unwrap();
@@ -2027,4 +2040,101 @@ fn a_log_mark_counts_bytes_and_excludes_an_earlier_daemon() {
     assert_eq!(daemon::log_after(&log, stop), "");
     file.set_len(0).unwrap();
     assert_eq!(daemon::log_after(&log, launch), "");
+}
+
+// Profiles.
+
+/// `perf script -F comm,tid,ip,sym` output: a parse worker in two stacks,
+/// the main thread in one, and a frame perf could not name.
+const PERF_SCRIPT: &str = "polylogue-parse 4242 \n\
+\t    55d0c0a1b2c3 sqlite3VdbeExec\n\
+\t    55d0c0a1b000 polylogue_store::writer::commit\n\
+\t    55d0c0a1a000 std::thread::main\n\
+\n\
+polylogue-parse 4243 \n\
+\t    55d0c0a1b2c3 sqlite3VdbeExec\n\
+\t    55d0c0a1b000 polylogue_store::writer::commit\n\
+\t    55d0c0a1a000 std::thread::main\n\
+\n\
+       polylogue 4200 \n\
+\t    55d0c0a1c000 <[u8; 4] as core::fmt::Debug>::fmt\n\
+\t    55d0c0a1d000 \n\
+\n";
+
+#[test]
+fn perf_samples_fold_into_stacks_led_by_the_kind_of_thread() {
+    let folded = profile::fold(PERF_SCRIPT.lines().map(str::to_owned));
+    assert_eq!(
+        folded,
+        BTreeMap::from([
+            (
+                "parse;std::thread::main;polylogue_store::writer::commit;sqlite3VdbeExec"
+                    .to_owned(),
+                2
+            ),
+            (
+                "main;[unknown];<[u8, 4] as core::fmt::Debug>::fmt".to_owned(),
+                1
+            ),
+        ])
+    );
+    assert_eq!(profile::thread_kind("polylogue-summary-12"), "summary");
+    assert_eq!(profile::thread_kind("polylogue-index"), "index");
+    assert_eq!(profile::thread_kind("tokio-runtime-w"), "tokio-runtime-w");
+}
+
+#[test]
+fn the_hottest_frames_are_given_per_kind_of_thread() {
+    let folded = profile::fold(PERF_SCRIPT.lines().map(str::to_owned));
+    let hot = profile::hottest(&folded, 2);
+    assert_eq!(hot["samples"], 3);
+    let parse = &hot["thread_kinds"][0];
+    assert_eq!(parse["kind"], "parse");
+    assert_eq!(parse["samples"], 2);
+    assert_eq!(parse["self"][0]["frame"], "sqlite3VdbeExec");
+    assert_eq!(parse["self"][0]["share"], 1.0);
+    // Every frame of the stack is in both samples; two are listed.
+    assert_eq!(parse["total"].as_array().unwrap().len(), 2);
+    assert_eq!(parse["total"][0]["samples"], 2);
+    assert_eq!(hot["thread_kinds"][1]["kind"], "main");
+}
+
+#[test]
+fn a_profiler_that_cannot_record_is_refused_before_anything_is_written() {
+    use clap::Parser;
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("sample");
+    let out = dir.path().join("runs");
+    let Bench {
+        command: BenchCommand::Profile { tool, workload },
+        ..
+    } = bench_of(
+        crate::Cli::try_parse_from([
+            "xtask",
+            "bench",
+            "profile",
+            "--tool",
+            "perf",
+            "cold",
+            "--sample",
+            sample.to_str().unwrap(),
+            "--binary",
+            "/bin/true",
+            "--out",
+            out.to_str().unwrap(),
+        ])
+        .unwrap(),
+    )
+    else {
+        panic!("a profile");
+    };
+    let nowhere = |_: &str| None;
+    let error = profile::run(tool, &workload, nowhere, Some("2")).unwrap_err();
+    assert!(error.contains("perf is not on PATH"), "{error}");
+    let found = |_: &str| Some(PathBuf::from("/bin/perf"));
+    let error = profile::run(tool, &workload, found, Some("3\n")).unwrap_err();
+    assert!(error.contains("perf_event_paranoid is 3"), "{error}");
+    assert!(!out.exists(), "a refused profile wrote {}", out.display());
+    assert_eq!(profile::unavailable(tool, found, Some("2")), None);
+    assert!(profile::unavailable(ProfileTool::Samply, found, Some("2")).is_some());
 }

@@ -17,7 +17,7 @@ fn fixture() -> Fixture {
     let web = Arc::new(Web {
         daemon: Arc::clone(&daemon.daemon),
         key: "notes".into(),
-        token: "token".into(),
+        token: Some("token".into()),
         port: 8765,
     });
     Fixture { daemon, web }
@@ -107,6 +107,9 @@ async fn command(f: &Fixture, operation: &str, id: &str, arguments: Value) -> Va
         Some("steps") => match crate::test_answers::step(answer) {
             crate::protocol::line::StepAnswer::Wrote(reply) => serde_json::to_value(reply).unwrap(),
             crate::protocol::line::StepAnswer::WroteEach(reply) => {
+                serde_json::to_value(reply).unwrap()
+            }
+            crate::protocol::line::StepAnswer::Revised(reply) => {
                 serde_json::to_value(reply).unwrap()
             }
             crate::protocol::line::StepAnswer::Saved(reply) => serde_json::to_value(reply).unwrap(),
@@ -235,6 +238,7 @@ fn agent_write(f: &Fixture, request: crate::test_daemon::Call) -> Value {
     match crate::test_answers::step(answer) {
         crate::protocol::line::StepAnswer::Wrote(reply) => serde_json::to_value(reply).unwrap(),
         crate::protocol::line::StepAnswer::WroteEach(reply) => serde_json::to_value(reply).unwrap(),
+        crate::protocol::line::StepAnswer::Revised(reply) => serde_json::to_value(reply).unwrap(),
         other => panic!("expected an authored step: {other:?}"),
     }
 }
@@ -249,6 +253,7 @@ fn operator_write(f: &Fixture, request: crate::test_daemon::Call) -> Value {
     match crate::test_answers::step(answer) {
         crate::protocol::line::StepAnswer::Wrote(reply) => serde_json::to_value(reply).unwrap(),
         crate::protocol::line::StepAnswer::WroteEach(reply) => serde_json::to_value(reply).unwrap(),
+        crate::protocol::line::StepAnswer::Revised(reply) => serde_json::to_value(reply).unwrap(),
         other => panic!("expected an authored step: {other:?}"),
     }
 }

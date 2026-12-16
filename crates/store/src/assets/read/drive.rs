@@ -1,6 +1,6 @@
-//! Attachments confirmed beside one exact watched AI Studio prompt revision.
+//! Attachments confirmed beside one exact watched prompt revision.
 use super::*;
-use polylogue_sources::ai_studio::drive_attachments::{self as assets, AssetBody};
+use polylogue_sources::origin::PromptAttachments;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -8,6 +8,7 @@ use std::path::Path;
 pub(super) fn matches(
     reader: &Reader<'_>,
     conn: &Connection,
+    rule: &PromptAttachments,
     input: &str,
     chain: i64,
     id: &str,
@@ -40,7 +41,7 @@ pub(super) fn matches(
             continue;
         }
         let path = Path::new(OsStr::from_bytes(&path));
-        if assets::prompt_id(path).is_none() {
+        if (rule.prompt_id)(path).is_none() {
             continue;
         }
         let (hash, size) = if let Some(prompt) = prompt {
@@ -56,21 +57,22 @@ pub(super) fn matches(
             prompt = Some(proof);
             proof
         };
-        let Some(prefix) = assets::asset_prefix(path, hash, size, id) else {
+        let Some(prefix) = (rule.body_prefix)(path, hash, size, id) else {
             continue;
         };
         let mut start = prefix.as_os_str().as_bytes().to_vec();
         let mut end = start.clone();
         start.push(b'/');
         end.push(b'0');
-        let candidates = bodies.query_map(params![machine, start, end, assets::ORIGIN], |row| {
-            <(String, Vec<u8>, String)>::try_from(row)
-        })?;
+        let candidates = bodies
+            .query_map(params![machine, start, end, rule.body_origin], |row| {
+                <(String, Vec<u8>, String)>::try_from(row)
+            })?;
         for candidate in candidates {
             reader.check()?;
             let (input, observed, observation) = candidate?;
             let observed = Path::new(OsStr::from_bytes(&observed));
-            let Some(body) = AssetBody::from_path(observed) else {
+            let Some(body) = (rule.body)(observed) else {
                 continue;
             };
             let Some(source) = received_source(conn, &input, &observation)? else {

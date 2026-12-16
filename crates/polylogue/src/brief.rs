@@ -379,11 +379,29 @@ impl LastBrief {
     }
 }
 
+/// A brief's first line: its form and, when it is delivered, its delivery.
+fn first_line(form: &str, delivery_id: Option<&str>) -> String {
+    match delivery_id {
+        Some(id) => format!("[polylogue {form} delivery:{id}: refs in entry map]\n"),
+        None => format!("[polylogue {form}: refs in entry map]\n"),
+    }
+}
+
+/// ` (delivery ID)` after a brief's title when it is delivered.
+fn delivered(delivery_id: Option<&str>) -> String {
+    delivery_id
+        .map(|id| format!(" (delivery {id})"))
+        .unwrap_or_default()
+}
+
 pub struct BriefContext<'a, 'reader> {
     pub reader: &'a Reader<'reader>,
     pub pending_deliveries: &'a [polylogue_model::user::UserRequest],
     pub coverage: Option<&'a BriefArchiveScope>,
-    pub delivery_id: &'a str,
+    /// The delivery this brief becomes, named in its text so a reader of
+    /// the transcript can find the record; none for a brief a caller asks
+    /// for itself, which records no delivery.
+    pub delivery_id: Option<&'a str>,
     pub context: &'a std::sync::Arc<polylogue_reading::operation::Context>,
     pub ranking_identity: Option<&'a str>,
     pub near: Option<&'a NearFn<'a>>,
@@ -391,8 +409,7 @@ pub struct BriefContext<'a, 'reader> {
     pub checks: Option<&'a Path>,
 }
 
-/// Prepares the context `ask` wants. `delivery_id` goes in the text, so a
-/// reader of the transcript can find the delivery record.
+/// Prepares the context `ask` wants.
 pub fn prepare(
     brief: BriefContext<'_, '_>,
     pending_advice: &[Vec<String>],
@@ -424,7 +441,7 @@ pub fn prepare(
             prompt,
             cwd,
             session,
-            delivery_id,
+            delivery_id.unwrap_or_default(),
             pending_advice,
             context,
         ),
@@ -488,7 +505,7 @@ pub fn prepare(
                     prepared.text.push_str("\n\n");
                     let text = other
                         .text
-                        .strip_prefix("[polylogue takeover ")
+                        .strip_prefix("[polylogue takeover")
                         .and_then(|header| header.split_once('\n'))
                         .map_or(other.text.as_str(), |(_, body)| body);
                     prepared.text.push_str(text);
@@ -1532,7 +1549,9 @@ fn session_start(
     };
     let mut deadline = LateSections::default();
     let mut header = format!(
-        "[polylogue brief delivery:{delivery_id}: refs in entry map]\nPolylogue brief for {here} (delivery {delivery_id})\n"
+        "{}Polylogue brief for {here}{}\n",
+        first_line("brief", delivery_id),
+        delivered(delivery_id)
     );
     let gap = brief.coverage.and_then(|coverage| {
         coverage
@@ -1668,10 +1687,13 @@ fn session_start(
         ))
     );
 
-    let with_manual = matches!(
-        source,
-        StartSource::Startup | StartSource::Clear | StartSource::Compact
-    );
+    // A harness session a hook starts may hold no Polylogue instructions;
+    // a caller that asks for a brief already reads the tool's.
+    let with_manual = delivery_id.is_some()
+        && matches!(
+            source,
+            StartSource::Startup | StartSource::Clear | StartSource::Compact
+        );
     if with_manual {
         header.push_str("\nAgent manual:\n");
         header.push_str(&crate::manual::text());
@@ -1687,10 +1709,10 @@ fn session_start(
     fit.section(
         "Notes from the operator:",
         notes.into_iter().map(|reference| BriefItem {
-            text: format!("Scoped annotation {reference}; content not expanded"),
+            text: format!("Scoped annotation {reference}"),
             refs: vec![Reference::Annotation(reference.clone()).to_string()],
             expansion: Some(Expansion::Annotation(reference)),
-            attribution: Some("selected as operator/accepted annotation; exact revision; content not expanded; recheck before use".into()),
+            attribution: Some("operator's or accepted annotation, exact revision; content not expanded; recheck before use".into()),
         }).collect(),
         "operator notes",
         &operator_notes_command,
@@ -1954,7 +1976,7 @@ fn session_index(
     reader: &Reader<'_>,
     sessions: &[SessionId],
     budget: u64,
-    delivery_id: &str,
+    delivery_id: Option<&str>,
     context: &std::sync::Arc<polylogue_reading::operation::Context>,
 ) -> Result<PreparedBrief, StoreError> {
     let zone = context.clock.day.zone();
@@ -1994,8 +2016,10 @@ fn session_index(
     let mut fit = Fitter::new(
         budget,
         format!(
-            "[polylogue session index delivery:{delivery_id}: refs in entry map]\nPolylogue index of {} sessions named together (delivery {delivery_id})\n",
-            sessions.len()
+            "{}Polylogue index of {} sessions named together{}\n",
+            first_line("session index", delivery_id),
+            sessions.len(),
+            delivered(delivery_id)
         ),
     )?;
     fit.section(
@@ -2030,13 +2054,7 @@ fn rows_brief(
 ) -> Result<PreparedBrief, StoreError> {
     let reader = brief.reader;
     let context = brief.context;
-    let mut fitter = Fitter::new(
-        budget,
-        format!(
-            "[polylogue rows brief delivery:{}: refs in entry map]\n",
-            brief.delivery_id
-        ),
-    )?;
+    let mut fitter = Fitter::new(budget, first_line("rows brief", brief.delivery_id))?;
     let mut rows = Vec::new();
     for reference in references {
         let line = format!(
@@ -2205,7 +2223,7 @@ fn session_brief(
     session: &SessionId,
     follow_continuations: bool,
     budget: u64,
-    delivery_id: &str,
+    delivery_id: Option<&str>,
     context: &std::sync::Arc<polylogue_reading::operation::Context>,
 ) -> Result<PreparedBrief, StoreError> {
     let asked = session;
@@ -2286,11 +2304,12 @@ fn session_brief(
         })
         .flatten();
 
-    let mut text = format!("[polylogue takeover delivery:{delivery_id}: refs in entry map]\n");
+    let mut text = first_line("takeover", delivery_id);
     let mut refs = vec![format!("session:{id}")];
     let _ = writeln!(
         text,
-        "Polylogue takeover of session {id} (delivery {delivery_id})"
+        "Polylogue takeover of session {id}{}",
+        delivered(delivery_id)
     );
     if session != asked {
         let _ = writeln!(text, "Continuation of session {asked}.");
@@ -2722,13 +2741,12 @@ fn search_brief(
         }
     }
 
-    let mut out = with_notices(&format!(
-        "[polylogue recall delivery:{delivery_id}: refs in entry map]\n"
-    ));
+    let mut out = with_notices(&first_line("recall", delivery_id));
     let _ = writeln!(
         out,
-        "Polylogue recall for {:?} (delivery {delivery_id})",
-        text_in.trim()
+        "Polylogue recall for {:?}{}",
+        text_in.trim(),
+        delivered(delivery_id)
     );
     if cursor.is_some() {
         let _ = writeln!(out, "A later page of hits.");

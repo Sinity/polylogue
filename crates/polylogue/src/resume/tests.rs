@@ -4,7 +4,7 @@ use super::*;
 fn resume_runs_each_harness_command() {
     let id = "7f3a2c10-0001-4000-8000-000000000001";
     let s = SessionId::parse(&format!("claude-code:{id}")).unwrap();
-    let c = harness_resume(&s, Some("/workspace/project x/repo"))
+    let c = harness_resume(&s, Some("/workspace/project x/repo"), Reopen::Session)
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -15,9 +15,13 @@ fn resume_runs_each_harness_command() {
             Some("/workspace/project x/repo")
         )
     );
-    let c = harness_resume(&SessionId::parse(&format!("codex:{id}")).unwrap(), None)
-        .unwrap()
-        .unwrap();
+    let c = harness_resume(
+        &SessionId::parse(&format!("codex:{id}")).unwrap(),
+        None,
+        Reopen::Session,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(
         (c.program.as_str(), c.args.as_slice(), c.cwd.as_deref()),
         (
@@ -29,6 +33,7 @@ fn resume_runs_each_harness_command() {
     let c = harness_resume(
         &SessionId::parse(&format!("gemini-cli:{id}")).unwrap(),
         None,
+        Reopen::Session,
     )
     .unwrap()
     .unwrap();
@@ -46,7 +51,10 @@ fn resume_runs_each_harness_command() {
         "gemini-cli:5",
     ] {
         let s = SessionId::parse(hostile).unwrap();
-        assert!(harness_resume(&s, Some("/w")).is_err(), "{hostile}");
+        assert!(
+            harness_resume(&s, Some("/w"), Reopen::Session).is_err(),
+            "{hostile}"
+        );
         assert!(unsafe_native_id(&s).is_some(), "{hostile}");
     }
     // A session with no resume command of its own is not an unsafe ID: a
@@ -59,9 +67,47 @@ fn resume_runs_each_harness_command() {
         "chatgpt:abc",
     ] {
         let s = SessionId::parse(none).unwrap();
-        assert_eq!(harness_resume(&s, None), Ok(None), "{none}");
+        assert_eq!(
+            harness_resume(&s, None, Reopen::Session),
+            Ok(None),
+            "{none}"
+        );
         assert!(unsafe_native_id(&s).is_none(), "{none}");
     }
+}
+
+#[test]
+fn resume_fork_uses_harness_fork() {
+    let id = "7f3a2c10-0001-4000-8000-000000000001";
+    let fork = |origin: &str| {
+        harness_resume(
+            &SessionId::parse(&format!("{origin}:{id}")).unwrap(),
+            Some("/w"),
+            Reopen::Fork,
+        )
+    };
+    let c = fork("claude-code").unwrap().unwrap();
+    assert_eq!(
+        (c.program.as_str(), c.args.as_slice(), c.cwd.as_deref()),
+        (
+            "claude",
+            &[format!("--resume={id}"), "--fork-session".to_owned()][..],
+            Some("/w")
+        )
+    );
+    let c = fork("codex").unwrap().unwrap();
+    assert_eq!(
+        (c.program.as_str(), c.args.as_slice()),
+        (
+            "codex",
+            &["fork".to_owned(), "--".to_owned(), id.to_owned()][..]
+        )
+    );
+    // Gemini CLI has no fork of its own: no command, and not an unsafe ID.
+    assert_eq!(fork("gemini-cli"), Ok(None));
+    // A hostile ID is refused for a fork as for a resume.
+    let hostile = SessionId::parse("claude-code:--settings={}").unwrap();
+    assert!(harness_resume(&hostile, Some("/w"), Reopen::Fork).is_err());
 }
 
 #[test]
@@ -96,7 +142,7 @@ fn resume_uses_launch_directory_not_last_used() {
             .cwd
             .last()
             .cloned();
-        let plan = plan(&reader, &session).unwrap();
+        let plan = plan(&reader, &session, Reopen::Session).unwrap();
         (plan.harness_command.unwrap().cwd, last)
     };
     // The last directory used stays recorded; resume uses the launch one.

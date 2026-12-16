@@ -1,5 +1,4 @@
 mod bench;
-mod common_link;
 mod development;
 mod nix;
 mod prune;
@@ -80,15 +79,8 @@ enum Cli {
     /// Representative measurements of the shipped binary: population
     /// inventory, nested samples, workloads, paired comparison, profiles.
     Bench(Box<bench::Bench>),
-    /// Build against a local checkout of polylogue-sinex-common instead of
-    /// the commit Cargo.lock pins.
-    LinkCommon {
-        /// The checkout; by default `$POLYLOGUE_SINEX_COMMON`, else
-        /// `../polylogue-sinex-common`.
-        checkout: Option<std::path::PathBuf>,
-    },
-    /// Return to the commit of polylogue-sinex-common that Cargo.lock pinned.
-    UnlinkCommon,
+    #[command(flatten)]
+    CommonLink(devkit::cli::CommonLink),
     /// Write the browser extension's provider table
     /// (`extension/src/background/providers.js`) from the origin registry.
     ExtensionProviders,
@@ -119,7 +111,7 @@ fn workspace_hack(run: &mut Run) -> devkit::Result {
 }
 
 fn workspace_hack_skip_reason(root: &Path) -> Option<&'static str> {
-    root.join(common_link::PATCH_FILE)
+    root.join(devkit::cli::COMMON_PATCH_FILE)
         .exists()
         .then_some("Skipped workspace-hack verification because the shared crates are linked.")
 }
@@ -484,8 +476,7 @@ fn main() -> ExitCode {
         }),
         Cli::Run(options) => exit_code(development::execute(options)),
         Cli::Bench(command) => bench::execute(*command),
-        Cli::LinkCommon { checkout } => exit_code(common_link::link(checkout)),
-        Cli::UnlinkCommon => exit_code(common_link::unlink()),
+        Cli::CommonLink(command) => devkit::cli::common_link(command, &["fuzz/Cargo.lock"]),
         Cli::ExtensionProviders => exit_code(extension_providers()),
         Cli::Shared(command) => devkit::cli::execute("polylogue", command),
     }

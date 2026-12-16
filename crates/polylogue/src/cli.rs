@@ -751,6 +751,38 @@ fn status_answer(answer: &Answer<Value>) -> serde_json::Result<crate::protocol::
     crate::protocol::status::Answer::deserialize(data)
 }
 
+/// `status` as a model reads it over MCP: the plain view without a width,
+/// or with `line` its one line, its times relative to when the daemon read
+/// its figures.
+pub(crate) fn status_text(value: &Value, arguments: &Value) -> String {
+    let (Ok(status), Ok(arguments)) = (
+        crate::protocol::status::Answer::deserialize(value),
+        crate::protocol::status::Arguments::deserialize(arguments),
+    ) else {
+        return polylogue_render::terminal::json(value, true);
+    };
+    if arguments.line {
+        return polylogue_render::terminal::escape(&status.headline.line) + "\n";
+    }
+    let now_ms = match &status.figures_from {
+        crate::protocol::status::FiguresFrom::Snapshot { read_at } => read_at.unix_ms(),
+        crate::protocol::status::FiguresFrom::NotReadYet { .. } => {
+            jiff::Timestamp::now().as_millisecond()
+        }
+    };
+    status_view::render(
+        &status,
+        &status_view::View {
+            style: TextStyle::Plain,
+            width: usize::MAX,
+            now_ms,
+            zone: &jiff::tz::TimeZone::UTC,
+            whole_log: arguments.log,
+            details: arguments.details,
+        },
+    )
+}
+
 /// The status view of `status` at the terminal's width.
 fn status_view(
     status: &crate::protocol::status::Answer,

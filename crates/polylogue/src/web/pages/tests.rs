@@ -157,9 +157,9 @@ fn the_overview_names_a_total_that_could_not_be_read() {
 /// calls, independent of any visible cells or raw cursor fields.
 #[test]
 fn an_empty_transfer_page_still_offers_the_accepted_calls() {
-    use crate::protocol::query::Navigation;
-    use polylogue_model::read::ReadyCall;
-    let call = |id: &str, cursor: Option<&str>| ReadyCall {
+    use crate::protocol::query::paging;
+    let call = |label: &str, id: &str, cursor: Option<&str>| command_surface::Next {
+        label: label.to_owned(),
         request: command_surface::RunnableRequest {
             cursor: cursor.map(str::to_owned),
             deadline: command_surface::Deadline::None,
@@ -171,21 +171,20 @@ fn an_empty_transfer_page_still_offers_the_accepted_calls() {
             )
         },
     };
-    let links = Navigation {
-        first: call("first", None),
-        previous: Some(call("back", Some("before &?λ"))),
-        next: Some(call("forward", Some("after &?λ"))),
-        why: call("why", None),
-    };
+    let links = [
+        call(paging::NEXT, "forward", Some("after &?λ")),
+        call(paging::PREVIOUS, "back", Some("before &?λ")),
+        call(paging::FIRST, "first", None),
+    ];
     let data =
         json!({"unit":"messages","columns":[],"rows":[],"offset":4,"count":9,"next":"different"});
-    let page = search("messages", &data, Some(&links), true, "", "").render(&maud::html! {});
+    let page = search("messages", &data, &links, "", "").render(&maud::html! {});
     assert!(!page.contains("5–4"), "{page}");
     assert!(!page.contains("different"), "{page}");
     for (label, expected) in [
-        ("First", &links.first),
-        ("Previous", links.previous.as_ref().unwrap()),
-        ("Next", links.next.as_ref().unwrap()),
+        ("First", &links[2]),
+        ("Previous", &links[1]),
+        ("Next", &links[0]),
     ] {
         let path = page
             .split_once(&format!("\">{label}</a>"))

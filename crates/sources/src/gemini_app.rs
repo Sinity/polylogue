@@ -13,7 +13,7 @@
 
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("gemini-app", 2);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("gemini-app", 3);
 
 pub(crate) mod capture;
 mod stream;
@@ -251,10 +251,41 @@ fn message(
     }
 }
 
+/// The parts of a cell between HTML line breaks, in any spelling
+/// (`<br>`, `<br/>`, `<br />`, any letter case).
+fn break_segments(body: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut at = 0;
+    let bytes = body.as_bytes();
+    while let Some(found) = body[at..].find('<') {
+        let open = at + found;
+        let mut end = open + 1;
+        if bytes.len() >= end + 2 && bytes[end..end + 2].eq_ignore_ascii_case(b"br") {
+            end += 2;
+            while end < bytes.len() && bytes[end].is_ascii_whitespace() {
+                end += 1;
+            }
+            if bytes.get(end) == Some(&b'/') {
+                end += 1;
+            }
+            if bytes.get(end) == Some(&b'>') {
+                segments.push(&body[start..open]);
+                start = end + 1;
+                at = start;
+                continue;
+            }
+        }
+        at = open + 1;
+    }
+    segments.push(&body[start..]);
+    segments
+}
+
 /// One activity cell and its conversation link.
 fn entry(cell: &str) -> Option<GeminiActivity> {
     let (body, conversation) = activity_content(cell)?;
-    let segments: Vec<&str> = body.split("<br>").collect();
+    let segments = break_segments(body);
     let first = text_of(segments.first()?);
     let (verb, prompt) = match first.split_once([' ', '\u{a0}']) {
         Some((v, rest)) => (v.to_owned(), rest.trim().to_owned()),
@@ -600,19 +631,42 @@ fn parse_time(s: &str) -> Option<crate::time::SourceTime> {
     }
     // Ambiguous abbreviations need source timezone settings; the host zone
     // cannot disambiguate them. Keep their activity time as written, without an instant.
-    let offset_h = match it.next()? {
-        "UTC" | "GMT" => 0,
-        "CET" | "WEST" => 1,
-        "CEST" | "EET" => 2,
-        "EEST" => 3,
-        _ => return None,
+    let offset = match it.next()? {
+        "UTC" | "GMT" => "+00:00".to_owned(),
+        "CET" | "WEST" => "+01:00".to_owned(),
+        "CEST" | "EET" => "+02:00".to_owned(),
+        "EEST" => "+03:00".to_owned(),
+        zone => numeric_offset(zone)?,
     };
     if it.next().is_some() {
         return None;
     }
     crate::time::rfc3339(&Json::String(format!(
-        "{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{sec:02}{offset_h:+03}:00"
+        "{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{sec:02}{offset}"
     )))
+}
+
+/// An explicit `GMT+05:30`, `GMT-8` or `UTC+0530` offset as `+05:30`.
+fn numeric_offset(zone: &str) -> Option<String> {
+    let rest = zone
+        .strip_prefix("GMT")
+        .or_else(|| zone.strip_prefix("UTC"))?;
+    let sign = rest.chars().next().filter(|c| matches!(c, '+' | '-'))?;
+    let digits = &rest[1..];
+    let (hours, minutes) = match digits.split_once(':') {
+        Some((h, m)) => (h, m),
+        None if digits.len() == 4 => digits.split_at(2),
+        None => (digits, "0"),
+    };
+    let valid = |part: &str, len: std::ops::RangeInclusive<usize>| {
+        len.contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit())
+    };
+    if !valid(hours, 1..=2) || !valid(minutes, 1..=2) {
+        return None;
+    }
+    let (hours, minutes): (u32, u32) = (hours.parse().ok()?, minutes.parse().ok()?);
+    (hours <= 14 && minutes < 60 && hours * 60 + minutes <= 14 * 60)
+        .then(|| format!("{sign}{hours:02}:{minutes:02}"))
 }
 
 #[cfg(test)]

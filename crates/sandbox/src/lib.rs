@@ -6,7 +6,7 @@ mod sandbox;
 #[cfg(target_os = "linux")]
 pub use process::ProcessExit;
 pub use process::{die_with_parent, spawn_daemon};
-pub use sandbox::Sandbox;
+pub use sandbox::{HARNESS_PROGRAMS, Sandbox};
 
 /// Workspace scratch visible outside the fixture mount. Use it for
 /// filesystem recovery tests and build trees used by a compiler server.

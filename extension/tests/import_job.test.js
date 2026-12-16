@@ -92,6 +92,14 @@ describe("an import job held by Polylogue", () => {
     expect(reports.at(-1).counts).toEqual({ listed: 4, captured: 3, unchanged: 1, failed: 0 });
   });
 
+  it("fetches again a conversation the archive holds only as turns read from the page", async () => {
+    const job = { id: "j1", provider: "chatgpt", claimed_by: "ext-1", listed: 0, captured: 0, unchanged: 0, failed: 0 };
+    const held = { ...HELD, "old-same": { ...HELD["old-same"], rendered_turns: true } };
+    const { importJob, stored } = setup({ job, held });
+    await importJob.step();
+    expect(stored.map((c) => c.session.provider_session_id)).toContain("old-same");
+  });
+
   it("stops at the provider's wait and at conversations older than the job's date", async () => {
     const job = { id: "j1", provider: "chatgpt", claimed_by: "ext-1", since: "2026-01-04T00:00:00Z", listed: 0, captured: 0, unchanged: 0, failed: 0 };
     const { importJob, reports, stored, lists } = setup({ job, held: HELD });
@@ -303,6 +311,24 @@ it("persists the deferred identity and retries it after other conversations", as
   expect(resumed.reports.at(-1)).toMatchObject({
     kind: "finished", counts: { listed: 2, captured: 2, unchanged: 0, failed: 0 },
   });
+});
+
+it("keeps the remaining conversations for tomorrow when the page reports the daily budget spent", async () => {
+  let spent = true;
+  const conversation = (id) => {
+    if (spent) throw Object.assign(new Error("the daily provider import budget is spent; continuing tomorrow"), { until: 86400000 });
+    return { status: 200, info: { id, scope: null, url: `https://chatgpt.com/c/${id}` }, body: new Blob([JSON.stringify({ conversation_id: id })]) };
+  };
+  const first = setup({ job, held: {}, listing: () => listingPage(["a", "b"], null), conversation });
+  await first.importJob.step();
+  expect(first.stored).toEqual([]);
+  expect(first.reports.at(-1).kind).toBe("progress");
+  expect(first.reports.some((r) => r.counts?.failed)).toBe(false);
+  spent = false;
+  const resumed = setup({ job, held: {}, database: first.database, binding: local, listing: () => listingPage(["a", "b"], null), conversation });
+  await resumed.importJob.step();
+  expect(resumed.stored.map((capture) => capture.session.provider_session_id)).toEqual(["a", "b"]);
+  expect(resumed.reports.at(-1)).toMatchObject({ kind: "finished", counts: { captured: 2, failed: 0 } });
 });
 
 it("the provider cooldown is visible to a new scheduler after restart", async () => {

@@ -563,3 +563,172 @@ fn submit_is_fenced_by_present_policy_actor_and_exact_claim_even_after_unknown()
         ));
     }
 }
+
+#[test]
+fn a_refusal_before_submission_pauses_until_the_operator_releases_it() {
+    let (_dir, _archive, _lock, writer, reads) = setup();
+    write(&writer, UserWrite::ChatEnqueue(new("held", "key", true))).unwrap();
+    let decide = |approve| {
+        write(
+            &writer,
+            UserWrite::ChatDecide {
+                action: "held".into(),
+                approve,
+                by: "operator".into(),
+                detail: Some("provider cleared".into()),
+            },
+        )
+    };
+    decide(true).unwrap();
+    take(&writer, "first", 1).unwrap();
+    write_at(
+        &writer,
+        2,
+        report(
+            "held",
+            claim("first"),
+            ChatUpdate::FailedBeforeTransfer {
+                reason: ChatFailure::RateLimited,
+                detail: "try again in an hour".into(),
+            },
+        ),
+    )
+    .unwrap();
+    let status = || {
+        let action = reads
+            .reader()
+            .unwrap()
+            .chat_action("held")
+            .unwrap()
+            .unwrap();
+        let reason = action.events.last().and_then(|e| e.detail.clone());
+        (action.status(3).0, reason)
+    };
+    assert_eq!(
+        status(),
+        (ChatStatus::Blocked, Some("try again in an hour".into()))
+    );
+    // Paused, not lost: no claim takes it, and the queue moves past it.
+    assert!(matches!(
+        take(&writer, "second", 3),
+        Err(StoreError::NotFound(_))
+    ));
+    decide(true).unwrap();
+    assert_eq!(status().0, ChatStatus::Queued);
+    // The release keeps the earlier approval: the same action may submit.
+    take(&writer, "run", 4).unwrap();
+    write_at(&writer, 5, report("held", claim("run"), begin())).unwrap();
+    write_at(
+        &writer,
+        6,
+        report(
+            "held",
+            claim("run"),
+            ChatUpdate::OutcomeUnknown {
+                detail: "tab closed after the click".into(),
+            },
+        ),
+    )
+    .unwrap();
+    // A possible submission is never released for another send.
+    assert!(matches!(
+        decide(true),
+        Err(StoreError::ChatAction("not_awaiting_approval"))
+    ));
+    assert!(matches!(
+        take(&writer, "third", 7),
+        Err(StoreError::NotFound(_))
+    ));
+}
+
+#[test]
+fn a_blocked_action_can_be_cancelled_instead() {
+    let (_dir, _archive, _lock, writer, reads) = setup();
+    write(&writer, UserWrite::ChatEnqueue(new("draft", "key", false))).unwrap();
+    take(&writer, "run", 1).unwrap();
+    write_at(
+        &writer,
+        2,
+        report(
+            "draft",
+            claim("run"),
+            ChatUpdate::FailedBeforeTransfer {
+                reason: ChatFailure::AuthChallenge,
+                detail: "signed out".into(),
+            },
+        ),
+    )
+    .unwrap();
+    write(
+        &writer,
+        UserWrite::ChatDecide {
+            action: "draft".into(),
+            approve: false,
+            by: "operator".into(),
+            detail: None,
+        },
+    )
+    .unwrap();
+    let action = reads
+        .reader()
+        .unwrap()
+        .chat_action("draft")
+        .unwrap()
+        .unwrap();
+    assert_eq!(action.status(3).0, ChatStatus::Cancelled);
+}
+
+#[test]
+fn a_final_refusal_is_retried_only_by_the_operators_answer_on_its_conversation() {
+    let (_dir, _archive, _lock, writer, reads) = setup();
+    let mut action = new("turn", "key", true);
+    action.request["conversation"] = json!("conversation");
+    write(&writer, UserWrite::ChatEnqueue(action)).unwrap();
+    let session = polylogue_model::SessionId::parse("chatgpt:conversation").unwrap();
+    let answer = |approve| {
+        write(
+            &writer,
+            UserWrite::ChatDecideConversation {
+                session: session.clone(),
+                provider: "chatgpt".into(),
+                approve,
+                by: "operator".into(),
+                detail: None,
+            },
+        )
+    };
+    answer(true).unwrap();
+    take(&writer, "first", 1).unwrap();
+    write_at(
+        &writer,
+        2,
+        report(
+            "turn",
+            claim("first"),
+            ChatUpdate::FailedBeforeTransfer {
+                reason: ChatFailure::ProviderDrift,
+                detail: "composer not found".into(),
+            },
+        ),
+    )
+    .unwrap();
+    let status = || {
+        reads
+            .reader()
+            .unwrap()
+            .chat_action("turn")
+            .unwrap()
+            .unwrap()
+            .status(3)
+            .0
+    };
+    assert_eq!(status(), ChatStatus::Failed);
+    // Nothing takes a final refusal on its own.
+    assert!(matches!(
+        take(&writer, "again", 3),
+        Err(StoreError::NotFound(_))
+    ));
+    answer(true).unwrap();
+    assert_eq!(status(), ChatStatus::Queued);
+    assert_eq!(take(&writer, "retry", 4).unwrap().id, "turn");
+}

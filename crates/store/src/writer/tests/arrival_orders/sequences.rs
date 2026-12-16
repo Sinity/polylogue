@@ -1994,7 +1994,6 @@ fn fifty_disjoint_replacements_reduce_only_the_changed_messages() {
     pause.release();
 }
 
-#[cfg(feature = "faults")]
 #[test]
 fn adjacent_replacements_publish_together_and_compose_the_shared_session_once() {
     use crate::fault::{self, Action};

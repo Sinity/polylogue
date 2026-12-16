@@ -571,7 +571,20 @@ impl<'a, W: Write> Encoder<'a, W> {
                 asked,
                 open,
             } => {
-                self.line(&format!("{} {reference} · {} · parents {} · {} own + {} inherited · cost {} own / {} tree",if *asked {"▶"}else{"↳"},value_text(title),parents.join(", "),value_text(own_messages),value_text(inherited_messages),value_text(own_cost),value_text(tree_cost)))?;
+                self.line(&format!(
+                    "{} {reference} · {} · {} · {} own + {} inherited · cost {} own / {} tree",
+                    if *asked { "▶" } else { "↳" },
+                    value_text(title),
+                    if parents.is_empty() {
+                        "no parents".to_owned()
+                    } else {
+                        format!("parents {}", parents.join(", "))
+                    },
+                    value_text(own_messages),
+                    value_text(inherited_messages),
+                    value_text(own_cost),
+                    value_text(tree_cost)
+                ))?;
                 if let Some(lineage) = lineage {
                     self.line(&lineage_text(lineage))?;
                 }
@@ -625,7 +638,9 @@ impl<'a, W: Write> Encoder<'a, W> {
                     value_text(call),
                     value_text(task)
                 ))?;
-                self.line(&format!("peers: {}", peers.join(", ")))?;
+                if !peers.is_empty() {
+                    self.line(&format!("peers: {}", peers.join(", ")))?;
+                }
                 for process in processes {
                     self.line(&format!(
                         "{} (parent {}) · {} · {}",
@@ -972,6 +987,14 @@ pub(crate) fn message_time(
             polylogue_model::local_clock(at, zone)
         }
     };
+    // A model reads the quality only where the time is not the source's own
+    // record: on every message it would repeat the same words.
+    if model_facing
+        && time.evidence.quality == polylogue_model::TimeQuality::Intrinsic
+        && time.evidence.until.is_none()
+    {
+        return shown(at);
+    }
     format!("{} ({})", shown(at), quality_text(time.evidence, &shown))
 }
 

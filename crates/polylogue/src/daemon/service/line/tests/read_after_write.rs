@@ -166,7 +166,9 @@ fn read_after_a_write_times_out_and_the_line_keeps_the_write_result() {
         assert_eq!(
             text.lines()
                 .find_map(|line| line.strip_prefix("polylogue: hint: ")),
-            Some("rerun with `--deadline none`, or narrow to one session")
+            Some(
+                "rerun without a deadline (`deadline: null`; `--deadline none` on the command line), or narrow to one session"
+            )
         );
         if follow {
             assert_eq!(

@@ -181,15 +181,22 @@ pub(super) fn rerun_inputs(
         .original()
         .filter(|binding| matches!(binding.presentation, ExecutionPresentation::Query))
         .ok_or_else(|| Failure::invalid_query("the cursor belongs to another operation"))?;
+    // A continuation replays the run's own session binding (the options
+    // below come from its snapshot), so a caller that names no session, as
+    // a returned next request does not, continues it; only a caller bound
+    // to a different session is refused.
+    let bound = binding
+        .query_options
+        .self_session
+        .as_ref()
+        .map(ToString::to_string);
     if binding.replay.original_text != ask.text
         || binding.query_options.fields != current_options.fields
         || binding.query_options.why != ask.why
-        || binding
-            .query_options
+        || current_options
             .self_session
             .as_ref()
-            .map(ToString::to_string)
-            != current_options.self_session
+            .is_some_and(|session| bound.as_ref() != Some(session))
     {
         return Err(Failure::invalid_query(
             "the cursor belongs to a different question or query options",

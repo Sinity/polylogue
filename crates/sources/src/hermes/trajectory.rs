@@ -1,6 +1,8 @@
 //! ATIF trajectory files: each becomes a transcript document and a
-//! `hermes_trajectory` event. Its run ID is not a session ID, and a step's
-//! role does not say who wrote it.
+//! `hermes_trajectory` event. Its run ID (`trajectory_id`) is not a session
+//! ID, and a step's role does not say who wrote it. Its `session_id` is the
+//! Hermes session the relay plugin exported, so with the profile whose home
+//! holds the file the event belongs to that session.
 
 mod step;
 
@@ -28,13 +30,18 @@ pub(super) fn recognize(path: &Path, head: &[u8]) -> bool {
                 .is_some_and(|name| name.to_string_lossy().starts_with("trajectory-")))
 }
 
-pub(super) fn open() -> Parse {
-    Parse::Export(Box::new(Trajectory::default()))
+pub(super) fn open(path: &Path) -> Parse {
+    Parse::Export(Box::new(Trajectory {
+        profile: super::observer::profile(path),
+        ..Trajectory::default()
+    }))
 }
 
 #[derive(Default)]
 struct Trajectory {
     input: String,
+    /// The profile of the Hermes home holding the file, when its path shows one.
+    profile: Option<String>,
     objects: BTreeMap<u64, TrajectorySpan>,
     items: Vec<TrajectoryItem>,
     at: usize,
@@ -129,6 +136,7 @@ impl ExportParser for Trajectory {
     ) -> Result<ScanStats, ScanError> {
         *self = Self {
             input: input.into(),
+            profile: self.profile.take(),
             ..Self::default()
         };
         use export::FieldShape::{Array, Objects};
@@ -202,6 +210,12 @@ impl ExportParser for Trajectory {
             records.fields("atif_trajectory", &facts.fields, &ROOT);
             let data = descriptors(&facts.fields);
             if facts.valid {
+                let session = facts
+                    .fields
+                    .str("session_id")
+                    .filter(|id| !id.is_empty())
+                    .zip(self.profile.as_deref())
+                    .and_then(|(native, profile)| super::session_key(native, profile));
                 let mut data = data;
                 if let Some(metrics) = facts.fields.get("final_metrics") {
                     data["final_metrics"] = metrics.clone();
@@ -209,7 +223,7 @@ impl ExportParser for Trajectory {
                 output.push_event({
                     let (at, time_accuracy) = crate::time::parts(None);
                     Event {
-                        session: None,
+                        session,
                         kind: "hermes_trajectory".into(),
                         at,
                         at_quality: time_accuracy.quality,

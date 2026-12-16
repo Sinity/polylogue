@@ -40,13 +40,22 @@ fn section(title: &str, listed: &Listed<'_>, always: bool) -> String {
     let rows = reply.and_then(|reply| reply["rows"].as_array());
     if !always
         && rows.is_some_and(Vec::is_empty)
-        && reply.is_none_or(|data| data["navigation"]["next"].is_null())
         && matches!(
             listed.answer.outcome,
             command_surface::Outcome::Ok(_) | command_surface::Outcome::Empty(_)
         )
         && listed.answer.envelope.notes.is_empty()
-        && listed.answer.envelope.next.is_empty()
+        && listed
+            .answer
+            .envelope
+            .next
+            .iter()
+            .all(|next| crate::protocol::query::paging::is_paging(&next.label))
+        && crate::protocol::query::paging::call(
+            &listed.answer.envelope.next,
+            crate::protocol::query::paging::NEXT,
+        )
+        .is_none()
     {
         return String::new();
     }
@@ -57,7 +66,7 @@ fn section(title: &str, listed: &Listed<'_>, always: bool) -> String {
     );
     if let Some(reply) = reply {
         body.push_str(&rows_or_none(reply));
-        body.push_str(&search::section_links(reply));
+        body.push_str(&search::section_links(&listed.answer.envelope.next));
     }
     let _ = write!(
         body,

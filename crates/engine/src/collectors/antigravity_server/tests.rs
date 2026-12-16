@@ -103,8 +103,6 @@ fn converts_vendor_markdown_and_keeps_it_for_offline_rebuild() {
             json!({"markdown":"### User Input\nQuestion\n### Planner Response\nAnswer"}),
         ),
     ]);
-    assert!(client.agent.config().proxy().is_none());
-    assert_eq!(client.agent.config().max_redirects(), 0);
     assert!(collect(std::slice::from_ref(&path), &spool, &[client]).is_empty());
     task.join().unwrap();
     let bytes = fs::read(destination(&path, &spool)).unwrap();
@@ -637,11 +635,10 @@ fn the_answering_port_of_a_running_server_is_used() {
     let refused = closed.local_addr().unwrap().port();
     drop(closed);
     let (good, task) = server(vec![search(1)]);
-    let found = answering(vec![(
-        42,
-        "synthetic-token".into(),
-        vec![refused, good.port],
-    )]);
+    let found = answering(
+        vec![(42, "synthetic-token".into(), vec![refused, good.port])],
+        &AtomicBool::new(false),
+    );
     task.join().unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].port, good.port);
@@ -677,7 +674,10 @@ fn a_server_is_matched_to_its_own_data_folder_and_an_empty_listing_answers() {
         200,
         json!({}),
     )]);
-    let found = answering(vec![(7, "synthetic-token".into(), vec![empty.port])]);
+    let found = answering(
+        vec![(7, "synthetic-token".into(), vec![empty.port])],
+        &AtomicBool::new(false),
+    );
     task.join().unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(

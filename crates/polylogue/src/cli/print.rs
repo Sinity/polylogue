@@ -27,18 +27,34 @@ pub fn json<T: Serialize>(answer: &T, _style: TextStyle) -> String {
 /// A query's rows as a table, or a measurement in its
 /// own text view.
 pub fn query(answer: &protocol::query::Answer, style: TextStyle) -> String {
+    query_for(answer, style, command_surface::Via::Cli)
+}
+
+/// A query's answer for `via`: off the command line rows start with their
+/// references, not the terminal's `@N` row numbers.
+fn query_for(
+    answer: &protocol::query::Answer,
+    style: TextStyle,
+    via: command_surface::Via,
+) -> String {
     use protocol::query::Answer;
+    if via != command_surface::Via::Cli
+        && let Answer::Rows(found) = answer
+    {
+        let data = serde_json::to_value(found).expect("query rows serialize");
+        let mut out = Vec::new();
+        let _ = polylogue_render::results::referenced(&data, &mut out);
+        return String::from_utf8_lossy(&out).into_owned();
+    }
     match answer {
         Answer::PagedMeasure(measure) => measurement(
             &measure.measure,
             &measure.data,
-            measure.next.as_deref(),
             &measure.resolved.context.clock.day.zone,
         ),
         Answer::Measure(measure) => measurement(
             &measure.measure,
             &measure.data,
-            None,
             &measure.resolved.context.clock.day.zone,
         ),
         Answer::Rows(found) => rows(found, style),
@@ -54,12 +70,12 @@ pub fn rows(found: &protocol::query::Rows, style: TextStyle) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// A measurement in its measure's text view, with the continuation line.
+/// A measurement in its measure's text view.
 /// Measure data is JSON: each measure declares its own shape.
 /// Its local times are in the answer's day zone; a zone this machine
 /// cannot load leaves the data as it came, never shown in another zone.
-fn measurement(what: &str, data: &Value, next: Option<&str>, zone: &str) -> String {
-    let mut out = match crate::daemon::measure::find(what) {
+fn measurement(what: &str, data: &Value, zone: &str) -> String {
+    match crate::daemon::measure::find(what) {
         None => polylogue_render::measures::json(data),
         Some((measure, _)) => match jiff::tz::TimeZone::get(zone) {
             Ok(zone) => (measure.text)(data, &zone),
@@ -78,17 +94,30 @@ fn measurement(what: &str, data: &Value, next: Option<&str>, zone: &str) -> Stri
                 out
             }
         },
-    };
-    if let Some(next) = next {
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-        let _ = writeln!(out, "{}", polylogue_render::results::continuation(next));
     }
-    out
 }
 
-/// Use model-facing Markdown only for the MCP channel.
+/// Ready calls in the shared footer form of `via` (`next: LABEL: CALL`).
+fn next_lines(via: command_surface::Via, next: Vec<command_surface::Next>) -> String {
+    if next.is_empty() {
+        return String::new();
+    }
+    let shown = command_surface::Answer::<Value> {
+        outcome: command_surface::Outcome::Empty(Value::Null),
+        envelope: command_surface::Envelope {
+            next,
+            ..Default::default()
+        },
+    };
+    crate::commands::declarations()
+        .render_footer(via, &shown)
+        .trim_start_matches('\n')
+        .to_owned()
+}
+
+/// Use model-facing Markdown only for the MCP channel. Over MCP the page
+/// ends with the call that reads the next page; the command line prints
+/// its `continue:` line apart from the page.
 fn read(page: &polylogue_model::read::ReadPage, via: command_surface::Via) -> String {
     let mut bytes = Vec::new();
     polylogue_render::encode_document(
@@ -103,7 +132,22 @@ fn read(page: &polylogue_model::read::ReadPage, via: command_surface::Via) -> St
         &mut bytes,
     )
     .expect("typed read document writes to a byte vector");
-    String::from_utf8(bytes).expect("read encoder writes UTF-8")
+    let mut text = String::from_utf8(bytes).expect("read encoder writes UTF-8");
+    if via == command_surface::Via::Mcp
+        && let Some(next) = &page.document.footer.next
+    {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&next_lines(
+            via,
+            vec![command_surface::Next {
+                label: protocol::query::paging::NEXT.into(),
+                request: next.request.clone(),
+            }],
+        ));
+    }
+    text
 }
 
 /// A line: its listing, or each step's reply in order with the failed and
@@ -119,7 +163,7 @@ pub(crate) fn line_for(
 ) -> String {
     use protocol::line::{LineAnswer, StepOutcome};
     let steps = match answer {
-        LineAnswer::Listing(found) => return query(found, style),
+        LineAnswer::Listing(found) => return query_for(found, style, via),
         LineAnswer::Explained(explanation) => return json(explanation, style),
         LineAnswer::Steps(steps) => &steps.steps,
     };
@@ -130,7 +174,10 @@ pub(crate) fn line_for(
             out.push('\n');
         }
         match &step.outcome {
-            StepOutcome::Done { reply, undo: lines } => {
+            StepOutcome::Done { reply, undo: lines }
+            | StepOutcome::StoppedEarly {
+                reply, undo: lines, ..
+            } => {
                 out.push_str(&step_reply(reply, &step.verb, style, via));
                 undo.extend(lines);
             }
@@ -177,13 +224,53 @@ pub(crate) fn step_reply(
         StepAnswer::Read(page) => read(page, via),
         StepAnswer::Streamed(_) | StepAnswer::Followed(_) => String::new(),
         StepAnswer::Brief(prepared) => brief(prepared, style),
-        StepAnswer::Resume(found) => resume(found, style),
+        StepAnswer::Resume(found) => resume_for(found, via),
         StepAnswer::Saved(report) => saved(report, style),
         StepAnswer::Sent(report) => sent(report, style),
         StepAnswer::Acted(acted) => acted.iter().map(|one| act(one, style)).collect(),
         StepAnswer::WroteEach(report) => wrote_each(report, verb),
-        other => json(other, style),
+        StepAnswer::Revised(report) => revised(report),
+        StepAnswer::Wrote(outcome) => wrote(outcome, verb),
+        StepAnswer::Attachment(page) => json(page, style),
     }
+}
+
+/// One annotation write: what it wrote, or that it repeated an earlier one.
+fn wrote(outcome: &polylogue_model::user::UserOutcome, verb: &str) -> String {
+    let id = polylogue_render::terminal::escape(&outcome.id);
+    if outcome.repeat {
+        format!("{verb}: repeat of {id}; no new writes\n")
+    } else {
+        format!("{verb}: wrote {id}\n")
+    }
+}
+
+fn revised(report: &polylogue_model::user::ReviseOutcome) -> String {
+    use polylogue_render::terminal::escape;
+    let mut out = String::new();
+    if report.repeat {
+        out.push_str("repeat; no new writes\n");
+    }
+    let suffix = if report.written == 1 { "" } else { "s" };
+    let _ = writeln!(
+        out,
+        "wrote {} revision{suffix}; earlier revisions kept",
+        report.written
+    );
+    for stale in &report.refused {
+        let _ = writeln!(
+            out,
+            "conflict: {} is no longer current; current: {}",
+            escape(&stale.reference),
+            stale
+                .current
+                .iter()
+                .map(|reference| escape(reference))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    out
 }
 
 fn wrote_each(report: &polylogue_model::user::AssertQueryOutcome, verb: &str) -> String {
@@ -466,13 +553,17 @@ pub fn decided(decided: &protocol::acts::PermissionDecision, _style: TextStyle) 
 
 /// `continue`: the sessions worth resuming here, or one session's plan.
 pub fn resume(answer: &protocol::resume::Answer, _style: TextStyle) -> String {
+    resume_for(answer, command_surface::Via::Cli)
+}
+
+fn resume_for(answer: &protocol::resume::Answer, via: command_surface::Via) -> String {
     polylogue_render::terminal::escape(&match answer {
-        protocol::resume::Answer::Sessions(sessions) => resumable(sessions),
+        protocol::resume::Answer::Sessions(sessions) => resumable(sessions, via),
         protocol::resume::Answer::Plan(found) => plan(found),
     })
 }
 
-fn resumable(page: &crate::resume::CandidatePage) -> String {
+fn resumable(page: &crate::resume::CandidatePage, via: command_surface::Via) -> String {
     let mut out = String::new();
     for entry in &page.sessions {
         let _ = writeln!(
@@ -489,7 +580,17 @@ fn resumable(page: &crate::resume::CandidatePage) -> String {
         );
     }
     if let Some(next) = &page.next {
-        let _ = writeln!(out, "next: {}", crate::protocol::person_line(&next.request));
+        if via == command_surface::Via::Cli {
+            let _ = writeln!(out, "next: {}", crate::protocol::person_line(&next.request));
+        } else {
+            out.push_str(&next_lines(
+                via,
+                vec![command_surface::Next {
+                    label: protocol::query::paging::NEXT.into(),
+                    request: next.request.clone(),
+                }],
+            ));
+        }
     }
     out
 }
@@ -584,10 +685,10 @@ fn import_jobs_text(jobs: &[crate::browser::import_job::JobSummary]) -> String {
 
 /// An answer's failure line and the shared footer (position, hint,
 /// correction, candidates, missing coverage, left out, notes and next calls)
-/// for `via`. The failure line names the product code, so an agent can
-/// branch on it; the rest is the shared renderer's. Text fields are escaped
-/// before rendering, which also neutralizes bidirectional overrides; a
-/// request is left whole so a next call stays the JSON it runs as.
+/// for `via`. An agent's failure line is the shared `failure_line`, which
+/// names the kind and the product code, so an agent can branch on it; the
+/// rest is the shared renderer's, which escapes control and bidirectional
+/// characters in the fields it prints. Lines written here are escaped here.
 ///
 /// On the command line a request is shown as the line a person types
 /// ([`crate::protocol::person_line`]), and a candidate with several lines
@@ -606,59 +707,37 @@ pub(crate) fn answer_diagnostics(
     let mut text = String::new();
     let mut candidate_lines = String::new();
     if let Some(failure) = answer.failure() {
-        let code = escape(failure.code.as_deref().unwrap_or(failure.kind.name()));
-        let message = escape(&failure.message);
-        let _ = match style {
-            DiagnosticStyle::Agent => writeln!(text, "error ({code}): {message}"),
-            DiagnosticStyle::Cli => writeln!(text, "{code}: {message}"),
-        };
+        match style {
+            DiagnosticStyle::Agent => {
+                text.push_str(&command_surface::failure_line("error", failure))
+            }
+            DiagnosticStyle::Cli => {
+                let code = escape(failure.code.as_deref().unwrap_or(failure.kind.name()));
+                let _ = writeln!(text, "{code}: {}", escape(&failure.message));
+            }
+        }
         let mut failure = failure.clone();
-        failure.hint = failure.hint.as_deref().map(escape);
-        let candidates: Vec<String> = failure.candidates().iter().map(|c| escape(c)).collect();
-        if cli && candidates.iter().any(|c| c.contains('\n')) {
-            for candidate in &candidates {
-                let _ = writeln!(candidate_lines, "  {candidate}");
+        if cli && failure.candidates().iter().any(|c| c.contains('\n')) {
+            for candidate in failure.candidates() {
+                let _ = writeln!(candidate_lines, "  {}", escape(candidate));
             }
             failure = failure.with_candidates(vec![]);
-        } else {
-            failure = failure.with_candidates(candidates);
         }
-        let suggestion = match failure.suggestion() {
-            Some(command_surface::Suggestion::Query(query)) => {
-                Some(command_surface::Suggestion::Query(escape(query)))
-            }
-            Some(command_surface::Suggestion::Request(request)) if cli => Some(
-                command_surface::Suggestion::Query(crate::protocol::person_line(request)),
-            ),
-            _ => None,
-        };
-        if let Some(suggestion) = suggestion {
-            failure = failure.with_suggestion(suggestion);
+        if cli && let Some(command_surface::Suggestion::Request(request)) = failure.suggestion() {
+            let line = crate::protocol::person_line(request);
+            failure = failure.with_suggestion(command_surface::Suggestion::Query(line));
         }
         shown.outcome = command_surface::Outcome::Error(failure);
     }
     if let command_surface::Outcome::Degraded { missing, .. } = &answer.outcome {
         shown.outcome = command_surface::Outcome::Degraded {
             value: Value::Null,
-            missing: missing.iter().map(|m| escape(m)).collect(),
+            missing: missing.clone(),
         };
-    }
-    for note in &mut shown.envelope.notes {
-        *note = escape(note);
-    }
-    for item in &mut shown.envelope.left_out {
-        item.what = escape(&item.what);
     }
     let next = std::mem::take(&mut shown.envelope.next);
     if !cli {
-        shown.envelope.next = next
-            .iter()
-            .cloned()
-            .map(|mut next| {
-                next.label = escape(&next.label);
-                next
-            })
-            .collect();
+        shown.envelope.next = next.clone();
     }
     let footer = crate::commands::declarations().render_footer(via, &shown);
     // Candidates of several lines go right after the shared correction lines.
@@ -717,6 +796,30 @@ pub(crate) fn failure(answer: &command_surface::Answer<Value>, color: bool) -> S
     }
     for line in lines {
         let _ = writeln!(out, "polylogue: {line}");
+    }
+    out
+}
+
+/// How much of a listing was shown and the calls that page through it, as
+/// the shared footer gives them, under the `polylogue:` prefix: the next
+/// page and every other call the answer offers.
+pub(crate) fn paging(answer: &command_surface::Answer<Value>, color: bool) -> String {
+    let shown = command_surface::Answer::<Value> {
+        outcome: command_surface::Outcome::Empty(Value::Null),
+        envelope: command_surface::Envelope {
+            count: answer.envelope.count,
+            shown: answer.envelope.shown,
+            next: answer.envelope.next.clone(),
+            ..Default::default()
+        },
+    };
+    let text = answer_diagnostics(&shown, command_surface::Via::Cli, DiagnosticStyle::Cli);
+    let mut out = String::new();
+    for line in text.lines() {
+        out.push_str(&polylogue_render::terminal::heading(
+            &format!("polylogue: {line}\n"),
+            color,
+        ));
     }
     out
 }

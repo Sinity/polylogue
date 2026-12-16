@@ -4,20 +4,22 @@ use std::net::TcpListener;
 #[test]
 fn host_must_name_this_listener() {
     let loopback: SocketAddr = "127.0.0.1:8765".parse().unwrap();
-    assert!(host_allowed(Some("127.0.0.1:8765"), loopback));
-    assert!(host_allowed(Some("localhost:8765"), loopback));
-    assert!(host_allowed(Some("[::1]:8765"), loopback));
-    assert!(!host_allowed(Some("evil.example:8765"), loopback));
-    assert!(!host_allowed(Some("127.0.0.1:8766"), loopback));
-    assert!(!host_allowed(Some("127.0.0.1"), loopback));
-    assert!(!host_allowed(None, loopback));
+    assert!(host_allowed(Some("127.0.0.1:8765"), loopback, false));
+    assert!(host_allowed(Some("localhost:8765"), loopback, false));
+    assert!(host_allowed(Some("[::1]:8765"), loopback, false));
+    assert!(!host_allowed(Some("evil.example:8765"), loopback, false));
+    assert!(!host_allowed(Some("127.0.0.1:8766"), loopback, false));
+    assert!(!host_allowed(Some("127.0.0.1"), loopback, false));
+    assert!(!host_allowed(Some("[::1]"), loopback, false));
+    assert!(!host_allowed(Some("localhost:"), loopback, false));
+    assert!(!host_allowed(None, loopback, false));
     // Off loopback any name at the listener's port reaches it; the token
     // guards it there.
     let remote: SocketAddr = "192.0.2.7:8765".parse().unwrap();
-    assert!(host_allowed(Some("reader.example:8765"), remote));
-    assert!(host_allowed(Some("192.0.2.7:8765"), remote));
-    assert!(!host_allowed(Some("reader.example:8766"), remote));
-    assert!(!host_allowed(None, remote));
+    assert!(host_allowed(Some("reader.example:8765"), remote, false));
+    assert!(host_allowed(Some("192.0.2.7:8765"), remote, false));
+    assert!(!host_allowed(Some("reader.example:8766"), remote, false));
+    assert!(!host_allowed(None, remote, false));
 }
 
 /// On a loopback bind only this user's processes are admitted; off
@@ -104,7 +106,7 @@ fn the_archive_path_is_scrubbed() {
 fn access_files_are_private() {
     let dir = tempfile::tempdir().unwrap();
     let rt = dir.path().join("k");
-    write_access_files(&rt, "tok", &loopback(1234)).unwrap();
+    write_access_files(&rt, Some("tok"), &loopback(1234)).unwrap();
     assert_eq!(fs::read_to_string(rt.join("token")).unwrap(), "tok");
     assert_eq!(fs::read_to_string(rt.join("port")).unwrap(), "1234");
     assert_eq!(
@@ -124,7 +126,7 @@ fn rewriting_access_files_restricts_existing_files_and_ignores_stale_temporary_p
     fs::set_permissions(&token, fs::Permissions::from_mode(0o644)).unwrap();
     fs::write(&other, "unchanged").unwrap();
     std::os::unix::fs::symlink(&other, dir.path().join("token.tmp")).unwrap();
-    write_access_files(dir.path(), "new", &loopback(4321)).unwrap();
+    write_access_files(dir.path(), Some("new"), &loopback(4321)).unwrap();
     assert_eq!(fs::read_to_string(token).unwrap(), "new");
     assert_eq!(fs::read_to_string(other).unwrap(), "unchanged");
     assert_eq!(
@@ -147,17 +149,25 @@ fn reader_location_uses_the_written_origin_and_requires_a_live_own_listener() {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    write_access_files(dir.path(), "synthetic-reader-token", &loopback(port)).unwrap();
+    write_access_files(dir.path(), Some("synthetic-reader-token"), &loopback(port)).unwrap();
     assert_eq!(
         reader_url_in(dir.path()).unwrap(),
         format!("http://127.0.0.1:{port}/auth#synthetic-reader-token")
     );
-    std::fs::remove_file(dir.path().join("token")).unwrap();
+    // A listener without a token (a loopback bind) is opened directly, and
+    // a token left by an earlier listener is removed.
+    write_access_files(dir.path(), None, &loopback(port)).unwrap();
+    assert!(!dir.path().join("token").exists());
+    assert_eq!(
+        reader_url_in(dir.path()).unwrap(),
+        format!("http://127.0.0.1:{port}/")
+    );
+    std::fs::remove_file(dir.path().join("origin")).unwrap();
     assert_eq!(
         reader_url_in(dir.path()).unwrap_err().kind(),
         io::ErrorKind::NotFound
     );
-    write_access_files(dir.path(), "synthetic-reader-token", &loopback(0)).unwrap();
+    write_access_files(dir.path(), Some("synthetic-reader-token"), &loopback(0)).unwrap();
     assert_eq!(
         reader_url_in(dir.path()).unwrap_err().to_string(),
         "no reader listens on the recorded port"
@@ -252,7 +262,7 @@ fn reader_location_agrees_with_daemon_paths_with_and_without_xdg_runtime_dir() {
         // The daemon writes through Paths; the client reads through its own entry point.
         write_access_files(
             &paths.runtime_dir(&archive),
-            "synthetic-reader-token",
+            Some("synthetic-reader-token"),
             &loopback(port),
         )
         .unwrap();
@@ -261,4 +271,26 @@ fn reader_location_agrees_with_daemon_paths_with_and_without_xdg_runtime_dir() {
             format!("http://127.0.0.1:{port}/auth#synthetic-reader-token")
         );
     }
+}
+
+/// A browser leaves the scheme's default port out of `Host` and `Origin`.
+#[test]
+fn a_default_port_may_be_left_out() {
+    let https: SocketAddr = "192.0.2.7:443".parse().unwrap();
+    assert!(host_allowed(Some("reader.example"), https, true));
+    assert!(!host_allowed(Some("reader.example"), https, false));
+    let http: SocketAddr = "127.0.0.1:80".parse().unwrap();
+    assert!(host_allowed(Some("localhost"), http, false));
+    assert!(host_allowed(Some("[::1]"), http, false));
+    assert!(!host_allowed(Some("localhost"), http, true));
+    assert!(same_authority(
+        "reader.example",
+        Some("reader.example:443"),
+        true
+    ));
+    assert!(!same_authority(
+        "reader.example",
+        Some("reader.example:8443"),
+        true
+    ));
 }

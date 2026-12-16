@@ -2,7 +2,7 @@
 //! baseline and level changes, and prompts by weekday and hour.
 
 use super::{Selection, usage};
-use crate::{Reader, Result};
+use crate::{Reader, Result, session_sql};
 use query_language::time::DaySetting;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -76,8 +76,9 @@ fn changepoints(xs: &[f64], min_len: usize) -> Vec<usize> {
 }
 
 /// The daily series: name, the value each message (or row) adds, and the
-/// rows it is read from.
-const DAILY: [(&str, &str, &str); 5] = [
+/// rows it is read from. Each series reads its own population
+/// ([`population`]).
+const DAILY: [(&str, &str, &str); 6] = [
     (
         "tokens",
         "coalesce(m.input_tokens,0)+coalesce(m.cache_read_tokens,0)+coalesce(m.cache_write_tokens,0)
@@ -86,6 +87,7 @@ const DAILY: [(&str, &str, &str); 5] = [
     ),
     ("api_cost", concat!("coalesce(", crate::cost::cost_sql!(), ", 0)"), "message m"),
     ("sessions", "0", "message m"),
+    ("physical_sessions", "0", "message m"),
     (
         "prompts",
         "(m.written_by = 'human' AND m.prompt_kind = 'prose')",
@@ -93,7 +95,7 @@ const DAILY: [(&str, &str, &str); 5] = [
     ),
     (
         "tool_errors",
-        "(t.outcome = 'error')",
+        "1",
         "tool_call t JOIN block b ON b.pk = t.call_block_pk JOIN message m ON m.pk = b.message_pk",
     ),
 ];
@@ -112,6 +114,34 @@ static DAILY_NAMES: [&str; DAILY.len()] = daily_names();
 
 /// The metrics [`daily`] takes.
 pub static DAILY_METRICS: &[&str] = &DAILY_NAMES;
+
+/// The rows a daily series counts (docs/measures.md, populations): tokens
+/// and cost sum each own response once, on and off the active path; tool
+/// errors are the counted failed calls; every other series reads the shown
+/// messages.
+fn population(metric: &str) -> String {
+    match metric {
+        "tokens" | "api_cost" => session_sql::own_responses(),
+        "tool_errors" => session_sql::failed_calls("t", "m"),
+        _ => session_sql::own_messages("m", None),
+    }
+}
+
+/// The logical root of each of the sessions `pks`.
+fn logical_roots(
+    reader: &Reader<'_>,
+    pks: impl IntoIterator<Item = i64>,
+) -> Result<std::collections::HashMap<i64, String>> {
+    let pks = serde_json::to_string(&pks.into_iter().collect::<Vec<_>>())
+        .map_err(crate::StoreError::internal)?;
+    let conn = reader.conn()?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT s.pk, {} FROM session s WHERE s.pk IN (SELECT value FROM json_each(?1))",
+        crate::query::fields::logical_root_id("s")
+    ))?;
+    let rows = stmt.query_map([pks], |r| <(i64, String)>::try_from(r))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
 
 /// A daily series of `metric` (one of [`DAILY_METRICS`]) over logical
 /// days. A day with no activity is 0.
@@ -137,11 +167,7 @@ pub fn daily(
     let mut incomplete = response_unknown;
     let mut unknown_spend_time = false;
     let mut unplaced_observations = 0;
-    let known_rows = if measured {
-        usage::response_rows()
-    } else {
-        "1".to_owned()
-    };
+    let known_rows = population(metric);
     let missing = match metric {
         "tokens" => {
             "m.input_tokens IS NULL OR m.output_tokens IS NULL OR m.cache_read_tokens IS NULL OR m.cache_write_tokens IS NULL OR m.reasoning_tokens IS NULL"
@@ -178,7 +204,7 @@ pub fn daily(
         incomplete |= missing;
         let d = crate::calendar::date(day, at)?;
         add(d, v)?;
-        if metric == "sessions" {
+        if matches!(metric, "sessions" | "physical_sessions") {
             sessions.entry(d).or_default().insert(session);
         }
     }
@@ -228,9 +254,16 @@ pub fn daily(
             || recorded.unconfirmed_observations > 0
             || unplaced_observations > 0;
     }
-    if metric == "sessions" {
+    if metric == "physical_sessions" {
         for (d, s) in &sessions {
             by_day.insert(*d, s.len() as i64);
+        }
+    } else if metric == "sessions" {
+        let roots = logical_roots(reader, sessions.values().flatten().copied())?;
+        for (d, s) in &sessions {
+            let logical: std::collections::HashSet<&String> =
+                s.iter().filter_map(|pk| roots.get(pk)).collect();
+            by_day.insert(*d, logical.len() as i64);
         }
     }
     let mut days = vec![];
@@ -300,7 +333,8 @@ pub fn rhythm(reader: &Reader<'_>, selection: &Selection, day: &DaySetting) -> R
     let (cond, params) = selection.condition();
     let mut stmt = reader.conn()?.prepare(&format!(
         "SELECT m.at FROM message m WHERE m.at IS NOT NULL AND m.written_by = 'human'
-           AND m.prompt_kind = 'prose' AND {cond}"
+           AND m.prompt_kind = 'prose' AND {} AND {cond}",
+        session_sql::own_messages("m", None)
     ))?;
     let rows = stmt.query_map(rusqlite::params_from_iter(params), |r| r.get::<_, i64>(0))?;
     let zone = day.zone();

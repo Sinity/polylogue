@@ -31,6 +31,8 @@ pub(super) struct Recording {
     pub(super) records: Records,
     pub(super) project_range: Option<(u64, u64)>,
     pub(super) kind_range: Option<(u64, u64)>,
+    /// The ID of the first message that survives replay.
+    pub(super) first_message: Option<String>,
 }
 
 struct MessageAt {
@@ -80,10 +82,13 @@ impl Replay {
     }
 
     fn metadata(&mut self, fields: &Object<'_>, line: &[u8], range: Range<u64>, update: bool) {
-        if let Some(messages) = fields
+        let messages = fields
             .get("messages")
-            .and_then(|raw| serde_json::from_str::<Vec<&RawValue>>(raw.get()).ok())
-        {
+            .map(|raw| serde_json::from_str::<Vec<&RawValue>>(raw.get()).map_err(|_| ()));
+        if let Some(Err(())) = messages {
+            self.unreadable("checkpoint messages is not a list of records");
+        }
+        if let Some(Ok(messages)) = messages {
             if update {
                 self.truncate(0);
             }
@@ -151,10 +156,19 @@ impl Replay {
         let start = range.start + (object.as_ptr().addr() - line.as_ptr().addr()) as u64;
         let range = start..start + object.len() as u64;
         if let Some(target) = string(&row, "$rewindTo") {
-            self.truncate(self.positions.get(&target).copied().unwrap_or_default());
-            self.recording
-                .records
-                .record("$rewindTo", &RecordOutcome::Used);
+            // A target that was never read cannot establish what the rewind
+            // removed, so the readable history stays and the rewind is reported.
+            if let Some(&position) = self.positions.get(&target) {
+                self.truncate(position);
+                self.recording
+                    .records
+                    .record("$rewindTo", &RecordOutcome::Used);
+            } else {
+                self.recording.records.record(
+                    "$rewindTo",
+                    &RecordOutcome::unreadable("rewind target was never read"),
+                );
+            }
         } else if let Some(id) = string(&row, "id") {
             self.message(id, &row, range);
         } else if let Some(update) = row.get("$set") {
@@ -237,6 +251,7 @@ pub(super) fn scan(
         return Ok((replay.recording, stats));
     }
     replay.recording.metadata = Some(metadata);
+    replay.recording.first_message = replay.messages.first().map(|row| row.id.clone());
 
     // Keep only IDs and offsets during replay. Reopen the immutable bytes
     // and stage each surviving record, in a single forward pass. The export

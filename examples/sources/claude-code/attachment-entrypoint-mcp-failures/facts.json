@@ -1,0 +1,46 @@
+{
+  "message_attributes": ["entrypoint"],
+  "sessions": [
+    {
+      "id": "claude-code:s1",
+      "kind": "main",
+      "messages": [
+        {
+          "id": "claude-code:u1",
+          "role": "user",
+          "at": "2026-03-03T08:00:00Z",
+          "parent": null,
+          "text": "Summarize the notes.",
+          "attributes": {"entrypoint": "sdk-cli"}
+        },
+        {
+          "id": "claude-code:t1",
+          "role": "system",
+          "at": "2026-03-03T08:00:01Z",
+          "parent": "claude-code:u1",
+          "text": "Two MCP servers failed to connect: notes, search.",
+          "attributes": {}
+        },
+        {
+          "id": "claude-code:a1",
+          "role": "assistant",
+          "at": "2026-03-03T08:00:03Z",
+          "parent": "claude-code:t1",
+          "text": "The notes cover two topics.",
+          "attributes": {"entrypoint": "sdk-cli"}
+        }
+      ]
+    }
+  ],
+  "events": [
+    {"session": "claude-code:s1", "kind": "attachment", "at": "2026-03-03T08:00:01Z"},
+    {"session": "claude-code:s1", "kind": "mcp_server_failed", "at": "2026-03-03T08:00:01Z"},
+    {"session": "claude-code:s1", "kind": "mcp_server_failed", "at": "2026-03-03T08:00:01Z"}
+  ],
+  "counts": {
+    "records": 3,
+    "used": {"assistant": 1, "attachment": 1, "user": 1},
+    "skipped": {},
+    "unreadable": {}
+  }
+}

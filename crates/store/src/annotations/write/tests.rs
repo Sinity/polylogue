@@ -23,6 +23,7 @@ pub(crate) fn write(
             counter,
             hash,
             quote: &|_| Ok(None),
+            reading: &|_| Ok(None),
             facts: &mut Vec::new(),
             reused_page: None,
             mode,
@@ -49,6 +50,7 @@ pub(crate) fn revise(
             counter,
             hash,
             quote: &|_| Ok(None),
+            reading: &|_| Ok(None),
             facts: &mut Vec::new(),
             reused_page: None,
             mode,
@@ -469,6 +471,7 @@ fn withdrawal_of_conflicted_or_already_withdrawn_root_needs_no_text_winner() {
             reference: reference("annotation:first@first"),
             seen_hash: Some(BlobHash([4; 32])),
             quote: None,
+            reading_version: None,
         });
         apply(&conn, &[fork], 2).unwrap();
     }
@@ -616,6 +619,7 @@ fn accepting_withdrawal_refuses_a_cycle_closed_by_an_imported_forward_link() {
             reference: reference("annotation:local"),
             seen_hash: None,
             quote: None,
+            reading_version: None,
         }],
         &request("imported"),
     );
@@ -1124,6 +1128,7 @@ fn a_slot_is_stored_only_on_a_page_root() {
                 reference: reference(target),
                 seen_hash: None,
                 quote: None,
+                reading_version: None,
             })
             .collect(),
     };
@@ -1267,5 +1272,56 @@ fn repeated_revisions_bind_the_last_text_and_leave_one_current_head() {
     assert_eq!(
         get(&conn, "chain.49").unwrap().unwrap().fact.links[0].seen_hash,
         Some(BlobHash(*blake3::hash(b"title 48").as_bytes()))
+    );
+}
+
+#[test]
+fn a_stale_row_is_refused_alone_and_the_other_rows_commit() {
+    let conn = db();
+    let note = |text: &str| {
+        statement(
+            AnnotationKind::Note,
+            None,
+            json!(text),
+            Some("session:codex:subject"),
+        )
+    };
+    write_one(&conn, "a", note("first"), 1);
+    write_one(&conn, "b", note("second"), 2);
+    let base = |root: &str| RevisionReference::exact(root.into(), root.into());
+    let edit = |id: &str, bases: &[RevisionReference], seq| {
+        revise(
+            &conn,
+            &request(id),
+            bases,
+            &AnnotationPatch {
+                value: Change::Set(json!("edited")),
+                ..AnnotationPatch::default()
+            },
+            seq,
+            &|_| Ok(None),
+            SettingMode::Standalone,
+        )
+    };
+    edit("a-moved", &[base("a")], 3).unwrap();
+    // a@a is no longer current; b@b is.
+    let outcome = edit("both", &[base("a"), base("b")], 4).unwrap();
+    assert!(!outcome.repeat);
+    assert!(get(&conn, "both.1").unwrap().is_none());
+    let revised = get(&conn, "both.2").unwrap().unwrap().fact;
+    assert_eq!(revised.root, "b");
+    assert_eq!(revised.value, Some(json!("edited")));
+    // When every row is stale the request is refused, naming the current revision.
+    let refused = edit("none", &[base("a")], 5);
+    assert!(
+        matches!(refused, Err(StoreError::Stale { current, .. }) if current == vec!["annotation:a@a-moved"]),
+    );
+    assert_eq!(
+        StoreError::Stale {
+            reference: String::new(),
+            current: vec![]
+        }
+        .code(),
+        polylogue_model::Code::Conflict
     );
 }

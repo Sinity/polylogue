@@ -19,7 +19,7 @@ fn gemini_cli_jsonl_append_replaces_an_older_turn_across_reopen_and_rebuild() {
         r#"{"id":"a1","type":"gemini","content":"corrected"#,
     );
     fs::write(&path, first).unwrap();
-    let sid = polylogue_model::SessionId::parse("gemini-cli:recording").unwrap();
+    let sid = polylogue_model::SessionId::parse("gemini-cli:recording/u1").unwrap();
     let input = |w: &ClaudeHome| {
         w.reads()
             .reader()
@@ -151,8 +151,10 @@ fn nested_and_reordered_gemini_transcripts_are_captured_and_imported() {
         }
         let reader = e.reads.reader().unwrap();
         for (id, kind, message, text) in [
+            // A subagent chat is named by its parent's sessionId and its
+            // first message.
             (
-                "child",
+                "child/u1",
                 polylogue_model::SessionKind::Subagent,
                 "u1",
                 "nested question",
@@ -212,7 +214,7 @@ fn watched_gemini_turns_keep_tools_notices_and_header_facts_through_rewrites_and
             let pass = e.run_until_idle().unwrap();
             assert!(pass.errors.is_empty(), "{:?}", pass.errors);
             let r = e.reads.reader().unwrap();
-            let sid = polylogue_model::SessionId::parse("gemini-cli:native-session").unwrap();
+            let sid = polylogue_model::SessionId::parse("gemini-cli:native-session/u1").unwrap();
             let messages = r.messages(&sid, false).unwrap();
             assert_eq!(messages.len(), if edited { 3 } else { 2 });
             assert_eq!(messages[0].parent, None);
@@ -247,7 +249,7 @@ fn watched_gemini_turns_keep_tools_notices_and_header_facts_through_rewrites_and
         }
     }
     fs::remove_file(&path).unwrap();
-    let sid = polylogue_model::SessionId::parse("gemini-cli:native-session").unwrap();
+    let sid = polylogue_model::SessionId::parse("gemini-cli:native-session/u1").unwrap();
     let before = polylogue_testkit::session_bundle(&w.reads().reader().unwrap(), &sid).unwrap();
     polylogue_testkit::delete_index(&w.root);
     let (mut e, _lock) = engine(&w, 8);

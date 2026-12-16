@@ -538,7 +538,9 @@ fn sidecar_parsing_is_scoped_to_its_declared_role_in_each_import() {
                     .work
                     .errors
                     .iter()
-                    .any(|error| error.to_string().contains("asset sidecar"))
+                    .any(|error| error.to_string().contains("asset sidecar")),
+                "{:?}",
+                report.work.errors
             );
         } else {
             assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
@@ -653,4 +655,102 @@ fn claude_design_recovers_only_matching_current_attachment_bodies() {
     let ambiguous = resolve(&engine);
     assert_eq!(ambiguous.state, AttachmentState::Ambiguous);
     assert_eq!(ambiguous.inline_blob(), None);
+}
+
+#[test]
+fn a_dry_run_of_an_export_zip_lists_what_the_import_then_does() {
+    use std::io::Write;
+    let w = ClaudeHome::new();
+    let path = w.dir.path().join("export.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    for (name, body) in [
+        ("conversations.json", conversation()),
+        ("file-Native.png", b"synthetic image bytes".to_vec()),
+        ("notes.bin", b"\x00\x01 not any declared structure".to_vec()),
+    ] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&body).unwrap();
+    }
+    zip.finish().unwrap();
+    let (mut engine, _lock) = engine(&w, 1024);
+    let dry = ImportOptions {
+        dry_run: true,
+        ..Default::default()
+    };
+    let outcome = |report: &ImportReport| {
+        let classes: Vec<_> = report
+            .members
+            .iter()
+            .map(|m| (m.path.clone(), m.class.clone(), m.origin.clone()))
+            .collect();
+        let mut imported = report.imported.clone();
+        imported.sort();
+        let mut already = report.already_stored.clone();
+        already.sort();
+        let refused: Vec<_> = report.refused.iter().map(|r| r.path.clone()).collect();
+        (classes, imported, already, refused)
+    };
+    let planned = engine
+        .import_with_options(std::slice::from_ref(&path), &dry)
+        .unwrap();
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.input"), 0);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.blob"), 0);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.observation"), 0);
+    assert!(!planned.imported.is_empty(), "{planned:?}");
+    let done = engine
+        .import_with_options(std::slice::from_ref(&path), &ImportOptions::default())
+        .unwrap();
+    assert_eq!(outcome(&planned), outcome(&done));
+    // A dry run after the import says every member is already stored, as
+    // the repeated import does.
+    let planned_again = engine
+        .import_with_options(std::slice::from_ref(&path), &dry)
+        .unwrap();
+    let repeated = engine
+        .import_with_options(std::slice::from_ref(&path), &ImportOptions::default())
+        .unwrap();
+    assert!(planned_again.imported.is_empty(), "{planned_again:?}");
+    assert_eq!(outcome(&planned_again), outcome(&repeated));
+}
+
+#[test]
+fn a_package_keeps_its_conversation_its_declared_asset_and_its_malformed_member_apart() {
+    use std::io::Write;
+    let w = ClaudeHome::new();
+    let path = w.dir.path().join("export.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    let malformed = br#"[{,"mapping":{}}]"#;
+    for (name, body) in [
+        ("conversations.json", conversation()),
+        ("file-Native.png", b"synthetic image bytes".to_vec()),
+        ("loose/broken.json", malformed.to_vec()),
+    ] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&body).unwrap();
+    }
+    zip.finish().unwrap();
+    let (mut engine, _lock) = engine(&w, 1024);
+    let report = engine.import(std::slice::from_ref(&path)).unwrap();
+    let member = |name: &str| {
+        report
+            .members
+            .iter()
+            .find(|m| m.path.ends_with(name))
+            .unwrap_or_else(|| panic!("{name} has no outcome: {report:?}"))
+    };
+    let conversation = member("conversations.json");
+    assert_eq!(conversation.origin.as_deref(), Some("chatgpt"));
+    assert!(conversation.accepted.is_some(), "{conversation:?}");
+    let asset = member("file-Native.png");
+    assert_eq!(asset.class, "asset");
+    assert!(asset.accepted.is_some(), "{asset:?}");
+    // Nothing claims it, so the package keeps its bytes as an asset rather
+    // than losing it; strict.rs covers a refused member's syntax position.
+    let broken = member("loose/broken.json");
+    assert_eq!(broken.class, "asset");
+    assert!(broken.accepted.is_some(), "{broken:?}");
+    assert!(report.refused.iter().all(|r| r.path != broken.path));
+    assert_eq!(report.members.len(), 3, "{report:?}");
 }

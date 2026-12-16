@@ -182,9 +182,42 @@ fn field_text(selection: &str) -> String {
     }
     text
 }
+/// The query pairs of a reading's options other than its range: what the
+/// header says was executed, or the view and literal `at` of a page that
+/// does not say.
+fn kept_options(
+    header: &polylogue_model::read::ReadHeader,
+    at: Option<&str>,
+) -> Vec<(&'static str, String)> {
+    let mut kept = vec![("view", header.view.name().to_owned())];
+    let Some(options) = header.options.as_deref() else {
+        kept.extend(at.map(|at| ("at", at.to_owned())));
+        return kept;
+    };
+    if let Some(at) = &options.at {
+        kept.push(("at", String::from(at.clone())));
+    }
+    kept.extend(options.show.iter().map(|kind| ("show", kind.clone())));
+    kept.extend(options.hide.iter().map(|kind| ("hide", kind.clone())));
+    kept.extend(
+        options
+            .alternate
+            .iter()
+            .map(|alternate| ("alternate", alternate.clone())),
+    );
+    if options.physical {
+        kept.push(("physical", "true".to_owned()));
+    }
+    if options.neutral_names {
+        kept.push(("neutral_names", "true".to_owned()));
+    }
+    kept
+}
+
 /// The ways around a long session reading besides the next page: its
 /// start, its latest messages, a date, its turns and a search within it.
-/// Each is the session's own `read` with a range, or a query over it.
+/// Each is the session's own `read` with only its range replaced: the
+/// reading's view, display choices and resolved `at` are kept.
 fn jumps(header: &polylogue_model::read::ReadHeader, at: Option<&str>) -> Markup {
     let Ok(polylogue_model::Reference::Session(session)) =
         polylogue_model::Reference::parse(&header.target)
@@ -196,23 +229,22 @@ fn jumps(header: &polylogue_model::read::ReadHeader, at: Option<&str>) -> Markup
     }
     let session = session.to_string();
     let page = format!("/s/{}", web_shell::encode_url_component(&session));
-    let view = header.view.name();
-    let reading = match at {
-        Some(at) => format!(
-            "{page}?view={view}&at={}",
-            web_shell::encode_url_component(at)
-        ),
-        None => format!("{page}?view={view}"),
-    };
+    let kept = kept_options(header, at);
+    let reading = format!(
+        "{page}?{}",
+        kept.iter()
+            .map(|(name, value)| format!("{name}={}", web_shell::encode_url_component(value)))
+            .collect::<Vec<_>>()
+            .join("&")
+    );
     let search = |query: String| format!("/search?q={}", web_shell::encode_url_component(&query));
     html! { nav class="read-jumps" aria-label="Places in this session" {
         a href=(&reading) { "Start" }
         a href=(format!("{reading}&last={LATEST_MESSAGES}")) { "Latest" }
         a href=(search(format!("turns where session:{session}"))) { "Turns" }
         form method="get" action=(page) {
-            input type="hidden" name="view" value=(view);
-            @if let Some(at) = at {
-                input type="hidden" name="at" value=(at);
+            @for (name, value) in &kept {
+                input type="hidden" name=(name) value=(value);
             }
             label { "From date " input type="date" name="from" required; }
             button { "Go" }

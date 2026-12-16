@@ -398,7 +398,7 @@ fn cli_flags_and_mcp_arguments_carry_read_budgets_none_zero_and_default() {
             "tools/call",
             json!({"name":"polylogue_read", "arguments":{
                 "operation":"rows", "arguments":{"selection":TOKENS, "steps":[step]},
-                "request_id":uuid::Uuid::now_v7().to_string(), "deadline":null
+                "request_id":uuid::Uuid::now_v7().to_string(), "deadline":null, "format":"json"
             }}),
         );
         assert!(reply["error"].is_null(), "{reply}");

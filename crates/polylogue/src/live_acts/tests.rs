@@ -92,6 +92,7 @@ fn resumed_runs_of_one_session_queue_in_order() {
         PathBuf::new(),
         PathBuf::new(),
         PathBuf::new(),
+        Vec::new(),
         reports,
     );
     let session = SessionId::parse("codex:0199a1b2-3c4d-7e8f-9012-345678901234").unwrap();
@@ -134,6 +135,7 @@ fn a_resume_nobody_can_run_leaves_the_session_free() {
         PathBuf::new(),
         PathBuf::new(),
         PathBuf::new(),
+        Vec::new(),
         reports,
     );
     drop(received);
@@ -240,6 +242,7 @@ fn one_session_adapter_block_does_not_delay_another() {
         fixture.path().join("spool"),
         socket.clone(),
         PathBuf::new(),
+        Vec::new(),
         reports,
     ));
     let start = |text: &str| {
@@ -459,4 +462,36 @@ fn shown_for(hosted: &HostedCodex, at: usize) -> ShownRequest {
         method: method.clone(),
         params: params.clone(),
     })
+}
+
+/// A persistent mailbox or delivery-write failure is counted every time it
+/// happens and named in the log once per distinct cause.
+#[test]
+fn a_persistent_failure_is_counted_each_time_and_warned_once() {
+    let (reports, _received) = std::sync::mpsc::channel();
+    let acts = LiveActs::new(
+        PathBuf::from("/nonexistent"),
+        PathBuf::from("/nonexistent"),
+        PathBuf::new(),
+        PathBuf::new(),
+        PathBuf::new(),
+        Vec::new(),
+        reports,
+    );
+    for _ in 0..3 {
+        acts.mailbox_failed("claim mail", "read-only file system");
+        acts.delivery_write_failed("d1", "the writer stopped");
+    }
+    acts.mailbox_failed("claim mail", "disk full");
+    assert_eq!(acts.mailbox_failures.load(Ordering::Relaxed), 4);
+    assert_eq!(acts.delivery_write_failures.load(Ordering::Relaxed), 3);
+    let warned = acts.warned.locked().clone();
+    assert_eq!(
+        warned.into_iter().collect::<Vec<_>>(),
+        [
+            ("claim mail".to_owned(), "disk full".to_owned()),
+            ("claim mail".to_owned(), "read-only file system".to_owned()),
+            ("delivery write".to_owned(), "the writer stopped".to_owned()),
+        ]
+    );
 }

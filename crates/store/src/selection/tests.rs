@@ -532,6 +532,7 @@ fn annotation_reference_keeps_its_family_and_revision() {
                     reference: Reference::parse("session:test:one").unwrap(),
                     seen_hash: None,
                     quote: None,
+                    reading_version: None,
                 }],
             },
             None,

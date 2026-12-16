@@ -437,6 +437,48 @@ fn an_extent_citing_an_absent_blob_is_reported() {
 }
 
 #[test]
+fn an_extent_reaching_past_its_blob_is_reported() {
+    let stored = two_inputs();
+    stored.edit("UPDATE extent SET blob_offset = 5 WHERE input = 'whole'");
+    let found = stored.verify(None);
+    assert_eq!(kinds(&found), [ProblemKind::ExtentOutsideBlob]);
+    assert_eq!(found.problems[0].subject, "whole/1@0");
+    assert_eq!(found.problems[0].detail, "bytes 5..20 of a blob of 15");
+}
+
+/// The catalog's sizes are checked against the blob's stored descriptor,
+/// and a descriptor that cannot be decoded is named, not skipped.
+#[test]
+fn a_catalog_row_disagreeing_with_its_descriptor_is_reported() {
+    let stored = two_inputs();
+    let whole = "(SELECT blob FROM extent WHERE input = 'whole')";
+    stored.edit(&format!(
+        "UPDATE blob SET length = length + 1 WHERE hash = {whole}"
+    ));
+    let found = stored.verify(None);
+    assert_eq!(kinds(&found), [ProblemKind::BlobCatalog], "{found:?}");
+    assert!(
+        found.problems[0]
+            .detail
+            .starts_with("catalog size 16 stored "),
+        "{found:?}"
+    );
+    assert_eq!(found.blobs.mismatched, 1);
+
+    let stored = two_inputs();
+    stored.edit(&format!(
+        "UPDATE blob SET location = x'00' WHERE hash = {whole}"
+    ));
+    let found = stored.verify(None);
+    assert_eq!(kinds(&found), [ProblemKind::BlobCatalog], "{found:?}");
+    assert!(
+        found.problems[0].detail.starts_with("descriptor: "),
+        "{found:?}"
+    );
+    assert_eq!(found.blobs.mismatched, 1);
+}
+
+#[test]
 fn verification_stops_when_its_pace_refuses() {
     let stored = two_inputs();
     stored.writer.flush().unwrap();

@@ -15,8 +15,7 @@
 
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
-use std::process::{Child, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Tokens per page while reading a whole session for comparison.
 const WALK_BUDGET: &str = "200000";
@@ -53,16 +52,10 @@ pub fn side(text: &str) -> Result<Side, String> {
 struct Served {
     client: daemon::Client,
     log: PathBuf,
-    daemon: Option<Child>,
+    daemon: Option<daemon::Served>,
     _runtime: tempfile::TempDir,
     _copy: tempfile::TempDir,
     _index: Option<tempfile::TempDir>,
-}
-
-impl Drop for Served {
-    fn drop(&mut self) {
-        self.stop();
-    }
 }
 
 /// One call's answer and cost.
@@ -108,68 +101,47 @@ impl Served {
         })
     }
 
-    /// Starts the daemon without its sources and waits until it answers
-    /// and has nothing left to do.
+    /// Starts the daemon without its sources and waits until it has caught
+    /// up.
     fn start(&mut self) -> Result<(), String> {
-        let log = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log)
-            .map_err(|e| format!("{}: {e}", self.log.display()))?;
-        let child = self
-            .client
-            .command()
-            .args(["daemon", "--no-sources"])
-            .stdout(Stdio::null())
-            .stderr(log)
-            .spawn()
-            .map_err(|e| format!("{}: {e}", self.client.binary.display()))?;
-        self.daemon = Some(child);
+        let limit = Duration::from_secs(START_SECONDS);
+        let mut served = daemon::Served::start(&self.client, &["--no-sources"], &self.log, limit)?;
         let started = Instant::now();
-        let child = self.daemon.as_mut().expect("started above");
+        let mut after = None;
         loop {
-            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            served.check_running()?;
+            let left = limit.saturating_sub(started.elapsed());
+            if left.is_zero() {
                 return Err(format!(
-                    "the daemon exited at startup ({status}); see {}",
+                    "the daemon of {} did not catch up within {limit:?}; see {}",
+                    self.client.archive.display(),
                     self.log.display()
                 ));
             }
-            let reply = self.client.request(&["status"]);
-            if reply.answered()
-                && reply
-                    .value
-                    .as_ref()
-                    .is_some_and(|status| status["value"]["caught_up"] == true)
-            {
+            let status = self
+                .client
+                .wait_status(left.min(Duration::from_secs(60)), after)?;
+            if super::cold::caught_up(&status) {
+                self.daemon = Some(served);
                 return Ok(());
             }
-            if started.elapsed().as_secs() > START_SECONDS {
-                return Err(format!(
-                    "the daemon of {} did not settle: {}",
-                    self.client.archive.display(),
-                    reply.error
-                ));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            after = status["changes"].as_u64();
         }
     }
 
-    fn stop(&mut self) {
-        if let Some(mut daemon) = self.daemon.take() {
-            if matches!(daemon.try_wait(), Ok(None)) {
-                let _ = Command::new("kill")
-                    .arg("-TERM")
-                    .arg(daemon.id().to_string())
-                    .status();
-            }
-            let _ = daemon.wait();
+    /// Stops the daemon; one that had exited, or that exits other than
+    /// successfully, fails the comparison.
+    fn stop(&mut self) -> Result<(), String> {
+        match self.daemon.take() {
+            Some(daemon) => daemon.stop(),
+            None => Ok(()),
         }
     }
 
     /// Stops the daemon, drops the archive's files from the file cache and
     /// starts it again, so the next call reads from the disk.
     fn restart_cold(&mut self) -> Result<(), String> {
-        self.stop();
+        self.stop()?;
         let mut pending = vec![self.client.archive.clone()];
         while let Some(directory) = pending.pop() {
             let Ok(entries) = fs::read_dir(&directory) else {
@@ -883,7 +855,7 @@ pub(super) fn run(
         }));
     }
     for side in &mut served {
-        side.stop();
+        side.stop()?;
     }
 
     println!(

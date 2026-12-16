@@ -4,6 +4,12 @@
 //! come from time alone), reads the selection again and looks again only at
 //! the selected sessions whose rows or live state changed since its last
 //! look. A deadline that passes ends the request with a timeout.
+//!
+//! Marks and the last look name rows of one index instance. When the
+//! installed index is replaced while following, the stream says so with a
+//! `replaced` line and follows on from the new index's present state, as
+//! from a first look: row keys and commit numbers of another index prove
+//! neither a gap nor a repeat.
 use super::Failure;
 use crate::daemon::handler::Call;
 use crate::protocol::follow::{Line, Marks, step};
@@ -32,18 +38,43 @@ pub(crate) fn run(
     // The index commit number of the last look; before the first look every
     // selected session is looked at.
     let mut looked: Option<i64> = None;
+    // The query run is recorded once, at the first look.
+    let mut recorded = false;
     loop {
         commits.check(d)?;
         let now = d.config.requests.now().unix_ms();
         {
             let reader = call.reader()?;
+            let instance = reader.read_position()?.index_instance;
+            if marks.index_instance != instance {
+                let replaced = !marks.index_instance.is_empty();
+                marks = Marks {
+                    index_instance: instance.clone(),
+                    sessions: Default::default(),
+                };
+                looked = None;
+                if replaced {
+                    crate::protocol::stream::event(
+                        output,
+                        "record",
+                        &Line::Replaced {
+                            at: now,
+                            index_instance: instance,
+                        },
+                    )
+                    .map_err(Failure::io)?;
+                    // Look again from the new index; the subscription
+                    // moved to its writer when it was selected.
+                    continue;
+                }
+            }
             let (counter, changed) = reader.sessions_changed_after(looked.unwrap_or(i64::MAX))?;
             let selected = select(
                 &reader,
                 operation,
                 query,
                 now,
-                looked.is_none().then_some(call),
+                (!std::mem::replace(&mut recorded, true)).then_some(call),
             )?
             .into_iter()
             .collect::<std::collections::BTreeSet<_>>();
@@ -85,6 +116,11 @@ pub(crate) fn run(
                 &polylogue_store::StoreError::ReadDeadlineExceeded,
             ));
         }
+        // What this batch produced reaches a client that reads again
+        // before the next commit; waiting for it holds no foreground turn.
+        output.flush().map_err(Failure::io)?;
+        call.waiting(|| call.output.flush(None))
+            .map_err(Failure::io)?;
         call.waiting(|| commits.next(None, "follow wait"));
     }
 }

@@ -1,14 +1,20 @@
 //! ATOF runtime records: each becomes one event, with its run and scope IDs
-//! in the event data. An event names a session only when the record does.
+//! in the event data. The Hermes relay plugin writes the Hermes session the
+//! record belongs to as `metadata.session_id`; with the profile whose home
+//! holds the file, it names the same session `state.db` does. A record that
+//! states no session stays session-less. A subagent's start names its child
+//! session and a child's records name their parent session: both are spawn
+//! links. Span nesting (`uuid`, `parent_uuid`) stays in the event data.
 
-use super::{Event, Json, Parse, Sink};
+use super::{Event, Json, Parse, Sink, identity, session_key};
 use crate::RecordOutcome;
 use crate::export::{ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats};
 use crate::export::{decode_row_dump_line, scan_row_dump};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
-use polylogue_model::JsonExt;
-use std::path::Path;
+use polylogue_model::{JsonExt, Link, LinkKind, SessionId};
+use std::collections::BTreeSet;
+use std::path::{Component, Path};
 
 pub(super) fn recognize(path: &Path, head: &[u8]) -> bool {
     path.extension()
@@ -25,10 +31,63 @@ pub(super) fn recognize(path: &Path, head: &[u8]) -> bool {
 
 pub(super) fn open(path: &Path) -> Option<Parse> {
     path.extension().filter(|extension| *extension == "jsonl")?;
-    Some(Parse::Export(Box::new(Atof)))
+    Some(Parse::Export(Box::new(Atof {
+        profile: profile(path),
+        linked: BTreeSet::new(),
+    })))
 }
 
-struct Atof;
+/// The profile of the Hermes home whose `observability/nemo-relay/` holds
+/// the file, when the path shows one.
+pub(super) fn profile(path: &Path) -> Option<String> {
+    let parts: Vec<Component<'_>> = path.components().collect();
+    let at = parts.windows(2).rposition(|pair| {
+        pair[0].as_os_str() == "observability" && pair[1].as_os_str() == "nemo-relay"
+    })?;
+    let home: std::path::PathBuf = parts[..at].iter().collect();
+    home.file_name()?;
+    Some(identity::home_profile(&home))
+}
+
+struct Atof {
+    profile: Option<String>,
+    /// Links already stated by an earlier record of this file.
+    linked: BTreeSet<(SessionId, SessionId)>,
+}
+
+impl Atof {
+    fn session(&self, metadata: Option<&Json>, field: &str) -> Option<SessionId> {
+        // Hermes falls back to `default` when it knows no session, so that
+        // name says nothing about which session the record belongs to.
+        let native = metadata?
+            .str(field)
+            .filter(|id| !id.is_empty() && *id != "default")?;
+        session_key(native, self.profile.as_deref()?)
+    }
+
+    fn link(
+        &mut self,
+        sink: &mut Sink<'_>,
+        parent: SessionId,
+        child: SessionId,
+        call: Option<&str>,
+        evidence: &str,
+    ) {
+        if parent == child || !self.linked.insert((parent.clone(), child.clone())) {
+            return;
+        }
+        sink.out.links.push(Link {
+            kind: LinkKind::Spawn,
+            copies_prefix: false,
+            reason: None,
+            parent,
+            child,
+            branch_point: None,
+            call_id: call.map(str::to_owned),
+            evidence: evidence.into(),
+        });
+    }
+}
 
 static FIELDS: Fields = Fields::new(
     "atof",
@@ -125,10 +184,35 @@ impl ExportParser for Atof {
             return Ok(());
         };
         sink.records.fields("atof", &value, &FIELDS);
+        let metadata = value.get("metadata");
+        let session = self.session(metadata, "session_id");
+        if let Some(session) = &session {
+            if kind == "hermes_subagent_start"
+                && let Some(child) = self.session(metadata, "child_session_id")
+            {
+                let call = metadata.and_then(|m| m.str("tool_call_id"));
+                self.link(
+                    sink,
+                    session.clone(),
+                    child,
+                    call,
+                    "ATOF hermes.subagent.start metadata.child_session_id",
+                );
+            }
+            if let Some(parent) = self.session(metadata, "parent_session_id") {
+                self.link(
+                    sink,
+                    parent,
+                    session.clone(),
+                    None,
+                    "ATOF metadata.parent_session_id",
+                );
+            }
+        }
         let at = value.get("timestamp").and_then(crate::time::rfc3339);
         if value.get("timestamp").is_some_and(|time| !time.is_null()) && at.is_none() {
             sink.push_event({ let (at,time_accuracy)=crate::time::parts(None); Event {
-                session: None, kind: "hermes_import_diagnostic".into(),
+                session: session.clone(), kind: "hermes_import_diagnostic".into(),
  at, at_quality:time_accuracy.quality, at_precision:time_accuracy.precision, at_until:time_accuracy.until, after: None, range: None,
                 data: serde_json::json!({"field":"timestamp","reason":"ATOF RFC3339 time unreadable; time remains unknown"}),
             } });
@@ -136,7 +220,7 @@ impl ExportParser for Atof {
         sink.push_event({
             let (at, time_accuracy) = crate::time::parts(at);
             Event {
-                session: None,
+                session,
                 kind: kind.into(),
                 at,
                 at_quality: time_accuracy.quality,

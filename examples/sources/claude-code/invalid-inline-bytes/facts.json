@@ -1,0 +1,3 @@
+{"sessions":[{"id":"claude-code:s9","kind":"main","messages":[{"id":"claude-code:u1","role":"user","at":"2025-08-01T09:00:00Z","parent":null,"text":"Two pictures."}]}],
+ "attachments":[{"name":null,"media_type":"image/png","stored_size":null,"failure":"invalid_base64"},{"name":null,"media_type":"image/png","stored_size":2,"failure":null}],
+ "counts":{"records":1,"used":{"user":1},"skipped":{},"unreadable":{}}}

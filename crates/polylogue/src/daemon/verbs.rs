@@ -117,12 +117,8 @@ macro_rules! verbs {
                 access: ToolAccess,
                 needs_a_person: bool,
             ) {
-                steps
-                    .declare::<A>(
-                        verb,
-                        access.surface(),
-                        crate::commands::arguments::from_schema(&schemars::schema_for!(A), false),
-                    )
+                command_surface::arguments_from_schema(schemars::schema_for!(A).as_value(), false)
+                    .and_then(|arguments| steps.declare::<A>(verb, access.surface(), arguments))
                     .and_then(|()| if needs_a_person { steps.person_only(verb) } else { Ok(()) })
                     .unwrap_or_else(|failure| panic!("{verb}: {}", failure.message));
             }
@@ -133,7 +129,9 @@ macro_rules! verbs {
                 <$verb as Verb>::ACCESS,
                 <$verb as Verb>::NEEDS_A_PERSON,
             );)+
-            steps.cli_selection("selection", "references")
+            steps
+                .cli_selection("selection", "references")
+                .line_options(&[command_surface::LineOption::All, command_surface::LineOption::DryRun])
         }
     };
     (@type $step:ty, boxed) => { Box<$step> };
@@ -302,7 +300,7 @@ pub(crate) fn committed_step(
     answer: Answer<
         polylogue_store::archive::writer::Committed<polylogue_store::user_writes::WriteResult>,
     >,
-    request_id: &str,
+    call: &Call<'_>,
     reply: impl FnOnce(polylogue_store::user_writes::WriteResult) -> StepAnswer,
 ) -> Result<StepDone, Failure> {
     let mut written = Vec::new();
@@ -314,23 +312,36 @@ pub(crate) fn committed_step(
     });
     let mut done = StepDone::from(answer).checked()?;
     done.position = position;
-    done.undo.extend(undo_line(request_id, &written)?);
+    let via = if call.caller.channel() == polylogue_model::authorship::Channel::Mcp {
+        command_surface::Via::Mcp
+    } else {
+        command_surface::Via::Cli
+    };
+    done.undo.extend(undo_line(call.request_id, &written, via)?);
     Ok(done)
 }
 
-/// The command that withdraws exactly the revisions this write created.
+/// The call that withdraws exactly the revisions this write created, as
+/// the surface of `via` writes it: a tool call for a model over MCP, a
+/// command line elsewhere.
 pub(crate) fn undo_line(
     request_id: &str,
     committed: &[Reference],
+    via: command_surface::Via,
 ) -> Result<Option<String>, Failure> {
-    if committed.is_empty() {
-        return Ok(None);
-    }
-    let rows = crate::protocol::line::Rows {
-        references: committed.iter().map(ToString::to_string).collect(),
-        steps: vec![Step::Withdraw(WithdrawStep::default())],
-        all: committed.len() > 1,
-        ..Default::default()
+    let rows = match committed {
+        [] => return Ok(None),
+        [one] => crate::protocol::line::Rows {
+            selection: Some(one.to_string()),
+            steps: vec![Step::Withdraw(WithdrawStep::default())],
+            ..Default::default()
+        },
+        _ => crate::protocol::line::Rows {
+            references: committed.iter().map(ToString::to_string).collect(),
+            steps: vec![Step::Withdraw(WithdrawStep::default())],
+            all: true,
+            ..Default::default()
+        },
     };
     let request = command_surface::RunnableRequest::new(
         "rows",
@@ -338,11 +349,11 @@ pub(crate) fn undo_line(
         format!("{request_id}-undo"),
     );
     crate::commands::declarations()
-        .cli_command(&request)
+        .follow_up(via, &request)
         .map(Some)
         .map_err(|mut error| {
             error.message = format!(
-                "the write committed, but its undo command could not be written: {}",
+                "the write committed, but its undo call could not be written: {}",
                 error.message
             );
             error.hint = Some(format!(
@@ -439,3 +450,6 @@ pub(crate) fn merge_outcome(current: &mut Outcome<()>, next: Outcome<()>) {
         _ => {}
     }
 }
+
+#[cfg(test)]
+mod tests;

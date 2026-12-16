@@ -36,7 +36,7 @@ fn encoding_scratch_is_seekable_and_unlinked() {
     );
 }
 
-/// The writer copies a staged encoding into the segment as it is: it checks
+/// The writer places a staged encoding in the segment as it is: it checks
 /// the encoding's length and digest against the descriptor its preparation
 /// computed, and never reads the staged bytes back to decode them. A staged
 /// file replaced by same-length bytes that are no encoding at all, with a

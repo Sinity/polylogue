@@ -316,6 +316,10 @@ pub struct Config {
     /// Whether the daemon runs the background embedding fill. A fixture
     /// daemon takes its turns from the test instead.
     pub embeds_in_background: bool,
+    /// The directories a harness program is looked up in, in order: the
+    /// `PATH` the process was started with. A fixture names none, so no
+    /// installed harness is run.
+    pub programs: Vec<PathBuf>,
     standalone_day: Option<DaySetting>,
 }
 impl Config {
@@ -364,7 +368,7 @@ pub struct Client {
     pub(crate) mcp_socket: Option<PathBuf>,
     /// How `polylogue mcp` relaunches itself (its arguments are set by the
     /// command).
-    pub(crate) mcp_relaunch: crate::mcp::relaunch::Relaunch,
+    pub(crate) mcp_relaunch: mcp_relaunch::Relaunch,
     pub clock: WallClock,
     pub output: OutputConfig,
     /// The pager a terminal read is shown through: `$PAGER`, else `less -FRX`.
@@ -532,7 +536,19 @@ fn deployment_file(
     cwd: &Path,
 ) -> Result<(PathBuf, FileConfig), Error> {
     let path = overrides.config_path(paths, cwd);
-    let file = optional_file(&path)?
+    // A file the caller names must exist; only the conventional file is
+    // optional.
+    let text = if overrides.config_file.is_some() {
+        std::fs::read_to_string(&path)
+            .map(Some)
+            .map_err(|source| Error::File {
+                path: path.clone(),
+                source,
+            })?
+    } else {
+        optional_file(&path)?
+    };
+    let file = text
         .map(|text| {
             toml::from_str(&text)
                 .map_err(|error| Error::Invalid(format!("{}: {error}", path.display())))
@@ -619,10 +635,7 @@ impl Client {
             paths,
             archive,
             mcp_socket,
-            mcp_relaunch: crate::mcp::relaunch::Relaunch::from_environment(
-                &process.environment,
-                &overrides,
-            ),
+            mcp_relaunch: crate::mcp::relaunch(&process.environment, &overrides),
             clock: process.clock.clone(),
             output: process.output,
             pager: process
@@ -862,6 +875,11 @@ impl Startup {
                     .map(str::to_string),
             ),
             embeds_in_background: true,
+            programs: process
+                .environment
+                .get_os("PATH")
+                .map(|path| std::env::split_paths(path).collect())
+                .unwrap_or_default(),
             standalone_day: standalone
                 .then(|| client.day.clone().map_err(Error::Invalid))
                 .transpose()?,
@@ -940,6 +958,7 @@ impl Config {
             notification_bus_address: None,
             embedding_credentials: crate::embeddings::Credentials::new(None),
             embeds_in_background: false,
+            programs: Vec::new(),
             standalone_day: Some(
                 DaySetting::new(
                     jiff::tz::TimeZone::UTC,
@@ -958,7 +977,7 @@ impl Client {
             paths: config.paths.clone(),
             archive: config.archive.clone(),
             mcp_socket: None,
-            mcp_relaunch: crate::mcp::relaunch::Relaunch::default(),
+            mcp_relaunch: mcp_relaunch::Relaunch::default(),
             clock,
             output: OutputConfig::new(false, false, true, None),
             pager: "cat".into(),
@@ -1014,7 +1033,7 @@ pub(crate) fn mode_refusal(path: &Path) -> Option<crate::daemon::service::ModeRe
         Ok(Some(text)) => match toml::from_str::<Header>(&text) {
             Ok(header) if header.mode == "standalone" => return None,
             Ok(header) if header.mode == "primary" => {
-                "it asks for primary mode, which is not built in this version".to_owned()
+                "it sets mode = \"primary\", which this version cannot run; remove the file or set mode = \"standalone\"".to_owned()
             }
             Ok(header) => format!("unknown archive mode {:?}", header.mode),
             Err(error) => error.to_string(),

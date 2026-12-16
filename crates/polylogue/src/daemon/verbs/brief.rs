@@ -22,9 +22,15 @@ pub(crate) struct Brief;
 impl Verb for Brief {
     type Step = BriefStep;
     const NAME: &'static str = "brief";
+    const EXAMPLES: &'static [&'static str] = &[
+        "polylogue brief",
+        "polylogue session:codex:019d0f2a brief",
+        "polylogue 'rate limit' brief",
+    ];
     const ROWS: RowRule = RowRule::Any;
     const ACCESS: ToolAccess = ToolAccess::Read;
     fn run(step: BriefStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
+        let asked = step.clone();
         let for_session = step
             .for_session
             .as_deref()
@@ -176,6 +182,13 @@ impl Verb for Brief {
                 }
             })?
         };
+        let mut answer = answer;
+        if let Some(cursor) = answer.value().and_then(|reply| reply.prepared.next.clone()) {
+            answer
+                .envelope
+                .next
+                .extend(continuation(asked, cursor, &call)?);
+        }
         let mut done = StepDone::from(answer.map(|reply| StepAnswer::Brief(Box::new(reply))));
         done.named = resolved;
         Ok(done)
@@ -200,6 +213,41 @@ impl Verb for Brief {
             }
         })
     }
+}
+
+/// The call that continues this brief from `cursor`: the accepted line's
+/// selection with this step alone, carrying the cursor.
+fn continuation(
+    step: BriefStep,
+    cursor: String,
+    call: &Call<'_>,
+) -> Result<Option<command_surface::Next>, Failure> {
+    let context = call.context()?;
+    let Some(accepted) = context
+        .invocation()
+        .accepted_request()
+        .filter(|accepted| accepted.operation == "rows")
+    else {
+        return Ok(None);
+    };
+    let mut rows: crate::protocol::line::Rows =
+        serde_json::from_value(accepted.arguments.clone()).map_err(Failure::internal)?;
+    rows.steps = vec![crate::protocol::line::Step::Brief(BriefStep {
+        cursor: Some(cursor),
+        ..step
+    })];
+    let arguments = serde_json::to_value(rows).map_err(Failure::internal)?;
+    let identity = canonical_json::canonical_hash("polylogue-rows-call", &arguments)
+        .map_err(Failure::internal)?;
+    Ok(Some(command_surface::Next {
+        label: crate::protocol::query::paging::NEXT.into(),
+        request: command_surface::RunnableRequest {
+            arguments,
+            request_id: format!("rows-page-{}", identity.to_hex()),
+            cursor: None,
+            ..accepted.clone()
+        },
+    }))
 }
 
 fn mentioned_sessions(

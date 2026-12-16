@@ -1059,7 +1059,7 @@ fn brief_of(
             reader,
             pending_deliveries: &[],
             coverage: None,
-            delivery_id,
+            delivery_id: Some(delivery_id),
             context,
             ranking_identity: None,
             near: None,
@@ -1316,7 +1316,7 @@ fn takeover_keeps_prompts_without_inventing_a_count_or_an_absent_goal() {
             &SessionId::parse(id).unwrap(),
             false,
             10_000,
-            "takeover",
+            Some("takeover"),
             &fixture_context(Timestamp::from_unix_ms(T0).unwrap()),
         )
         .unwrap()
@@ -1518,6 +1518,7 @@ fn numeric_default_and_unlimited_budgets_keep_distinct_meanings() {
                     reference: Reference::Cwd("/work/budget".into()),
                     seen_hash: None,
                     quote: None,
+                    reading_version: None,
                 }],
             },
             None,
@@ -1718,6 +1719,7 @@ fn contrary_note_comes_before_the_claim_under_a_tight_budget() {
             reference: Reference::parse("repo:synthetic").unwrap(),
             seen_hash: None,
             quote: None,
+            reading_version: None,
         })
         .chain(links)
         .collect(),
@@ -1737,12 +1739,14 @@ fn contrary_note_comes_before_the_claim_under_a_tight_budget() {
                 reference: Reference::parse("annotation:original@original-v1").unwrap(),
                 seen_hash: None,
                 quote: None,
+                reading_version: None,
             },
             AnnotationLink {
                 role: LinkRole::Corrects,
                 reference: Reference::parse("annotation:original@original-v1").unwrap(),
                 seen_hash: None,
                 quote: None,
+                reading_version: None,
             },
         ],
     );
@@ -1947,6 +1951,7 @@ fn unjudged_contrary_bodies_are_counted_without_hiding_the_eligible_claim() {
             reference: Reference::parse("repo:synthetic").unwrap(),
             seen_hash: None,
             quote: None,
+            reading_version: None,
         })
         .chain(links)
         .collect(),
@@ -1959,12 +1964,14 @@ fn unjudged_contrary_bodies_are_counted_without_hiding_the_eligible_claim() {
                 reference: subject.clone(),
                 seen_hash: None,
                 quote: None,
+                reading_version: None,
             },
             AnnotationLink {
                 role,
                 reference: subject.clone(),
                 seen_hash: None,
                 quote: None,
+                reading_version: None,
             },
         ]
     };

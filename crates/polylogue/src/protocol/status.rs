@@ -20,11 +20,14 @@ pub struct Arguments {
     pub vectors: bool,
     /// Check the stored bytes against their hashes (CLI only)
     #[serde(default)]
+    #[schemars(extend("unlisted" = true))]
     pub verify: bool,
     /// With --verify, check only the index and its full-text files
     #[serde(default)]
+    #[schemars(extend("unlisted" = true))]
     pub index: bool,
     /// Write the checked revisions to this manifest
+    #[schemars(extend("unlisted" = true))]
     pub manifest: Option<PathBuf>,
     /// Every log record the daemon keeps (200), not only the last 20
     #[serde(default)]
@@ -34,6 +37,7 @@ pub struct Arguments {
     pub details: bool,
     /// Redraw the view every 2 seconds until interrupted (CLI on a color terminal only)
     #[serde(default)]
+    #[schemars(extend("unlisted" = true))]
     pub watch: bool,
     /// Answer once the daemon has caught up, or when this much time has passed (30s, 10m)
     pub wait: Option<String>,
@@ -141,9 +145,17 @@ pub struct Answer {
     pub changes: u64,
     /// Actionable work has converged for everything found so far. The
     /// watched folders have been checked, no import or pass is running,
-    /// and a complete current snapshot confirms no parsing, session
-    /// details or search work is pending.
+    /// and a complete snapshot read after the writer's latest commit
+    /// confirms no parsing, session details or search work is pending: the
+    /// index has taken in the archive's latest commit and nothing is
+    /// pending. A caller waiting for the daemon reads this and no other
+    /// field.
     pub caught_up: bool,
+    /// Caught up but for commits made since a snapshot read moments ago.
+    /// Live sessions commit continuously, so the headline counts this as
+    /// up to date; `caught_up` does not.
+    #[serde(skip)]
+    pub(crate) caught_up_recently: bool,
     /// Evidence about the sources themselves, separate from stored archive totals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sources: Option<SourceCoverage>,
@@ -225,6 +237,60 @@ pub struct Answer {
     pub threads: Vec<polylogue_store::activity::Thread>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slow_statements: Vec<polylogue_store::activity::SlowStatement>,
+    /// The most recent finite reads that took a second or more to prepare,
+    /// oldest first, with the time in each named stage, longest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slow_reads: Vec<SlowRead>,
+}
+
+/// A finite read slower than every class budget, as its journal record
+/// gives it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SlowRead {
+    /// When it was recorded; absent if the clock could not be read.
+    pub at: Option<polylogue_model::Timestamp>,
+    pub operation: String,
+    /// The request identifier, or a short hash of a caller-supplied one.
+    pub request: String,
+    pub degraded: bool,
+    pub milliseconds: f64,
+    pub sqlite_steps: u64,
+    pub stages: Vec<StageTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StageTime {
+    pub stage: String,
+    pub milliseconds: f64,
+}
+
+impl SlowRead {
+    /// `rows (request) answered in 1234.5 ms, 10 SQLite steps | page 1000.0 ms, …`
+    pub fn summary(&self) -> String {
+        let outcome = if self.degraded {
+            "degraded"
+        } else {
+            "answered"
+        };
+        let mut line = format!(
+            "{} ({}) {outcome} in {:.1} ms, {} SQLite steps",
+            self.operation, self.request, self.milliseconds, self.sqlite_steps
+        );
+        if !self.stages.is_empty() {
+            line.push_str(" | ");
+            line.push_str(
+                &self
+                    .stages
+                    .iter()
+                    .map(|stage| format!("{} {:.1} ms", stage.stage, stage.milliseconds))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
+        line
+    }
 }
 
 /// The price catalog in force (`docs/measures.md`, The price catalog).

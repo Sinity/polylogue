@@ -23,8 +23,14 @@ pub fn day_queries(date: jiff::civil::Date) -> [String; 4] {
 
 /// One logical day: its sessions and usage, its month's calendar, and the
 /// same day in other years. `replies` are the replies to [`day_queries`].
-/// `commands` are the command lines of the same four requests.
-pub fn day(date: jiff::civil::Date, replies: &[&Value; 4], commands: &[&str; 4]) -> Page {
+/// `next` are their answers' next calls and `commands` the command lines of
+/// the same four requests.
+pub fn day(
+    date: jiff::civil::Date,
+    replies: &[&Value; 4],
+    next: &[&[command_surface::Next]; 4],
+    commands: &[&str; 4],
+) -> Page {
     let queries = day_queries(date);
     let [sessions, usage, calendar, other_years] = *replies;
     let line = |at: usize| format!("<p class=\"meta\"><code>{}</code></p>", esc(commands[at]));
@@ -41,7 +47,7 @@ pub fn day(date: jiff::civil::Date, replies: &[&Value; 4], commands: &[&str; 4])
         body,
         "<h2>Sessions</h2>{}{}{}",
         rows_or_none(sessions),
-        search::section_links(sessions),
+        search::section_links(next[0]),
         line(0)
     );
     let _ = write!(
@@ -61,7 +67,7 @@ pub fn day(date: jiff::civil::Date, replies: &[&Value; 4], commands: &[&str; 4])
         body,
         "<h2>This day in other years</h2>{}{}{}",
         rows_or_none(other_years),
-        search::section_links(other_years),
+        search::section_links(next[3]),
         line(3)
     );
     layout(&date.to_string(), &queries[0], commands[0], &body)

@@ -878,3 +878,5 @@ fn a_denied_revision_is_saved_before_a_later_pending_revision_can_be_acknowledge
         before.undownloadable_revisions
     );
 }
+
+mod killed_handoff;

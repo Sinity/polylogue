@@ -32,7 +32,7 @@ mod object;
 pub use object::{ObjectRead, ObjectRecord};
 pub(crate) mod completeness;
 mod pending_chains;
-pub use completeness::{COUNT_BOUND, FileCount, FileCounts, FileState, ParserContract};
+pub use completeness::{COUNT_BOUND, FileCount, FileCounts, FileState, MissingNow, ParserContract};
 mod captured;
 mod cursor_index_instance;
 pub use cursor_index_instance::{authenticate as authenticate_cursor, open_cursor};

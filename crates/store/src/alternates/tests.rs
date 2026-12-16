@@ -152,6 +152,7 @@ fn alternate_application_keeps_forks_and_restores_base() {
                     reference: Reference::parse(reference).unwrap(),
                     seen_hash: None,
                     quote: None,
+                    reading_version: None,
                 })
                 .collect(),
         };
@@ -499,6 +500,7 @@ fn withdrawal(conn: &Connection, id: &str, target: &str) {
                 reference: Reference::parse(target).unwrap(),
                 seen_hash: None,
                 quote: None,
+                reading_version: None,
             }],
         }],
         2,
@@ -649,6 +651,7 @@ fn family_seeks_and_an_unrelated_note_ignore_the_size_of_the_alternate_graph() {
                     reference: polylogue_model::Reference::parse("session:codex:other").unwrap(),
                     seen_hash: None,
                     quote: None,
+                    reading_version: None,
                 }],
             }],
             3,
@@ -743,4 +746,111 @@ fn standing_upgrade_preserves_facts_and_refuses_contradictions_atomically() {
         [],|r|r.get(0)
     ).unwrap();
     assert_eq!(payload, "00102030FF");
+}
+
+#[test]
+fn a_withdrawal_finds_its_target_among_revisions_of_the_named_kind() {
+    use polylogue_model::{Reference, annotation::AnnotationKind};
+    let mut conn = archive();
+    let with = |id: &str, write: UserWrite| UserRequest {
+        id: id.into(),
+        write,
+        ..request(id, None, "")
+    };
+    let withdraw = |id: &str, target: &str| {
+        with(
+            id,
+            UserWrite::WithdrawAnnotations {
+                targets: vec![Reference::parse(target).unwrap()],
+                reason: None,
+            },
+        )
+    };
+    crate::annotations::apply(
+        &conn,
+        &[polylogue_model::annotation::AnnotationFact {
+            root: "note".into(),
+            id: "note".into(),
+            kind: AnnotationKind::Note,
+            key: None,
+            value: Some("text".into()),
+            author: Author::Operator,
+            via: polylogue_model::authorship::Channel::Import,
+            machine: "original".into(),
+            created_at: Some(Timestamp::from_unix_ms(1).unwrap()),
+            valid_until: None,
+            links: vec![polylogue_model::annotation::AnnotationLink {
+                role: polylogue_model::annotation::LinkRole::About,
+                reference: Reference::parse("session:codex:subject").unwrap(),
+                seen_hash: None,
+                quote: None,
+                reading_version: None,
+            }],
+        }],
+        1,
+    )
+    .unwrap();
+    write_request(&mut conn, &request("translation", None, "tekst"), 2);
+    // Each raw ID exists only in the other kind.
+    for (id, target) in [
+        ("w1", "alternate:note"),
+        ("w2", "alternate:note@note"),
+        ("w3", "annotation:translation"),
+        ("w4", "annotation:translation@translation"),
+    ] {
+        let tx = conn.transaction().unwrap();
+        let refused = crate::user_writes::tests::apply(&tx, &withdraw(id, target), 3).unwrap_err();
+        assert!(
+            matches!(&refused, StoreError::NotFound(reference) if reference == target),
+            "{target}: {refused:?}"
+        );
+    }
+    write_request(&mut conn, &withdraw("w5", "alternate:translation"), 4);
+    assert!(heads(&conn, "translation").unwrap().is_empty());
+    assert_eq!(
+        current_revisions::head_ids(&conn, Entity::Annotation, "note").unwrap(),
+        vec!["note".to_owned()]
+    );
+}
+
+#[test]
+fn variant_with_two_heads_is_ambiguous() {
+    // Two current revisions of one root: naming the root by reference is
+    // ambiguous, and selecting an alternate for its source is too.
+    // A fork arises when another machine's revision of the same base is
+    // restored next to the local one.
+    let archive = crate::fixture::writer::WriterArchive::new();
+    for r in [
+        request("first", None, "one"),
+        request("left", Some("first"), "two"),
+    ] {
+        archive.writer.archive().user(r).unwrap();
+    }
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute(
+        "ATTACH ?1 AS authored",
+        [archive.archive.paths.authored_db().to_str().unwrap()],
+    )
+    .unwrap();
+    let mut right = edition("right", Some("first"));
+    right.root = "first".into();
+    restore(&conn, vec![right]).unwrap();
+    drop(conn);
+    archive.writer.flush_rows().unwrap();
+    let pool = crate::ReadPool::open(&archive.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let enabled = vec!["translation:pl".into()];
+    let Err(StoreError::Ambiguous { mut candidates, .. }) =
+        reader.selected_alternate("message:codex:source", BlobHash([1; 32]), &enabled, false)
+    else {
+        panic!("a root with two heads is ambiguous");
+    };
+    candidates.sort();
+    assert_eq!(
+        candidates,
+        [
+            reference_string("first", "left"),
+            reference_string("first", "right")
+        ]
+    );
 }

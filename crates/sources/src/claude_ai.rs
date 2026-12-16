@@ -11,7 +11,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-ai", 4);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-ai", 6);
 pub const DESIGN_PART: crate::origin::ParserPart =
     crate::origin::ParserPart::new("claude-design", 2);
 
@@ -625,6 +625,11 @@ fn conversation_blocks(
     media: &InlineMedia,
 ) -> Vec<Block> {
     let mut blocks = Vec::new();
+    if let Some(text) = m.str("content").filter(|s| !s.is_empty()) {
+        blocks.push(Block::Text {
+            text: text.to_owned(),
+        });
+    }
     for (position, b) in m.array("content").into_iter().flatten().enumerate() {
         if let Some(block) = content_block(b, direction, media) {
             blocks.push(block);

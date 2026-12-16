@@ -70,6 +70,8 @@ pub struct WriterRecord {
     /// changed, not the session's length.
     pub folds: u64,
     pub fold_rows: u64,
+    /// Sessions whose pending summary was applied and its mark cleared.
+    pub summaries_finished: u64,
     /// Folds and rows read on spare parse workers, included in the totals.
     pub borrowed_folds: u64,
     pub borrowed_fold_rows: u64,
@@ -133,6 +135,7 @@ static RECORD: Mutex<WriterRecord> = Mutex::new(WriterRecord {
     },
     folds: 0,
     fold_rows: 0,
+    summaries_finished: 0,
     borrowed_folds: 0,
     borrowed_fold_rows: 0,
     checkpoints: 0,
@@ -496,6 +499,11 @@ pub(crate) fn folded(rows: u64) {
         record.borrowed_folds += 1;
         record.borrowed_fold_rows += rows;
     }
+}
+
+/// Records `sessions` whose pending summaries were applied.
+pub(crate) fn summaries_finished(sessions: u64) {
+    RECORD.locked().summaries_finished += sessions;
 }
 
 /// Records one checkpoint of the index's log.

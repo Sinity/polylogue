@@ -79,8 +79,8 @@ fn standings(
         for state in graph.root_state(&key).map_err(revisions_error)?.revisions {
             visit(
                 entity,
-                root,
-                native(&state.revision.rev),
+                &root,
+                &native(&state.revision.rev),
                 Standing::of(state.current, state.withdrawn)?,
             )?;
         }
@@ -179,9 +179,10 @@ fn family(conn: &Connection, root: &str) -> Result<Option<FamilyState>> {
     }))
 }
 
-/// Fills `temp.annotation_history` with which revisions were current among the
-/// records written before `cutoff` (Unix milliseconds), for as-of reads. The
-/// rows belong to the pinned read transaction.
+/// Fills `temp.annotation_history` with each revision's standing among the
+/// records written before `cutoff` (Unix milliseconds), for as-of reads, in
+/// the names `revision_standing` uses. The rows belong to the pinned read
+/// transaction.
 pub(crate) fn prepare_history(conn: &Connection, cutoff: i64) -> Result<()> {
     if conn.is_autocommit() {
         return Err(crate::StoreError::internal(
@@ -193,7 +194,7 @@ pub(crate) fn prepare_history(conn: &Connection, cutoff: i64) -> Result<()> {
             cutoff INTEGER NOT NULL,
             id TEXT NOT NULL,
             root TEXT NOT NULL,
-            current INTEGER NOT NULL,
+            state TEXT NOT NULL,
             PRIMARY KEY(cutoff,id)
         ) STRICT, WITHOUT ROWID;",
     )?;
@@ -215,14 +216,17 @@ pub(crate) fn prepare_history(conn: &Connection, cutoff: i64) -> Result<()> {
             .map_err(revisions_error)?
             .revisions
         {
-            rows.push((revision.revision, revision.current));
+            rows.push((
+                revision.revision,
+                Standing::of(revision.current, revision.withdrawn)?,
+            ));
         }
     }
     drop(graph);
-    for (revision, current) in rows {
+    for (revision, state) in rows {
         conn.execute(
-            "INSERT OR REPLACE INTO temp.annotation_history(cutoff,id,root,current) VALUES(?1,?2,?3,?4)",
-            params![cutoff, native(&revision.rev), native(&revision.root), current],
+            "INSERT OR REPLACE INTO temp.annotation_history(cutoff,id,root,state) VALUES(?1,?2,?3,?4)",
+            params![cutoff, native(&revision.rev), native(&revision.root), state.as_str()],
         )?;
     }
     Ok(())

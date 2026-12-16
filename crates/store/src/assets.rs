@@ -56,13 +56,27 @@ row! {
              SELECT change.import_id,change.commit_number
              FROM stated CROSS JOIN inputs.container_member member ON member.input=stated.id
              JOIN import_change change ON change.import_id='container:'||lower(hex(member.container))
-             WHERE stated.origin='ai-studio'
+             WHERE stated.origin IN (SELECT value FROM json_each(?2))
              UNION
              SELECT 'drive-attachment:'||side.input,max(observed.commit_number)
              FROM side_file side JOIN inputs.observation observed ON observed.input=side.input
-             JOIN inputs.input body ON body.id=side.input AND body.origin='ai-studio-drive-attachment'
+             JOIN inputs.input body ON body.id=side.input AND body.origin IN (SELECT value FROM json_each(?3))
              WHERE side.session_id=?1 GROUP BY side.input
              ORDER BY import_id");
+    }
+}
+
+impl ImportChange {
+    /// The parameters of [`ImportChange::OF_SESSION`]: the session and the
+    /// declared origins whose attachments follow the prompt revision, with
+    /// their captured bodies' origins.
+    pub(crate) fn of_session(session: &str) -> Result<[String; 3]> {
+        use polylogue_sources::origin::{attachment_body_origins, prompt_revision_origins};
+        Ok([
+            session.to_owned(),
+            serde_json::to_string(&prompt_revision_origins())?,
+            serde_json::to_string(&attachment_body_origins())?,
+        ])
     }
 }
 
@@ -233,13 +247,17 @@ impl Reader<'_> {
         let conn = self.conn()?;
         let mut digest = blake3::Hasher::new();
         let mut any = false;
-        let _ = conn.each(&ImportChange::OF_SESSION, [session.to_string()], |row| {
-            any = true;
-            digest.update(&(row.import_id.len() as u64).to_le_bytes());
-            digest.update(row.import_id.as_bytes());
-            digest.update(&row.commit_number.to_le_bytes());
-            Ok(ControlFlow::Continue(()))
-        })?;
+        let _ = conn.each(
+            &ImportChange::OF_SESSION,
+            ImportChange::of_session(&session.to_string())?,
+            |row| {
+                any = true;
+                digest.update(&(row.import_id.len() as u64).to_le_bytes());
+                digest.update(row.import_id.as_bytes());
+                digest.update(&row.commit_number.to_le_bytes());
+                Ok(ControlFlow::Continue(()))
+            },
+        )?;
         let browser = browser_file::session_version(conn, &session.to_string())?;
         if browser != 0 {
             any = true;

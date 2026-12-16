@@ -171,12 +171,19 @@ pub(super) struct Relation {
     pub ranked: bool,
     pub order_uses_rank: bool,
     pub counts_near: bool,
+    /// The rows without a similarity come after every ranked row: the
+    /// order is the similarity alone.
+    pub near_last: bool,
     pub measure: Option<Measure>,
     pub order: Vec<OrderKey>,
     /// The order when it is one no row's values can change; it applies
     /// while the relation keeps exactly that order.
     pub fixed_order: Option<Vec<OrderKey>>,
     pub window: Option<RowWindow>,
+    /// The column telling apart repeated occurrences of one row, such as
+    /// a kept result's ordinal: the last term of the row identity, so cuts,
+    /// sorts and pages keep every occurrence once.
+    pub occurrence: Option<String>,
 }
 
 impl Relation {
@@ -190,12 +197,14 @@ impl Relation {
             columns: Vec::new(),
             sources: Vec::new(),
             open_fields: false,
+            occurrence: None,
             main_time: None,
             count: None,
             members: None,
             ranked: false,
             order_uses_rank: false,
             counts_near: false,
+            near_last: false,
             measure: None,
             order: Vec::new(),
             fixed_order: None,
@@ -886,8 +895,54 @@ impl<'a> Compiler<'a> {
                         ..Default::default()
                     });
                 }
-                // An explicit sort is tied by row identity, never by an earlier time order.
-                order.extend(relation.identity_order());
+                // A sort by the unit's own time, carried through a projection,
+                // goes on in the unit's order forwards or backwards, as the
+                // selection's own sort does; any other sort is tied by row
+                // identity, never by an earlier time order.
+                let native_time = match keys.as_slice() {
+                    [key]
+                        if matches!(&key.expression, Expression::Field { name }
+                        if relation.main_time.as_deref() == Some(name.as_str())) =>
+                    {
+                        relation
+                            .sources
+                            .iter()
+                            .find(|source| {
+                                source.prefix.is_empty() && units::spec(source.unit).order.is_none()
+                            })
+                            .map(|source| (source.clone(), key.descending))
+                    }
+                    _ => None,
+                };
+                if let Some((source, descending)) = &native_time
+                    && units::spec(source.unit).session_order
+                {
+                    let context = RowContext {
+                        unit: source.unit,
+                        a: self.fresh(),
+                    };
+                    let key = context.a.expand(units::spec(source.unit).key);
+                    let slot = self.slot();
+                    select.push(format!(
+                        "(SELECT {}.session_order FROM {} WHERE {key} = r.{}) AS {}",
+                        context.a.m,
+                        base_from(source.unit, &context.a),
+                        column_sql(&source.key),
+                        column_sql(&slot)
+                    ));
+                    order.push(OrderKey {
+                        column: slot,
+                        descending: *descending,
+                        ..Default::default()
+                    });
+                }
+                let descending = native_time.is_some_and(|(_, descending)| descending);
+                order.extend(
+                    relation
+                        .identity_order()
+                        .into_iter()
+                        .map(|key| OrderKey { descending, ..key }),
+                );
                 let sql = format!(
                     "SELECT {} FROM {input} r ORDER BY {}",
                     select.join(", "),
@@ -1277,7 +1332,7 @@ impl Relation {
             .collect()
     }
     pub(super) fn identity_order(&self) -> Vec<OrderKey> {
-        match &self.row_kind {
+        let mut order: Vec<OrderKey> = match &self.row_kind {
             RowKind::UnitRows { columns, .. }
             | RowKind::Group { columns }
             | RowKind::Distinct { columns } => columns
@@ -1285,7 +1340,13 @@ impl Relation {
                 .map(|name| OrderKey::ascending(name))
                 .collect(),
             _ => self.order.clone(),
+        };
+        if let Some(occurrence) = &self.occurrence
+            && !order.iter().any(|key| &key.column == occurrence)
+        {
+            order.push(OrderKey::ascending(occurrence));
         }
+        order
     }
 }
 

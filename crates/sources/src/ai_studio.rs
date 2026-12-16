@@ -15,7 +15,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("ai-studio", 3);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("ai-studio", 5);
 
 use crate::document::first_byte;
 use crate::document::{Sink, first_key, message_id, session_id, time_of};
@@ -799,8 +799,18 @@ fn plain(
 }
 
 /// Coalesce consecutive text while keeping each distinct thought signature.
+/// A part carrying only a signature keeps it in place as reasoning whose
+/// text was not given, without inventing thought text.
 fn push_text(blocks: &mut Vec<Block>, item: &Json, thought: bool, signature: Option<&str>) {
     let Some(text) = item.str("text").filter(|s| !s.is_empty()) else {
+        if let Some(signature) = signature {
+            blocks.push(Block::Thinking {
+                summary: None,
+                text: None,
+                signature: Some(signature.to_owned()),
+                redacted: false,
+            });
+        }
         return;
     };
     match (blocks.last_mut(), thought) {

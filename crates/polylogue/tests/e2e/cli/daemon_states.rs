@@ -48,7 +48,7 @@ fn agree(env: &crate::Fixture, mcp: &mut Mcp, reason: Value, sentence: &str) {
 
     let reply = mcp.request(
         "tools/call",
-        json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{}}}),
+        json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{},"format":"json"}}),
     );
     let structured = &reply["result"]["structuredContent"]["error"];
     assert_eq!(structured["code"], "not_running", "{reply}");
@@ -169,7 +169,7 @@ fn a_managed_mcp_server_reads_the_phase_beside_the_socket_its_link_names() {
     let mut mcp = Mcp::start_command(command);
     let reply = mcp.request(
         "tools/call",
-        json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{}}}),
+        json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{},"format":"json"}}),
     );
     assert_eq!(
         reply["result"]["structuredContent"]["error"]["reason"],
@@ -244,71 +244,6 @@ fn the_daemon_refuses_a_client_of_another_protocol_by_its_identity() {
         served["value"]["archive"],
         env.archive().to_str().unwrap(),
         "{served}"
-    );
-}
-
-/// A daemon built before protocol identities decodes requests refusing
-/// fields it does not know, so it refuses `protocol` as a bad request; a
-/// client of this build reads that as the daemon being the older build.
-#[test]
-fn a_daemon_from_before_protocol_identities_is_named_the_older_build() {
-    use std::io::{BufRead as _, Write as _};
-    let dir = tempfile::tempdir().unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &dir.path().join("home"),
-        &dir.path().join("config"),
-    );
-    let socket = env.socket();
-    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
-    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    // As that daemon answers: the shared request is decoded once the
-    // caller details are taken off, and the first unknown field is named.
-    let earlier = std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut line = String::new();
-        std::io::BufReader::new(&stream)
-            .read_line(&mut line)
-            .unwrap();
-        let mut request: Value = serde_json::from_str(&line).unwrap();
-        let request = request.as_object_mut().unwrap();
-        request.remove("caller");
-        request.remove("parent_deadline_ms");
-        let unknown = request
-            .keys()
-            .find(|key| {
-                ![
-                    "operation",
-                    "arguments",
-                    "request_id",
-                    "deadline",
-                    "budget_tokens",
-                    "cursor",
-                    "fresh",
-                    "format",
-                ]
-                .contains(&key.as_str())
-            })
-            .unwrap()
-            .clone();
-        let answer = json!({"outcome":"error","error":{"kind":"bad_request","code":"bad_request",
-            "message": format!("unknown field `{unknown}`, expected one of `operation`, `arguments`, `request_id`, `deadline`, `budget_tokens`, `cursor`, `fresh`, `format`"),
-            "retryable":false},"notes":[],"next":[]});
-        let mut stream = stream;
-        write!(stream, "event: answer\ndata: {answer}\n\n").unwrap();
-    });
-    let out = cli(&env, &["--json", "status"]);
-    earlier.join().unwrap();
-    assert_eq!(out.status.code(), Some(6), "{out:?}");
-    let failure = cli_failure(&out);
-    assert_eq!(failure["code"], "daemon_protocol_mismatch", "{failure}");
-    assert_eq!(
-        failure["reason"],
-        json!({"name":"daemon_older_than_client","fields":{}})
-    );
-    assert_eq!(
-        failure["message"],
-        "the daemon is an older build than this client; it is replaced at the operator's next activation"
     );
 }
 
@@ -397,6 +332,15 @@ fn status_call(id: u64) -> String {
     call(
         id,
         "tools/call",
+        json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{},"format":"json"}}),
+    )
+}
+
+/// `status_call` in the default text format, as agents call it.
+fn text_status_call(id: u64) -> String {
+    call(
+        id,
+        "tools/call",
         json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{}}}),
     )
 }
@@ -414,7 +358,8 @@ fn relaunched(pid: u32) -> bool {
 /// answered itself while the refused call was in flight, whose replies were
 /// still being written when the refusal came, the refused call, and a
 /// request the client was half-way through writing. The client is told the
-/// tool list may have changed.
+/// tool list may have changed. The refused call is in text format, whose
+/// reply carries no structured part to recognize the refusal by.
 #[test]
 fn an_mcp_server_older_than_the_daemon_relaunches_and_answers_each_request_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -438,7 +383,7 @@ fn an_mcp_server_older_than_the_daemon_relaunches_and_answers_each_request_once(
         .iter()
         .map(|id| call(*id, "tools/list", json!({})))
         .collect();
-    input.push_str(&status_call(102));
+    input.push_str(&text_status_call(102));
     input.push_str(head);
     mcp.write_raw(input.as_bytes());
     // The refusal comes while the tool lists wait to be written.
@@ -472,14 +417,21 @@ fn an_mcp_server_older_than_the_daemon_relaunches_and_answers_each_request_once(
         assert_eq!(replies(*id), 1, "{id}: {messages:#?}");
     }
     assert_eq!(downgrading.downgraded(), 1);
-    for id in [102, 103] {
-        let reply = messages.iter().find(|message| message["id"] == id).unwrap();
-        assert_eq!(
-            reply["result"]["structuredContent"]["value"]["archive"],
-            env.archive().to_str().unwrap(),
-            "{reply}"
-        );
-    }
+    let text = messages
+        .iter()
+        .find(|message| message["id"] == 102)
+        .unwrap();
+    assert_eq!(text["result"]["isError"], false, "{text}");
+    assert!(text["result"].get("structuredContent").is_none(), "{text}");
+    let reply = messages
+        .iter()
+        .find(|message| message["id"] == 103)
+        .unwrap();
+    assert_eq!(
+        reply["result"]["structuredContent"]["value"]["archive"],
+        env.archive().to_str().unwrap(),
+        "{reply}"
+    );
     let tools = messages.iter().find(|message| message["id"] == 1).unwrap();
     assert!(tools["result"]["tools"].as_array().is_some(), "{tools}");
     assert!(
@@ -526,7 +478,7 @@ fn a_custom_mcp_launcher_keeps_the_explicit_archive() {
     let mut mcp = Mcp::start_command(command);
     let reply = mcp.request(
         "tools/call",
-        json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{}}}),
+        json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{},"format":"json"}}),
     );
     assert_eq!(
         reply["result"]["structuredContent"]["value"]["archive"],
@@ -564,7 +516,10 @@ fn refuses_other_socket(previous: &std::path::Path) {
     assert!(!out.status.success(), "{out:?}");
     assert!(out.stdout.is_empty(), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("different daemon socket"), "{stderr}");
+    assert!(
+        stderr.contains("cannot continue the session against a different daemon"),
+        "{stderr}"
+    );
 }
 
 /// An inline client sends its version with each request. There is no
@@ -591,7 +546,7 @@ fn an_inline_mcp_call_survives_a_daemon_upgrade() {
         "tools/call",
         json!({
             "_meta":meta, "name":"polylogue_read",
-            "arguments":{"operation":"status","arguments":{}}
+            "arguments":{"operation":"status","arguments":{},"format":"json"}
         }),
     );
     assert_eq!(reply["result"]["isError"], false, "{reply}");
@@ -641,7 +596,7 @@ fn an_older_mcp_server_that_cannot_relaunch_writes_the_refusal() {
     let mut older = Mcp::start_command(managed_command(&env, &downgrading, None));
     let reply = older.request(
         "tools/call",
-        json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{}}}),
+        json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{},"format":"json"}}),
     );
     let structured = &reply["result"]["structuredContent"]["error"];
     assert_eq!(structured["code"], "daemon_protocol_mismatch", "{reply}");
@@ -672,7 +627,7 @@ fn an_mcp_server_relaunches_at_most_once() {
     for _ in 0..2 {
         let reply = older.request(
             "tools/call",
-            json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{}}}),
+            json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{},"format":"json"}}),
         );
         let error = &reply["result"]["structuredContent"]["error"];
         assert_eq!(
@@ -756,4 +711,35 @@ fn status_shows_how_the_previous_run_ended() {
     let out = cli(&env, &["status"]);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains(" · previous run clean · "), "{text}");
+}
+
+/// A harness that starts the MCP server while no daemon serves the archive
+/// (stopped, or not yet listening) still sees every tool: the server answers
+/// `initialize` and `tools/list` itself and stays open for the calls that
+/// will reach the daemon once it serves (agents.md, MCP server).
+#[test]
+fn mcp_tools_list_answers_with_daemon_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = crate::Fixture::new(
+        &dir.path().join("archive"),
+        &dir.path().join("home"),
+        &dir.path().join("config"),
+    );
+    assert!(!env.socket().exists(), "no daemon serves this archive");
+    let mut mcp = Mcp::start(&env);
+    let list = mcp.request("tools/list", json!({}));
+    let tools = list["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{list}"));
+    let names: Vec<_> = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(names.contains(&"polylogue_read"), "{list}");
+    // The server stays open: a call answers the daemon's state.
+    let status = mcp.request(
+        "tools/call",
+        json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{},"format":"json"}}),
+    );
+    assert!(status["result"].is_object(), "{status}");
 }

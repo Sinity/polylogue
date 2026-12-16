@@ -15,12 +15,19 @@ pub(super) fn said_missing(status: &Answer) -> Vec<Missing> {
     polylogue_model::missing::folded(status.missing.clone(), filling)
 }
 
+/// Whether the headline says the daemon is up to date: caught up, or
+/// caught up but for commits made since a snapshot read moments ago, as
+/// live sessions keep making.
+fn up_to_date(status: &Answer) -> bool {
+    status.caught_up || status.caught_up_recently
+}
+
 /// Whether the index is being filled from empty, as `status` shows it:
 /// the index records why it started empty until the fill ends. The record
 /// is removed without a commit status follows, so a snapshot read before
-/// can still hold it; a status caught up has no fill running.
+/// can still hold it; a status up to date has no fill running.
 fn filling(status: &Answer) -> bool {
-    !status.caught_up
+    !up_to_date(status)
         && status
             .store
             .as_ref()
@@ -126,7 +133,7 @@ fn state(status: &Answer, problems: &[String], now_ms: i64) -> (HeadlineState, S
         }
         return (HeadlineState::Working, words);
     }
-    if !status.caught_up {
+    if !up_to_date(status) {
         return (
             HeadlineState::Working,
             if status

@@ -109,8 +109,8 @@ async fn exchange(
     Ok((presented, String::from_utf8_lossy(&response).into_owned()))
 }
 
-fn get_auth(port: u16) -> String {
-    format!("GET /auth HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n")
+fn get_asset(port: u16) -> String {
+    format!("GET /assets/shell.js HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n")
 }
 
 #[test]
@@ -119,7 +119,7 @@ fn the_listener_serves_tls_and_answers_plain_http_with_nothing_useful() {
     let served = Served::start(&first);
     let port = served.server.origin.port;
     rt().block_on(async {
-        let (presented, response) = exchange(port, &first.der, &get_auth(port)).await.unwrap();
+        let (presented, response) = exchange(port, &first.der, &get_asset(port)).await.unwrap();
         assert_eq!(presented, first.der.to_vec());
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     });
@@ -127,7 +127,7 @@ fn the_listener_serves_tls_and_answers_plain_http_with_nothing_useful() {
     plain
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    write!(plain, "{}", get_auth(port)).unwrap();
+    write!(plain, "{}", get_asset(port)).unwrap();
     let mut answer = Vec::new();
     let _ = plain.read_to_end(&mut answer);
     assert!(
@@ -161,7 +161,7 @@ fn a_client_stalled_in_its_handshake_does_not_delay_the_next() {
         .unwrap();
     let started = Instant::now();
     rt().block_on(async {
-        let (_, response) = exchange(port, &first.der, &get_auth(port)).await.unwrap();
+        let (_, response) = exchange(port, &first.der, &get_asset(port)).await.unwrap();
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     });
     assert!(
@@ -181,9 +181,11 @@ fn a_replaced_certificate_is_served_to_the_next_connection_and_a_broken_one_is_r
     let renewed = issued(&["localhost"]);
     let runtime = rt();
     runtime.block_on(async {
-        exchange(port, &first.der, &get_auth(port)).await.unwrap();
+        exchange(port, &first.der, &get_asset(port)).await.unwrap();
         install(&served.files, &renewed.cert, &renewed.key);
-        let (presented, _) = exchange(port, &renewed.der, &get_auth(port)).await.unwrap();
+        let (presented, _) = exchange(port, &renewed.der, &get_asset(port))
+            .await
+            .unwrap();
         assert_eq!(presented, renewed.der.to_vec());
     });
     // A renewal whose key belongs to another certificate is refused; the
@@ -191,7 +193,9 @@ fn a_replaced_certificate_is_served_to_the_next_connection_and_a_broken_one_is_r
     let other = issued(&["localhost"]);
     install(&served.files, &other.cert, &renewed.key);
     runtime.block_on(async {
-        let (presented, _) = exchange(port, &renewed.der, &get_auth(port)).await.unwrap();
+        let (presented, _) = exchange(port, &renewed.der, &get_asset(port))
+            .await
+            .unwrap();
         assert_eq!(presented, renewed.der.to_vec());
     });
     let problem = served
@@ -210,8 +214,7 @@ fn a_replaced_certificate_is_served_to_the_next_connection_and_a_broken_one_is_r
     // This exchange checks the reported TLS state. The default status budget
     // can otherwise expire while the hosted test shard schedules this read.
     let status = format!(
-        "GET /api/v1/status?deadline=null HTTP/1.1\r\nHost: localhost:{port}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
-        served.server.token
+        "GET /api/v1/status?deadline=null HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
     );
     runtime.block_on(async {
         let (_, response) = exchange(port, &renewed.der, &status).await.unwrap();
@@ -224,7 +227,7 @@ fn a_replaced_certificate_is_served_to_the_next_connection_and_a_broken_one_is_r
     // A pair that loads again clears the problem.
     install(&served.files, &other.cert, &other.key);
     runtime.block_on(async {
-        let (presented, _) = exchange(port, &other.der, &get_auth(port)).await.unwrap();
+        let (presented, _) = exchange(port, &other.der, &get_asset(port)).await.unwrap();
         assert_eq!(presented, other.der.to_vec());
     });
     assert_eq!(
@@ -241,47 +244,51 @@ fn a_replaced_certificate_is_served_to_the_next_connection_and_a_broken_one_is_r
     served.stop();
 }
 
+/// Sign-in serves a listener off loopback, where the token guards it; the
+/// exchange is the one that listener's router answers under TLS.
 #[test]
 fn sign_in_over_tls_sets_a_secure_cookie_and_wants_an_https_origin() {
     let first = issued(&["localhost"]);
     let served = Served::start(&first);
     let port = served.server.origin.port;
-    let token = served.server.token.clone();
-    let sign_in = |origin: &str| {
-        let body = format!("token={token}");
-        format!(
-            "POST /auth HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: {origin}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )
+    let web = Arc::new(Web {
+        daemon: Arc::clone(&served.runtime.daemon),
+        key: "abc123def456".into(),
+        token: Some("synthetic-token".into()),
+        port,
+    });
+    let sign_in = |origin: String| {
+        Http::post("/auth")
+            .header(header::HOST, format!("localhost:{port}"))
+            .header(header::ORIGIN, origin)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("token=synthetic-token"))
+            .unwrap()
     };
     rt().block_on(async {
-        let (_, response) = exchange(
-            port,
-            &first.der,
-            &sign_in(&format!("https://localhost:{port}")),
-        )
-        .await
-        .unwrap();
-        assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+        let response = router(Arc::clone(&web))
+            .oneshot(sign_in(format!("https://localhost:{port}")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
         let cookies: Vec<&str> = response
-            .lines()
-            .filter(|line| line.to_ascii_lowercase().starts_with("set-cookie:"))
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|cookie| cookie.to_str().unwrap())
             .collect();
-        assert!(!cookies.is_empty(), "{response}");
+        assert!(!cookies.is_empty());
         assert!(
             cookies
                 .iter()
                 .all(|cookie| cookie.ends_with("; Secure") || cookie.contains("; Secure;")),
             "{cookies:?}"
         );
-        let (_, response) = exchange(
-            port,
-            &first.der,
-            &sign_in(&format!("http://localhost:{port}")),
-        )
-        .await
-        .unwrap();
-        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+        let response = router(web)
+            .oneshot(sign_in(format!("http://localhost:{port}")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     });
     served.stop();
 }

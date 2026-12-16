@@ -1751,3 +1751,72 @@ fn the_older_fork_boundary_applies_only_where_the_version_cannot_state_it() {
         own_after
     );
 }
+
+/// A byte order mark or blank lines ahead of the header do not change how
+/// the rollout's usage counters are read: the first record still starts
+/// them from zero.
+#[test]
+fn a_byte_order_mark_or_leading_blank_line_starts_usage_the_same() {
+    let body = jsonl(&turn());
+    let read = |input: &[u8]| {
+        let mut state = ParserState::default();
+        let step = run(&rollout(), &mut state, input, 0).unwrap();
+        (
+            reports(&step),
+            serde_json::to_value(&state).unwrap()["usage"].clone(),
+        )
+    };
+    let plain = read(&body);
+    for prefix in [&b"\xEF\xBB\xBF"[..], b"\n\n"] {
+        let mut input = prefix.to_vec();
+        input.extend(&body);
+        assert_eq!(read(&input), plain, "prefix {prefix:?}");
+    }
+}
+
+/// Fields beside a checked item's payload are accounted too, so a new
+/// envelope field is reported unread rather than lost.
+#[test]
+fn envelope_fields_beside_a_checked_payload_are_accounted() {
+    let mut reasoning = env(
+        2,
+        "response_item",
+        json!({"type": "reasoning", "summary": [], "content": null}),
+    );
+    reasoning["history_sequence"] = json!(4);
+    reasoning["sampled_through_sequence"] = json!(3);
+    let mut message = user(3, "hello");
+    message["client_authored"] = json!(true);
+    let step = run(
+        &rollout(),
+        &mut ParserState::default(),
+        &jsonl(&[meta(json!({})), reasoning, message]),
+        0,
+    )
+    .unwrap();
+    let unread: Vec<_> = step
+        .counts
+        .unread_fields
+        .keys()
+        .filter(|path| path.contains(" envelope."))
+        .cloned()
+        .collect();
+    for field in [
+        "history_sequence",
+        "sampled_through_sequence",
+        "client_authored",
+    ] {
+        assert!(
+            unread
+                .iter()
+                .any(|path| path.ends_with(&format!(".{field}"))),
+            "{field} missing from {unread:?}"
+        );
+    }
+    assert!(
+        !unread
+            .iter()
+            .any(|path| path.ends_with(".ordinal") || path.ends_with(".timestamp")),
+        "{unread:?}"
+    );
+}

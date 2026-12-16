@@ -331,6 +331,7 @@ pub(crate) fn start_owned(
     let hosts = crate::hosting::dir(&deployment.paths, &archive.root);
     let spool = settings.spool_dir(polylogue_sources::hook_spool::ORIGIN);
     let warm = crate::daemon::daemon_cache::DaemonCache::new(&archive, settings.clock.clone());
+    let programs = deployment.programs.clone();
     let daemon = Arc::new(Daemon {
         clock: settings.clock.clone(),
         config: deployment,
@@ -357,6 +358,7 @@ pub(crate) fn start_owned(
             polylogue_sources::origin::by_name("claude-code")
                 .map(|origin| settings.root(origin.root).join("sessions"))
                 .unwrap_or_default(),
+            programs,
             act_reports,
         ),
         serving_writer: Arc::new(std::sync::RwLock::new(writes)),

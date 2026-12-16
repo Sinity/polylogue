@@ -8,7 +8,6 @@
 //! crate owns the protocol: framing, versions, lifecycle and cancellation.
 
 mod completion;
-pub(crate) mod relaunch;
 
 use crate::client::{Connection, Target};
 use crate::commands::{COMMANDS, Command, Tool};
@@ -19,9 +18,8 @@ use polylogue_model::LockExt as _;
 use polylogue_store::paths::HomePaths;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ClientRequest, CompleteRequestParams,
-    CompleteResult, ContentBlock, CustomRequest, CustomResult, ErrorCode, Implementation,
-    JsonRpcMessage, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
-    ServerResult,
+    CompleteResult, CustomRequest, CustomResult, ErrorCode, Implementation, JsonRpcMessage,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, ServerResult,
 };
 use rmcp::service::{RequestContext, ServerInitializeError};
 use rmcp::transport::Transport;
@@ -72,32 +70,25 @@ fn bad_request(message: &str) -> String {
     polylogue_render::terminal::escape(&format!("error (bad_request): {message}"))
 }
 
-/// The text content beside the structured answer: the value's rendering,
-/// then the shared failure and footer lines. In JSON mode the value travels
-/// only as structured data, with diagnostics still available as text.
+/// The text of an answer: the value as its operation's own text view (a
+/// listing's table, a read's Markdown, `status`'s view, `help`'s manual),
+/// then the shared failure and footer lines. With `format: json` the value
+/// travels as data and the text is the lines alone; the tool result then
+/// carries the whole answer ([`command_surface::mcp_tool_result`]).
 fn format_answer(
     command: &Command,
+    arguments: &Value,
     answer: &Answer<Value>,
     format: command_surface::Format,
 ) -> String {
-    let mut text = String::new();
-    if format != command_surface::Format::Json
-        && let Some(value) = answer.value()
-    {
-        let rendered = if command.name == "rows" {
-            match LineAnswer::deserialize(value) {
-                Ok(line) => crate::cli::print::line_for(
-                    &line,
-                    command_surface::TextStyle::Plain,
-                    command_surface::Via::Mcp,
-                ),
-                Err(error) => bad_request(&error.to_string()),
-            }
-        } else {
-            polylogue_render::terminal::json(value, command.name != "status")
-        };
-        text = rendered;
-    }
+    let mut text = if format == command_surface::Format::Json {
+        String::new()
+    } else {
+        answer
+            .value()
+            .map(|value| value_text(command, arguments, value))
+            .unwrap_or_default()
+    };
     let diagnostics = agent_diagnostics(answer);
     if !diagnostics.is_empty() {
         if !text.is_empty() && !text.ends_with('\n') {
@@ -108,41 +99,50 @@ fn format_answer(
     text
 }
 
-fn refusal(
-    failure: command_surface::Failure,
-    next: Option<command_surface::Next>,
-) -> (String, Value, bool) {
-    let mut answer = Answer::<Value>::error(failure);
-    answer.envelope.next.extend(next);
-    (
-        agent_diagnostics(&answer),
-        serde_json::to_value(answer).expect("failure serializes"),
-        true,
-    )
+/// A value as its operation's text view for a model.
+fn value_text(command: &Command, arguments: &Value, value: &Value) -> String {
+    match command.name {
+        "rows" => match LineAnswer::deserialize(value) {
+            Ok(line) => crate::cli::print::line_for(
+                &line,
+                command_surface::TextStyle::Plain,
+                command_surface::Via::Mcp,
+            ),
+            Err(error) => bad_request(&error.to_string()),
+        },
+        "status" => crate::cli::status_text(value, arguments),
+        name => crate::commands::declarations()
+            .render_text(
+                name,
+                &Answer::ok(value.clone()),
+                command_surface::TextStyle::Plain,
+            )
+            .unwrap_or_else(|_| polylogue_render::terminal::json(value, true)),
+    }
 }
 
-/// A refusal that carries the corrected call, in the text and as the one
-/// `next` request, labelled with the call itself as a model writes it.
+/// A text and the answer it renders.
+type Reply = (String, Answer<Value>);
+
+fn refusal(failure: command_surface::Failure, next: Option<command_surface::Next>) -> Reply {
+    let mut answer = Answer::<Value>::error(failure);
+    answer.envelope.next.extend(next);
+    (agent_diagnostics(&answer), answer)
+}
+
+/// A refusal that carries the corrected call once: as its `next` request,
+/// which the text prints as the call a model writes.
 fn refusal_with_call(
     failure: command_surface::Failure,
     request: command_surface::RunnableRequest,
-) -> (String, Value, bool) {
-    let correction = crate::commands::declarations()
-        .follow_up(command_surface::Via::Mcp, &request)
-        .expect("tool request");
-    let (mut text, _, _) = refusal(failure.clone(), None);
-    text.push_str(&format!(
-        "\nnext: {}",
-        polylogue_render::terminal::escape(&correction)
-    ));
-    let (_, structured, failed) = refusal(
+) -> Reply {
+    refusal(
         failure,
         Some(command_surface::Next {
-            label: correction,
+            label: "corrected call".into(),
             request,
         }),
-    );
-    (text, structured, failed)
+    )
 }
 
 /// A `tools/call`: the tool's operation named by the call, run with its
@@ -155,19 +155,16 @@ async fn answer_call(
     cancelled: &CancellationToken,
     tool_call_id: Option<String>,
     connection: &Arc<Connection>,
-) -> Result<(String, Value, bool), String> {
-    // A call without its own request ID gets one derived from what it asks;
-    // the daemon qualifies it with the author it computes for the call
-    // ([`crate::daemon::handler::qualified`]), which this process, shared
-    // by a session and its subagents, cannot tell apart.
-    let derived = arguments.get("request_id").is_none_or(Value::is_null);
+) -> Result<Reply, String> {
     // The shared declarations check the call against its tool: the row, its
-    // steps and its arguments within the tool's access.
-    let mut request = match crate::commands::declarations().parse_mcp_call_as(
-        name,
-        Value::Object(arguments),
-        &command_surface::Author::UnidentifiedAgent,
-    ) {
+    // steps and its arguments within the tool's access. A call without its
+    // own request ID gets one derived from what it asks; the daemon scopes it
+    // by the author it computes for the call
+    // ([`crate::daemon::handler::scoped`]), which this process, shared by a
+    // session and its subagents, cannot tell apart.
+    let request = match crate::commands::declarations()
+        .parse_mcp_proxy_call(name, Value::Object(arguments))
+    {
         Ok(request) => request,
         Err(failure) => {
             return match failure.suggestion() {
@@ -177,17 +174,10 @@ async fn answer_call(
                     let next = next.clone();
                     Ok(refusal_with_call(failure, next))
                 }
-                _ => Err(error_text(&failure)),
+                _ => Ok(refusal(failure, None)),
             };
         }
     };
-    if derived {
-        request.request_id = format!(
-            "{}{}",
-            crate::daemon::handler::DERIVED_REQUEST,
-            request.request_id
-        );
-    }
     if request.request_id.is_empty() {
         return Err(bad_request("request_id must not be empty"));
     }
@@ -230,7 +220,7 @@ async fn run(
     cancelled: &CancellationToken,
     tool_call_id: Option<String>,
     connection: &Arc<Connection>,
-) -> Result<(String, Value, bool), String> {
+) -> Result<Reply, String> {
     let command = crate::commands::command(&request.operation)
         .ok_or_else(|| bad_request(&format!("unknown operation {}", request.operation)))?;
     // A tool call's arguments were checked against the row's policy in
@@ -277,41 +267,32 @@ async fn run(
             format!("the exchange with the daemon failed: {error}"),
         ))
     });
-    let text = format_answer(command, &answer, request.format);
-    Ok((
-        text,
-        serde_json::to_value(&answer).expect("answer serializes"),
-        answer.is_error(),
-    ))
+    let text = format_answer(command, &request.arguments, &answer, request.format);
+    Ok((text, answer))
 }
 
-/// A tool answer as the MCP result: the text, the structured answer, and
-/// whether it failed. A call refused before it reached an operation is a
-/// `bad_request` answer carrying the same text.
-fn tool_result(answer: Result<(String, Value, bool), String>) -> CallToolResult {
-    let (text, structured, failed) = answer.unwrap_or_else(|text| {
+/// A tool answer as the MCP result ([`command_surface::mcp_tool_result`]).
+/// A call refused before it reached an operation is a `bad_request` answer
+/// carrying the same text.
+fn tool_result(answer: Result<Reply, String>, format: command_surface::Format) -> CallToolResult {
+    let (text, answer) = answer.unwrap_or_else(|text| {
         let answer = Answer::<Value>::error(crate::protocol::failure(
             polylogue_model::Code::BadRequest,
             text.clone(),
         ));
-        (
-            text,
-            serde_json::to_value(answer).expect("failure serializes"),
-            true,
-        )
+        (text, answer)
     });
-    let content = if text.is_empty() {
-        Vec::new()
-    } else {
-        vec![ContentBlock::text(text)]
-    };
-    let mut result = if failed {
+    let result = command_surface::mcp_tool_result(format, text, &answer);
+    let content = serde_json::from_value(result["content"].clone())
+        .expect("the shared MCP result's content matches the transport schema");
+    // The constructors mark the result complete for peers of newer protocols.
+    let mut reply = if result["isError"] == true {
         CallToolResult::error(content)
     } else {
         CallToolResult::success(content)
     };
-    result.structured_content = Some(structured);
-    result
+    reply.structured_content = result.get("structuredContent").cloned();
+    reply
 }
 
 /// The absolute parent deadline a client put in the request's `_meta`.
@@ -324,6 +305,35 @@ fn deadline_ms(context: &RequestContext<RoleServer>) -> Option<i64> {
 /// The transport removes the private tag before serialization.
 type Displays = Arc<Mutex<std::collections::HashMap<rmcp::model::RequestId, Arc<Connection>>>>;
 const DISPLAY_TAG: &str = "polylogue/display";
+
+/// How `polylogue mcp` relaunches itself (docs/agents.md, MCP server): the
+/// installed `polylogue`, or `POLYLOGUE_MCP_COMMAND` with the archive
+/// selectors. Without a command, [`serve_stdio`]'s caller sets the
+/// original arguments.
+pub(crate) fn relaunch(
+    environment: &crate::config::EnvSnapshot,
+    overrides: &crate::config::Overrides,
+) -> mcp_relaunch::Relaunch {
+    let mut relaunch = mcp_relaunch::Relaunch::from_environment(
+        mcp_relaunch::Names {
+            program: "polylogue",
+            command: "POLYLOGUE_MCP_COMMAND",
+            handover: "POLYLOGUE_MCP_HANDOFF",
+            relaunched: "POLYLOGUE_MCP_RELAUNCHED",
+        },
+        |name| environment.get_os(name).map(ToOwned::to_owned),
+    );
+    for (flag, path) in [
+        ("--archive", &overrides.archive),
+        ("--config", &overrides.config_file),
+    ] {
+        if let Some(path) = path {
+            relaunch.arguments.push(flag.into());
+            relaunch.arguments.push(path.as_os_str().to_owned());
+        }
+    }
+    relaunch
+}
 
 struct Server {
     displays: Displays,
@@ -372,23 +382,34 @@ impl ServerHandler for Server {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let connection = Arc::default();
+        let arguments = request.arguments.unwrap_or_default();
+        let format = match arguments.get("format").and_then(Value::as_str) {
+            Some("json") => command_surface::Format::Json,
+            _ => command_surface::Format::Text,
+        };
         let answer = answer_call(
             &self.target,
             &request.name,
-            request.arguments.unwrap_or_default(),
+            arguments,
             deadline_ms(&context),
             &context.ct,
             tool_call_id,
             &connection,
         )
         .await;
-        let answer = match answer {
-            Ok((_, structured, _))
-                if self.relaunched
-                    && structured["error"]["code"]
-                        == polylogue_model::Code::DaemonProtocolMismatch.as_str() =>
-            {
-                let daemon = structured["error"]["reason"]["fields"]["daemon"]
+        let mismatch = answer.as_ref().ok().and_then(|(_, answer)| {
+            answer
+                .failure()
+                .filter(|failure| {
+                    failure.code.as_deref()
+                        == Some(polylogue_model::Code::DaemonProtocolMismatch.as_str())
+                })
+                .cloned()
+        });
+        let answer = match &mismatch {
+            Some(failure) if self.relaunched => {
+                let failure = serde_json::to_value(failure).expect("failure serializes");
+                let daemon = failure["reason"]["fields"]["daemon"]
                     .as_str()
                     .unwrap_or("not recorded")
                     .to_owned();
@@ -396,21 +417,18 @@ impl ServerHandler for Server {
                     crate::protocol::refusal(&polylogue_model::Reason::DaemonNotInstalled {
                         daemon,
                     });
-                Ok((
-                    error_text(&failure),
-                    serde_json::to_value(Answer::<Value>::error(failure))
-                        .expect("failure serializes"),
-                    true,
-                ))
+                Ok((error_text(&failure), Answer::error(failure)))
             }
-            answer => answer,
+            _ => answer,
         };
-        let mut result = tool_result(answer);
-        if result
-            .structured_content
+        let steps = answer
             .as_ref()
-            .is_some_and(|body| body["value"]["kind"] == "steps")
-        {
+            .is_ok_and(|(_, answer)| answer.value().is_some_and(|value| value["kind"] == "steps"));
+        let mut result = tool_result(answer, format);
+        if mismatch.is_some() && !self.relaunched {
+            mcp_relaunch::mark_refused(&mut result);
+        }
+        if steps {
             let mut displays = self.displays.locked();
             if !context.ct.is_cancelled()
                 && let Some(tag) = connection.reply_id()
@@ -481,17 +499,6 @@ struct EndsWithInput<T> {
     inner: T,
     ended: CancellationToken,
     started: bool,
-    /// On standard input: how to relaunch, and the session that continues.
-    relaunch: Option<Relaunching>,
-}
-
-/// What a server serving standard input needs to relaunch.
-#[derive(Clone)]
-struct Relaunching {
-    relaunch: relaunch::Relaunch,
-    socket: std::path::PathBuf,
-    session: std::sync::Arc<std::sync::Mutex<relaunch::Session>>,
-    writes: std::sync::Arc<relaunch::Writes>,
 }
 
 impl<T: Transport<RoleServer>> Transport<RoleServer> for EndsWithInput<T> {
@@ -501,8 +508,8 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for EndsWithInput<T> {
         &mut self,
         mut item: rmcp::service::TxJsonRpcMessage<RoleServer>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-        let relaunching = self.relaunch.clone();
-        let display = if let JsonRpcMessage::Response(reply) = &mut item
+        let mut display = None;
+        if let JsonRpcMessage::Response(reply) = &mut item
             && let ServerResult::CallToolResult(call) = &mut reply.result
             && let Some(meta) = &mut call.meta
             && let Some(tag) = meta.remove(DISPLAY_TAG)
@@ -512,70 +519,18 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for EndsWithInput<T> {
             }
             let mut displays = self.displays.locked();
             if displays.get(&reply.id).and_then(|c| c.reply_id()) == tag.as_str() {
-                displays.remove(&reply.id)
-            } else {
-                None
+                display = displays.remove(&reply.id);
             }
-        } else {
-            None
-        };
-        // Inspect the typed reply without constructing a second copy of its
-        // text, structured readings and embedded data. Client ids are opaque.
-        let (id, result) = match &item {
-            JsonRpcMessage::Response(reply) => (Some(&reply.id), Some(&reply.result)),
-            JsonRpcMessage::Error(error) => (error.id.as_ref(), None),
-            _ => (None, None),
-        };
-        let id = id.and_then(|id| serde_json::to_value(id).ok());
-        let refused = matches!(result, Some(ServerResult::CallToolResult(call))
-            if call.structured_content.as_ref().is_some_and(|body|
-                body["error"]["code"] == polylogue_model::Code::DaemonProtocolMismatch.as_str()))
-            && relaunching
-                .as_ref()
-                .is_some_and(|r| r.relaunch.previous.is_none());
-        // A handed-over initialize was answered by the previous process.
-        // Inline clients never initialize. Their first reply belongs to them.
-        let item = if matches!(result, Some(ServerResult::InitializeResult(_)))
-            && relaunching
-                .as_ref()
-                .is_some_and(|r| r.relaunch.handoff.is_some())
-        {
-            relaunch::tools_changed()
-        } else {
-            item
-        };
+        }
         // Not written until awaited.
         let write = self.inner.send(item);
         async move {
-            let writing = match &relaunching {
-                Some(relaunching) if refused => {
-                    // Every reply already admitted is written first; none is
-                    // admitted after, so its request is handed over instead.
-                    relaunching.writes.hold_for_relaunch().await;
-                    let why = relaunch::replace(
-                        &relaunching.relaunch,
-                        &relaunching.session,
-                        &relaunching.socket,
-                    );
-                    relaunching.writes.abandon_relaunch();
-                    eprintln!(
-                        "polylogue mcp: not relaunched ({why}); the daemon's refusal goes to the client"
-                    );
-                    Some(relaunching.writes.admit().await)
-                }
-                Some(relaunching) => Some(relaunching.writes.admit().await),
-                None => None,
-            };
             let written = write.await;
             if written.is_ok()
                 && let Some(connection) = display
             {
                 connection.displayed(crate::protocol::wire::Displayed::Answer);
             }
-            if let (Some(relaunching), Some(id), true) = (&relaunching, &id, written.is_ok()) {
-                relaunch::answered(&relaunching.session, id);
-            }
-            drop(writing);
             written
         }
     }
@@ -611,27 +566,28 @@ async fn serve<R, W>(
     input: R,
     output: W,
     target: Target,
-    relaunch: Option<Relaunching>,
+    relaunching: Option<mcp_relaunch::Relaunching>,
 ) -> io::Result<()>
 where
     R: tokio::io::AsyncRead + Send + Unpin + 'static,
     W: tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
     let ended = CancellationToken::new();
-    let transport = EndsWithInput {
+    let server = Server {
         displays: Default::default(),
-        inner: rmcp::transport::async_rw::AsyncRwTransport::new_server(input, output),
+        target,
+        relaunched: relaunching
+            .as_ref()
+            .is_some_and(mcp_relaunch::Relaunching::relaunched),
+    };
+    let transport = EndsWithInput {
+        displays: server.displays.clone(),
+        inner: mcp_relaunch::Transport::new(
+            rmcp::transport::async_rw::AsyncRwTransport::new_server(input, output),
+            relaunching,
+        ),
         ended: ended.clone(),
         started: false,
-        relaunch,
-    };
-    let server = Server {
-        displays: transport.displays.clone(),
-        target,
-        relaunched: transport
-            .relaunch
-            .as_ref()
-            .is_some_and(|relaunching| relaunching.relaunch.previous.is_some()),
     };
     let running = match server.serve_with_ct(transport, ended).await {
         Ok(running) => running,
@@ -654,46 +610,19 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-/// Serves MCP on standard input and output. A terminal, or an input that
-/// cannot be polled (a regular file), is served without relaunching; a
-/// relaunched process that cannot read what was handed over stops, since
-/// the requests it holds would never be answered.
-pub(crate) fn serve_stdio(target: Target, relaunch: relaunch::Relaunch) -> io::Result<()> {
-    use std::io::IsTerminal as _;
+/// Serves MCP on standard input and output, relaunching as the installed
+/// program when the daemon refuses this build's protocol
+/// ([`mcp_relaunch::open`]); the session continues on the same socket.
+pub(crate) fn serve_stdio(target: Target, relaunch: mcp_relaunch::Relaunch) -> io::Result<()> {
     let socket = match &target {
         Target::Daemon(address) => address.socket.clone(),
         Target::Socket(path) => path.clone(),
     };
-    if let Some(previous) = relaunch.previous.as_deref()
-        && (previous == "1" || previous != socket.as_os_str())
-    {
-        return Err(io::Error::other(
-            "cannot continue the session on a different daemon socket",
-        ));
-    }
     let runtime = runtime()?;
-    let output = tokio::io::stdout();
-    if relaunch.handoff.is_none() && std::io::stdin().is_terminal() {
-        return runtime.block_on(serve(tokio::io::stdin(), output, target, None));
-    }
-    let stdin = runtime.block_on(async { relaunch::Input::stdin(&relaunch) });
-    match stdin {
-        Ok((input, session)) => runtime.block_on(serve(
-            input,
-            output,
-            target,
-            Some(Relaunching {
-                relaunch,
-                socket,
-                session,
-                writes: Default::default(),
-            }),
-        )),
-        Err(error) if relaunch.handoff.is_some() => Err(io::Error::other(format!(
-            "relaunched, but cannot continue the session: {error}"
-        ))),
-        Err(_) => runtime.block_on(serve(tokio::io::stdin(), output, target, None)),
-    }
+    runtime.block_on(async {
+        let (input, relaunching) = mcp_relaunch::open(relaunch, socket.into_os_string())?;
+        serve(input, tokio::io::stdout(), target, relaunching).await
+    })
 }
 
 #[cfg(test)]

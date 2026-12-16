@@ -254,9 +254,14 @@ pub(crate) fn context(
             ask,
             BriefRequest::SessionStart { .. } | BriefRequest::Compact { .. }
         )
-        .then(|| {
-            d.missing(&reader)
-                .map(|missing| brief::BriefArchiveScope { position, missing })
+        .then(|| -> polylogue_store::Result<_> {
+            let missing = match &ask {
+                BriefRequest::SessionStart {
+                    session: Some(me), ..
+                } => d.missing_leaving_out(&reader, me)?,
+                _ => d.missing(&reader)?,
+            };
+            Ok(brief::BriefArchiveScope { position, missing })
         })
         .transpose()
         .map_err(|e| Box::new(store_error(&e)))?;
@@ -271,7 +276,7 @@ pub(crate) fn context(
                 reader: &reader,
                 pending_deliveries,
                 coverage: coverage.as_ref(),
-                delivery_id: &request_id,
+                delivery_id: for_hook.then_some(request_id.as_str()),
                 context: operation,
                 ranking_identity: ranking_identity.as_deref(),
                 near,
@@ -371,12 +376,25 @@ pub(crate) fn context(
     {
         reservation.delivered(operation.clock.now.as_millisecond());
     }
-    Answer::ok(crate::brief::BriefReply {
+    // A brief made before the archive caught up is degraded, as a listing
+    // or a read over the same snapshot is.
+    let (gaps, notes) = coverage
+        .as_ref()
+        .map(|coverage| polylogue_model::missing::sentences(&coverage.missing))
+        .unwrap_or_default();
+    let reply = crate::brief::BriefReply {
         delivery: record.is_some().then_some(request_id),
         record,
         prepared,
         coverage,
-    })
+    };
+    let mut answer = if gaps.is_empty() {
+        Answer::ok(reply)
+    } else {
+        Answer::degraded(reply, gaps)
+    };
+    answer.envelope.notes.extend(notes);
+    answer
 }
 
 /// A claimed delivery waits for its committed receipt. Prepared context

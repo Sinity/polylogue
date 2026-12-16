@@ -3,7 +3,8 @@
 //! the HTTP API under `/api/v1/` are built from it, and its command names
 //! are the words a query may not start with.
 //!
-//! A row's arguments are declared on its request type ([`arguments`]): a
+//! A row's arguments are declared on its request type
+//! ([`command_surface::arguments_from_schema`]): a
 //! field's doc comment is its help, its serde default its default. An
 //! argument has one name everywhere: `--name` on the command line (with
 //! `-` for `_`), the property of an MCP tool's input, the field of an HTTP
@@ -11,8 +12,6 @@
 //! Options acting on the calling machine are typed structs too
 //! (`cli::calling_process`). HTTP-only structured bodies use their owning
 //! request type; binary inputs reach the daemon directly as bytes.
-
-pub(crate) mod arguments;
 
 use crate::cli::{calling_process, local};
 use crate::daemon::handler::{Row, daemon};
@@ -49,11 +48,10 @@ impl Tool {
         }
     }
 
-    /// The tool's description: its fixed sentences around the lines
-    /// generated from the declarations: the signature of each verb this
-    /// tool adds, with the first sentence of the verb's help, and of each
-    /// operation whose home it is.
-    pub fn description(self, steps: &command_surface::StepDeclarations) -> String {
+    /// The fixed sentences of the tool's description; the lines between
+    /// them are generated from the declarations
+    /// ([`command_surface::OperationDeclarations::tool_description`]).
+    pub fn text(self) -> command_surface::ToolText {
         let (opening, closing, example) = match self {
             Tool::Read => (
                 "Read the archive. A call is {operation, arguments}; operation defaults to rows.\n\
@@ -72,41 +70,19 @@ impl Tool {
                 r#"{"arguments":{"selection":"session:codex:019d0f2a","steps":[{"verb":"send","text":"rebase on master first"}]}}"#,
             ),
         };
-        let mut text = format!("{opening}\n");
-        let access = self.access().surface();
-        for verb in steps.verbs() {
-            if verb.offered_to_agents() && verb.access() == access {
-                text.push_str(&format!("  {} {}\n", verb.signature(), verb_sentence(verb)));
-            }
+        command_surface::ToolText {
+            opening: opening.into(),
+            closing: closing.into(),
+            example: example.into(),
         }
-        // Its own rows, and a larger tool's row it offers without the
-        // arguments that need more than this tool.
-        let operations: Vec<String> = COMMANDS
-            .iter()
-            .filter(|command| command.operation().is_some())
-            .filter_map(|command| match command.tool {
-                Some(home) if home == self => Some(signature(command, None)),
-                Some(home)
-                    if home.access() > self.access() && command.offered_below_its_tool(self) =>
-                {
-                    Some(signature(command, Some(self.access())))
-                }
-                _ => None,
-            })
-            .collect();
-        text.push_str(&format!("Operations: {}\n", operations.join(" | ")));
-        if !closing.is_empty() {
-            text.push_str(&format!("{closing}\n"));
-        }
-        text.push_str(&format!("Example: {example}"));
-        text
     }
 
-    /// A call may delete or overwrite what is there. The act tool's acts
-    /// add (a message, a started session) even where they cannot be taken
-    /// back.
+    /// A call may have effects that cannot be taken back. Annotation writes
+    /// add revisions and every one has its undo; the act tool's acts (a sent
+    /// message, an interrupted turn, an answered permission, a paid embedding)
+    /// cannot be undone.
     pub fn destructive(self) -> bool {
-        !matches!(self, Tool::Act)
+        matches!(self, Tool::Act)
     }
 
     /// Writes with the same request ID are applied once.
@@ -117,45 +93,6 @@ impl Tool {
     /// Its operations act outside the archive (a web chat, a harness).
     pub fn open_world(self) -> bool {
         matches!(self, Tool::Act)
-    }
-}
-
-/// `name(argument, optional?)`: the arguments of a row's request type that
-/// the tool list offers, or only those a tool of `within` may give.
-fn signature(command: &Command, within: Option<ToolAccess>) -> String {
-    let Some(row) = command.operation() else {
-        return format!("{}()", command.name);
-    };
-    let schema = row.arguments();
-    let required = schema.as_value()["required"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let arguments: Vec<String> = arguments::from_schema(&schema, false)
-        .into_iter()
-        .filter(|argument| argument.listed)
-        .filter(|argument| {
-            within.is_none_or(|within| command.argument_access(&argument.name) <= within)
-        })
-        .map(|argument| {
-            let optional = !required.contains(&Value::from(argument.name.as_str()));
-            format!("{}{}", argument.name, if optional { "?" } else { "" })
-        })
-        .collect();
-    format!("{}({})", command.name, arguments.join(", "))
-}
-
-/// The first sentence of a verb's help: its step type's doc comment after
-/// the `` `verb WORDS`: `` that names it.
-pub(crate) fn verb_sentence(verb: &command_surface::StepDeclaration) -> String {
-    let help = verb.input_schema()["description"]
-        .as_str()
-        .unwrap_or_default();
-    let help = help.split_once("`: ").map_or(help, |(_, rest)| rest);
-    let help = help.split("\n\n").next().unwrap_or(help).replace('\n', " ");
-    match help.find(". ") {
-        Some(end) => help[..=end].to_owned(),
-        None => help,
     }
 }
 
@@ -385,23 +322,6 @@ impl Command {
         }
     }
 
-    /// The access a call giving `argument` needs.
-    pub fn argument_access(&self, argument: &str) -> ToolAccess {
-        self.argument_access
-            .iter()
-            .find(|(name, _, _)| *name == argument)
-            .map_or_else(
-                || self.access(),
-                |(_, access, _)| (*access).max(self.access()),
-            )
-    }
-
-    /// A tool smaller than the row's own offers it, without the arguments
-    /// that need more than that tool.
-    pub fn offered_below_its_tool(&self, tool: Tool) -> bool {
-        !self.argument_access.is_empty() && self.access() <= tool.access()
-    }
-
     /// The operation of a row the daemon answers.
     pub(crate) fn operation(&self) -> Option<&'static dyn Row> {
         match self.run {
@@ -487,7 +407,7 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "install",
-        help: "Install harness hooks, Chrome or shell integration, or authorize Google Drive; --dry-run previews shell, Chrome or Drive installation (harness targets: planned, not built)",
+        help: "Install harness hooks, Chrome or shell integration, or authorize Google Drive; --dry-run prints what it would write and writes nothing",
         run: configured_local::<local::arguments::Install>(local::install),
         examples: &["polylogue install zsh --dry-run"],
         ..CLI
@@ -497,7 +417,7 @@ pub static COMMANDS: &[Command] = &[
         reason: "Acts on selected rows with verbs, in order, on every surface",
         // The class of a given line follows its steps (`line::latency`).
         latency: command_surface::LatencyClass::Search,
-        help: "A selection and the verbs that act on its rows, in order: the line every surface carries",
+        help: "Select rows and act on them with verbs, in order; the same line works in the CLI, MCP and the web",
         run: CommandRunner::Daemon(daemon::<line::Line>()),
         cli: Cli::Line,
         tool: Some(Tool::Read),
@@ -510,7 +430,7 @@ pub static COMMANDS: &[Command] = &[
         examples: &["polylogue dev schema infer codex"],
         reason: "Observe stored wire structure that parsed query rows cannot reconstruct",
         latency: command_surface::LatencyClass::Local,
-        help: "Observe stored inputs at idle priority; default: latest revisions of every origin",
+        help: "Infer the structure of stored inputs in the background; by default the latest revision of every origin",
         calling_process: Some(calling_process::schema::<calling_process::SchemaOutput>),
         run: CommandRunner::Daemon(daemon::<H::SchemaInfer>()),
         output: Some(crate::cli::schema::output),
@@ -523,7 +443,7 @@ pub static COMMANDS: &[Command] = &[
         examples: &["polylogue dev schema unread codex"],
         reason: "Expose stored wire paths outside the parser coverage",
         latency: command_surface::LatencyClass::Read,
-        help: "Show stored wire paths neither read nor kept, with drift and coverage",
+        help: "List the fields of stored inputs that Polylogue neither reads nor keeps, with how often each occurs and whether it is new",
         calling_process: Some(calling_process::schema::<calling_process::SchemaOutput>),
         run: CommandRunner::Daemon(daemon::<H::SchemaUnread>()),
         output: Some(crate::cli::schema::output),
@@ -549,7 +469,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         name: "dev recompute",
         examples: &["polylogue dev recompute summary --json"],
-        help: "Recompute one index table group (summary, live, capture_facts, search) as a stage status shows, and reply with how it ended and how long it took",
+        help: "Compute one group of index tables (summary, live, capture_facts, search) again and report how it ended and how long it took",
         reason: "Measure or redo the recompute of one index table group on demand",
         run: CommandRunner::Daemon(daemon::<H::Recompute>()),
         writes: true,
@@ -558,7 +478,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         name: "dev reparse",
         examples: &["polylogue dev reparse codex --json"],
-        help: "Parse every stored input of one origin again, newest first, as a stage status shows, and reply when done with how long it took",
+        help: "Parse every stored input of one origin again, newest first, and report how long it took",
         reason: "Measure or redo the parse of one origin's stored inputs on demand",
         run: CommandRunner::Daemon(daemon::<H::Reparse>()),
         writes: true,
@@ -578,7 +498,7 @@ pub static COMMANDS: &[Command] = &[
             "polylogue status --vectors",
             "polylogue status --verify --manifest /home/op/archive.tsv",
         ],
-        help: "What the archive holds and what the daemon is doing; --vectors counts stored vectors, --verify checks every stored byte at idle priority (CLI only)",
+        help: "What the archive holds and what the daemon is doing; --vectors counts stored vectors, --verify checks every stored byte in the background (CLI only)",
         reason: "Orient the caller with measured archive and daemon state",
         latency: command_surface::LatencyClass::Status,
         run: CommandRunner::Daemon(daemon::<H::Status>()),
@@ -644,7 +564,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         name: "set",
         examples: &["polylogue set browser.actions"],
-        help: "List the typed runtime settings catalog, read KEY, or write KEY VALUE. Includes reading.alternates, browser.actions, embed.* and plan.*. Standalone attention settings are local; in primary mode Sinex holds attention settings",
+        help: "List the typed runtime settings catalog, read KEY, or write KEY VALUE. Includes reading.alternates, browser.actions, embed.* and plan.*. Attention settings are kept in this archive",
         reason: "Inspect declared runtime settings and author changes at their declared scope",
         latency: command_surface::LatencyClass::Write,
         run: CommandRunner::Daemon(daemon::<H::Setting>()),
@@ -855,7 +775,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         name: "internal reader-url",
         reason: "The extension opens the running reader",
-        help: "The running reader's authenticated address",
+        help: "The running reader's address, with its sign-in where the listener has a token",
         run: CommandRunner::Daemon(daemon::<browser::ReaderUrl>()),
         cli: Cli::Hidden,
         tool: None,
@@ -918,10 +838,14 @@ pub(crate) fn specification<A: command_surface::JsonSchema>(
     let mut arguments = if command.read_stdin.is_some() {
         Vec::new()
     } else {
-        arguments::from_schema(&schemars::schema_for!(A), false)
+        command_surface::arguments_from_schema(schemars::schema_for!(A).as_value(), false)
+            .unwrap_or_else(|failure| panic!("{}: {}", command.name, failure.message))
     };
     if let Some(calling_process) = command.calling_process {
-        arguments.extend(arguments::from_schema(&calling_process(), true));
+        arguments.extend(
+            command_surface::arguments_from_schema(calling_process().as_value(), true)
+                .unwrap_or_else(|failure| panic!("{}: {}", command.name, failure.message)),
+        );
     }
     command_surface::OperationSpec {
         name: command.name.into(),
@@ -958,6 +882,7 @@ pub fn declarations() -> &'static std::sync::Arc<command_surface::OperationDecla
                     .register_failure_code(code.as_str(), crate::protocol::kind(*code))
                     .expect("failure classification is unique");
             }
+            let mut declared_tools = Vec::new();
             for tool in Tool::ALL {
                 if COMMANDS
                     .iter()
@@ -967,12 +892,15 @@ pub fn declarations() -> &'static std::sync::Arc<command_surface::OperationDecla
                         .declare_tool(command_surface::ToolFamily {
                             name: tool.access().as_str().into(),
                             access: tool.access().surface(),
-                            description: tool.description(&steps),
+                            // Replaced by the generated description once
+                            // the rows and verbs are declared.
+                            description: tool.text().opening,
                             open_world: tool.open_world(),
                             idempotent: tool.idempotent(),
                             destructive: tool.destructive(),
                         })
                         .expect("declared tool is unique");
+                    declared_tools.push(tool);
                 }
             }
             for command in COMMANDS.iter() {
@@ -993,6 +921,13 @@ pub fn declarations() -> &'static std::sync::Arc<command_surface::OperationDecla
                         .unwrap_or_else(|failure| {
                             panic!("{} {argument}: {}", command.name, failure.message)
                         });
+                }
+            }
+            for tool in Tool::ALL {
+                if declared_tools.contains(&tool) {
+                    declarations
+                        .describe_tool(tool.access().as_str(), &tool.text())
+                        .expect("a declared tool is described");
                 }
             }
             declarations

@@ -498,6 +498,8 @@ pub(crate) struct Capture {
     ),
     /// The files and steps that fail, by path or by name.
     pub(crate) retries: Retries<About>,
+    /// Referenced local files read again by later scans.
+    pub(crate) references: crate::local_files::Waiting,
     pub(crate) databases: BTreeMap<PathBuf, &'static OriginSpec>,
     pub(crate) captures: Databases,
     pub(crate) capture_checked: Option<Instant>,
@@ -537,6 +539,7 @@ impl Capture {
             dispatched: 0,
             captured: crossbeam_channel::unbounded(),
             retries: Retries::default(),
+            references: Default::default(),
             databases: BTreeMap::new(),
             captures: Databases::default(),
             capture_checked: None,
@@ -699,6 +702,7 @@ impl Capture {
     /// Takes the captures that ended and starts nothing: capture is held
     /// while a new index is selected, so the archive stands still for it.
     pub(crate) fn take_results(&mut self, report: &mut Report) {
+        report.errors.extend(self.references.take_given_up());
         while let Ok(captured) = self.captured.1.try_recv() {
             match captured {
                 Captured::File(file) => self.stored_file(*file, report),
@@ -1361,7 +1365,11 @@ impl Capture {
         }
         let observation = self.config.observation(path, Some(now));
         let grown = matches!(change, Change::Appended { .. });
-        if unchanged && let Some(chain) = self.shorter_prefix(path, now, times)? {
+        // Growth that still ends before the stored head (a truncated file
+        // written again) can hold only bytes the archive has.
+        if (unchanged || grown)
+            && let Some(chain) = self.shorter_prefix(path, now, times)?
+        {
             return self
                 .observe(path, now, Change::Shorter { chain }, now.size)
                 .map(decided);
@@ -1499,7 +1507,11 @@ impl Capture {
             frozen,
             framing: Framing::of(known.origin, path),
             context,
-            references: crate::local_files::ReferenceCapture::of(known.origin, &self.config),
+            references: crate::local_files::ReferenceCapture::of(
+                known.origin,
+                &self.config,
+                &self.references,
+            ),
             collected: Default::default(),
         }))
     }

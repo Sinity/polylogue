@@ -36,8 +36,8 @@ use polylogue_model::authored::RunsHere;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use polylogue_model::user::{
-    ChatAction, ChatAttachment, ChatClaim, ChatEvent, ChatStatus, ChatUpdate, NewChatAction,
-    UserRequest, UserWrite,
+    ChatAction, ChatAttachment, ChatClaim, ChatEvent, ChatEventKind as K, ChatStatus, ChatUpdate,
+    NewChatAction, UserRequest, UserWrite,
 };
 
 impl Reader<'_> {
@@ -235,9 +235,9 @@ pub(crate) fn enqueue(
         seq,
     )?;
     let phase = if new.needs_approval {
-        "awaiting_approval"
+        K::AwaitingApproval.as_str()
     } else {
-        "queued"
+        K::Queued.as_str()
     };
     insert_event(
         tx,
@@ -330,7 +330,15 @@ pub(crate) fn claim(tx: &Connection, by: &str, seq: i64, request: &UserRequest) 
     insert_event(
         tx,
         &id,
-        &event(&request.id, at, "claimed", "claimed", None, Some(by), None),
+        &event(
+            &request.id,
+            at,
+            K::Claimed.as_str(),
+            "claimed",
+            None,
+            Some(by),
+            None,
+        ),
         seq,
     )?;
     Ok(id)
@@ -352,7 +360,11 @@ fn require_claim(
     actor: &polylogue_model::authorship::Authorship,
     machine: &str,
 ) -> Result<()> {
-    let latest = action.events.iter().rev().find(|e| e.kind == "claimed");
+    let latest = action
+        .events
+        .iter()
+        .rev()
+        .find(|e| e.kind == K::Claimed.as_str());
     if action.execution != RunsHere::Live
         || latest.is_none_or(|e| {
             e.request != claim.generation || e.by.as_deref() != Some(claim.by.as_str())
@@ -376,7 +388,7 @@ fn began(action: &ChatAction) -> Option<&ChatEvent> {
     action
         .events
         .iter()
-        .find(|e| e.kind == "begin_submit" || (e.kind == "progress" && e.phase == "sending"))
+        .find(|e| K::from_name(&e.kind).is_some_and(|k| k.began_submission(&e.phase)))
 }
 
 /// Prepared from the configured spool before queueing a write. Bind the
@@ -498,15 +510,15 @@ pub(crate) fn report(
                 || binding.document.trim().is_empty()
                 || action.request.str("provider") != Some("chatgpt")
                 || ((action.needs_approval || action.request.str("conversation").is_some())
-                    && !action.events.iter().any(|e| e.kind == "approved"))
+                    && !action.events.iter().any(|e| e.kind == K::Approved.as_str()))
             {
                 return Err(refused("invalid_action"));
             }
-            ("begin_submit", "sending", None, None)
+            (K::BeginSubmit.as_str(), "sending", None, None)
         }
         ChatUpdate::Renew {} if begin.is_none() => {
             require_enabled(tx, &request.machine)?;
-            ("renew", "preparing", None, None)
+            (K::Renew.as_str(), "preparing", None, None)
         }
         ChatUpdate::Drafted {
             attachment_count, ..
@@ -515,7 +527,7 @@ pub(crate) fn report(
                 return Err(refused("invalid_action"));
             }
             (
-                "drafted",
+                K::Drafted.as_str(),
                 "drafted",
                 None,
                 Some(serde_json::to_value(update)?),
@@ -525,7 +537,7 @@ pub(crate) fn report(
             (reason.as_str(), "failed", Some(detail.as_str()), None)
         }
         ChatUpdate::OutcomeUnknown { detail } if begin.is_some() => (
-            "outcome_unknown",
+            K::OutcomeUnknown.as_str(),
             "outcome_unknown",
             Some(detail.as_str()),
             None,
@@ -565,7 +577,7 @@ pub(crate) fn report(
                 return Err(refused("submission_receipt_required"));
             }
             (
-                "submitted",
+                K::Submitted.as_str(),
                 "submitted",
                 None,
                 Some(serde_json::to_value(update)?),
@@ -589,7 +601,8 @@ pub(crate) fn report(
     )
 }
 
-/// Choose the oldest pending hold. If the conversation has only answered
+/// Choose the oldest action waiting for the operator: held for approval,
+/// or refused before submission (blocked or final). If the conversation has only answered
 /// holds, the latest one explains why the new answer cannot be taken.
 pub(crate) fn held_turn(
     conn: &Connection,
@@ -610,7 +623,11 @@ pub(crate) fn held_turn(
     for id in ids {
         let id = id?;
         let action = read(conn, &id)?.ok_or_else(|| refused("unknown_chat_action"))?;
-        if action.status(at).0 == ChatStatus::AwaitingApproval {
+        if matches!(
+            action.status(at).0,
+            ChatStatus::AwaitingApproval | ChatStatus::Blocked
+        ) || (action.status(at).0 == ChatStatus::Failed && began(&action).is_none())
+        {
             return Ok(action);
         }
         latest = Some(action);
@@ -630,7 +647,13 @@ pub(crate) fn held_turn(
     )))
 }
 
-/// The operator's approval or refusal of an exact held submit.
+/// The operator's answer to an action that waits for it: a held submit,
+/// or one a provider blocked before submission. Allowing a blocked action
+/// queues it again (`resumed`) and keeps its earlier approval; denying
+/// either cancels it. A final refusal before submission is retried only
+/// when the operator allows it the same way; nothing retries it on its
+/// own. An action that began submitting is never released, so no answer
+/// can repeat a possible send.
 pub(crate) fn decide(
     tx: &Connection,
     id: &str,
@@ -642,36 +665,26 @@ pub(crate) fn decide(
 ) -> Result<()> {
     let at = request.at.unix_ms();
     let action = read(tx, id)?.ok_or_else(|| refused("unknown_chat_action"))?;
-    if action.execution != RunsHere::Live || action.status(at).0 != ChatStatus::AwaitingApproval {
+    if action.execution != RunsHere::Live {
         return Err(refused("not_awaiting_approval"));
     }
-    record_decision(tx, id, approve, by, detail, seq, request)
-}
-
-pub(crate) fn record_decision(
-    tx: &Connection,
-    id: &str,
-    approve: bool,
-    by: &str,
-    detail: Option<&str>,
-    seq: i64,
-    request: &polylogue_model::user::UserRequest,
-) -> Result<()> {
+    let never_sent = began(&action).is_none();
+    let (kind, phase) = match (action.status(at).0, approve) {
+        (ChatStatus::AwaitingApproval, true) => (K::Approved, "queued"),
+        (ChatStatus::Blocked | ChatStatus::Failed, true) if never_sent => (K::Resumed, "queued"),
+        (ChatStatus::AwaitingApproval | ChatStatus::Blocked, false) => (K::Declined, "declined"),
+        _ => return Err(refused("not_awaiting_approval")),
+    };
     if request.authorship.author != polylogue_model::Author::Operator || by != "operator" {
         return Err(refused("operator_required"));
     }
-    let (kind, phase) = if approve {
-        ("approved", "queued")
-    } else {
-        ("declined", "declined")
-    };
     insert_event(
         tx,
         id,
         &event(
             &request.id,
-            request.at.unix_ms(),
-            kind,
+            at,
+            kind.as_str(),
             phase,
             detail,
             Some(by),

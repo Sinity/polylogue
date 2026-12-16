@@ -22,6 +22,8 @@ pub struct WriteResult {
     pub written: Vec<polylogue_model::Reference>,
     /// Resolved tag targets absent from the original accepted write's effects.
     pub already: Vec<polylogue_model::Reference>,
+    /// For a revise request, the bases no revision names: refused as stale.
+    pub unrevised: Option<Vec<polylogue_model::RevisionReference>>,
 }
 impl WriteResult {
     pub(crate) fn recorded(
@@ -39,12 +41,35 @@ impl WriteResult {
             outcome,
             save,
             already: Self::already(&prepared.request, &prepared.effect),
+            unrevised: Self::unrevised(&prepared.request, &prepared.effect),
             written: if matches!(prepared.request.write, UserWrite::MarkSeen { .. }) {
                 Vec::new()
             } else {
                 Self::references(&prepared.effect)
             },
         })
+    }
+    fn unrevised(
+        request: &UserRequest,
+        effect: &polylogue_model::authored::AuthoredEffect,
+    ) -> Option<Vec<polylogue_model::RevisionReference>> {
+        let UserWrite::ReviseAnnotations { bases, .. } = &request.write else {
+            return None;
+        };
+        let unrevised = bases
+            .iter()
+            .filter(|base| {
+                let base = polylogue_model::Reference::Annotation((*base).clone());
+                !effect.annotations.iter().any(|fact| {
+                    fact.links.iter().any(|link| {
+                        link.role == polylogue_model::annotation::LinkRole::Revises
+                            && link.reference == base
+                    })
+                })
+            })
+            .cloned()
+            .collect();
+        Some(unrevised)
     }
     fn already(
         request: &UserRequest,
@@ -422,6 +447,7 @@ pub(crate) fn apply_resolving(
                 save: None,
                 written: Vec::new(),
                 already: Vec::new(),
+                unrevised: None,
             });
         }
         Some(marks)
@@ -436,30 +462,29 @@ pub(crate) fn apply_resolving(
             save: None,
             written: WriteResult::references(&prepared.effect),
             already: Vec::new(),
+            unrevised: None,
         });
     }
     let at = r.at.unix_ms();
     let mode = polylogue_model::settings::SettingMode::Standalone;
-    let hash = |reference: &polylogue_model::Reference| match reference {
-        polylogue_model::Reference::Session(_)
-        | polylogue_model::Reference::Message(_)
-        | polylogue_model::Reference::Block { .. }
-        | polylogue_model::Reference::Document(_)
-        | polylogue_model::Reference::MessageRange { .. }
-        | polylogue_model::Reference::Span { .. }
-        | polylogue_model::Reference::Annotation(_)
-        | polylogue_model::Reference::Alternate { .. } => Ok(
+    let hash = |reference: &polylogue_model::Reference| {
+        if !reference.holds_text() {
+            return Ok(None);
+        }
+        Ok(
             match crate::reference::link_hash(original, tx, reference)? {
                 crate::reference::LinkHash::Text(hash) => Some(hash),
                 crate::reference::LinkHash::Missing | crate::reference::LinkHash::NotApplicable => {
                     None
                 }
             },
-        ),
-        _ => Ok(None),
+        )
     };
     let quote = |reference: &polylogue_model::Reference| {
         crate::reference::link_quote(original, tx, reference)
+    };
+    let reading = |reference: &polylogue_model::Reference| {
+        crate::reference::reading_version(original, reference)
     };
     let reused_page = preparation.reused_page;
     let mut effect = AuthoredEffect::default();
@@ -478,6 +503,7 @@ pub(crate) fn apply_resolving(
         counter: seq,
         hash: &hash,
         quote: &quote,
+        reading: &reading,
         mode,
         facts: &mut effect.annotations,
         reused_page,
@@ -686,15 +712,7 @@ pub(crate) fn apply_resolving(
             detail,
         } => {
             let action = crate::chat_actions::held_turn(tx, session, provider, at)?;
-            crate::chat_actions::record_decision(
-                tx,
-                &action.id,
-                *approve,
-                by,
-                detail.as_deref(),
-                seq,
-                r,
-            )?;
+            crate::chat_actions::decide(tx, &action.id, *approve, by, detail.as_deref(), seq, r)?;
             Ok(UserOutcome {
                 id: action.id,
                 repeat: false,

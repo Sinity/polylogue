@@ -4,7 +4,7 @@ use serde_json::json;
 
 #[test]
 fn exit_codes_in_each_output_style() {
-    let ok = |t: &str, o: &str| output_outcome(t, o).0;
+    let ok = |t: &str, o: &str| output_outcome(t, o, None).0;
     assert_eq!(
         ok(
             "exec_command",
@@ -59,6 +59,7 @@ fn running_commands_name_their_handle() {
     let (o, r) = output_outcome(
         "exec_command",
         "Chunk ID: c\nWall time: 1.0 seconds\nProcess running with session ID 56246\nOutput:\n",
+        None,
     );
     assert_eq!(
         o,
@@ -70,6 +71,7 @@ fn running_commands_name_their_handle() {
     let (_, r) = output_outcome(
         "exec",
         "Script running with cell ID 4\nWall time 11.0 seconds",
+        None,
     );
     assert_eq!(r, Some(RunningCommand::Cell("4".into())));
 }
@@ -230,7 +232,7 @@ fn patch_body_kept_for_built_in_and_namespaced_tools() {
 
 #[test]
 fn output_text_that_states_a_failure_names_it() {
-    let outcome = |t: &str, o: &str| output_outcome(t, o).0;
+    let outcome = |t: &str, o: &str| output_outcome(t, o, None).0;
     assert_eq!(
         outcome("exec", "Script error: boom\nWall time 0.0 seconds"),
         ToolOutcome::Error { reason: None }
@@ -288,4 +290,19 @@ fn a_duration_too_long_for_milliseconds_is_unknown() {
     let huge =
         json!({"status": "completed", "duration": {"secs": u64::MAX / 1000 + 1, "nanos": 0}});
     assert_eq!(completed(&huge).unwrap().duration_ms, None);
+}
+
+#[test]
+fn an_item_record_without_a_duration_takes_it_from_its_recorded_endpoints() {
+    let record = json!({"type": "item_completed", "started_at_ms": 1_000, "completed_at_ms": 3_500,
+        "item": {"type": "CommandExecution", "id": "call_1", "status": "completed", "exit_code": 0}});
+    assert_eq!(completed_record(&record).unwrap().duration_ms, Some(2_500));
+    // A duration the item states wins over the endpoints.
+    let mut stated = record.clone();
+    stated["item"]["durationMs"] = json!(40);
+    assert_eq!(completed_record(&stated).unwrap().duration_ms, Some(40));
+    // An end before the start gives no duration.
+    let mut backwards = record;
+    backwards["completed_at_ms"] = json!(500);
+    assert_eq!(completed_record(&backwards).unwrap().duration_ms, None);
 }

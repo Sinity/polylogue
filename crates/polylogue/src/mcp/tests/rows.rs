@@ -69,6 +69,59 @@ fn mcp_listing_pages_carry_their_offset_and_previous_cursor() {
     assert!(back["previous"].is_null(), "{back}");
 }
 
+/// An MCP listing says how much it showed and pages by calls an agent runs
+/// unchanged on the same tool, never by command-line flags.
+#[test]
+fn mcp_listing_text_pages_by_runnable_calls() {
+    let daemon = test_daemon::start_with_sources_and_workers(
+        "first prompt",
+        &|home| {
+            for n in 2..=3 {
+                std::fs::write(
+                    home.join(format!(".claude/projects/-p/s{n}.jsonl")),
+                    polylogue_testkit::claude_user(
+                        &format!("u{n}"),
+                        &format!("s{n}"),
+                        "another prompt",
+                    ),
+                )
+                .unwrap();
+            }
+        },
+        2,
+        2,
+    );
+    let archive = daemon.daemon.archive.paths();
+    let call_labelled = |text: &str, label: &str| -> Value {
+        let prefix = format!("next: {label}: polylogue_read ");
+        let line = text
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("no {label} call in {text}"));
+        serde_json::from_str(line).unwrap()
+    };
+    let (first, _, failed) = invoke(
+        archive,
+        Tool::Read,
+        json!({"arguments":{"selection":"sessions | sort by id","fields":["id"],"page_size":2}}),
+    );
+    assert!(!failed, "{first}");
+    assert!(!first.contains("--cursor"), "{first}");
+    assert!(first.contains("\nshown 2 of 3\n"), "{first}");
+    let (second, answer, failed) = invoke(archive, Tool::Read, call_labelled(&first, "next page"));
+    assert!(!failed, "{second}");
+    assert_eq!(
+        answer.value().unwrap()["reply"]["rows"],
+        json!([{"id":"claude-code:s3"}])
+    );
+    assert!(!second.contains("next: next page"), "{second}");
+    let (back, answer, failed) =
+        invoke(archive, Tool::Read, call_labelled(&second, "previous page"));
+    assert!(!failed, "{back}");
+    assert_eq!(answer.value().unwrap()["reply"]["offset"], 0);
+    assert_eq!(answer.envelope.shown, Some(2));
+}
+
 #[test]
 fn mcp_retry_without_request_id_repeats() {
     let daemon = test_daemon::start("a prompt for the note");
@@ -124,9 +177,13 @@ fn read_tool_refuses_write_step() {
     let next = &answer.envelope.next[0];
     assert_eq!(next.request.arguments, call["arguments"]);
     assert_eq!(next.request.deadline, command_surface::Deadline::None);
-    // The label is the corrected call, whole: the tool name, then the call.
-    let corrected: Value =
-        serde_json::from_str(next.label.strip_prefix("polylogue_write ").unwrap()).unwrap();
+    // The corrected call as a model writes it: the tool name, then the call.
+    let corrected: Value = serde_json::from_str(
+        corrected_call(next)
+            .strip_prefix("polylogue_write ")
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(corrected["arguments"], call["arguments"], "{}", next.label);
 }
 
@@ -197,7 +254,7 @@ fn mcp_step_failure_keeps_undo_and_skipped_steps() {
         answer.value().unwrap()["reply"]["steps"][2]["outcome"]["status"],
         "not_run"
     );
-    let undo = r"printf '%s\n' 'annotation:step-failure-1@step-failure-1' | polylogue --request-id step-failure-1-undo - withdraw";
+    let undo = r"polylogue --request-id step-failure-1-undo -- 'annotation:step-failure-1@step-failure-1' withdraw";
     let reports = &answer.value().unwrap()["reply"]["steps"];
     assert_eq!(reports[0]["outcome"]["undo"], json!([undo]));
     assert_eq!(reports[1]["outcome"]["error"]["kind"], "bad_request");
@@ -297,8 +354,12 @@ fn set_listing_is_read_access() {
     let next = &refused.envelope.next[0];
     assert_eq!(next.request.operation, "set");
     assert_eq!(next.request.arguments, call["arguments"]);
-    let corrected: Value =
-        serde_json::from_str(next.label.strip_prefix("polylogue_write ").unwrap()).unwrap();
+    let corrected: Value = serde_json::from_str(
+        corrected_call(next)
+            .strip_prefix("polylogue_write ")
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(corrected["operation"], "set", "{}", next.label);
     assert_eq!(corrected["arguments"], call["arguments"], "{}", next.label);
     let (_, unchanged, failed) = invoke(daemon.daemon.archive.paths(), Tool::Read, show);
@@ -323,7 +384,8 @@ fn import_provider_is_act_access() {
         assert_eq!(next.request.operation, "import");
         assert_eq!(next.request.arguments, call["arguments"]);
         let corrected: Value =
-            serde_json::from_str(next.label.strip_prefix("polylogue_act ").unwrap()).unwrap();
+            serde_json::from_str(corrected_call(next).strip_prefix("polylogue_act ").unwrap())
+                .unwrap();
         assert_eq!(corrected["operation"], "import");
         assert_eq!(corrected["arguments"], call["arguments"]);
         let (_, accepted, failed) = invoke(&archive, Tool::Act, corrected);
@@ -433,6 +495,7 @@ fn mcp_and_cli_print_the_same_step_text() {
     assert_eq!(
         format_answer(
             crate::commands::command("rows").unwrap(),
+            &serde_json::Value::Null,
             &answer,
             command_surface::Format::Text
         ),
@@ -500,4 +563,12 @@ fn preview_refusal_is_advice_without_an_execution_error() {
     assert_eq!(outcome["status"], "would_do");
     assert_eq!(outcome["refusal"]["kind"], "bad_request");
     assert_eq!(text.matches("unknown-kind").count(), 1, "{text}");
+}
+
+/// The refusal's next request as the call a model writes.
+fn corrected_call(next: &command_surface::Next) -> String {
+    assert_eq!(next.label, "corrected call");
+    crate::commands::declarations()
+        .follow_up(command_surface::Via::Mcp, &next.request)
+        .unwrap()
 }

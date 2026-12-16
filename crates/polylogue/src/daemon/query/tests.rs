@@ -2,7 +2,7 @@
 //! history, kept results, measures, `why` explanations and the answer
 //! document, over the small archives of
 //! `polylogue_store::fixture::query_archives`. What query texts mean is
-//! tested in `crates/engine/tests/engine/store/language`.
+//! tested in `language`, through the same handler.
 
 use super::*;
 use polylogue_model::{Block, LinkKind, Message, Role, Session, SessionKind, ToolAction};
@@ -261,6 +261,43 @@ fn picker_keeps_the_selected_occurrence_of_a_saved_projection() {
         kept["identities"],
         json!([body["identities"][2], body["identities"][0]])
     );
+}
+
+#[test]
+fn accepted_occurrences_outlive_a_redefined_alias() {
+    let w = morrow();
+    language::save_definition(&w, "picked", "sessions | sort by id | first 2");
+    let fields = ["id".to_owned(), "title".to_owned()];
+    let mut request = ask("query:picked");
+    request.fields = &fields;
+    let (listed, targets, selection) = {
+        let pool = w.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let listed = run(&reader, request.clone()).unwrap();
+        let accepted = accept_selection(&reader, &request, None, SelectionUse::Pick(None)).unwrap();
+        (
+            listed,
+            accepted.references.unwrap(),
+            accepted.retained.unwrap(),
+        )
+    };
+    assert_eq!(targets.len(), 2);
+    language::save_definition(&w, "picked", "sessions | sort by id desc | first 1");
+    let pool = w.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let redefined = run(&reader, request.clone()).unwrap();
+    assert_eq!(redefined["rows"].as_array().unwrap().len(), 1);
+    assert_ne!(redefined["rows"][0], listed["rows"][0]);
+    // Save reads the accepted addresses, not the alias's new rows.
+    let kept = save_selected(
+        &reader,
+        request.text,
+        &request.context,
+        &selection,
+        Some(&targets),
+    )
+    .unwrap();
+    assert_eq!(kept["rows"], listed["rows"]);
 }
 
 #[test]
@@ -534,6 +571,7 @@ fn pages_continue_with_a_cursor_and_keep_their_now() {
 
 mod combine;
 mod day;
+mod language;
 mod live;
 mod modes;
 mod morrow_examples;

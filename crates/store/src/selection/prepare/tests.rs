@@ -298,6 +298,7 @@ fn numeric_saved_revision_binds_the_original_recorded_question_and_body() {
         reference: Reference::Annotation(RevisionReference::exact("first".into(), "first".into())),
         seen_hash: None,
         quote: None,
+        reading_version: None,
     });
     // Arrival order is not revision order.
     crate::annotations::apply(&conn, &[later_fact], 3).unwrap();

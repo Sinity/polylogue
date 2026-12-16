@@ -66,14 +66,20 @@ fn help_runs_offline_and_the_daemon_serves_the_full_manual() {
     // The operation reference follows the guide (docs/agents.md, The skill
     // file): each tool, its operations with their CLI spelling, its steps.
     for heading in [
-        "\n## `polylogue_read`\n",
-        "\n## `polylogue_write`\n",
-        "\n## `polylogue_act`\n",
+        "\n### `polylogue_read`\n",
+        "\n### `polylogue_write`\n",
+        "\n### `polylogue_act`\n",
     ] {
         assert!(text.contains(heading), "{heading}");
     }
-    assert!(text.contains("- `status` (CLI `status`): "), "{text}");
-    assert!(text.contains("- `dev sql` (CLI `dev sql`): "), "{text}");
+    assert!(
+        text.contains("- `status` (CLI `polylogue status`): "),
+        "{text}"
+    );
+    assert!(
+        text.contains("- `dev sql` (CLI `polylogue dev sql`): "),
+        "{text}"
+    );
     assert!(
         text.contains("- step `tag(name)`: label each row."),
         "{text}"

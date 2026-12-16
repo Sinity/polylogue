@@ -254,6 +254,10 @@ fn resolve_path(
 /// cancelled, expired or revoked stream stops at its next event.
 pub(crate) trait Events {
     fn write(&self, frames: &[u8]) -> std::io::Result<()>;
+    /// Sends what the client has not yet taken, waiting for it until
+    /// `until`; a producer calls it before waiting for more. A request's
+    /// own events wait until its deadline.
+    fn flush(&self, until: Option<std::time::Instant>) -> std::io::Result<()>;
 }
 
 /// [`Call::events`]: the request's events as `std::io::Write`.
@@ -264,6 +268,8 @@ impl Write for EventWriter<'_> {
         self.0.write(bytes)?;
         Ok(bytes.len())
     }
+    /// Events wait for the client only through [`Events::flush`], which a
+    /// producer calls when it holds no reader.
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
@@ -278,6 +284,9 @@ impl Events for Transport<'_> {
     fn write(&self, frames: &[u8]) -> std::io::Result<()> {
         self.output.borrow_mut().events(frames)
     }
+    fn flush(&self, until: Option<std::time::Instant>) -> std::io::Result<()> {
+        self.output.borrow_mut().flush(until)
+    }
 }
 
 /// One row's operation, erased: its declaration, its policy and its answer
@@ -285,8 +294,6 @@ impl Events for Transport<'_> {
 pub(crate) trait Row: Sync {
     fn operation(&self) -> TypeId;
     fn declare(&self, declarations: &mut DeclarationsBuilder, row: &'static Command);
-    /// The schema of the operation's request type.
-    fn arguments(&self) -> schemars::Schema;
     /// Decodes the arguments and states how they are treated.
     fn policy(&self, arguments: &Value, channel: Channel) -> Result<Policy, Failure>;
     /// The request answered as one reply, when it would stream.
@@ -314,10 +321,6 @@ impl<O: Operation> Row for OperationRow<O> {
             declarations.declare::<O::Arguments, O::Reply>(spec, O::PRINT)
         };
         declared.expect("declared command is unique");
-    }
-
-    fn arguments(&self) -> schemars::Schema {
-        schemars::schema_for!(O::Arguments)
     }
 
     fn policy(&self, arguments: &Value, channel: Channel) -> Result<Policy, Failure> {
@@ -380,32 +383,29 @@ pub(crate) struct AcceptedRequest<'a> {
     request: &'a RunnableRequest,
     caller: &'a Caller,
     progress: &'a RefCell<super::verbs::read::Progress>,
+    /// The request's deadline, which also bounds sending its reply.
+    send_until: &'a std::cell::Cell<Option<std::time::Instant>>,
+}
+
+/// The request with an MCP call's derived ID made its author's
+/// ([`RunnableRequest::scoped_to`]): two sessions asking the same thing are
+/// two requests, and the same session asking it again is a repeat. The
+/// author is the one the daemon computed for the call (a subagent's call is
+/// the subagent's), never the MCP server's guess.
+pub(crate) fn scoped(request: &RunnableRequest, caller: &Caller) -> RunnableRequest {
+    let shared = match command_surface::Author::parse(&caller.authorship.author.to_string()) {
+        Some(author) if caller.channel() == Channel::Mcp => command_surface::Caller::default()
+            .with_authorship(command_surface::Authorship {
+                author,
+                via: command_surface::Via::Mcp,
+            }),
+        _ => return request.clone(),
+    };
+    request.clone().scoped_to(&shared)
 }
 
 /// Answers one request on the calling thread: its events and then its
 /// final answer go to `output`. This is the only way an operation runs.
-/// The prefix of a request ID an MCP server derived from the call alone.
-pub(crate) const DERIVED_REQUEST: &str = "mcp-derived:";
-
-/// An MCP call's derived request ID made the author's: two sessions asking
-/// the same thing are two requests, and the same session asking it again is
-/// a repeat. The author is the one the daemon computed for the call
-/// (a subagent's call is the subagent's), never the MCP server's guess.
-pub(crate) fn qualified(request: &RunnableRequest, caller: &Caller) -> Option<RunnableRequest> {
-    let derived = request.request_id.strip_prefix(DERIVED_REQUEST)?;
-    if caller.channel() != Channel::Mcp {
-        return None;
-    }
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(caller.authorship.author.to_string().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(derived.as_bytes());
-    Some(RunnableRequest {
-        request_id: hasher.finalize().to_hex().to_string(),
-        ..request.clone()
-    })
-}
-
 pub(crate) fn answer(
     daemon: &Daemon,
     request: &RunnableRequest,
@@ -413,12 +413,12 @@ pub(crate) fn answer(
     output: &mut dyn Output,
 ) -> super::verbs::read::Progress {
     let progress = RefCell::default();
-    let qualified = qualified(request, caller);
-    let request = qualified.as_ref().unwrap_or(request);
+    let send_until = std::cell::Cell::new(None);
+    let request = &scoped(request, caller);
     let permit = match daemon.requests.enter() {
         Ok(permit) => permit,
         Err(failure) => {
-            if let Err(error) = output.answer(failure.answer()) {
+            if let Err(error) = output.answer(failure.answer(), None) {
                 log_unsent(request, &error);
             }
             return Default::default();
@@ -436,6 +436,7 @@ pub(crate) fn answer(
                 request,
                 caller,
                 progress: &progress,
+                send_until: &send_until,
             };
             operation.respond(&accepted, &events)
         }
@@ -443,7 +444,10 @@ pub(crate) fn answer(
     };
     // A deadline or a revoked scope can replace a prepared page with a refusal.
     let carries_value = answer.value().is_some();
-    if let Err(error) = output.answer(answer) {
+    // Sending holds no reader and no foreground turn: a client that stops
+    // reading never holds back idle-priority work.
+    permit.foreground(false);
+    if let Err(error) = output.answer(answer, send_until.get()) {
         log_unsent(request, &error);
         return Default::default();
     }
@@ -555,6 +559,7 @@ fn respond<O: Operation>(
         request,
         caller,
         progress,
+        send_until,
     } = *accepted;
     let policy = match O::policy(&arguments, caller.channel()) {
         Ok(policy) => policy,
@@ -566,6 +571,7 @@ fn respond<O: Operation>(
     let started = (policy.pages && policy.bound == ReadTimeLimit::Whole && !policy.changes_archive)
         .then(std::time::Instant::now);
     let limit = limit(request.deadline, &policy, policy.latency(row), caller);
+    send_until.set(limit.deadline());
     let scope = if policy.changes_archive || !policy.pin_scope {
         None
     } else {
@@ -724,6 +730,9 @@ impl Events for ScopedEvents<'_> {
             return Err(std::io::Error::other(error));
         }
         self.inner.write(frames)
+    }
+    fn flush(&self, _: Option<std::time::Instant>) -> std::io::Result<()> {
+        self.inner.flush(self.limit.deadline())
     }
 }
 

@@ -1171,10 +1171,18 @@ pub(crate) struct Applied {
 /// read under. Returns, per session, whether it was applied; one that was
 /// not keeps its mark and its earlier values.
 pub(crate) fn apply(index: &Connection, write: &Write, versions: &Versions) -> Result<Applied> {
+    crate::fault::check("summary.before_apply", "")?;
     let tx = crate::unit::Unit::begin(index)?;
     let applied = apply_in(&tx, write, versions)?;
     tx.commit()?;
     Ok(applied)
+}
+
+impl Write {
+    /// The round's last step: an applied session's pending mark is cleared.
+    pub(crate) fn finishes(&self) -> bool {
+        self.finish
+    }
 }
 
 /// End states become eligible only when the writer commits these outputs.

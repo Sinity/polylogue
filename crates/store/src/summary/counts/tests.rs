@@ -80,10 +80,17 @@ fn stored_counts_match_the_shown_path_and_action_population() {
             },
             text("three four five"),
             call_block("exec", "exec", ToolAction::Code, false),
-            // A call a script ran: the session's code calls are not counted.
-            call_block("shell", "shell", ToolAction::Shell, true),
             call_block("unknown", "unknown", ToolAction::Other, false),
         ],
+    );
+    // A command the code cell ran, recorded after the cell and before its
+    // result: the cell counts through it.
+    let ran = message(
+        "ran",
+        "counts",
+        Role::Assistant,
+        3,
+        vec![call_block("shell", "shell", ToolAction::Shell, true)],
     );
     let failed = ToolOutcome::Error {
         reason: Some(ErrorReason::ExitCode(1)),
@@ -123,7 +130,8 @@ fn stored_counts_match_the_shown_path_and_action_population() {
             ),
             parented(command, Some("human")),
             parented(model, Some("command")),
-            parented(harness, Some("model")),
+            parented(ran, Some("model")),
+            parented(harness, Some("ran")),
             parented(off, Some("model")),
         ],
     );
@@ -142,7 +150,7 @@ fn stored_counts_match_the_shown_path_and_action_population() {
             c.errors
         ),
         // The model's words include its thinking's one word.
-        (4, 1, 1, 7, 3, 4, 1, 2, 2)
+        (5, 1, 1, 7, 3, 4, 1, 2, 2)
     );
 }
 

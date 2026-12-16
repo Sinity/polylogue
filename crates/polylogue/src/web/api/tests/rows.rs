@@ -144,6 +144,56 @@ fn http_calling_session_resolves_self() {
     });
 }
 
+/// A listing posted with an envelope session returns a next request that,
+/// posted back unchanged, continues it: the continuation keeps the
+/// execution's own session binding (the next request carries no session),
+/// and only an explicitly different session is refused.
+#[test]
+fn http_listing_next_continues_without_repeating_the_session() {
+    let daemon = crate::test_daemon::start_over_morrow(&|_| {});
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let body = json!({"session":"claude-code:s1","selection":"sessions","page_size":1});
+        let (status, first) =
+            response(&daemon, axum::http::Method::POST, "/api/v1/rows", body).await;
+        assert_eq!(status, StatusCode::OK, "{first:?}");
+        let next = first
+            .envelope
+            .next
+            .iter()
+            .find(|next| next.label == crate::protocol::query::paging::NEXT)
+            .expect("a one-row page of several sessions has a next page")
+            .request
+            .clone();
+        let unchanged = serde_json::to_value(&next).unwrap();
+        let (status, second) = response(
+            &daemon,
+            axum::http::Method::POST,
+            "/api/v1/rows",
+            unchanged.clone(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the generated next request runs: {second:?}"
+        );
+        assert_ne!(
+            first.value().unwrap()["reply"]["rows"][0]["id"],
+            second.value().unwrap()["reply"]["rows"][0]["id"],
+            "the next page moves on"
+        );
+        let mut other = unchanged;
+        other["session"] = json!("claude-code:s2");
+        let (status, refused) =
+            response(&daemon, axum::http::Method::POST, "/api/v1/rows", other).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "another session's continuation: {refused:?}"
+        );
+    });
+}
+
 #[test]
 fn http_failed_step_sets_status_and_keeps_prior_results() {
     let daemon = crate::test_daemon::start("HTTP partial line");
@@ -329,3 +379,5 @@ fn http_line_streams_reads_in_order_and_finishes_at_answer() {
         );
     });
 }
+
+mod session_writes;

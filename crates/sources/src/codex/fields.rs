@@ -35,6 +35,8 @@ static MESSAGE: Fields = Fields::new(
         ("content[].image_url", Read(T::String)),
         ("content[].file_url", Read(T::String)),
         ("content[].filename", Read(T::String)),
+        // A `local_image` part names an image file on the machine.
+        ("content[].path", Read(T::String)),
         // A `code` part (2025 assistant items) is kept whole as a block.
         ("content[].code", Read(T::String)),
         ("content[].language", Read(T::String)),
@@ -97,6 +99,7 @@ static MESSAGE: Fields = Fields::new(
                 "input_image",
                 "image",
                 "input_file",
+                "local_image",
                 "code",
             ],
         },
@@ -261,6 +264,18 @@ pub(crate) static ITEM_COMPLETED: Fields = Fields::new(
     "item_completed",
     &[
         ("type", Read(T::String)),
+        (
+            "thread_id",
+            Excluded("the rollout's header names its thread"),
+        ),
+        (
+            "turn_id",
+            Excluded("calls pair by their item ID, which the turn does not narrow"),
+        ),
+        // The item's recorded start and end: its duration when the item
+        // states none.
+        ("started_at_ms", Read(T::Number)),
+        ("completed_at_ms", Read(T::Number)),
         ("item.type", Read(T::String)),
         ("item.id", Read(T::String)),
         ("item.kind", Read(T::String)),
@@ -312,6 +327,19 @@ pub(crate) static ITEM_COMPLETED: Fields = Fields::new(
     }],
 );
 
+/// The outer record around an item: its time, kind, place and the item.
+/// Anything else beside them is reported unread. `client_authored` among
+/// them says nothing established about who wrote the item.
+pub(crate) static ENVELOPE: Fields = Fields::new(
+    "envelope",
+    &[
+        ("type", Read(T::String)),
+        ("timestamp", Read(T::StringOrNumber)),
+        ("ordinal", Read(T::Number)),
+        ("payload", Read(T::Object)),
+    ],
+);
+
 pub(crate) static USER_MESSAGE: Fields = Fields::new(
     "user_message",
     &[
@@ -320,6 +348,9 @@ pub(crate) static USER_MESSAGE: Fields = Fields::new(
         ("message", Read(T::String)),
         ("images", Read(T::Array)),
         ("images[]", Read(T::String)),
+        ("local_images", Read(T::Array)),
+        ("local_images[]", Read(T::StringOrObject)),
+        ("local_images[].path", Read(T::String)),
     ],
 );
 

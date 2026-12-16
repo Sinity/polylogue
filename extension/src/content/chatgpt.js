@@ -24,12 +24,14 @@
   }
 
   // A temporary chat never shows its ID in the address; the page fetched
-  // its conversation by ID, and the browser's resource list names it.
+  // its conversation by ID, and the browser's resource list names it. The
+  // page reads either the whole conversation or, in its paged layout,
+  // `/backend-api/conversations/<id>?num_turns=…`.
   function temporaryId() {
     const ids = performance.getEntriesByType("resource")
       .map((entry) => new URL(entry.name, location.href))
       .filter((url) => url.origin === location.origin)
-      .map((url) => url.pathname.match(/^\/backend-api\/conversation\/([A-Za-z0-9-]+)\/?$/)?.[1])
+      .map((url) => url.pathname.match(/^\/backend-api\/conversations?\/([A-Za-z0-9-]+)\/?$/)?.[1])
       .filter(Boolean);
     return ids.at(-1) || null;
   }
@@ -197,8 +199,12 @@
     };
   }
 
+  // The composer's send button turns into a stop button while an answer
+  // is written; its label varies ("Stop streaming", "Stop answering").
   function generating() {
-    return Boolean(document.querySelector('[data-testid="stop-button"], button[aria-label="Stop streaming"]'));
+    return Boolean(document.querySelector(
+      '[data-testid="stop-button"], form[data-composer-placement] button[aria-label^="Stop"]',
+    ));
   }
 
   // Message identity catches branch changes even when the rendered text is
@@ -256,10 +262,12 @@
 
   // The Polylogue chip sits in the left rail directly above the Usage button
   // (or the profile button), clear of the composer in the opposite corner.
+  // The rail can keep hidden copies of either button, so the first one laid
+  // out is the anchor.
   function chipPlace(doc = document) {
     const anchor = ["Usage", "Open profile menu"]
-      .map((label) => doc.querySelector(`nav button[aria-label="${label}"]`))
-      .find((button) => button && button.getBoundingClientRect().width > 0);
+      .flatMap((label) => [...doc.querySelectorAll(`:is(nav, aside) button[aria-label="${label}"]`)])
+      .find((button) => button.getBoundingClientRect().width > 0);
     if (!anchor) return { left: 8, bottom: 96 };
     const box = anchor.getBoundingClientRect();
     return { left: Math.round(box.left), bottom: Math.round(doc.defaultView.innerHeight - box.top + 8) };

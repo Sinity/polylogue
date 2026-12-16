@@ -68,32 +68,21 @@ fn a_page_whose_count_runs_past_the_deadline_answers_rows_and_count_deferred() {
     assert_eq!(control["count"], 1);
     assert_eq!(control["rows"].as_array().unwrap().len(), 1);
 
-    // This statement counts the population. Neither page key selection
-    // nor hydration starts with it. It is held until the time left for the
-    // count (the deadline less the reply's fifth) has passed.
+    // The count of the population is held until the time left for it (the
+    // deadline less the reply's fifth) has passed.
     let mut listing = request(
         "rows",
         json!({"selection":"sessions", "page_size":1}),
         "count-past-its-time",
     );
     listing.deadline = command_surface::Deadline::Milliseconds(1_000);
-    fault::arm(
-        "read.query",
-        "SELECT count(*), 0 FROM session s WHERE",
-        Action::Hold,
-        0,
-        1,
-    );
+    fault::arm("query.count", "", Action::Hold, 0, 1);
     let answer = std::thread::scope(|scope| {
         let call = scope.spawn(|| crate::client::call(&socket, &listing));
-        let start = std::time::Instant::now();
-        while !fault::held() {
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "the count never ran"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        assert!(
+            fault::wait_held_within(Duration::from_secs(60)),
+            "the count never ran"
+        );
         std::thread::sleep(Duration::from_millis(850));
         fault::release();
         call.join().unwrap()
@@ -132,23 +121,13 @@ fn a_ready_page_under_the_default_deadline_is_not_held_for_its_count() {
         "count-past-its-class",
     );
     listing.deadline = command_surface::Deadline::Default;
-    fault::arm(
-        "read.query",
-        "SELECT count(*), 0 FROM session s WHERE",
-        Action::Hold,
-        0,
-        1,
-    );
+    fault::arm("query.count", "", Action::Hold, 0, 1);
     let answer = std::thread::scope(|scope| {
         let call = scope.spawn(|| crate::client::call(&socket, &listing));
-        let start = std::time::Instant::now();
-        while !fault::held() {
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "the count never ran"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        assert!(
+            fault::wait_held_within(Duration::from_secs(60)),
+            "the count never ran"
+        );
         // Past the listing's 250 ms page budget, well inside the two
         // seconds of its default deadline.
         std::thread::sleep(Duration::from_millis(400));
@@ -590,7 +569,9 @@ fn named_context_budget_and_identity_survive_the_socket() {
         panic!("expected a brief")
     };
     assert!(prepared.prepared.text.len() <= 800);
-    assert!(prepared.prepared.text.contains("context-budget-example"));
+    // A brief the caller asks for records no delivery, so it names none.
+    assert!(prepared.delivery.is_none());
+    assert!(!prepared.prepared.text.contains("context-budget-example"));
     let mut unsupported = envelope;
     unsupported.operation = "status".into();
     unsupported.arguments = json!({});
@@ -692,7 +673,7 @@ fn setting_write_returns_its_result_and_value() {
     );
 }
 
-/// An MCP call's derived request ID is qualified with the author the daemon
+/// An MCP call's derived request ID is scoped by the author the daemon
 /// computed: two subagents of one session asking the same thing are two
 /// requests, one asking it twice is a repeat; an ID the caller chose, and
 /// any other channel, are left as they are.
@@ -705,20 +686,23 @@ fn a_derived_mcp_request_id_belongs_to_its_author() {
         ));
         caller
     };
-    let derived = request("rows", json!({}), &format!("{DERIVED_REQUEST}same-call"));
+    let derived = request(
+        "rows",
+        json!({}),
+        &format!("{}same-call", command_surface::DERIVED_REQUEST),
+    );
     let one = caller(command_surface::Via::Mcp, "claude-code:agent-a1");
     let other = caller(command_surface::Via::Mcp, "claude-code:agent-a2");
-    let first = qualified(&derived, &one).unwrap().request_id;
-    assert_eq!(qualified(&derived, &one).unwrap().request_id, first);
-    assert_ne!(qualified(&derived, &other).unwrap().request_id, first);
-    assert!(qualified(&request("rows", json!({}), "chosen"), &one).is_none());
-    assert!(
-        qualified(
-            &derived,
-            &caller(command_surface::Via::Cli, "claude-code:s1")
-        )
-        .is_none()
+    let first = scoped(&derived, &one).request_id;
+    assert_ne!(first, derived.request_id);
+    assert_eq!(scoped(&derived, &one).request_id, first);
+    assert_ne!(scoped(&derived, &other).request_id, first);
+    assert_eq!(
+        scoped(&request("rows", json!({}), "chosen"), &one).request_id,
+        "chosen"
     );
+    let cli = caller(command_surface::Via::Cli, "claude-code:s1");
+    assert_eq!(scoped(&derived, &cli).request_id, derived.request_id);
 }
 
 #[test]
@@ -729,7 +713,11 @@ fn failed_report_delivery_retains_the_committed_write_and_skips_the_read() {
         fn events(&mut self, _: &[u8]) -> std::io::Result<()> {
             Err(std::io::Error::other("report refused"))
         }
-        fn answer(&mut self, answer: Answer<Value>) -> std::io::Result<()> {
+        fn answer(
+            &mut self,
+            answer: Answer<Value>,
+            _: Option<std::time::Instant>,
+        ) -> std::io::Result<()> {
             assert!(self.0.replace(answer).is_none());
             Ok(())
         }

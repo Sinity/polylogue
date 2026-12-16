@@ -78,15 +78,31 @@ impl Expansion<'_> {
                 self.stack.push(name.clone());
                 self.query(&mut base, body_start)?;
                 self.stack.pop();
-                if let Some(condition) = condition {
-                    if !base.transforms.is_empty() || !base.attach.is_empty() {
-                        return Err(QueryError::Invalid {
-                            message: format!(
-                                "query:{name} is a shaped result (it has transforms); read it as `query:{name} | where …`, it cannot take conditions"
-                            ),
-                            position: condition.span.start,
-                        });
-                    }
+                // A caller's `| where` straight after the saved source would
+                // join its selection; it narrows the saved rows as an inline
+                // condition does.
+                // A saved result has no unit defaults to keep.
+                let piped = matches!(base.source, Source::Unit { .. })
+                    && base.transforms.is_empty()
+                    && base.attach.is_empty()
+                    && matches!(
+                        query.transforms.first(),
+                        Some(Transform {
+                            kind: TransformKind::Where { .. },
+                            ..
+                        })
+                    );
+                if let Some(condition) = &condition
+                    && (!base.transforms.is_empty() || !base.attach.is_empty())
+                {
+                    return Err(QueryError::Invalid {
+                        message: format!(
+                            "query:{name} is a shaped result (it has transforms); read it as `query:{name} | where …`, it cannot take conditions"
+                        ),
+                        position: condition.span.start,
+                    });
+                }
+                if condition.is_some() || piped {
                     let Source::Unit {
                         condition: base_condition,
                         ..
@@ -98,7 +114,8 @@ impl Expansion<'_> {
                     // conditions only narrow it. Its text stays spliced in, so its
                     // top-level `exists` or `seq` still feeds `| matches`; its
                     // membership beside the caller's conditions keeps a top-level
-                    // condition such as `hidden:*` from lifting a default it bound.
+                    // condition such as `hidden:*` from lifting a default it bound,
+                    // written inline or in a `where` stage.
                     let saved = Condition {
                         span: Span {
                             start: position,
@@ -112,9 +129,15 @@ impl Expansion<'_> {
                     let mut conditions: Vec<Condition> =
                         base_condition.take().into_iter().collect();
                     conditions.push(saved);
-                    conditions.push(condition.clone());
+                    conditions.extend(condition.clone());
                     *base_condition = Some(Condition {
-                        span: condition.span,
+                        span: condition.as_ref().map_or(
+                            Span {
+                                start: position,
+                                end: position,
+                            },
+                            |condition| condition.span,
+                        ),
                         kind: ConditionKind::And { conditions },
                     });
                 }

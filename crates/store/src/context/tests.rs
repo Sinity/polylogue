@@ -820,3 +820,53 @@ fn mailbox_rollback_close_and_replayed_claim() {
         assert!(writer.delivery_events(id).unwrap().is_empty());
     }
 }
+
+#[test]
+fn prompts_exclude_duplicates_and_off_path() {
+    use polylogue_model::{Block, MessageId, PromptKind, Role, Session, SessionId, SessionKind};
+    // first -> copy -> last is the active path; `copy` is then marked a
+    // captured duplicate of `first`, and `branch` is an abandoned sibling
+    // of `last`.
+    let mut fixture = WriterArchive::new();
+    let session = "codex:prompts";
+    let messages = [
+        ("codex:first", None, "first request"),
+        ("codex:copy", Some("codex:first"), "first request"),
+        ("codex:branch", Some("codex:copy"), "abandoned request"),
+        ("codex:last", Some("codex:copy"), "last request"),
+    ]
+    .into_iter()
+    .map(|(id, parent, text)| {
+        let mut m = message_in(
+            session,
+            id,
+            Role::User,
+            1_000,
+            vec![Block::Text { text: text.into() }],
+        );
+        m.prompt_kind = Some(PromptKind::Prose);
+        m.parent = parent.map(|p| MessageId::parse(p).unwrap());
+        m
+    })
+    .collect();
+    fixture.events = vec![event(session, "active_leaf", 2_000, Some("codex:last"))];
+    fixture.write_session(
+        Session::new(SessionId::parse(session).unwrap(), SessionKind::Main),
+        messages,
+    );
+    crate::archive::open_write(&fixture.archive.index_db(), 64)
+        .unwrap()
+        .execute_batch(
+            "UPDATE message SET duplicate_of='codex:first',duplicate_reason='capture' WHERE id='codex:copy'",
+        )
+        .unwrap();
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let prompts = reader.prompts(session).unwrap();
+    let ids: Vec<_> = prompts.iter().map(|p| p.message_id.as_str()).collect();
+    assert_eq!(ids, ["codex:first", "codex:last"]);
+    assert_eq!(
+        reader.latest_prompt(session).unwrap().unwrap().message_id,
+        "codex:last"
+    );
+}

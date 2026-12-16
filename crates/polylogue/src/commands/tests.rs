@@ -156,6 +156,30 @@ fn only_daemon_rows_go_over_mcp_and_http() {
     assert_eq!(declared, rows);
 }
 
+/// Help is read by someone meeting the command for the first time, so it
+/// carries none of the design's private vocabulary.
+#[test]
+fn help_sentences_use_plain_words() {
+    let private = [
+        "wire path",
+        "surface carries",
+        "idle priority",
+        "primary mode",
+        "stage status",
+        "Python",
+    ];
+    let found: Vec<_> = COMMANDS
+        .iter()
+        .flat_map(|command| {
+            private
+                .iter()
+                .filter(|word| command.help.contains(*word))
+                .map(|word| (command.name, *word))
+        })
+        .collect();
+    assert_eq!(found, []);
+}
+
 #[test]
 fn cli_help_lists_every_command() {
     let help = crate::cli::command()

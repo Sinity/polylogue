@@ -564,6 +564,13 @@ fn repeated(rows: &Rows, call: &Call<'_>) -> Result<command_surface::RunnableReq
 
 /// Refusals that offer a finite read of the requested rows.
 fn refused_surface(rows: &Rows, call: &Call<'_>) -> Result<Option<Failure>, Failure> {
+    // The call's cursor pages a listing; a step continues from the cursor
+    // in its own fields, so one beside steps would be dropped unread.
+    if call.cursor.is_some() && !rows.steps.is_empty() {
+        return Ok(Some(Failure::bad_request(
+            "cursor pages a listing; a step continues from its own cursor: put it in the step (steps[N].cursor), as the step's next call does",
+        )));
+    }
     if let Some(id) = rows
         .selection
         .as_deref()
@@ -766,8 +773,15 @@ fn prepare<'a>(
         ));
     }
     let intended = if !rows.dry_run && rows.access() > ToolAccess::Read {
+        // The reply's format is how the caller reads the answer, not what
+        // the line does: a retry asking for JSON is the same line.
+        let request = command_surface::RunnableRequest {
+            format: Default::default(),
+            ..repeated(rows, call)?
+        };
         Some(UserWrite::ResolveLine {
-            request: serde_json::to_value(repeated(rows, call)?).map_err(Failure::internal)?,
+            request: serde_json::to_value(request).map_err(Failure::internal)?,
+            session: call.invocation.calling_session().map(str::to_owned),
             resolved: None,
             retained: None,
         })
@@ -818,7 +832,7 @@ fn prepare<'a>(
         return Err(crate::protocol::failure(
             Code::NeedsAll,
             format!(
-                "{} {} of {query:?} match; a write or act on all of them needs --all",
+                "{} {} of {query:?} match; a write or act on all of them needs all (`all: true`, `--all` on the command line)",
                 resolved.len(),
                 plural_kind(resolved)
             ),
@@ -827,13 +841,19 @@ fn prepare<'a>(
         .with_suggestion(command_surface::Suggestion::Request(retry))
         .into());
     }
-    if let Some(intended @ UserWrite::ResolveLine { request, .. }) = &intended {
+    if let Some(
+        intended @ UserWrite::ResolveLine {
+            request, session, ..
+        },
+    ) = &intended
+    {
         let accepted = answers::write(
             call.daemon,
             call.invocation,
             call.request_id.into(),
             UserWrite::ResolveLine {
                 request: request.clone(),
+                session: session.clone(),
                 resolved: selection.resolved,
                 retained: selection.retained,
             },
@@ -956,17 +976,18 @@ fn resolve(given: LineSubject, rows: &Rows, call: &Call<'_>) -> Result<Selection
             retained: None,
         });
     }
-    // A reusable definition of an explicit list is a disjunction. Its
-    // occurrences come from the list itself, never the disjunction's rows.
-    let text = match &given {
-        LineSubject::Query(text) => text.clone(),
-        LineSubject::Reference(reference) => reference.selection_text(),
-        LineSubject::References(references) => references
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(" OR "),
-        LineSubject::None => unreachable!(),
+    // An explicit list supplies its occurrences; its unit supplies only
+    // the projection, exactly as a listing of the same list reads it.
+    let text = match (&given, fixed) {
+        (LineSubject::Query(text), _) => text.clone(),
+        (LineSubject::References(_), Some(references)) => fixed_projection(references)?,
+        (LineSubject::Reference(reference), Some(references))
+            if polylogue_query::catalog::reference_unit(reference).is_some() =>
+        {
+            fixed_projection(references)?
+        }
+        (LineSubject::Reference(reference), _) => reference.selection_text(),
+        (LineSubject::References(_) | LineSubject::None, _) => unreachable!(),
     };
     use crate::daemon::query::{QueryRequest, SelectionUse, accept_selection, with_ranking};
     let reader = call.reader()?;
@@ -1061,6 +1082,7 @@ fn chosen(
         request,
         resolved: Some(targets),
         retained: Some(mut retained),
+        ..
     } = original.write
     else {
         return Err(invalid());
@@ -1162,11 +1184,7 @@ fn execute_steps(
     for (index, step) in steps.into_iter().enumerate() {
         let verb = step.verb();
         if matches!(outcome, Outcome::ErrorAfter { .. }) {
-            reports.push(StepReport {
-                verb: verb.into(),
-                request_id: None,
-                outcome: StepOutcome::NotRun,
-            });
+            reports.push(StepReport::not_run(verb));
             continue;
         }
         let request_id = step_request(call.request_id, index);
@@ -1341,8 +1359,9 @@ fn rows_page<'daemon>(
                     crate::daemon::handler::hand_over("optional query count")?;
                     prepared.complete_within(call.limit)?
                 };
-                use crate::protocol::query::{Answer as Listing, Navigation};
+                use crate::protocol::query::{Answer as Listing, paging};
                 let mut next = None;
+                let mut links = Vec::new();
                 if let Some(accepted) = context.invocation().accepted_request() {
                     let ready = |cursor: Option<&str>, toggle| {
                         let mut request = accepted.clone();
@@ -1352,25 +1371,52 @@ fn rows_page<'daemon>(
                         }
                         d.ready_call(&request).map_err(|error| Failure { error })
                     };
+                    let link = |label: &str, call: polylogue_model::read::ReadyCall| {
+                        command_surface::Next {
+                            label: label.to_owned(),
+                            request: call.request,
+                        }
+                    };
                     next = answer
                         .value
                         .next()
                         .map(|cursor| ready(Some(cursor), false))
                         .transpose()?;
-                    let (destination, previous) = match &mut answer.value {
-                        Listing::Rows(page) => (&mut page.navigation, page.previous.as_deref()),
-                        Listing::PagedMeasure(page) => (&mut page.navigation, None),
-                        Listing::Measure(page) => (&mut page.navigation, None),
-                    };
-                    *destination = Some(Box::new(Navigation {
-                        first: ready(None, false)?,
-                        previous: previous
-                            .map(|cursor| ready(Some(cursor), false))
-                            .transpose()?,
-                        next: next.clone(),
-                        why: ready(None, true)?,
-                    }));
+                    links.extend(next.clone().map(|call| link(paging::NEXT, call)));
+                    // A later page goes back and to the start; `why`
+                    // explains from the first page. A page that waits for
+                    // rows has nothing to explain yet.
+                    let continued = accepted.cursor.is_some();
+                    if continued {
+                        // The page before reads back at most a page, and no
+                        // page holds more: from an offset within this page's
+                        // length it is already the first page.
+                        let mut reaches_start = false;
+                        if let Listing::Rows(page) = &answer.value
+                            && let Some(previous) = page.previous.as_deref()
+                        {
+                            reaches_start = page.offset <= page.rows.len() as u64;
+                            links.push(link(paging::PREVIOUS, ready(Some(previous), false)?));
+                        }
+                        if !reaches_start && call.caller.channel() != Channel::Mcp {
+                            links.push(link(paging::FIRST, ready(None, false)?));
+                        }
+                    }
+                    // A model asks for `why` itself; the toggle is the
+                    // terminal's and the web reader's.
+                    if !wait_again && call.caller.channel() != Channel::Mcp {
+                        let label = match (rows.why, continued) {
+                            (true, _) => paging::UNEXPLAIN,
+                            (false, false) => paging::EXPLAIN,
+                            (false, true) => paging::EXPLAIN_FROM_FIRST,
+                        };
+                        links.push(link(label, ready(None, true)?));
+                    }
                 }
+                let shown = match &answer.value {
+                    Listing::Rows(page) => Some(page.rows.len() as u64),
+                    _ => None,
+                };
                 let count = answer.value.count();
                 let exact = answer.value.count_exact().unwrap_or_else(|| {
                     count.is_some()
@@ -1380,8 +1426,16 @@ fn rows_page<'daemon>(
                 answer.value.set_count_exact(count.map(|_| exact));
                 Ok(polylogue_reading::execution::InvocationResult {
                     value: (
-                        super::query_outcome(answer, &missing)
-                            .map(|found| LineAnswer::Listing(Box::new(found))),
+                        {
+                            let mut found = super::query_outcome(answer, &missing);
+                            found.envelope.count = count.map(|value| command_surface::Count {
+                                value,
+                                lower_bound: !exact,
+                            });
+                            found.envelope.shown = shown;
+                            found.envelope.next.extend(links);
+                            found.map(|found| LineAnswer::Listing(Box::new(found)))
+                        },
                         wait_again,
                     ),
                     count,
@@ -1393,25 +1447,31 @@ fn rows_page<'daemon>(
     )
 }
 
+/// The projection of an explicit list: the one unit its references share.
+/// Membership and order come from the list, never from running a query.
+fn fixed_projection(references: &[Reference]) -> Result<String, Failure> {
+    let unit = references
+        .first()
+        .and_then(polylogue_query::catalog::reference_unit)
+        .ok_or_else(|| Failure::bad_request("a fixed list needs references to native rows"))?;
+    if references
+        .iter()
+        .any(|reference| polylogue_query::catalog::reference_unit(reference) != Some(unit))
+    {
+        return Err(Failure::bad_request(
+            "a fixed list needs references of the same unit",
+        ));
+    }
+    Ok(unit.name().to_owned())
+}
+
 /// The selection alone: its rows, a page at a time.
 fn listing(rows: Rows, given: LineSubject, call: &Call<'_>) -> Result<Answer<LineAnswer>, Failure> {
     // An explicit population already supplies membership and order. The
     // unit only declares its projection, never a union to run as a query.
     let (query, fixed) = match &given {
         LineSubject::References(references) => {
-            let unit = references
-                .first()
-                .and_then(polylogue_query::catalog::reference_unit)
-                .ok_or_else(|| Failure::bad_request("listing needs references to native rows"))?;
-            if references
-                .iter()
-                .any(|reference| polylogue_query::catalog::reference_unit(reference) != Some(unit))
-            {
-                return Err(Failure::bad_request(
-                    "a listing needs references of the same unit",
-                ));
-            }
-            (unit.name().to_owned(), Some(references.as_slice()))
+            (fixed_projection(references)?, Some(references.as_slice()))
         }
         LineSubject::Query(text) => (text.clone(), None),
         LineSubject::Reference(reference) => (reference.selection_text(), None),

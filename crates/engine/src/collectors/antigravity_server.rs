@@ -7,13 +7,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+mod http;
+
 const SERVICE: &str = "exa.language_server_pb.LanguageServerService";
 
 struct Server {
     pid: u64,
     port: u16,
     token: String,
-    agent: ureq::Agent,
+    timeout: Duration,
 }
 
 /// How long one request to the vendor server may take, connection included.
@@ -29,31 +31,31 @@ impl Server {
             pid,
             port,
             token,
-            agent: ureq::Agent::config_builder()
-                .proxy(None)
-                .max_redirects(0)
-                .timeout_connect(Some(Duration::from_secs(5)))
-                .timeout_global(Some(timeout))
-                .build()
-                .into(),
+            timeout,
         }
     }
 
-    fn post(&self, method: &str, value: Json) -> Result<Json, ConversionError> {
+    /// One call; a stop ends it at once with [`ConversionError::Stopped`].
+    fn post(&self, method: &str, value: Json, stop: &AtomicBool) -> Result<Json, ConversionError> {
         let body = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
-        let mut response = self
-            .agent
-            .post(format!("http://127.0.0.1:{}/{SERVICE}/{method}", self.port))
-            .header("content-type", "application/json")
-            .header("x-codeium-csrf-token", &self.token)
-            .send(body.as_slice())
-            .map_err(|e| ConversionError::request(method, e))?;
-        let bytes = response
-            .body_mut()
-            .with_config()
-            .limit(u64::MAX)
-            .read_to_vec()
-            .map_err(|e| ConversionError::request(method, e))?;
+        let bytes = http::post(
+            self.port,
+            &format!("/{SERVICE}/{method}"),
+            &[
+                ("Content-Type", "application/json"),
+                ("x-codeium-csrf-token", &self.token),
+            ],
+            &body,
+            self.timeout,
+            stop,
+        )
+        .map_err(|e| match e {
+            http::Error::Stopped => ConversionError::Stopped,
+            http::Error::Unavailable(e) => {
+                ConversionError::ServerUnavailable(format!("{method}: {e}"))
+            }
+            http::Error::Refused(e) => ConversionError::NotConverted(format!("{method}: {e}")),
+        })?;
         let value: Json = serde_json::from_slice(&bytes).map_err(|e| format!("{method}: {e}"))?;
         if !value.is_object() {
             return Err(format!("{method}: expected an object").into());
@@ -209,7 +211,7 @@ fn listening_ports(process: &Path) -> Vec<u16> {
 
 /// The port of each running server that answers the conversation listing
 /// over HTTP; its other ports (TLS, the editor protocol) do not.
-fn answering(candidates: Vec<(u64, String, Vec<u16>)>) -> Vec<Server> {
+fn answering(candidates: Vec<(u64, String, Vec<u16>)>, stop: &AtomicBool) -> Vec<Server> {
     candidates
         .into_iter()
         .filter_map(|(pid, token, ports)| {
@@ -219,6 +221,7 @@ fn answering(candidates: Vec<(u64, String, Vec<u16>)>) -> Vec<Server> {
                     .post(
                         "SearchConversations",
                         serde_json::json!({"query":"","limit":1}),
+                        stop,
                     )
                     .ok()
                     .filter(listing)
@@ -256,7 +259,7 @@ fn sync(home: &Path, spool: &Path, stop: &AtomicBool) -> Vec<String> {
             .any(|path| FileState::read(path).is_ok_and(|state| !converted(path, spool, state)));
         if waiting {
             let known: Vec<u64> = servers.iter().map(|server| server.pid).collect();
-            servers.extend(answering(running(processes, &known, data_dir)));
+            servers.extend(answering(running(processes, &known, data_dir), stop));
         }
         errors.extend(sync_paths(&paths, spool, &servers, stop));
     }
@@ -318,23 +321,17 @@ impl FileState {
 
 #[derive(Debug)]
 enum ConversionError {
+    /// The collector's stop ended the request; nothing about the
+    /// conversation is learned or recorded.
+    Stopped,
     ServerUnavailable(String),
     NotConverted(String),
 }
 
 impl ConversionError {
-    fn request(method: &str, error: ureq::Error) -> Self {
-        let text = format!("{method}: {error}");
-        match error {
-            ureq::Error::Io(_) | ureq::Error::Timeout(_) | ureq::Error::ConnectionFailed => {
-                Self::ServerUnavailable(text)
-            }
-            _ => Self::NotConverted(text),
-        }
-    }
-
     fn text(&self) -> &str {
         match self {
+            Self::Stopped => "stopped",
             Self::ServerUnavailable(text) | Self::NotConverted(text) => text,
         }
     }
@@ -428,11 +425,13 @@ fn sync_paths(
         match server.post(
             "SearchConversations",
             serde_json::json!({"query":"","limit":paths.len()}),
+            stop,
         ) {
             Ok(value) if listing(&value) => {
                 selected = Some((server, value));
                 break;
             }
+            Err(ConversionError::Stopped) => return errors,
             Err(ConversionError::ServerUnavailable(error)) => {
                 for (path, state) in pending {
                     record_status(
@@ -490,8 +489,9 @@ fn sync_paths(
         if already_not_converted(path, spool, state, server.pid) {
             continue;
         }
-        let result = convert(server, &listing, path, spool, state);
+        let result = convert(server, &listing, path, spool, state, stop);
         let status = match &result {
+            Err(ConversionError::Stopped) => break,
             Ok(()) => "converted",
             Err(ConversionError::ServerUnavailable(_)) => "server_unavailable",
             Err(ConversionError::NotConverted(_)) => "not_converted",
@@ -589,6 +589,7 @@ fn convert(
     path: &Path,
     spool: &Path,
     state: FileState,
+    stop: &AtomicBool,
 ) -> Result<(), ConversionError> {
     let id = path
         .file_stem()
@@ -597,6 +598,7 @@ fn convert(
     let value = server.post(
         "ConvertTrajectoryToMarkdown",
         serde_json::json!({"conversationId":id}),
+        stop,
     )?;
     let markdown = value["markdown"].as_str().ok_or("missing Markdown")?;
     let mut in_section = false;

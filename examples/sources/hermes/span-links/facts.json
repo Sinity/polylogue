@@ -1,0 +1,35 @@
+{
+  "sessions": [],
+  "links": [
+    {
+      "kind": "spawn",
+      "parent": "hermes:lead@profile-default",
+      "child": "hermes:helper@profile-default"
+    }
+  ],
+  "events": [
+    {
+      "session": "hermes:lead@profile-default",
+      "kind": "hermes_subagent_start",
+      "at": "2026-01-02T03:04:05Z"
+    },
+    {
+      "session": "hermes:helper@profile-default",
+      "kind": "hermes_turn_start",
+      "at": "2026-01-02T03:04:06Z"
+    },
+    {
+      "session": null,
+      "kind": "hermes_turn_end",
+      "at": "2026-01-02T03:04:07Z"
+    }
+  ],
+  "counts": {
+    "records": 3,
+    "used": {
+      "atof": 3
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
+}

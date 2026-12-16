@@ -268,6 +268,88 @@ fn kill_scenario_view(w: &ClaudeHome) -> Vec<Vec<polylogue_model::bundle::Record
         .collect()
 }
 
+/// What the archive holds after the scenario, apart from times and the
+/// identities derived from where the home is: each archive file's commit
+/// number, every revision's number, chain and length, every stored blob's
+/// bytes, and the index's counts.
+#[derive(Debug, PartialEq)]
+struct ScenarioRecord {
+    commit_numbers: Vec<(&'static str, Option<String>)>,
+    revisions: Vec<(i64, i64, i64)>,
+    blobs: Vec<Vec<u8>>,
+    counts: (u64, u64, u64, u64),
+    parse_states: std::collections::BTreeMap<String, u64>,
+}
+
+fn scenario_record(w: &ClaudeHome) -> ScenarioRecord {
+    let paths = polylogue_store::paths::HomePaths::of(&w.root);
+    let commit_numbers = [
+        ("inputs", paths.inputs_db()),
+        ("authored", paths.authored_db()),
+        ("queries", paths.queries_db()),
+        ("vectors", paths.vectors_db()),
+    ]
+    .into_iter()
+    .map(|(name, path)| {
+        let number = path.exists().then(|| {
+            rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap()
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'commit_number'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap()
+        });
+        (name, number)
+    })
+    .collect();
+    let inputs = rusqlite::Connection::open_with_flags(
+        paths.inputs_db(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let revisions = inputs
+        .prepare("SELECT number, chain, length FROM revision ORDER BY length, number, chain")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    let store = paths.blobs();
+    // The blob catalog reads name the attached `inputs` schema.
+    let catalog = rusqlite::Connection::open_in_memory().unwrap();
+    catalog
+        .execute(
+            "ATTACH DATABASE ?1 AS inputs",
+            [paths.inputs_db().to_str().unwrap()],
+        )
+        .unwrap();
+    let blobs = inputs
+        .prepare("SELECT hash FROM blob ORDER BY hash")
+        .unwrap()
+        .query_map([], |row| row.get::<_, Vec<u8>>(0))
+        .unwrap()
+        .map(|hash| {
+            let hash = polylogue_model::BlobHash(hash.unwrap().try_into().unwrap());
+            polylogue_store::blobs::read(&catalog, &store, &hash).unwrap()
+        })
+        .collect();
+    let status = w.read(|reader| reader.status(&polylogue_engine::parser_contracts()));
+    ScenarioRecord {
+        commit_numbers,
+        revisions,
+        blobs,
+        counts: (
+            status.sessions,
+            status.messages,
+            status.documents,
+            status.tool_calls,
+        ),
+        parse_states: status.parse_states,
+    }
+}
+
 #[test]
 #[ignore = "child process of the restart tests"]
 fn killed_child() {
@@ -289,38 +371,90 @@ fn killed_child() {
 fn storage_point(point: &str) -> bool {
     matches!(
         point.split('.').next(),
-        Some("capture" | "index" | "segment" | "write")
+        Some("capture" | "index" | "segment" | "summary" | "write")
     )
 }
 
 #[test]
 fn restart_after_kill_at_storage_points() {
-    check_restarts(storage_point, &["write.index_commit", "segment.after_sync"]);
+    check_restarts(
+        storage_point,
+        &[
+            "capture.after_commit",
+            "capture.between_put_and_commit",
+            "capture.writer_taken",
+            "segment.after_append",
+            "segment.after_sync",
+            "summary.before_apply",
+            "write.archive_commit",
+            "write.archive_sync",
+            "write.batch_commit",
+            "write.catch_up_rows",
+            "write.coverage",
+            "write.enqueued",
+            "write.index_commit",
+            "write.input",
+            "write.unit_rows",
+        ],
+    );
 }
 
 #[test]
 fn restart_after_kill_at_other_points() {
-    check_restarts(|point| !storage_point(point), &["parse", "export.delivery"]);
+    check_restarts(
+        |point| !storage_point(point),
+        &[
+            "bytes.rows",
+            "export.delivery",
+            "import.rows",
+            "parse",
+            "parser.checkpoint",
+            "read.source_range",
+            "read.watched_inputs",
+            "repo_lookup.refresh",
+            "search.before_apply",
+            "search.before_pin",
+            "search.before_queue",
+            "search.read_queue",
+            "search.wait_settle",
+            "source.walk",
+            "watch.event",
+            "watch.roots",
+        ],
+    );
 }
 
 /// A process killed at any declared point the loop reaches leaves an
 /// archive and index the next start continues from: running the scenario
 /// again gives what an uninterrupted run gives.
 #[allow(unsafe_code)]
-fn check_restarts(include: fn(&str) -> bool, required: &[&str]) {
+fn check_restarts(include: fn(&str) -> bool, expected: &[&str]) {
     let clean = ClaudeHome::new();
     let export = kill_scenario(&clean);
+    // The uninterrupted run records which points the scenario reaches. A
+    // child stopped at any other point would only repeat that run.
+    let included: Vec<&str> = fault::DECLARED_POINTS
+        .iter()
+        .copied()
+        .filter(|point| include(point))
+        .collect();
+    for &point in &included {
+        fault::arm(point, "", Action::Record, 0, 1);
+    }
     {
         let (mut engine, _lock) = clean.engine(512);
         run_kill_scenario(&mut engine, &export);
     }
-    let expected = kill_scenario_view(&clean);
-    assert!(expected.iter().all(|records| !records.is_empty()));
+    let reachable: Vec<&str> = included
+        .into_iter()
+        .filter(|point| !fault::recorded(point).is_empty())
+        .collect();
+    fault::clear();
+    let view = kill_scenario_view(&clean);
+    assert!(view.iter().all(|records| !records.is_empty()));
+    let record = scenario_record(&clean);
     let mut reached = Vec::new();
-    for &point in fault::DECLARED_POINTS {
-        if !include(point) {
-            continue;
-        }
+    for point in reachable {
         let w = ClaudeHome::in_directory(
             tempfile::tempdir_in(polylogue_sandbox::disk_scratch()).unwrap(),
         );
@@ -355,9 +489,15 @@ fn check_restarts(include: fn(&str) -> bool, required: &[&str]) {
         reached.push(point);
         let (mut engine, _lock) = w.engine(512);
         run_kill_scenario(&mut engine, &export);
-        assert_eq!(kill_scenario_view(&w), expected, "{point}: after restart");
+        assert_eq!(kill_scenario_view(&w), view, "{point}: after restart");
+        assert_eq!(
+            scenario_record(&w),
+            record,
+            "{point}: archive after restart"
+        );
     }
-    for &point in required {
-        assert!(reached.contains(&point), "{point} not reached: {reached:?}");
-    }
+    // Every point the scenario is known to reach is killed at: a point that
+    // stops being reached, or a new one, changes what this test covers.
+    reached.sort_unstable();
+    assert_eq!(reached, expected, "the points a kill stops the scenario at");
 }

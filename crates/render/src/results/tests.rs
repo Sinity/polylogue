@@ -101,8 +101,6 @@ fn terminal_numbers_rows_and_indents_the_snippet() {
          @1  claude-code:a  $1.50\n\
          \x20   let's use chrono, not time\n\
          @2  codex:b        –\n\
-         2 of 3 rows\n\
-         more: --cursor abc\n\
          a note\n"
     );
 }
@@ -129,10 +127,7 @@ fn an_empty_answer_says_no_rows_unless_a_part_failed() {
     // Nothing found while a part failed is not an empty answer.
     let mut incomplete = empty.clone();
     incomplete["incomplete"] = json!(["vectors"]);
-    assert_eq!(
-        terminal(&incomplete),
-        "0 rows\nvectors\nrepo:other → 0 of 5\n"
-    );
+    assert_eq!(terminal(&incomplete), "vectors\nrepo:other → 0 of 5\n");
 }
 
 #[test]
@@ -185,29 +180,16 @@ fn row_markup_stays_data() {
     assert!(!text.contains("href="));
 }
 
-/// A page past the first says which rows it holds, and a text view names
-/// the cursor that reads the page before it beside the one that reads on.
+/// A page past the first says which rows it holds.
 #[test]
-fn a_later_page_says_its_rows_and_the_way_back() {
+fn a_later_page_says_its_rows() {
     let mut later = answer();
     later["offset"] = json!(4);
     later["count"] = json!(9);
-    later["previous"] = json!("c2");
-    let text = terminal(&later);
-    assert!(
-        text.ends_with("rows 5–6 of 9\nmore: --cursor abc\nback: --cursor c2\na note\n"),
-        "{text}"
-    );
     later["unit"] = json!("sessions");
     assert_eq!(summary(&later), "sessions 5–6 of 9");
     later["count"] = Value::Null;
     assert_eq!(summary(&later), "sessions 5–6; count deferred");
-    // The first page keeps its words, and names no way back.
-    let first = terminal(&answer());
-    assert!(
-        first.ends_with("2 of 3 rows\nmore: --cursor abc\na note\n"),
-        "{first}"
-    );
 }
 
 /// A session row is named by the short reference the reply gives for it:
@@ -236,7 +218,7 @@ fn a_session_row_is_named_by_its_short_reference() {
     );
     assert_eq!(
         terminal(&listed),
-        "    id                         title\n@1  claude-code:7f3a2c10-0002  Date parsing\n1 row\n"
+        "    id                         title\n@1  claude-code:7f3a2c10-0002  Date parsing\n"
     );
     let mut found = listed.clone();
     found["rows"][0]["snippet"] = json!({"text": "use chrono", "marks": [], "session": "claude-code:7f3a2c10-0002-4000-8000-000000000002", "message": "claude-code:m1"});
@@ -261,10 +243,7 @@ fn a_deferred_count_does_not_hide_returned_rows() {
     let mut answer = answer();
     answer["count"] = Value::Null;
     let rendered = terminal(&answer);
-    assert!(
-        rendered.contains("2 rows shown; count deferred"),
-        "{rendered}"
-    );
+    assert!(rendered.contains("@2"), "{rendered}");
     assert!(!rendered.contains("no rows"), "{rendered}");
 }
 

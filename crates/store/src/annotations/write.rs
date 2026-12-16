@@ -15,12 +15,15 @@ use std::collections::HashMap;
 
 type Hash<'a> = dyn Fn(&Reference) -> Result<Option<BlobHash>> + 'a;
 type QuoteOf<'a> = dyn Fn(&Reference) -> Result<Option<Quote>> + 'a;
+type ReadingOf<'a> = dyn Fn(&Reference) -> Result<Option<String>> + 'a;
 
 pub(crate) struct WriteContext<'a> {
     pub request: &'a UserRequest,
     pub counter: i64,
     pub hash: &'a Hash<'a>,
     pub quote: &'a QuoteOf<'a>,
+    /// The parser version of a cited message's text now.
+    pub reading: &'a ReadingOf<'a>,
     pub mode: SettingMode,
     pub facts: &'a mut Vec<AnnotationFact>,
     pub reused_page: Option<&'a str>,
@@ -180,37 +183,6 @@ fn validate_value(
     Ok((value, rubric))
 }
 
-/// Withdrawals of alternates are checked here; withdrawals of annotations are
-/// checked by the request rules, which see this request's earlier writes.
-fn alternate_targets(conn: &Connection, statement: &NewAnnotation) -> Result<BTreeSet<String>> {
-    let mut roots = BTreeSet::new();
-    for link in &statement.links {
-        let (
-            LinkRole::Withdraws,
-            Reference::Alternate {
-                revision,
-                part: None,
-            },
-        ) = (link.role, &link.reference)
-        else {
-            continue;
-        };
-        let found = match &revision.revision {
-            None => conn
-                .prepare_cached("SELECT 1 FROM authored.alternate WHERE root=?1 LIMIT 1")?
-                .exists([&revision.root])?,
-            Some(id) => conn
-                .prepare_cached("SELECT 1 FROM authored.alternate WHERE id=?1 AND root=?2")?
-                .exists(params![id, revision.root])?,
-        };
-        if !found {
-            return Err(StoreError::NotFound(link.reference.to_string()));
-        }
-        roots.insert(Entity::Alternate.key(&revision.root));
-    }
-    Ok(roots)
-}
-
 fn refusal(kind: &NewAnnotation, refused: Refused<StoreError>) -> StoreError {
     let list = |revisions: Vec<Revision>| -> Vec<String> {
         revisions.iter().map(|r| reference(r).to_string()).collect()
@@ -240,6 +212,11 @@ fn refusal(kind: &NewAnnotation, refused: Refused<StoreError>) -> StoreError {
         Refusal::Count { declared, written } => crate::StoreError::internal(format!(
             "the request declared {declared} writes and carries {written}"
         )),
+        // The plan's key is an encoded graph key, which always names a
+        // revision.
+        Refusal::Identity(error) => {
+            crate::StoreError::internal(format!("an annotation graph key is invalid: {error}"))
+        }
         Refusal::Abandoned(write) => {
             crate::StoreError::internal(format!("write {write} of this request was refused"))
         }
@@ -289,7 +266,7 @@ pub(crate) fn write_preparing(
             expanded.push(statement.clone());
         }
     }
-    accept(conn, &expanded, true, context, saved).map(|(outcome, _)| outcome)
+    accept(conn, &expanded, true, Stale::Refuse, context, saved).map(|(outcome, _)| outcome)
 }
 
 /// Actual placements in statement order, including reused revision identities.
@@ -299,7 +276,7 @@ pub(crate) fn write_parts_preparing(
     context: WriteContext<'_>,
     saved: &mut SavedResolver<'_>,
 ) -> Result<Vec<UserOutcome>> {
-    accept(conn, statements, true, context, saved).map(|(_, parts)| parts)
+    accept(conn, statements, true, Stale::Refuse, context, saved).map(|(_, parts)| parts)
 }
 
 fn text_and_relations(statement: &mut NewAnnotation) -> Result<HashMap<Reference, Vec<String>>> {
@@ -374,12 +351,23 @@ fn needs_current(statement: &NewAnnotation) -> bool {
         })
 }
 
+/// What a verb-written statement whose base is no longer current does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stale {
+    /// Refuse the whole request.
+    Refuse,
+    /// Skip that statement and commit the others; the request is refused
+    /// only when every statement was stale. Its ordinal stays unused.
+    SkipRow,
+}
+
 /// The caller owns the transaction. Insert each witnessed fact before
 /// resolving the next statement, so skipped ordinals have no presence.
 fn accept(
     conn: &Connection,
     statements: &[NewAnnotation],
     live_value: bool,
+    on_stale: Stale,
     context: WriteContext<'_>,
     saved: &mut SavedResolver<'_>,
 ) -> Result<(UserOutcome, Vec<UserOutcome>)> {
@@ -388,6 +376,7 @@ fn accept(
         counter,
         hash,
         quote,
+        reading,
         mode,
         facts,
         reused_page,
@@ -411,6 +400,7 @@ fn accept(
     let mut dirty = BTreeSet::new();
     let mut withdrew = false;
     let mut revised = false;
+    let mut first_stale = None;
     for (index, original) in statements.iter().enumerate() {
         if index == 0
             && let Some(id) = reused_page
@@ -434,7 +424,6 @@ fn accept(
         let (value, rubric) =
             validate_value(conn, request, &mut statement, live_value, mode, saved)?;
         pages::bind_links(conn, &mut statement, counter)?;
-        let alternates = alternate_targets(conn, &statement)?;
         let unique = statement
             .unique(&value, &request.authorship.author, rubric.as_ref())
             .map_err(|error| Reason::BadAnnotation {
@@ -451,15 +440,15 @@ fn accept(
                         revision: Some(id),
                     }),
                 ) => revises.push(Entity::Annotation.revision(root, id)),
-                (LinkRole::Withdraws, Reference::Annotation(revision)) => {
-                    withdraws.push(Entity::Annotation.target(revision))
-                }
+                // Annotations and alternates are separate namespaces: the
+                // plan finds each target among the revisions of its own kind.
+                (LinkRole::Withdraws, reference) => withdraws.extend(withdrawal_target(reference)),
                 _ => {}
             }
         }
         let id = authored::write_id(&request.id, index + 1, statements.len());
         let mut plan = Plan::new(Entity::Annotation.key(&id), 1, arrival.clone(), &mut store);
-        let placed = plan
+        let planned = plan
             .add(Write {
                 kind: statement.kind.as_str().into(),
                 key: statement.key.clone(),
@@ -469,8 +458,15 @@ fn accept(
                 withdraws,
                 unique,
             })
-            .map_err(|error| refusal(&statement, error))?;
-        let mut planned = plan.finish().map_err(|error| refusal(&statement, error))?;
+            .and_then(|placed| plan.finish().map(|planned| (placed, planned)))
+            .map_err(|error| refusal(&statement, error));
+        let (placed, mut planned) = match planned {
+            Err(error @ StoreError::Stale { .. }) if on_stale == Stale::SkipRow => {
+                first_stale.get_or_insert(error);
+                continue;
+            }
+            result => result?,
+        };
         match placed {
             Placed::Already { heads } => {
                 let head = heads.first().expect("an occupied slot has a holder");
@@ -489,10 +485,6 @@ fn accept(
         }
         let record = planned.records.pop().expect("one placed record");
         let header = &record.header;
-        // Alternate edges stay inside one family and never withdraw
-        // anything themselves. Undo through an annotation, in contrast,
-        // follows all of its outgoing targets in Plan's affected_roots.
-        dirty.extend(alternates);
         withdrew |= !header.withdraws.is_empty();
         revised |= !header.revises.is_empty();
         if conn
@@ -539,6 +531,11 @@ fn accept(
                     None
                 },
                 quote: source_quote,
+                reading_version: if role == LinkRole::Cites {
+                    reading(&reference)?
+                } else {
+                    None
+                },
                 role,
                 reference,
             });
@@ -554,6 +551,11 @@ fn accept(
         facts.push(fact);
         dirty.extend(planned.affected_roots.iter().cloned());
         affected.extend(planned.affected_roots);
+    }
+    if parts.is_empty()
+        && let Some(stale) = first_stale
+    {
+        return Err(stale);
     }
     let affected = annotation_roots(affected);
     if request.authorship.author != Author::Operator && (revised || withdrew) {
@@ -588,15 +590,41 @@ pub(crate) fn revise_preparing(
     context: WriteContext<'_>,
     saved: &mut SavedResolver<'_>,
 ) -> Result<UserOutcome> {
-    let statement = revision_statement(conn, bases, patch)?;
+    let statements = revision_groups(conn, bases)?
+        .iter()
+        .map(|group| revision_statement(conn, group, patch))
+        .collect::<Result<Vec<_>>>()?;
     accept(
         conn,
-        &[statement],
+        &statements,
         !matches!(patch.value, Change::Keep),
+        Stale::SkipRow,
         context,
         saved,
     )
     .map(|(outcome, _)| outcome)
+}
+
+/// The revisions one revise request writes: one per family, so a stale
+/// row is refused alone while the others commit. Bases of a kind with a
+/// uniqueness slot stay one revision, since naming the heads of several
+/// families in one slot is how that slot's conflict is resolved.
+fn revision_groups(
+    conn: &Connection,
+    bases: &[RevisionReference],
+) -> Result<Vec<Vec<RevisionReference>>> {
+    let mut groups: Vec<Vec<RevisionReference>> = Vec::new();
+    for base in bases {
+        let kind = exact_fact(conn, &Reference::Annotation(base.clone()))?.kind;
+        if kind.spec().uniqueness.is_some() {
+            return Ok(vec![bases.to_vec()]);
+        }
+        match groups.iter_mut().find(|group| group[0].root == base.root) {
+            Some(group) => group.push(base.clone()),
+            None => groups.push(vec![base.clone()]),
+        }
+    }
+    Ok(groups)
 }
 
 /// A revision inherits its base's kind, key, value, expiry and links unless

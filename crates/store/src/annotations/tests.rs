@@ -28,6 +28,7 @@ fn annotation(
                 reference: r(reference),
                 seen_hash: role.uses_text_hash().then_some(BlobHash([3; 32])),
                 quote: None,
+                reading_version: None,
             })
             .collect(),
     };
@@ -39,6 +40,7 @@ fn annotation(
             reference: r("session:codex:subject"),
             seen_hash: None,
             quote: None,
+            reading_version: None,
         });
     }
     fact
@@ -522,6 +524,7 @@ fn annotation_links_store_and_read_their_reference_text() {
         reference: Reference::parse("annotation:target@revision").unwrap(),
         seen_hash: None,
         quote: None,
+        reading_version: None,
     }];
     apply(&conn, &[fact], 1).unwrap();
     let stored: String = conn
@@ -820,4 +823,16 @@ fn a_numeric_tag_keeps_its_stored_slot_digest() {
         .map(|(value, digest)| (*value, digest.to_string()))
         .collect();
     assert_eq!(stored, expected);
+}
+
+#[test]
+fn graph_keys_name_any_stored_id_as_a_valid_revision() {
+    for id in ["plain", "a@b", "%40", "%2", "x%25@%", "uuid.1"] {
+        for entity in [Entity::Annotation, Entity::Alternate] {
+            let revision = entity.revision(id, id);
+            assert!(!revision.rev.contains('@'), "{id}");
+            let (split, native) = Entity::split(&revision.rev);
+            assert!(split == entity && native == id, "{id}");
+        }
+    }
 }

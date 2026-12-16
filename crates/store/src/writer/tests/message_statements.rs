@@ -1995,7 +1995,6 @@ fn equal_content_changes_selection_without_losing_statement_membership() {
     }
 }
 
-#[cfg(feature = "faults")]
 #[test]
 fn a_failed_publication_preserves_statement_selection_and_text_holds() {
     use crate::fault::{self, Action};

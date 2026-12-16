@@ -57,10 +57,34 @@ impl Sink for Connection<'_> {
         }
     }
 
-    fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        self.set_waiting(true)?;
+    fn send(&mut self, bytes: &[u8], until: Option<Instant>) -> std::io::Result<()> {
         for piece in bytes.chunks(SEND_CHUNK) {
-            self.stream.write_all(piece)?;
+            let mut rest = piece;
+            while !rest.is_empty() {
+                let left = until.map(|until| until.saturating_duration_since(Instant::now()));
+                if left.is_some_and(|left| left.is_zero()) {
+                    // Past the deadline the client gets what it takes at once.
+                    let sent = self.try_send(rest)?;
+                    if sent < rest.len() {
+                        return Err(std::io::ErrorKind::TimedOut.into());
+                    }
+                    break;
+                }
+                self.set_waiting(true)?;
+                self.stream.set_write_timeout(left)?;
+                match self.stream.write(rest) {
+                    Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                    Ok(sent) => rest = &rest[sent..],
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(error) => return Err(error),
+                }
+            }
         }
         Ok(())
     }
@@ -105,16 +129,19 @@ impl Output for Reply<'_> {
         spill.write(frames)
     }
 
+    fn flush(&mut self, until: Option<Instant>) -> std::io::Result<()> {
+        self.spill.as_mut().ok_or_else(answered)?.flush(until)
+    }
+
     fn answer(
         &mut self,
         answer: command_surface::Answer<serde_json::Value>,
+        until: Option<Instant>,
     ) -> std::io::Result<()> {
         self.events(&answer_frame(&answer)?)?;
-        self.spill
-            .take()
-            .ok_or_else(answered)?
-            .finish()?
-            .set_waiting(true)?;
+        let mut connection = self.spill.take().ok_or_else(answered)?.finish(until)?;
+        connection.set_waiting(true)?;
+        connection.stream.set_write_timeout(None)?;
         self.sent = true;
         Ok(())
     }
@@ -878,6 +905,41 @@ impl AcceptLoop {
             }
         }
     }
+
+    /// Waits a moment for the stop signal; true once it is written. A
+    /// connection that could not be accepted for want of descriptors or
+    /// memory stays queued, so the listener would otherwise wake at once.
+    fn back_off(&self) -> std::io::Result<bool> {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        let mut events = [PollFd::new(&self.stopped, PollFlags::IN)];
+        let wait = Timespec {
+            tv_sec: 0,
+            tv_nsec: 100_000_000,
+        };
+        match poll(&mut events, Some(&wait)) {
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(!events[0].revents().is_empty())
+    }
+}
+
+/// An accept failure that concerns one connection or a passing shortage,
+/// not the listener: the connection is dropped and accepting goes on.
+fn passing_accept_failure(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::ConnectionAborted
+        || error.raw_os_error().is_some_and(|code| {
+            [
+                libc::ECONNABORTED,
+                libc::EMFILE,
+                libc::ENFILE,
+                libc::ENOBUFS,
+                libc::ENOMEM,
+                libc::EPROTO,
+                libc::EPERM,
+            ]
+            .contains(&code)
+        })
 }
 
 fn listen(
@@ -890,13 +952,26 @@ fn listen(
         let stream = match accept.next() {
             Ok(Some(stream)) => stream,
             Ok(None) => break,
+            Err(error) if passing_accept_failure(&error) => {
+                polylogue_store::log!(warning, "socket accept: {error}");
+                match accept.back_off() {
+                    Ok(false) => continue,
+                    Ok(true) => break,
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+            }
             Err(error) => {
                 failure = Some(error);
                 break;
             }
         };
+        // One client that cannot be served is that client's failure: its
+        // stream closes and the listener keeps accepting.
         if let Err(error) = start_client(&shared, stream) {
-            failure = Some(error);
+            polylogue_store::log!(warning, "socket client: {error}");
         }
     }
     drop(accept);

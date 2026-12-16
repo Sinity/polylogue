@@ -91,6 +91,9 @@ pub(crate) fn write(
             }
         })?;
     }
+    // An alternate is a request's one write; its ID is the written form of
+    // the request ID, as an annotation's is.
+    let id = authored::write_id(&r.id, 1, 1);
     let root = if let Some(base) = &new.base {
         let previous = rows::get(conn, base)?
             .ok_or_else(|| StoreError::NotFound(format!("alternate {base}")))?;
@@ -106,10 +109,10 @@ pub(crate) fn write(
         }
         previous.root
     } else {
-        r.id.clone()
+        id.clone()
     };
     let v = Alternate {
-        id: r.id.clone(),
+        id: id.clone(),
         root,
         base: new.base.clone(),
         source: new.source.clone(),
@@ -141,10 +144,7 @@ pub(crate) fn write(
     if inserted {
         current_revisions::recompute(conn, BTreeSet::from([Entity::Alternate.key(&v.root)]))?;
     }
-    Ok(UserOutcome {
-        id: r.id.clone(),
-        repeat: false,
-    })
+    Ok(UserOutcome { id, repeat: false })
 }
 
 pub fn capture(conn: &Connection, _request: &UserRequest, counter: i64) -> Result<AlternateEffect> {
@@ -220,11 +220,10 @@ impl Reader<'_> {
             .query_map([source], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let mut candidates = Vec::new();
+        // Every current head competes: a root with two heads of the
+        // preferred key is ambiguous, as naming that root is.
         for root in roots {
-            let mut current = heads(conn, &root)?;
-            if current.len() == 1 {
-                candidates.push(current.remove(0));
-            }
+            candidates.extend(heads(conn, &root)?);
         }
         for preference in keys {
             let mut matched: Vec<_> = candidates

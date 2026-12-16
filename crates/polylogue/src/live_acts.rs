@@ -585,6 +585,8 @@ pub(crate) struct LiveActs {
     acting: Mutex<std::collections::BTreeSet<String>>,
     acted: std::sync::Condvar,
     permission_hook: OnceLock<()>,
+    /// Where the harness programs are looked up (`Config::programs`).
+    programs: Vec<PathBuf>,
     /// Codex's app-server control socket.
     codex: PathBuf,
     /// Whether it answers, as the status reader last found it.
@@ -605,6 +607,9 @@ pub(crate) struct LiveActs {
     pub(crate) mailbox_failures: AtomicU64,
     pub(crate) retry_mail: AtomicBool,
     pub(crate) host_reattachment_failures: AtomicU64,
+    /// The failures already warned about, by what failed and why: a
+    /// persistent failure is counted each time and warned about once.
+    warned: Mutex<std::collections::BTreeSet<(String, String)>>,
 }
 
 impl LiveActs {
@@ -614,6 +619,7 @@ impl LiveActs {
         spool: PathBuf,
         codex_socket: PathBuf,
         claude_sessions: PathBuf,
+        programs: Vec<PathBuf>,
         reports: std::sync::mpsc::Sender<Report>,
     ) -> Self {
         Self {
@@ -627,6 +633,7 @@ impl LiveActs {
             acting: Mutex::new(std::collections::BTreeSet::new()),
             acted: std::sync::Condvar::new(),
             permission_hook: OnceLock::new(),
+            programs,
             codex: codex_socket,
             codex_reach: crate::live_events::CodexReach::default(),
             reports: Reports::new(reports),
@@ -634,6 +641,7 @@ impl LiveActs {
             mailbox_failures: AtomicU64::new(0),
             retry_mail: AtomicBool::new(false),
             host_reattachment_failures: AtomicU64::new(0),
+            warned: Mutex::new(std::collections::BTreeSet::new()),
         }
     }
 
@@ -751,7 +759,7 @@ impl LiveActs {
                             .find(|(known, _)| *known == event)
                             .and_then(|(_, from)| crate::hook::HarnessVersion::parse(from))
                     });
-            crate::hook::probe_version(crate::hook::Harness::ClaudeCode)
+            crate::hook::probe_version(crate::hook::Harness::ClaudeCode, &self.programs)
                 .zip(confirmed)
                 .is_some_and(|(installed, from)| installed >= from)
         };
@@ -841,12 +849,26 @@ impl LiveActs {
 
     pub(crate) fn delivery_write_failed(&self, id: &str, error: impl std::fmt::Display) {
         self.delivery_write_failures.fetch_add(1, Ordering::Relaxed);
-        polylogue_store::log!(warning, "delivery {id} could not be recorded: {error}");
+        let error = error.to_string();
+        if self.first_warning("delivery write", &error) {
+            polylogue_store::log!(warning, "delivery {id} could not be recorded: {error}");
+        }
     }
 
     pub(crate) fn mailbox_failed(&self, action: &str, error: impl std::fmt::Display) {
         self.mailbox_failures.fetch_add(1, Ordering::Relaxed);
-        polylogue_store::log!(warning, "session mailbox {action} failed: {error}");
+        let error = error.to_string();
+        if self.first_warning(action, &error) {
+            polylogue_store::log!(warning, "session mailbox {action} failed: {error}");
+        }
+    }
+
+    /// Whether this failure is new: the status counts every occurrence,
+    /// the log names each distinct one once.
+    pub(crate) fn first_warning(&self, what: &str, error: &str) -> bool {
+        self.warned
+            .locked()
+            .insert((what.to_owned(), error.to_owned()))
     }
 
     /// Connects again to every recorded hosted session, after a daemon

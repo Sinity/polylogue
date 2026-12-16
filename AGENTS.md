@@ -77,54 +77,40 @@ Measure performance on comparable inputs, cache state and resource limits;
 use `cargo xtask bench pair` when applicable. Report useful time, CPU, memory
 and write-volume evidence rather than benchmark-specific fast paths.
 
-Before releasing a change that makes a large part of an installed index
-(or archive) be computed again, measure it on a copy of a representative
-real archive: time the actual upgrade from the previous release and a
-fresh index build, check the results and the common reads, and compare with
+Before releasing any schema or index upgrade, run `cargo xtask bench reparse
+--upgrade` (the `measure` operation) on a copy of a representative real
+archive. When it makes a large part of an
+installed index (or archive) be computed again, also time the actual upgrade
+from the previous release and a fresh index build, check the results and the common reads, and compare with
 the [documented targets](docs/architecture.md#targets). Keep the release
 held while it misses them. See
 [release measurement](docs/testing.md#convergence-release-acceptance).
 
 ## Development and delivery
 
-[Development](docs/development.md) owns commands and local overrides.
-Enter `nix develop`. While editing use scoped `cargo check --locked -p
-<package> --tests` and `cargo xtask test -p <package> --lib -E 'test(<name>)'`
-or the corresponding declared operations. Choose package/target selection
-for actual affected work; run `cargo hakari generate` after dependency or
+[Development](docs/development.md) owns commands and local overrides. On the
+workstation run every Cargo or xtask build, check and test as a declared
+operation: `agentctl job start --project <checkout> compile -- -p <package>
+--tests`, `focused -- -p <package> --lib -E 'test(<name>)'` or `check`.
+Cargo started from an agent shell has no memory ceiling and has caused a
+host OOM. Plain `cargo xtask` in `nix develop` is for cloud sessions.
+Select packages and targets for the actual affected work; run `cargo hakari generate` after dependency or
 feature changes. Test the real client/daemon on a reusable scratch archive
 when relevant, and retire disposable run data.
 
-Work in one coherent integration branch per change or campaign; choose
-shared versus isolated checkouts according to the work. Read the relevant
-design and callers, edit them in bulk, review the combined diff, and run
-focused checks before comprehensive verification. No required micro-PRs,
-per-layer verification, redundant reviews or per-item handoffs.
-
 Branch from `origin/master`; stage explicit paths, preserve others' changes
 (the repository's worktrees share a stash), and explain why in commits.
-Master requires `quick` and the landing queue's `check`. The queue
-(`cargo xtask land --queue`) tests the combined staging tree and lands
-ready PRs; don't bypass it or rebase solely to refresh an otherwise ready
-branch. Use `hold` with a reason for a genuinely paused PR. Keep hooks
-and protection. Address actual review findings; fix a broken default branch.
-One PR can deliver many related changes/tasks. Its plain description gives
-the outcome, why, verification and material limits; include `Task: <id>`
-for the owning work item when needed by the workflow. Use native check
-references, not repeated pasted reports. Full local checks are useful for
-reproducing hosted failures, not a default repetition of hosted checks.
-
-The task is done when the requested behavior actually works at the relevant
-scope, not when a patch or sample succeeds. Runtime work includes activation,
-checking the result through the normal clients and finishing the data operation. For recovery
-and migration, list the whole set of sources, import every recoverable
-original and revision, authored record and paid output, check that they
-read back correctly and are in an independent backup, then delete the
-redundant copies and old rollback material. Name any evidence that is
-genuinely unique or unavailable; do not leave avoidable gaps "to keep for
-later". An index that has caught up locally does not mean the provider's
-history is complete. Do not repeat an established expensive
-operation just to satisfy paperwork.
+Master requires `quick` and the landing queue's `check`. A pull request's
+`quick` runs no tests (check.yml skips them); test evidence for a head comes
+from `gh workflow run check.yml --ref <branch> -f rev=<sha>` or the `check`
+operation. The queue tests the combined staging tree and lands ready PRs.
+It runs as the `land_queue` operation; never start `cargo xtask land
+--queue` by hand, and don't rebase solely to refresh a ready branch. Leave
+unfinished work as a draft PR, which the queue skips. Keep hooks and
+protection; fix a broken default branch. One PR can deliver many related
+changes. Its description gives the outcome, why, verification and material
+limits. An index that has caught up locally does not mean the provider's
+history is complete.
 
 ## Privacy, shared crates and cloud
 

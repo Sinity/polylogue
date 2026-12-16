@@ -117,6 +117,24 @@ pub(crate) fn render(status: &Answer, view: &View<'_>) -> String {
         ("THREADS", threads(status, view)),
         ("RECENT", recent(status, view)),
         (
+            "SLOW READS",
+            if view.details || view.whole_log {
+                status
+                    .slow_reads
+                    .iter()
+                    .rev()
+                    .map(|read| {
+                        let at = read
+                            .at
+                            .map_or_else(String::new, |at| view.time(at.unix_ms()) + " · ");
+                        format!("{at}{}", read.summary())
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+        ),
+        (
             "SLOW SQL",
             status
                 .slow_statements
@@ -147,7 +165,9 @@ pub(crate) fn render(status: &Answer, view: &View<'_>) -> String {
                 continue;
             }
             let padded = format!("{:<LABEL$}", if n == 0 { label } else { "" });
-            let value = if (label == "RECENT" || label == "SLOW SQL") && view.whole_log {
+            let value = if (label == "RECENT" || label == "SLOW SQL" || label == "SLOW READS")
+                && view.whole_log
+            {
                 line.clone()
             } else {
                 polylogue_render::cut(line, view.width.saturating_sub(LABEL), true)
@@ -683,10 +703,6 @@ fn files(status: &Answer, view: &View<'_>) -> Vec<String> {
             "{} partly read, waiting for a trailing record",
             count_words(growing)
         ));
-    }
-    let repeated = total(FileState::Repeated);
-    if repeated > 0 {
-        lines.push(format!("{} covered by a newer copy", count_words(repeated)));
     }
     // Side files by origin and kind, from the links made when they were
     // stored; without links yet, by origin from the counts.

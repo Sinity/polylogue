@@ -1,0 +1,41 @@
+{
+  "message_attributes": ["prompt_source", "prompt_id", "entrypoint"],
+  "sessions": [
+    {
+      "id": "claude-code:s1",
+      "kind": "main",
+      "messages": [
+        {
+          "id": "claude-code:u1",
+          "role": "user",
+          "at": "2026-03-02T09:00:00Z",
+          "parent": null,
+          "text": "List the files.",
+          "attributes": {"prompt_source": "typed", "prompt_id": "p-1", "entrypoint": "cli"}
+        },
+        {
+          "id": "claude-code:a1",
+          "role": "assistant",
+          "at": "2026-03-02T09:00:02Z",
+          "parent": "claude-code:u1",
+          "text": "There are two files.",
+          "attributes": {"prompt_id": "p-1", "entrypoint": "cli"}
+        },
+        {
+          "id": "claude-code:u2",
+          "role": "user",
+          "at": "2026-03-02T09:01:00Z",
+          "parent": "claude-code:a1",
+          "text": "Thanks.",
+          "attributes": {"prompt_source": "queued", "prompt_id": "p-2", "entrypoint": "cli"}
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "records": 3,
+    "used": {"assistant": 1, "user": 2},
+    "skipped": {},
+    "unreadable": {}
+  }
+}

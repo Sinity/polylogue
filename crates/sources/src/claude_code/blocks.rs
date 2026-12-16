@@ -267,7 +267,16 @@ fn result_metadata<'a>(record: &'a Json, item: &Json, sole: bool) -> Option<&'a 
             return Some(result);
         }
     }
-    sole.then_some(result).filter(|value| value.is_object())
+    // A sole result takes metadata that names no call. Metadata naming
+    // another call, or keyed by call, is that call's, not this one's.
+    let keyed = ["tool_use_id", "toolUseId", "call_id"]
+        .iter()
+        .any(|key| result.get(key).is_some())
+        || ["results", "toolResults"]
+            .iter()
+            .any(|key| result.get(key).is_some_and(Json::is_array));
+    sole.then_some(result)
+        .filter(|value| value.is_object() && !keyed)
 }
 
 /// The result's outcome, from the most specific signal present: a denial,

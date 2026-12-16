@@ -423,7 +423,9 @@ fn replacing_a_container_after_its_receiving_hash_refuses_the_walk() {
     let error = walk(&source, &archive, None, &mut |walked| {
         match walked {
             Walked::Top(_) => std::fs::rename(&replacement, &source)?,
-            Walked::Member(_) => panic!("a different container supplied a member"),
+            Walked::Member(_) | Walked::Listing(_) => {
+                panic!("a different container supplied a member")
+            }
         }
         Ok(())
     })
@@ -467,7 +469,14 @@ fn fragmented_container_signatures_keep_the_exact_staged_bytes() {
         ("zstd.tar.zst", b"\x28\xb5\x2f\xfdtail", Some("tar.zst")),
         ("plain.tar", b"plain", Some("tar")),
     ] {
-        let pending = PendingMember::prepare(name.into(), &archive, OneByte(bytes), None).unwrap();
+        let pending = PendingMember::prepare(
+            name.into(),
+            &archive,
+            OneByte(bytes),
+            None,
+            bytes.len() as u64,
+        )
+        .unwrap();
         let Received::Prepared(staged) = &pending.body else {
             panic!("expected prepared bytes")
         };
@@ -484,6 +493,7 @@ fn fragmented_container_signatures_keep_the_exact_staged_bytes() {
         &archive,
         source.by_ref().take(3),
         None,
+        3,
     )
     .unwrap();
     assert_eq!(source.0, b"\x04");

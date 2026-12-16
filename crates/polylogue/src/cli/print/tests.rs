@@ -195,7 +195,7 @@ fn tag_reports_show_skips_and_escape_row_references() {
 #[test]
 fn a_day_zone_this_machine_cannot_load_is_named_not_replaced() {
     let data = json!({"by": "day", "rows": [{"day": "2026-01-01", "sessions": 2}]});
-    let text = measurement("time", &data, None, "Nowhere/Unlisted");
+    let text = measurement("time", &data, "Nowhere/Unlisted");
     let (shown, note) = text.trim_end().rsplit_once('\n').unwrap();
     assert_eq!(serde_json::from_str::<Value>(shown).unwrap(), data);
     assert!(
@@ -222,7 +222,7 @@ fn deadline_failure(
     lifted.deadline = command_surface::Deadline::None;
     command_surface::Answer::error(
         crate::protocol::store_failure(&polylogue_store::StoreError::ReadDeadlineExceeded)
-            .with_hint("rerun with `--deadline none`, or narrow to one session"),
+            .with_hint("rerun without a deadline (`deadline: null`; `--deadline none` on the command line), or narrow to one session"),
     )
     .with_note("stopped during reading")
     .with_next("complete without a deadline", lifted)
@@ -235,7 +235,7 @@ fn deadline_failure_prints_the_hint_the_line_to_type_and_notes() {
         failure(&answer, false),
         concat!(
             "polylogue: deadline_exceeded: the read deadline was exceeded\n",
-            "polylogue: hint: rerun with `--deadline none`, or narrow to one session\n",
+            "polylogue: hint: rerun without a deadline (`deadline: null`; `--deadline none` on the command line), or narrow to one session\n",
             "polylogue: note: stopped during reading\n",
             "polylogue: next: complete without a deadline: polylogue --request-id 01971abc-dabc-7000-8000-000000000001 --deadline none -- session:claude-code:ID read\n"
         )

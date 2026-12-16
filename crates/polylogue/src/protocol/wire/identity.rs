@@ -3,8 +3,8 @@
 //! options and the native event frames, with descriptions left out. Two
 //! builds speak the same protocol exactly when these agree; it is computed
 //! from the declarations, so no one keeps it by hand.
+use command_surface::schema_shape as shape;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 
 static CACHE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
@@ -40,12 +40,7 @@ fn load(cached: Option<&std::path::Path>) -> String {
     {
         return text;
     }
-    let identity = fingerprint(
-        crate::commands::declarations().descriptions(),
-        schemars::schema_for!(super::OutgoingRequest<'static>).to_value(),
-        native_events(),
-        accepted_options(),
-    );
+    let identity = fingerprint();
     if let Some(file) = cached {
         let staged = file.with_extension(format!("{}.new", std::process::id()));
         let written = file
@@ -82,47 +77,33 @@ fn cache_file(directory: &std::path::Path) -> Option<std::path::PathBuf> {
     )))
 }
 
-pub(super) fn accepted_options() -> Vec<&'static str> {
-    let declarations = crate::commands::declarations();
-    command_surface::RequestOption::ALL
-        .into_iter()
-        .filter(|option| declarations.accepts(*option))
-        .map(command_surface::RequestOption::name)
-        .collect()
+/// The identity of the operations the daemon serves, the request envelope
+/// and the native frames ([`command_surface::OperationDeclarations::protocol_identity`]).
+pub(super) fn fingerprint() -> String {
+    fingerprint_of(
+        crate::commands::declarations().descriptions(),
+        schemars::schema_for!(super::OutgoingRequest<'static>).to_value(),
+        native_events(),
+    )
 }
 
-pub(super) fn fingerprint(
+/// The identity of the rows of `descriptions` the daemon serves, with
+/// `request` as the envelope and `events` as the native frames.
+pub(super) fn fingerprint_of(
     descriptions: &[command_surface::OperationDescription],
     request: Value,
     events: Value,
-    options: Vec<&str>,
 ) -> String {
-    let operations: BTreeMap<_, _> = descriptions
-        .iter()
-        .filter(|description| {
+    crate::commands::declarations().protocol_identity(
+        "polylogue-socket",
+        descriptions.iter().filter(|description| {
             crate::commands::command(&description.spec.name)
                 .and_then(crate::commands::Command::operation)
                 .is_some()
-        })
-        .map(|description| {
-            let operation = json!({
-                "arguments": shape(description.input_schema.clone()),
-                "reply": shape(description.output_schema.clone()),
-                "event": description.event_schema.clone().map(shape),
-            });
-            (description.spec.name.as_str(), operation)
-        })
-        .collect();
-    let protocol = json!({
-        "request": shape(request),
-        "operations": operations,
-        "options": options,
-        "events": events,
-    });
-    canonical_json::canonical_hash("polylogue-socket", &protocol)
-        .expect("the socket schemas have a canonical representation")
-        .to_hex()[..16]
-        .to_owned()
+        }),
+        request,
+        events,
+    )
 }
 
 /// The final answer and native frames that are sent before it.
@@ -154,52 +135,6 @@ pub(super) fn native_events() -> Value {
             "payload": shape(schema_for!(feed::Line).to_value()),
         },
     })
-}
-
-pub(super) fn shape(mut schema: Value) -> Value {
-    remove_annotations(&mut schema);
-    schema
-}
-
-/// Follow only schema-bearing keywords. Names under `properties` or
-/// `$defs` are data, as are the values under `default`, `const` and `enum`.
-fn remove_annotations(schema: &mut Value) {
-    let Some(schema) = schema.as_object_mut() else {
-        return;
-    };
-    for annotation in ["description", "title", "examples", "$comment"] {
-        schema.remove(annotation);
-    }
-    for (keyword, value) in schema {
-        match keyword.as_str() {
-            "$defs" | "definitions" | "properties" | "patternProperties" | "dependentSchemas"
-            | "dependencies" => {
-                if let Some(members) = value.as_object_mut() {
-                    for schema in members.values_mut() {
-                        remove_annotations(schema);
-                    }
-                }
-            }
-            "allOf" | "anyOf" | "oneOf" | "prefixItems" | "items" if value.is_array() => {
-                for schema in value.as_array_mut().expect("a schema array") {
-                    remove_annotations(schema);
-                }
-            }
-            "items"
-            | "additionalItems"
-            | "contains"
-            | "unevaluatedItems"
-            | "propertyNames"
-            | "additionalProperties"
-            | "unevaluatedProperties"
-            | "not"
-            | "if"
-            | "then"
-            | "else"
-            | "contentSchema" => remove_annotations(value),
-            _ => {}
-        }
-    }
 }
 
 #[cfg(test)]

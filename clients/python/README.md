@@ -48,7 +48,8 @@ passed as the CLI's `--archive` argument. For continuations only,
 `Client(socket=...)` selects a socket directly. Both routes use the installed
 CLI's protocol and the daemon's usual peer identity checks.
 Relative paths are made absolute when `Client` is constructed; declared path
-aliases are preserved, including short aliases used for Unix sockets.
+aliases are preserved, including short aliases used for Unix sockets. An
+executable given as a path is made absolute too; a bare name is found on `PATH`.
 
 ```python
 for line in client.feed(previous_position):

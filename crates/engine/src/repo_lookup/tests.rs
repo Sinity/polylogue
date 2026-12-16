@@ -591,3 +591,20 @@ fn a_pass_does_not_wait_for_repository_lookups() {
     assert!(collected.errors.is_empty(), "{collected:?}");
     assert_eq!(home.count("SELECT count(*) AS n FROM repository"), 1);
 }
+
+#[test]
+fn a_remote_git_refuses_leaves_the_roots_and_no_remote() {
+    // Git refuses to print a URL with credentials under this setting; the
+    // repository is still identified by its root commit.
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let root = repository(&repo);
+    git(
+        &repo,
+        &["remote", "add", "origin", "https://u:p@example.invalid/r"],
+    );
+    git(&repo, &["config", "transfer.credentialsInUrl", "die"]);
+    let lookup = read(&repo, &mut Cache::default()).unwrap();
+    assert_eq!(lookup.root_commits, [root]);
+    assert_eq!(lookup.remote, None);
+}

@@ -239,6 +239,13 @@ reasons! {
         "this request ID already names a different operation";
     ResumeOptionsNeedIn "resume_options_need_in" => BadRequest {}
         "resume --at, --cwd and --stop-source apply only with --in HARNESS";
+    /// `resume --fork` names one session and opens it in its own harness.
+    ResumeForkOptions "resume_fork_options" => BadRequest {}
+        "resume --fork takes one session and no --in, --at, --cwd or --stop-source";
+    /// A session whose harness has no fork of its own, with the line that
+    /// continues its work in a new session instead.
+    NoHarnessFork "no_harness_fork" => Refused { session: String, line: String }
+        "unsupported: {session}'s harness has no fork of its own; continue its work in a new session instead: {line}";
     /// A session whose harness has no resume command of its own.
     NoHarnessResume "no_harness_resume" => BadRequest { session: String }
         "{session} has no harness resume command; use resume --in HARNESS";
@@ -311,6 +318,11 @@ reasons! {
         "{reference} is not a {expected}";
     /// An `answer allow` by an author who is neither the operator nor the one
     /// who started that hosted session here.
+    /// An act on a session (an answer, an interrupt) that did not reach
+    /// it, with the typed reason its delivery records, as `send` reports
+    /// per recipient.
+    ActNotSent "act_not_sent" => Refused { delivery: String, reason: crate::delivery::NotSentReason }
+        "not_sent: {reason}";
     AllowNeedsOperator "allow_needs_operator" => OperatorRequired { session: String }
         "only the operator, or the author who started {session} here, allows its requests; anyone may deny one; the operator runs `polylogue {session} answer allow`";
     /// A paid embedding run asked for by another author than the operator.
@@ -462,10 +474,6 @@ reasons! {
     /// older is not known.
     OtherBuild "other_build" => DaemonProtocolMismatch { client: String, daemon: String }
         "this client (revision {client}) and the daemon (revision {daemon}) are different builds whose requests and replies differ; run the installed client again (an MCP server: reconnect it, in Claude Code with /mcp), and if this is the installed client, the daemon is replaced at the operator's next activation";
-    /// The daemon predates protocol identities and refused the field that
-    /// names one.
-    DaemonOlderThanClient "daemon_older_than_client" => DaemonProtocolMismatch {}
-        "the daemon is an older build than this client; it is replaced at the operator's next activation";
     /// An MCP server that relaunched as the installed program still speaks
     /// another protocol than the daemon: the daemon is not the installed
     /// build.

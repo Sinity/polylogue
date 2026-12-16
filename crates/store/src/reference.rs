@@ -76,6 +76,10 @@ impl Reader<'_> {
             ControlFlow::Continue(bytes)
         }))
     }
+    /// The parser version the cited message's text is read under now.
+    pub fn reading_version(&self, reference: &Reference) -> Result<Option<String>> {
+        reading_version(self.conn()?, reference)
+    }
     #[cfg(any(test, feature = "fixture"))]
     pub fn reference_hash(&self, reference: &Reference) -> Result<Option<BlobHash>> {
         let mut hash = blake3::Hasher::new();
@@ -463,6 +467,27 @@ pub(crate) fn link_hash(
             }
         }),
     })
+}
+
+/// The parser version that produced the text of the message a reference
+/// names or spans, as the index holds it now; none for anything else or a
+/// message not stored.
+pub(crate) fn reading_version(
+    original: &rusqlite::Connection,
+    reference: &Reference,
+) -> Result<Option<String>> {
+    let Some(message) = reference.message() else {
+        return Ok(None);
+    };
+    Ok(original
+        .prepare_cached(
+            "SELECT s.parser_version FROM message m
+             JOIN message_parse p ON p.pk=m.statement_pk
+             JOIN parse_state s ON s.input_pk=p.input_pk AND s.chain=p.chain
+             WHERE m.id=?1 AND m.duplicate_of IS NULL",
+        )?
+        .query_row([message.to_string()], |row| row.get(0))
+        .optional()?)
 }
 
 #[cfg(test)]

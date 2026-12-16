@@ -59,11 +59,16 @@ pub(crate) fn structured_request(
     archive: &HomePaths,
     request: &command_surface::RunnableRequest,
 ) -> Answer<Value> {
+    // The structured part travels with `format: json`.
+    let request = command_surface::RunnableRequest {
+        format: command_surface::Format::Json,
+        ..request.clone()
+    };
     let reply = Peer::initialized(archive).request(json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/call",
-        "params": crate::commands::declarations().mcp_call(request).unwrap(),
+        "params": crate::commands::declarations().mcp_call(&request).unwrap(),
     }));
     let answer: command_surface::Answer<Value> =
         serde_json::from_value(reply["result"]["structuredContent"].clone())
@@ -102,15 +107,25 @@ pub(crate) fn call_with_limit(
     cancelled: &CancellationToken,
     tool_call_id: Option<String>,
 ) -> Result<(String, Value, bool), String> {
-    super::runtime().unwrap().block_on(answer_call(
-        &Target::Daemon(crate::client::Address::for_test(archive)),
-        name,
-        arguments,
-        deadline_ms,
-        cancelled,
-        tool_call_id,
-        &Default::default(),
-    ))
+    super::runtime()
+        .unwrap()
+        .block_on(answer_call(
+            &Target::Daemon(crate::client::Address::for_test(archive)),
+            name,
+            arguments,
+            deadline_ms,
+            cancelled,
+            tool_call_id,
+            &Default::default(),
+        ))
+        .map(|(text, answer)| {
+            let failed = answer.is_error();
+            (
+                text,
+                serde_json::to_value(answer).expect("answer serializes"),
+                failed,
+            )
+        })
 }
 
 /// Serves MCP on one end of a socket pair, as `polylogue mcp` serves stdio.
@@ -352,16 +367,14 @@ fn stdio_answers_initialize_tools_calls_and_errors() {
     assert_eq!(reply(json!(2))["result"]["tools"], json!(tools()));
     let result = &reply(json!(3))["result"];
     assert_eq!(result["isError"], false);
-    let status = &result["structuredContent"]["value"];
-    assert_eq!(status["store"]["messages"], 1);
-    // The readable status also includes the fixture's missing source notice.
+    // In text mode a model reads the status view, not its data twice.
+    assert_eq!(result["structuredContent"], Value::Null, "{result}");
     let text = result["content"][0]["text"].as_str().unwrap();
-    let (rendered, notes) = text.split_once('\n').unwrap();
-    assert_eq!(&serde_json::from_str::<Value>(rendered).unwrap(), status);
-    assert_eq!(status["sources"]["drive_authorization_needed"], true);
+    assert!(text.starts_with("polylogue"), "{text}");
+    assert!(serde_json::from_str::<Value>(text).is_err(), "{text}");
     assert!(
-        notes.contains("note: AI Studio through Drive is not authorized"),
-        "{notes}"
+        text.contains("note: AI Studio through Drive is not authorized"),
+        "{text}"
     );
     assert_eq!(reply(json!(4))["result"]["isError"], true);
     assert_eq!(reply(json!(5))["error"]["code"], -32601);
@@ -561,8 +574,14 @@ fn a_tool_call_names_one_of_its_operations() {
         refused["error"]["message"],
         "rows with these arguments needs polylogue_write"
     );
+    // The corrected call is offered once.
+    assert_eq!(
+        wrong_tool.matches("polylogue_write {").count(),
+        1,
+        "{wrong_tool}"
+    );
     assert!(
-        wrong_tool.contains("\nnext: polylogue_write {"),
+        wrong_tool.contains("\nnext: corrected call: polylogue_write {"),
         "{wrong_tool}"
     );
     let inside = run(
@@ -592,8 +611,9 @@ fn a_tool_call_names_one_of_its_operations() {
         None, &CancellationToken::new(), None,
     ).unwrap();
     assert!(!failed, "{answer}");
-    let manual = format!("\nAgent manual:\n{}\n", crate::manual::text());
-    let budget = manual.len().div_ceil(4) + 300;
+    // A brief a model asks for leaves the manual to the tool's instructions,
+    // so a modest budget holds it.
+    let budget = 600;
     let (_, lifted, failed) = call_with_limit(
         live.daemon.archive.paths(), "polylogue_read",
         json!({"operation":"rows", "arguments":{"steps":[{"verb":"brief","cwd":"/synthetic"}]}, "request_id":"lifted", "deadline":null, "budget_tokens":budget}).as_object().unwrap().clone(),
@@ -604,7 +624,7 @@ fn a_tool_call_names_one_of_its_operations() {
     let text = value["reply"]["steps"][0]["outcome"]["reply"]["reply"]["prepared"]["text"]
         .as_str()
         .unwrap();
-    assert!(text.contains(&manual));
+    assert!(!text.contains("Agent manual:"), "{text}");
     assert!(text.len() <= budget * 4);
 }
 
@@ -663,7 +683,11 @@ fn generated_ready_mcp_call_executes_its_typed_envelope() {
         })
         .unwrap();
     let mut session = Peer::initialized(daemon.daemon.archive.paths());
-    let reply = session.request(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":crate::commands::declarations().mcp_call(&ready.request).unwrap()}));
+    let json_request = command_surface::RunnableRequest {
+        format: command_surface::Format::Json,
+        ..ready.request.clone()
+    };
+    let reply = session.request(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":crate::commands::declarations().mcp_call(&json_request).unwrap()}));
     assert_eq!(reply["result"]["isError"], false, "{reply}");
     assert_eq!(
         reply["result"]["structuredContent"]["value"]["reply"]["count"], 1,
@@ -711,16 +735,20 @@ fn generated_ready_mcp_call_executes_its_typed_envelope() {
         if option == "fresh" {
             assert_eq!(reply["result"]["isError"], true, "{reply}");
             assert_eq!(
-                reply["result"]["structuredContent"]["error"]["kind"],
-                "bad_request"
-            );
-            assert_eq!(
-                reply["result"]["structuredContent"]["error"]["message"],
-                "polylogue does not take fresh"
+                reply["result"]["content"][0]["text"],
+                "error (bad_request): polylogue does not take fresh",
+                "{reply}"
             );
         } else {
             assert_eq!(reply["result"]["isError"], false, "{reply}");
-            assert_eq!(reply["result"]["content"], json!([]), "{reply}");
+            // JSON carries the answer as structured data, and as its text for
+            // a client that reads only the text.
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(text).unwrap(),
+                reply["result"]["structuredContent"],
+                "{reply}"
+            );
             let answer =
                 serde_json::from_value(reply["result"]["structuredContent"].clone()).unwrap();
             let listing = crate::test_answers::ok(crate::test_answers::listing(answer));
@@ -758,6 +786,7 @@ fn generated_ready_mcp_call_executes_its_typed_envelope() {
     let mut unsupported = sql.request.clone();
     unsupported.cursor = Some("a SQL request has no continuation".into());
     unsupported.request_id = "sql-with-unsupported-cursor".into();
+    unsupported.format = command_surface::Format::Json;
     let params = crate::commands::declarations()
         .mcp_call(&unsupported)
         .unwrap();
@@ -781,8 +810,16 @@ fn generated_ready_mcp_call_executes_its_typed_envelope() {
         &Default::default(),
         None,
     );
-    let refusal = outside_arguments
-        .expect_err("typed MCP operation accepted arguments outside its declared envelope");
+    let refusal = outside_arguments.map_or_else(
+        |error| error,
+        |(text, _, failed)| {
+            assert!(
+                failed,
+                "typed MCP operation accepted arguments outside its declared envelope"
+            );
+            text
+        },
+    );
     assert!(refusal.contains("selection"), "{refusal}");
     let tool = tools()
         .into_iter()
@@ -811,10 +848,12 @@ fn json_mode_reports_a_failed_step_in_the_reply() {
     assert_eq!(steps[1]["outcome"]["status"], "failed");
     let message = steps[1]["outcome"]["error"]["message"].as_str().unwrap();
     assert_eq!(result["structuredContent"]["error"]["message"], message);
+    // The text is the same answer for a client that reads only the text.
     let text = result["content"][0]["text"].as_str().unwrap();
-    assert!(text.starts_with("error (bad_request):"), "{text}");
-    assert!(text.contains(message), "{text}");
-    assert!(!text.contains("successful read marker"), "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(text).unwrap(),
+        result["structuredContent"]
+    );
 }
 
 #[test]
@@ -834,10 +873,20 @@ fn typed_acceptance_failure_answers_without_a_daemon() {
     assert_eq!(reply["result"]["isError"], true, "{reply}");
     let text = reply["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.starts_with("error (bad_request)"), "{text}");
+    assert!(text.contains("read: unknown argument author"), "{text}");
+    // The structured failure keeps its fields for a client asking for JSON.
+    let mut params = params;
+    params["arguments"]["format"] = json!("json");
+    let reply = Peer::initialized(&archive)
+        .request(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":params}));
     let answer = serde_json::from_value(reply["result"]["structuredContent"].clone()).unwrap();
     let error = crate::test_answers::refusal(answer);
     assert_eq!(error.kind, command_surface::FailureKind::BadRequest);
-    assert!(error.message.contains("read: unknown argument author"));
+    assert!(
+        error.message.contains("read: unknown argument author"),
+        "{error:?}"
+    );
+    assert!(error.hint.is_some_and(|hint| hint.starts_with("read(")));
 }
 
 /// The descriptions offer only what the build does: every verb signature
@@ -1023,9 +1072,13 @@ fn broken_mcp_output_leaves_the_same_cursorless_read_unseen() {
 
     let d = test_daemon::start("unread delivery witness");
     let target = Target::Daemon(crate::client::Address::for_test(d.daemon.archive.paths()));
-    let request = json!({"jsonrpc":"2.0", "id":2, "method":"tools/call",
-        "params":tool_call("rows", json!({"selection":"session:claude-code:s1",
-            "steps":[{"verb":"read","from":"seen"}]}), "same-page")});
+    let mut params = tool_call(
+        "rows",
+        json!({"selection":"session:claude-code:s1", "steps":[{"verb":"read","from":"seen"}]}),
+        "same-page",
+    );
+    params["arguments"]["format"] = json!("json");
+    let request = json!({"jsonrpc":"2.0", "id":2, "method":"tools/call", "params": params});
     let (mut input, server) = std::os::unix::net::UnixStream::pair().unwrap();
     server.set_nonblocking(true).unwrap();
     let (sent, replies) = std::sync::mpsc::channel();

@@ -11,7 +11,7 @@ fn a_path_target_cannot_be_overridden_by_query_parameters() {
     let web = Arc::new(Web {
         daemon: Arc::clone(&daemon.daemon),
         key: "synthetic".into(),
-        token: "synthetic".into(),
+        token: Some("synthetic".into()),
         port: 8765,
     });
     let router = super::super::router(web);
@@ -40,7 +40,7 @@ fn html_reader_uses_the_request_deadline_and_identity() {
     let web = Arc::new(Web {
         daemon: Arc::clone(&daemon.daemon),
         key: "synthetic".into(),
-        token: "synthetic".into(),
+        token: Some("synthetic".into()),
         port: 8765,
     });
     let router = super::super::router(web);
@@ -64,7 +64,7 @@ fn reader_view_link_starts_a_new_typed_read_from_a_continuation() {
     let web = Arc::new(Web {
         daemon: Arc::clone(&daemon.daemon),
         key: "synthetic".into(),
-        token: "synthetic".into(),
+        token: Some("synthetic".into()),
         port: 8765,
     });
     let router = super::super::router(web);
@@ -149,7 +149,7 @@ fn html_and_json_report_the_failed_step_and_keep_a_completed_read() {
     let router = super::super::router(Arc::new(Web {
         daemon: Arc::clone(&daemon.daemon),
         key: "synthetic".into(),
-        token: "synthetic".into(),
+        token: Some("synthetic".into()),
         port: 8765,
     }));
     let arguments = serde_json::json!({

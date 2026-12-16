@@ -19,6 +19,7 @@ percent-encoding = "2"
 web-shell = { git = "https://github.com/Sinity/polylogue-sinex-common", branch = "master" }
 command-surface = { git = "https://github.com/Sinity/polylogue-sinex-common", branch = "master", default-features = false }
 authored = { git = "https://github.com/Sinity/polylogue-sinex-common", branch = "master" }
+mcp-relaunch = { git = "https://github.com/Sinity/polylogue-sinex-common", branch = "master" }
 authored-generator = { git = "https://github.com/Sinity/polylogue-sinex-common", branch = "master" }
 polylogue-model = { path = "crates/model" }
 polylogue-sources = { path = "crates/sources" }
@@ -62,7 +63,6 @@ uuid = { version = "1", features = ["v7", "v4"] }
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "signal", "sync", "macros", "fs", "io-util"] }
 unicode-normalization = "0.1"
-strsim = "0.11"
 ureq = { version = "3", features = ["json"] }
 # Declared location patterns, compiled into one set.
 globset = { version = "0.4", default-features = false }
@@ -100,7 +100,7 @@ opt-level = 0
 debug = "line-tables-only"
 # Incremental by default, as Cargo has it: a type check after a one-line
 # change in the store crate takes 2 s instead of 8. Builds that follow many
-# changes at once (tests, the full check) switch it off through
+# changes at once (the full check, --cached) switch it off through
 # CARGO_INCREMENTAL=0, because each would write 1 to 3.5 GB of incremental
 # state for little gain; the compiler cache serves dependencies either way.
 codegen-units = 256
