@@ -62,10 +62,12 @@ record!(CheckOutcome {
 });
 record!(Claim {text:String,check:Option<Check>,outcomes:Option<Vec<CheckOutcome>>});
 record!(Decision {text:String,alternatives:Option<Vec<String>>,constraints:Option<Vec<String>>,reverse_if:Option<String>});
+record!(ForecastCheck { query: Reference });
 record!(Forecast {
     probability: Probability,
     horizon: Timestamp,
-    resolves_by: String
+    resolves_by: String,
+    check: Option<ForecastCheck>
 });
 record!(Blind {order:u64,hidden:Vec<String>,seed:Option<String>});
 record!(Judgment {reason:Option<String>,blind:Option<Blind>});
@@ -639,7 +641,17 @@ pub fn decode(
                 }
                 Value::Decision(Box::new(decision))
             }
-            ValueShape::Forecast => Value::Forecast(Box::new(parse(required()?)?)),
+            ValueShape::Forecast => {
+                let forecast: Forecast = parse(required()?)?;
+                if forecast
+                    .check
+                    .as_ref()
+                    .is_some_and(|check| check.query.query_id().is_none())
+                {
+                    return Err("forecast check needs an exact query:HASH".into());
+                }
+                Value::Forecast(Box::new(forecast))
+            }
             ValueShape::Judgment => {
                 if !matches!(key, Some("accepted" | "rejected" | "deferred")) {
                     return Err("judgment key must be accepted, rejected or deferred".into());

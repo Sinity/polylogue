@@ -304,6 +304,9 @@ fn notes(type_name: &str, data: &serde_json::Value, rendering: &Rendering<'_>) -
                 @if let Some(at) = note["created_at"].as_str() { " · " @match serde_json::from_value::<polylogue_model::Timestamp>(note["created_at"].clone()) { Ok(at) => { time { (polylogue_model::local_minute(at, rendering.zone)) } }, Err(_) => { (at) } } }
             }
             (note_value(&note["value"]))
+            @if let Ok(registration) = serde_json::from_value::<polylogue_model::saved_queries::Registration>(data["registrations"][id].clone()) {
+                p class="meta" { (registration) }
+            }
             @if let Some(state) = data["checks"][id]["state"].as_str() {
                 p class="meta" { "Check · " (state) }
                 @if let Some(rows) = data["checks"][id]["rows"].as_array() {
@@ -329,7 +332,7 @@ fn saved_query_item(item: &SavedQueryItem, rendering: &Rendering<'_>) -> Result<
                 p { "Revision " (revision.revision) ": " (reference(&revision.reference, rendering)) " · " (reference(&revision.hash, rendering)) " · " (&revision.author) " · " (revision.saved_at.map_or_else(|| "time unknown".into(), |at| polylogue_model::local_minute(at, zone))) }
                 p { a href=(format!("/search?q={}", encode_url_component(&revision.text))) { code { (&revision.text) } } }
             },
-            SavedQueryItem::SavedResult(kept) => { p { "Saved result: " (reference(&kept.result, rendering)) " · " (kept.rows) " rows · " (polylogue_model::local_minute(kept.at, zone)) } },
+            SavedQueryItem::SavedResult(kept) => { p { "Saved result: " (reference(&kept.result, rendering)) " · " (kept.rows) " rows · " (polylogue_model::local_minute(kept.at, zone)) } @if let Some(evidence)=&kept.registration { p { (evidence) } } },
             SavedQueryItem::Watch { reference: watch } => { p { "Watch: " @if let Some(watch) = watch { (reference(watch, rendering)) } @else { "none" } } },
             SavedQueryItem::Dependent { reference: dependent, .. } => { p { "Dependent: " (reference(dependent, rendering)) } },
         } } @else { @for line in crate::encode::saved_query_item_lines(item, zone) { p { (line) } } }

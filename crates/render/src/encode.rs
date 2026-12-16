@@ -1736,12 +1736,18 @@ pub(crate) fn saved_query_item_lines(
             ),
             revision.text.clone(),
         ],
-        SavedQueryItem::SavedResult(kept) => vec![format!(
-            "Saved result: {} · {} rows · {}",
-            kept.result,
-            kept.rows,
-            polylogue_model::local_minute(kept.at, zone)
-        )],
+        SavedQueryItem::SavedResult(kept) => {
+            let mut lines = vec![format!(
+                "Saved result: {} · {} rows · {}",
+                kept.result,
+                kept.rows,
+                polylogue_model::local_minute(kept.at, zone)
+            )];
+            if let Some(evidence) = &kept.registration {
+                lines.push(evidence.to_string());
+            }
+            lines
+        }
         SavedQueryItem::Watch { reference } => vec![reference.as_ref().map_or_else(
             || "Watch: none".into(),
             |reference| format!("Watch: {reference}"),

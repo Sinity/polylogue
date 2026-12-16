@@ -405,7 +405,13 @@ impl Walk<'_, '_, '_, '_> {
                 && let records::SelectedRecord::Original(original) = &record
             {
                 if !matches!(options.view, View::Raw) {
-                    super::authored::check_claims(original, &mut facts, rendering.check_claim);
+                    super::authored::check_claims(
+                        reader,
+                        rendering.at,
+                        original,
+                        &mut facts,
+                        rendering.check_claim,
+                    )?;
                 }
                 layout_facts::annotate(
                     reader,

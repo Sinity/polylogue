@@ -46,9 +46,10 @@ row! {
         id: String,
         rows: Option<u64>,
         ran_at: i64,
+        question:Option<String>,
     }
     statements {
-        const OF_NAME = "SELECT id,row_count AS rows,ran_at
+        const OF_NAME = "SELECT id,row_count AS rows,ran_at,json_extract(output_json,'$.question') AS question
             FROM authored.saved_result WHERE name=?1 ORDER BY ran_at DESC,id DESC";
     }
 }
@@ -509,7 +510,17 @@ impl crate::Reader<'_> {
         }
         let mut kept = Vec::new();
         let _ = conn.each(&SavedResultSummaryRow::OF_NAME, [name], |row| {
+            let at = Timestamp::from_unix_ms(row.ran_at)
+                .ok_or_else(|| StoreError::stored_data("kept time is out of range"))?;
+            let registration = row
+                .question
+                .map(|hash| {
+                    let id = BlobHash::parse(&hash).map_err(StoreError::stored_data)?;
+                    self.registration(query_language::identity::QueryId(id.0), at)
+                })
+                .transpose()?;
             kept.push(SavedResultSummary {
+                registration: registration.map(Box::new),
                 result: Reference::Result {
                     id: row.id.clone(),
                     row: None,
@@ -518,8 +529,7 @@ impl crate::Reader<'_> {
                 rows: row
                     .rows
                     .ok_or_else(|| StoreError::stored_data("saved result has no rows"))?,
-                at: Timestamp::from_unix_ms(row.ran_at)
-                    .ok_or_else(|| StoreError::stored_data("kept time is out of range"))?,
+                at,
             });
             Ok(ControlFlow::Continue(()))
         })?;

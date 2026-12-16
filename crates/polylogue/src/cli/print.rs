@@ -347,6 +347,9 @@ pub fn saved(report: &protocol::line::SaveReport, _style: TextStyle) -> String {
         let _ = write!(text, ", now result:{}", saved.name);
     }
     text.push('\n');
+    if let Some(evidence) = &report.saved_rows.registration {
+        let _ = writeln!(text, "{evidence}");
+    }
     if let Some(watch) = &report.watch {
         if watch.new_rule && !report.repeat {
             let _ = writeln!(

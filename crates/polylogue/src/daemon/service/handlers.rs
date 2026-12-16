@@ -658,6 +658,10 @@ pub(crate) fn save_selection(
         .as_ref()
         .and_then(|selection| selection.run.clone())
     {
+        if let Some(selected) = &selection.retained {
+            kept["output_metadata"]["question"] =
+                serde_json::json!(selected.binding.replay.context.query.to_string());
+        }
         kept["run"] = serde_json::json!(polylogue_model::Reference::Run(run));
     }
     drop(reader);
