@@ -630,6 +630,7 @@ fn a_deadline_written_as_a_duration_is_refused_with_its_milliseconds() {
 
 #[test]
 fn every_listed_command_has_an_example() {
+    // Keep the example block short enough to scan (docs/terminal.md, Help).
     for row in crate::commands::COMMANDS
         .iter()
         .filter(|row| row.cli == crate::commands::Cli::Subcommand)

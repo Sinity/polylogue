@@ -340,7 +340,7 @@ impl Operation for Help {
     }
     const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::explain::print;
     fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure> {
-        crate::explain::page(arguments, call.cursor).map(ok)
+        crate::explain::page(arguments, call.cursor).map(Answer::ok)
     }
 }
 
