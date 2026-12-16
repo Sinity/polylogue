@@ -176,17 +176,10 @@ impl<'a> Compiler<'a> {
         }
         self.snippet_terms.extend(selection.search.terms.clone());
         if self.explain {
-            // Each clause is lowered after the answer's CTEs and the earlier
-            // clauses', so its CTE names stay distinct when an explanation
-            // joins several clauses; all are split off afterwards.
-            let base = self.ctes.len();
-            let mut spans = vec![];
             for clause in &selection.clauses {
-                let start = self.ctes.len();
+                let saved_ctes = std::mem::take(&mut self.ctes);
                 let result = self.lower(&clause.filter, &scope, cx.inner());
-                if result.is_err() {
-                    self.ctes.truncate(base);
-                }
+                let clause_ctes = std::mem::replace(&mut self.ctes, saved_ctes);
                 let alone = result?;
                 // Some(true) for a `since:` bound, Some(false) for `until:`.
                 let bound = match &clause.filter {
@@ -197,16 +190,8 @@ impl<'a> Compiler<'a> {
                     },
                     _ => None,
                 };
-                spans.push((clause.text.clone(), alone, start..self.ctes.len(), bound));
+                why.push((clause.text.clone(), alone, clause_ctes, bound));
             }
-            let lowered = self.ctes.split_off(base);
-            why = spans
-                .into_iter()
-                .map(|(text, alone, range, bound)| {
-                    let own = lowered[range.start - base..range.end - base].to_vec();
-                    (text, alone, own, bound)
-                })
-                .collect();
         }
         let ranking = top_level.take().map(Ranking::Text);
         Ok(SelectionSql {
@@ -958,7 +943,7 @@ impl<'a> Compiler<'a> {
     ) -> Ranking {
         let near = &similarity.expression;
         let (pk, _) = row_columns(scope.unit, &scope.a, self.opts.clock.now.as_millisecond());
-        let rows = format!("f{}", self.ctes.len() + 1);
+        let rows = format!("f{}", self.next_number());
         let from = self.from(scope, Some(&Ranking::Similar(similarity.clone())));
         // Each list ties as a ranked answer does: the more recent row,
         // then natural identity, so the archive's insertion order never
@@ -976,7 +961,7 @@ impl<'a> Compiler<'a> {
             tie_columns.join(", "),
             and_all(where_sql)
         ));
-        let fused = format!("f{}", self.ctes.len() + 1);
+        let fused = format!("f{}", self.next_number());
         self.ctes.push(format!(
             "{fused} AS MATERIALIZED (SELECT k, CASE WHEN count(n) OVER () = 0 THEN t ELSE \
              -(1.0 / ({FUSION_K} + row_number() OVER (ORDER BY t IS NULL, t, {ties}))) \

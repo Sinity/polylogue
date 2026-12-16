@@ -191,7 +191,7 @@ impl Compiler<'_> {
         let (expression, join, prefix) = match unit {
             Unit::Sessions => {
                 // Each selected session's best message across its logical session.
-                let sessions = format!("n{}", self.ctes.len() + 1);
+                let sessions = format!("n{}", self.next_number());
                 self.ctes.push(format!(
                     "{sessions} AS MATERIALIZED (SELECT xs.pk AS p, {} AS s \
                      FROM (SELECT DISTINCT {}.pk AS pk FROM {selected}) xs)",
@@ -211,7 +211,7 @@ impl Compiler<'_> {
                 )
             }
             Unit::Messages => {
-                let messages = format!("n{}", self.ctes.len() + 1);
+                let messages = format!("n{}", self.next_number());
                 let cte = |selected: &str| {
                     format!(
                         "{messages} AS MATERIALIZED (SELECT xs.pk AS m, {} AS s \
@@ -308,7 +308,9 @@ pub(crate) fn since(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
         // has no known end: it overlaps when it began inside the window,
         // and otherwise may or may not have. Where only matches count, the
         // answered calls are read from the result messages in the window,
-        // a range of message_period, joined back by tool_call_result.
+        // a range of message_period, joined back by tool_call_result (a
+        // CROSS JOIN, so the window's messages lead rather than every
+        // answered call in the archive).
         let call = &x.scope.a.t;
         let start = time::ceil_ms(t.start());
         let result = Aliases {
@@ -322,27 +324,30 @@ pub(crate) fn since(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
             until: None,
         };
         let rm = &result.m;
-        if x.cx.requires_match() {
-            // One set of call keys, read from the window's result messages
-            // and the unanswered calls begun in it, so the window drives the
-            // read and a condition beside it tests only the window's calls.
+        let answered = if x.cx.requires_match() {
             let reached = c.time_test(&reported, window, true);
-            return Ok(format!(
+            format!(
                 "{call}.pk IN (SELECT {call}_rc.pk FROM message {rm} \
-                 JOIN tool_call {call}_rc ON {call}_rc.result_message_id={rm}.id AND {call}_rc.session_pk={rm}.session_pk \
-                 WHERE {reached} \
-                 UNION ALL SELECT {call}_uc.pk FROM tool_call {call}_uc \
-                 WHERE ({call}_uc.result_message_id IS NULL) = 1 AND {call}_uc.at >= {start})"
-            ));
-        }
-        let reached = c.time_test(&reported, window, false);
-        let answered = format!(
-            "(SELECT {reached} FROM message {rm} WHERE {rm}.session_pk={call}.session_pk AND {rm}.id={call}.result_message_id)"
-        );
-        return Ok(format!(
-            "(CASE WHEN {call}.result_message_id IS NOT NULL THEN {answered} \
-             WHEN {call}.at >= {start} THEN 1 END)"
-        ));
+                 CROSS JOIN tool_call {call}_rc ON {call}_rc.result_message_id={rm}.id AND {call}_rc.session_pk={rm}.session_pk \
+                 WHERE {reached})"
+            )
+        } else {
+            let reached = c.time_test(&reported, window, false);
+            format!(
+                "(SELECT {reached} FROM message {rm} WHERE {rm}.session_pk={call}.session_pk AND {rm}.id={call}.result_message_id)"
+            )
+        };
+        return Ok(if x.cx.requires_match() {
+            format!(
+                "(({call}.result_message_id IS NOT NULL AND {answered}) \
+                 OR (({call}.result_message_id IS NULL) = 1 AND {call}.at >= {start}))"
+            )
+        } else {
+            format!(
+                "(CASE WHEN {call}.result_message_id IS NOT NULL THEN {answered} \
+                 WHEN {call}.at >= {start} THEN 1 END)"
+            )
+        });
     }
     Ok(x.scope
         .a

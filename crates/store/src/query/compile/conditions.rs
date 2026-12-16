@@ -413,7 +413,7 @@ impl<'a> Compiler<'a> {
         let scoped = plans && matches!(scope.unit, Unit::Sessions | Unit::Messages);
         let parameter_start = self.parameter_count();
         let param = self.text_param(&match_text);
-        let cte = format!("h{}", self.ctes.len() + 1);
+        let cte = format!("h{}", self.next_number());
         let candidates = format!("{cte}_scope_candidates");
         let hits = |scope| {
             rows(
