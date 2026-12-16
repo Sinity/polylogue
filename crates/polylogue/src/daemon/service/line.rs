@@ -961,13 +961,14 @@ fn resolve(given: LineSubject, rows: &Rows, call: &Call<'_>) -> Result<Selection
         LineSubject::Query(text) => Some(text.clone()),
         _ => None,
     };
-    // A fixed Page placement binds the exact saved result itself.
-    let places_result = matches!(
+    // Fixed placements and rubric runs name the kept result itself.
+    let binds_result = matches!(
         &given,
         LineSubject::Reference(Reference::Result { row: None, .. })
-    ) && matches!(steps, [Step::Save(save)] if save.places() && save.fixed && !save.live);
+    ) && (matches!(steps, [Step::Save(save)] if save.places() && save.fixed && !save.live)
+        || matches!(steps,[Step::Note(note)] if note.kind.as_deref()==Some("rubric_run")));
     let result_rows = matches!(&given, LineSubject::Reference(Reference::Result { .. }))
-        && !places_result
+        && !binds_result
         && (steps.len() > 1 || steps.iter().any(|step| step.access() > ToolAccess::Read));
     // Keeping rows as a saved result retains them; placing them on a page
     // takes their references only.

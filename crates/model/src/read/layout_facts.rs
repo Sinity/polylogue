@@ -131,6 +131,8 @@ pub struct LayoutFacts {
     /// Current observations keyed by the exact annotation revision.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub checks: BTreeMap<String, ClaimCheck>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rubric_progress: BTreeMap<String, RubricProgress>,
     #[serde(default)]
     pub before: Vec<PreparedIndicator>,
     #[serde(default)]
@@ -187,4 +189,11 @@ pub enum ClaimCheck {
         rows: Vec<serde_json::Map<String, serde_json::Value>>,
         more: bool,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RubricProgress {
+    pub rows: u64,
+    pub answered: u64,
+    pub remaining: u64,
 }

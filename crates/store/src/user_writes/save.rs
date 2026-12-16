@@ -67,6 +67,13 @@ pub(super) fn withdrawal_targets(
             let Some(saved) = crate::annotations::get(conn, id)? else {
                 continue;
             };
+            if saved.fact.kind == AnnotationKind::RubricRun {
+                for answer in crate::annotations::rubrics::answers(conn, &saved.fact.reference())? {
+                    if known.insert(answer.clone()) {
+                        all.push(answer);
+                    }
+                }
+            }
             if saved.fact.kind != AnnotationKind::SavedQuery {
                 continue;
             }

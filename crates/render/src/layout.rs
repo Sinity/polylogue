@@ -1125,6 +1125,9 @@ pub(crate) fn event_indicator(event: &polylogue_model::Event) -> Option<(Indicat
 }
 
 fn annotation_data(mut data: serde_json::Value, facts: &LayoutFacts) -> serde_json::Value {
+    if !facts.rubric_progress.is_empty() {
+        data["rubric_progress"] = json!(facts.rubric_progress);
+    }
     if !facts.checks.is_empty() {
         data["checks"] = json!(facts.checks);
     }

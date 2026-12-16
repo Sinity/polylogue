@@ -73,3 +73,7 @@ Systematic agent annotation is a rubric run: annotation lines governed by a rubr
 5. Withdrawing a rubric run's whole set is one withdrawal.
 6. A marker cannot open a rubric run; `::rubric_value` names a rubric revision and a rubric run the same author opened.
 7. **Built-in rubrics:** Python Polylogue's six annotation schemas (`delegation.discourse`, `seed.activity`, `seed.goal-event`, `seed.outcome-evidence`, `seed.knowledge-artifact`, `seed.reusability`) ship as rubric data, resolved by name like built-in saved queries; a rubric of one's own with the same name takes precedence.
+
+Start a run on an existing saved result with `polylogue result:ID note seed.activity --as rubric_run`. The run uses the current local rubric of that name. If the name is built in and has no local definition, starting the run adopts that definition and records the exact revision in the same write.
+
+For each answer, `import-lines` takes a `rubric_value` with the exact run as `origin`, the rubric revision as `derived_from` and the occurrence as `about` (`result:ID#0` for the first row). Two fields on one row count once. A reason for abstaining must contain text. Read the run for answered and remaining counts. Withdrawing the run withdraws its current answers in the same action.

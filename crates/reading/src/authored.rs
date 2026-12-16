@@ -53,20 +53,26 @@ fn direct_annotation(
     visit(record, LayoutFacts::default())
 }
 
-pub(super) fn check_claims(
+pub(super) fn observations(
+    reader: &polylogue_store::Reader<'_>,
     record: &Record,
     facts: &mut LayoutFacts,
     evaluate: &dyn Fn(
         &polylogue_model::annotation::values::Check,
     ) -> polylogue_model::read::ClaimCheck,
-) {
+) -> Result<(), Error> {
     use polylogue_model::{annotation::AnnotationKind, read::ClaimCheck};
     let annotations = match record {
         Record::Authored(row) => row.prepared.effect.annotations.as_slice(),
         Record::Annotation(row) => std::slice::from_ref(&row.annotation),
-        _ => return,
+        _ => return Ok(()),
     };
     for note in annotations {
+        if note.kind == AnnotationKind::RubricRun
+            && let Some(progress) = reader.rubric_progress(note)?
+        {
+            facts.rubric_progress.insert(note.id.clone(), progress);
+        }
         if !matches!(note.kind, AnnotationKind::Claim | AnnotationKind::Finding) {
             continue;
         }
@@ -86,4 +92,5 @@ pub(super) fn check_claims(
         };
         facts.checks.insert(note.id.clone(), result);
     }
+    Ok(())
 }

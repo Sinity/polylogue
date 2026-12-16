@@ -17,6 +17,7 @@ use polylogue_model::{Reference, RevisionReference, Timestamp};
 use serde_json::Value;
 
 mod lines;
+mod rubric;
 pub(crate) use lines::ImportLines;
 
 pub(crate) struct Note;
@@ -30,6 +31,9 @@ impl Verb for Note {
     const ROWS: RowRule = RowRule::Things;
     const ACCESS: ToolAccess = ToolAccess::Write;
     fn run(step: NoteStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
+        if step.kind.as_deref() == Some("rubric_run") {
+            return rubric::start(&step, selection, call);
+        }
         match on_page(&step, selection)? {
             OnPage::Record(page) => super::page::write_record(&step, page, call),
             OnPage::Heading(page) => super::page::write_heading(&step, page, call),
@@ -40,6 +44,10 @@ impl Verb for Note {
         }
     }
     fn would(step: &NoteStep, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
+        if step.kind.as_deref() == Some("rubric_run") {
+            let result = rubric::population(step, selection)?;
+            return Ok(format!("would start rubric {} on {result}", step.text));
+        }
         Ok(match on_page(step, selection)? {
             OnPage::Record(_) => format!("would write the page record {}", selection.described()),
             OnPage::Heading(_) => format!(
