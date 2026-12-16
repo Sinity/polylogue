@@ -225,13 +225,6 @@ const STATED_KEYS: &str =
 const PARENT_CONSUMERS: &str = "SELECT message_id,content_group,content_start
      FROM message_parse INDEXED BY message_parse_apart
      WHERE session_id=?1 AND apart IS NOT NULL AND apart>=?2";
-/// [`PARENT_CONSUMERS`] while the index fills from empty, which leaves
-/// `apart` unset: the same statements from the view it follows.
-const PARENT_CONSUMERS_FILLING: &str = "SELECT p.message_id,p.content_group,p.content_start
-     FROM message_parse p JOIN statement_apart a ON a.pk=p.pk
-     WHERE p.session_id=?1 AND a.apart>=?2";
-/// Whether the index is filling from empty (`index::file::IndexStart`).
-const FILLING: &str = "SELECT EXISTS(SELECT 1 FROM meta WHERE key='index_start')";
 const SHOWN_KEYS: &str = "SELECT m.id,p.message_id,p.session_id FROM message m
      LEFT JOIN message_parse p ON p.pk=m.statement_pk WHERE m.session_pk=?1";
 
@@ -248,7 +241,6 @@ pub(crate) fn statement_reads() -> Vec<String> {
         SHARED_PIECES,
         STATED_KEYS,
         PARENT_CONSUMERS,
-        PARENT_CONSUMERS_FILLING,
         SHOWN_KEYS,
         BY_PK.as_str(),
         SHOWN_ROW,
@@ -334,14 +326,7 @@ pub(super) fn visit_stated_keys(
     };
     let (sql, args) = match scope {
         MessageScope::Whole => (STATED_KEYS, params![session]),
-        _ => {
-            let sql = if conn.exists(FILLING, [])? {
-                PARENT_CONSUMERS_FILLING
-            } else {
-                PARENT_CONSUMERS
-            };
-            (sql, params![session, reach])
-        }
+        _ => (PARENT_CONSUMERS, params![session, reach]),
     };
     let mut query = conn.prepare_cached(sql)?;
     let mut rows = query.query(args)?;
@@ -558,17 +543,6 @@ fn store_claim(tx: &Connection, existing: &MessageStatement, old: Option<i64>) -
     Ok(())
 }
 
-/// Sets every statement's `apart` at the end of a fill from empty, which
-/// left it unset; only the few statements that stand apart are written.
-pub(crate) fn fill_statements_apart(conn: &Connection) -> Result<usize> {
-    Ok(conn.execute(
-        "UPDATE message_parse SET apart=a.apart FROM statement_apart a
-         WHERE a.pk=message_parse.pk AND a.apart IS NOT NULL
-           AND message_parse.apart IS NOT a.apart",
-        [],
-    )?)
-}
-
 pub(super) fn set_membership(
     tx: &Connection,
     statement_pk: i64,
@@ -765,7 +739,6 @@ fn withdraw(
     touch(existing, touched);
     touch_member(tx, existing, touched)?;
     touched.released_groups.insert(existing.stored.group);
-    touched.withdrawn_members.extend(existing.message_pk);
     parses::release_text_keys(touched, &existing.text_keys)?;
     tx.prepare_cached("DELETE FROM message_parse WHERE pk=?1")?
         .execute([existing.pk])?;

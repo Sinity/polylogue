@@ -135,7 +135,6 @@ fn a_replaced_parent_stops_supporting_other_messages_before_recomposition() {
             flush: vec![false],
             derive: vec![false],
             recompute: None,
-            deferred: vec![false],
         },
     );
     let parent_route = |archive| {
@@ -635,7 +634,6 @@ fn blocks_joined_in_a_step_that_reorders_the_chain_take_the_new_order_time() {
             flush: vec![true],
             derive: vec![false],
             recompute: Some((2, "parse")),
-            deferred: vec![false],
         },
     );
     assert_eq!(differences(&reference, &parsed_whole), "");
@@ -2010,7 +2008,7 @@ fn adjacent_replacements_publish_together_and_compose_the_shared_session_once() 
         let head = w.head(input).unwrap();
         let mut batch = four_messages(input, content);
         // A change of session kind affects the precedence of every
-        // statement from this chain. Exercise genuine deferred work, even
+        // statement from this chain. Exercise whole-session composition, even
         // in the batch that loses its outer commit.
         if input != "gate" {
             batch.parse[0].output.sessions[0].kind = SessionKind::Compaction;

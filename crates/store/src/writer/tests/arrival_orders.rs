@@ -200,10 +200,6 @@ struct Schedule {
     flush: Vec<bool>,
     derive: Vec<bool>,
     recompute: Option<(usize, &'static str)>,
-    /// Whether the transactions committed after each arrival leave their
-    /// composition pending. What is pending at the end is composed when the
-    /// writer next opens.
-    deferred: Vec<bool>,
 }
 
 impl Schedule {
@@ -213,7 +209,6 @@ impl Schedule {
             flush: vec![true],
             derive: vec![false],
             recompute: None,
-            deferred: vec![false],
         }
     }
 }
@@ -871,10 +866,6 @@ fn stored(world: &World, ops: &[Op], schedule: &Schedule) -> TestArchive {
         {
             build = build.recompute(group);
         }
-        build
-            .w
-            .writer
-            .defer_composition_for_test(schedule.deferred[n % schedule.deferred.len()]);
         build.arrive(*op);
         if schedule.flush[n % schedule.flush.len()] {
             flushed(&build.w);
@@ -883,22 +874,6 @@ fn stored(world: &World, ops: &[Op], schedule: &Schedule) -> TestArchive {
                 build.w.writer.summarize().unwrap();
             }
         }
-    }
-    build.w.writer.defer_composition_for_test(false);
-    if schedule.deferred.contains(&true) {
-        flushed(&build.w);
-        assert_storage(&build.w, &format!("deferred after {ops:?}"));
-        // Composition left pending covers every session it can change: a
-        // session with no mark shows the rows its statements compose to.
-        let stale = composed_apart_differences(&build.w, true, false);
-        assert!(stale.is_empty(), "unmarked after {ops:?}\n{stale}");
-        build.w = build.w.reopen_after(|_| {});
-        build.w.writer.wait_for_composition().unwrap();
-        let found = composed_apart_differences(&build.w, false, false);
-        assert!(
-            found.is_empty(),
-            "composed after reopening, {ops:?}\n{found}"
-        );
     }
     super::recompute::settled(&build.w);
     assert_storage(&build.w, &format!("after {ops:?}"));
@@ -936,7 +911,6 @@ fn assert_orders_agree(world: &World, orders: &[Vec<Op>]) -> TestArchive {
                     flush: vec![flush],
                     derive: vec![flush],
                     recompute: None,
-                    deferred: vec![false],
                 },
             );
             let found = differences(&reference, &other);
@@ -1954,7 +1928,6 @@ fn same_rows_in_any_order(
                 flush,
                 derive,
                 recompute,
-                deferred: vec![false],
             },
         ),
         // The same order with the summaries derived after every arrival:
@@ -1965,7 +1938,6 @@ fn same_rows_in_any_order(
                 flush: vec![true],
                 derive: vec![true],
                 recompute: None,
-                deferred: vec![false],
             },
         ),
         (
@@ -1974,7 +1946,6 @@ fn same_rows_in_any_order(
                 flush: vec![false],
                 derive: vec![false],
                 recompute: None,
-                deferred: vec![false],
             },
         ),
     ] {
@@ -1985,40 +1956,13 @@ fn same_rows_in_any_order(
     Ok(())
 }
 
-/// The world stored in the generated order, with the composition of the
-/// transactions after the generated arrivals left pending and composed by a
-/// later transaction or the writer's next open, holds the rows of one build
-/// of its final parses.
-fn same_rows_with_composition_deferred(
-    (world, priorities, flush, derive, _): Case,
-    deferred: Vec<bool>,
-) -> std::result::Result<(), TestCaseError> {
-    prop_assume!(!world.ops().is_empty());
-    let reference = built_once(&world);
-    let order = world.ops_by(&priorities);
-    let schedule = Schedule {
-        flush,
-        derive,
-        recompute: None,
-        deferred,
-    };
-    let other = stored(&world, &order, &schedule);
-    let found = differences(&reference, &other);
-    prop_assert!(found.is_empty(), "{:?}, {:?}\n{}", order, schedule, found);
-    Ok(())
-}
-
 /// What differs between the rows the writer's composition stored for each
 /// component of `w` and the rows that component's statements compose to
 /// apart from the writer, on a read connection
 /// ([`crate::writer::session_rows::component`]), as text; empty when
 /// nothing does.
-pub(super) fn composed_apart_differences(
-    w: &TestArchive,
-    unmarked_only: bool,
-    every_seed: bool,
-) -> String {
-    use crate::writer::session_rows::component::{ComposeInput, compose_component, stored};
+fn composed_apart_differences(w: &TestArchive) -> String {
+    use crate::writer::session_rows::component::{compose_component, stored};
     let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
     let names: Vec<String> = conn
         .prepare(
@@ -2032,21 +1976,12 @@ pub(super) fn composed_apart_differences(
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    // With `every_seed`, every session is a seed of its own: the component
+    // Every session is a seed of its own: the component
     // found from any of its sessions must cover what composing it changes.
     let mut found = String::new();
-    let mut covered = BTreeSet::new();
     for name in names {
-        if !every_seed && covered.contains(&name) {
-            continue;
-        }
-        let input = ComposeInput::of(&conn, [name]).unwrap();
-        covered.extend(input.names().iter().cloned());
-        if unmarked_only && input.is_marked() {
-            continue;
-        }
-        let composed = compose_component(&input).unwrap();
-        let held = stored(&conn, &composed).unwrap().rows;
+        let composed = compose_component(&conn, name).unwrap();
+        let held = stored(&conn, &composed).unwrap();
         fn differ<K: Ord + std::fmt::Debug, V: PartialEq + std::fmt::Debug>(
             what: &str,
             composed: &BTreeMap<K, V>,
@@ -2089,10 +2024,9 @@ fn composition_apart_gives_the_stored_rows(
         flush,
         derive,
         recompute: None,
-        deferred: vec![false],
     };
     let w = stored(&world, &order, &schedule);
-    let found = composed_apart_differences(&w, false, true);
+    let found = composed_apart_differences(&w);
     prop_assert!(found.is_empty(), "{:?}, {:?}\n{}", order, schedule, found);
     Ok(())
 }
@@ -3412,23 +3346,6 @@ proptest! {
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
-
-    /// The same, with the composition of some transactions left pending
-    /// and composed later.
-    #[test]
-    fn any_arrival_order_with_composition_deferred_gives_the_same_rows(
-        case in case(),
-        deferred in prop::collection::vec(any::<bool>(), 8),
-    ) {
-        same_rows_with_composition_deferred(case, deferred)?;
-    }
-
-    /// The same with every transaction's composition left pending: a fresh
-    /// build whose rows are all composed when the writer next opens.
-    #[test]
-    fn any_arrival_order_with_every_composition_deferred_gives_the_same_rows(case in case()) {
-        same_rows_with_composition_deferred(case, vec![true])?;
-    }
 
     /// Composing each component apart from the writer, from its statements
     /// alone, gives the rows the writer's composition stored.

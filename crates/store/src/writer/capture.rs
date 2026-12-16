@@ -184,22 +184,27 @@ pub(crate) const ACTIVITY_AT: &str = "min(coalesce(file_mtime_ns / 1000000, seen
 /// commit in again changes nothing.
 pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64, newest: u64) -> Result<()> {
     debug_assert!(through <= newest);
-    let (after, through, newest) = (after as i64, through as i64, newest as i64);
+    // Group before looking up origins: many revisions and observations can
+    // belong to the same input. Use local commit numbers here, since restored
+    // hook observations retain their original archive's IDs.
     tx.prepare_cached(&format!(
-        "INSERT INTO catch_up_order(input, format, chain, observed_at)
+        "WITH touched AS (
+             SELECT input, {ACTIVITY_AT} AS at FROM inputs.observation
+             WHERE commit_number > ?1 AND commit_number <= ?2
+             UNION ALL
+             SELECT input, {ACTIVITY_AT} FROM inputs.revision
+             WHERE commit_number > ?1 AND commit_number <= ?2
+         ), activity AS (
+             SELECT input, max(at) AS at FROM touched GROUP BY input
+         )
+         INSERT INTO catch_up_order(input, format, chain, observed_at)
          SELECT t.input, i.origin,
                 coalesce((SELECT r.chain FROM inputs.revision r
                           WHERE r.input = t.input AND r.commit_number <= ?3
                           ORDER BY r.number DESC LIMIT 1), 0),
-                coalesce({stated}, max(t.at))
-         FROM (SELECT input, {ACTIVITY_AT} AS at FROM inputs.observation
-               WHERE commit_number > ?1 AND commit_number <= ?2
-               UNION ALL
-               SELECT input, {ACTIVITY_AT} FROM inputs.revision
-               WHERE commit_number > ?1 AND commit_number <= ?2) t
-         JOIN inputs.input i ON i.id = t.input
+                coalesce({stated}, t.at)
+         FROM activity t CROSS JOIN inputs.input i ON i.id = t.input
          WHERE true
-         GROUP BY t.input
          ON CONFLICT(input) DO UPDATE SET chain = excluded.chain, format = excluded.format,
              observed_at = CASE WHEN {stated_now} IS NOT NULL THEN excluded.observed_at
                                 WHEN excluded.observed_at IS NULL THEN observed_at
@@ -209,28 +214,36 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64, newest: 
         stated_now = stated_activity("excluded.input"),
     ))?
     .execute(params![after, through, newest])?;
-    // Side files: the newest path each touched input was observed at, as of
-    // `newest`. An observation's ID starts with its commit number in
-    // fixed-width hex (inputs.sql), so the IDs of commits up to `newest` sort
-    // before `newest + 1` in hex. The newest observation of an input in the
-    // range is its row with the largest ID there (SQLite takes the other
-    // columns from that row); it stands unless the input was observed again
-    // after the range, which the input's index entries answer without
-    // reading its rows. One pass over the range, never a lookup per
-    // observation.
+    // Side-file origins use local, fixed-width commit prefixes. Seek the
+    // observation table directly and use the order rows just written to
+    // discard other origins before sorting paths or searching for later
+    // observations. SQLite takes path_bytes from the row with the largest ID.
+    let origins: Vec<_> = polylogue_sources::origin::ORIGINS
+        .iter()
+        .filter(|origin| origin.side_file.is_some())
+        .map(|origin| origin.name)
+        .collect();
     let observed: Vec<(String, String, Vec<u8>)> = tx
         .prepare_cached(
-            "SELECT o.input, i.origin, o.path_bytes, max(o.id) FROM inputs.observation o
-             JOIN inputs.input i ON i.id = o.input
-             WHERE o.commit_number > ?1 AND o.commit_number <= ?2
+            "SELECT o.input, w.format, o.path_bytes, max(o.id) FROM inputs.observation o
+             CROSS JOIN catch_up_order w ON w.input = o.input
+             WHERE o.id >= ?1 AND o.id < ?2
+               AND w.format IN (SELECT value FROM json_each(?4))
              GROUP BY o.input
-             HAVING NOT EXISTS (SELECT 1 FROM inputs.observation n
-                                WHERE n.input = o.input AND n.id >= printf('%016x', ?2 + 1)
-                                  AND n.id < printf('%016x', ?3 + 1))",
+             HAVING ?2 = ?3 OR NOT EXISTS (
+                 SELECT 1 FROM inputs.observation n
+                 WHERE n.input = o.input AND n.id >= ?2 AND n.id < ?3
+             )",
         )?
-        .query_map(params![after, through, newest], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?
+        .query_map(
+            params![
+                format!("{:016x}", after + 1),
+                format!("{:016x}", through + 1),
+                format!("{:016x}", newest + 1),
+                serde_json::to_string(&origins)?,
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?
         .collect::<rusqlite::Result<_>>()?;
     let mut side_files_changed = false;
     for (input, origin, path) in observed {

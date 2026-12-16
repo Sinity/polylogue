@@ -261,10 +261,12 @@ impl Worker {
             let result = crate::timing::time(crate::timing::TimedStage::Summarize, || {
                 self.pass(every, large_requests)
             });
-            waiting_left = self
-                .conn
-                .as_ref()
-                .is_some_and(|conn| crate::summary::any_waiting(conn).unwrap_or(false));
+            waiting_left = self.conn.as_ref().is_some_and(|conn| {
+                // An explicit flush during a fill may have raced a new
+                // batch. Only the fill completion should start a background pass.
+                crate::summary::any_waiting(conn).unwrap_or(false)
+                    && matches!(crate::index::file::IndexStart::recorded(conn), Ok(None))
+            });
             for waiting in waiting {
                 match waiting {
                     SummaryWaiter::Summarize(reply) => {

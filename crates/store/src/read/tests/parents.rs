@@ -506,3 +506,69 @@ fn continuation_and_resume_use_the_recorded_branch_point() {
         }
     }
 }
+
+/// Exercise a single connected history at two database sizes. An append
+/// beyond the fork cannot change any inherited prefix.
+#[test]
+#[ignore = "large index qualification"]
+fn a_hundred_thousand_linked_messages_keep_append_work_local() {
+    use crate::fixture::writer::{prose, sid};
+    use polylogue_model::{Session, SessionKind};
+    fn cost(sessions: u32) -> u64 {
+        let mut w = WriterArchive::new();
+        for start in (0..sessions).step_by(5) {
+            w.write_many_linked(
+                (start..start + 5)
+                    .map(|i| {
+                        let name = format!("branch{i}");
+                        let links = if i == 0 {
+                            Vec::new()
+                        } else {
+                            vec![fork(
+                                &format!("branch{}", i - 1),
+                                &name,
+                                Some(&format!("claude-code:branch{}-p999", i - 1)),
+                            )]
+                        };
+                        let rows = (0..1000)
+                            .flat_map(|j| prose(&name, j, i64::from(i * 1000 + j), "question"))
+                            .collect();
+                        (Session::new(sid(&name), SessionKind::Main), rows, links)
+                    })
+                    .collect(),
+            );
+        }
+        let pool = w.reads().unwrap();
+        let leaf = sid(&format!("branch{}", sessions - 1));
+        let inherited = || {
+            let reader = pool.reader().unwrap();
+            let selected = reader.select_messages(&leaf, true).unwrap();
+            assert!(selected.parents().complete());
+            let mut n = 0;
+            selected
+                .visit(Default::default(), |m| {
+                    assert_eq!(m.text(), "question");
+                    n += 1;
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+            assert_eq!(n, sessions * 1000);
+        };
+        inherited();
+        let before = crate::writer::record().vm_steps;
+        w.write("branch0", prose("branch0", 1000, 200_000, "after fork"));
+        let steps = crate::writer::record().vm_steps - before;
+        inherited();
+        assert_eq!(
+            w.rows("SELECT count(*) AS n FROM message")[0]["n"],
+            sessions * 1000 + 1
+        );
+        steps
+    }
+    let small = cost(10);
+    let large = cost(100);
+    assert!(
+        small > 0 && large <= small * 2,
+        "{small} versus {large} steps"
+    );
+}

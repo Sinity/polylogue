@@ -177,17 +177,13 @@ pub(crate) struct StatusSnapshot {
     read_end: std::sync::Mutex<Option<(std::time::Instant, std::time::Duration)>>,
 }
 
-/// A parsed file can still be waiting for composition to publish its
-/// session. Until then a missing session is not evidence that it ended.
+/// Until stored files are parsed, a missing session need not have ended.
 fn shows_catch_up(missing: &[Missing]) -> bool {
     use polylogue_model::missing::MissingKind;
     missing.iter().any(|item| {
         matches!(
             item.kind,
-            MissingKind::FilesNotRead
-                | MissingKind::FilesReadAgain
-                | MissingKind::IndexBuilding
-                | MissingKind::Composition
+            MissingKind::FilesNotRead | MissingKind::FilesReadAgain | MissingKind::IndexBuilding
         )
     })
 }

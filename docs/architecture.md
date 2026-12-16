@@ -247,8 +247,7 @@ Three invariants hold at every commit. No row of the archive names bytes that
 are not yet synced to disk, and no store returns before `inputs.db` knows its blob. Every
 parse in the index is the parse of its chain's bytes up to the length its
 state names. A session's rows equal the composition of the parses present,
-or the session is marked pending in `compose_pending` and reads say so;
-either way every composed row names a statement present and content still
+and every composed row names a statement present and content still
 stored ([composition](#composition)).
 
 A stop at any instant, a crash or a kill, leaves at most these states, and
@@ -259,7 +258,7 @@ the normal start continues from each:
 | a segment tail past the last recorded blob | cuts it when the segment opens; a segment holding more than that tail past the length `inputs.db` names means `inputs.db` is older than its segment (put back from a copy), and the open stops, naming both lengths, without cutting anything ([operations](operations.md#restoring-one-archive-file)) |
 | a blob recorded that no extent cites yet | keeps it: the resumed store finds the blob and does not store it again |
 | the archive ahead of the index: a chain stored further than its parse, or archive rows the index has not taken in | catch-up parses on from where each parse ends; a parse is a function of the bytes, so the rows are those an uninterrupted run would have written |
-| sessions waiting for their composition, their session summary, or texts for their search entries | the composition thread composes the marked sessions from the start; the summary worker and the search writer continue, newest first |
+| sessions waiting for their summary, or texts for their search entries | the summary worker and the search writer continue, newest first |
 | a source cursor behind its committed bytes | re-reads and finds the bytes already stored |
 | one step of a multi-file action done, the next not (a bundle's records partly restored, a query object no request cites yet) | the next start repeats the action; each step finds what it already wrote and writes nothing twice |
 | an export's parse between deliveries | the scan is repeated and deliveries continue after the last committed one |
@@ -474,38 +473,14 @@ store's module documentation, not of this page.
   whatever order they arrived: with every message composed from its
   statements, the same inputs give the same index, row for row
   ([testing](testing.md#properties)).
-- **Composed rows may trail the statements.** A transaction can commit its
-  statements without composing the session rows they change, a pending
-  contract like summaries and search. It then marks the sessions those rows
-  belong to in `compose_pending`, by stated and shown ID, including every
-  session reached through aliases, shared message IDs, links, copied
-  prefixes and call outcomes. It deletes only the composed rows that select
-  a statement it withdrew, so the deferred foreign keys from `message`,
-  `message_route` and `event` to their statements still hold at commit, and
-  it keeps the content groups withdrawn or replaced statements named in
-  `compose_released` until composition applies: a stale block never names
-  freed content, and a block row keeps its text. A read of one marked
-  session, its header, title, parents or reference text reports it pending
-  (`Composing`), not empty or missing; other replies list the sessions
-  being composed among what they are missing (`composition`), and status
-  counts them. A marked session
-  is composed with its component, every session its rows can read or move,
-  from the statements present at a read snapshot, without reading any
-  composed row; the writer then writes the difference from the stored
-  rows in one transaction with the session summaries, unless a mark of the
-  component moved since the snapshot (`marked_at`), in which case the
-  result is discarded and the marks stay. This gives the rows composing
-  each transaction in turn would have given. A composition thread beside
-  the writer does this: woken after each commit that leaves a mark, it
-  finds the marked components on one snapshot and composes them in the
-  parse workers lent to the writer, each on its own snapshot, and sends
-  the rows to the writer, which applies them between its batches. A
-  writer lent workers (an index being built) commits every batch with its
-  composition pending; other writers compose at once, incrementally, and
-  documents and events no session states are always composed at once. An
-  index being built is selected only once nothing is marked. At start the
-  thread composes what an earlier run left marked; a component whose
-  composition fails stays marked and is tried again once its marks move.
+- **The writer composes changed destinations before committing.** This
+  applies during the initial fill as well as to a live append. A change to
+  a parent edge can affect statements in other sessions. The sparse
+  `message_parse_apart` index identifies statements whose displayed owner
+  or selected content differs from their own. Membership, selection and
+  alias changes update it in the same transaction. A new statement starts
+  without an owner. A binding change can still require visiting all the
+  affected names.
 - **A session and its transcript commit together.** Once the writer has
   composed a session's rows it resolves duplicates and active paths,
   including any paths through changed messages in other sessions. It writes
@@ -610,10 +585,12 @@ boundaries; a growing file is committed in steps, and each record lies whole
 inside one transaction.
 
 - **What a reader sees.** Nothing of an open batch until it commits, then
-  all of it at once: never part of a group. A batch's session rows commit
-  with it or its sessions read as pending until a later commit composes
-  them ([composition](#composition)). Summaries and search entries are
-  computed from committed rows, so they follow a batch by one commit.
+  all of it at once. A batch's session rows commit with its parse state
+  ([composition](#composition)). Summaries and search entries are
+  computed from committed rows. Search can run while the writer fills an
+  empty index. Background summary folds wait until the first walk finishes,
+  including after a restart. Explicit summary requests still run during
+  the fill.
 - **When a batch commits.** At once when someone waits for it: a live
   capture, an import finishing or failing, a flush, a waiting reader, a
   stop. A live change arriving during catch-up joins the open batch and
@@ -626,9 +603,10 @@ inside one transaction.
   (alternate text and its search entries, import membership, the inputs'
   activity order) is applied by the index writer from the commits after the
   positions it keeps.
-- **The log stays bounded.** After a large commit the write-ahead log is
-  copied into the index file and emptied while the writer holds back work
-  nobody waits for. A reader that lasts very long (a query with no deadline)
+- **The log stays bounded.** After a large commit a passive checkpoint copies
+  the committed prefix while leaving the writer free to take requests.
+  When a reader pins an older snapshot, the writer retries after another
+  interval of log growth or at the log limit. A reader that lasts very long (a query with no deadline)
   can keep the log growing until it ends; Polylogue does not end such a
   reader. The thresholds are in `crates/store/src/writer/log_copy.rs`.
 - **The parser for stored bytes** is selected from the archive's format and

@@ -709,3 +709,47 @@ fn one_step_stating_an_event_under_a_copy_and_the_session_writes_one_row() {
         )
     );
 }
+
+#[test]
+fn repeated_statements_select_the_last_value_and_never_reuse_withdrawn_keys() {
+    let w = test_archive();
+    let mut events = (0..205)
+        .map(|i| stated("first", 1_000 + i, (0, 10)))
+        .collect::<Vec<_>>();
+    events.push(stated("adjacent", 2_000, (10, 20)));
+    events.push(stated("distant", 3_000, (20, 30)));
+    let mut read = stating("chain", Route::Live, events);
+    let rows_in_step = &mut read.parse[0].output.events;
+    for (i, event) in rows_in_step.iter_mut().take(205).enumerate() {
+        event.id = Some(format!("{i:064x}"));
+    }
+    rows_in_step[205].id = Some(format!("{:064x}", 204));
+    rows_in_step[206].id = Some(format!("{:064x}", 0));
+    w.store_reading(read, Some(&SOURCE_RECORD)).unwrap();
+    let selected = rows(
+        &w,
+        "SELECT p.kind, count(*) AS n FROM event_parse p JOIN event e ON e.statement_pk=p.pk
+         WHERE p.kind=e.kind AND p.at=e.at AND p.event_id=e.id GROUP BY p.kind ORDER BY p.kind",
+    );
+    assert_eq!(
+        selected,
+        [
+            json!({"kind": "adjacent", "n": 1}),
+            json!({"kind": "distant", "n": 1}),
+            json!({"kind": "first", "n": 203}),
+        ]
+    );
+    let high = rows(&w, "SELECT max(pk) AS high FROM event_parse")[0]["high"]
+        .as_i64()
+        .unwrap();
+    replace(&w, stating("chain", Route::Live, vec![]));
+    assert!(rows(&w, STATEMENTS).is_empty());
+    replace(
+        &w,
+        stating("chain", Route::Live, vec![stated("new", 4_000, (0, 10))]),
+    );
+    let shown = rows(&w, "SELECT statement_pk,kind FROM event");
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0]["kind"], "new");
+    assert!(shown[0]["statement_pk"].as_i64().unwrap() > high);
+}

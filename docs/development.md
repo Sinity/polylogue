@@ -160,6 +160,16 @@ Normal journal priorities are error, warning and information. Set `POLYLOGUE_LOG
 
 The reader benchmark compares stable SQL views in ordered pages and records each view's row counts. Use `bench readers --sessions 0 --every-session` when checking stable views and the standard reader probes without reading full transcripts. This uses two already settled archive copies.
 
+Set `POLYLOGUE_WRITER_PROFILE` to a private output file for a measured
+daemon run. The daemon replaces the JSON file every two seconds and on
+exit. Each statement has its unexpanded SQL, query plan, total VM steps,
+execution count, elapsed microseconds and a latency histogram. Each bin
+ends just below the corresponding `elapsed_below_us` value. The final bin
+has no upper bound. The first write to `main.meta` measures transaction
+acquisition including lock waits. The busy handler separately totals its
+sleep time and retries. Run timing comparisons with the same profiling
+settings on both sides.
+
 Set `POLYLOGUE_TIMING_WORKERS` to print pipeline stage and worker CPU times at daemon exit; `bench` sets it and copies those lines into the results. On GNU/Linux this also prints C allocator statistics.
 
 ## Shared crates

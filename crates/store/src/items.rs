@@ -503,7 +503,6 @@ impl Reader<'_> {
     /// counted.
     pub fn own_message_count(&self, id: &SessionId) -> Result<Option<u64>> {
         let conn = self.conn()?;
-        crate::read::require_composed(conn, &id.to_string())?;
         Ok(conn
             .prepare_cached("SELECT message_count FROM session WHERE id = ?1")?
             .query_row([id.to_string()], |row| row.get::<_, Option<i64>>(0))
