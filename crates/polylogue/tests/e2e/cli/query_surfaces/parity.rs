@@ -193,7 +193,10 @@ fn footer(html: &str) -> (String, String) {
             .replace("&amp;", "&");
         let target: Value = serde_json::from_str(&decoded).unwrap();
         let form = &target["forms"][0];
-        if target["label"] == "page" {
+        if target["label"] != "page" {
+            continue;
+        }
+        if form["label"] == "CLI command" {
             line = Some(form["text"].as_str().unwrap().to_owned());
         }
         if form["label"] == "MCP call" {
