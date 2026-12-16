@@ -183,6 +183,92 @@ fn session(id: &str) -> Session {
     Session::new(SessionId::parse(id).unwrap(), SessionKind::Main)
 }
 
+#[test]
+fn measured_and_visible_web_usage_stay_separate() {
+    let mut w = WriterArchive::new();
+    for (id, metered) in [
+        ("chatgpt:estimated", false),
+        ("chatgpt:measured", true),
+        ("claude-code:unmeasured", false),
+    ] {
+        let mut answer = message_in(
+            id,
+            &format!("{id}-answer"),
+            Role::Assistant,
+            T0 + 1,
+            vec![Block::Text {
+                text: "cedar".into(),
+            }],
+        );
+        answer.model = Some("claude-opus-4-1".into());
+        if metered {
+            answer.usage = tokens(10, 0, Some(5), 8);
+        }
+        w.write_session(
+            session(id),
+            vec![
+                message_in(
+                    id,
+                    &format!("{id}-prompt"),
+                    Role::User,
+                    T0,
+                    vec![Block::Text { text: "oak".into() }],
+                ),
+                answer,
+            ],
+        );
+    }
+    let pool = w.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let report = usage(&reader, &Selection::default()).unwrap();
+    assert_eq!(report.tokens.input.tokens, 10);
+    assert_eq!(report.tokens.output.tokens, 8);
+    assert_eq!(report.assumed_cache_lifetime, 1);
+    let estimate = report.estimated.unwrap();
+    assert_eq!(estimate.sessions, 1);
+    assert_eq!(estimate.validity, "estimated");
+    assert!(!estimate.cost_complete);
+    assert_eq!(
+        estimate.input,
+        polylogue_model::read::estimate_tokens("oak") as u64
+    );
+    assert_eq!(
+        estimate.output,
+        polylogue_model::read::estimate_tokens("cedar") as u64
+    );
+    assert!(estimate.api_cost.is_some());
+    assert!(
+        usage(&reader, &only(&w, "chatgpt:measured"))
+            .unwrap()
+            .estimated
+            .is_none()
+    );
+}
+
+#[test]
+fn an_explicit_zero_long_lifetime_is_not_an_assumption() {
+    let mut w = WriterArchive::new();
+    let mut counts = tokens(10, 0, Some(5), 8);
+    counts.cache_write_long = Some(0);
+    w.write_session(
+        session("claude-code:known"),
+        vec![model_message(
+            "claude-code:known",
+            "claude-code:answer",
+            "claude-opus-4-1",
+            T0,
+            &counts,
+        )],
+    );
+    let pool = w.reads().unwrap();
+    assert_eq!(
+        usage(&pool.reader().unwrap(), &Selection::default())
+            .unwrap()
+            .assumed_cache_lifetime,
+        0
+    );
+}
+
 fn in_dir(id: &str, cwd: &str) -> Session {
     Session {
         cwd: vec![cwd.into()],
