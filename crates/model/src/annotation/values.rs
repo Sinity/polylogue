@@ -805,14 +805,14 @@ pub fn decode(
 
 pub enum Expectation {
     Rows(bool),
-    Count(Comparison),
-    Aggregate(Comparison),
+    Count(NumericTest),
+    Aggregate(NumericTest),
 }
-pub struct Comparison {
+pub struct NumericTest {
     bound: serde_json::Number,
     matches: fn(std::cmp::Ordering) -> bool,
 }
-impl Comparison {
+impl NumericTest {
     pub fn holds(&self, observed: &serde_json::Number) -> bool {
         (self.matches)(number::compare(observed, &self.bound))
     }
@@ -847,7 +847,7 @@ impl Check {
                 {
                     return Err("count expectation needs a nonnegative whole number".into());
                 }
-                let comparison = Comparison { bound, matches };
+                let comparison = NumericTest { bound, matches };
                 Ok(if *mode == "count" {
                     Expectation::Count(comparison)
                 } else {
