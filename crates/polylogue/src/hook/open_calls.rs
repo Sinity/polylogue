@@ -215,13 +215,15 @@ impl OpenCalls {
         }
         let mut processes = self.processes.locked();
         let process = processes.entry(key.clone()).or_default();
-        if !process.read(&self.directory, key).ok()? {
-            // The active file was replaced or truncated. Rebuild the open
-            // calls from the complete lines still present.
+        if let Err(error) = process.refresh(&self.directory, key) {
+            // A partial spool read cannot establish a session for a write.
             *process = Process::default();
-            if !process.read(&self.directory, key).ok()? {
-                return None;
-            }
+            polylogue_store::log!(
+                warning,
+                "reading hook calls for process {}: {error}",
+                key.pid()
+            );
+            return caller.harness.clone().map(OpenCall::Undecided);
         }
         let selected = match (&caller.tool_call_id, &caller.tool_command) {
             (Some(tool), _) => process.calls.get(tool).map(|open| open.call.clone()),
@@ -254,6 +256,19 @@ impl OpenCalls {
 }
 
 impl Process {
+    fn refresh(&mut self, directory: &Path, key: &ProcessKey) -> io::Result<()> {
+        if self.read(directory, key)? {
+            return Ok(());
+        }
+        // The active file was replaced or truncated. Rebuild from the
+        // complete lines still present, never from the old process state.
+        *self = Self::default();
+        if !self.read(directory, key)? {
+            return Err(io::Error::other("hook spool changed during reread"));
+        }
+        Ok(())
+    }
+
     fn read(&mut self, directory: &Path, key: &ProcessKey) -> io::Result<bool> {
         let pid = key.pid();
         let mut events = Vec::new();

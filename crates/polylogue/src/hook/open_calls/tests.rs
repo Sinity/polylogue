@@ -35,6 +35,20 @@ fn now_ns() -> String {
 }
 
 #[test]
+fn an_unreadable_spool_cannot_attribute_an_mcp_write_to_the_startup_session() {
+    let directory = tempfile::tempdir().unwrap();
+    let pid = std::process::id();
+    let path = spool::path(directory.path(), &ProcessKey::for_pid(pid));
+    std::fs::create_dir_all(path).unwrap();
+    let registry = OpenCalls::new(directory.path().into());
+    let mut caller = caller_details(Some("read"));
+    caller.harness_pid = Some(pid);
+    let author = registry.author(&caller, Via::Mcp);
+    assert!(author.session.is_none());
+    assert_eq!(author.authorship.author.to_string(), "agent:claude-code");
+}
+
+#[test]
 fn a_persistent_mcp_connection_follows_the_latest_start_of_its_parent() {
     let directory = tempfile::tempdir().unwrap();
     let pid = std::process::id();

@@ -239,7 +239,8 @@ impl Reader<'_> {
         let Some(pk) = self.session_pk(id)? else {
             return Ok(None);
         };
-        let location: Option<(String,String)> = self.conn()?.prepare_cached(&format!(
+        // Plans have no shared tool action. These tools replace the whole plan.
+        let location: Option<(String, String)> = self.conn()?.prepare_cached(&format!(
             "SELECT m.id, coalesce(b.source_position,cast(b.position AS TEXT)) AS ordinal
              FROM tool_call t JOIN block b ON b.pk=t.call_block_pk
              JOIN message m ON m.pk=b.message_pk
