@@ -110,6 +110,7 @@ fn run_install(startup: &crate::config::Startup, words: &[&str]) -> (ExitCode, V
     let mut output = Vec::new();
     let exit = install_with_output(
         &parsed,
+        &serde_json::from_value(parsed.request.arguments.clone()).unwrap(),
         startup,
         true,
         &mut output,
@@ -224,6 +225,7 @@ fn install_harness_dry_run_prints_every_file_and_writes_nothing() {
         let mut text = Vec::new();
         install_with_output(
             &parsed,
+            &serde_json::from_value(parsed.request.arguments.clone()).unwrap(),
             &startup,
             false,
             &mut text,
