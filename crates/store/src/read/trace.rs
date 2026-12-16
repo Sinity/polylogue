@@ -65,7 +65,7 @@ row! {
         const FOR_PATH = "SELECT m.id AS message, coalesce(b.source_position,cast(b.position AS TEXT)) AS ordinal, t.command
             FROM tool_call t JOIN block b ON b.pk=t.call_block_pk JOIN message m ON m.pk=b.message_pk
             WHERE t.outcome='ok' AND t.command GLOB 'git show *'
-              AND substr(t.command,-length(?1)-1)=':' || ?1
+              AND instr(t.command, ?1)>0
             ORDER BY m.at DESC, m.id DESC, b.position DESC";
     }
 }
@@ -79,30 +79,39 @@ impl Reader<'_> {
         commit: Option<&str>,
         line: usize,
     ) -> Result<Option<TraceCard>> {
-        use polylogue_model::{Block, ToolOutcome};
-        if line == 0
-            || path.is_empty()
-            || !path
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"/_.-".contains(&c))
-        {
-            return Ok(None);
+        if line == 0 || path.is_empty() {
+            return Err(StoreError::ReferenceUnavailable {
+                reference: format!("file:{path}#L{line}"),
+                reason: "a file trace needs a path and a positive line number".into(),
+            });
         }
         let mut reads = BTreeMap::new();
         for read in self.conn()?.all(&FileRead::FOR_PATH, [path])? {
             self.check()?;
-            let Some((hash, file)) = read
-                .command
-                .strip_prefix("git show ")
-                .and_then(|spec| spec.split_once(':'))
-            else {
+            let Some(spec) = read.command.strip_prefix("git show ") else {
                 continue;
             };
-            if file != path
-                || !matches!(hash.len(), 40 | 64)
+            let Some((hash, _)) = spec.trim_start_matches(['\'', '"']).split_once(':') else {
+                continue;
+            };
+            if !matches!(hash.len(), 40 | 64)
                 || !hash.bytes().all(|c| c.is_ascii_hexdigit())
                 || commit.is_some_and(|wanted| !wanted.eq_ignore_ascii_case(hash))
             {
+                continue;
+            }
+            // Compare a single literal argument. A pipeline, substitution or
+            // redirect can change the returned lines.
+            let object = format!("{hash}:{path}");
+            let literal = (path
+                .chars()
+                .all(|c| c.is_alphanumeric() || "/_.-".contains(c))
+                && spec == object)
+                || (!path.contains('\'')
+                    && (spec == format!("'{object}'") || spec == format!("{hash}:'{path}'")))
+                || (!path.contains(['"', '$', '`', '\\'])
+                    && (spec == format!("\"{object}\"") || spec == format!("{hash}:\"{path}\"")));
+            if !literal {
                 continue;
             }
             let ordinal = read
@@ -112,45 +121,12 @@ impl Reader<'_> {
             let Some(pair) = self.message_tool_pair(&read.message, ordinal)? else {
                 continue;
             };
-            let Block::ToolCall {
-                tool: Some(tool),
-                command: Some(command),
-                run_by_script: false,
-                ..
-            } = &pair.call.block
-            else {
+            let Some((command, stdout)) = pair.result.as_ref().and_then(|result| {
+                polylogue_sources::claude_code::blocks::bash_stdout(&pair.call.block, &result.block)
+            }) else {
                 continue;
             };
-            let Some(Block::ToolResult {
-                outcome: ToolOutcome::Ok,
-                output: Some(text),
-                data,
-                ..
-            }) = pair.result.as_ref().map(|result| &result.block)
-            else {
-                continue;
-            };
-            // Bash returns plain output or separate stdout. Other harnesses
-            // may prepend timing and token counts, changing every line number.
-            if command != &read.command || tool != "Bash" {
-                continue;
-            }
-            let stdout = match data {
-                None => text.as_str(),
-                Some(value) => {
-                    let Some(stdout) = ["/stdout", "/toolUseResult/stdout", "/content/stdout"]
-                        .into_iter()
-                        .find_map(|key| value.pointer(key).and_then(|value| value.as_str()))
-                    else {
-                        continue;
-                    };
-                    stdout
-                }
-            };
-            if stdout.contains("<persisted-output>")
-                || stdout.contains("<output-truncated>")
-                || stdout.lines().nth(line - 1).is_none()
-            {
+            if command != read.command || stdout.lines().nth(line - 1).is_none() {
                 continue;
             }
             reads

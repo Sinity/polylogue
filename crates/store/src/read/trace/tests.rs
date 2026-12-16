@@ -400,6 +400,9 @@ fn trace_file_line_names_read_commit() {
     let read = format!("git show {head}:src/lib.rs");
     for (n, command, success) in [
         (1, read.clone(), true),
+        (5, format!("git show '{head}:my notes.md'"), true),
+        (6, format!("git show {head}:notatki/żółć.md"), true),
+        (7, format!(r#"git show {head}:"other notes.md""#), true),
         (2, "git show HEAD:src/lib.rs".into(), true),
         (3, format!("{read} | head -1"), true),
         (4, format!("git show {}:src/lib.rs", "f".repeat(40)), false),
@@ -411,6 +414,16 @@ fn trace_file_line_names_read_commit() {
     }
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let reader = pool.reader().unwrap();
+    for path in ["my notes.md", "notatki/żółć.md", "other notes.md"] {
+        let found = reader.file_line_trace(path, None, 2).unwrap().unwrap();
+        assert_eq!(
+            found.item,
+            Reference::File {
+                path: path.into(),
+                commit: head.into()
+            }
+        );
+    }
     let trace = reader
         .file_line_trace("src/lib.rs", None, 2)
         .unwrap()
