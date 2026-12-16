@@ -390,6 +390,7 @@ fn restart_after_kill_at_storage_points() {
             "write.archive_sync",
             "write.batch_commit",
             "write.catch_up_rows",
+            "write.composing",
             "write.coverage",
             "write.enqueued",
             "write.index_commit",
