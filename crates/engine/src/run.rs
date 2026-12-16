@@ -325,7 +325,9 @@ impl Engine {
     fn end_tasks(&mut self, report: &mut Report) {
         self.pool.end_tasks();
         // Their results are taken so that what they stored is counted.
-        let _ = self.step_as(report, false, true);
+        if let Err(error) = self.step_as(report, false, true) {
+            report.errors.push(Failure::of(&error));
+        }
         self.commit(report);
     }
 
@@ -450,9 +452,11 @@ impl Engine {
         // The stop request wakes a waiting loop.
         let stop = self.archive.stop().clone();
         let wake = tx.clone();
-        let _stop_wake = stop.on_cancel(move || {
-            let _ = wake.send(LoopMsg::Stop);
-        });
+        let _stop_wake: polylogue_store::cancellation::CancellationWake =
+            stop.on_cancel(move || {
+                // A dropped inbox means the loop already stopped.
+                wake.send(LoopMsg::Stop).ok();
+            });
         // Watching a large tree of sources takes seconds, and requests need
         // none of it: the daemon serves first. The first walk runs after the
         // watches exist, so nothing written meanwhile is missed.
@@ -585,7 +589,8 @@ impl Engine {
                     summaries = Some(self.writer.completion_commits_with_wake(
                         polylogue_store::completion::CommittedParts::CONTENT,
                         move || {
-                            let _ = wake.try_send(LoopMsg::Changed);
+                            // A queued wake already covers newly committed summaries.
+                            wake.try_send(LoopMsg::Changed).ok();
                         },
                     ));
                     // The last summary may have committed before the
@@ -603,7 +608,7 @@ impl Engine {
                 {
                     // Summaries and search may finish after another input
                     // reached the watcher: the loop looks once more.
-                    let _doing = activity::doing("finishing summaries and search");
+                    let _doing: ActivityGuard = activity::doing("finishing summaries and search");
                     let began = Instant::now();
                     let derived = self.writer.summarize();
                     summary.work.seconds += began.elapsed().as_secs_f64();
@@ -644,7 +649,8 @@ impl Engine {
                 Woke::Message(message) => {
                     if let Some(subscription) = &summaries {
                         // Taking the subscription's cue arms it again.
-                        let _ = subscription.try_recv();
+                        // An empty or closed subscription has nothing to rearm.
+                        subscription.try_recv().ok();
                     }
                     working |= self.answer(message, status, &mut summary, &mut report);
                 }
@@ -751,7 +757,8 @@ impl Engine {
                     .as_ref()
                     .map_or(Ok(()), |parent| parent.check())
                     .and_then(|()| self.store_assistant(*frame, author));
-                let _ = reply.send(outcome);
+                // A disconnected submitter cannot receive the stored frame outcome.
+                reply.send(outcome).ok();
                 true
             }
             LoopMsg::Received(group) => {

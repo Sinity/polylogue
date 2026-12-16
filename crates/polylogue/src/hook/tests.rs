@@ -1313,7 +1313,7 @@ fn a_hook_that_cannot_reach_the_daemon_names_the_cause() {
     let held = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let mut request = Vec::new();
-        let _ = stream.read_to_end(&mut request);
+        stream.read_to_end(&mut request).unwrap();
     });
     let cause = exchange(&silent, &request, HookDeadline::after(budget)).unwrap_err();
     assert_eq!(cause.to_string(), "the daemon did not answer within 50 ms");

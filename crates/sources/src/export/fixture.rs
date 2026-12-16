@@ -18,7 +18,8 @@ pub(crate) fn parse_input(
         let (steps, _) = parser
             .steps(None, bytes, 0, true)
             .map_err(|e| e.to_string())?;
-        let [mut step] = <[_; 1]>::try_from(steps).map_err(|_| "one step expected")?;
+        let [mut step] = <[_; 1]>::try_from(steps)
+            .map_err(|steps| format!("one step expected, got {}", steps.len()))?;
         polylogue_sources::chain_names::settle(
             &mut step.output,
             &mut polylogue_sources::chain_names::NoEarlierRows,

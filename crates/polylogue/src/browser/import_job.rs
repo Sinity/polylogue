@@ -27,14 +27,14 @@ pub fn new_job(
     }
     let since = since
         .map(|text| {
-            let at = text
-                .parse::<jiff::Timestamp>()
-                .or_else(|_| {
-                    text.parse::<jiff::civil::Date>()
-                        .and_then(|d| d.to_zoned(jiff::tz::TimeZone::UTC))
-                        .map(|z| z.timestamp())
-                })
-                .map_err(|_| ChatActionRefusal(polylogue_model::Code::SinceIsADateOrTime))?;
+            let Ok(at) = text.parse::<jiff::Timestamp>().or_else(|_| {
+                text.parse::<jiff::civil::Date>()
+                    .and_then(|d| d.to_zoned(jiff::tz::TimeZone::UTC))
+                    .map(|z| z.timestamp())
+            }) else {
+                // Both parsers failed. Report the accepted forms, not just the last parser's error.
+                return Err(ChatActionRefusal(polylogue_model::Code::SinceIsADateOrTime));
+            };
             Ok(at.as_millisecond())
         })
         .transpose()?;

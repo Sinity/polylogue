@@ -126,7 +126,8 @@ impl Queued {
                 self.path().to_path_buf(),
             );
             move |panic: Option<String>| {
-                let _ = captured.send(Captured::Cut { input, path, panic });
+                // Only the capture loop consumes cuts. Its shutdown ends the task.
+                captured.send(Captured::Cut { input, path, panic }).ok();
             }
         };
         match self {
@@ -139,7 +140,8 @@ impl Queued {
                 work: Box::new(crate::file_capture::FileWork::giving(
                     *file,
                     move |stored| {
-                        let _ = captured.send(Captured::File(Box::new(stored)));
+                        // A stopped loop reads stored files from the archive on its next walk.
+                        captured.send(Captured::File(Box::new(stored))).ok();
                     },
                 )),
                 lost: Box::new(move |panic| cut(Some(panic))),
@@ -287,7 +289,8 @@ impl crate::pool::Work<crate::pool::Context> for CompareWork {
         let captured = self.captured.clone();
         match self.compared.take() {
             Some(compared) => Box::new(move || {
-                let _ = captured.send(Captured::Compared(Box::new(compared)));
+                // An abandoned comparison is repeated on the next walk.
+                captured.send(Captured::Compared(Box::new(compared))).ok();
             }),
             None => {
                 let tell = self.cut.take();
@@ -389,7 +392,8 @@ impl crate::pool::Work<crate::pool::Context> for RolloutWork {
         match self.stored.take() {
             Some(mut stored) => Box::new(move || {
                 stored.answered();
-                let _ = captured.send(Captured::Rollout(stored));
+                // The archive owns the committed rollout even if the loop has exited.
+                captured.send(Captured::Rollout(stored)).ok();
             }),
             None => {
                 let tell = self.cut.take();
@@ -834,7 +838,8 @@ impl Capture {
             let Some(collector) = crate::collectors::of(origin.name) else {
                 continue;
             };
-            let _doing = activity::doing_on("running a collector", origin.name);
+            let _doing: activity::ActivityGuard =
+                activity::doing_on("running a collector", origin.name);
             let spool = self.config.root(origin.root).join(
                 origin
                     .spool_dir()

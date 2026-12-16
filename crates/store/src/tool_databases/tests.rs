@@ -144,7 +144,13 @@ impl Test {
         for suffix in ["", "-journal"] {
             let mut name = path.as_os_str().to_owned();
             name.push(suffix);
-            let _ = fs::remove_file(PathBuf::from(name));
+            if let Err(error) = fs::remove_file(PathBuf::from(name)) {
+                assert_eq!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound,
+                    "removing test database file: {error}"
+                );
+            }
         }
     }
     /// Whether the comparison cache holds an entry for the input.

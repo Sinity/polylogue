@@ -8,7 +8,9 @@ fn now() -> jiff::Timestamp {
 /// A fake `/proc` with processes `(pid, ppid, start, comm)`; each process's
 /// children are listed in its one task's `children` file.
 fn fake_proc(dir: &Path, processes: &[(u32, u32, u64, &str)]) {
-    let _ = std::fs::remove_dir_all(dir);
+    if let Err(error) = std::fs::remove_dir_all(dir) {
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
     for (pid, ppid, start, comm) in processes {
         let base = dir.join(pid.to_string());
         std::fs::create_dir_all(base.join("task").join(pid.to_string())).unwrap();
@@ -899,7 +901,9 @@ fn a_connect_to_an_app_server_that_accepts_nothing_is_bounded() {
     let _waiting = std::os::unix::net::UnixStream::connect(&socket).unwrap();
     let (opened, open) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = opened.send(CodexConnection::open(&socket).is_err());
+        opened
+            .send(CodexConnection::open(&socket).is_err())
+            .unwrap();
     });
     assert_eq!(open.recv_timeout(Duration::from_secs(10)), Ok(true));
 }
@@ -913,7 +917,7 @@ fn a_frame_larger_than_the_limit_is_refused_by_name() {
     let socket = dir.path().join("codex.sock");
     // A binary frame declaring 2^40 bytes, of which none follow.
     let header = vec![0x82, 127, 0, 0, 1, 0, 0, 0, 0, 0];
-    let _server = super::fake_codex::ScriptedServer::start(
+    let _server: super::fake_codex::ScriptedServer = super::fake_codex::ScriptedServer::start(
         &socket,
         vec![super::fake_codex::Script {
             raw: header,

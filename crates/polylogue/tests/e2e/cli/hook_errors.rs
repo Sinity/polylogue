@@ -16,7 +16,7 @@ fn cli_read_shows_hook_error_events_in_every_format() {
     let original = format!("{summary}\n");
     std::fs::write(&source, &original).unwrap();
     let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     // The daemon has caught up: the pass that stored the summary has also
     // derived from it.
     let id = polylogue_model::SessionId::parse("claude-code:hooks").unwrap();

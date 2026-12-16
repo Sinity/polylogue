@@ -187,7 +187,11 @@ impl Tasks {
             }),
             lost: Box::new(move |_| {
                 // A reply that panicked had counted already.
-                let _ = lost.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst);
+                if let Err(previous) =
+                    lost.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                {
+                    assert_eq!(previous, 1, "task answered more than once");
+                }
             }),
         }
     }

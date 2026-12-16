@@ -371,18 +371,20 @@ impl CountsMeasurement {
         // cannot fall between the waiter checking its state and parking.
         let wake = |measurement: Arc<Self>| {
             move || {
-                let _result = measurement.result.locked();
+                let _result: std::sync::MutexGuard<'_, MeasurementResult> =
+                    measurement.result.locked();
                 measurement.ready.notify_all();
             }
         };
         let scope_wake: Arc<scope::ResetWake> = Arc::new(wake(Arc::clone(self)));
         reader.pool.archive.state.scope.on_reset(&scope_wake);
-        let _stop = reader.pool.archive.stop().on_cancel(wake(Arc::clone(self)));
+        let _stop: crate::cancellation::CancellationWake =
+            reader.pool.archive.stop().on_cancel(wake(Arc::clone(self)));
         let thread_stop = crate::cancellation::thread_stop();
-        let _thread_stop = thread_stop
+        let _thread_stop: Option<crate::cancellation::CancellationWake> = thread_stop
             .as_ref()
             .map(|stop| stop.on_cancel(wake(Arc::clone(self))));
-        let _cancel = reader
+        let _cancel: Option<crate::cancellation::CancellationWake> = reader
             .limit
             .as_ref()
             .map(|limit| limit.cancellation.on_cancel(wake(Arc::clone(self))));

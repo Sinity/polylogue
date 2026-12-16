@@ -163,7 +163,7 @@ impl Reader<'_> {
         } else {
             &WalkedText::UNDATED
         };
-        let _ = conn.each(
+        let _flow = conn.each(
             statement,
             params![
                 // The undated statement does not read the time.

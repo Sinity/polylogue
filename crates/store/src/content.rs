@@ -194,7 +194,7 @@ impl Groups {
 }
 
 fn to_i64(n: u64) -> Result<i64> {
-    i64::try_from(n).map_err(|_| StoreError::internal("a piece lies beyond SQLite's range"))
+    crate::to_i64(n, "a piece lies beyond SQLite's range")
 }
 
 /// Pieces left out of a mixed frame. Only the first surviving piece
@@ -219,10 +219,12 @@ impl StoredFrame {
             let mut retained = Vec::new();
             let mut cursor = 0;
             for range in omitted.iter() {
-                let start = usize::try_from(range.start)
-                    .map_err(|_| StoreError::internal("piece offset is too large"))?;
-                let end = usize::try_from(range.end)
-                    .map_err(|_| StoreError::internal("piece offset is too large"))?;
+                let start = usize::try_from(range.start).map_err(|error| {
+                    StoreError::internal(format!("piece offset is too large: {error}"))
+                })?;
+                let end = usize::try_from(range.end).map_err(|error| {
+                    StoreError::internal(format!("piece offset is too large: {error}"))
+                })?;
                 retained.extend(
                     decoded
                         .get(cursor..start)
@@ -444,28 +446,43 @@ struct ReadFile {
 impl ReadFile {
     fn read(&self, at: i64, length: i64) -> Result<Vec<u8>> {
         use std::os::unix::fs::FileExt as _;
-        let missing =
-            || StoreError::stored(0, "a content group's bytes are not in the content file");
-        let path = self.path.as_ref().ok_or_else(missing)?;
-        let at = u64::try_from(at).map_err(|_| missing())?;
-        let mut body = vec![0; usize::try_from(length).map_err(|_| missing())?];
+        let missing = "a content group's bytes are not in the content file";
+        let path = self
+            .path
+            .as_ref()
+            .ok_or_else(|| StoreError::stored(0, missing))?;
+        let at = u64::try_from(at)
+            .map_err(|error| StoreError::stored(0, format!("invalid content offset: {error}")))?;
+        let mut body = vec![
+            0;
+            usize::try_from(length).map_err(|error| StoreError::stored(
+                0,
+                format!("invalid content length: {error}")
+            ))?
+        ];
         let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
         // The file opened first may predate the index's first group, or be
         // the file of an index since built again: it is opened again once.
         for attempt in 0..2 {
             if file.is_none() || attempt == 1 {
-                *file = Some(std::fs::File::open(path).map_err(|_| missing())?);
+                *file = Some(
+                    std::fs::File::open(path)
+                        .map_err(|error| StoreError::stored(0, format!("{missing}: {error}")))?,
+                );
             }
-            if file
+            match file
                 .as_ref()
                 .expect("opened above")
                 .read_exact_at(&mut body, at)
-                .is_ok()
             {
-                return Ok(body);
+                Ok(()) => return Ok(body),
+                Err(error) if attempt == 1 => {
+                    return Err(StoreError::stored(0, format!("{missing}: {error}")));
+                }
+                Err(_) => continue,
             }
         }
-        Err(missing())
+        Err(StoreError::stored(0, missing))
     }
 }
 
@@ -832,7 +849,9 @@ impl Reader {
 
     pub(crate) fn text(&mut self, conn: &Connection, stretch: ContentRange) -> Result<String> {
         Ok(std::str::from_utf8(self.bytes(conn, stretch)?)
-            .map_err(|_| StoreError::stored(0, "a stored text is not valid UTF-8"))?
+            .map_err(|error| {
+                StoreError::stored(0, format!("a stored text is not valid UTF-8: {error}"))
+            })?
             .to_owned())
     }
 }
@@ -885,8 +904,9 @@ fn with_slice<T>(
 
 /// The text at `start..start + length` of the group `body`.
 pub(crate) fn text(body: &[u8], start: i64, length: i64) -> Result<String> {
-    String::from_utf8(slice(body, start, length)?)
-        .map_err(|_| StoreError::stored(0, "a stored text is not valid UTF-8"))
+    String::from_utf8(slice(body, start, length)?).map_err(|error| {
+        StoreError::stored(0, format!("a stored text is not valid UTF-8: {error}"))
+    })
 }
 
 pub(crate) fn decode(body: &[u8]) -> Result<Vec<u8>> {

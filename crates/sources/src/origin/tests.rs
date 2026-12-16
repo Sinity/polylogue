@@ -137,13 +137,13 @@ fn parser_versions_are_declared_names_and_numbers() {
 }
 
 /// The extension's checked-in provider table is the registry's current output;
-/// `cargo xtask extension-providers` rewrites it.
+/// `cargo xtask gen` rewrites it.
 #[test]
 fn extension_origin_table_is_current() {
     assert_eq!(
         include_str!("../../../../extension/src/background/providers.js"),
         extension_providers_module(),
-        "run `cargo xtask extension-providers`"
+        "run `cargo xtask gen`"
     );
 }
 

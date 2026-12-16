@@ -83,7 +83,7 @@ fn cli_read_pages_cover_utf8_once_and_refuse_malformed_and_revoked_cursors() {
     );
     drop(daemon);
     polylogue_testkit::delete_index(&archive);
-    let _rebuilt = start_daemon(&env);
+    let _rebuilt: crate::cli::Daemon = start_daemon(&env);
     wait_status(&env, |status| {
         status["store"]["messages"] == 1 && status["store"]["search_pending"] == 0
     });
@@ -166,7 +166,7 @@ fn printed_kept_read_resumes_the_same_ordinal_after_resave_and_restart() {
     let first: ReadDocument = serde_json::from_slice(&first.stdout).unwrap();
     save("replacement", "messages | sort by id | offset 1");
     drop(daemon);
-    let _reopened = start_daemon(&env);
+    let _reopened: crate::cli::Daemon = start_daemon(&env);
     let mut current = Items::default();
     let current_document: polylogue_model::read::ReadDocument =
         serde_json::from_slice(&read("4000").stdout).unwrap();
@@ -327,7 +327,7 @@ fn cli_flags_and_mcp_arguments_carry_read_budgets_none_zero_and_default() {
         &home,
         &dir.path().join("config"),
     );
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_status(&env, |s| {
         s["store"]["messages"] == 15 && s["store"]["search_pending"] == 0
     });
@@ -619,7 +619,7 @@ fn fixed_read_preserves_separated_repeated_occurrences_across_daemon_restart() {
     );
 
     drop(daemon);
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let resumed = followed_page(&env, next);
     assert_eq!(resumed.document.items, second.document.items);
     let previous = resumed
@@ -711,7 +711,7 @@ fn fixed_1050_references_continue_with_one_run_across_daemon_restart() {
     assert!(first_body.find("marker 1048").unwrap() < first_body.find("marker 1047").unwrap());
 
     drop(daemon);
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let second = followed_page(&env, next);
     assert_ne!(second.document.items, first.document.items);
     let previous = second.document.footer.previous.as_ref().unwrap();

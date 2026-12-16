@@ -273,7 +273,7 @@ pub fn run(
             .build()
             .map_err(|error| HeldNoticeBody::from(format!("signal runtime: {error}")))?;
         let token = tokio_util::sync::CancellationToken::new();
-        let _wake = {
+        let _wake: polylogue_store::cancellation::CancellationWake = {
             let token = token.clone();
             stop.on_cancel(move || token.cancel())
         };

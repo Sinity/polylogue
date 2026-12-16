@@ -306,7 +306,7 @@ fn a_read_deadline_does_not_cancel_a_real_typed_import() {
         &directory.path().join("home"),
         &directory.path().join("config"),
     );
-    let _daemon = crate::cli::start_daemon(&fixture);
+    let _daemon: crate::cli::Daemon = crate::cli::start_daemon(&fixture);
     let path = directory.path().join("conversations.json");
     std::fs::write(
         &path,

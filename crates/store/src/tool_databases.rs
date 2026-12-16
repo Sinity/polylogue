@@ -537,7 +537,8 @@ fn read_rows(
         }
     };
     stopped()?;
-    let _busy = crate::timing::start_stage(crate::timing::TimedStage::Database);
+    let _busy: crate::timing::TimedStageTimer =
+        crate::timing::start_stage(crate::timing::TimedStage::Database);
     let sql_err = |e| DatabaseError::Sqlite(db.to_owned(), e);
     let (source, tables) = open_read(db, stop)?;
     let mut catalog = catalog::Catalog::open(archive, input)?;

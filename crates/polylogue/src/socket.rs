@@ -178,8 +178,10 @@ pub(crate) fn publish_mcp_link(path: &Path, target: &Path) -> io::Result<()> {
     let temporary = path.with_file_name(format!(".polylogue-mcp-{}", uuid::Uuid::now_v7()));
     std::os::unix::fs::symlink(target, &temporary)?;
     let result = std::fs::rename(&temporary, path);
-    if result.is_err() {
-        let _ = std::fs::remove_file(temporary);
+    if result.is_err()
+        && let Err(error) = std::fs::remove_file(temporary)
+    {
+        polylogue_store::log!(warning, "could not remove unpublished MCP link: {error}");
     }
     result
 }
@@ -200,7 +202,8 @@ pub(crate) fn bind(path: &Path) -> io::Result<UnixListener> {
         Ok(listener)
     });
     if result.is_err() {
-        let _ = std::fs::remove_file(&private);
+        // bind can fail before creating the socket. The next bind unlinks any residue.
+        std::fs::remove_file(&private).ok();
     }
     result
 }
