@@ -117,7 +117,8 @@ source = "snapshot"
 description = "Build selected targets"
 exec = ["cargo", "xtask", "build"]
 arguments = "required"
-result = "exit"
+artifact = "rust-binary"
+result = "json"
 
 [operations.doctor]
 source = "snapshot"
