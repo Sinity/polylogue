@@ -467,9 +467,7 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
         (
             K::Judgment,
             Some("accepted"),
-            Some(
-                serde_json::json!({"reason":"supported","blind":{"order":3,"hidden":["author","model"],"seed":"sample-a"}}),
-            ),
+            Some(serde_json::json!({"reason":"supported"})),
         ),
         (
             K::Comparison,
@@ -632,11 +630,6 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
             })),
             K::Judgment => Value::Judgment(Box::new(Judgment {
                 reason: Some("supported".into()),
-                blind: Some(Blind {
-                    order: 3,
-                    hidden: vec!["author".into(), "model".into()],
-                    seed: Some("sample-a".into()),
-                }),
             })),
             K::Comparison => Value::Comparison(Box::new(Comparison {
                 verdict: Verdict::Tie,
@@ -748,10 +741,7 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
                 value: None,
                 confidence: None,
             }))),
-            K::Judgment => Ok(Value::Judgment(Box::new(Judgment {
-                reason: None,
-                blind: None,
-            }))),
+            K::Judgment => Ok(Value::Judgment(Box::new(Judgment { reason: None }))),
             _ => Err(ShapeError {
                 kind: kind.as_str().into(),
                 message: "value is required".into(),
@@ -772,10 +762,7 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
     );
     assert_eq!(
         decode(K::Judgment, Some("accepted"), None),
-        Ok(Value::Judgment(Box::new(Judgment {
-            reason: None,
-            blind: None
-        })))
+        Ok(Value::Judgment(Box::new(Judgment { reason: None })))
     );
     let mut page = serde_json::json!({"title":"Project","layout":"linear","brief":"contents"});
     assert_eq!(

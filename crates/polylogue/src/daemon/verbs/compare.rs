@@ -6,7 +6,7 @@ use crate::{
     protocol::steps::{JudgeStep, ReadStep},
 };
 use polylogue_model::{
-    BlobHash, Block, Reference,
+    BlobHash, Block, Message, MessageId, Reference,
     annotation::{
         AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink,
         values::{BlindComparison, Verdict},
@@ -36,16 +36,6 @@ struct Column {
     reference: Reference,
 }
 fn population(selection: &Selection, seed: Option<u64>) -> Result<Vec<Column>, Failure> {
-    if seed.is_some()
-        && !matches!(
-            selection.given,
-            LineSubject::Reference(Reference::Result { row: None, .. })
-        )
-    {
-        return Err(Failure::bad_request(
-            "blind comparison needs a saved result. Run save first, then result:ID read --view compare --blind",
-        ));
-    }
     let references = selection.references()?;
     if references.len() < 2 || references.iter().collect::<BTreeSet<_>>().len() != references.len()
     {
@@ -138,58 +128,75 @@ pub(super) fn judgment(step: &JudgeStep, selection: &Selection) -> Result<NewAnn
     })
 }
 
+// Keep only identities and prompt digests during alignment. Fetch the
+// answer bodies when the pager asks for their turn.
 struct Turn {
-    prompt: Option<String>,
-    answers: Vec<Vec<String>>,
+    prompt: Option<MessageId>,
+    answers: BTreeMap<usize, Vec<MessageId>>,
 }
+
+fn body(message: &Message) -> String {
+    message
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Text { text } => Some(text.clone()),
+            Block::ToolCall { action, .. } => Some(format!("[{}]", action.as_str())),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn load(reader: &polylogue_store::Reader<'_>, id: &MessageId) -> Result<Message, Failure> {
+    Ok(reader
+        .message_with_block_selection(id)?
+        .ok_or_else(|| Failure::not_found("comparison message unavailable"))?
+        .0)
+}
+
 fn aligned(reader: &polylogue_store::Reader<'_>, columns: &[Column]) -> Result<Vec<Turn>, Failure> {
-    let mut turns = Vec::new();
+    use std::ops::ControlFlow;
+    let mut turns: Vec<Turn> = Vec::new();
     let mut indices = BTreeMap::new();
     for (column, c) in columns.iter().enumerate() {
-        let messages = match &c.reference {
-            Reference::Session(id) => reader.messages(id, true)?,
-            Reference::Message(id) => vec![
-                reader
-                    .message_with_block_selection(id)?
-                    .ok_or_else(|| Failure::not_found("comparison message unavailable"))?
-                    .0,
-            ],
-            _ => return Err(Failure::bad_request("compare selects messages or sessions")),
-        };
-        let mut occurrences = BTreeMap::<Option<String>, usize>::new();
+        let mut occurrences = BTreeMap::new();
         let mut current = None;
-        for message in messages {
-            reader.check()?;
+        let mut collect = |message: Message| {
             let prompt = polylogue_model::is_prompt(message.role, message.prompt_kind);
             if !prompt && message.role != polylogue_model::Role::Assistant {
-                continue;
+                return ControlFlow::Continue(());
             }
-            let text = message
-                .blocks
-                .iter()
-                .filter_map(|b| match b {
-                    Block::Text { text } => Some(text.clone()),
-                    Block::ToolCall { action, .. } => Some(format!("[{}]", action.as_str())),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
             if prompt || current.is_none() {
-                let key = prompt.then_some(text.clone());
-                let n = occurrences.entry(key.clone()).or_default();
-                let index = *indices.entry((key.clone(), *n)).or_insert_with(|| {
+                let key = prompt.then(|| BlobHash::of(body(&message).as_bytes()));
+                let n = occurrences.entry(key).or_insert(0usize);
+                let index = *indices.entry((key, *n)).or_insert_with(|| {
                     turns.push(Turn {
-                        prompt: key,
-                        answers: vec![Vec::new(); columns.len()],
+                        prompt: prompt.then(|| message.id.clone()),
+                        answers: BTreeMap::new(),
                     });
                     turns.len() - 1
                 });
                 *n += 1;
                 current = Some(index);
             }
-            if !prompt && !text.is_empty() {
-                turns[current.expect("message opens a turn")].answers[column].push(text);
+            if !prompt {
+                turns[current.expect("message opens a turn")]
+                    .answers
+                    .entry(column)
+                    .or_default()
+                    .push(message.id);
             }
+            ControlFlow::Continue(())
+        };
+        match &c.reference {
+            Reference::Session(id) => reader.visit_messages(id, true, collect)?,
+            Reference::Message(id) => {
+                collect(load(reader, id)?)
+                    .continue_value()
+                    .expect("collect visits every message");
+            }
+            _ => return Err(Failure::bad_request("compare selects messages or sessions")),
         }
     }
     Ok(turns)
@@ -275,18 +282,28 @@ pub(super) fn read(
         .map_or(Default::default(), |r| r.deadline);
     presentation::render(&request, &reader, &context, deadline, listing, |n, _| {
         let turn = &turns[n];
-        let cells = columns
-            .iter()
-            .zip(&turn.answers)
-            .map(|(column, answer)| polylogue_model::read::ComparedAnswer {
+        let mut cells = Vec::with_capacity(columns.len());
+        for (index, column) in columns.iter().enumerate() {
+            let mut parts = Vec::new();
+            for id in turn.answers.get(&index).into_iter().flatten() {
+                let text = body(&load(&reader, id)?);
+                if !text.is_empty() {
+                    parts.push(text);
+                }
+            }
+            cells.push(polylogue_model::read::ComparedAnswer {
                 label: column.label.clone(),
-                answer: (!answer.is_empty()).then(|| answer.join("\n\n")),
-            })
-            .collect::<Vec<_>>();
+                answer: (!parts.is_empty()).then(|| parts.join("\n\n")),
+            });
+        }
         Ok(ReadItem {
             source: Source::record(address.clone()),
             kind: ItemKind::Comparison {
-                prompt: turn.prompt.clone(),
+                prompt: turn
+                    .prompt
+                    .as_ref()
+                    .map(|id| load(&reader, id).map(|message| body(&message)))
+                    .transpose()?,
                 columns: cells,
             },
         })

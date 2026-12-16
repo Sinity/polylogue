@@ -65,8 +65,7 @@ record!(Forecast {
     horizon: Timestamp,
     resolves_by: String
 });
-record!(Blind {order:u64,hidden:Vec<String>,seed:Option<String>});
-record!(Judgment {reason:Option<String>,blind:Option<Blind>});
+record!(Judgment {reason:Option<String>});
 record!(BlindComparison {result:Reference,seed:u64,labels:BTreeMap<String,Reference>,hidden:Vec<String>});
 record!(Comparison {verdict:Verdict,rubric:Option<Reference>,blind:Option<BlindComparison>,reason:Option<String>});
 record!(Rubric {instructions:String,unit_query:String,fields:Vec<Field>,abstain:bool,confidence:bool,rationale:Option<bool>});
@@ -644,13 +643,9 @@ pub fn decode(
                     return Err("judgment key must be accepted, rejected or deferred".into());
                 }
                 let judgment = match value {
-                    None | Some(Json::Null) => Judgment {
-                        reason: None,
-                        blind: None,
-                    },
+                    None | Some(Json::Null) => Judgment { reason: None },
                     Some(Json::String(reason)) => Judgment {
                         reason: Some(reason.clone()),
-                        blind: None,
                     },
                     Some(value) => parse(value)?,
                 };

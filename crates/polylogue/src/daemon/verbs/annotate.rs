@@ -705,7 +705,7 @@ impl Verb for Judge {
     const ROWS: RowRule = RowRule::Things;
     const ACCESS: ToolAccess = ToolAccess::Write;
     fn run(step: JudgeStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
-        if step.on.is_some() || step.seed.is_some() || selection.references()?.len() > 1 {
+        if step.on.is_some() || step.seed.is_some() {
             let comparison = super::compare::judgment(&step, selection)?;
             return write_once(call, |_, _| {
                 Ok(UserWrite::Assert {
@@ -713,54 +713,64 @@ impl Verb for Judge {
                 })
             });
         }
-        let (note, key) = verdict(&step, selection)?;
-        let Reference::Annotation(reference) = note else {
-            unreachable!("verdict checks the selection")
-        };
+        let (notes, key) = verdict(&step, selection)?;
         write_once(call, |reader, previous| {
-            if previous.is_some() && reference.revision.is_none() {
-                return Err(unproved_receipt(call));
+            let mut annotations = Vec::with_capacity(notes.len());
+            for note in notes {
+                let Reference::Annotation(reference) = note else {
+                    unreachable!("verdict checks the selection")
+                };
+                if previous.is_some() && reference.revision.is_none() {
+                    return Err(unproved_receipt(call));
+                }
+                let found = stored_annotation(reader, reference)?;
+                if !found.fact.author.is_agent() {
+                    return Err(Failure::bad_request(
+                        "only annotations agents wrote are judged; revise or withdraw the operator's own",
+                    ));
+                }
+                let judgment = NewAnnotation {
+                    kind: AnnotationKind::Judgment,
+                    key: Some(key.into()),
+                    value: step.reason.clone().map(Value::String),
+                    links: vec![NewAnnotationLink {
+                        role: LinkRole::About,
+                        reference: Reference::Annotation(RevisionReference::exact(
+                            found.fact.root,
+                            found.fact.id,
+                        )),
+                    }],
+                    valid_until: None,
+                };
+                annotations.push(judgment);
             }
-            let found = stored_annotation(reader, reference)?;
-            if !found.fact.author.is_agent() {
-                return Err(Failure::bad_request(
-                    "only annotations agents wrote are judged; revise or withdraw the operator's own",
-                ));
-            }
-            let judgment = NewAnnotation {
-                kind: AnnotationKind::Judgment,
-                key: Some(key.into()),
-                value: step.reason.clone().map(Value::String),
-                links: vec![NewAnnotationLink {
-                    role: LinkRole::About,
-                    reference: Reference::Annotation(RevisionReference::exact(
-                        found.fact.root,
-                        found.fact.id,
-                    )),
-                }],
-                valid_until: None,
-            };
-            Ok(UserWrite::Assert {
-                annotations: vec![judgment],
-            })
+            Ok(UserWrite::Assert { annotations })
         })
     }
     fn would(step: &JudgeStep, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
-        if step.on.is_some() || step.seed.is_some() || selection.references()?.len() > 1 {
+        if step.on.is_some() || step.seed.is_some() {
             let comparison = super::compare::judgment(step, selection)?;
             return Ok(format!("would compare {} rows", comparison.links.len()));
         }
-        let (note, _) = verdict(step, selection)?;
-        Ok(format!("would {} {note}", step.verdict))
+        let (notes, _) = verdict(step, selection)?;
+        Ok(format!(
+            "would {} {}",
+            step.verdict,
+            notes
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
     }
 }
 
 fn verdict<'s>(
     step: &JudgeStep,
     selection: &'s Selection,
-) -> Result<(&'s Reference, &'static str), Failure> {
+) -> Result<(&'s [Reference], &'static str), Failure> {
     let references = selection.references()?;
-    let [note] = references else {
+    if references.is_empty() {
         return Err(Failure::bad_request(
             "judge needs an annotation or rows to compare",
         ));
@@ -775,10 +785,13 @@ fn verdict<'s>(
             )));
         }
     };
-    match note {
-        Reference::Annotation(_) => Ok((note, key)),
-        other => Err(Failure::bad_request(format!(
-            "judge acts on annotations; {other} is not one"
-        ))),
+    if let Some(other) = references
+        .iter()
+        .find(|r| !matches!(r, Reference::Annotation(_)))
+    {
+        return Err(Failure::bad_request(format!(
+            "judge acts on annotations; {other} is not one. Use --on DIMENSION to compare rows"
+        )));
     }
+    Ok((references, key))
 }
