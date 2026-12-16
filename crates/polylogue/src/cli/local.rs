@@ -3,6 +3,7 @@
 //! setup outside the archive and completions.
 
 pub mod arguments;
+mod harness;
 mod instructions;
 mod shell;
 
@@ -265,75 +266,12 @@ fn install_with_output(
             ),
         );
     };
-    if arguments.dry_run {
-        let not_built = crate::protocol::not_built(
-            &format!("install {target} --dry-run"),
-            "installing.md#installing",
-        );
-        return fail(
-            startup.client.output,
-            json,
-            polylogue_model::Code::NotBuilt,
-            &not_built.message,
-        );
-    }
-    let path = match &arguments.settings {
-        Some(path) => std::path::PathBuf::from(path),
-        None => match crate::hook::settings_path(harness, &startup.engine) {
-            Ok(path) => path,
-            Err(message) => {
-                return fail(
-                    startup.client.output,
-                    json,
-                    polylogue_model::Code::BadRequest,
-                    &message,
-                );
-            }
-        },
-    };
-    match crate::hook::install(
-        &path,
-        harness,
-        || crate::hook::probe_version(harness, &startup.config.programs),
-        !arguments.remove,
-    ) {
-        Ok(()) => {
-            let result = if json {
-                writeln!(
-                    output,
-                    "{}",
-                    serde_json::json!({"removed":arguments.remove,"files":[path]})
-                )
-            } else {
-                writeln!(
-                    output,
-                    "{} Polylogue's hooks {} {}",
-                    if arguments.remove {
-                        "removed"
-                    } else {
-                        "installed"
-                    },
-                    if arguments.remove { "from" } else { "in" },
-                    path.display()
-                )
-            };
-            match result {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => fail(
-                    startup.client.output,
-                    json,
-                    polylogue_model::Code::Io,
-                    &error.to_string(),
-                ),
-            }
-        }
-        Err(error) => fail(
-            startup.client.output,
-            json,
-            polylogue_model::Code::Io,
-            &error.to_string(),
-        ),
-    }
+    installed(
+        startup,
+        json,
+        harness::install(startup, &arguments, harness, json, output),
+        polylogue_model::Code::BadRequest,
+    )
 }
 
 fn install_drive(

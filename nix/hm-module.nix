@@ -22,12 +22,48 @@ let
       "--config"
       "${config.xdg.configHome}/${configDir name archive}/polylogue.toml"
     ];
-  additionalCommands = lib.mapAttrsToList (
+  commands = lib.mapAttrs (
     name: archive:
-    pkgs.writeShellScriptBin archive.command ''
-      exec -a "$0" ${lib.escapeShellArgs ([ program ] ++ configArgs name archive)} "$@"
+    deployment.command {
+      name = archive.command;
+      inherit program;
+      arguments = configArgs name archive;
+    }
+  ) cfg.archives;
+  aliasNames = lib.optionals hasDefault (lib.remove "polylogue" deployment.aliasNames);
+  # Every name a person types: each archive's command and the default's aliases.
+  commandNames = map (archive: archive.command) (builtins.attrValues cfg.archives)
+    ++ lib.optionals hasDefault deployment.aliasNames;
+  # The calling process's startup needs a named zone; the build has none.
+  generated =
+    name: command:
+    pkgs.runCommand name { nativeBuildInputs = [ pkgs.jq ]; } ''
+      export HOME="$TMPDIR/home" TZ=UTC XDG_RUNTIME_DIR="$TMPDIR/runtime"
+      mkdir -p "$HOME" "$XDG_RUNTIME_DIR"
+      ${command}
+    '';
+  completions = generated "polylogue-completions" ''
+    mkdir -p "$out/share/zsh/site-functions" "$out/share/bash-completion/completions" \
+      "$out/share/fish/vendor_conf.d"
+    for name in ${lib.escapeShellArgs commandNames}; do
+      ${lib.escapeShellArg program} install zsh --dry-run --program "$name" > "$out/share/zsh/site-functions/_$name"
+      ${lib.escapeShellArg program} install bash --dry-run --program "$name" > "$out/share/bash-completion/completions/$name"
+      ${lib.escapeShellArg program} install fish --dry-run --program "$name" > "$out/share/fish/vendor_conf.d/$name.fish"
+    done
+  '';
+  # What `install HARNESS` would write into an empty home, with paths
+  # relative to the home: the declaration a host that manages these files
+  # includes instead of running the installer.
+  harnessFragments = lib.genAttrs deployment.harnessNames (
+    harness:
+    generated "polylogue-${harness}-fragment.json" ''
+      ${lib.escapeShellArg program} --json install ${harness} --dry-run \
+        | jq --arg home "$HOME/" '[.files[] | .path |= ltrimstr($home)]' > "$out"
     ''
-  ) (removeAttrs cfg.archives (lib.optional hasDefault selected));
+  );
+  skill = generated "SKILL.md" ''
+    jq -j '.[] | select(.role == "skill") | .content' ${harnessFragments.claude-code} > "$out"
+  '';
   credentialLauncher = pkgs.writeShellScript "polylogue-voyage" ''
     key_file=${lib.escapeShellArg cfg.voyageApiKeyFile}
     if [[ -r "$key_file" ]]; then
@@ -38,10 +74,41 @@ let
 in
 {
   options.services.polylogue = deployment.options // {
-    readSources = lib.mkOption {
-      type = lib.types.bool;
-      default = true;
-      description = "Read session sources. Disable to serve existing data without capturing from sources.";
+    harnesses = lib.mkOption {
+      type = lib.types.listOf (lib.types.enum deployment.installedHarnesses);
+      default = [ ];
+      description = ''
+        Harnesses wired to the default archive at activation by `polylogue install HARNESS`:
+        its hooks, MCP server and skill. Removing a harness from the list removes nothing;
+        `polylogue install HARNESS --remove` is the explicit act. Hermes's configuration is
+        merged by its owner from harnessFragments.hermes.
+      '';
+    };
+    commands = lib.mkOption {
+      type = lib.types.attrsOf lib.types.package;
+      readOnly = true;
+      default = commands;
+      defaultText = lib.literalMD "one compiled command per archive";
+      description = "Each archive's command: one compiled exec of the package's binary with the archive's configuration.";
+    };
+    harnessFragments = lib.mkOption {
+      type = lib.types.attrsOf lib.types.package;
+      readOnly = true;
+      default = harnessFragments;
+      defaultText = lib.literalMD "`polylogue install HARNESS --dry-run` per harness";
+      description = ''
+        Per harness, the files `polylogue install HARNESS --dry-run` prints for an empty home, as
+        a JSON list of `path` (relative to the home), `role` and `content`. A host that manages the
+        harness's files includes these bytes rather than writing its own. Version-gated hook events
+        need the harness's version, which the build does not have: running the installer adds them.
+      '';
+    };
+    skill = lib.mkOption {
+      type = lib.types.package;
+      readOnly = true;
+      default = skill;
+      defaultText = lib.literalMD "the skill file `install` writes";
+      description = "The agent skill file (SKILL.md), whose body is `polylogue help --all`.";
     };
     voyageApiKeyFile = lib.mkOption {
       type = lib.types.nullOr (lib.types.strMatching "/.*");
@@ -75,13 +142,22 @@ in
 
     home.packages = [
       cfg.package
+      completions
     ]
-    ++ additionalCommands
+    ++ builtins.attrValues commands
     ++ lib.optional hasDefault (
       deployment.aliases {
         inherit program;
-        names = [ cfg.archives.${selected}.command ] ++ lib.remove "polylogue" deployment.aliasNames;
+        names = aliasNames;
       }
+    );
+
+    home.activation.polylogueHarnesses = lib.mkIf (hasDefault && cfg.harnesses != [ ]) (
+      lib.hm.dag.entryAfter [ "writeBoundary" ] (
+        lib.concatMapStrings (harness: ''
+          run ${lib.escapeShellArg program} install ${harness}
+        '') cfg.harnesses
+      )
     );
 
     xdg.configFile = lib.mergeAttrsList (
@@ -101,10 +177,13 @@ in
       ) cfg.archives
     );
 
+    # Each command's completion; `polylogue` last, so Alt-p opens its picker.
     programs.zsh.initContent = lib.mkIf config.programs.zsh.enable (
-      lib.mkAfter ''
-        source <(${lib.escapeShellArg program} install zsh --dry-run --program polylogue)
-      ''
+      lib.mkAfter (
+        lib.concatMapStrings (name: ''
+          source ${completions}/share/zsh/site-functions/_${name}
+        '') (lib.remove "polylogue" commandNames ++ lib.optional hasDefault "polylogue")
+      )
     );
 
     home.file = lib.mkIf (cfg.browser.enable && hasDefault) (
@@ -132,14 +211,15 @@ in
     systemd.user.services = lib.mapAttrs' (
       name: archive:
       lib.nameValuePair archive.command {
-        Unit.Description = "Polylogue archive ${archive.command}";
+        Unit = deployment.unitConfig // {
+          Description = "Polylogue archive ${archive.command}";
+        };
         Service = deployment.serviceConfig cfg // {
           ExecStart = systemdUtils.escapeSystemdExecArgs (
             lib.optional (name == selected && cfg.voyageApiKeyFile != null) credentialLauncher
             ++ [ program ]
             ++ configArgs name archive
-            ++ [ "daemon" ]
-            ++ lib.optional (!cfg.readSources) "--no-sources"
+            ++ deployment.daemonArguments archive
           );
           Environment = lib.optional (name == selected) "POLYLOGUE_MCP_SOCKET=%t/polylogue-mcp.sock";
         };

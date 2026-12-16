@@ -8,7 +8,17 @@
 }:
 let
   inherit (pkgs) lib;
+  # Stands in for the package: it echoes how it was called, previews one
+  # harness file and its skill under the caller's home, and prints a manual.
   app = pkgs.writeShellScriptBin "polylogue" ''
+    case "$*" in
+      "--json install "*" --dry-run")
+        printf '{"dry_run":true,"files":[{"path":"%s/.%s/settings.json","role":"hooks","content":"fixture hooks for %s\\n"},{"path":"%s/.%s/skills/polylogue/SKILL.md","role":"skill","content":"---\\nname: polylogue\\n---\\n\\nfixture manual\\n"}]}\n' \
+          "$HOME" "$3" "$3" "$HOME" "$3"
+        exit ;;
+      "help --all") printf 'fixture manual\n'; exit ;;
+      install*) printf '%s\n' "$*"; exit ;;
+    esac
     printf '%s\n' "$HOME" "$XDG_CONFIG_HOME" "$XDG_RUNTIME_DIR" "$POLYLOGUE_MCP_SOCKET" "$@"
     if [[ ''${VOYAGE_API_KEY:-} == synthetic-key ]]; then printf 'fixture key received\n'; fi
   '';
@@ -72,12 +82,24 @@ let
     (home { services.polylogue.archives.first.path = lib.mkForce "/home/alice/moved"; }).config;
   homeBinary = (home { services.polylogue.package = lib.mkForce otherApp; }).config;
   homeSpecial = (home { xdg.configHome = "/home/alice/50% $USER"; }).config;
+  homeHarnesses =
+    (home {
+      services.polylogue.harnesses = [
+        "claude-code"
+        "codex"
+      ];
+    }).config;
+  activation = homeHarnesses.home.activation.polylogueHarnesses.data;
+  harnessFragments = homeBase.services.polylogue.harnessFragments;
+  systemWrapper = lib.findFirst (
+    package: package.name == "polylogue-second"
+  ) null systemBase.environment.systemPackages;
   manual =
     voyageApiKeyFile:
     (home {
       services.polylogue = {
         autoStart = false;
-        readSources = false;
+        archives.first.readSources = false;
         inherit voyageApiKeyFile;
       };
       systemd.user.services.polylogue-first = {
@@ -139,12 +161,42 @@ assert lib.assertMsg (
 assert lib.assertMsg (
   (homeUnit homeBase).Service.Type == "notify"
   && (homeUnit homeBase).Service.WatchdogSec == 30
-  && (homeUnit homeBase).Service.RestartPreventExitStatus == "74 78"
-  && (homeUnit homeBase).Service.Restart == "always"
-  && (homeUnit homeBase).Service.TimeoutStopSec == "15min"
   && (homeUnit homeBase).Service.KillMode == "process"
   && lib.hasInfix "polylogue-failure-notice" (homeUnit homeBase).Service.ExecStopPost
-) "The service must keep readiness, liveness, refused-schema behavior and its failure notice.";
+) "The service must keep readiness, liveness and its failure notice.";
+# unit_restarts_always_with_backoff: a clean exit nobody asked for restarts,
+# quickly at first and backing off to two minutes, without a start limit.
+assert lib.assertMsg (
+  let
+    unit = homeUnit homeBase;
+  in
+  unit.Service.Restart == "always"
+  && unit.Service.RestartSec == "1s"
+  && unit.Service.RestartSteps == 6
+  && unit.Service.RestartMaxDelaySec == "2min"
+  && unit.Service.TimeoutStopSec == "15min"
+  && unit.Unit.StartLimitIntervalSec == 0
+  && lib.all (line: lib.hasInfix line (systemUnit systemBase)) [
+    "Restart=always"
+    "RestartSec=1s"
+    "RestartSteps=6"
+    "RestartMaxDelaySec=2min"
+    "StartLimitIntervalSec=0"
+    "TimeoutStopSec=15min"
+  ]
+) "unit_restarts_always_with_backoff: Restart=always, RestartSec=1s, RestartSteps=6, RestartMaxDelaySec=2min, no start limit.";
+# schema_refusal_is_not_restarted: 78 (a refused archive format) and 74 (a
+# failed sync) end the service until someone acts.
+assert lib.assertMsg (
+  (homeUnit homeBase).Service.RestartPreventExitStatus == "74 78"
+  && lib.hasInfix "RestartPreventExitStatus=74 78" (systemUnit systemBase)
+) "schema_refusal_is_not_restarted: exit 74 and 78 must be in the no-restart list.";
+# harness_activation_runs_install_per_harness: the installer, once per
+# listed harness, and nothing without a list.
+assert lib.assertMsg (
+  activation == "run ${lib.escapeShellArg "${app}/bin/polylogue"} install claude-code\nrun ${lib.escapeShellArg "${app}/bin/polylogue"} install codex\n"
+  && !(homeBase.home.activation ? polylogueHarnesses)
+) "harness_activation_runs_install_per_harness: activation must run `install HARNESS` for each listed harness.";
 assert lib.assertMsg (
   !(builtins.hasAttr "MemoryMax" (homeUnit homeBase).Service)
 ) "The module must not impose a memory cap.";
@@ -208,8 +260,44 @@ pkgs.runCommand "polylogue-deployment-modules"
     secondary = homeBase.xdg.configFile."polylogue/archives/polylogue-second/polylogue.toml".source;
     manualExec = lib.head (homeUnit homeManual).Service.ExecStart;
     credentialExec = lib.head (homeUnit homeCredential).Service.ExecStart;
+    secondCommand = homeBase.services.polylogue.commands.second;
+    inherit systemWrapper;
+    skill = homeBase.services.polylogue.skill;
+    fragments = lib.concatStringsSep " " (
+      lib.mapAttrsToList (harness: fragment: "${harness}=${fragment}") harnessFragments
+    );
   }
   ''
+    # completion_files_exist_for_each_command_and_alias: each typed name has
+    # the script `install SHELL --dry-run --program NAME` prints.
+    for name in polylogue plg plog polylogue-first polylogue-second; do
+      for file in "zsh/site-functions/_$name:zsh" "bash-completion/completions/$name:bash" \
+        "fish/vendor_conf.d/$name.fish:fish"; do
+        printf 'install %s --dry-run --program %s\n' "''${file##*:}" "$name" \
+          | diff - "${profile}/share/''${file%%:*}"
+      done
+    done
+    # harness_fragment_matches_install_dry_run: each fragment is the dry run's
+    # files, with paths relative to the home they were previewed for.
+    for entry in $fragments; do
+      harness=''${entry%%=*}
+      jq -e --arg harness "$harness" '. == [
+        {path: (".\($harness)/settings.json"), role: "hooks", content: "fixture hooks for \($harness)\n"},
+        {path: (".\($harness)/skills/polylogue/SKILL.md"), role: "skill", content: "---\nname: polylogue\n---\n\nfixture manual\n"}
+      ]' "''${entry#*=}"
+    done
+    # skill_is_help_all: after its header, the skill is the manual.
+    diff <(awk 'body { print } /^---$/ && ++fences == 2 { body = 1; getline }' "$skill") \
+      <(${app}/bin/polylogue help --all)
+    # wrapper_is_one_compiled_exec: the archive commands are executables,
+    # not scripts, and pass their configuration straight to the binary.
+    for wrapper in "$secondCommand/bin/polylogue-second" "$systemWrapper/bin/polylogue-second"; do
+      test "$(head -c 4 "$wrapper" | od -An -c | tr -d ' ')" = '177ELF'
+    done
+    "$secondCommand/bin/polylogue-second" status | tail -n 3 \
+      | diff - <(printf '%s\n' --config "/home/alice/.config/polylogue/archives/polylogue-second/polylogue.toml" status)
+    env -i "$systemWrapper/bin/polylogue-second" status | head -n 7 | diff - <(printf '%s\n' \
+      /home/alice /home/alice/.config /run/polylogue-second "" --archive /home/alice/second --config)
     for manifest in ${lib.escapeShellArgs (map toString browserManifests)}; do
       jq -e --arg path "${app}/bin/polylogue" \
         --arg id pcfmanpibdomhkfjiginenedmjjfgned \

@@ -159,6 +159,19 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds(systemctl + " is-active polylogue-main.service", timeout=120)
         machine.wait_until_succeeds("sed -n 2p ${pkgs.lib.escapeShellArg mainLock} | grep -qxF ${pkgs.lib.escapeShellArg expected.archive}")
         pid = int(machine.succeed(systemctl + " show --value --property=MainPID polylogue-main.service"))
+        # polylogue_survives_graceful_disruptions: a terminate signal nobody
+        # asked the manager for is a clean exit, and the unit comes back; so
+        # it does after the user manager it depends on re-executes.
+        restarts = int(machine.succeed(systemctl + " show --value --property=NRestarts polylogue-main.service"))
+        machine.succeed("kill -TERM " + str(pid))
+        machine.wait_until_succeeds("test $(" + systemctl + " show --value --property=NRestarts polylogue-main.service) -gt " + str(restarts), timeout=120)
+        machine.wait_until_succeeds(systemctl + " is-active polylogue-main.service", timeout=120)
+        pid = int(machine.succeed(systemctl + " show --value --property=MainPID polylogue-main.service"))
+        machine.succeed(${builtins.toJSON withXdg} + " ${home}/.nix-profile/bin/polylogue status --wait 60s")
+        machine.succeed(systemctl + " daemon-reexec")
+        machine.wait_until_succeeds(systemctl + " is-active polylogue-main.service polylogue-second.service", timeout=120)
+        machine.succeed(${builtins.toJSON withXdg} + " ${home}/.nix-profile/bin/polylogue status --wait 60s")
+        pid = int(machine.succeed(systemctl + " show --value --property=MainPID polylogue-main.service"))
     finally:
         machine.succeed(systemctl + " stop polylogue-main.service polylogue-second.service")
     machine.fail("test -e /proc/" + str(pid))

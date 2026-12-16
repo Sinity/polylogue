@@ -383,7 +383,7 @@ pub fn ends_in(path: &Path, root: &str, pattern: &str) -> bool {
     })
 }
 
-pub(crate) const HERMES_ROOT: Root = Root {
+pub const HERMES_ROOT: Root = Root {
     env: Some("HERMES_HOME"),
     default: ".hermes",
 };
