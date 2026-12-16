@@ -133,6 +133,7 @@ pub fn declared(unit: Unit) -> &'static [DefaultId] {
         | Unit::Queries
         | Unit::Runs
         | Unit::Results
+        | Unit::Prices
         | Unit::ImportJobs
         | Unit::ChatActions
         | Unit::Pages

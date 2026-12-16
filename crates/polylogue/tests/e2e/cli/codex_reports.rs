@@ -143,13 +143,28 @@ fn a_price_override_file_prices_the_daemons_costs() {
     std::fs::create_dir_all(config.join("polylogue")).unwrap();
     std::fs::write(
         config.join("polylogue/prices.toml"),
-        "[models.\"gpt-6.1-sol\"]\ninput = 1\noutput = 2\n",
+        "[models.\"gpt-6.1-sol\"]\neffective = \"2026-10-01\"\ninput = 1\noutput = 2\n",
     )
     .unwrap();
     let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
     let _daemon = start_daemon(&env);
     let status = wait_caught_up(&env);
     assert_eq!(status["store"]["sessions"], 1);
+    let prices = cli(&env, &["--json", "prices where name:gpt-6.1-sol"]);
+    assert!(prices.status.success(), "{prices:?}");
+    let prices = listing(json(&prices));
+    let rows = prices["rows"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| r["source"] == "builtin" && r["effective"].is_null()),
+        "{rows:?}"
+    );
+    let base = rows.iter().find(|r| r["source"] == "builtin").unwrap();
+    assert_eq!(base["long"]["above"], 272000);
+    let changed = rows.iter().find(|r| r["source"] == "prices.toml").unwrap();
+    assert_eq!(changed["effective"], "2026-10-01");
+    assert_eq!(changed["input"].as_f64(), Some(1.));
+    assert_eq!(changed["output"].as_f64(), Some(2.));
     let out = cli(&env, &["--json", "sessions | measure usage"]);
     assert!(out.status.success(), "{out:?}");
     let answer = listing(json(&out));

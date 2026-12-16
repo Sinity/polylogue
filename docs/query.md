@@ -69,7 +69,7 @@ Each unit declares, once, its rows, key and identity, default filters, default o
 | `links` | every reference a current annotation makes to a target, with its role ([page-text.md](page-text.md#backlinks)) |
 | `queries`, `runs`, `results` | queries and saved queries, runs and saved results ([saved-queries.md](saved-queries.md#query-objects)) |
 | `import_jobs`, `chat_actions` | what the browser extension was asked to do: provider imports and turns drafted or sent in web chats ([extension.md](extension.md)) |
-| `prices` | not built: the price catalog's rows: model, effective date, rates and source ([measures.md](measures.md#the-price-catalog)) |
+| `prices` | model, effective date, rates and source for each price catalog row ([measures.md](measures.md#the-price-catalog)) |
 | `live_intervals` | the intervals of each session's activity, wait and stall, with the event that closed each ([live-sessions.md](live-sessions.md)) |
 | `processes` | harness processes |
 | `commits` | not built: commit and pull-request links |

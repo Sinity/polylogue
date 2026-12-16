@@ -242,6 +242,40 @@ fn measured_and_visible_web_usage_stay_separate() {
 }
 
 #[test]
+fn a_response_without_visible_text_ends_the_pending_prompt() {
+    let mut w = WriterArchive::new();
+    let id = "chatgpt:unavailable";
+    let prompt = message_in(
+        id,
+        "prompt",
+        Role::User,
+        T0,
+        vec![Block::Text { text: "oak".into() }],
+    );
+    let mut empty = message_in(id, "empty", Role::Assistant, T0 + 1, vec![]);
+    empty.model = Some("unknown-model".into());
+    let mut reply = message_in(
+        id,
+        "reply",
+        Role::Assistant,
+        T0 + 2,
+        vec![Block::Text {
+            text: "cedar".into(),
+        }],
+    );
+    reply.model = Some("claude-opus-4-1".into());
+    w.write_session(session(id), vec![prompt, empty, reply]);
+    let pool = w.reads().unwrap();
+    let estimate = usage(&pool.reader().unwrap(), &Selection::default())
+        .unwrap()
+        .estimated
+        .unwrap();
+    assert_eq!(estimate.input, 2);
+    // Only the visible output has a price on the second model.
+    assert_eq!(estimate.api_cost, Some(Amount(150_000)));
+}
+
+#[test]
 fn a_web_alias_does_not_establish_an_api_price() {
     let mut w = WriterArchive::new();
     let mut answer = message_in(

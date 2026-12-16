@@ -164,19 +164,20 @@ fn visible_usage(reader: &Reader<'_>, selection: &Selection<'_>) -> Result<Optio
         reader.check()?;
         let session: i64 = row.get("session_pk")?;
         let id: String = row.get("id")?;
-        let Some(text) = reader.message_text(&id)? else {
+        let human = row.get::<_, String>("written_by")? == "human";
+        let Some(text) = reader.message_text(&id)?.filter(|text| !text.is_empty()) else {
+            if !human {
+                pending = 0;
+            }
             continue;
         };
-        if text.is_empty() {
-            continue;
-        }
         if previous != Some(session) {
             previous = Some(session);
             total.sessions += 1;
             pending = 0;
         }
         let n = estimate_tokens(&text) as u64;
-        if row.get::<_, String>("written_by")? == "human" {
+        if human {
             total.input += n;
             pending += n;
             continue;

@@ -149,6 +149,9 @@ impl schemars::JsonSchema for Effective {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Price {
+    /// Where this row was selected, independent of the rate itself.
+    #[serde(skip)]
+    overridden: bool,
     /// The day the row applies from; a row without one applies at every
     /// time, an untimed response included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -274,6 +277,23 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    /// Every effective row of this connection's catalog, including
+    /// overrides that happen to have the same rates as a built-in row.
+    pub fn price_rows(&self) -> impl Iterator<Item = serde_json::Value> + '_ {
+        self.models.iter().flat_map(|(name, rows)| {
+            rows.0.iter().map(move |row| {
+                let mut fields = serde_json::json!(row);
+                fields["name"] = serde_json::json!(name);
+                fields["source"] = serde_json::json!(if row.overridden {
+                    "prices.toml"
+                } else {
+                    "builtin"
+                });
+                fields
+            })
+        })
+    }
+
     /// The catalog compiled into this build.
     pub fn builtin() -> &'static Catalog {
         Self::built_in()
@@ -296,7 +316,8 @@ impl Catalog {
     /// The catalog's version: the BLAKE3 hash of its whole content, in hex.
     /// A changed row moves it; the label beside it never decides anything.
     pub fn hash(&self) -> String {
-        let bytes = serde_json::to_vec(self).expect("a catalog serializes");
+        let bytes = serde_json::to_vec(&(&self.version, self.price_rows().collect::<Vec<_>>()))
+            .expect("a catalog serializes");
         blake3::hash(&bytes).to_hex().to_string()
     }
 
@@ -314,7 +335,8 @@ impl Catalog {
                 .models
                 .entry(model)
                 .or_insert_with(|| Rows(Vec::new()));
-            for row in rows.0 {
+            for mut row in rows.0 {
+                row.overridden = true;
                 existing.set(row);
             }
         }
