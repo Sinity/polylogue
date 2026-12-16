@@ -839,16 +839,18 @@ impl FileImport {
     ) -> Result<(), EngineError> {
         let stored = self.archive.stored_chain(input, chain, length)?;
         polylogue_store::fault::check("import.before_authored_restore", input)?;
+        let mut vectors = None;
         let mut restore_failed = None;
         let restored =
-            authored::read_authored_log(stored.reader(Arc::new(self.archive.blobs()?)), |entry| {
-                let outcome = match entry.restore(&self.writer) {
-                    Ok(outcome) => outcome,
+            authored::read_effects(stored.reader(Arc::new(self.archive.blobs()?)), |entry| {
+                let outcome = match entry.restore(&self.writer, &self.archive, &mut vectors) {
+                    Ok(Some(outcome)) => outcome,
+                    Ok(None) => return Ok(()),
                     Err(polylogue_store::StoreError::Conflict(id)) => {
                         let error = polylogue_store::StoreError::Conflict(id.clone());
                         report.errors.push(
                             polylogue_model::Failure::new(id, &error)
-                                .doing("restore authored record"),
+                                .doing("restore bundle record"),
                         );
                         return Ok(());
                     }

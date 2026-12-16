@@ -347,6 +347,11 @@ fn reading(request: &ReadRequest) -> Result<(ResolvedRead, Option<&str>), Error>
         ..
     } = request;
     options.validate().map_err(Error::Layout)?;
+    if options.with_vectors && *delivery != ReadDelivery::Bundle {
+        return Err(Error::invalid_query(
+            "--with-vectors needs a directory bundle",
+        ));
+    }
     let format = *format;
     let budget = if *delivery == ReadDelivery::Page {
         Some(PageBudget::default().with_tokens(*budget))
@@ -1552,7 +1557,18 @@ pub fn stream(
     operation: &Arc<Context>,
     output: &mut dyn Write,
 ) -> Result<ReadFooter, Error> {
-    let resolved = resolve_at(request, operation)?;
+    let mut resolved = resolve_at(request, operation)?;
+    if resolved.delivery == ReadDelivery::Bundle
+        && let Some([Reference::Page(page)]) = resolved.references.as_deref()
+    {
+        let found = reader
+            .page_at(page, resolved.options.annotation_at())?
+            .ok_or_else(|| Error::not_found(format!("no page:{page}")))?;
+        let record = found.record.fact.reference();
+        let resolved = resolved.to_mut();
+        resolved.target = record.selection_text();
+        resolved.references = Some(vec![record]);
+    }
     let request = resolved.as_ref();
     validate_at(reader, request)?;
     if !request.delivery.streams() {
@@ -1693,6 +1709,11 @@ fn rows_stream(
                     if let Some(blobs) = &mut blobs {
                         blobs.record(record, attachments, &mut stream, &check)?;
                         if let Some(original) = record.record() {
+                            if reading.options.with_vectors
+                                && let polylogue_model::bundle::Record::Message(message) = original
+                            {
+                                blobs.vectors(message, &mut stream, &check)?;
+                            }
                             authored::related(reader, original, &reading.options, |related| {
                                 if related.reference() == original.reference() {
                                     return Ok(());

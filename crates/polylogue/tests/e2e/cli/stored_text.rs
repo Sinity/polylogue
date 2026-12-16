@@ -846,3 +846,45 @@ fn kept_result_moves_with_its_original_save() {
         },
     );
 }
+
+#[test]
+fn page_bundle_carries_its_placed_text() {
+    with_source(
+        &[source_record("u1", "user", json!("seed"))],
+        |fixture, directory| {
+            for args in [
+                ["page:guide", "note", "Guide", "--as", "page"],
+                ["page:guide", "note", "Findings", "--as", "heading"],
+                ["page:guide", "note", "Only once", "--section", "Findings"],
+            ] {
+                let output = cli(fixture, &args);
+                assert!(output.status.success(), "{output:?}");
+            }
+            let path = directory.join("page");
+            bundle_for(fixture, &path, "page:guide");
+            let restore = directory.join("restore");
+            let restored = crate::Fixture::new(
+                &restore.join("archive"),
+                &restore.join("home"),
+                &restore.join("config"),
+            );
+            let _daemon = start_daemon(&restored);
+            let imported = cli(
+                &restored,
+                &[
+                    "--deadline",
+                    "none",
+                    "--json",
+                    "import",
+                    path.to_str().unwrap(),
+                ],
+            );
+            assert!(imported.status.success(), "{imported:?}");
+            let page = cli(&restored, &["page:guide", "read", "--format", "markdown"]);
+            assert!(page.status.success(), "{page:?}");
+            let text = String::from_utf8(page.stdout).unwrap();
+            assert!(text.contains("Findings"), "{text}");
+            assert_eq!(text.matches("Only once").count(), 1, "{text}");
+        },
+    );
+}

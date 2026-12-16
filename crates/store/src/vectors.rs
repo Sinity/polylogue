@@ -51,17 +51,8 @@ pub use search_file::SearchFile;
 /// too: the predecessor's vectors are of texts no longer than one chunk.
 pub const CHUNK_CHARS: usize = 6000;
 
-/// A vector bought for another store, as it was stored there.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StoredVector {
-    pub text_hash: Vec<u8>,
-    pub model: String,
-    pub chunk: i64,
-    pub dims: i64,
-    /// `dims` little-endian f32 values, as stored.
-    pub vector: Vec<u8>,
-    pub embedded_at: i64,
-}
+pub use polylogue_model::bundle::StoredVector;
+use polylogue_model::bundle::VectorRecord;
 
 /// What became of one vector given to [`Vectors::restore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,6 +192,14 @@ row! {
     }
     statements {
         const OF_TEXTS = "SELECT text_hash FROM vectors.vector_failure WHERE embedding_key IN (SELECT value FROM json_each(?1)) AND text_hash IN (?)";
+    }
+}
+
+row! {
+    struct TextPurchase { model:String, chunk:i64, dims:i64, vector:Vec<u8>, embedded_at:i64, }
+    statements {
+        const FOR_TEXT = "SELECT embedding_key AS model,chunk,dims,vector,embedded_at FROM vectors.vector
+            WHERE text_hash=?1 AND chunk_chars=?2 ORDER BY embedding_key,chunk";
     }
 }
 
@@ -365,6 +364,7 @@ pub(crate) fn declared_rows(
     embeddings.row::<TextChunk>();
     embeddings.row::<RefusedText>();
     embeddings.row::<PurchasedVector>();
+    embeddings.row::<TextPurchase>();
     embeddings.row::<SpaceVector>();
     embeddings.row::<KeyRevision>();
     embeddings.row::<ModelCounts>();
@@ -760,6 +760,40 @@ impl Vectors {
         })
     }
 
+    /// Only vectors of the selected text travel. Query vectors and provider
+    /// request records do not belong to a selected message.
+    pub fn for_text(&self, hash: polylogue_model::BlobHash) -> Result<Vec<VectorRecord>> {
+        let _read = self.read_transaction()?;
+        Ok(self
+            .conn
+            .all(
+                &TextPurchase::FOR_TEXT,
+                params![&hash.0[..], CHUNK_CHARS as i64],
+            )?
+            .into_iter()
+            .map(|row| {
+                VectorRecord::new(
+                    hash,
+                    StoredVector {
+                        text_hash: hash.0.to_vec(),
+                        model: row.model,
+                        chunk: row.chunk,
+                        dims: row.dims,
+                        vector: row.vector,
+                        embedded_at: row.embedded_at,
+                    },
+                )
+            })
+            .collect())
+    }
+
+    pub fn import_vector(&mut self, record: &VectorRecord) -> Result<VectorRestoreOutcome> {
+        let mut outcomes = self.restore_purchases(std::slice::from_ref(&record.purchase), false)?;
+        outcomes
+            .pop()
+            .ok_or_else(|| StoreError::internal("missing vector import outcome"))
+    }
+
     /// Stores vectors bought for another archive exactly as they were: the
     /// same text hash, key, chunk, values and known purchase time. At one
     /// address the newest known purchase wins, including a newer time for
@@ -768,6 +802,14 @@ impl Vectors {
     /// values cannot be ordered and are also refused.
     /// Original source stores keep the earlier paid values.
     pub fn restore(&mut self, vectors: &[StoredVector]) -> Result<Vec<VectorRestoreOutcome>> {
+        self.restore_purchases(vectors, true)
+    }
+
+    fn restore_purchases(
+        &mut self,
+        vectors: &[StoredVector],
+        replace_older: bool,
+    ) -> Result<Vec<VectorRestoreOutcome>> {
         self.write(|tx| {
             let mut out = Vec::with_capacity(vectors.len());
             // Rows written under each key, for its revision.
@@ -798,6 +840,8 @@ impl Vectors {
                         Some(row) if row.dims != v.dims => VectorRestoreOutcome::Refused(
                             "this address has another vector dimension under the same embedding key".into(),
                         ),
+                        Some(row) if !replace_older && row.vector != v.vector => VectorRestoreOutcome::Refused("this address holds different vector values".into()),
+                        Some(_) if !replace_older => VectorRestoreOutcome::Present,
                         Some(row) if row.embedded_at > v.embedded_at => VectorRestoreOutcome::Present,
                         Some(row) if row.embedded_at == v.embedded_at => {
                             if row.vector == v.vector {

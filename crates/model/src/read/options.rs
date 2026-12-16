@@ -165,6 +165,9 @@ pub struct ReadOptions {
     /// Label the human `user` instead of `you`, for excerpts shared with others
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub neutral_names: bool,
+    /// Include stored embeddings of selected prose in a directory bundle
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub with_vectors: bool,
     /// Annotations and pages as they stood at this time or position
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]

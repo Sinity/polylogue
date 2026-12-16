@@ -145,6 +145,8 @@ pub struct Counts {
     pub alternates: u64,
     pub alternate_parts: u64,
     pub text_fragments: u64,
+    #[serde(default)]
+    pub vectors: u64,
     pub blobs: u64,
 }
 impl Counts {
@@ -160,6 +162,7 @@ impl Counts {
             Record::Authored(_) => &mut self.authored,
             Record::Annotation(_) => &mut self.annotations,
             Record::TextFragment(_) => &mut self.text_fragments,
+            Record::Vector(_) => &mut self.vectors,
             Record::Blob(_) => &mut self.blobs,
         };
         *n = n.checked_add(1).ok_or("bundle count overflow")?;
@@ -332,6 +335,64 @@ pub struct AuthoredRecord {
     pub prepared: crate::authored::PreparedRequest,
 }
 
+/// A vector bought for another store, as it was stored there.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StoredVector {
+    pub text_hash: Vec<u8>,
+    pub model: String,
+    pub chunk: i64,
+    pub dims: i64,
+    /// `dims` little-endian f32 values, as stored.
+    pub vector: Vec<u8>,
+    pub embedded_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct VectorRecord {
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub purchase: StoredVector,
+}
+
+impl VectorRecord {
+    pub fn new(hash: BlobHash, purchase: StoredVector) -> Self {
+        let reference = format!(
+            "vector:{hash}:{}:{}",
+            BlobHash::of(purchase.model.as_bytes()),
+            purchase.chunk
+        );
+        Self {
+            reference,
+            purchase,
+        }
+    }
+    fn validate(&self) -> Result<(), BundleError> {
+        let v = &self.purchase;
+        let hash = BlobHash(
+            v.text_hash
+                .as_slice()
+                .try_into()
+                .map_err(|_| BundleError::InvalidVector)?,
+        );
+        if v.model.is_empty()
+            || v.chunk < 0
+            || v.dims <= 0
+            || v.dims.checked_mul(4) != i64::try_from(v.vector.len()).ok()
+            || v.vector
+                .chunks_exact(4)
+                .any(|bytes| !f32::from_le_bytes(bytes.try_into().expect("four bytes")).is_finite())
+        {
+            return Err(BundleError::InvalidVector);
+        }
+        if Self::new(hash, v.clone()).reference != self.reference {
+            return Err(BundleError::ReferenceMismatch);
+        }
+        Ok(())
+    }
+}
+
 /// A stream starts with exactly one manifest. All remaining values are
 /// independently staged and validated before the receiving archive writes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -352,6 +413,7 @@ pub enum Record {
     Annotation(Box<crate::annotation::AnnotationRecord>),
     /// A received source observation retained with the original bundle.
     TextFragment(Box<TextFragmentRecord>),
+    Vector(Box<VectorRecord>),
     Blob(BlobRecord),
 }
 
@@ -367,13 +429,16 @@ impl Record {
             Self::Authored(r) => &r.reference,
             Self::Annotation(r) => &r.reference,
             Self::TextFragment(r) => &r.reference,
+            Self::Vector(r) => &r.reference,
             Self::Blob(r) => &r.reference,
         })
     }
 
     pub fn commit(&self) -> Option<u64> {
         Some(match self {
-            Self::Manifest(_) | Self::Blob(_) | Self::Annotation(_) => return None,
+            Self::Manifest(_) | Self::Blob(_) | Self::Vector(_) | Self::Annotation(_) => {
+                return None;
+            }
             Self::Session(r) => r.commit,
             Self::Message(r) => r.commit,
             Self::Event(r) => r.commit,
@@ -408,6 +473,7 @@ impl Record {
                 Ok(())
             }
             Self::TextFragment(r) => r.validate().map_err(BundleError::from),
+            Self::Vector(r) => r.validate(),
             Self::Blob(r) => r.validate(),
         }
     }
@@ -460,6 +526,8 @@ pub struct InputEventRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BundleError {
+    #[error("invalid stored vector")]
+    InvalidVector,
     #[error("invalid annotation: {0}")]
     Annotation(String),
     #[error(transparent)]

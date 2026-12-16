@@ -24,6 +24,18 @@ row! {
     }
 }
 
+row! {
+    struct Placement { root:String, target:Option<String>, }
+    statements {
+        const ON_PAGE = "SELECT DISTINCT a.root,t.ref AS target FROM authored.annotation_link p
+            JOIN authored.annotation a ON a.id=p.annotation
+            LEFT JOIN authored.annotation_link t ON t.annotation=a.id AND t.role='about'
+            WHERE p.ref=?1 AND p.role='slot_of'
+            AND (?2 IS NULL OR a.commit_number<=?2) AND (?3 IS NULL OR a.created_at<=?3)
+            ORDER BY a.root,target";
+    }
+}
+
 impl Reader<'_> {
     pub fn visit_bundle_revisions(
         &self,
@@ -43,6 +55,24 @@ impl Reader<'_> {
         };
         if let Reference::Annotation(revision) = source {
             return family(&revision.root);
+        }
+        if let Reference::Page(page) = source {
+            let reference = polylogue_model::page::page_reference(&page.root);
+            return conn.each(
+                &Placement::ON_PAGE,
+                params![reference.to_string(), through, until],
+                |slot| {
+                    self.check()?;
+                    if let Some(target) = slot.target
+                        && let Reference::Annotation(note) =
+                            Reference::parse(&target).map_err(StoreError::stored_data)?
+                        && family(&note.root)?.is_break()
+                    {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    family(&slot.root)
+                },
+            );
         }
         let name = source.to_string();
         let mut previous = None;

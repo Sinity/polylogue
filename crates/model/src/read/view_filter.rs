@@ -128,7 +128,11 @@ pub fn project_record(
                 return Ok(None);
             }
         }
-        Record::Manifest(_) | Record::Session(_) | Record::Link(_) | Record::Blob(_) => {}
+        Record::Manifest(_)
+        | Record::Session(_)
+        | Record::Link(_)
+        | Record::Vector(_)
+        | Record::Blob(_) => {}
     }
     Ok(Some(record))
 }

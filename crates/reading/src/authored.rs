@@ -82,6 +82,13 @@ pub(super) fn related(
         debug_assert_eq!(flow.is_break(), result.is_err());
         result
     };
+    let mut annotation = |fact: &polylogue_model::annotation::AnnotationFact| {
+        export(fact.reference())?;
+        if fact.kind == polylogue_model::annotation::AnnotationKind::Page {
+            export(polylogue_model::page::page_reference(&fact.root))?;
+        }
+        Ok::<_, Error>(())
+    };
     match record {
         Record::Session(row) => export(Reference::Session(row.session.id.clone()))?,
         Record::Message(row) => {
@@ -99,10 +106,10 @@ pub(super) fn related(
                 }
             }
         }
-        Record::Annotation(row) => export(row.annotation.reference())?,
+        Record::Annotation(row) => annotation(&row.annotation)?,
         Record::Authored(row) => {
             for fact in &row.prepared.effect.annotations {
-                export(fact.reference())?;
+                annotation(fact)?;
             }
         }
         _ => {}
