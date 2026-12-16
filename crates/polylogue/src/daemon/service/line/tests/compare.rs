@@ -106,3 +106,41 @@ fn compare_aligns_by_prompt() {
     assert_eq!(columns.len(), 2);
     assert!(columns.iter().all(|c| c.answer.is_none()));
 }
+
+#[test]
+fn judge_defer_on_revision_and_disagreement_after_import() {
+    use polylogue_model::{
+        Author, Origin,
+        authorship::{Authorship, Channel},
+    };
+    let d = two_sessions();
+    let StepAnswer::WroteEach(written)=step(Call::new("rows",json!({"selection":"session:claude-code:s1","steps":[{"verb":"note","text":"proposal"}]})).id("proposal").authorship(Authorship{author:Author::AgentOrigin(Origin::new("codex").unwrap()),via:Channel::Mcp}).answer(&d.daemon)) else {panic!("expected note")};
+    let id = written.id.unwrap();
+    let exact = format!("annotation:{id}@{id}");
+    let StepAnswer::Wrote(judged)=step(Call::new("rows",json!({"selection":exact,"steps":[{"verb":"judge","verdict":"defer","reason":"missing evidence"}]})).id("opinion").authorship(test_daemon::operator()).answer(&d.daemon)) else {panic!("expected judgment")};
+    assert_eq!(count(&d, "annotations where kind:note judged:deferred"), 1);
+    let mut other = d
+        .daemon
+        .reads
+        .reader()
+        .unwrap()
+        .annotation(&RevisionReference::exact(judged.id.clone(), judged.id))
+        .unwrap()
+        .unwrap()
+        .fact;
+    assert_eq!(other.key.as_deref(), Some("deferred"));
+    assert_eq!(other.about().next().unwrap().to_string(), exact);
+    other.id = "independent".into();
+    other.root = other.id.clone();
+    other.machine = "another".into();
+    other.key = Some("accepted".into());
+    other.value = None;
+    d.daemon
+        .writer()
+        .archive()
+        .restore_annotation(other, None)
+        .unwrap();
+    assert_eq!(count(&d, "annotations where kind:note judged:conflict"), 1);
+    assert_eq!(count(&d, "annotations where kind:judgment key:conflict"), 0);
+    assert_eq!(count(&d, "annotations where kind:judgment"), 2);
+}
