@@ -400,11 +400,12 @@ fn model_span(
                 *occurrence += 1;
                 let key = format!("message-occurrence\0{name}");
                 if is_output && let Some(next) = first_sessions.metadata(&key)? {
-                    let next = u64::from_le_bytes(
-                        next.as_slice()
-                            .try_into()
-                            .map_err(|_parse_error| "invalid OpenTelemetry message occurrence")?,
-                    );
+                    let next = u64::from_le_bytes(next.as_slice().try_into().map_err(|error| {
+                        format!(
+                            "invalid OpenTelemetry message occurrence ({} bytes): {error}",
+                            next.len()
+                        )
+                    })?);
                     number = number.max(next);
                 }
                 next_to_store = Some((key, number + 1));

@@ -44,7 +44,11 @@ pub(crate) fn take(state: &Path, archive: &Path) -> std::io::Result<StateLock> {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
             let mut recorded = Vec::new();
-            let _disconnected = file.read_to_end(&mut recorded);
+            // Never name the holder from a partial lock record.
+            if let Err(error) = file.read_to_end(&mut recorded) {
+                polylogue_store::log!(warning, "reading the state lock holder: {error}");
+                recorded.clear();
+            }
             let mut lines = recorded.split(|byte| *byte == b'\n');
             let pid = lines
                 .next()

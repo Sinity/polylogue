@@ -22,6 +22,15 @@ use tokio::{
     sync::{oneshot, watch},
 };
 
+/// The panic hook records the payload. Report the failed worker to the
+/// supervisor without including arbitrary panic data in a client response.
+pub(super) fn join_worker<T>(worker: JoinHandle<T>, name: &str) -> io::Result<T> {
+    match worker.join() {
+        Ok(result) => Ok(result),
+        Err(_) => Err(io::Error::other(format!("{name} panicked"))),
+    }
+}
+
 /// Reports termination even while unwinding; joins keep the result.
 /// A worker that may finish on its own marks its expected return.
 pub(crate) struct WorkerExit {
@@ -75,19 +84,26 @@ impl Inputs {
             .map(notification_address)
             .transpose()
             .map_err(|error| Error::Invalid(format!("NOTIFY_SOCKET: {error}")))?;
+        // Name the required format without echoing environment values.
         let watchdog = env
             .text("WATCHDOG_USEC")?
             .map(|value| {
-                value.parse::<u64>().map_err(|_parse_error| {
-                    Error::Invalid("WATCHDOG_USEC must be an unsigned integer".into())
+                value.parse::<u64>().map_err(|error| match error.kind() {
+                    std::num::IntErrorKind::PosOverflow => {
+                        Error::Invalid(format!("WATCHDOG_USEC exceeds {}", u64::MAX))
+                    }
+                    _ => Error::Invalid("WATCHDOG_USEC must be an unsigned integer".into()),
                 })
             })
             .transpose()?;
         let watchdog_owner = env
             .text("WATCHDOG_PID")?
             .map(|value| {
-                value.parse::<u32>().map_err(|_parse_error| {
-                    Error::Invalid("WATCHDOG_PID must be a process ID".into())
+                value.parse::<u32>().map_err(|error| match error.kind() {
+                    std::num::IntErrorKind::PosOverflow => {
+                        Error::Invalid(format!("WATCHDOG_PID exceeds {}", u32::MAX))
+                    }
+                    _ => Error::Invalid("WATCHDOG_PID must be a process ID".into()),
                 })
             })
             .transpose()?;
@@ -159,7 +175,7 @@ impl Notifications {
     /// Sends a status report. Readiness and the watchdog are the sends whose
     /// failure stops the daemon; a lost report is replaced by the next.
     fn report(&self, message: &str) {
-        let _receiver_gone = self.send(message.as_bytes());
+        self.send(message.as_bytes()).ok();
     }
 }
 
@@ -474,7 +490,7 @@ impl Supervisor {
                     .enable_all()
                     .build()?;
                 let signals = {
-                    let _entered = executor.enter();
+                    let _entered: tokio::runtime::EnterGuard<'_> = executor.enter();
                     Signals::new()?
                 };
                 let notifications = inputs.notify.map(Notifications::new).transpose()?;
@@ -499,10 +515,10 @@ impl Supervisor {
                     executor.shutdown_background();
                     result
                 }
-                Err(error) => {
-                    let _receiver_gone = ready.send(Err(error));
-                    Ok(())
-                }
+                Err(error) => match ready.send(Err(error)) {
+                    Ok(()) => Ok(()),
+                    Err(mpsc::SendError(result)) => result,
+                },
             }
         })?;
         match ready_receiver.recv() {
@@ -514,7 +530,7 @@ impl Supervisor {
             }),
             result => {
                 drop(started);
-                let _thread_exit = thread.join();
+                join_worker(thread, "signal supervisor")??;
                 match result {
                     Ok(Err(error)) => Err(error),
                     _ => Err(io::Error::other("signal supervisor did not start")),
@@ -550,11 +566,9 @@ impl Supervisor {
     }
     pub(crate) fn join(&mut self) -> io::Result<()> {
         self.started.take();
-        self.thread.take().map_or(Ok(()), |thread| {
-            thread
-                .join()
-                .map_err(|_panic| io::Error::other("signal supervisor panicked"))?
-        })
+        self.thread
+            .take()
+            .map_or(Ok(()), |thread| join_worker(thread, "signal supervisor")?)
     }
 }
 impl Drop for Supervisor {
@@ -666,7 +680,14 @@ async fn supervise(
             _ = reports.tick() => log_slow_stage(LifecycleStage::Stopping, &steps),
         }
     };
-    result.map_err(|_panic| io::Error::other("daemon shutdown panicked"))??;
+    result.map_err(|error| {
+        // A panic payload can contain private request data.
+        if error.is_panic() {
+            io::Error::other("daemon shutdown panicked")
+        } else {
+            io::Error::other("daemon shutdown cancelled")
+        }
+    })??;
     match stop {
         Stop::Failed(error) => Err(error),
         Stop::Signal(_) | Stop::Listener | Stop::Idle => Ok(()),

@@ -449,7 +449,7 @@ fn a_summary_read_while_fills_write_always_returns() {
         for _ in 0..200_000 {
             reading.summary();
         }
-        let _receiver_gone = done.send(());
+        done.send(()).unwrap();
     });
     let returned = finished.recv_timeout(Duration::from_secs(30));
     stop.store(true, Relaxed);

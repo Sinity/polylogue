@@ -134,7 +134,7 @@ impl Settles {
         let event = self.event.clone();
         std::thread::spawn(move || {
             let held = fault::wait_held_within(Duration::from_secs(60));
-            let _receiver_gone = event.send(held.then_some(Event::Waiting));
+            event.send(held.then_some(Event::Waiting)).unwrap();
         });
         fault::ReleaseOnDrop
     }
@@ -281,7 +281,7 @@ fn answer(index: &rusqlite::Connection, request: IndexWriterMessage) {
 #[test]
 fn a_search_wait_waits_for_the_settles_in_flight_before_its_walk() {
     let mut s = Settles::start(4);
-    let _release = s.hold_next_wait();
+    let _release: crate::fault::ReleaseOnDrop = s.hold_next_wait();
     let (reply, waited_on) = sync_channel(1);
     let mut reply = Some(reply);
     let mut background = 1;
@@ -322,7 +322,7 @@ fn a_search_wait_waits_for_the_settles_in_flight_before_its_walk() {
 /// member with no entry and nothing queued.
 fn a_failed_walk_starts_again_only_with_every_settle_answered(kind: &str) {
     let mut s = Settles::start(1);
-    let _release = s.hold_next_wait();
+    let _release: crate::fault::ReleaseOnDrop = s.hold_next_wait();
     let text = s.texts[0];
     // The walk's second batch fails, with the first one's settle unanswered.
     fault::arm("search.read_queue", kind, Action::Fail, 1, 1);
@@ -389,7 +389,7 @@ fn a_failed_background_walk_starts_again_only_with_every_settle_answered() {
 #[test]
 fn a_search_thread_has_at_most_its_bound_of_settles_unanswered() {
     let mut s = Settles::start(SETTLES_IN_FLIGHT + 2);
-    let _release = s.hold_next_wait();
+    let _release: crate::fault::ReleaseOnDrop = s.hold_next_wait();
     let mut unanswered_when_waiting = None;
     s.step(Vec::new());
     loop {
@@ -462,7 +462,7 @@ fn a_settle_in_an_open_batch_is_answered_at_its_commit(member_at_end: bool) {
         tx,
         Some(&mut owed),
     );
-    let _release = s.hold_next_wait();
+    let _release: crate::fault::ReleaseOnDrop = s.hold_next_wait();
     let (wait, waited_on) = sync_channel(1);
     s.wait_for_search(text, wait);
     assert!(matches!(s.next(), Event::Waiting));
@@ -553,7 +553,8 @@ impl GatedParse {
         let submitter = std::thread::current().id();
         parse.release = InFlight::new(move || {
             if std::thread::current().id() != submitter && enter.send(()).is_ok() {
-                let _disconnected = resume.recv();
+                // Dropping the sender on a failed assertion must also release this gate.
+                resume.recv().ok();
             }
         });
         let accepted = w

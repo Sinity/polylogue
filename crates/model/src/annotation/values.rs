@@ -811,8 +811,9 @@ impl Check {
             [mode @ ("count" | "agg"), operator, bound]
                 if matches!(*operator, "=" | "==" | "!=" | "<" | "<=" | ">" | ">=") =>
             {
-                let bound: serde_json::Number = serde_json::from_str(bound)
-                    .map_err(|_cause| "check expectation needs a JSON number")?;
+                let Ok(bound) = serde_json::from_str::<serde_json::Number>(bound) else {
+                    return Err("check expectation needs a JSON number".into());
+                };
                 if *mode == "count"
                     && (!number::integer(&bound) || number::compare(&bound, &0.into()).is_lt())
                 {

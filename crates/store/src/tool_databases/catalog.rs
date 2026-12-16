@@ -320,7 +320,9 @@ impl Catalog {
                 Ok(())
             }
             Err(error) => {
-                let _cleanup = self.conn.execute_batch("ROLLBACK");
+                if let Err(error) = self.conn.execute_batch("ROLLBACK") {
+                    crate::log!(error, "rollback: {error}");
+                }
                 Err(error)
             }
         }
@@ -525,7 +527,9 @@ impl Catalog {
         match result {
             Ok(()) => Ok(self.conn.execute_batch("COMMIT")?),
             Err(error) => {
-                let _cleanup = self.conn.execute_batch("ROLLBACK");
+                if let Err(error) = self.conn.execute_batch("ROLLBACK") {
+                    crate::log!(error, "rollback: {error}");
+                }
                 Err(error)
             }
         }

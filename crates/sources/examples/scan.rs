@@ -251,7 +251,12 @@ fn run(selection: input::Selection) -> (serde_json::Value, bool) {
             }
         }
         for worker in workers {
-            let _thread_exit = worker.join(); // Missing outcomes below make the run incomplete.
+            if worker.join().is_err() {
+                // Panic messages can contain source text. Report only the failed stage.
+                error.get_or_insert(Failure::Parse {
+                    kind: "worker_panic",
+                });
+            }
         }
         error
     });
@@ -328,7 +333,9 @@ fn command(
     let selection = match input::selection(args) {
         Ok(selection) => selection,
         Err(error) => {
-            let _diagnostic = writeln!(errors, "scan: {error}");
+            if writeln!(errors, "scan: {error}").is_err() {
+                return ExitCode::FAILURE;
+            }
             return ExitCode::from(2);
         }
     };

@@ -23,8 +23,8 @@ impl Queue {
         )?)
     }
 
-    pub(super) fn remove(&self, fd: &impl AsFd) {
-        let _cleanup = epoll::delete(&self.0, fd);
+    pub(super) fn remove(&self, fd: &impl AsFd) -> std::io::Result<()> {
+        epoll::delete(&self.0, fd).map_err(Into::into)
     }
 
     pub(super) fn wait(&self, events: &mut Vec<Event>) -> std::io::Result<()> {

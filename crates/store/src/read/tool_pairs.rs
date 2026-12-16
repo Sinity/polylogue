@@ -18,9 +18,9 @@ row! {
 
 impl CallSource {
     pub(super) fn block(&self) -> Result<u64> {
-        self.ordinal
-            .parse()
-            .map_err(|_parse_error| StoreError::internal("invalid original block ordinal"))
+        self.ordinal.parse().map_err(|error| {
+            StoreError::internal(format!("invalid original block ordinal: {error}"))
+        })
     }
 }
 
@@ -240,8 +240,10 @@ impl BlockFact {
         Ok(Self {
             pk: block.pk,
             index: block.position,
-            ordinal: ordinal.parse().map_err(|_parse_error| {
-                StoreError::stored_data(format!("block ordinal {ordinal:?} is not a number"))
+            ordinal: ordinal.parse().map_err(|error| {
+                StoreError::stored_data(format!(
+                    "block ordinal {ordinal:?} is not a number: {error}"
+                ))
             })?,
             message: block.message,
             session: block.session,
@@ -325,8 +327,11 @@ impl Reader<'_> {
             false,
         )?;
         indexed_as(&block, &fact.call.call_id, true)?;
-        let count = u64::try_from(block.attachments().len()).map_err(|_poisoned| {
-            crate::StoreError::stored(0, "attachment count exceeds its address space")
+        let count = u64::try_from(block.attachments().len()).map_err(|error| {
+            crate::StoreError::stored(
+                0,
+                format!("attachment count exceeds its address space: {error}"),
+            )
         })?;
         self.check()?;
         Ok(Some((data, count)))

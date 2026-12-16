@@ -272,7 +272,9 @@ impl Config {
             .into());
         }
         let overflow = || polylogue_store::StoreError::internal("reader slot count overflow");
-        let workers = u64::try_from(self.workers).map_err(|_overflow| overflow())?;
+        let Ok(workers) = u64::try_from(self.workers) else {
+            return Err(overflow());
+        };
         let slots = workers.checked_add(1).ok_or_else(overflow)?;
         let chains = workers
             .checked_mul(Self::CHAIN_BYTES_PER_WORKER)
@@ -590,13 +592,15 @@ impl SharedLoopStatus {
         until: Instant,
         cancellation: Option<&polylogue_store::cancellation::Cancellation>,
     ) -> u64 {
-        let _wake = cancellation.map(|stop| {
-            let status = Arc::clone(self);
-            stop.on_cancel(move || {
-                let _state = status.state.locked();
-                status.signal.notify_all();
-            })
-        });
+        let _wake: Option<polylogue_store::cancellation::CancellationWake> =
+            cancellation.map(|stop| {
+                let status = Arc::clone(self);
+                stop.on_cancel(move || {
+                    let _state: std::sync::MutexGuard<'_, (LoopStatus, u64)> =
+                        status.state.locked();
+                    status.signal.notify_all();
+                })
+            });
         let mut state = self.state.locked();
         while state.1 <= seen && cancellation.is_none_or(|stop| !stop.is_cancelled()) {
             let left = until.saturating_duration_since(Instant::now());

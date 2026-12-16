@@ -76,7 +76,7 @@ impl Databases {
                 if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
-                let _doing = activity::doing_on(
+                let _doing: activity::ActivityGuard = activity::doing_on(
                     "reading a tool database",
                     source.path.display().to_string(),
                 );
@@ -154,7 +154,7 @@ impl Databases {
                 pending.push((source, queue));
             }
             for (source, mut queue) in pending {
-                let _doing = activity::doing_on(
+                let _doing: activity::ActivityGuard = activity::doing_on(
                     "committing a tool database",
                     source.path.display().to_string(),
                 );
@@ -172,7 +172,8 @@ impl Databases {
                         if notify.send(stored).is_ok()
                             && let Some(wake) = &wake
                         {
-                            let _receiver_gone = wake.send(LoopMsg::Changed);
+                            // Progress is queued before the wake. Only a stopped loop misses it.
+                            wake.send(LoopMsg::Changed).ok();
                         }
                     }
                     Ok(None) => {}
@@ -186,9 +187,11 @@ impl Databases {
                     }
                 }
             }
-            let _receiver_gone = tx.send((reader, completed));
-            if let Some(wake) = wake {
-                let _receiver_gone = wake.send(LoopMsg::Changed);
+            if tx.send((reader, completed)).is_ok()
+                && let Some(wake) = wake
+            {
+                // The owner also checks the result while joining at shutdown.
+                wake.send(LoopMsg::Changed).ok();
             }
         })?;
         self.worker = Some(Worker {
@@ -204,10 +207,7 @@ impl Databases {
             return DatabaseCaptureResult::default();
         };
         let result = if wait {
-            worker
-                .result
-                .recv()
-                .map_err(|_disconnected| TryRecvError::Disconnected)
+            worker.result.recv().map_err(TryRecvError::from)
         } else {
             worker.result.try_recv()
         };
@@ -217,9 +217,14 @@ impl Databases {
         let bytes_stored = stored.iter().map(|database| database.bytes).sum();
         let changed = !stored.is_empty();
         let mut completed = match result {
-            Ok((reader, completed)) => {
+            Ok((reader, mut completed)) => {
                 let worker = self.worker.take().expect("active worker");
-                let _thread_exit = worker.thread.join();
+                if worker.thread.join().is_err() {
+                    completed.errors.push(polylogue_model::Failure::bug(
+                        "tool databases",
+                        "the database worker panicked after its reply",
+                    ));
+                }
                 self.reader = Some(reader);
                 DatabaseCaptureResult {
                     finished: true,
@@ -233,13 +238,14 @@ impl Databases {
             },
             Err(TryRecvError::Disconnected) => {
                 let worker = self.worker.take().expect("active worker");
-                let _thread_exit = worker.thread.join();
+                let failure = if worker.thread.join().is_err() {
+                    "the database worker panicked before its reply"
+                } else {
+                    "the database worker ended before its reply"
+                };
                 DatabaseCaptureResult {
                     finished: true,
-                    errors: vec![polylogue_model::Failure::bug(
-                        "tool databases",
-                        "the database worker ended before its reply",
-                    )],
+                    errors: vec![polylogue_model::Failure::bug("tool databases", failure)],
                     changed: true,
                     ..DatabaseCaptureResult::default()
                 }
@@ -376,7 +382,7 @@ impl<'a> InputWriter<'a> {
         };
         let results = ack
             .recv()
-            .map_err(|_cause| polylogue_store::StoreError::WriterGone)?;
+            .map_err(|std::sync::mpsc::RecvError| polylogue_store::StoreError::WriterGone)?;
         let mut input = None;
         for result in results.outcome {
             input = Some(result?);

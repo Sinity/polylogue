@@ -777,8 +777,9 @@ impl Reader<'_> {
         self.check()?;
         Ok((
             candidates,
-            u64::try_from(inspect_count)
-                .map_err(|_overflow| crate::StoreError::stored(0, "negative inspection count"))?,
+            u64::try_from(inspect_count).map_err(|error| {
+                crate::StoreError::stored(0, format!("negative inspection count: {error}"))
+            })?,
         ))
     }
 

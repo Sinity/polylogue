@@ -378,14 +378,20 @@ impl CursorSeal {
     ) -> Result<C, CursorError> {
         // Authenticate the stable envelope before interpreting a build-specific
         // position. Malformed or unsigned input must never look like an upgrade.
-        let sealed: SealedCursorBody<serde_json::Value> =
+        let Ok(sealed): Result<SealedCursorBody<serde_json::Value>, _> =
             query_language::cursor::CursorSeal::new(self.key)
                 .open_in(domain, &SealedCursor::from_wire(text))
-                .map_err(|_parse_error| CursorError::Invalid)?;
+        else {
+            return Err(CursorError::Invalid);
+        };
         if sealed.index_instance != self.index_instance {
             return Err(CursorError::Stale);
         }
-        serde_json::from_value(sealed.cursor).map_err(|_cause| CursorError::EarlierBuild)
+        // Cursor positions are opaque. Keep old payloads out of client diagnostics.
+        let Ok(position) = serde_json::from_value(sealed.cursor) else {
+            return Err(CursorError::EarlierBuild);
+        };
+        Ok(position)
     }
 }
 

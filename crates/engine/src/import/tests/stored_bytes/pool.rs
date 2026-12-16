@@ -342,7 +342,7 @@ impl Work<Context> for Scripted {
         };
         let (ended, name) = (self.ended.clone(), self.name);
         Box::new(move || {
-            let _receiver_gone = ended.send((name, how));
+            ended.send((name, how)).expect("task completion receiver");
         })
     }
 }
@@ -440,7 +440,7 @@ fn tasks_with_bytes_at_a_tight_limit_all_end() {
                         .map(|_| {
                             let hand = hand.clone();
                             Box::new(move |part: &crate::pool::Hand<'_>| {
-                                let _receiver_gone = hand.send(crate::pool::hold(part, bytes));
+                                assert!(hand.send(crate::pool::hold(part, bytes)).is_ok());
                             }) as Step
                         })
                         .collect();
@@ -476,8 +476,8 @@ fn a_part_handed_to_a_writer_is_counted_once() {
     let (handed, parts) = channel::<polylogue_store::InFlight>();
     let (go, going) = channel::<()>();
     let step: Step = Box::new(move |hand: &crate::pool::Hand<'_>| {
-        let _receiver_gone = handed.send(crate::pool::hold(hand, 10));
-        let _disconnected = going.recv();
+        assert!(handed.send(crate::pool::hold(hand, 10)).is_ok());
+        going.recv().expect("test releases the held part");
     });
     t.queue(t.task(1, Kind::Other, parse_rank(false, 1), 10, vec![step]));
     let part = parts.recv_timeout(Duration::from_secs(60)).unwrap();

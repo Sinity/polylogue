@@ -253,20 +253,15 @@ fn session(
         let from = start
             .filter(|start| start.kind == LinkIssue)
             .map_or(0, |start| start.ordinal);
+        let Ok(from) = usize::try_from(from) else {
+            return Err(stale_record());
+        };
         if start.is_some_and(|start| start.kind == LinkIssue)
-            && usize::try_from(from)
-                .ok()
-                .is_none_or(|from| from >= selected.parents().issues.len())
+            && from >= selected.parents().issues.len()
         {
             return Err(stale_record());
         }
-        for (ordinal, issue) in selected
-            .parents()
-            .issues
-            .iter()
-            .enumerate()
-            .skip(usize::try_from(from).map_err(|_cause| stale_record())?)
-        {
+        for (ordinal, issue) in selected.parents().issues.iter().enumerate().skip(from) {
             if !visit(
                 SelectedRecord::LinkIssue {
                     session: id.clone(),
@@ -275,8 +270,9 @@ fn session(
                 LayoutFacts::default(),
                 locator(
                     LinkIssue,
-                    u64::try_from(ordinal)
-                        .map_err(|_cause| Error::internal("a record count exceeds 2^64"))?,
+                    u64::try_from(ordinal).map_err(|error| {
+                        Error::internal(format!("record count exceeds u64: {error}"))
+                    })?,
                 ),
             )? {
                 return Ok(false);
@@ -492,13 +488,14 @@ pub(super) fn families(
             };
             let selected = reader.select_messages(id, inherited)?;
             let issues = if inherited {
-                u64::try_from(selected.parents().issues.len())
-                    .map_err(|_cause| Error::internal("a parent issue count exceeds 2^64"))?
+                u64::try_from(selected.parents().issues.len()).map_err(|error| {
+                    Error::internal(format!("parent issue count exceeds u64: {error}"))
+                })?
             } else {
                 0
             };
             let messages = u64::try_from(selected.len()?)
-                .map_err(|_cause| Error::internal("a message count exceeds 2^64"))?;
+                .map_err(|error| Error::internal(format!("message count exceeds u64: {error}")))?;
             vec![
                 (Session, 1),
                 (LinkIssue, issues),

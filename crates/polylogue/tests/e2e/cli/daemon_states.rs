@@ -198,7 +198,7 @@ fn the_daemon_refuses_a_client_of_another_protocol_by_its_identity() {
         &dir.path().join("home"),
         &dir.path().join("config"),
     );
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let status = |protocol: Option<&str>| {
         let mut line = json!({"operation":"status","arguments":{},"request_id":"protocol-check"});
         if let Some(protocol) = protocol {
@@ -290,8 +290,14 @@ impl Downgrading {
                         }
                         line.clear();
                     }
-                    let _disconnected = upstream.shutdown(std::net::Shutdown::Write);
-                    let _thread_exit = copier.join();
+                    // Either peer can go away during the deliberate client restart.
+                    upstream.shutdown(std::net::Shutdown::Write).ok();
+                    if let Err(error) = copier.join().unwrap() {
+                        assert!(matches!(
+                            error.kind(),
+                            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                        ));
+                    }
                 });
             }
         });
@@ -368,7 +374,7 @@ fn an_mcp_server_older_than_the_daemon_relaunches_and_answers_each_request_once(
         &dir.path().join("home"),
         &dir.path().join("config"),
     );
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let downgrading = Downgrading::start(&env, dir.path(), 1);
     let installed = std::fs::canonicalize(crate::BIN).unwrap();
     let mut mcp = Mcp::start_command(managed_command(&env, &downgrading, Some(&installed)));
@@ -455,7 +461,7 @@ fn a_custom_mcp_launcher_keeps_the_explicit_archive() {
         &dir.path().join("home"),
         &dir.path().join("config"),
     );
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let relay = Downgrading::start(&env, dir.path(), 1);
     let client = crate::Fixture::new(
         &archive,
@@ -532,7 +538,7 @@ fn an_inline_mcp_call_survives_a_daemon_upgrade() {
         &dir.path().join("home"),
         &dir.path().join("config"),
     );
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let downgrading = Downgrading::start(&env, dir.path(), 1);
     let installed = std::fs::canonicalize(crate::BIN).unwrap();
     let mut mcp = Mcp::spawn(managed_command(&env, &downgrading, Some(&installed)));
@@ -575,7 +581,7 @@ fn a_first_completion_after_a_daemon_upgrade_relaunches() {
         &dir.path().join("home"),
         &dir.path().join("config"),
     );
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let downgrading = Downgrading::start(&env, dir.path(), 1);
     let installed = std::fs::canonicalize(crate::BIN).unwrap();
     let mut mcp = Mcp::spawn(managed_command(&env, &downgrading, Some(&installed)));
@@ -626,7 +632,7 @@ fn an_older_mcp_server_that_cannot_relaunch_writes_the_refusal() {
         &dir.path().join("home"),
         &dir.path().join("config"),
     );
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let downgrading = Downgrading::start(&env, dir.path(), usize::MAX);
     // No `polylogue` on its PATH.
     let mut older = Mcp::start_command(managed_command(&env, &downgrading, None));
@@ -656,7 +662,7 @@ fn an_mcp_server_relaunches_at_most_once() {
         &dir.path().join("home"),
         &dir.path().join("config"),
     );
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let downgrading = Downgrading::start(&env, dir.path(), usize::MAX);
     let installed = std::fs::canonicalize(crate::BIN).unwrap();
     let mut older = Mcp::start_command(managed_command(&env, &downgrading, Some(&installed)));
@@ -742,7 +748,7 @@ fn status_shows_how_the_previous_run_ended() {
     let signalled = unsafe { libc::kill(second.0.id() as libc::pid_t, libc::SIGTERM) };
     assert_eq!(signalled, 0);
     assert!(second.0.wait().unwrap().success());
-    let _third = start_daemon(&env);
+    let _third: crate::cli::Daemon = start_daemon(&env);
     assert_eq!(previous(&env), json!({"end": "clean"}));
     let out = cli(&env, &["status"]);
     let text = String::from_utf8_lossy(&out.stdout);

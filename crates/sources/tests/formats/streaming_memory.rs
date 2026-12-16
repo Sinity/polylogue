@@ -18,11 +18,14 @@ thread_local! {
 }
 
 fn add(bytes: isize) {
-    let _thread_teardown = LIVE.try_with(|live| {
+    // The allocator still runs after TLS teardown. It must never panic or allocate
+    // while looking up counters the finished thread can no longer observe.
+    LIVE.try_with(|live| {
         let now = live.get() + bytes;
         live.set(now);
-        let _thread_teardown = PEAK.try_with(|peak| peak.set(peak.get().max(now)));
-    });
+        PEAK.try_with(|peak| peak.set(peak.get().max(now))).ok();
+    })
+    .ok();
 }
 
 // SAFETY: every call is forwarded to `System`; the counters only observe.

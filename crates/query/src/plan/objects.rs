@@ -54,9 +54,9 @@ fn parse_id(name: &str) -> Result<QueryId, QueryError> {
             "saved source {name:?} has no resolved question identity"
         )));
     }
-    polylogue_model::BlobHash::parse(name)
-        .map(|hash| QueryId(hash.0))
-        .map_err(|_parse_error| QueryError::invalid("invalid question identity"))
+    let hash = polylogue_model::BlobHash::parse(name)
+        .map_err(|error| QueryError::invalid(format!("invalid question identity: {error}")))?;
+    Ok(QueryId(hash.0))
 }
 /// Parse the `query:<hash>` reference carried by saved figure denominators.
 pub fn query_id_from_reference(reference: &str) -> Result<QueryId, QueryError> {

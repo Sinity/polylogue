@@ -49,7 +49,8 @@ pub(super) fn connection(
     let Some(connection) = host.locked().attach(client, join) else {
         return;
     };
-    let _already_queued = connected.try_send(());
+    // Only the first attachment needs to wake the starter.
+    connected.try_send(()).ok();
     while let Ok(call) = wire::receive(&stream, None) {
         let mut native = host.locked();
         if !native.current(connection) {
@@ -163,10 +164,11 @@ impl Native {
     fn initialize(&mut self, method: &'static str, params: Value) {
         self.initializing = Some(method);
         // An agent that exited before the write gives its diagnosis at EOF.
-        let _disconnected = self.write(
+        self.write(
             json!({"jsonrpc":"2.0","method":method,"id":method,"params":params}),
             NativeWrite::Control,
-        );
+        )
+        .ok();
     }
 
     fn hello(&mut self) {
@@ -182,7 +184,8 @@ impl Native {
 
     fn detach(&mut self) {
         if let Some(old) = self.client.take() {
-            let _disconnected = old.shutdown(std::net::Shutdown::Both);
+            // An already disconnected client is just as detached.
+            old.shutdown(std::net::Shutdown::Both).ok();
         }
         self.first = None;
         self.queued.clear();
@@ -517,7 +520,8 @@ impl Native {
             } else if message.get("id").is_some() {
                 let refusal = json!({"jsonrpc":"2.0","id":message["id"],
                     "error":{"code":-32601,"message":"Polylogue does not provide this method"}});
-                let _disconnected = self.write(refusal, NativeWrite::Control);
+                // As for initialization, EOF supplies the native agent's exit diagnosis.
+                self.write(refusal, NativeWrite::Control).ok();
             } else if same && method == "session/update" {
                 self.first_output(None);
             }

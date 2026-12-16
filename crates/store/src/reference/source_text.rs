@@ -93,8 +93,8 @@ impl ReferenceText<'_> {
                 )?;
                 let mut rows = statement.query([pk])?;
                 while let Some(row) = rows.next()? {
-                    let index = usize::try_from(row.get::<_, i64>(1)?).map_err(|_parse_error| {
-                        StoreError::stored(1, "invalid stored block index")
+                    let index = usize::try_from(row.get::<_, i64>(1)?).map_err(|error| {
+                        StoreError::stored(1, format!("invalid stored block index: {error}"))
                     })?;
                     let ordinal =
                         selection

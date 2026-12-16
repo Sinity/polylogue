@@ -204,7 +204,8 @@ impl Peer {
 
 impl Drop for Peer {
     fn drop(&mut self) {
-        let _cleanup = self.client.shutdown(std::net::Shutdown::Write);
+        // The peer may already be gone. Check the server result below.
+        self.client.shutdown(std::net::Shutdown::Write).ok();
         if let Some(server) = self.server.take() {
             let result = server.join();
             if !std::thread::panicking() {

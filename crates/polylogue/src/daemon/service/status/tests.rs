@@ -211,8 +211,8 @@ fn a_plain_status_wait_crosses_a_generation_change_without_old_figures() {
     deep_wait.request.deadline = command_surface::Deadline::None;
 
     std::thread::scope(|scope| {
-        let _stop_plain = CancelOnDrop::new(plain.cancellation.clone());
-        let _stop_deep = CancelOnDrop::new(deep.cancellation.clone());
+        let _stop_plain: CancelOnDrop = CancelOnDrop::new(plain.cancellation.clone());
+        let _stop_deep: CancelOnDrop = CancelOnDrop::new(deep.cancellation.clone());
         let waiting = scope.spawn(|| plain_wait.answer(d));
         let reading_vectors = scope.spawn(|| deep_wait.answer(d));
         status_is_waiting(&plain);
@@ -297,7 +297,9 @@ fn a_current_status_does_not_inherit_a_replaced_scope_read() {
                         old.check()
                     } else {
                         retrying.send(()).unwrap();
-                        let _disconnected = released.recv();
+                        released
+                            .recv()
+                            .expect_err("dropping the sender releases the reader");
                         Ok(())
                     }
                 },
@@ -308,7 +310,8 @@ fn a_current_status_does_not_inherit_a_replaced_scope_read() {
     let reply = answer(d, None, false, false);
     stop.store(true, Ordering::Release);
     drop(release);
-    let _already_queued = wake.try_send(());
+    // The worker may already have observed stop. Its join checks the exit.
+    wake.try_send(()).ok();
     assert!(worker.join().unwrap());
     reached.unwrap();
 
@@ -332,9 +335,9 @@ fn cancelling_a_sleeping_status_wait_wakes_it() {
         Call::new("status", json!({"wait":"1m", "after_changes":u64::MAX})).within(&limit);
     std::thread::scope(|scope| {
         let (send, receive) = std::sync::mpsc::sync_channel(1);
-        let _stop = CancelOnDrop::new(limit.cancellation.clone());
+        let _stop: CancelOnDrop = CancelOnDrop::new(limit.cancellation.clone());
         scope.spawn(move || {
-            let _receiver_gone = send.send(request.answer(d));
+            send.send(request.answer(d)).expect("status receiver");
         });
         status_is_waiting(&limit);
         limit.cancellation.cancel();
@@ -604,7 +607,9 @@ fn status_answers_within_its_default_deadline_while_a_pass_ingests_a_large_corpu
                     .unwrap();
                 reader.query("SELECT 1 AS n", &[]).unwrap();
                 held.send(()).unwrap();
-                let _disconnected = released.recv();
+                released
+                    .recv()
+                    .expect_err("dropping the sender releases the reader");
             });
             (release, thread)
         })
@@ -663,7 +668,9 @@ fn status_answers_while_every_reader_is_held() {
                     .checkout(polylogue_store::ConnectionClass::Interactive, &limit)
                     .unwrap();
                 taken.send(()).unwrap();
-                let _disconnected = released.recv();
+                released
+                    .recv()
+                    .expect_err("dropping the sender releases the reader");
             });
             release
         })
@@ -711,8 +718,10 @@ fn status_lists_what_each_busy_thread_is_doing() {
         .name(THREAD.into())
         .spawn(move || {
             {
-                let _outer = polylogue_store::activity::doing("building the index");
-                let _inner = polylogue_store::activity::doing_on("indexing", "sessions");
+                let _outer: polylogue_store::activity::ActivityGuard =
+                    polylogue_store::activity::doing("building the index");
+                let _inner: polylogue_store::activity::ActivityGuard =
+                    polylogue_store::activity::doing_on("indexing", "sessions");
                 busy_tx.send(()).unwrap();
                 finish_rx.recv().unwrap();
             }
@@ -821,7 +830,8 @@ fn lasting_worker_failure_is_a_status_problem() {
             );
         }
         stop.store(true, Ordering::Release);
-        let _already_queued = wake.try_send(());
+        // The worker may already have observed stop. Its join checks the exit.
+        wake.try_send(()).ok();
         assert!(thread.join().unwrap());
     }
 }

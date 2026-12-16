@@ -24,8 +24,11 @@ impl Reader<'_> {
             .conn()?
             .all(&CallOutcomeRow::OF_MESSAGE, [message.to_string()])?
         {
-            let block = block.parse::<usize>().map_err(|_parse_error| {
-                StoreError::stored(0, "a tool call has an invalid source block index")
+            let block = block.parse::<usize>().map_err(|error| {
+                StoreError::stored(
+                    0,
+                    format!("a tool call has an invalid source block index: {error}"),
+                )
             })?;
             outcomes.push((block, outcome));
         }

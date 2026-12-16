@@ -56,8 +56,12 @@ pub(super) async fn answer(
         Err(message) => return Err(McpError::internal_error(message, None)),
     };
     let answer: command_surface::Answer<crate::protocol::complete::Answer> =
-        serde_json::from_value(structured.clone())
-            .map_err(|_parse_error| McpError::internal_error("invalid completion answer", None))?;
+        serde_json::from_value(structured.clone()).map_err(|error| {
+            McpError::internal_error(
+                format!("invalid completion answer ({:?})", error.classify()),
+                None,
+            )
+        })?;
     let completions = crate::protocol::into_value(answer).map_err(|failure| {
         let mismatch =
             failure.code.as_deref() == Some(polylogue_model::Code::DaemonProtocolMismatch.as_str());

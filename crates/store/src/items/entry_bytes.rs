@@ -224,7 +224,9 @@ pub(crate) fn decode(
     call_id: Option<String>,
 ) -> Result<IndexEntry> {
     let mut input = Input { bytes, at: 0 };
-    let flags = u32::try_from(input.number()?).map_err(|_parse_error| malformed())?;
+    let flags = u32::try_from(input.number()?).map_err(|error| {
+        StoreError::stored_data(format!("malformed session item entry flags: {error}"))
+    })?;
     let has = |bit: u32| flags & bit != 0;
     let kind_byte = input.byte()?;
     let kind = kind_of(kind_byte & KIND_MASK)?;
@@ -420,7 +422,9 @@ impl<'a> Input<'a> {
     }
 
     fn text(&mut self) -> Result<&'a [u8]> {
-        let length = usize::try_from(self.number()?).map_err(|_parse_error| malformed())?;
+        let length = usize::try_from(self.number()?).map_err(|error| {
+            StoreError::stored_data(format!("malformed session item entry length: {error}"))
+        })?;
         let end = self.at.checked_add(length).ok_or_else(malformed)?;
         let text = self.bytes.get(self.at..end).ok_or_else(malformed)?;
         self.at = end;
@@ -428,7 +432,12 @@ impl<'a> Input<'a> {
     }
 
     fn string(&mut self) -> Result<String> {
-        String::from_utf8(self.text()?.to_vec()).map_err(|_parse_error| malformed())
+        String::from_utf8(self.text()?.to_vec()).map_err(|error| {
+            StoreError::stored_data(format!(
+                "malformed session item entry: {}",
+                error.utf8_error()
+            ))
+        })
     }
 }
 

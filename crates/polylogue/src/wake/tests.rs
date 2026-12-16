@@ -16,8 +16,12 @@ struct Child(std::process::Child);
 
 impl Drop for Child {
     fn drop(&mut self) {
-        let _reap = self.0.kill();
-        let _reap = self.0.wait();
+        let killed = self.0.kill();
+        let reaped = self.0.wait();
+        if !std::thread::panicking() {
+            killed.expect("stop the fixture process");
+            reaped.expect("reap the fixture process");
+        }
     }
 }
 

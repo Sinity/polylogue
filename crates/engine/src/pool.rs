@@ -98,7 +98,8 @@ impl Work<Context> for Named {
     }
 
     fn part(&mut self, context: &Context, hand: &Hand<'_>) -> bool {
-        let _doing = polylogue_store::activity::doing_on(self.doing.0, self.doing.1.clone());
+        let _doing: polylogue_store::activity::ActivityGuard =
+            polylogue_store::activity::doing_on(self.doing.0, self.doing.1.clone());
         self.work.part(context, hand)
     }
 
@@ -108,7 +109,7 @@ impl Work<Context> for Named {
 
     fn set_aside(&mut self, keep: bool) {
         // A test records that a task made room.
-        let _injected_fault = polylogue_store::fault::check("pool.give_way", "");
+        polylogue_store::fault::check("pool.give_way", "").expect("give-way observation");
         self.work.set_aside(keep);
     }
 
@@ -143,7 +144,8 @@ impl Pool {
             context,
             move |work| polylogue_store::cancellation::under(&under, work),
             move || {
-                let _already_queued = answered.try_send(());
+                // A pending notification covers all replies until the loop drains them.
+                answered.try_send(()).ok();
             },
         );
         let stop_wake = {

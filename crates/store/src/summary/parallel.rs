@@ -39,7 +39,8 @@ struct Running {
 impl Drop for Running {
     fn drop(&mut self) {
         // After the result was received this returns as soon as the job ends.
-        let _disconnected = self.result.recv();
+        // Disconnection is the join signal when the fold was already collected.
+        self.result.recv().ok();
     }
 }
 
@@ -67,7 +68,8 @@ impl FoldWorkers {
                     work.run(read, states.as_deref())
                 })
             });
-            let _receiver_gone = done.send(outcome);
+            // The coordinator owns publication and may already have abandoned this pass.
+            done.send(outcome).ok();
         });
         (self.submit)(job).then(|| Running {
             fold: fold.clone(),

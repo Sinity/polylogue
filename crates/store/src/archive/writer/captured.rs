@@ -68,7 +68,7 @@ impl ArchiveSender {
     pub fn commit_groups(&self, units: Vec<Vec<PreparedBatch>>) -> Result<StoredGroup> {
         self.enqueue_originals(units, true)?
             .recv()
-            .map_err(|_cause| self.0.gone())
+            .map_err(|std::sync::mpsc::RecvError| self.0.gone())
     }
 
     /// Queue a path-only observation. A refusal is reported at the next flush.
@@ -108,10 +108,12 @@ impl ArchiveSender {
         }
         let (reply, wait) = sync_channel(1);
         if units.is_empty() {
-            let _receiver_gone = reply.send(Committed {
-                position: self.committed_position(),
-                outcome: Vec::new(),
-            });
+            reply
+                .send(Committed {
+                    position: self.committed_position(),
+                    outcome: Vec::new(),
+                })
+                .expect("the local receiver has not yet been returned");
         } else {
             self.send_capture(Capture::Admit(Submission::Originals {
                 units,
@@ -204,7 +206,8 @@ impl WriterThread {
             match job {
                 Submission::Blobs(files, reply) => {
                     drop(files);
-                    let _receiver_gone = reply.send(error.map_or(Ok(()), Err));
+                    // An abandoned upload needs no acknowledgement after the files are released.
+                    reply.send(error.map_or(Ok(()), Err)).ok();
                 }
                 Submission::Originals { units, reply, .. } => {
                     let count = units.iter().map(Vec::len).sum();
@@ -215,10 +218,13 @@ impl WriterThread {
                     // Release encodings and memory charges before the result.
                     drop(units);
                     if let Some(reply) = reply {
-                        let _receiver_gone = reply.send(Committed {
-                            position,
-                            outcome: stored,
-                        });
+                        // Capture commits survive the submission thread exiting.
+                        reply
+                            .send(Committed {
+                                position,
+                                outcome: stored,
+                            })
+                            .ok();
                     } else {
                         for result in stored {
                             if let Err(error) = result {

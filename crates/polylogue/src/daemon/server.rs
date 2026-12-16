@@ -185,13 +185,21 @@ impl Clients {
         // Stop receiving new input while complete queued requests can still
         // receive their refusal and an accepted write can send its stored result.
         for (_, stream) in self.open.locked().iter() {
-            let _disconnected = stream.shutdown(Shutdown::Read);
+            if let Err(error) = stream.shutdown(Shutdown::Read)
+                && error.kind() != std::io::ErrorKind::NotConnected
+            {
+                polylogue_store::log!(warning, "shutting down client input: {error}");
+            }
         }
         let open = self.wait_closed(self.open.locked(), deadline - HANG_UP_MARGIN);
         // Unresponsive peers cannot hold shutdown past the response window:
         // the hang-up ends blocked sends and cancels their reads.
         for (_, stream) in open.iter() {
-            let _disconnected = stream.shutdown(Shutdown::Both);
+            if let Err(error) = stream.shutdown(Shutdown::Both)
+                && error.kind() != std::io::ErrorKind::NotConnected
+            {
+                polylogue_store::log!(warning, "shutting down client connection: {error}");
+            }
         }
         self.wait_closed(open, deadline).len()
     }
@@ -723,11 +731,11 @@ fn serve_owned(
             .map_err(|e| ServeFailure::Start(std::io::Error::other(e)))?;
         let stop = archive.stop().clone();
         let on_signal = stop.clone();
-        let _signal = supervisor
+        let _signal: polylogue_store::cancellation::CancellationWake = supervisor
             .opening_stop
             .on_cancel(move || on_signal.cancel());
         let on_storage_failure = stop.clone();
-        let _storage =
+        let _storage: polylogue_store::cancellation::CancellationWake =
             polylogue_store::storage_failure::on_failure(move || on_storage_failure.cancel());
         steps.next("starting the writers");
         let engine = polylogue_engine::Engine::new(engine, archive)
@@ -827,9 +835,8 @@ impl Server {
 
     /// Asks the listener to stop without waiting for it.
     pub(crate) fn request_stop(&mut self) {
-        if let Some(mut stop) = self.stop.take() {
-            let _disconnected = stop.write_all(&[1]);
-        }
+        // Both accept and back-off wake on the stop socket's EOF.
+        drop(self.stop.take());
     }
 
     pub fn shutdown(&mut self) -> std::io::Result<()> {
@@ -839,9 +846,7 @@ impl Server {
 
     fn join(&mut self) -> std::io::Result<()> {
         let result = self.thread.take().map_or(Ok(()), |thread| {
-            thread
-                .join()
-                .map_err(|_panic| std::io::Error::other("socket listener panicked"))?
+            super::lifecycle::join_worker(thread, "socket listener")?
         });
         let cleanup =
             self.socket
@@ -877,7 +882,7 @@ struct AcceptLoop {
 }
 
 impl AcceptLoop {
-    /// Blocks until a connection arrives or the stop signal is written;
+    /// Blocks until a connection arrives or the stop socket closes;
     /// `None` on stop.
     fn next(&self) -> std::io::Result<Option<UnixStream>> {
         use rustix::event::{PollFd, PollFlags, poll};
@@ -906,7 +911,7 @@ impl AcceptLoop {
         }
     }
 
-    /// Waits a moment for the stop signal; true once it is written. A
+    /// Waits a moment for the stop socket to close. A
     /// connection that could not be accepted for want of descriptors or
     /// memory stays queued, so the listener would otherwise wake at once.
     fn back_off(&self) -> std::io::Result<bool> {
@@ -975,7 +980,8 @@ fn listen(
         }
     }
     drop(accept);
-    let _receiver_gone = stopped_sender.send(());
+    // The supervisor may already have started a shutdown of its own.
+    stopped_sender.send(()).ok();
     let clients = &shared.clients;
     // The drain ends by the stop's one deadline, which the wait for running
     // requests shares (docs/operations.md); a listener stopped without the
@@ -1024,7 +1030,7 @@ fn start_client(shared: &Arc<ServerShared>, stream: UnixStream) -> std::io::Resu
     }
     let worker = Arc::clone(shared);
     let started = polylogue_model::spawn_named("polylogue-client", move || {
-        let _close = ClientRemover(&worker.clients, id);
+        let _close: ClientRemover<'_> = ClientRemover(&worker.clients, id);
         serve_client(stream, &worker);
     });
     if let Err(error) = started {

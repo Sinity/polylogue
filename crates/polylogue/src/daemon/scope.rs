@@ -28,7 +28,7 @@ impl StatusWorker {
         let completed = Arc::clone(&expected_exit);
         let wake = subscription.as_ref().map(CommitSubscription::wake_handle);
         let thread = polylogue_model::spawn_named("polylogue-status", move || {
-            let _exit = super::lifecycle::WorkerExit::new(
+            let _exit: super::lifecycle::WorkerExit = super::lifecycle::WorkerExit::new(
                 worker_events,
                 TERMINATED,
                 Some(Arc::clone(&completed)),
@@ -83,12 +83,11 @@ impl StatusWorker {
     pub(crate) fn shutdown(&mut self) -> std::io::Result<()> {
         self.stop.store(true, Ordering::Release);
         if let Some(wake) = &self.wake {
-            let _already_queued = wake.try_send(());
+            // A queued wake suffices. A disconnected worker is joined below.
+            wake.try_send(()).ok();
         }
         if let Some(thread) = self.thread.take() {
-            thread
-                .join()
-                .map_err(|_panic| std::io::Error::other("status worker panicked"))?;
+            super::lifecycle::join_worker(thread, "status worker")?;
             if !self.expected_exit.load(Ordering::Acquire) {
                 return Err(std::io::Error::other(TERMINATED));
             }

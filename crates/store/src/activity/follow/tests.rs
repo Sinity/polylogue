@@ -49,7 +49,8 @@ fn repeated_failure_logs_once_and_recovery_once() {
     assert_eq!(attempts.recv().unwrap(), 6);
     changes.recv().unwrap();
     stop.store(true, Ordering::Release);
-    let _already_queued = wake.try_send(());
+    // The stop flag is authoritative. The worker can observe it before this wake.
+    wake.try_send(()).ok();
     assert!(thread.join().unwrap());
     let lines: Vec<_> = crate::log::recent(crate::log::KEPT)
         .into_iter()
@@ -106,7 +107,8 @@ fn a_failing_worker_waits_for_a_commit() {
     events.committed(CommittedParts::default());
     attempts.recv().unwrap();
     stop.store(true, Ordering::Release);
-    let _already_queued = wake.try_send(());
+    // The stop flag is authoritative. The worker can observe it before this wake.
+    wake.try_send(()).ok();
     assert!(thread.join().unwrap());
 }
 
@@ -164,7 +166,8 @@ fn unrecoverable_worker_error_halts_and_shows_halted() {
             Err(mpsc::RecvTimeoutError::Timeout)
         );
         stop.store(true, Ordering::Release);
-        let _already_queued = wake.try_send(());
+        // The stop flag is authoritative. The worker can observe it before this wake.
+        wake.try_send(()).ok();
         assert!(thread.join().unwrap());
     }
 }
@@ -283,7 +286,7 @@ fn a_wake_time_applies_only_after_work_that_succeeded() {
                 || Some(std::time::Instant::now()),
                 || {
                     attempt += 1;
-                    let _receiver_gone = sent.send(attempt);
+                    sent.send(attempt).unwrap();
                     // Two passes succeed, so the wake time is in use; the
                     // third fails.
                     if attempt <= 2 {
@@ -316,7 +319,8 @@ fn a_wake_time_applies_only_after_work_that_succeeded() {
             );
         }
         stop.store(true, Ordering::Release);
-        let _already_queued = wake.try_send(());
+        // The stop flag is authoritative. The worker can observe it before this wake.
+        wake.try_send(()).ok();
         thread.join().unwrap();
     }
 }

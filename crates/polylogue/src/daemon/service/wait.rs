@@ -37,10 +37,11 @@ impl Commits {
 
     pub(super) fn of(subscription: CommitSubscription) -> Self {
         let limit = ReadLimit::current();
-        let _wake = limit.as_ref().map(|limit| {
+        let _wake: Option<CancellationWake> = limit.as_ref().map(|limit| {
             let wake = subscription.wake_handle();
             limit.cancellation.on_cancel(move || {
-                let _already_queued = wake.try_send(());
+                // A full queue already wakes the waiter. Disconnected means the wait ended.
+                wake.try_send(()).ok();
             })
         });
         Self {
@@ -80,13 +81,11 @@ impl Commits {
             (left, remaining) => left.or(remaining),
         };
         ReadLimit::set_stage(stage);
+        // All wake reasons lead back to the caller's deadline, stop and
+        // commit checks. No individual commit is delivered through this API.
         match left {
-            Some(left) => {
-                let _timed_out = self.subscription.recv_timeout(left);
-            }
-            None => {
-                let _disconnected = self.subscription.recv();
-            }
-        }
+            Some(left) => self.subscription.recv_timeout(left).ok(),
+            None => self.subscription.recv().ok(),
+        };
     }
 }

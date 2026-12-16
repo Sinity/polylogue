@@ -8,9 +8,11 @@ use polylogue_model::{Attachment, AttachmentFailure, BlobHash, Json, JsonExt};
 
 pub(crate) fn decode_bytes(data: Option<&str>) -> Result<Vec<u8>, AttachmentFailure> {
     let data = data.ok_or(AttachmentFailure::InvalidBase64)?;
-    base64::engine::general_purpose::STANDARD
-        .decode(data)
-        .map_err(|_parse_error| AttachmentFailure::InvalidBase64)
+    // A decoder error can include a byte from the original attachment.
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
+        return Err(AttachmentFailure::InvalidBase64);
+    };
+    Ok(bytes)
 }
 
 /// Anthropic image and document blocks state inline bytes in a base64 source.
@@ -25,12 +27,10 @@ pub(crate) fn decode_wrapped(data: Option<&str>) -> Result<Vec<u8>, AttachmentFa
     use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
     let data = data.ok_or(AttachmentFailure::InvalidBase64)?;
     let data: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    STANDARD
-        .decode(&data)
-        .or_else(|_| STANDARD_NO_PAD.decode(&data))
-        .or_else(|_| URL_SAFE.decode(&data))
-        .or_else(|_| URL_SAFE_NO_PAD.decode(&data))
-        .map_err(|_parse_error| AttachmentFailure::InvalidBase64)
+    [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD]
+        .iter()
+        .find_map(|engine| engine.decode(&data).ok())
+        .ok_or(AttachmentFailure::InvalidBase64)
 }
 
 /// A claimed inline value becomes a blob only after its bytes decode.

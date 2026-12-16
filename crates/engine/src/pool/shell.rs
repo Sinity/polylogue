@@ -293,7 +293,7 @@ impl<C: Send + Sync + 'static> Shell<C> {
     /// When one cannot be made, those made are ended and joined, the
     /// pool is as it was, and the failure is this caller's error.
     fn start(self: &Arc<Self>) -> Result<(), Refused> {
-        let _starting = locked(&self.starting);
+        let _starting: MutexGuard<'_, ()> = locked(&self.starting);
         match self.state().threads {
             Threads::Running { .. } => return Ok(()),
             Threads::Closed => return Err(Refused::Stopped),
@@ -327,16 +327,17 @@ impl<C: Send + Sync + 'static> Shell<C> {
                     {
                         // Under the lock the workers wait with, so none
                         // misses it.
-                        let _state = self.state();
+                        let _state: MutexGuard<'_, State<C>> = self.state();
                         for wake in &self.wake {
                             wake.notify_all();
                         }
                     }
+                    // Preserve the spawn failure while draining the partially started pool.
                     for worker in workers {
-                        let _thread_exit = worker.join();
+                        worker.join().ok();
                     }
                     drop(reply);
-                    let _thread_exit = replies.join();
+                    replies.join().ok();
                     return Err(Refused::Threads(error));
                 }
             }
@@ -435,7 +436,7 @@ impl<C: Send + Sync + 'static> Shell<C> {
     /// is joined.
     pub(crate) fn close(&self) {
         // A start under way is over first.
-        let _starting = locked(&self.starting);
+        let _starting: MutexGuard<'_, ()> = locked(&self.starting);
         let (threads, waiting) = {
             let mut state = self.state();
             state.closed = true;
@@ -451,7 +452,7 @@ impl<C: Send + Sync + 'static> Shell<C> {
             self.give(ended(task, Some(Cut::Stopped), 0), &threads);
         }
         {
-            let _state = self.state();
+            let _state: MutexGuard<'_, State<C>> = self.state();
             for wake in &self.wake {
                 wake.notify_all();
             }
@@ -463,11 +464,12 @@ impl<C: Send + Sync + 'static> Shell<C> {
             reply,
         } = threads
         {
+            // Closing must join every remaining thread even during unwinding.
             for worker in workers {
-                let _thread_exit = worker.join();
+                worker.join().ok();
             }
             drop(reply);
-            let _thread_exit = replies.join();
+            replies.join().ok();
         }
     }
 
@@ -516,7 +518,8 @@ impl<C: Send + Sync + 'static> Shell<C> {
                 .map(|panic| panic_text(&panic))
         });
         if let Some(panic) = panic {
-            let _panic = catch_unwind(AssertUnwindSafe(|| lost(panic)));
+            // This is the final fallback. A second panic must still release the answer slot.
+            catch_unwind(AssertUnwindSafe(|| lost(panic))).ok();
         }
         let mut state = self.state();
         state.unanswered -= 1;
@@ -611,7 +614,8 @@ fn work<C: Send + Sync + 'static>(
                 {
                     state.idle.retain(|&worker| worker != me);
                     drop(state);
-                    let _panic = catch_unwind(AssertUnwindSafe(job));
+                    // An auxiliary job owns its result. Restore the worker slot even if it panics.
+                    catch_unwind(AssertUnwindSafe(job)).ok();
                     state = shell.state();
                     state.policy.returned();
                     continue;

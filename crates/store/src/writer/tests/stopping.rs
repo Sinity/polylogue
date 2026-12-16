@@ -268,8 +268,10 @@ fn a_diagnosed_member_does_not_keep_other_replays_running_during_stop() {
             let (entered, held) = sync_channel(1);
             let (release, resumed) = sync_channel(1);
             gate.release = InFlight::new(move || {
-                let _receiver_gone = entered.send(());
-                let _disconnected = resumed.recv();
+                // Payload release can run while the test is unwinding.
+                entered.send(()).ok();
+                // A dropped sender on test failure also resumes this worker.
+                resumed.recv().ok();
             });
             w.writer.send(gate).unwrap();
             held.recv_timeout(std::time::Duration::from_secs(5))

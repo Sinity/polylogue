@@ -323,7 +323,7 @@ fn native_bundle_through_point_survives_whole_and_repeated_transfers() {
     let original = root.path().join("original");
     let source = archive_fixture(&original);
     codex_through_point(&original.join("home"));
-    let _source = start_daemon(&source);
+    let _source: crate::cli::Daemon = start_daemon(&source);
     wait_status(&source, |status| status["store"]["messages"] == 3);
     assert_codex_through_point(&source);
 
@@ -383,7 +383,7 @@ fn native_bundle_through_point_replays_when_subset_parent_arrives() {
     let original = root.path().join("original");
     let source = archive_fixture(&original);
     codex_through_point(&original.join("home"));
-    let _source = start_daemon(&source);
+    let _source: crate::cli::Daemon = start_daemon(&source);
     wait_status(&source, |status| status["store"]["messages"] == 3);
     assert_codex_through_point(&source);
 
@@ -401,7 +401,7 @@ fn native_bundle_through_point_replays_when_subset_parent_arrives() {
     assert!(records.iter().any(|record| matches!(record, Record::Link(record)
         if record.link.branch_point.as_ref().is_some_and(|point| point.to_string() == "codex:through"))));
     let target = archive_fixture(&root.path().join("restored"));
-    let _target = start_daemon(&target);
+    let _target: crate::cli::Daemon = start_daemon(&target);
     import_reading_bundle(&target, &subset);
     let partial = read(&target, &child, true, "json", "10000");
     assert_eq!(messages(&partial), ["codex:child-own"]);
@@ -426,7 +426,7 @@ fn native_bundle_preserves_absent_empty_and_mixed_copy_runs() {
 
     let root = tempfile::tempdir().unwrap();
     let source = archive_fixture(&root.path().join("original"));
-    let _source = start_daemon(&source);
+    let _source: crate::cli::Daemon = start_daemon(&source);
     let parent = sid("copy-parent");
     let empty = sid("empty-list");
     let mixed = sid("mixed-runs");
@@ -492,7 +492,7 @@ fn native_bundle_preserves_absent_empty_and_mixed_copy_runs() {
     import_reading_bundle(&source, &input);
 
     let target = archive_fixture(&root.path().join("restored"));
-    let _target = start_daemon(&target);
+    let _target: crate::cli::Daemon = start_daemon(&target);
     let subset = root.path().join("children");
     let subset_records = write_reading_bundle(
         &source,
@@ -602,7 +602,7 @@ fn cli_reads_deep_parents_and_reports_incomplete_parent_prefixes() {
     let archive = dir.path().join("archive");
     let config = dir.path().join("config");
     let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let mut sessions = Vec::new();
     for i in 0..CHAIN_SESSIONS {
         let parent = format!("s{}", i.saturating_sub(1));

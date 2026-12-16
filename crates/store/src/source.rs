@@ -133,8 +133,11 @@ pub fn commit_number(conn: &Connection, schema: ArchiveSchema) -> Result<u64> {
         [],
     )?;
     value.map_or(Ok(0), |value| {
-        value.parse::<u64>().map_err(|_parse_error| {
-            StoreError::stored_data(format!("{}: commit_number is not a count", schema.name()))
+        value.parse::<u64>().map_err(|error| {
+            StoreError::stored_data(format!(
+                "{}: commit_number is not a count: {error}",
+                schema.name()
+            ))
         })
     })
 }
@@ -167,8 +170,9 @@ pub(crate) fn chain_length(conn: &Connection, input: &str, chain: i64) -> Result
     )?;
     length
         .map(|length| {
-            u64::try_from(length)
-                .map_err(|_overflow| StoreError::stored(0, "negative revision length"))
+            u64::try_from(length).map_err(|error| {
+                StoreError::stored(0, format!("negative revision length: {error}"))
+            })
         })
         .transpose()
 }
@@ -192,9 +196,7 @@ pub(crate) fn committed_through(
     chain: i64,
     through: u64,
 ) -> Result<Option<u64>> {
-    let through = i64::try_from(through).map_err(|_overflow| {
-        StoreError::internal("source position exceeds SQLite's integer range")
-    })?;
+    let through = crate::to_i64(through, "source position exceeds SQLite's integer range")?;
     // A chain only grows, its extents placed one after another and each
     // committed no earlier than the one before: the commit through a byte
     // is that of the extent holding the byte before it, found in one probe.
@@ -226,8 +228,9 @@ pub(crate) fn committed_through(
         )?;
         return position
             .map(|position| {
-                u64::try_from(position)
-                    .map_err(|_overflow| StoreError::stored(0, "negative source commit position"))
+                u64::try_from(position).map_err(|error| {
+                    StoreError::stored(0, format!("negative source commit position: {error}"))
+                })
             })
             .transpose();
     }
@@ -245,9 +248,10 @@ pub(crate) fn parse_commit(
 ) -> Result<crate::wire_shapes::ParseCommit> {
     let sequence = committed_through(conn, input, chain, through)?
         .ok_or_else(|| StoreError::internal("a parse has no committed source prefix"))?;
-    let sequence = i64::try_from(sequence).map_err(|_cause| {
-        StoreError::internal("source commit position exceeds SQLite's integer range")
-    })?;
+    let sequence = crate::to_i64(
+        sequence,
+        "source commit position exceeds SQLite's integer range",
+    )?;
     let observation = conn
         .query_row(
             "SELECT o.id,o.seen_at FROM inputs.observation o WHERE o.input=?1 AND o.commit_number<=?2

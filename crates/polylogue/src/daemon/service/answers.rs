@@ -121,7 +121,7 @@ pub(crate) fn import_answer(
                 .iter()
                 .map(|(reason, count)| format!("{count} {reason}"))
                 .collect::<Vec<_>>();
-            let _thread_exit = write!(note, " ({})", reasons.join(", "));
+            write!(note, " ({})", reasons.join(", ")).expect("writing into a String cannot fail");
         }
         missing.push(note);
     }
@@ -461,8 +461,9 @@ pub(crate) fn delivery_event(
                     .archive()
                     .accept_delivery(request)
                     .and_then(|wait| {
-                        wait.recv()
-                            .map_err(|_cause| polylogue_store::StoreError::WriterGone)?
+                        wait.recv().map_err(|std::sync::mpsc::RecvError| {
+                            polylogue_store::StoreError::WriterGone
+                        })?
                     })
             })
             .unwrap_or(Err(polylogue_store::StoreError::Stopped))

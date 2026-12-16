@@ -147,8 +147,10 @@ pub fn new_action(
     for file in &files {
         check_file_name(&file.name)?;
     }
-    let request = serde_json::to_value(req)
-        .map_err(|_parse_error| ChatActionRefusal(polylogue_model::Code::InvalidAction))?;
+    // Only the refusal code crosses the browser boundary, never action contents.
+    let Ok(request) = serde_json::to_value(req) else {
+        return Err(ChatActionRefusal(polylogue_model::Code::InvalidAction));
+    };
     let mut hashed = request.clone();
     // A file's name and media type are what the provider is handed with its
     // bytes, so they are part of what the request asks for.
@@ -160,11 +162,10 @@ pub fn new_action(
             )
             .collect::<Vec<_>>()
     );
-    let request_hash = BlobHash(
-        *canonical_json::canonical_hash("polylogue-browser-action", &hashed)
-            .map_err(|_parse_error| ChatActionRefusal(polylogue_model::Code::InvalidAction))?
-            .as_bytes(),
-    );
+    let Ok(hash) = canonical_json::canonical_hash("polylogue-browser-action", &hashed) else {
+        return Err(ChatActionRefusal(polylogue_model::Code::InvalidAction));
+    };
+    let request_hash = BlobHash(*hash.as_bytes());
     Ok(NewChatAction {
         id: uuid::Uuid::now_v7().to_string(),
         request_key: request_key.to_owned(),

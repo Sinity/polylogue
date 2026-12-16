@@ -194,7 +194,8 @@ pub fn under<T>(stop: &Cancellation, work: impl FnOnce() -> T) -> T {
             THREAD_STOP.with(|current| current.replace(self.0.take()));
         }
     }
-    let _restore = Restore(THREAD_STOP.with(|current| current.replace(Some(stop.clone()))));
+    let _restore: Restore =
+        Restore(THREAD_STOP.with(|current| current.replace(Some(stop.clone()))));
     work()
 }
 

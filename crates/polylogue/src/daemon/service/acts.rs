@@ -158,7 +158,7 @@ pub(super) fn author(
             .archive()
             .accept_delivery(request)?
             .recv()
-            .map_err(|_cause| polylogue_store::StoreError::WriterGone)??
+            .map_err(|std::sync::mpsc::RecvError| polylogue_store::StoreError::WriterGone)??
             .outcome
             .outcome)
     } else {
@@ -185,7 +185,7 @@ fn record_outcome(
         .archive()
         .accept_delivery(outcome_request(invocation, delivery, facts))?
         .recv()
-        .map_err(|_cause| polylogue_store::StoreError::WriterGone)??;
+        .map_err(|std::sync::mpsc::RecvError| polylogue_store::StoreError::WriterGone)??;
     Ok(())
 }
 
@@ -1257,10 +1257,10 @@ pub(crate) fn send(
     if text.trim().is_empty() {
         return Err(Reason::MessageNeedsText {}.into());
     }
-    let _act = d.acts.act_lock(request_id);
+    let _act: crate::live_acts::ActLock<'_> = d.acts.act_lock(request_id);
     // A role address is decided, and any instance it starts launched, one
     // send at a time: a send arriving during a launch then finds it.
-    let _role = address(target)
+    let _role: Option<crate::live_acts::ActLock<'_>> = address(target)
         .strip_prefix("role:")
         .map(|name| d.acts.act_lock(&format!("\0role:{name}")));
     let now = now(d);
@@ -1615,7 +1615,13 @@ fn claim(call: &Call<'_>, arguments: Claim) -> Result<Answer<ClaimedDeliveries>,
     let session = &arguments.session;
     if arguments.observe_only {
         if let Some(done) = observe(d, now(d), Scope::Hook(session.clone())) {
-            let _timed_out = done.recv_timeout(Duration::from_millis(500));
+            // A hook cannot hold the client past its observation window.
+            // The observer owns delivery tracking even after that window.
+            if let Err(mpsc::RecvTimeoutError::Disconnected) =
+                done.recv_timeout(Duration::from_millis(500))
+            {
+                d.acts.mailbox_failed("observe hook", "observer stopped");
+            }
         }
         return Ok(Answer::ok(ClaimedDeliveries { deliveries: vec![] }));
     }
@@ -1635,7 +1641,9 @@ fn claim(call: &Call<'_>, arguments: Claim) -> Result<Answer<ClaimedDeliveries>,
     let taken =
         consume(d, call.invocation, call.request_id, session, action).inspect_err(|error| {
             d.acts.mailbox_failed("claim mail", &error.message);
-            let _delivery = d.acts.hand_to_hook(session);
+            // Re-arm failures are counted and retried by hand_to_hook.
+            // The original claim failure belongs to the caller.
+            d.acts.hand_to_hook(session).ok();
         })?;
     if let Some(anchor) = anchor
         && !taken.changed.is_empty()
@@ -1690,8 +1698,11 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, starting: bool) {
         d.acts
             .mailbox_failed("settle pending deliveries", &error.message);
     }
-    if !starting && let Some(done) = observe(d, now, Scope::Refresh) {
-        let _disconnected = done.recv();
+    if !starting
+        && let Some(done) = observe(d, now, Scope::Refresh)
+        && let Err(error) = done.recv()
+    {
+        d.acts.mailbox_failed("refresh observation", error);
     }
 }
 
@@ -1737,7 +1748,9 @@ fn finish_pending(
     if starting {
         for (session, ids) in sessions {
             if !ids.is_empty() {
-                let _delivery = d.acts.hand_to_hook(&session);
+                // hand_to_hook records a failed flag and schedules another
+                // pass. Keep restoring flags for the other pending sessions.
+                d.acts.hand_to_hook(&session).ok();
             }
         }
         return Ok(());
@@ -1804,7 +1817,9 @@ fn finish_pending(
             Some(state) => stopped.push((id, state, pending)),
             None => {
                 if !pending.is_empty() {
-                    let _delivery = d.acts.hand_to_hook(&id);
+                    // A failed hint is retried by hand_to_hook. Continue
+                    // settling the other sessions in this snapshot.
+                    d.acts.hand_to_hook(&id).ok();
                 }
             }
         }
@@ -1825,10 +1840,13 @@ fn finish_pending(
             Mailbox::Close { expected, reason },
         )
         .inspect_err(|_| {
-            let _delivery = d.acts.hand_to_hook(&session);
+            // Preserve the close failure. hand_to_hook handles flag retries.
+            d.acts.hand_to_hook(&session).ok();
         })?;
         if closed.still_pending {
-            let _delivery = d.acts.hand_to_hook(&session);
+            // A failed flag is counted and retried independently of the
+            // remaining closes in this batch.
+            d.acts.hand_to_hook(&session).ok();
         }
     }
     Ok(())
@@ -2026,9 +2044,11 @@ impl Observer {
                 }
                 true
             });
-            if open.is_empty() {
-                let _delivery =
-                    crate::mailbox::lower(&crate::mailbox::observing(d.acts.mail()), session);
+            if open.is_empty()
+                && let Err(error) =
+                    crate::mailbox::lower(&crate::mailbox::observing(d.acts.mail()), session)
+            {
+                d.acts.mailbox_failed("lower observation hint", error);
             }
             !open.is_empty()
         });
@@ -2078,7 +2098,7 @@ pub(crate) fn answer(
     text: Option<String>,
     standing: bool,
 ) -> Result<Answer<AnswerReply>, Failure> {
-    let _act = d.acts.act_lock(request_id);
+    let _act: crate::live_acts::ActLock<'_> = d.acts.act_lock(request_id);
     if let Some(record) = accepted_act(d, invocation, request_id)? {
         let same = record.prepared.event == DeliveryEvent::Control
             && record.prepared.recipient_id.as_deref() == Some(session.to_string().as_str())
@@ -2326,7 +2346,7 @@ fn interrupt_turn(
     session: &SessionId,
     source: Option<Result<String, SendFailure>>,
 ) -> Result<Answer<InterruptReply>, Failure> {
-    let _act = d.acts.act_lock(request_id);
+    let _act: crate::live_acts::ActLock<'_> = d.acts.act_lock(request_id);
     if let Some(record) = accepted_act(d, invocation, request_id)? {
         if record.prepared.event != DeliveryEvent::Control
             || record.prepared.recipient_id.as_deref() != Some(session.to_string().as_str())
@@ -2450,7 +2470,8 @@ pub(crate) fn run_reports(
                 anchor,
             }) => observer.add(&daemon, session, ids, channel, anchor),
             Report::Observe(Observation::Check { now, scope, done }) => {
-                let _receiver_gone = done.send(observer.check(&daemon, now, scope));
+                // A timed-out hook drops the reply but still needs the check.
+                done.send(observer.check(&daemon, now, scope)).ok();
             }
             Report::Sent { delivery, sent } => record_sent(&daemon, &delivery, sent),
             Report::Failed { delivery, detail } => {
@@ -2718,14 +2739,17 @@ fn resume_once(
         Ok(child) => child,
         Err(error) => {
             let problem = format!("{} in {}: {error}", run.argv[0], run.cwd.display());
-            if let Some(started) = started {
-                let _receiver_gone = started.send(Err(problem));
-            } else {
-                record(DeliveryFacts::not_sent(
-                    NotSentReason::Failed { message: problem },
-                    resume,
-                ));
+            // A listening caller records the refusal. If it left during
+            // launch, the worker must record the failed delivery itself.
+            if let Some(started) = started
+                && started.send(Err(problem.clone())).is_ok()
+            {
+                return None;
             }
+            record(DeliveryFacts::not_sent(
+                NotSentReason::Failed { message: problem },
+                resume,
+            ));
             return None;
         }
     };
@@ -2744,7 +2768,8 @@ fn resume_once(
         d.acts.delivery_write_failed(&run.delivery, &error.message);
     }
     if let Some(started) = started {
-        let _receiver_gone = started.send(Ok(()));
+        // Losing this acknowledgement cannot undo the recorded launch.
+        started.send(Ok(())).ok();
     }
     Some(child)
 }
@@ -3274,7 +3299,7 @@ fn start(
     cwd: &std::path::Path,
     text: &str,
 ) -> Result<Answer<StartedSession>, Failure> {
-    let _act = d.acts.act_lock(request_id);
+    let _act: crate::live_acts::ActLock<'_> = d.acts.act_lock(request_id);
     // A request ID already accepted repeats its first turn and starts
     // nothing, before the role is read again: it may have been edited since,
     // and the start runs the revision it accepted. The same ID asking for
@@ -3533,7 +3558,7 @@ pub(crate) fn resume_in(
     invocation: &Invocation,
     c: &Continuation<'_>,
 ) -> Result<Answer<ContinueReply>, Failure> {
-    let _act = d.acts.act_lock(c.request_id);
+    let _act: crate::live_acts::ActLock<'_> = d.acts.act_lock(c.request_id);
     // A request ID already used must have started this same continuation,
     // which it repeats without reading the source again (its brief may have
     // grown, or its directory gone, since).

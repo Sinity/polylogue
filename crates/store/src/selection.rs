@@ -870,9 +870,10 @@ impl Reader<'_> {
         while let Some(row) = rows.next()? {
             self.conn()?;
             let id: String = row.get(0)?;
-            let session = SessionId::parse(&id).map_err(|_parse_error| {
-                StoreError::internal("a message membership has an invalid session identity")
-            })?;
+            let session = crate::ResultExt::or_internal(
+                SessionId::parse(&id),
+                "a message membership has an invalid session identity",
+            )?;
             if visit(session)?.is_break() {
                 break;
             }

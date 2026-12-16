@@ -434,9 +434,12 @@ pub fn run(
     written_back();
     let during = unit.accounting().since(before);
     stop.store(true, Ordering::Relaxed);
-    let _thread_exit = poller.join();
+    let polling = poller.join();
     let after_append = run.client.status().unwrap_or_default();
     unit.finish(pid, Duration::from_secs(600));
+    if polling.is_err() {
+        return Err("append status poller panicked".into());
+    }
     let delays = readable_after(&writes, &polls.lock().expect("polls"));
     let seen: Vec<f64> = delays.iter().flatten().copied().collect();
     let mut figures = Figures::default();

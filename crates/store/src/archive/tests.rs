@@ -106,10 +106,16 @@ fn each_archive_file_absent_is_refused_unless_never_recorded() {
         let paths = crate::paths::HomePaths::of(&root);
         drop(Archive::open_or_create(&root).unwrap());
         for suffix in ["", "-wal", "-shm"] {
-            let _cleanup = fs::remove_file(crate::index::file::with_suffix(
+            if let Err(error) = fs::remove_file(crate::index::file::with_suffix(
                 &schema.path(&paths),
                 suffix,
-            ));
+            )) {
+                assert_eq!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound,
+                    "removing test database file: {error}"
+                );
+            }
         }
         let refused = Archive::open_or_create(&root).unwrap_err().to_string();
         assert!(
@@ -220,7 +226,15 @@ fn a_segment_log_without_its_record_is_refused_and_left_as_it_is() {
         let (_archive, _lock) = Archive::open_or_create(&root).unwrap();
     }
     for suffix in ["", "-wal", "-shm"] {
-        let _cleanup = fs::remove_file(crate::index::file::with_suffix(&paths.inputs_db(), suffix));
+        if let Err(error) =
+            fs::remove_file(crate::index::file::with_suffix(&paths.inputs_db(), suffix))
+        {
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::NotFound,
+                "removing test database file: {error}"
+            );
+        }
     }
     let segment = paths.segment(1);
     fs::write(&segment, b"synthetic stored bytes").unwrap();

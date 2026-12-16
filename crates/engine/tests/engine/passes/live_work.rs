@@ -108,8 +108,11 @@ impl Drop for Running {
         // An assertion can unwind while a worker is held. Cancellation
         // alone cannot wake it, and the loop joins all its workers.
         fault::release();
-        if let Some(looping) = self.looping.take() {
-            let _thread_exit = looping.join();
+        if let Some(looping) = self.looping.take()
+            && let Err(panic) = looping.join()
+            && !std::thread::panicking()
+        {
+            std::panic::resume_unwind(panic);
         }
     }
 }

@@ -109,14 +109,19 @@ pub(crate) fn reader_url_in(dir: &Path) -> io::Result<String> {
     let port = fs::read_to_string(dir.join("port"))?
         .trim()
         .parse::<u16>()
-        .map_err(|_cause| io::Error::other("the reader port file is unreadable"))?;
+        .map_err(|error| {
+            io::Error::other(format!("the reader port file is unreadable: {error}"))
+        })?;
     let origin = fs::read_to_string(dir.join("origin"))?;
     let Some(me) = my_uid() else {
         return Err(io::Error::other("cannot read this uid"));
     };
     let owners = listener_owners(port);
     if owners.is_empty() {
-        return Err(io::Error::other("no reader listens on the recorded port"));
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "no reader listens on the recorded port",
+        ));
     }
     if owners.iter().any(|owner| *owner != me) {
         return Err(io::Error::other(

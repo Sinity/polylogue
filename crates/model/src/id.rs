@@ -216,8 +216,9 @@ impl BlobHash {
 
     pub fn parse(hex: &str) -> Result<Self, IdError> {
         let mut out = [0u8; 32];
-        ::hex::decode_to_slice(hex, &mut out)
-            .map_err(|_decode_error| IdError::BadHash(hex.to_owned()))?;
+        if ::hex::decode_to_slice(hex, &mut out).is_err() {
+            return Err(IdError::BadHash(hex.to_owned()));
+        }
         Ok(Self(out))
     }
 }

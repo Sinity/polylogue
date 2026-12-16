@@ -171,9 +171,10 @@ impl Capture {
             } else if entry.size.is_some_and(|size| size != file.body.length) {
                 reasons.push("browser file length mismatch".into());
             } else {
-                let hash = BlobHash::parse(&file.body.digest).map_err(|_parse_error| {
-                    StoreError::stored_data("invalid browser file digest")
-                })?;
+                let hash = crate::ResultExt::or_stored(
+                    BlobHash::parse(&file.body.digest),
+                    "invalid browser file digest",
+                )?;
                 matches.entry(hash).or_insert(AssetMatch {
                     input,
                     chain: source.chain,

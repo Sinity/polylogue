@@ -68,9 +68,9 @@ pub fn finish<T>(
                 .archive()
                 .finish_query_run(outcome)
                 .and_then(|committed| {
-                    committed
-                        .recv()
-                        .map_err(|_cause| polylogue_store::StoreError::WriterGone)?
+                    committed.recv().map_err(|std::sync::mpsc::RecvError| {
+                        polylogue_store::StoreError::WriterGone
+                    })?
                 })
         },
     );

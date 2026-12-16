@@ -220,7 +220,7 @@ impl Archive {
         }
         file::sync_directory(directory.path())?;
         file::sync_directory(&self.paths.index_dir())?;
-        let _retained_path = directory.keep();
+        let _retained_path: std::path::PathBuf = directory.keep();
         Ok(files)
     }
 
@@ -556,7 +556,7 @@ fn install_empty(
     let reset_scope = !matches!(start, IndexStart::TablesChanged);
     select(archive, Some(&selection), reset_scope, None, None, || {})?;
     // On a sync failure the selector still names this directory.
-    let _retained_path = generation.keep();
+    let _retained_path: std::path::PathBuf = generation.keep();
     finish_selection(paths)?;
     crate::archive::open_runtime_writer(&candidate, super::cache::SETUP)
 }

@@ -120,7 +120,8 @@ impl SummaryThread {
                         requests,
                         Some(&mut |requests| {
                             if oversized.send(requests).is_ok() {
-                                let _receiver_gone = wake_background.send(SummaryWaiter::Requested);
+                                // If the worker stopped, dropping the deferred requests wakes their readers.
+                                wake_background.send(SummaryWaiter::Requested).ok();
                             }
                         }),
                     );
@@ -144,14 +145,16 @@ impl SummaryThread {
         };
         match refused {
             Some(SummaryWaiter::Summarize(reply)) => {
-                let _receiver_gone = reply.send(Err(StoreError::WriterGone));
+                // The requester can exit along with the summary thread.
+                reply.send(Err(StoreError::WriterGone)).ok();
             }
             Some(SummaryWaiter::Flush(reply, mut report)) => {
                 report.errors.push(polylogue_model::Failure::new(
                     "summary",
                     &StoreError::WriterGone,
                 ));
-                let _receiver_gone = reply.send(Ok(*report));
+                // A caller that abandoned its flush no longer needs the report.
+                reply.send(Ok(*report)).ok();
             }
             Some(SummaryWaiter::Nobody | SummaryWaiter::Requested) | None => {}
         }
@@ -168,7 +171,9 @@ impl SummaryThread {
             interrupt.interrupt();
         }
         for handle in self.handles.drain(..) {
-            let _thread_exit = handle.join();
+            if handle.join().is_err() {
+                crate::log!(error, "summary worker panicked during execution");
+            }
         }
     }
 }
@@ -237,7 +242,7 @@ impl Worker {
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(()),
                 }
             } else {
-                requests.recv().map_err(|_cause| ())
+                requests.recv().map_err(|std::sync::mpsc::RecvError| ())
             };
             let Ok(first) = next else { break };
             let waiting: Vec<_> = std::iter::once(first).chain(requests.try_iter()).collect();
@@ -263,13 +268,16 @@ impl Worker {
             for waiting in waiting {
                 match waiting {
                     SummaryWaiter::Summarize(reply) => {
-                        let _receiver_gone = reply.send(match &result {
-                            Ok(n) => Ok(*n),
-                            Err(StoreError::WriterGone) => Err(StoreError::WriterGone),
-                            Err(e) => Err(StoreError::Failed(polylogue_model::Failure::new(
-                                "summary", e,
-                            ))),
-                        });
+                        // A single cancelled caller must not interrupt the remaining replies.
+                        reply
+                            .send(match &result {
+                                Ok(n) => Ok(*n),
+                                Err(StoreError::WriterGone) => Err(StoreError::WriterGone),
+                                Err(e) => Err(StoreError::Failed(polylogue_model::Failure::new(
+                                    "summary", e,
+                                ))),
+                            })
+                            .ok();
                     }
                     SummaryWaiter::Flush(reply, mut report) => {
                         self.unreported.drain_into(&mut report.errors);
@@ -278,7 +286,8 @@ impl Worker {
                                 .errors
                                 .push(polylogue_model::Failure::new("summary", e));
                         }
-                        let _receiver_gone = reply.send(Ok(*report));
+                        // This report is private to its flush waiter.
+                        reply.send(Ok(*report)).ok();
                     }
                     SummaryWaiter::Requested => {}
                     SummaryWaiter::Nobody => {
@@ -335,7 +344,7 @@ impl Worker {
         }
         let pass = self.new_pass();
         let conn = self.conn.as_ref().expect("opened above");
-        let _receiver_gone = pass.answer(
+        if let Err(error) = pass.answer(
             conn,
             &mut |write| {
                 #[cfg(any(test, feature = "fixture"))]
@@ -347,7 +356,9 @@ impl Worker {
             &|| self.stopping.is_cancelled(),
             asked,
             defer,
-        );
+        ) {
+            crate::log!(warning, "answering requested summaries: {error}");
+        }
     }
 
     fn new_pass(&self) -> crate::summary::Pass<'_> {

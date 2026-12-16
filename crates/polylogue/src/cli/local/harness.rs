@@ -376,7 +376,15 @@ pub(super) fn install(
                 if target.role == Role::Skill
                     && let Some(directory) = target.path.parent()
                 {
-                    let _cleanup = std::fs::remove_dir(directory);
+                    // Never remove sibling files or a restored original skill.
+                    if let Err(error) = std::fs::remove_dir(directory)
+                        && !matches!(
+                            error.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                        )
+                    {
+                        return Err(error);
+                    }
                 }
             }
         }

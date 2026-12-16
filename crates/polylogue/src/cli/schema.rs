@@ -8,6 +8,21 @@ use std::{
     process::ExitCode,
 };
 
+fn read_artifact(name: &str, path: &str) -> Result<Inference, String> {
+    let file = File::open(path).map_err(|error| format!("cannot read {name} schema: {error}"))?;
+    serde_json::from_reader(BufReader::new(file)).map_err(|error| {
+        if error.is_io() {
+            return format!("cannot read {name} schema: {error}");
+        }
+        // A type error can contain a private field value. Give its location instead.
+        format!(
+            "invalid {name} schema artifact at line {}, column {}",
+            error.line(),
+            error.column()
+        )
+    })
+}
+
 pub fn diff(
     _: &Command,
     values: &command_surface::ParsedCommand,
@@ -16,13 +31,8 @@ pub fn diff(
     json: bool,
 ) -> ExitCode {
     run(values, json, output, || {
-        let read = |name, path: &str| -> Result<Inference, String> {
-            let file = File::open(path).map_err(|_cause| format!("cannot read {name} schema"))?;
-            serde_json::from_reader(BufReader::new(file))
-                .map_err(|_parse_error| format!("invalid {name} schema artifact"))
-        };
-        let before = read("before", &arguments.before)?;
-        let after = read("after", &arguments.after)?;
+        let before = read_artifact("before", &arguments.before)?;
+        let after = read_artifact("after", &arguments.after)?;
         let mut origins = serde_json::Map::new();
         let mut reasons = std::collections::BTreeSet::new();
         if before.selection != after.selection {

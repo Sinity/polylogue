@@ -164,7 +164,9 @@ fn a_voyage_provider_pointed_elsewhere_sends_no_key() {
     match listener.accept() {
         Ok((mut stream, _)) => {
             let mut received = String::new();
-            let _disconnected = stream.read_to_string(&mut received);
+            stream
+                .read_to_string(&mut received)
+                .expect("read unexpected provider request");
             panic!("the provider connected to a non-Voyage origin: {received:?}");
         }
         Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock),

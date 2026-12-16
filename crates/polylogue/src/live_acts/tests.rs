@@ -5,7 +5,7 @@ fn codex_reattachment_identifies_only_the_threads_user_deliveries() {
     use crate::live_events::fake_codex::FakeCodex;
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("app.sock");
-    let _server = FakeCodex::start(&socket, Vec::new(), |request| {
+    let _server: FakeCodex = FakeCodex::start(&socket, Vec::new(), |request| {
         if request["method"] == "initialize" {
             return json!({});
         }
@@ -438,7 +438,11 @@ fn a_reconnect_between_showing_and_answering_answers_nothing_else() {
         hosted.send(&"x".repeat(8 << 20), "lost", None),
         Err(SendFailure::Unknown(_))
     ));
-    let _cleanup = hosted.interrupt(None);
+    // Resuming an empty thread cannot interrupt a turn.
+    assert!(matches!(
+        hosted.interrupt(None),
+        Err(SendFailure::NotSent(_))
+    ));
     let answered = hosted.answer(&shown, true, None);
     assert!(
         matches!(answered, Err(SendFailure::NotSent(_))),

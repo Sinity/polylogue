@@ -2180,10 +2180,10 @@ fn cancelling_a_listing_waiting_across_an_index_replacement_wakes_it() {
     .within(&limit);
     std::thread::scope(|scope| {
         let (send, receive) = std::sync::mpsc::sync_channel(1);
-        let _stop = CancelOnDrop::new(limit.cancellation.clone());
+        let _stop: CancelOnDrop = CancelOnDrop::new(limit.cancellation.clone());
         let daemon = &d.daemon;
         scope.spawn(move || {
-            let _receiver_gone = send.send(request.answer(daemon));
+            send.send(request.answer(daemon)).expect("request receiver");
         });
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while limit.stage() != Some("listing wait") {

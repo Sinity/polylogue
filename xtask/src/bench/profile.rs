@@ -136,10 +136,10 @@ fn script(data: &Path) -> Result<BTreeMap<String, u64>, String> {
         }
     }));
     let status = child.wait().map_err(|e| e.to_string())?;
-    let errors = errors
-        .join()
-        .map_err(|_panic| "perf stderr reader panicked")?
-        .map_err(|error| format!("perf stderr: {error}"))?;
+    let Ok(errors) = errors.join() else {
+        return Err("perf stderr reader panicked".into());
+    };
+    let errors = errors.map_err(|error| format!("perf stderr: {error}"))?;
     if let Some(error) = read_error {
         return Err(format!("perf stdout: {error}"));
     }

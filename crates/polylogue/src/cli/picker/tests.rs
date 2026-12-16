@@ -76,16 +76,14 @@ impl Fixture {
         let kind = kind.to_owned();
         let name = name.to_owned();
         // A remote service may finish even after its caller drops the socket.
-        let (send, receive) = tokio::sync::oneshot::channel();
         let release = self.release.clone();
         self.emit(json!({"started":kind,"name":name}));
-        let task = tokio::spawn(async move {
+        tokio::spawn(async move {
             release.acquire().await.unwrap().forget();
             emit(&events, json!({"completed":kind,"name":name}));
-            let _receiver_gone = send.send(());
-        });
-        let _thread_exit = receive.await;
-        task.abort();
+        })
+        .await
+        .expect("remote service completed");
     }
 }
 fn emit(events: &Mutex<UnixStream>, event: Value) {
@@ -145,7 +143,7 @@ impl Source for Fixture {
             self.delayed("preview", "Alpha").await;
         }
         if self.case == "held" && name == "Beta" {
-            let _dropped = DroppedPreview(self.events.clone(), name.to_owned());
+            let _dropped: DroppedPreview = DroppedPreview(self.events.clone(), name.to_owned());
             std::future::pending::<()>().await;
         }
         if name == "Beta" {
@@ -311,7 +309,8 @@ impl Terminal {
             std::thread::spawn(move || {
                 let mut bytes = vec![];
                 reader.read_to_end(&mut bytes).unwrap();
-                let _receiver_gone = send_output.send(bytes);
+                // A cancelled picker test no longer consumes the terminal transcript.
+                send_output.send(bytes).ok();
             });
         }
         let (socket, _) = listener.accept().unwrap();
@@ -395,8 +394,12 @@ impl Terminal {
 }
 impl Drop for Terminal {
     fn drop(&mut self) {
-        let _reap = self.child.kill();
-        let _reap = self.child.wait();
+        let killed = self.child.kill();
+        let reaped = self.child.wait();
+        if !std::thread::panicking() {
+            killed.expect("stop the fixture process");
+            reaped.expect("reap the fixture process");
+        }
     }
 }
 

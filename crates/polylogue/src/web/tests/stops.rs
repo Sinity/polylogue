@@ -160,7 +160,7 @@ fn http_drain_ends_while_a_request_holds_the_listeners_record() {
     let (done, finished) = std::sync::mpsc::channel();
     let stopping = std::thread::spawn(move || {
         let stopped = server.shutdown().is_ok();
-        let _receiver_gone = done.send(stopped);
+        done.send(stopped).unwrap();
         server
     });
     let stopped = finished.recv_timeout(Duration::from_secs(20));

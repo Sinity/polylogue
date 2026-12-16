@@ -363,8 +363,14 @@ impl Served {
 impl Drop for Served {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _reap = child.kill();
-            let _reap = child.wait();
+            if let Err(error) = child.kill()
+                && error.kind() != std::io::ErrorKind::InvalidInput
+            {
+                eprintln!("cannot stop test daemon: {error}");
+            }
+            if let Err(error) = child.wait() {
+                eprintln!("cannot reap test daemon: {error}");
+            }
         }
     }
 }
@@ -598,7 +604,8 @@ impl Unit {
         let log_start = log_length(log);
         let out = command.output().map_err(|e| format!("systemd-run: {e}"))?;
         if !out.status.success() {
-            let _cleanup = systemctl(&["reset-failed", name]);
+            // systemd-run can fail before creating the unit. Preserve the startup error.
+            systemctl(&["reset-failed", name]).ok();
             return Err(format!(
                 "systemd-run could not start {name}: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
@@ -662,7 +669,11 @@ impl Unit {
 
     /// Sends `signal` (`SIGKILL`, `SIGTERM`) to every process of the unit.
     pub fn kill(&self, signal: &str) {
-        let _cleanup = systemctl(&["kill", &format!("--signal={signal}"), &self.name]);
+        if let Err(error) = systemctl(&["kill", &format!("--signal={signal}"), &self.name])
+            && self.running()
+        {
+            eprintln!("cannot signal running test daemon: {error}");
+        }
     }
 
     /// Waits until the main process has exited, up to `limit`.
@@ -699,8 +710,15 @@ impl Unit {
 
     fn unload(&mut self) {
         if !self.stopped {
-            let _cleanup = systemctl(&["stop", &self.name]);
-            let _cleanup = systemctl(&["reset-failed", &self.name]);
+            if let Err(error) = systemctl(&["stop", &self.name]) {
+                eprintln!("cannot stop test unit: {error}");
+            }
+            // Successful transient units disappear on stop. Failed ones must be reset.
+            if let Err(error) = systemctl(&["reset-failed", &self.name])
+                && !self.show().is_empty()
+            {
+                eprintln!("cannot unload test unit: {error}");
+            }
             self.stopped = true;
         }
     }

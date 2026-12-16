@@ -27,11 +27,16 @@ fn resolve(
     evidence: Option<Evidence<'_>>,
 ) -> polylogue_store::Result<Availability> {
     reader.check()?;
-    let block_index = usize::try_from(block).map_err(|_poisoned| {
-        StoreError::internal("an attachment block exceeds host address space")
-    })?;
-    let attachment_index = usize::try_from(index)
-        .map_err(|_cause| StoreError::internal("an attachment index exceeds host address space"))?;
+    let Ok(block_index) = usize::try_from(block) else {
+        return Err(StoreError::internal(format!(
+            "attachment block {block} exceeds host address space"
+        )));
+    };
+    let Ok(attachment_index) = usize::try_from(index) else {
+        return Err(StoreError::internal(format!(
+            "attachment index {index} exceeds host address space"
+        )));
+    };
     let opened;
     let resolution = match evidence {
         Some(Evidence::Stream(export)) => export

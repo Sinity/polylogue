@@ -64,6 +64,14 @@ fn service_inputs_keep_watchdog_and_raw_socket_names() {
             "configuration WATCHDOG_USEC requires NOTIFY_SOCKET",
         ),
         (
+            vec![("WATCHDOG_USEC", "18446744073709551616")],
+            "configuration WATCHDOG_USEC exceeds 18446744073709551615",
+        ),
+        (
+            vec![("WATCHDOG_PID", "4294967296")],
+            "configuration WATCHDOG_PID exceeds 4294967295",
+        ),
+        (
             vec![("WATCHDOG_PID", "other")],
             "configuration WATCHDOG_PID must be a process ID",
         ),
@@ -99,8 +107,16 @@ fn notifications_go_to_the_captured_socket() {
 struct Process(Child);
 impl Drop for Process {
     fn drop(&mut self) {
-        let _reap = self.0.kill();
-        let _reap = self.0.wait();
+        // Most tests have already waited for the child. Never panic again
+        // while cleaning up after a failed assertion.
+        if let Err(error) = self.0.kill()
+            && error.kind() != std::io::ErrorKind::InvalidInput
+        {
+            eprintln!("stopping lifecycle fixture: {error}");
+        }
+        if let Err(error) = self.0.wait() {
+            eprintln!("reaping lifecycle fixture: {error}");
+        }
     }
 }
 /// Where the daemon `spawn` starts for `root` answers: the runtime
@@ -643,7 +659,8 @@ fn continuous_worker_exit_wakes_supervision_without_a_watchdog() {
     for notify_enabled in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let notify = dir.path().join("notify");
-        let _receiver = notify_enabled.then(|| UnixDatagram::bind(&notify).unwrap());
+        let _receiver: Option<UnixDatagram> =
+            notify_enabled.then(|| UnixDatagram::bind(&notify).unwrap());
         let mut process = spawn(
             "worker-exit",
             &dir.path().join("archive"),
@@ -668,7 +685,8 @@ fn exit_events_are_kept_and_report_panics() {
     let worker_events = events.clone();
     assert!(
         std::thread::spawn(move || {
-            let _exit = WorkerExit::new(worker_events, "synthetic worker terminated", None);
+            let _exit: WorkerExit =
+                WorkerExit::new(worker_events, "synthetic worker terminated", None);
             panic!("synthetic worker panic");
         })
         .join()
@@ -694,7 +712,7 @@ fn busy_workers_remain_live_until_their_return() {
     let (entered, active) = std::sync::mpsc::sync_channel(0);
     let (release, blocked) = std::sync::mpsc::sync_channel(0);
     let thread = std::thread::spawn(move || {
-        let _exit = WorkerExit::new(events, "synthetic worker terminated", None);
+        let _exit: WorkerExit = WorkerExit::new(events, "synthetic worker terminated", None);
         entered.send(()).unwrap();
         blocked.recv().unwrap();
     });
@@ -816,14 +834,14 @@ fn probe_now(daemon: &crate::client::Address, budget: Duration) -> bool {
 #[test]
 fn readiness_succeeds_during_a_vector_load() {
     let daemon = crate::test_daemon::start("readiness during a vector load");
-    let _load = VectorLoad::start(&daemon);
+    let _load: VectorLoad = VectorLoad::start(&daemon);
     assert!(probe_now(&daemon.daemon.address(), READINESS_BUDGET));
 }
 
 #[test]
 fn probe_fits_the_watchdog_budget_during_a_vector_load() {
     let daemon = crate::test_daemon::start("watchdog during a vector load");
-    let _load = VectorLoad::start(&daemon);
+    let _load: VectorLoad = VectorLoad::start(&daemon);
     // The watchdog budget is a quarter of the period; 2 s is the shortest
     // WatchdogSec the tests above use.
     for _ in 0..3 {

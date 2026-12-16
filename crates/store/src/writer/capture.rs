@@ -111,7 +111,9 @@ impl WriterSender {
         if let Ok(wake) = self.index.wake.lock()
             && let Some(wake) = wake.as_ref()
         {
-            let _already_queued = wake.try_send(IndexWriterMessage::ParsesDrained { resumes });
+            // The writer also flushes on idle if a full queue deferred this hint.
+            wake.try_send(IndexWriterMessage::ParsesDrained { resumes })
+                .ok();
         }
     }
 
@@ -133,15 +135,13 @@ impl WriterSender {
         let parsed = ParsedBatch::prepare(self, batch, &decoded)?;
         self.archive.store_blobs(decoded)?;
         let (reply, wait) = sync_channel(1);
-        self.index
-            .send(IndexWriterMessage::Batch(ParsedGroup {
-                batches: vec![parsed],
-                atomic: true,
-                replay: true,
-                waits,
-                reply: Reply::Parse { checkpoint, reply },
-            }))
-            .map_err(|_cause| StoreError::WriterGone)?;
+        self.index.send(IndexWriterMessage::Batch(ParsedGroup {
+            batches: vec![parsed],
+            atomic: true,
+            replay: true,
+            waits,
+            reply: Reply::Parse { checkpoint, reply },
+        }))?;
         crate::fault::check("write.enqueued", &input)?;
         Ok(wait)
     }

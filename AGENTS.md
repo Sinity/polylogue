@@ -94,8 +94,8 @@ through the relevant clients and retire disposable run data.
 Branch from `origin/master`; stage explicit paths, preserve others' changes
 (the repository's worktrees share a stash), and explain why in commits.
 Master requires `local-check` on the exact pull request head. Only a
-host-verified signed receipt for a clean committed snapshot in the
-locked Nix environment authorizes that status. The queue also checks
+successful check of a clean committed snapshot in the
+locked Nix environment, signed and verified by the host, authorizes that status. The queue also checks
 the combined tree before merging. Nightly confirmation is advisory.
 Run the queue only through the declared `land_queue` operation.
 Leave unfinished work as a draft PR, which the queue skips. Keep hooks and

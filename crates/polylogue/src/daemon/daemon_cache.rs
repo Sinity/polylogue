@@ -138,7 +138,7 @@ pub struct DaemonCache {
 /// a plain lock is held for microseconds.
 fn cache_lock<T>(lock: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, String> {
     lock.lock()
-        .map_err(|_poisoned| "read cache poisoned".to_owned())
+        .map_err(|error| format!("read cache poisoned: {error}"))
 }
 
 impl DaemonCache {
@@ -559,13 +559,16 @@ fn wait_for<T: Send + Sync + 'static>(
 ) -> Result<Option<Arc<T>>, String> {
     polylogue_store::read::limit::ReadLimit::set_stage("vector wait");
     let limit = polylogue_store::read::limit::ReadLimit::current();
-    let _wake = limit.as_ref().map(|limit| {
-        let flight = Arc::clone(flight);
-        limit.cancellation.on_cancel(move || {
-            let _held = flight.result.lock();
-            flight.done.notify_all();
-        })
-    });
+    let _wake: Option<polylogue_store::cancellation::CancellationWake> =
+        limit.as_ref().map(|limit| {
+            let flight = Arc::clone(flight);
+            limit.cancellation.on_cancel(move || {
+                // The waiter reports poison. Cancellation still needs to wake it.
+                let held = flight.result.locked();
+                flight.done.notify_all();
+                drop(held);
+            })
+        });
     let mut result = cache_lock(&flight.result)?;
     loop {
         if let Some(limit) = &limit {
@@ -585,13 +588,13 @@ fn wait_for<T: Send + Sync + 'static>(
                 flight
                     .done
                     .wait_timeout(result, left)
-                    .map_err(|_poisoned| "read cache poisoned".to_owned())?
+                    .map_err(|error| format!("read cache poisoned: {error}"))?
                     .0
             }
             None => flight
                 .done
                 .wait(result)
-                .map_err(|_poisoned| "read cache poisoned".to_owned())?,
+                .map_err(|error| format!("read cache poisoned: {error}"))?,
         };
     }
 }

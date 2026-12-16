@@ -84,8 +84,9 @@ impl Replay {
     fn metadata(&mut self, fields: &Object<'_>, line: &[u8], range: Range<u64>, update: bool) {
         let messages = fields
             .get("messages")
-            .map(|raw| serde_json::from_str::<Vec<&RawValue>>(raw.get()).map_err(|_cause| ()));
-        if let Some(Err(())) = messages {
+            .map(|raw| serde_json::from_str::<Vec<&RawValue>>(raw.get()));
+        // Parser details may quote input. Record only which checkpoint field failed.
+        if let Some(Err(_)) = messages {
             self.unreadable("checkpoint messages is not a list of records");
         }
         if let Some(Ok(messages)) = messages {

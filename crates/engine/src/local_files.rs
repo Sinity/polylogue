@@ -107,13 +107,13 @@ fn unreadable_reason(error: &EngineError) -> String {
 }
 
 /// Whether a record refers to a local file by a relative path.
-fn has_relative_reference(references: LocalReferences, value: &Json) -> bool {
+fn has_relative_reference(references: LocalReferences, value: &Json) -> std::io::Result<bool> {
     let mut relative = false;
-    let _flow = (references.each)(value, &mut |raw| {
+    (references.each)(value, &mut |raw| {
         relative |= !Path::new(raw.strip_prefix("file://").unwrap_or(raw)).is_absolute();
         Ok(())
-    });
-    relative
+    })?;
+    Ok(relative)
 }
 
 /// The working directory the last record before `start` recorded: read
@@ -322,7 +322,7 @@ impl<'a> Collector<'a> {
                     // A relative recorded cwd is insufficient to resolve a ref.
                     directory = Some(PathBuf::from(cwd));
                 }
-                let relative = has_relative_reference(references, &value);
+                let relative = has_relative_reference(references, &value)?;
                 if relative && directory.is_none() && !looked_before {
                     looked_before = true;
                     directory = directory_before()?;

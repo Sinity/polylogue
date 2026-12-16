@@ -46,15 +46,20 @@ pub(super) fn annotations(
         }
         Ok(ControlFlow::Continue(()))
     };
-    if let polylogue_model::Reference::Message(message) = reference {
-        let _flow = reader.visit_message_annotation_references_at(message, bound, &mut visit)?;
+    let flow = if let polylogue_model::Reference::Message(message) = reference {
+        reader.visit_message_annotation_references_at(message, bound, &mut visit)?
     } else {
-        let _flow = reader.visit_annotation_references_linked_at(
+        reader.visit_annotation_references_linked_at(
             reference,
             &[polylogue_model::annotation::LinkRole::About],
             bound,
             &mut visit,
-        )?;
+        )?
+    };
+    if flow.is_break() {
+        return Err(Error::internal(
+            "annotation traversal stopped before the last reference",
+        ));
     }
     Ok(annotations)
 }

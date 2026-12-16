@@ -116,8 +116,9 @@ fn version_commit(conn: &Connection, pk: MessagePk, hash: &[u8]) -> Result<Optio
         &MessageVersionParse::OF_VERSION,
         rusqlite::params![pk, hash],
     )? {
-        let end = u64::try_from(parse.source_end)
-            .map_err(|_overflow| StoreError::stored(0, "negative message source endpoint"))?;
+        let end = u64::try_from(parse.source_end).map_err(|error| {
+            StoreError::stored(0, format!("negative message source endpoint: {error}"))
+        })?;
         let commit = crate::source::committed_through(conn, &parse.input, parse.chain, end)?;
         latest = latest.max(commit);
     }
@@ -773,7 +774,9 @@ impl ReadPool {
         match crate::sql_views::create(&conn) {
             Ok(()) => conn.execute_batch("COMMIT")?,
             Err(error) => {
-                let _cleanup = conn.execute_batch("ROLLBACK");
+                if let Err(error) = conn.execute_batch("ROLLBACK") {
+                    crate::log!(error, "rollback: {error}");
+                }
                 return Err(error.into());
             }
         }
@@ -888,12 +891,12 @@ impl ReadPool {
             let (state, available) = (Arc::clone(&self.state), Arc::clone(&self.available));
             move || wake_all(&state, &available)
         };
-        let _stop_wake = stop.on_cancel(wake());
-        let _cancel_wake = limit
+        let _stop_wake: crate::cancellation::CancellationWake = stop.on_cancel(wake());
+        let _cancel_wake: Option<crate::cancellation::CancellationWake> = limit
             .as_ref()
             .map(|limit| limit.cancellation.on_cancel(wake()));
         let idle = {
-            let mut state = self.state.lock().map_err(|_poisoned| pool_poisoned())?;
+            let mut state = self.state.lock().map_err(pool_poisoned)?;
             loop {
                 stop.check()?;
                 scope.check()?;
@@ -935,13 +938,10 @@ impl ReadPool {
                     Some(left) => {
                         self.available
                             .wait_timeout(state, left)
-                            .map_err(|_poisoned| pool_poisoned())?
+                            .map_err(pool_poisoned)?
                             .0
                     }
-                    None => self
-                        .available
-                        .wait(state)
-                        .map_err(|_poisoned| pool_poisoned())?,
+                    None => self.available.wait(state).map_err(pool_poisoned)?,
                 };
                 #[cfg(test)]
                 {
@@ -985,7 +985,7 @@ impl ReadPool {
             },
         };
         reader.prepare(&conn)?;
-        let mut state = self.state.lock().map_err(|_poisoned| pool_poisoned())?;
+        let mut state = self.state.lock().map_err(pool_poisoned)?;
         if state.closed {
             return Err(StoreError::ReadPoolClosed);
         }
@@ -1022,12 +1022,12 @@ fn open_new(
 
 fn wake_all(state: &Mutex<PoolState>, available: &Condvar) {
     // Taking the lock orders the wake after a waiter's last check.
-    let _held = state.locked();
+    let _held: std::sync::MutexGuard<'_, PoolState> = state.locked();
     available.notify_all();
 }
 
-fn pool_poisoned() -> StoreError {
-    StoreError::internal("read pool lock poisoned")
+fn pool_poisoned<T>(error: std::sync::PoisonError<T>) -> StoreError {
+    StoreError::internal(format!("read pool lock poisoned: {error}"))
 }
 
 impl Drop for Reader<'_> {
@@ -1185,8 +1185,10 @@ impl Reader<'_> {
         writable: bool,
     ) -> Result<std::cell::RefMut<'_, crate::vectors::Vectors>> {
         self.conn()?;
-        let mut vectors = self.vectors.try_borrow_mut().map_err(|_cause| {
-            StoreError::internal("this reader already has an embeddings database guard")
+        let mut vectors = self.vectors.try_borrow_mut().map_err(|error| {
+            StoreError::internal(format!(
+                "this reader already has an embeddings database guard: {error}"
+            ))
         })?;
         if vectors.as_ref().is_some_and(|v| writable && !v.writable()) {
             // Close before reopening, so a slot never owns two auxiliary connections.
@@ -1224,7 +1226,11 @@ impl Reader<'_> {
                 }
                 let reopened = self.open()?;
                 self.prepare(&reopened.0)?;
-                let _already_set = latest.next.set(StartedRead::new(reopened));
+                if latest.next.set(StartedRead::new(reopened)).is_err() {
+                    return Err(StoreError::internal(
+                        "read already reopened while preparing its replacement",
+                    ));
+                }
             }
         }
         loop {
@@ -1316,13 +1322,7 @@ impl Reader<'_> {
     fn open_snapshot(&self, conn: &Connection, identity: (u64, u64)) -> Result<bool> {
         // An unused slot holds no read and no lock. Start the read on
         // both databases and check them at the first database access.
-        if self
-            .pool
-            .state
-            .lock()
-            .map_err(|_poisoned| pool_poisoned())?
-            .closed
-        {
+        if self.pool.state.lock().map_err(pool_poisoned)?.closed {
             return Err(StoreError::ReadPoolClosed);
         }
         let waiting = std::time::Instant::now();
@@ -1339,11 +1339,7 @@ impl Reader<'_> {
             if let Some(limit) = &self.limit {
                 limit.check()?;
             }
-            let state = self
-                .pool
-                .state
-                .lock()
-                .map_err(|_poisoned| pool_poisoned())?;
+            let state = self.pool.state.lock().map_err(pool_poisoned)?;
             if state.closed {
                 return Err(StoreError::ReadPoolClosed);
             }
@@ -1358,19 +1354,13 @@ impl Reader<'_> {
                 self.pool
                     .available
                     .wait_timeout(state, std::time::Duration::from_millis(5))
-                    .map_err(|_poisoned| pool_poisoned())?,
+                    .map_err(pool_poisoned)?,
             );
             Ok(())
         })?;
         // This closed check under the lock is the read's start. Closing
         // before it refuses; a read that started here may finish afterward.
-        if self
-            .pool
-            .state
-            .lock()
-            .map_err(|_poisoned| pool_poisoned())?
-            .closed
-        {
+        if self.pool.state.lock().map_err(pool_poisoned)?.closed {
             return Err(StoreError::ReadPoolClosed);
         }
         if self.pool.index_identity()? != identity {
@@ -1454,9 +1444,12 @@ impl Reader<'_> {
             .conn()?
             .scalar("SELECT value FROM inputs.meta WHERE key = 'cursor_key'", [])?;
         let mut key = [0; 32];
-        hex::decode_to_slice(secret, &mut key).map_err(|_parse_error| {
-            StoreError::stored_data("the archive has an invalid cursor key")
-        })?;
+        // A hex decoder error can contain a character of the secret.
+        if hex::decode_to_slice(secret, &mut key).is_err() {
+            return Err(StoreError::stored_data(
+                "the archive has an invalid cursor key",
+            ));
+        }
         Ok(key)
     }
 
@@ -1831,7 +1824,7 @@ impl Reader<'_> {
                 .attrs_json
                 .map(|attrs| serde_json::from_str(&attrs))
                 .transpose()
-                .map_err(|_parse_error| unreadable("unparseable attributes"))?;
+                .map_err(|error| unreadable(&format!("unparseable attributes: {error}")))?;
             let Json((at, accuracy)) = row.at_time;
             let message = Message {
                 id: row.id,
@@ -1872,7 +1865,7 @@ impl Reader<'_> {
                     .and_then(|a| a.get("production"))
                     .map(|p| serde_json::from_value(p.clone()))
                     .transpose()
-                    .map_err(|_parse_error| unreadable("an unparseable production record"))?
+                    .map_err(|error| unreadable(&format!("an unparseable production record ({:?})", error.classify())))?
                     .unwrap_or_default(),
             };
             Ok(visit(pk, message, None))

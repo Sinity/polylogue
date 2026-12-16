@@ -45,8 +45,10 @@ fn raise_commit_number(tx: &Connection, schema: &str) -> Result<u64> {
         )
         .optional()?;
     let current: u64 = match current {
-        Some(value) => value.parse().map_err(|_parse_error| {
-            StoreError::stored_data(format!("{schema}.meta commit_number is not a number"))
+        Some(value) => value.parse().map_err(|error| {
+            StoreError::stored_data(format!(
+                "{schema}.meta commit_number is not a number: {error}"
+            ))
         })?,
         None => 0,
     };
@@ -208,10 +210,12 @@ pub struct ArchiveLock {
 
 impl Drop for ArchiveLock {
     fn drop(&mut self) {
-        let _file = self.state.owner.locked().take();
+        let _file: Option<Arc<File>> = self.state.owner.locked().take();
         self.stop.cancel();
         // Nothing can renew a scope after this owner's lock is released.
-        let _cleanup = self.state.scope.begin_reset();
+        if let Err(error) = self.state.scope.begin_reset() {
+            crate::log!(error, "closing archive read scope: {error}");
+        }
         drop(self.state.index.take_prepared_index());
     }
 }
@@ -557,12 +561,14 @@ fn clear_directory(dir: &Path) -> Result<()> {
 /// created in it inherit the flag (SQLite and blob files fragment badly
 /// under copy-on-write). Best effort: other filesystems ignore it.
 pub(crate) fn no_cow(dir: &Path) {
-    let _optional_tuning = std::process::Command::new("chattr")
+    // chattr may be absent. Copy-on-write affects throughput only.
+    std::process::Command::new("chattr")
         .arg("+C")
         .arg(dir)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status();
+        .status()
+        .ok();
 }
 
 /// How long a connection waits for a lock another connection holds.
@@ -632,7 +638,8 @@ pub(crate) fn restart_full_log(
     if size <= limit.saturating_mul(page) as u64 {
         return Ok(false);
     }
-    let _doing = crate::activity::doing("checkpointing the SQLite log");
+    let _doing: crate::activity::ActivityGuard =
+        crate::activity::doing("checkpointing the SQLite log");
     conn.busy_timeout(wait)?;
     let busy = conn.scalar::<i64>(&format!("PRAGMA {schema}.wal_checkpoint(TRUNCATE)"), []);
     conn.busy_timeout(BUSY_TIMEOUT)?;
@@ -688,7 +695,8 @@ pub(crate) fn copy_and_truncate_log(
     schema: &str,
     wait: std::time::Duration,
 ) -> Result<bool> {
-    let _doing = crate::activity::doing("copying a SQLite log into its database");
+    let _doing: crate::activity::ActivityGuard =
+        crate::activity::doing("copying a SQLite log into its database");
     conn.busy_timeout(wait)?;
     let busy = conn.query_row(
         &format!("PRAGMA {schema}.wal_checkpoint(TRUNCATE)"),

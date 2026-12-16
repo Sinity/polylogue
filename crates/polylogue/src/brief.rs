@@ -697,7 +697,8 @@ fn attributed_note(
     use polylogue_model::annotation::LinkRole;
     let reference = note.fact.reference();
     let mut contrary = Vec::new();
-    let _flow = reader.visit_annotation_references_linked(
+    // The callback collects all links and never requests an early stop.
+    let _flow: std::ops::ControlFlow<()> = reader.visit_annotation_references_linked(
         &reference,
         &[LinkRole::Challenges, LinkRole::Corrects],
         |annotation| {
@@ -1344,7 +1345,8 @@ fn session_item(
                 kind => format!("{n} {kind}{}", if *n == 1 { "" } else { "s" }),
             })
             .collect();
-        let _thread_exit = write!(text, "\n    with: {}", members.join(", "));
+        write!(text, "\n    with: {}", members.join(", "))
+            .expect("writing to String is infallible");
     }
     let mut did = Vec::new();
     let mut open = Vec::new();
@@ -1387,7 +1389,7 @@ fn session_item(
         did.push(format!("claimed {task}; no close or release observed"));
     }
     if !did.is_empty() {
-        let _thread_exit = write!(text, "\n    did: {}", did.join("; "));
+        write!(text, "\n    did: {}", did.join("; ")).expect("writing to String is infallible");
     }
     if s.open_tool_call() || summary.is_some_and(|w| w.unfinished_tool_call) {
         open.push("a tool call never finished".to_owned());
@@ -1396,7 +1398,7 @@ fn session_item(
         open.push(format!("waiting on {w}"));
     }
     if !open.is_empty() {
-        let _thread_exit = write!(text, "\n    open: {}", open.join("; "));
+        write!(text, "\n    open: {}", open.join("; ")).expect("writing to String is infallible");
     }
     if let Some(answer) = summary
         .and_then(|w| w.last_answer.as_ref())

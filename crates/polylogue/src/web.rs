@@ -63,10 +63,10 @@ impl Server {
 
     pub fn shutdown(&mut self) -> std::io::Result<()> {
         self.request_stop();
-        let result = self.thread.take().map_or(Ok(()), |thread| {
+        let mut result = self.thread.take().map_or(Ok(()), |thread| {
             thread
                 .join()
-                .map_err(|_panic| std::io::Error::other("HTTP worker panicked"))?
+                .unwrap_or_else(|_| Err(std::io::Error::other("HTTP worker panicked")))
         });
         // The record is what `status` shows; a stop does not wait for it. A
         // request that ignored cancellation while holding it is left to the
@@ -86,10 +86,22 @@ impl Server {
             .is_ok_and(|origin| origin == self.origin.to_string())
             && std::fs::read_to_string(self.directory.join("token")).ok() == self.token;
         if ours {
-            let _thread_exit = std::fs::remove_file(self.directory.join("token"));
-            let _thread_exit = std::fs::remove_file(self.directory.join("port"));
-            let _thread_exit = std::fs::remove_file(self.directory.join("origin"));
-            let _cleanup = std::fs::remove_dir(&self.directory);
+            // A local reader may not have a token. Attempt every removal, reporting the first failure.
+            for file in ["token", "port", "origin"] {
+                if let Err(error) = std::fs::remove_file(self.directory.join(file))
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    result = result.and(Err(error));
+                }
+            }
+            if let Err(error) = std::fs::remove_dir(&self.directory)
+                && !matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                )
+            {
+                result = result.and(Err(error));
+            }
         }
         result
     }
@@ -126,10 +138,10 @@ impl Reader {
 
     pub fn shutdown(&mut self) -> std::io::Result<()> {
         drop(self.stop.take());
-        if let Some(thread) = self.waiting.take() {
-            thread
-                .join()
-                .map_err(|_panic| std::io::Error::other("web reader bind thread panicked"))?;
+        if let Some(thread) = self.waiting.take()
+            && thread.join().is_err()
+        {
+            return Err(std::io::Error::other("web reader bind thread panicked"));
         }
         let server = self.serving.locked().take();
         server.map_or(Ok(()), |mut server| server.shutdown())
@@ -237,7 +249,7 @@ fn start_on(daemon: Arc<Daemon>, port: u16) -> std::io::Result<Server> {
         .enable_all()
         .build()?;
     let listener = {
-        let _entered = runtime.enter();
+        let _entered: tokio::runtime::EnterGuard<'_> = runtime.enter();
         tokio::net::TcpListener::from_std(listener)?
     };
     // Off loopback the configuration requires a token file
@@ -307,7 +319,8 @@ fn start_on(daemon: Arc<Daemon>, port: u16) -> std::io::Result<Server> {
         let stop_signal = {
             let mut stopped = stopped.clone();
             async move {
-                let _disconnected = stopped.wait_for(|stop| *stop).await;
+                // Losing the stop sender also means the server must shut down.
+                stopped.wait_for(|stop| *stop).await.ok();
             }
         };
         let result = runtime.block_on(async move {
@@ -330,7 +343,8 @@ fn start_on(daemon: Arc<Daemon>, port: u16) -> std::io::Result<Server> {
             // the deadline the socket drain and the wait for running
             // requests share.
             let past_deadline = async move {
-                let _disconnected = stopped.wait_for(|stop| *stop).await;
+                // Losing the stop sender also means the server must shut down.
+                stopped.wait_for(|stop| *stop).await.ok();
                 tokio::time::sleep_until(tokio::time::Instant::from_std(stop_deadline())).await;
             };
             tokio::select! {
@@ -441,7 +455,8 @@ impl Accepting {
                             connection::Stream::Tls(Box::new(stream)),
                             stop,
                         ) {
-                            let _receiver_gone = ready.send((connection, peer)).await;
+                            // Closing the accept loop cancels handshakes still in flight.
+                            ready.send((connection, peer)).await.ok();
                         }
                     });
                 }

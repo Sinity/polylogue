@@ -744,7 +744,7 @@ impl CodexConnection {
                         self.0.store(false, Ordering::Release);
                     }
                 }
-                let _closes = Closes(Arc::clone(&open));
+                let _closes: Closes = Closes(Arc::clone(&open));
                 while open.load(Ordering::Acquire) {
                     // A writer waiting for the connection goes first: the
                     // lock is not fair, and a reader taking it back after
@@ -843,7 +843,8 @@ impl CodexConnection {
         // between.
         self.open.store(false, Ordering::Release);
         self.abandoned = true;
-        let _cleanup = socket.get_ref().shutdown(std::net::Shutdown::Both);
+        // Preserve the write failure that made this connection unusable.
+        socket.get_ref().shutdown(std::net::Shutdown::Both).ok();
         Err(match error {
             tungstenite::Error::Io(cause) => std::io::Error::new(
                 cause.kind(),
@@ -900,9 +901,14 @@ impl CodexConnection {
             let left = deadline.saturating_duration_since(Instant::now());
             // The request went out: without an answer it may have been
             // acted on.
-            let message = self.lines.recv_timeout(left).map_err(|_elapsed| {
+            let message = self.lines.recv_timeout(left).map_err(|error| {
                 std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
+                    match error {
+                        std::sync::mpsc::RecvTimeoutError::Timeout => std::io::ErrorKind::TimedOut,
+                        std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                            std::io::ErrorKind::UnexpectedEof
+                        }
+                    },
                     CodexUnsure(
                         self.why_closed(&format!("codex app-server did not answer {method}")),
                     ),
@@ -966,8 +972,8 @@ impl Drop for CodexConnection {
         // A connection already closed, or dropped after a failed send,
         // writes nothing more.
         if self.open.swap(false, std::sync::atomic::Ordering::AcqRel) {
-            let _cleanup = socket.close(None);
-            let _disconnected = socket.flush();
+            // Drop cannot retry a close handshake after the peer has disconnected.
+            socket.close(None).and_then(|()| socket.flush()).ok();
         }
     }
 }
@@ -1452,7 +1458,9 @@ fn run_codex(
     let mut pending = PendingLines::new("registry", "codex-status", status);
     loop {
         let lines = codex.read(clock.now());
-        let _retry_pending = pending.append(&spool, &boot, &lines);
+        // PendingLines records failures and retains the bytes until a retry.
+        // The stop path below returns any outstanding error.
+        pending.append(&spool, &boot, &lines).ok();
         let deadline = Instant::now() + SAMPLE_OPEN_CALL;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -1461,7 +1469,7 @@ fn run_codex(
             }
             match codex.next_change(left, clock.now(), &stop) {
                 WaitOutcome::Arrived(line) => {
-                    let _retry_pending = pending.append(&spool, &boot, &[line]);
+                    pending.append(&spool, &boot, &[line]).ok();
                 }
                 WaitOutcome::Stopped => return pending.append(&spool, &boot, &[]),
                 WaitOutcome::Quiet | WaitOutcome::Closed => {}
@@ -1549,20 +1557,27 @@ pub(crate) fn run(
         if changed.content || changed.authored || refresh_due {
             crate::daemon::service::acts::finish_ended(&daemon, now_ms, false);
         }
-        if !due.is_empty() {
-            let _progress = daemon.writer().live_clock(due);
+        if !due.is_empty()
+            && let Err(error) = daemon.writer().live_clock(due)
+        {
+            polylogue_store::log!(warning, "live clock update failed: {error}");
         }
         if record {
             let mut process_lines = watcher.update_roots(&roots, now);
             process_lines.extend(watcher.sample(now, Instant::now()));
-            let _retry_pending = watcher.append_process(&paths.spool, &process_lines);
-            let _retry_pending =
-                registry_lines.append(&paths.spool, &boot, &registry.read(now, identity));
-            let _retry_pending = git_lines.append(
-                &paths.spool,
-                &boot,
-                &commit_watcher.read(&edited_files, now),
-            );
+            // Each stream records failed appends and retries its own pending bytes.
+            // Keep sampling the others and report any remaining failure at shutdown.
+            watcher.append_process(&paths.spool, &process_lines).ok();
+            registry_lines
+                .append(&paths.spool, &boot, &registry.read(now, identity))
+                .ok();
+            git_lines
+                .append(
+                    &paths.spool,
+                    &boot,
+                    &commit_watcher.read(&edited_files, now),
+                )
+                .ok();
         }
         // Wake for the next sample, a root's exit, the next clock
         // transition, new roots (at most a second later) or the stop signal.
@@ -1578,7 +1593,8 @@ pub(crate) fn run(
         };
         let gone = watcher.exited(&ready, clock.now());
         if record {
-            let _retry_pending = watcher.append_process(&paths.spool, &gone);
+            // Exit lines share the same pending queue as process samples.
+            watcher.append_process(&paths.spool, &gone).ok();
         }
         match stop.recv_timeout(if polled { Duration::ZERO } else { wake }) {
             Err(RecvTimeoutError::Timeout) => {}

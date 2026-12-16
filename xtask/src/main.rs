@@ -257,25 +257,21 @@ fn run(command: &str, args: &[String], steps: impl FnOnce(&mut Run) -> devkit::R
 }
 
 fn generate(check: bool) -> Result<(), String> {
-    for (package, example, path) in [
-        (
-            "polylogue-sources",
-            "extension_providers",
-            "extension/src/background/providers.js",
-        ),
-        ("polylogue", "operations", "dev/operations.json"),
-    ] {
-        let data = tools::output(devkit::cargo_command().args([
-            "run",
-            "--locked",
-            "--quiet",
-            "-p",
-            package,
-            "--example",
-            example,
-        ]))?;
-        tools::generated(Path::new(path), &data, check)?;
-    }
+    tools::operations("polylogue")?;
+    let data = tools::output(devkit::cargo_command().args([
+        "run",
+        "--locked",
+        "--quiet",
+        "-p",
+        "polylogue-sources",
+        "--example",
+        "extension_providers",
+    ]))?;
+    tools::generated(
+        Path::new("extension/src/background/providers.js"),
+        &data,
+        check,
+    )?;
     let mut hakari = devkit::cargo_command();
     hakari.args(["hakari", "generate"]);
     if check {
@@ -318,6 +314,7 @@ fn main() -> ExitCode {
         Cli::Check { base } => run("check", &base.arguments(), |run| {
             let changes = affected_changes(run, &base)?;
             fmt_check(run)?;
+            run.step("generated files", |_| Ok(generate(true)?))?;
             workspace_hack(run)?;
             nix::check(run)?;
             run.step("schema history", |run| {
@@ -373,7 +370,13 @@ fn main() -> ExitCode {
         Cli::Run(options) => exit_code(development::execute(options)),
         Cli::Bench(command) => bench::execute(*command),
         Cli::CommonLink(command) => devkit::cli::common_link(command, &[]),
-        Cli::Tools(command) => tools::tools(PROJECT, command, &["modules", "services"], generate),
+        Cli::Tools(command) => tools::tools(
+            PROJECT,
+            command,
+            &[PROJECT],
+            &["modules", "services"],
+            generate,
+        ),
         Cli::Compile { args } => tools::cargo(PROJECT, "compile", &args),
         Cli::Build { args } => tools::cargo(PROJECT, "build", &args),
         Cli::Coverage(options) => tools::recorded(PROJECT, "coverage", |run| {

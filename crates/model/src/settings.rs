@@ -211,7 +211,9 @@ impl Value {
             key: key.into(),
             expected: "the declared setting type and canonical value",
         };
-        let text = self.text().map_err(|_parse_error| invalid())?;
+        let Ok(text) = self.text() else {
+            return Err(invalid());
+        };
         if parse(key, &text, mode)? != *self {
             return Err(invalid());
         }
@@ -389,6 +391,8 @@ pub fn parse(key: &str, text: &str, mode: SettingMode) -> Result<Value, Error> {
         key: key.to_string(),
         expected,
     };
+    // A setting may contain private authored text. Describe the required shape
+    // without echoing values from a deserializer error.
     Ok(match spec.kind {
         Kind::Boolean => Value::Boolean(match text {
             "on" => true,
@@ -396,8 +400,9 @@ pub fn parse(key: &str, text: &str, mode: SettingMode) -> Result<Value, Error> {
             _ => return Err(invalid("on or off")),
         }),
         Kind::Alternates => {
-            let values: Vec<String> = serde_json::from_str(text)
-                .map_err(|_parse_error| invalid("an ordered JSON list of alternate keys"))?;
+            let Ok(values) = serde_json::from_str::<Vec<String>>(text) else {
+                return Err(invalid("an ordered JSON list of alternate keys"));
+            };
             if values.iter().any(|value| {
                 value.trim().is_empty()
                     || value.chars().any(char::is_control)
@@ -418,8 +423,9 @@ pub fn parse(key: &str, text: &str, mode: SettingMode) -> Result<Value, Error> {
                 from: u16,
                 to: u16,
             }
-            let value: Option<Minutes> = serde_json::from_str(text)
-                .map_err(|_parse_error| invalid("null or {\"from\":MINUTE,\"to\":MINUTE}"))?;
+            let Ok(value) = serde_json::from_str::<Option<Minutes>>(text) else {
+                return Err(invalid("null or {\"from\":MINUTE,\"to\":MINUTE}"));
+            };
             if value
                 .as_ref()
                 .is_some_and(|value| value.from >= 1440 || value.to >= 1440)
@@ -428,10 +434,12 @@ pub fn parse(key: &str, text: &str, mode: SettingMode) -> Result<Value, Error> {
             }
             Value::QuietHours(value.map(|value| [value.from, value.to]))
         }
-        Kind::InterruptBudget => Value::InterruptBudget(
-            text.parse()
-                .map_err(|_parse_error| invalid("a nonnegative whole interrupt count"))?,
-        ),
+        Kind::InterruptBudget => {
+            let Ok(count) = text.parse() else {
+                return Err(invalid("a nonnegative whole interrupt count"));
+            };
+            Value::InterruptBudget(count)
+        }
         Kind::EmbeddingProvider => Value::EmbeddingProvider(
             EmbeddingProvider::from_name(text).ok_or_else(|| invalid("off, local or voyage"))?,
         ),
@@ -446,23 +454,30 @@ pub fn parse(key: &str, text: &str, mode: SettingMode) -> Result<Value, Error> {
         }
         Kind::NonnegativeNumber => {
             let refused = || invalid("a nonnegative decimal with at most six decimals");
-            let number: serde_json::Number =
-                text.trim().parse().map_err(|_parse_error| refused())?;
-            Value::NonnegativeNumber(crate::Rate::try_from(number).map_err(|_overflow| refused())?)
+            let Ok(number) = text.parse::<serde_json::Number>() else {
+                return Err(refused());
+            };
+            let Ok(rate) = crate::Rate::try_from(number) else {
+                return Err(refused());
+            };
+            Value::NonnegativeNumber(rate)
         }
         Kind::Bytes => Value::Bytes(
             parse_bytes(text).ok_or_else(|| invalid("a whole number of bytes, KiB, MiB or GiB"))?,
         ),
-        Kind::Tokens => Value::Tokens(
-            text.parse()
-                .map_err(|_parse_error| invalid("a nonnegative whole number of tokens"))?,
-        ),
+        Kind::Tokens => {
+            let Ok(count) = text.parse() else {
+                return Err(invalid("a nonnegative whole number of tokens"));
+            };
+            Value::Tokens(count)
+        }
         Kind::Plan => {
-            let value: Plan = serde_json::from_str(text)
-                .map_err(|_parse_error| invalid("a typed subscription plan"))?;
-            value
-                .validate()
-                .map_err(|_parse_error| invalid(PLAN_EXPECTED))?;
+            let Ok(value) = serde_json::from_str::<Plan>(text) else {
+                return Err(invalid("a typed subscription plan"));
+            };
+            if value.validate().is_err() {
+                return Err(invalid(PLAN_EXPECTED));
+            }
             Value::Plan(value)
         }
     })

@@ -1139,10 +1139,11 @@ pub(crate) fn event_parses(conn: &Connection, event_pk: i64) -> Result<Vec<Event
             }
             event.data = Json::Null;
             let coordinate = |value: Option<i64>| {
-                value
-                    .map(u64::try_from)
-                    .transpose()
-                    .map_err(|_overflow| StoreError::stored(3, "negative event source coordinate"))
+                match value.map(u64::try_from).transpose() {
+                    Ok(position) => Ok(position),
+                    // Every i64 except a negative coordinate is a valid u64.
+                    Err(_) => Err(StoreError::stored(3, "negative event source coordinate")),
+                }
             };
             let start = coordinate(statement.start)?;
             let end = match (start, coordinate(statement.length)?) {

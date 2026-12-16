@@ -677,7 +677,7 @@ fn development_commands_have_the_shared_surface() {
 }
 
 #[test]
-fn build_preserves_the_compiler_artifact_stream_request() {
+fn build_parses_the_profile_and_cargo_message_format() {
     let args = [
         "-p",
         "polylogue",

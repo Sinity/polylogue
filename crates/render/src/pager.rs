@@ -93,7 +93,10 @@ impl Slice {
         let high = if pager.backwards {
             let end = pager.start.map_or(total as u64, |p| p.character);
             lower.character = 0;
-            usize::try_from(end).map_err(|_parse_error| PageError::InvalidPosition)?
+            let Ok(end) = usize::try_from(end) else {
+                return Err(PageError::InvalidPosition);
+            };
+            end
         } else {
             total
         };

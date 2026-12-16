@@ -31,14 +31,17 @@ impl IdleWait {
     /// Follows the daemon's stop request and its writer's commits of `parts`.
     pub(crate) fn new(daemon: &Daemon, parts: CommittedParts) -> Self {
         let (stopping, stopped) = crossbeam_channel::bounded(1);
-        let _stop_wake = daemon.archive.stop().on_cancel(move || {
-            let _already_queued = stopping.try_send(());
-        });
+        let _stop_wake: polylogue_store::cancellation::CancellationWake =
+            daemon.archive.stop().on_cancel(move || {
+                // A full channel already signals stop. A dropped waiter needs no wake.
+                stopping.try_send(()).ok();
+            });
         let (commit, committed) = crossbeam_channel::bounded(1);
         let commits = daemon
             .writer()
             .completion_commits_with_wake(parts, move || {
-                let _already_queued = commit.try_send(());
+                // The subscription retains the changed parts across coalesced wakes.
+                commit.try_send(()).ok();
             });
         Self {
             stopped,

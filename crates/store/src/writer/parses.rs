@@ -207,9 +207,10 @@ pub(crate) fn event_id(
 }
 
 pub(super) fn position(value: u64) -> Result<i64> {
-    i64::try_from(value).map_err(|_parse_error| {
-        StoreError::Invalid("a source position exceeds SQLite's integer range".into())
-    })
+    crate::ResultExt::or_invalid(
+        i64::try_from(value),
+        "a source position exceeds SQLite's integer range",
+    )
 }
 
 /// Starts the replacement of a chain's parse: what it states is read

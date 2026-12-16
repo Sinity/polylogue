@@ -502,7 +502,8 @@ fn an_independent_unit_releases_its_payload_before_the_next_commit() {
     let mut pending = group(&w, &["first", "second"]);
     let (released, observed) = sync_channel(1);
     pending[0].batch_mut().release = InFlight::new(move || {
-        let _receiver_gone = released.send(());
+        // Payload release must not panic again if the assertion already failed.
+        released.send(()).ok();
     });
     fault::arm("write.input", "second", Action::Hold, 0, 1);
     let release = fault::ReleaseOnDrop;

@@ -633,8 +633,13 @@ browser!(
             .config
             .paths
             .runtime_dir(&call.daemon.archive.root);
-        let url = crate::web::access::reader_url_in(&directory)
-            .map_err(|_cause| Failure::refusal(polylogue_model::Reason::ReaderNotRunning {}))?;
+        let url =
+            crate::web::access::reader_url_in(&directory).map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotConnected => {
+                    Failure::refusal(polylogue_model::Reason::ReaderNotRunning {})
+                }
+                _ => Failure::io(error),
+            })?;
         Answer::ok(protocol::ReaderAddress { url })
     }
 );

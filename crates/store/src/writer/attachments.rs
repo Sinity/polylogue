@@ -56,7 +56,8 @@ pub(super) fn size(archive: &Connection, hash: BlobHash) -> Result<Option<u64>> 
         .query_row([hash.0.as_slice()], |row| row.get::<_, i64>(0))
         .optional()?
         .map(|size| {
-            u64::try_from(size).map_err(|_overflow| StoreError::stored(0, "negative blob size"))
+            u64::try_from(size)
+                .map_err(|error| StoreError::stored(0, format!("negative blob size: {error}")))
         })
         .transpose()
 }

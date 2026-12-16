@@ -126,8 +126,8 @@ impl<'a> ReferenceText<'a> {
             message,
             &hash,
             original_blocks.as_deref(),
-            usize::try_from(blocks).map_err(|_parse_error| {
-                crate::StoreError::stored(2, "invalid stored block count")
+            usize::try_from(blocks).map_err(|error| {
+                crate::StoreError::stored(2, format!("invalid stored block count: {error}"))
             })?,
             true,
         )
@@ -408,7 +408,11 @@ pub(crate) fn link_quote(
     }
     let range = bounds.finish().map_err(span_error)?;
     let span = |position: u64| {
-        usize::try_from(position).map_err(|_overflow| span_error(SpanError::Overflow))
+        match usize::try_from(position) {
+            Ok(offset) => Ok(offset),
+            // A machine-sized offset must fail like any other span overflow.
+            Err(_) => Err(span_error(SpanError::Overflow)),
+        }
     };
     Ok(polylogue_model::annotation::Quote::of(
         &text,

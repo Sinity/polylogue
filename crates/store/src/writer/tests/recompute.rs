@@ -401,7 +401,7 @@ fn a_capture_facts_recompute_equals_a_fresh_fill() {
 
 #[test]
 fn a_search_rule_change_selects_the_new_files_on_the_open_writer() {
-    let _archive = filled().reopen_after(|index| {
+    let _archive: TestArchive = filled().reopen_after(|index| {
         let conn = crate::archive::open_write(index, 8).unwrap();
         conn.execute(
             "UPDATE meta SET value = json_set(value, '$.search.rule', 1)

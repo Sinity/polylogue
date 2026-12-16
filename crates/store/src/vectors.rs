@@ -664,9 +664,10 @@ impl Vectors {
             let held = stored.get(hash);
             let mut absent = HashSet::new();
             for chunk in 0..*chunks {
-                let chunk = u32::try_from(chunk).map_err(|_cause| {
-                    StoreError::internal("embedding chunk identity is out of range")
-                })?;
+                let chunk = crate::ResultExt::or_internal(
+                    u32::try_from(chunk),
+                    "embedding chunk identity is out of range",
+                )?;
                 if !held.is_some_and(|held| held.contains(&chunk)) {
                     absent.insert(chunk);
                 }
