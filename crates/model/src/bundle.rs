@@ -381,8 +381,10 @@ impl VectorRecord {
             || v.dims <= 0
             || v.dims.checked_mul(4) != i64::try_from(v.vector.len()).ok()
             || v.vector
-                .chunks_exact(4)
-                .any(|bytes| !f32::from_le_bytes(bytes.try_into().expect("four bytes")).is_finite())
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|bytes| !f32::from_le_bytes(*bytes).is_finite())
         {
             return Err(BundleError::InvalidVector);
         }
