@@ -465,6 +465,25 @@ fn accept(
             }
             result => result?,
         };
+        // A captured suggestion must never displace an explicit choice,
+        // including a verb committed after the marker reader took its snapshot.
+        if request.authorship.via == Channel::Markup
+            && statement.kind.spec().single_valued_mark()
+            && let Some(record) = planned.records.first()
+        {
+            let mut chosen = None;
+            for base in &record.header.revises {
+                let held = native(&base.rev);
+                if get(conn, &held)?.is_some_and(|row| row.fact.via != Channel::Markup) {
+                    chosen = Some(held.into_owned());
+                    break;
+                }
+            }
+            if let Some(id) = chosen {
+                parts.push(UserOutcome { id, repeat: true });
+                continue;
+            }
+        }
         match placed {
             Placed::Already { heads } => {
                 let head = heads.first().expect("an occupied slot has a holder");

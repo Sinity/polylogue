@@ -23,6 +23,24 @@ pub(in crate::writer) struct NewBlock {
     pub source_position: Option<String>,
 }
 
+#[derive(Debug)]
+pub(in crate::writer) struct MarkerLocation {
+    pub block: usize,
+    pub offset: usize,
+    pub id: String,
+    pub problem: Option<String>,
+}
+impl From<polylogue_model::markup::Marker> for MarkerLocation {
+    fn from(marker: polylogue_model::markup::Marker) -> Self {
+        Self {
+            block: marker.block,
+            offset: marker.offset,
+            id: marker.id,
+            problem: marker.body.err(),
+        }
+    }
+}
+
 /// One message to write: a new row, or the blocks of the row `pk`, whose
 /// own columns the caller has written.
 #[derive(Debug)]
@@ -36,7 +54,7 @@ pub(in crate::writer) struct NewMessage {
     /// Its row ([`MESSAGE_COLUMNS`]), consumed by the insert.
     pub row: Vec<Value>,
     pub blocks: Vec<NewBlock>,
-    pub markers: Vec<polylogue_model::markup::Marker>,
+    pub markers: Vec<MarkerLocation>,
 }
 
 /// What else must be composed after messages are written.
@@ -329,7 +347,7 @@ pub(in crate::writer) fn write_messages(
                 marker.block,
                 marker.offset,
                 marker.id,
-                marker.body.as_ref().err()
+                marker.problem
             ])?;
         }
     }

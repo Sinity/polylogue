@@ -2687,6 +2687,9 @@ impl<'c> CompositionWork<'_, 'c> {
             Vec::new()
         } else {
             polylogue_model::markup::extract(message)
+                .into_iter()
+                .map(Into::into)
+                .collect()
         };
         let new_row = message_row(
             value_columns(
