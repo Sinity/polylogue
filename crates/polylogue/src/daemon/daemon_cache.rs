@@ -180,16 +180,26 @@ impl DaemonCache {
             .transpose()
     }
 
+    /// Warm the vector cache without pinning the index during file I/O.
+    pub(super) fn warm_vectors(&self, reader: &Reader<'_>, provider: &Provider) {
+        if let Ok(store) = reader.vectors()
+            && reader.restart().is_ok()
+            && let Ok(Some(space)) = provider.space(&store)
+        {
+            let _ = self.load_vectors(reader, &store, &space);
+        }
+    }
+
     /// The search file of `space`, the one every load of it reads and saves.
     fn search_file(
         &self,
-        reader: &Reader<'_>,
+        store: &polylogue_store::vectors::Vectors,
         space: &Space,
     ) -> polylogue_store::Result<Arc<Mutex<SearchFile>>> {
         if let Some(file) = self.search_files.locked().get(&space.name) {
             return Ok(Arc::clone(file));
         }
-        let archive_id = reader.vectors()?.archive_id()?;
+        let archive_id = store.archive_id()?;
         Ok(Arc::clone(
             self.search_files
                 .locked()
@@ -208,12 +218,19 @@ impl DaemonCache {
     /// the newest held set, or else the search file, brought to the
     /// reader's snapshot by the rows stored since.
     fn vectors_of(&self, reader: &Reader<'_>, space: &Space) -> Result<Arc<LoadedVectors>, String> {
+        let store = reader.vectors().map_err(|error| error.to_string())?;
+        self.load_vectors(reader, &store, space)
+    }
+
+    fn load_vectors(
+        &self,
+        reader: &Reader<'_>,
+        store: &polylogue_store::vectors::Vectors,
+        space: &Space,
+    ) -> Result<Arc<LoadedVectors>, String> {
         reader.check().map_err(|error| error.to_string())?;
         let key = space.name.as_str();
-        let revision = reader
-            .vectors()
-            .and_then(|store| store.revision(space))
-            .map_err(|e| e.to_string())?;
+        let revision = store.revision(space).map_err(|e| e.to_string())?;
         let address = (key.to_owned(), revision);
         let (flight, base, count_load) = loop {
             let mut cache = cache_lock(&self.vectors)?;
@@ -263,7 +280,7 @@ impl DaemonCache {
         };
         // The file's lock covers reading and saving it, never the store read:
         // loads of other revisions do not wait behind this one's rows.
-        let result = self.search_file(reader, space).and_then(|file| {
+        let result = self.search_file(store, space).and_then(|file| {
             let base = match base {
                 Some(base) => Some(base),
                 None => {
@@ -273,12 +290,10 @@ impl DaemonCache {
                     file.locked().read(space)?.map(Arc::new)
                 }
             };
-            let store = reader.vectors()?;
             let set = match base {
                 Some(base) => store.bring(&base.in_space(space))?,
                 None => store.load(space)?,
             };
-            drop(store);
             // The file follows the store; a failed save costs the next
             // start a longer read and nothing else.
             if let Err(error) = file.locked().save(&set) {
