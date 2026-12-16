@@ -1429,7 +1429,7 @@ impl IndexWriterThread {
     /// Whether a session is marked with its composition pending.
     fn composition_pending(&self) -> bool {
         self.index
-            .exists("SELECT 1 FROM compose_pending LIMIT 1", [])
+            .exists("SELECT EXISTS(SELECT 1 FROM compose_pending)", [])
             .unwrap_or(false)
     }
 
