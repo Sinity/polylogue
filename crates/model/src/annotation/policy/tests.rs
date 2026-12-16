@@ -443,3 +443,20 @@ fn revisions_and_withdrawals_refuse_mixed_roots() {
         })
     );
 }
+
+#[test]
+fn an_outcome_about_a_revision_must_answer_it() {
+    let target = (LinkRole::About, "annotation:a@r1");
+    assert!(matches!(
+        check(AnnotationKind::Outcome, None, &[target]),
+        Err(InvalidAnnotation::About { .. })
+    ));
+    assert_eq!(
+        check(
+            AnnotationKind::Outcome,
+            None,
+            &[target, (LinkRole::RepliesTo, target.1)]
+        ),
+        Ok(())
+    );
+}

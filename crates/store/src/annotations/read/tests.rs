@@ -898,6 +898,7 @@ fn forecast_resolved_before_written_is_excluded() {
         reply.key = None;
         reply.value = Some(serde_json::json!("solved"));
         reply.created_at = Timestamp::from_unix_ms(time);
+        reply.links[0].reference = forecast.reference();
         reply.links.push(AnnotationLink {
             role: LinkRole::RepliesTo,
             reference: forecast.reference(),

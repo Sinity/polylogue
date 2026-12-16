@@ -70,7 +70,7 @@ Kinds are one closed declaration in the `model` crate. Each states the key's mea
 | `tag` | tag name | optional `{value?, confidence?}` | one per (about, key, value) | anything | `tag` | `::tag` |
 | `highlight` | colour name | optional text | many | a `span:` | `note --as highlight` | `::highlight` |
 | `title` | — | text | one per about | a session | `note --as title` (with `--rename`, also renamed in the provider for a web chat) | `::title` |
-| `outcome` | — | `solved`, `partial` or `abandoned` | one per about | a session | `note --as outcome` | `::outcome` |
+| `outcome` | — | `solved`, `partial` or `abandoned` | one per about | a session or the exact revision it answers with `replies_to` ([forecasts](judging.md#forecasts)) | `note --as outcome` | `::outcome` |
 | `hidden` | — | optional reason | one per about | a session | `note --as hidden` | — |
 | `claim` | optional label | text, optional `check` ([Checked claims](#checked-claims)) | many | anything | `note --as claim` | `::claim` |
 | `finding` | optional label | text | many | anything; `derived_from` the `result:` or `query:` it rests on | `note --as finding` | `::finding` |
@@ -205,7 +205,7 @@ The archive commits each authored step and its association to the accepted line 
 |---|---|---|---|
 | `note`, `claim`, `finding`, `decision`, `lesson`, `question`, `goal`, `problem`, `handoff`, `correction` | what it is about | the text | `polylogue @2 note 'flaky because the clock is real' --as finding` |
 | `title` | a session | the title | `polylogue latest note 'Back off on 429' --as title` |
-| `outcome` | a session | `solved`, `partial` or `abandoned` | `polylogue latest note solved --as outcome` |
+| `outcome` | a session or the exact revision it answers | `solved`, `partial` or `abandoned` | `polylogue latest note solved --as outcome` |
 | `hidden` | a session | why it is hidden | `polylogue @4 note 'test run' --as hidden` |
 | `highlight` | a `span:` reference | the colour | `polylogue span:message:01JB7Q2M#c=10-80 note yellow --as highlight` |
 | `translation:LANG`, `transliteration:LANG`, `simplification`, `summary` | a message, or a session or page with `--parts FILE\|-` (one part per message or per annotation the page shows, as lines) | the text, or `''` with `--parts` | `polylogue @3 note '' --as translation:pl --parts parts.jsonl` |
