@@ -14,6 +14,7 @@
 mod appends;
 mod cold;
 mod compare;
+mod hook;
 mod inventory;
 mod profile;
 mod readers;
@@ -73,6 +74,8 @@ pub(crate) fn run_id(workload: &str) -> String {
 /// A workload that `pair` and `profile` can run.
 #[derive(Debug, Clone, clap::Subcommand)]
 pub enum Workload {
+    /// Prompt and stop hook latency in a modified Git checkout.
+    Hook(hook::Args),
     /// The daemon converging a sample from nothing.
     Cold(cold::ColdArgs),
     /// A cold run with the daemon killed and restarted at chosen points.
@@ -92,6 +95,7 @@ pub enum Workload {
 impl Workload {
     fn binary(&self) -> Option<&Path> {
         match self {
+            Workload::Hook(_) => None,
             Workload::Cold(a) => a.binary.as_deref(),
             Workload::Restart(a) => a.cold.binary.as_deref(),
             Workload::Appends(a) => a.binary.as_deref(),
@@ -111,11 +115,19 @@ impl Workload {
         wrapper: Option<daemon::Wrapper>,
         out: Option<&Path>,
     ) -> Result<PathBuf, String> {
+        if matches!(self, Workload::Hook(_)) && wrapper.is_some() {
+            return Err("hook timing requires bench pair without a profiler".into());
+        }
         let binary = binary
             .or(self.binary())
             .ok_or("--binary names the executable to measure")?;
         let measuring = daemon::Wrapper::default_for_measuring;
         match self {
+            Workload::Hook(args) => hook::run(
+                args,
+                binary,
+                out.ok_or("bench pair requires an output directory")?,
+            ),
             Workload::Cold(a) => cold::run(
                 a,
                 &[],
