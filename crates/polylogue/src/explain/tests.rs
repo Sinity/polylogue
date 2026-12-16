@@ -343,7 +343,7 @@ fn help_all_json_lists_every_operation_and_step_schema() {
             .find(|e| e["kind"] == "command" && e["name"] == op.spec.name)
             .unwrap();
         assert!(row["arguments"].is_object(), "{}", op.spec.name);
-        assert!(row["answer"].is_object(), "{}", op.spec.name);
+        assert_eq!(row["answer"], op.output_schema, "{}", op.spec.name);
     }
     for verb in crate::daemon::verbs::declarations().verbs() {
         assert!(
