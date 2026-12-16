@@ -227,6 +227,47 @@ fn marks(w: &TestArchive) -> Vec<Json> {
         .unwrap()
 }
 
+/// A malformed result with current marks reaches the commit. Its missing
+/// source must roll back the whole component, including the cleared mark.
+#[test]
+fn composition_rolls_back_a_route_to_a_missing_statement() {
+    use crate::writer::session_rows::component::{ComposeInput, compose_component};
+    let w = test_archive();
+    w.writer.defer_composition_for_test(true);
+    let message = text_message("m", "s", Role::Assistant, "shown", None);
+    w.store_reading(
+        batch("a", Route::Live, 0, vec![row(0, message)], &["s"]),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    flushed(&w);
+    let pending = marks(&w);
+    let mut rows = {
+        let read = w.archive.open_index_read().unwrap();
+        let snapshot = read.unchecked_transaction().unwrap();
+        let inputs = ComposeInput::marked(&snapshot).unwrap();
+        compose_component(&inputs[0]).unwrap()
+    };
+    rows.messages
+        .values_mut()
+        .next()
+        .unwrap()
+        .routes
+        .push(("text".into(), -1));
+    let error = w
+        .writer
+        .sender()
+        .index
+        .ask(|reply| IndexWriterMessage::ComposeWrite(Box::new(rows), reply))
+        .unwrap_err();
+    assert!(error.to_string().contains("FOREIGN KEY"), "{error}");
+    assert_eq!(marks(&w), pending);
+    assert_rows_name_stored_statements(&w);
+    w.writer.wait_for_composition().unwrap();
+    assert!(marks(&w).is_empty());
+    assert_eq!(texts(&w, "s"), ["shown"]);
+}
+
 /// A composition read at a snapshot before a later transaction withdrew the
 /// statements it selected is discarded when applied: its marks stay, no
 /// row names a withdrawn statement, and the next composition gives the

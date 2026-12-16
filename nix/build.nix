@@ -142,9 +142,9 @@ let
     '';
     settings = import ./checks/settings.nix { inherit pkgs; };
     formats = pkgs.runCommand "polylogue-release-formats" { } ''
-      ${pkgs.jq}/bin/jq -e '
-        (.durable | keys == ["authored","inputs","queries","vectors"]) and
-        (.rebuild | has("base") and has("parse") and has("search")) and
+      ${pkgs.jq}/bin/jq -e --slurpfile snapshot ${snapshots}/${latest}/numbers.json '
+        (.durable == $snapshot[0].formats) and
+        (.rebuild == ($snapshot[0].rules | map({key: .[0], value: .[1]}) | from_entries)) and
         (all(.durable[], .rebuild[]; type == "number" and . > 0))
       ' ${formats}
       cp ${formats} "$out"
