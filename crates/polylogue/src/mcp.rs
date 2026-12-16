@@ -8,6 +8,7 @@
 //! crate owns the protocol: framing, versions, lifecycle and cancellation.
 
 mod completion;
+mod resources;
 
 use crate::client::{Connection, Target};
 use crate::commands::{COMMANDS, Command, ToolAccess};
@@ -19,7 +20,9 @@ use polylogue_store::paths::HomePaths;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ClientRequest, CompleteRequestParams,
     CompleteResult, CustomRequest, CustomResult, ErrorCode, Implementation, JsonRpcMessage,
-    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, ServerResult,
+    ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+    ReadResourceRequestParams, ReadResourceResponse, Resource, ServerCapabilities, ServerConfig,
+    ServerResult,
 };
 use rmcp::service::{RequestContext, ServerInitializeError};
 use rmcp::transport::Transport;
@@ -349,6 +352,7 @@ impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(
             ServerCapabilities::builder()
+                .enable_resources()
                 .enable_completions()
                 .enable_tools()
                 .enable_tool_list_changed()
@@ -356,6 +360,36 @@ impl ServerHandler for Server {
         )
         .with_server_info(Implementation::new("polylogue", env!("CARGO_PKG_VERSION")))
         .with_instructions(crate::explain::card())
+    }
+
+    async fn list_resources(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        Ok(ListResourcesResult::with_all_items(vec![
+            Resource::new(resources::MANUAL, "Polylogue manual").with_mime_type("text/markdown"),
+        ]))
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, McpError> {
+        Ok(ListResourceTemplatesResult::with_all_items(
+            resources::templates(),
+        ))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        resources::read(self, request.uri, context)
+            .await
+            .map(Into::into)
     }
 
     async fn list_tools(
@@ -480,6 +514,7 @@ impl ServerHandler for Server {
         _context: RequestContext<RoleServer>,
     ) -> Result<CustomResult, McpError> {
         let fits = match request.method.as_str() {
+            "resources/read" => request.params_as::<ReadResourceRequestParams>().map(drop),
             "tools/call" => request.params_as::<CallToolRequestParams>().map(drop),
             "completion/complete" => request.params_as::<CompleteRequestParams>().map(drop),
             _ => {
@@ -519,12 +554,16 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for EndsWithInput<T> {
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
         let mut display = None;
         if let JsonRpcMessage::Response(reply) = &mut item
-            && let ServerResult::CallToolResult(call) = &mut reply.result
-            && let Some(meta) = &mut call.meta
+            && let Some(metadata) = match &mut reply.result {
+                ServerResult::CallToolResult(call) => Some(&mut call.meta),
+                ServerResult::ReadResourceResult(read) => Some(&mut read.meta),
+                _ => None,
+            }
+            && let Some(meta) = metadata
             && let Some(tag) = meta.remove(DISPLAY_TAG)
         {
             if meta.is_empty() {
-                call.meta = None;
+                *metadata = None;
             }
             let mut displays = self.displays.locked();
             if displays.get(&reply.id).and_then(|c| c.reply_id()) == tag.as_str() {
