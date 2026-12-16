@@ -97,7 +97,17 @@ fn parents_set_lineage_matches_morrow_facts() {
         ),
     ];
     let w = Morrow::build(MorrowSet::Parents);
-    let pool = w.reads();
+    let catalog: polylogue_model::Catalog = serde_json::from_slice(
+        &std::fs::read(polylogue_testkit::morrow_dir().join("prices.json")).unwrap(),
+    )
+    .unwrap();
+    let pool = polylogue_store::ReadPool::observe_with_budget(
+        &polylogue_store::paths::HomePaths::of(&w.root),
+        1,
+        w.config().reader_memory_bytes,
+        catalog.into(),
+    )
+    .unwrap();
     let reader = pool.reader().unwrap();
     let options = Options {
         clock: query_language::time::Clock::new(
@@ -141,7 +151,6 @@ fn parents_set_lineage_matches_morrow_facts() {
         "parents home sessions"
     );
     let mut links = BTreeSet::new();
-    let mut costs = BTreeMap::new();
     let mut own_ids = Vec::new();
     let mut shown_ids = BTreeMap::new();
     for (id, kind, own, shown, human) in expected {
@@ -185,8 +194,6 @@ fn parents_set_lineage_matches_morrow_facts() {
             Some(1),
             "own cost complete: {id}"
         );
-        let amount = row["cost"].as_i64().expect("known own cost");
-        costs.insert(id.to_owned(), amount);
         for link in reader.links(&sid).unwrap() {
             links.insert((
                 link.parent.to_string(),
@@ -237,32 +244,31 @@ fn parents_set_lineage_matches_morrow_facts() {
             &shown_ids[expected[parent].0][..copies],
         );
     }
-    // Morrow's example prices are not loadable into an engine-built archive yet.
-    // FACTS.md's links and docs/measures.md define each spawn tree independently.
-    for (index, (id, ..)) in expected.iter().enumerate() {
-        let members: &[usize] = match index {
-            1 => &[1, 2],
-            4 => &[4, 5, 6, 7],
-            6 => &[6, 7],
-            9 => &[9, 10, 11],
-            _ => std::slice::from_ref(&index),
-        };
-        let tree_cost: i64 = members
-            .iter()
-            .map(|&member| costs[expected[member].0])
-            .sum();
+    // FACTS.md, in the session order above. Only spawn edges contribute.
+    let costs: [(i64, i64, i64); 14] = [
+        (1_262_000_000, 1_262_000_000, 0),           // #1
+        (2_850_000_000, 3_010_600_000, 160_600_000), // #2
+        (160_600_000, 160_600_000, 0),               // #3
+        (1_590_000_000, 1_590_000_000, 0),           // #4
+        (760_000_000, 936_400_000, 176_400_000),     // L1
+        (30_400_000, 30_400_000, 0),                 // L1-side
+        (97_200_000, 146_000_000, 48_800_000),       // L2
+        (48_800_000, 48_800_000, 0),                 // L3
+        (48_800_000, 48_800_000, 0),                 // L4
+        (595_500_000, 662_700_000, 67_200_000),      // L5
+        (33_600_000, 33_600_000, 0),                 // L6
+        (33_600_000, 33_600_000, 0),                 // L7
+        (240_671_500, 240_671_500, 0),               // L8
+        (120_328_500, 120_328_500, 0),               // 0199
+    ];
+    for ((id, ..), (own, tree, subagents)) in expected.iter().zip(costs) {
         let row = rows.iter().find(|row| row["id"] == *id).unwrap();
-        assert_fact(
-            id,
-            "spawn tree cost",
-            row["tree_cost"].as_i64(),
-            Some(tree_cost),
-        );
-        assert_fact(
-            id,
-            "subagent cost",
-            row["subagent_cost"].as_i64(),
-            Some(tree_cost - costs[*id]),
-        );
+        for (field, amount) in [
+            ("cost", own),
+            ("tree_cost", tree),
+            ("subagent_cost", subagents),
+        ] {
+            assert_fact(id, field, row[field].as_i64(), Some(amount));
+        }
     }
 }

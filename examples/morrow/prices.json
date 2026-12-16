@@ -1,0 +1,25 @@
+{
+  "version": "morrow",
+  "models": {
+    "claude-fable-5-1": {
+      "effective": "2026-01-01",
+      "input": 10.0,
+      "output": 50.0,
+      "cached_input": 1.0,
+      "cache_write": 12.5
+    },
+    "claude-opus-5-5": {
+      "effective": "2026-01-01",
+      "input": 4.0,
+      "output": 20.0,
+      "cached_input": 0.4,
+      "cache_write": 5.0
+    },
+    "gpt-6.1-sol": {
+      "effective": "2026-01-01",
+      "input": 3.0,
+      "output": 15.0,
+      "cached_input": 0.3
+    }
+  }
+}
