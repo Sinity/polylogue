@@ -473,6 +473,43 @@ fn appends_at_same_location_add_no_observation() {
 /// A rewrite back to bytes an earlier chain of the same input holds
 /// continues that chain: a revision of it, no second chain and no extent.
 #[test]
+fn an_exact_rewrite_is_not_hidden_by_a_newer_longer_prefix_match() {
+    for original in [b"A".as_slice(), b"".as_slice()] {
+        let w = crate::fixture::writer::WriterArchive::new();
+        let capture = |change, bytes: &[u8]| {
+            step(
+                &w.archive,
+                &w.writer,
+                "file",
+                "/source/file",
+                change,
+                bytes,
+                bytes.len() as u64,
+            )
+        };
+        let first = capture(crate::Change::First, original);
+        capture(crate::Change::Rewritten, b"X");
+        capture(crate::Change::Rewritten, b"AB");
+        let restored = capture(crate::Change::Rewritten, original);
+        assert_eq!(restored.chain, first.chain);
+        assert_eq!(
+            rows(
+                &w.archive,
+                "SELECT count(*) FROM inputs.chain WHERE input='file'"
+            ),
+            3
+        );
+        assert_eq!(
+            rows(
+                &w.archive,
+                "SELECT count(*) FROM inputs.revision WHERE input='file'"
+            ),
+            4
+        );
+    }
+}
+
+#[test]
 fn a_rewrite_to_an_earlier_chains_bytes_continues_that_chain() {
     let w = crate::fixture::writer::WriterArchive::new();
     let (archive, writer) = (&w.archive, &w.writer);
