@@ -1026,11 +1026,7 @@ fn the_workstations_codex_app_server_answers() {
     let home = std::env::var_os("HOME").unwrap();
     let socket = Path::new(&home).join(".codex/app-server-control/app-server-control.sock");
     let mut connection = CodexConnection::open(&socket).unwrap();
-    assert!(
-        connection.user_agent.contains("codex"),
-        "{}",
-        connection.user_agent
-    );
+    assert!(!connection.user_agent.is_empty());
     let loaded = connection.call("thread/loaded/list", json!({})).unwrap();
     assert!(loaded["data"].is_array(), "{loaded}");
 }
@@ -1107,8 +1103,12 @@ fn a_disposable_codex_app_server_reconnects_and_stops() {
     struct Server(Child);
     impl Drop for Server {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            if let Err(error) = self.0.kill() {
+                eprintln!("could not stop the disposable app-server: {error}");
+            }
+            if let Err(error) = self.0.wait() {
+                eprintln!("could not reap the disposable app-server: {error}");
+            }
         }
     }
 
@@ -1137,7 +1137,10 @@ fn a_disposable_codex_app_server_reconnects_and_stops() {
     let (stop, stopped) = crossbeam_channel::bounded(0);
     assert_eq!(reader.read(now(), &stopped), Some(vec![]));
     let first = reader.connection.as_ref().expect("connected");
-    assert!(first.user_agent.contains("codex"));
+    // The agent string can identify the initializing client. The server
+    // must answer the protocol again on a distinct socket after reconnect.
+    let agent = first.user_agent.clone();
+    assert!(!agent.is_empty());
     let handle = std::sync::Arc::clone(&first.socket);
     assert_eq!(reader.read(now(), &stopped), Some(vec![]));
     assert!(std::sync::Arc::ptr_eq(
@@ -1155,7 +1158,9 @@ fn a_disposable_codex_app_server_reconnects_and_stops() {
     let retry = reader.retry_at.unwrap();
     std::thread::sleep(retry.saturating_duration_since(Instant::now()));
     assert_eq!(reader.read(now(), &stopped), Some(vec![]));
-    assert!(reader.connection.is_some());
+    let reconnected = reader.connection.as_ref().expect("reconnected");
+    assert_eq!(reconnected.user_agent, agent);
+    assert!(!std::sync::Arc::ptr_eq(&handle, &reconnected.socket));
     assert!(reader.reach.reason().is_none());
     drop(stop);
     assert_eq!(reader.read(now(), &stopped), None);
