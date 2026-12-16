@@ -3,7 +3,7 @@
 //! session figures.
 use crate::ConnExt as _;
 use crate::read::SessionMessageSource;
-use crate::row::{Rows as _, Statement, row};
+use crate::row::{Rows as _, row};
 use crate::summary::lines::LineState;
 use crate::{Reader, Result, StoreError};
 use entry_bytes::{EntryOf, decode};
@@ -113,6 +113,18 @@ pub(crate) fn stored_entries(
     )
 }
 
+macro_rules! transcript_lines {
+    ($filter:literal) => {
+        concat!(
+            "SELECT i.position, i.class, i.body, i.call_id, m.id AS message,
+            e.id AS event, i.source_key IS NOT NULL AS starts_unit FROM transcript_line i
+            LEFT JOIN message m ON m.pk=i.message_pk LEFT JOIN event e ON e.pk=i.event_pk
+            WHERE i.session_pk=?1 AND ",
+            $filter
+        )
+    };
+}
+
 row! {
     struct TranscriptLine {
         position: i64,
@@ -122,6 +134,11 @@ row! {
         message: Option<String>,
         event: Option<String>,
         starts_unit: bool,
+    }
+    statements {
+        const FORWARD = transcript_lines!("i.position >= ?2 AND i.position < ?3 ORDER BY i.position");
+        const BACKWARD = transcript_lines!("i.position >= ?2 AND i.position < ?3 ORDER BY i.position DESC");
+        const CALL = transcript_lines!("i.call_id = ?2 ORDER BY i.position");
     }
 }
 
@@ -183,16 +200,12 @@ row! {
 
 #[cfg(test)]
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
+    check.row::<TranscriptLine>();
     check.row::<CallPlace>();
     check.row::<UnitStart>();
     check.row::<CountCheckpoint>();
     check.row::<RecordLocation>();
 }
-
-const ENTRY_SELECT: &str = "SELECT i.position, i.class, i.body, i.call_id, m.id AS message,
-    e.id AS event, i.source_key IS NOT NULL AS starts_unit FROM transcript_line i";
-const ENTRY_JOINS: &str =
-    "LEFT JOIN message m ON m.pk = i.message_pk LEFT JOIN event e ON e.pk = i.event_pk";
 
 /// The entries in `range` of one session, forward from its start or
 /// backward from its end, at most `limit` of those whose class `wanted`
@@ -205,14 +218,14 @@ pub(crate) fn read_entries(
     limit: usize,
     wanted: impl Fn(EntryClass) -> bool,
 ) -> Result<Vec<StoredEntry>> {
-    let order = if forward { "" } else { " DESC" };
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let statement = Statement::<TranscriptLine>::built(format!(
-        "{ENTRY_SELECT} {ENTRY_JOINS}
-         WHERE i.session_pk = ?1 AND i.position >= ?2 AND i.position < ?3 ORDER BY i.position{order}"
-    ));
+    let statement = if forward {
+        TranscriptLine::FORWARD
+    } else {
+        TranscriptLine::BACKWARD
+    };
     let mut run = ItemRun::new(conn, session_pk);
     let _ = conn.each(
         &statement,
@@ -278,7 +291,7 @@ impl<'c> ItemRun<'c> {
         }
     }
 
-    /// Reads one row of [`ENTRY_SELECT`], keeping it when `wanted` accepts
+    /// Reads one row of [`TranscriptLine`], keeping it when `wanted` accepts
     /// its class.
     fn visit(&mut self, row: TranscriptLine, wanted: &impl Fn(EntryClass) -> bool) -> Result<()> {
         let TranscriptLine {
@@ -790,13 +803,9 @@ impl Reader<'_> {
     /// The lines of a session with a provider call ID, read in transcript order.
     pub fn item_calls(&self, session_pk: i64, call_id: &str) -> Result<Vec<StoredEntry>> {
         let conn = self.conn()?;
-        let line = Statement::<TranscriptLine>::built(format!(
-            "{ENTRY_SELECT} {ENTRY_JOINS}
-             WHERE i.session_pk = ?1 AND i.call_id = ?2 ORDER BY i.position"
-        ));
         let mut out = Vec::new();
         // Gaps between call lines can contain other messages.
-        let _ = conn.each(&line, params![session_pk, call_id], |row| {
+        let _ = conn.each(&TranscriptLine::CALL, params![session_pk, call_id], |row| {
             #[cfg(any(test, feature = "fixture"))]
             ENTRIES_DECODED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut run = ItemRun::new(conn, session_pk);

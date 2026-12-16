@@ -4,11 +4,23 @@
 //! content ([`crate::content`]); its text is in `text`.
 use crate::content::{ContentPiece, ContentRange, Reader};
 use crate::encoding::restore_text;
-use crate::row::{Rows as _, Statement, row};
+use crate::row::{Rows as _, row};
 use crate::{Result, StoreError};
 use polylogue_model::Block;
 use rusqlite::Connection;
 use std::ops::ControlFlow;
+
+macro_rules! block_rows {
+    ($source:literal, $filter:literal) => {
+        concat!(
+            "SELECT b.content_group,b.content_start,b.content_length,b.data_length,
+            t.group_id,t.start,t.length FROM ",
+            $source,
+            " LEFT JOIN text t ON t.id=b.text_id WHERE ",
+            $filter
+        )
+    };
+}
 
 row! {
     struct BlockRow {
@@ -20,12 +32,19 @@ row! {
         start: Option<i64>,
         length: Option<i64>,
     }
+    statements {
+        const SESSION_TEXT = block_rows!("message m JOIN block b ON b.message_pk=m.pk",
+            "m.session_pk=?1 AND m.duplicate_of IS NULL AND b.kind IN ('text','thinking','tool_result')
+             ORDER BY m.session_order,m.id,b.position");
+        const ONE = block_rows!("block b", "b.pk=?1");
+        const MESSAGE = block_rows!("block b", "b.message_pk=?1 ORDER BY b.position");
+    }
 }
 
-const COLUMNS: &str =
-    "b.content_group,b.content_start,b.content_length,b.data_length,t.group_id,t.start,t.length";
-/// A block's text, joined to `block b`.
-const TEXT_JOIN: &str = "LEFT JOIN text t ON t.id=b.text_id";
+#[cfg(test)]
+pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
+    check.row::<BlockRow>();
+}
 
 /// Rows at an original block ordinal. Bind its decimal text as parameter 2
 /// and its signed integer, if it fits SQLite's range, as parameter 3.
@@ -93,13 +112,8 @@ pub(crate) fn visit_text(
     session: i64,
     mut visit: impl FnMut(Block) -> Result<ControlFlow<()>>,
 ) -> Result<()> {
-    let statement = Statement::<BlockRow>::built(format!(
-        "SELECT {COLUMNS} FROM message m JOIN block b ON b.message_pk=m.pk {TEXT_JOIN}
-         WHERE m.session_pk=?1 AND m.duplicate_of IS NULL AND b.kind IN ('text','thinking','tool_result')
-         ORDER BY m.session_order,m.id,b.position"
-    ));
     let mut reader = Reader::default();
-    let _ = connection.each(&statement, [session], |row| {
+    let _ = connection.each(&BlockRow::SESSION_TEXT, [session], |row| {
         visit(decode(connection, &mut reader, row, false)?)
     })?;
     Ok(())
@@ -112,10 +126,7 @@ pub(crate) fn one(connection: &Connection, block: i64) -> Result<Block> {
 
 /// One block, decoded with its text; with its structured value when `data`.
 pub(crate) fn one_with(connection: &Connection, block: i64, data: bool) -> Result<Block> {
-    let statement = Statement::<BlockRow>::built(format!(
-        "SELECT {COLUMNS} FROM block b {TEXT_JOIN} WHERE b.pk = ?1"
-    ));
-    let row = connection.one(&statement, [block])?;
+    let row = connection.one(&BlockRow::ONE, [block])?;
     decode(connection, &mut Reader::default(), row, data)
 }
 
@@ -135,11 +146,8 @@ pub(crate) fn message(
     structured: bool,
     reader: &mut Reader,
 ) -> Result<Vec<Block>> {
-    let statement = Statement::<BlockRow>::built(format!(
-        "SELECT {COLUMNS} FROM block b {TEXT_JOIN} WHERE b.message_pk=?1 ORDER BY b.position"
-    ));
     let mut blocks = Vec::new();
-    let _ = connection.each(&statement, [message_pk], |row| {
+    let _ = connection.each(&BlockRow::MESSAGE, [message_pk], |row| {
         blocks.push(decode(connection, reader, row, structured)?);
         Ok(ControlFlow::Continue(()))
     })?;

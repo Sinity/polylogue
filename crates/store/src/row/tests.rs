@@ -41,6 +41,7 @@ fn every_declared_statement_prepares_and_names_its_struct_fields() {
     };
     check.row::<InputRefRow>();
     crate::items::declared_rows(&mut check);
+    crate::ordered_blocks::declared_rows(&mut check);
     crate::read::declared_rows(&mut check);
     crate::parse_state::declared_rows(&mut check);
     crate::lineage::declared_rows(&mut check);
