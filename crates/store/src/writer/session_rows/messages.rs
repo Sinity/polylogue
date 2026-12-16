@@ -1508,8 +1508,11 @@ type PreparedKey = (Piece, [u8; 32]);
 #[derive(Debug)]
 pub(in crate::writer) struct PreparedValues {
     values: HashMap<PreparedKey, (String, Box<ProjectedBlocks>)>,
+    // Unlike messages, an event's field range holds the entire time evidence.
+    // Neither its ID nor the hash of its data distinguishes changes in precision.
+    event_times: HashMap<Piece, crate::encoding::TimeColumns>,
     pub(super) charge: usize,
-    /// The bytes the values may hold: what the batch's messages carry
+    /// The bytes the values may hold: what the batch's messages and events carry
     /// beyond it is read back from their stored bytes at composition.
     limit: usize,
 }
@@ -1524,6 +1527,7 @@ impl PreparedValues {
     pub(in crate::writer) fn with_limit(limit: usize) -> Self {
         Self {
             values: HashMap::new(),
+            event_times: HashMap::new(),
             charge: 0,
             limit,
         }
@@ -1576,9 +1580,26 @@ impl PreparedValues {
         }
     }
 
+    pub(super) fn admit_event_time(&mut self, key: Piece, time: crate::encoding::TimeColumns) {
+        let charge = 3 * size_of::<(Piece, crate::encoding::TimeColumns)>();
+        if self.charge + charge <= self.limit
+            && let std::collections::hash_map::Entry::Vacant(slot) = self.event_times.entry(key)
+        {
+            self.charge += charge;
+            slot.insert(time);
+        }
+    }
+
+    pub(super) fn event_time(&self, key: Piece) -> Option<crate::encoding::TimeColumns> {
+        self.event_times.get(&key).copied()
+    }
+
     pub(in crate::writer) fn merge(&mut self, unit: Self) {
         for (key, entry) in unit.values {
             self.insert(key, entry.1.measured.charge, || entry);
+        }
+        for (key, time) in unit.event_times {
+            self.admit_event_time(key, time);
         }
     }
 

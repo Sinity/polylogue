@@ -574,7 +574,7 @@ pub(in crate::writer) fn write(
     let mut reader = crate::content::Reader::with_group_cache();
     let mut decoded = None;
     let mut new = NewStatements::default();
-    for (i, (_, prepared)) in step.rows.events.iter().enumerate() {
+    for (i, (event, prepared)) in step.rows.events.iter().enumerate() {
         let id = &stated_ids[i];
         let replaces = touched
             .replaced
@@ -647,6 +647,12 @@ pub(in crate::writer) fn write(
                 stored.insert(id.clone(), previous);
             }
             continue;
+        }
+        if event.at.is_some() {
+            touched.prepared.admit_event_time(
+                (piece.group, piece.start, piece.length),
+                crate::encoding::TimeColumns::of(event.at, event.accuracy),
+            );
         }
         // Keep the old membership until publication. A replacement can
         // withdraw and restate the same alias in different parts.
@@ -1163,8 +1169,17 @@ impl CompositionWork<'_, '_> {
         if selected.at.is_none() {
             return Ok((None, None, None));
         }
-        let event: Event = self.reader.json(self.tx(), selected.piece.body())?;
-        let time = crate::encoding::TimeColumns::of(event.at, event.time_accuracy());
+        let body = selected.piece.body();
+        let time = match self
+            .prepared
+            .event_time((body.group, body.start, body.length))
+        {
+            Some(time) => time,
+            None => {
+                let event: Event = self.reader.json(self.tx(), body)?;
+                crate::encoding::TimeColumns::of(event.at, event.time_accuracy())
+            }
+        };
         Ok((
             time.at,
             time.until,

@@ -99,6 +99,7 @@ pub(crate) struct EventFacts {
     pub range: Option<(u64, u64)>,
     pub kind: String,
     pub at: Option<Timestamp>,
+    pub accuracy: polylogue_model::TimeAccuracy,
     pub imported: Option<polylogue_model::bundle::ImportedEventIdentity>,
     pub id: Option<String>,
     pub record_identity: bool,
@@ -305,6 +306,7 @@ impl ParsePart {
             let packed = PreparedEvent::new(&mut event, &row.stored_fields, &mut content)?;
             events.push((
                 EventFacts {
+                    accuracy: event.time_accuracy(),
                     session: event.session,
                     after: event.after,
                     range: event.range,

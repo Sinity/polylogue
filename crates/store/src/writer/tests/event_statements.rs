@@ -753,3 +753,52 @@ fn repeated_statements_select_the_last_value_and_never_reuse_withdrawn_keys() {
     assert_eq!(shown[0]["kind"], "new");
     assert!(shown[0]["statement_pk"].as_i64().unwrap() > high);
 }
+
+#[test]
+fn restated_event_uses_its_final_interval_then_falls_back_to_the_older_winner() {
+    use polylogue_model::Precision;
+
+    let w = test_archive();
+    let event = |until| {
+        let mut event = stated("shared", 1_000, (0, 10));
+        event.at_precision = Some(Precision::Bounded);
+        event.at_until = Timestamp::from_unix_ns(until);
+        event
+    };
+    let interval = "SELECT i.id AS input,e.at,e.at_until,e.at_precision FROM event e
+                    JOIN event_parse p ON e.statement_pk=p.pk JOIN input_key i ON i.pk=p.input_pk";
+    w.store_reading(
+        stating("older", Route::Capture, vec![event(2_000_000_001)]),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    w.store_reading(
+        stating("live", Route::Live, vec![event(3_000_000_000)]),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&w, interval),
+        [json!({"input":"live","at":1000,"at_until":3000,"at_precision":"bounded"})]
+    );
+
+    // These statements share a source key, timestamp, and data hash. The
+    // replacement spool must preserve the upper bound of the last one.
+    replace(
+        &w,
+        stating(
+            "live",
+            Route::Live,
+            vec![event(4_000_000_000), event(5_000_000_001)],
+        ),
+    );
+    assert_eq!(
+        rows(&w, interval),
+        [json!({"input":"live","at":1000,"at_until":5001,"at_precision":"bounded"})]
+    );
+    replace(&w, stating("live", Route::Live, vec![]));
+    assert_eq!(
+        rows(&w, interval),
+        [json!({"input":"older","at":1000,"at_until":2001,"at_precision":"bounded"})]
+    );
+}

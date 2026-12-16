@@ -648,9 +648,9 @@ impl<'c> CompositionWork<'_, 'c> {
             self.insert_page(&mut fresh)?;
             std::mem::swap(&mut pending, &mut self.displaced);
         }
-        self.prepared = Default::default();
         self.pair_calls(calls)?;
         self.compose_events(events)?;
+        self.prepared = Default::default();
         self.compose_links(links, &whole_sessions)?;
         for document in documents {
             self.compose_document(&document)?;

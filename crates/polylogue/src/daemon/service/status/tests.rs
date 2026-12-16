@@ -77,7 +77,7 @@ fn status_says_what_it_answers_from() {
     );
 
     let before = polylogue_model::Timestamp::from(d.clock.now());
-    d.status_snapshot.refresh(d, &d.reads.reader().unwrap(), 0);
+    d.status_snapshot.refresh(d, 0).unwrap();
     let read = answer(d, None, false, false);
     let value = read.value().unwrap();
     let FiguresFrom::Snapshot { read_at } = value.figures_from else {
@@ -88,12 +88,147 @@ fn status_says_what_it_answers_from() {
     assert!(value.notices.is_some() && value.running.is_some());
 }
 
+fn daemon_with_unpriced_response() -> crate::test_daemon::TestDaemon {
+    crate::test_daemon::start_with_sources_and_workers(
+        "synthetic source",
+        &|home| {
+            let mut response: serde_json::Value = serde_json::from_str(
+                &polylogue_testkit::claude_assistant("response", "unpriced", "reply"),
+            )
+            .unwrap();
+            response["timestamp"] = serde_json::json!(jiff::Timestamp::now().to_string());
+            response["message"]["model"] = serde_json::json!("synthetic-unknown-model");
+            response["message"]["usage"] =
+                serde_json::json!({"input_tokens": 2, "output_tokens": 1});
+            std::fs::write(
+                home.join(".claude/projects/-p/unpriced.jsonl"),
+                format!("{response}\n"),
+            )
+            .unwrap();
+        },
+        1,
+        1,
+    )
+}
+
+#[test]
+fn status_bounds_its_reader_during_a_real_fill_and_releases_it_before_publication() {
+    use polylogue_store::fault::{self, Action};
+
+    let mut daemon = daemon_with_unpriced_response();
+    let index = daemon.daemon.archive.paths.index_db();
+    fault::clear();
+    fault::arm("parse", "unpriced.jsonl", Action::Hold, 0, 1);
+    let _release = fault::ReleaseOnDrop;
+    daemon.restart_after_stop(|| {
+        rusqlite::Connection::open(&index)
+            .unwrap()
+            .execute_batch("PRAGMA user_version=1; CREATE TABLE synthetic_older(value)")
+            .unwrap();
+    });
+    assert!(fault::wait_held_within(std::time::Duration::from_secs(30)));
+    let d = &daemon.daemon;
+    let snapshots = StatusSnapshot::default();
+    let limit = ReadLimit::without_deadline(Default::default());
+    // Block publication while retaining the completed observations.
+    std::thread::scope(|scope| {
+        let progress = snapshots.progress.locked();
+        let work = scope.spawn(|| limit.scope(|| snapshots.refresh(d, d.writer().commits_made())));
+        let stage = limit.wait_for_stage(std::time::Duration::from_secs(30), |stage| {
+            stage == Some("status prices")
+        });
+        let released = d
+            .reads
+            .wait_for_checkouts(..=0, std::time::Duration::from_secs(10));
+        drop(progress);
+        work.join().unwrap().unwrap();
+        assert_eq!(stage, Some("status prices"));
+        assert!(released, "status retained a reader while publishing");
+    });
+    assert!(limit.deadline().is_some());
+    let LatestSnapshot::Read(snapshot) = snapshots.latest() else {
+        panic!("no observations from the fill");
+    };
+    assert!(snapshot.store.as_ref().unwrap().index_start.is_some());
+    assert!(snapshot.unpriced_models.as_ref().unwrap().is_empty());
+    fault::release();
+    daemon.wait_for(|status| {
+        status["store"]["index_start"].is_null() && status["store"]["messages"] == 2
+    });
+    snapshots.refresh(d, d.writer().commits_made()).unwrap();
+    let LatestSnapshot::Read(complete) = snapshots.latest() else {
+        panic!("no observations after the fill");
+    };
+    assert_eq!(
+        complete.unpriced_models.as_ref().unwrap()[0].model,
+        "synthetic-unknown-model"
+    );
+}
+
+#[test]
+fn price_deadline_keeps_status_counts_and_the_next_refresh_retries() {
+    let daemon = daemon_with_unpriced_response();
+    let d = &daemon.daemon;
+    let snapshots = StatusSnapshot::default();
+    let commits = d.writer().commits_made();
+    let limit = ReadLimit::without_deadline(Default::default());
+    // Hold the price cache lookup after the other figures have been read.
+    std::thread::scope(|scope| {
+        let cache = snapshots.latest.locked();
+        let work = scope.spawn(|| limit.scope(|| snapshots.refresh(d, commits)));
+        let stage = limit.wait_for_stage(std::time::Duration::from_secs(30), |stage| {
+            stage == Some("status prices")
+        });
+        limit.stop_by(std::time::Instant::now());
+        drop(cache);
+        work.join().unwrap().unwrap();
+        assert_eq!(stage, Some("status prices"));
+    });
+    let LatestSnapshot::Read(partial) = snapshots.latest() else {
+        panic!("status did not publish the completed figures");
+    };
+    let reply = compose(
+        d,
+        crate::protocol::status::FiguresFrom::Snapshot {
+            read_at: partial.read_at,
+        },
+        Some(&partial),
+        StatusParts {
+            vectors: None,
+            whole_log: false,
+            details: false,
+            changes: 0,
+        },
+    );
+    let command_surface::Outcome::Degraded { value, missing } = reply.outcome else {
+        panic!("status did not report the incomplete price read");
+    };
+    assert_eq!(value.store.unwrap().messages, 2);
+    assert!(
+        missing
+            .iter()
+            .any(|reason| reason.contains("models without a price") && reason.contains("deadline")),
+        "{missing:?}"
+    );
+
+    snapshots.refresh(d, commits).unwrap();
+    let LatestSnapshot::Read(retried) = snapshots.latest() else {
+        panic!("status did not retry the missing prices");
+    };
+    let models = retried.unpriced_models.as_ref().unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].model, "synthetic-unknown-model");
+    assert_eq!(models[0].count, 1);
+}
+
 #[test]
 fn status_is_not_caught_up_when_it_cannot_read_completeness() {
     let daemon = crate::test_daemon::start("synthetic source");
     daemon.wait_for(|status| status["caught_up"] == true);
     let d = &daemon.daemon;
-    let mut snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), d.writer().commits_made());
+    let mut snapshot =
+        d.status_snapshot
+            .read(d, d.reads.reader().unwrap(), d.writer().commits_made());
     snapshot.missing = Err(polylogue_store::StoreError::ScopeChanged);
     let reply = compose(
         d,
@@ -129,7 +264,9 @@ fn a_snapshot_missing_the_latest_commit_is_not_caught_up() {
     let made = d.writer().commits_made();
     assert!(made > 0);
     let compose_from = |commits_read| {
-        let snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), commits_read);
+        let snapshot = d
+            .status_snapshot
+            .read(d, d.reads.reader().unwrap(), commits_read);
         let mut reply = compose(
             d,
             crate::protocol::status::FiguresFrom::Snapshot {
@@ -183,7 +320,7 @@ fn a_plain_status_wait_crosses_a_generation_change_without_old_figures() {
     // wait before the index changes, so it is settled first.
     daemon.wait_for(|status| status["store"]["summaries_pending"] == 0);
     let d = &daemon.daemon;
-    let mut old = Snapshot::read(d, &d.reads.reader().unwrap(), 0);
+    let mut old = d.status_snapshot.read(d, d.reads.reader().unwrap(), 0);
     old.store.as_mut().unwrap().messages = 42;
     let old = std::sync::Arc::new(old);
     d.status_snapshot.clear(d);
@@ -227,9 +364,8 @@ fn a_plain_status_wait_crosses_a_generation_change_without_old_figures() {
         assert!(value["store"].is_null(), "{value}");
         assert_eq!(value["caught_up"], false);
 
-        let reader = d.reads.reader().unwrap();
         let commits = d.writer().commits_made();
-        d.status_snapshot.refresh(d, &reader, commits);
+        d.status_snapshot.refresh(d, commits).unwrap();
         let (value, vector_reply) = (
             crate::test_answers::ok(waiting.join().unwrap()),
             reading_vectors.join().unwrap(),
@@ -260,7 +396,8 @@ fn a_current_status_does_not_inherit_a_replaced_scope_read() {
     let old = d.archive.scope_token().unwrap();
     d.archive.advance_index_instance_for_test().unwrap();
     d.status_snapshot
-        .refresh(d, &d.reads.reader().unwrap(), d.writer().commits_made());
+        .refresh(d, d.writer().commits_made())
+        .unwrap();
 
     let events = CommitEvents::default();
     let subscription = events.subscribe();
@@ -993,7 +1130,7 @@ fn unavailable_source_observation_leaves_a_settled_archive_readable() {
 fn status_names_update_errors_and_failed_snapshot_parts() {
     let daemon = crate::test_daemon::start("synthetic source");
     let d = &daemon.daemon;
-    let mut snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), 0);
+    let mut snapshot = d.status_snapshot.read(d, d.reads.reader().unwrap(), 0);
     snapshot.notices = Err("synthetic notices read failed".into());
     snapshot.source_walks = Ok([d.config.identity.machine.clone(), "other-machine".into()]
         .into_iter()
@@ -1165,7 +1302,7 @@ fn commits_after_a_snapshot_read_wait_for_a_pause_in_proportion_to_the_read() {
     );
 
     let commits = d.writer().commits_made();
-    snapshot.refresh(d, &d.reads.reader().unwrap(), commits);
+    snapshot.refresh(d, commits).unwrap();
     let ended = std::time::Instant::now();
     assert_eq!(snapshot.due_at(commits), None);
     let first = snapshot.due_at(commits + 1).unwrap();

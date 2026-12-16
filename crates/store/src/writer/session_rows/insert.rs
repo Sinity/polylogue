@@ -328,9 +328,10 @@ pub(in crate::writer) fn write_messages(
     )?;
     if alone {
         // These are the new direct projections assigned IDs in this batch.
-        // Associate each statement through the explicit selection key.
+        // Each is its own selected statement in its final bound session,
+        // so it ceases to be a parent consumer as it acquires its owner.
         tx.prepare_cached(
-            "UPDATE message_parse AS p SET message_pk=m.pk FROM message m
+            "UPDATE message_parse AS p SET message_pk=m.pk, apart=NULL FROM message m
              WHERE m.pk>=?1 AND m.pk<=?2 AND p.pk=m.statement_pk",
         )?
         .execute(params![written[0], next_message])?;

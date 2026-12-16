@@ -820,8 +820,7 @@ CREATE TABLE event (
   CHECK ((at IS NULL) = (at_precision IS NULL)),
   CHECK (at_until IS NULL OR at_until > at)
 ) STRICT;
--- Composition reads an event's row by the ID it is shown as.
-CREATE INDEX event_id ON event(id);
+-- event_key resolves displayed IDs, including those still in the writer batch.
 CREATE INDEX event_session_order ON event(session_pk, session_order, id) WHERE session_pk IS NOT NULL;
 CREATE INDEX event_path_marker ON event(session_pk) WHERE kind IN ('active_leaf', 'active_path_empty', 'active_path_unknown');
 CREATE INDEX event_session ON event(session_pk, position);
@@ -913,7 +912,12 @@ BEGIN
   UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = NEW.pk)
   WHERE pk = NEW.pk;
 END;
+-- A freshly selected singleton sets its membership and clears apart in
+-- one write. Every other membership change needs the general comparison.
 CREATE TRIGGER message_parse_apart AFTER UPDATE OF message_pk, session_id, hash ON message_parse
+WHEN NOT (OLD.message_pk IS NULL AND NEW.message_pk IS NOT NULL
+          AND OLD.apart IS 2 AND NEW.apart IS NULL
+          AND OLD.session_id IS NEW.session_id AND OLD.hash IS NEW.hash)
 BEGIN
   UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
   WHERE pk = NEW.pk
