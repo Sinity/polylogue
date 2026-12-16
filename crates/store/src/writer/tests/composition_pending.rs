@@ -248,12 +248,12 @@ fn composition_rolls_back_a_route_to_a_missing_statement() {
         let inputs = ComposeInput::marked(&snapshot).unwrap();
         compose_component(&inputs[0]).unwrap()
     };
+    let id = rows.messages.keys().next().unwrap().clone();
+    let mut message = rows.messages.get(&id).unwrap();
+    message.routes.push(("text".into(), -1));
     rows.messages
-        .values_mut()
-        .next()
-        .unwrap()
-        .routes
-        .push(("text".into(), -1));
+        .insert(&w.archive.open_index_read().unwrap(), id, message)
+        .unwrap();
     let error = w
         .writer
         .sender()
@@ -395,4 +395,52 @@ fn a_writer_lent_workers_composes_on_them_and_gives_the_rows_composed_at_once() 
     assert_eq!(texts(&w, "s"), ["exported"]);
     let found = super::arrival_orders::differences(&at_once, &w);
     assert!(found.is_empty(), "{found}");
+}
+
+#[test]
+fn a_call_pairs_across_pages_and_matches_the_stored_rows() {
+    let w = test_archive();
+    w.writer.defer_composition_for_test(true);
+    let call = call_message("a", "c");
+    let mut middle = text_message("b", "s", Role::Assistant, "middle", None);
+    middle
+        .attrs
+        .insert("detail".into(), Json::String("x".repeat(2 << 20)));
+    let mut answer = text_message("c", "s", Role::User, "", None);
+    answer.blocks = vec![Block::ToolResult {
+        reported_duration_ms: None,
+        call_id: Some("c".into()),
+        outcome: ToolOutcome::Error {
+            reason: Some(ErrorReason::ExitCode(101)),
+        },
+        output: Some("test failed".into()),
+        data: None,
+        attachments: vec![],
+    }];
+    w.store_reading(
+        batch(
+            "a",
+            Route::Live,
+            0,
+            vec![row(0, call), row(1, middle), row(2, answer)],
+            &["s"],
+        ),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    flushed(&w);
+    w.writer.defer_composition_for_test(false);
+    w.writer.wait_for_composition().unwrap();
+    assert!(marks(&w).is_empty());
+    let pool = ReadPool::open(&w.archive).unwrap();
+    assert_eq!(
+        pool.reader()
+            .unwrap()
+            .query("SELECT exit_code,result_message_id FROM tool_call", &[])
+            .unwrap(),
+        vec![serde_json::json!({"exit_code":101,"result_message_id":"claude-code:c"})]
+    );
+    let diff = super::arrival_orders::composed_apart_differences(&w, false, false);
+    assert!(diff.is_empty(), "{diff}");
+    assert_rows_name_stored_statements(&w);
 }
