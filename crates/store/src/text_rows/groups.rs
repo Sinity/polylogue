@@ -147,7 +147,7 @@ pub(crate) fn delete(conn: &Connection, id: i64) -> Result<()> {
 
 /// The text in columns `at`, `at + 1` and `at + 2` of `row` (its group's
 /// body, start and length), or none where a left join found no text.
-pub(crate) fn column(row: &rusqlite::Row<'_>, at: usize) -> Result<Option<String>> {
+fn column(row: &rusqlite::Row<'_>, at: usize) -> Result<Option<String>> {
     let Some(body) = row
         .get_ref(at)?
         .as_blob_or_null()

@@ -4,6 +4,8 @@ use crate::JsonExt;
 use crate::{BlobHash, Json, Origin, Reference, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(any(test, feature = "fixture"))]
+pub mod fixture;
 mod number;
 pub(super) mod schema;
 
@@ -60,10 +62,12 @@ record!(CheckOutcome {
 });
 record!(Claim {text:String,check:Option<Check>,outcomes:Option<Vec<CheckOutcome>>});
 record!(Decision {text:String,alternatives:Option<Vec<String>>,constraints:Option<Vec<String>>,reverse_if:Option<String>});
+record!(ForecastCheck { query: Reference });
 record!(Forecast {
     probability: Probability,
     horizon: Timestamp,
-    resolves_by: String
+    resolves_by: String,
+    check: Option<ForecastCheck>
 });
 record!(Blind {order:u64,hidden:Vec<String>,seed:Option<String>});
 record!(Judgment {reason:Option<String>,blind:Option<Blind>});
@@ -214,8 +218,8 @@ pub fn valid_page_name(name: &str) -> bool {
                 && group.split('-').all(|word| {
                     !word.is_empty()
                         && word
-                            .bytes()
-                            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+                            .chars()
+                            .all(|c| c.is_alphanumeric() && !c.is_uppercase())
                 })
         })
 }
@@ -637,7 +641,17 @@ pub fn decode(
                 }
                 Value::Decision(Box::new(decision))
             }
-            ValueShape::Forecast => Value::Forecast(Box::new(parse(required()?)?)),
+            ValueShape::Forecast => {
+                let forecast: Forecast = parse(required()?)?;
+                if forecast
+                    .check
+                    .as_ref()
+                    .is_some_and(|check| check.query.query_id().is_none())
+                {
+                    return Err("forecast check needs an exact query:HASH".into());
+                }
+                Value::Forecast(Box::new(forecast))
+            }
             ValueShape::Judgment => {
                 if !matches!(key, Some("accepted" | "rejected" | "deferred")) {
                     return Err("judgment key must be accepted, rejected or deferred".into());
@@ -800,17 +814,44 @@ pub fn decode(
     })();
     decoded.map_err(invalid)
 }
+
+pub enum Expectation {
+    Rows(bool),
+    Count(NumericTest),
+    Aggregate(NumericTest),
+}
+pub struct NumericTest {
+    bound: serde_json::Number,
+    matches: fn(std::cmp::Ordering) -> bool,
+}
+impl NumericTest {
+    pub fn holds(&self, observed: &serde_json::Number) -> bool {
+        (self.matches)(number::compare(observed, &self.bound))
+    }
+}
 impl Check {
     pub fn validate(&self) -> Result<(), String> {
+        self.expectation().map(drop)
+    }
+    pub fn expectation(&self) -> Result<Expectation, String> {
+        use std::cmp::Ordering;
         if self.query.is_empty() {
             return Err("check query cannot be empty".into());
         }
         let parts: Vec<_> = self.expect.split_whitespace().collect();
         match parts.as_slice() {
-            ["rows" | "no_rows"] => Ok(()),
-            [mode @ ("count" | "agg"), operator, bound]
-                if matches!(*operator, "=" | "==" | "!=" | "<" | "<=" | ">" | ">=") =>
-            {
+            ["rows"] => Ok(Expectation::Rows(true)),
+            ["no_rows"] => Ok(Expectation::Rows(false)),
+            [mode @ ("count" | "agg"), operator, bound] => {
+                let matches: fn(Ordering) -> bool = match *operator {
+                    "=" | "==" => Ordering::is_eq,
+                    "!=" => Ordering::is_ne,
+                    "<" => Ordering::is_lt,
+                    "<=" => Ordering::is_le,
+                    ">" => Ordering::is_gt,
+                    ">=" => Ordering::is_ge,
+                    _ => return Err("unknown comparison operator".into()),
+                };
                 let Ok(bound) = serde_json::from_str::<serde_json::Number>(bound) else {
                     return Err("check expectation needs a JSON number".into());
                 };
@@ -819,7 +860,12 @@ impl Check {
                 {
                     return Err("count expectation needs a nonnegative whole number".into());
                 }
-                Ok(())
+                let comparison = NumericTest { bound, matches };
+                Ok(if *mode == "count" {
+                    Expectation::Count(comparison)
+                } else {
+                    Expectation::Aggregate(comparison)
+                })
             }
             _ => Err("check expectation must be rows, no_rows, count OP N or agg OP N".into()),
         }

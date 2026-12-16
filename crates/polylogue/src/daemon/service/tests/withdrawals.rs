@@ -464,6 +464,7 @@ fn withdrawing_an_existing_literal_saved_key_does_not_run_its_results() {
                     ..Default::default()
                 },
                 patches: Vec::new(),
+                additions: Vec::new(),
             },
         ));
         let selection = format!("query:{}", polylogue_query::quoted(name));

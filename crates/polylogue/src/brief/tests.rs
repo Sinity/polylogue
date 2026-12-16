@@ -427,7 +427,7 @@ fn worked_directory() -> WriterArchive {
             Some("git commit -m fix"),
             None,
             ToolOutcome::Ok,
-            "[main abc1234f] fix\n 1 file changed",
+            "[main abc1234f] fix\n 1 file changed\nhttps://github.com/example/morrow/issues/42",
         ),
     ]
     .into_iter()
@@ -547,7 +547,7 @@ fn a_brief_reports_what_recent_sessions_did_and_what_is_open() {
             "Recent sessions here, and what they did:\n",
             "fix the parser\n\nStored session/model record:\n",
             "- 2026-10-01 12:00 +00:00  recorded title: parser work  (3 messages)  claude-code:s1\n",
-            "    did: 1 commit (abc1234f); changed 1 file: a.rs; claimed pl-1; no close or release observed\n",
+            "    did: 1 commit (abc1234f); issues mentioned example/morrow#42; changed 1 file: a.rs; claimed pl-1; no close or release observed\n",
             "    last answer: \"Finished the parser fix; one test still fails.\"\n",
             "- 2026-10-01 11:59 +00:00  recorded title: formatting  (1 messages)  claude-code:s2\n",
             "    open: a tool call never finished\n",
@@ -2242,4 +2242,58 @@ fn unavailable_selected_message_is_identified_as_missing() {
                 && entry.reason.contains("not available"))
     );
     assert!(prepared.text.contains("Details not available"));
+}
+
+#[test]
+fn a_method_transfers_only_to_a_directory_with_its_prerequisite() {
+    use polylogue_model::{
+        annotation::{LinkRole, NewAnnotation, NewAnnotationLink},
+        user::UserWrite,
+    };
+    let mut f = WriterArchive::new();
+    for (name, path, body) in [
+        ("original", "/work/original", "count mismatch"),
+        ("new", "/work/new", "another count mismatch"),
+        ("other", "/work/other", "no evidence"),
+    ] {
+        let id = format!("claude-code:{name}");
+        f.write_session(
+            session_of(&id, None, Some(path), Some(T0)),
+            vec![said(
+                &id,
+                &format!("{id}-prompt"),
+                Role::User,
+                Some(T0),
+                vec![text(body)],
+            )],
+        );
+    }
+    let accepted=f.user(UserWrite::Assert{annotations:vec![NewAnnotation{
+        kind:AnnotationKind::Method,key:Some("recount".into()),valid_until:None,
+        value:Some(serde_json::json!({"inputs":["two counts"],"conditions":[{"name":"different totals","check":{"query":"messages where mismatch","expect":"rows"}}],"steps":["Group by source and count each group"],"expected":"locate the difference","stop":["counts agree"]})),
+        links:vec![NewAnnotationLink{role:LinkRole::About,reference:Reference::parse("session:claude-code:original").unwrap()}]
+    }]}).unwrap();
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    for (dir, expected) in [("/work/new", true), ("/work/other", false)] {
+        let result = brief_of(
+            &reader,
+            &BriefRequest::SessionStart {
+                cwd: dir.into(),
+                session: None,
+                source: StartSource::Startup,
+            },
+            "d1",
+            &fixture_context(Timestamp::from_unix_ms(T0 + 100).unwrap()),
+            command_surface::TokenBudget::Unlimited,
+        )
+        .unwrap();
+        assert_eq!(result.text.contains("recount"), expected, "{}", result.text);
+        assert_eq!(
+            result
+                .refs
+                .contains(&format!("annotation:{accepted}@{accepted}")),
+            expected
+        );
+    }
 }

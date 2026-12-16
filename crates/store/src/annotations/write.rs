@@ -14,6 +14,7 @@ use polylogue_model::{
 use std::collections::HashMap;
 
 type Hash<'a> = dyn Fn(&Reference) -> Result<Option<BlobHash>> + 'a;
+type Pin<'a> = dyn Fn(&Reference, &str) -> Result<Reference> + 'a;
 type QuoteOf<'a> = dyn Fn(&Reference) -> Result<Option<Quote>> + 'a;
 type ReadingOf<'a> = dyn Fn(&Reference) -> Result<Option<String>> + 'a;
 
@@ -21,6 +22,7 @@ pub(crate) struct WriteContext<'a> {
     pub request: &'a UserRequest,
     pub counter: i64,
     pub hash: &'a Hash<'a>,
+    pub pin: &'a Pin<'a>,
     pub quote: &'a QuoteOf<'a>,
     /// The parser version of a cited message's text now.
     pub reading: &'a ReadingOf<'a>,
@@ -46,20 +48,21 @@ fn exact_fact(conn: &Connection, reference: &Reference) -> Result<AnnotationFact
         .ok_or_else(|| StoreError::NotFound(reference.to_string()))
 }
 
-fn validate_value(
-    conn: &Connection,
-    request: &UserRequest,
-    statement: &mut NewAnnotation,
-    live_value: bool,
-    mode: SettingMode,
-    saved: &mut SavedResolver<'_>,
-) -> Result<(values::Value, Option<Reference>)> {
+/// Check one independent input line before recording a batch. Resolution
+/// against other revisions remains the accepting transaction's job.
+pub fn check_statement(statement: &NewAnnotation) -> Result<()> {
+    let mut prepared = statement.clone();
+    text_and_relations(&mut prepared)?;
+    shape(&prepared).map(|_| ())
+}
+
+fn shape(statement: &NewAnnotation) -> Result<values::Value> {
     statement
         .validate_links()
         .map_err(|error| Reason::BadAnnotationLinks {
             problem: error.to_string(),
         })?;
-    let mut value = values::decode(
+    let value = values::decode(
         statement.kind,
         statement.key.as_deref(),
         statement.value.as_ref(),
@@ -81,6 +84,18 @@ fn validate_value(
             problem: error.to_string(),
         })?;
     }
+    Ok(value)
+}
+
+fn validate_value(
+    conn: &Connection,
+    request: &UserRequest,
+    statement: &mut NewAnnotation,
+    live_value: bool,
+    mode: SettingMode,
+    saved: &mut SavedResolver<'_>,
+) -> Result<(values::Value, Option<Reference>)> {
+    let mut value = shape(statement)?;
     if let values::Value::Setting(setting) = &mut value {
         **setting = setting
             .as_ref()
@@ -99,7 +114,41 @@ fn validate_value(
             changed: live_value,
         })?;
     }
-    let rubric = if statement.kind == AnnotationKind::RubricValue {
+    if let values::Value::RubricRun(run) = &value
+        && let Some(Reference::Result { id, row: None }) = &run.population
+    {
+        rubrics::population_size(conn, id)?;
+        let rubric = run
+            .rubric
+            .as_ref()
+            .ok_or(Reason::RubricValueNeedsRubric {})?;
+        if exact_fact(conn, rubric)?.kind != AnnotationKind::Rubric {
+            return Err(Reason::WrongKind {
+                reference: rubric.to_string(),
+                expected: "rubric".into(),
+            }
+            .into());
+        }
+    }
+    let rubric = validate_rubric(conn, statement, &value, &request.authorship.author)?;
+    Ok((value, rubric))
+}
+
+impl crate::Reader<'_> {
+    /// Resolve the immutable rubric and run before submitting the batch, so
+    /// an invalid answer can be reported on its own line.
+    pub fn check_rubric_answer(&self, statement: &NewAnnotation, author: &Author) -> Result<()> {
+        validate_rubric(self.conn()?, statement, &shape(statement)?, author).map(drop)
+    }
+}
+
+fn validate_rubric(
+    conn: &Connection,
+    statement: &NewAnnotation,
+    value: &values::Value,
+    author: &Author,
+) -> Result<Option<Reference>> {
+    Ok(if statement.kind == AnnotationKind::RubricValue {
         let reference = rubric_of(
             conn,
             statement
@@ -118,7 +167,7 @@ fn validate_value(
             }
             .into());
         };
-        let values::Value::RubricValue(annotation) = &value else {
+        let values::Value::RubricValue(annotation) = value else {
             return Err(crate::StoreError::internal(
                 "a rubric_value statement decoded to another value kind",
             ));
@@ -129,7 +178,12 @@ fn validate_value(
             part: part.into(),
         };
         if key == "abstain" {
-            if !rubric.abstain || !annotation.value.is_string() {
+            if !rubric.abstain
+                || annotation
+                    .value
+                    .as_str()
+                    .is_none_or(|text| text.trim().is_empty())
+            {
                 return Err(refused("an abstention without an allowed text reason").into());
             }
         } else {
@@ -149,15 +203,11 @@ fn validate_value(
             return Err(refused("a rationale").into());
         }
         let mut rubric_run_found = false;
-        for origin in statement
-            .links
-            .iter()
-            .filter(|link| link.role == LinkRole::Origin)
-        {
+        for origin in statement.links.iter().filter(|link| {
+            link.role == LinkRole::Origin && matches!(link.reference, Reference::Annotation(_))
+        }) {
             let rubric_run = exact_fact(conn, &origin.reference)?;
-            if rubric_run.kind != AnnotationKind::RubricRun
-                || rubric_run.author != request.authorship.author
-            {
+            if rubric_run.kind != AnnotationKind::RubricRun || &rubric_run.author != author {
                 return Err(Reason::RubricRunNotByAuthor {}.into());
             }
             let values::Value::RubricRun(rubric_run) = rubric_run
@@ -171,6 +221,12 @@ fn validate_value(
             if rubric_run.rubric.as_ref() != Some(&reference) {
                 return Err(Reason::RubricRunForAnotherRubric {}.into());
             }
+            if let Some(Reference::Result { id, row: None }) = &rubric_run.population {
+                let count = rubrics::population_size(conn, id)?;
+                if !statement.links.iter().any(|link|link.role==LinkRole::About && matches!(&link.reference,Reference::Result{id:target,row:Some(n)} if target==id && *n<count)){
+                    return Err(refused("a row outside this run's saved population").into());
+                }
+            }
             rubric_run_found = true;
         }
         if !rubric_run_found {
@@ -179,8 +235,7 @@ fn validate_value(
         Some(reference)
     } else {
         None
-    };
-    Ok((value, rubric))
+    })
 }
 
 fn refusal(kind: &NewAnnotation, refused: Refused<StoreError>) -> StoreError {
@@ -279,7 +334,10 @@ pub(crate) fn write_parts_preparing(
     accept(conn, statements, true, Stale::Refuse, context, saved).map(|(_, parts)| parts)
 }
 
-fn text_and_relations(statement: &mut NewAnnotation) -> Result<HashMap<Reference, Vec<String>>> {
+fn text_and_relations(
+    statement: &mut NewAnnotation,
+    pin: &Pin<'_>,
+) -> Result<HashMap<Reference, Vec<String>>> {
     let text_links = statement
         .text()
         .map(polylogue_model::markdown::links)
@@ -303,6 +361,29 @@ fn text_and_relations(statement: &mut NewAnnotation) -> Result<HashMap<Reference
     });
     let mut span_quotes = HashMap::<Reference, Vec<String>>::new();
     for link in text_links {
+        if matches!(
+            link.reference,
+            Reference::Message(_)
+                | Reference::Block { .. }
+                | Reference::Document(_)
+                | Reference::ToolCall(..)
+        ) && !link.quotes.is_empty()
+        {
+            for written in &link.quotes {
+                let reference = pin(&link.reference, written)?;
+                if !statement
+                    .links
+                    .iter()
+                    .any(|existing| existing.role == link.role && existing.reference == reference)
+                {
+                    statement.links.push(NewAnnotationLink {
+                        role: link.role,
+                        reference,
+                    });
+                }
+            }
+            continue;
+        }
         if matches!(link.reference, Reference::Span { .. }) && !link.quotes.is_empty() {
             span_quotes
                 .entry(link.reference.clone())
@@ -375,6 +456,7 @@ fn accept(
         request,
         counter,
         hash,
+        pin,
         quote,
         reading,
         mode,
@@ -412,7 +494,7 @@ fn accept(
             continue;
         }
         let mut statement = original.clone();
-        let span_quotes = text_and_relations(&mut statement)?;
+        let span_quotes = text_and_relations(&mut statement, pin)?;
         if !dirty.is_empty() && needs_current(&statement) {
             current_revisions::recompute(conn, std::mem::take(&mut dirty))?;
         }
@@ -467,6 +549,25 @@ fn accept(
             }
             result => result?,
         };
+        // A captured suggestion must never displace an explicit choice,
+        // including a verb committed after the marker reader took its snapshot.
+        if request.authorship.via == Channel::Markup
+            && statement.kind.spec().single_valued_mark()
+            && let Some(record) = planned.records.first()
+        {
+            let mut chosen = None;
+            for base in &record.header.revises {
+                let held = native(&base.rev);
+                if get(conn, &held)?.is_some_and(|row| row.fact.via != Channel::Markup) {
+                    chosen = Some(held.into_owned());
+                    break;
+                }
+            }
+            if let Some(id) = chosen {
+                parts.push(UserOutcome { id, repeat: true });
+                continue;
+            }
+        }
         match placed {
             Placed::Already { heads } => {
                 let head = heads.first().expect("an occupied slot has a holder");
@@ -588,10 +689,11 @@ pub(crate) fn revise_preparing(
     bases: &[RevisionReference],
     patch: &AnnotationPatch,
     patches: &[AnnotationPatch],
+    additions: &[NewAnnotation],
     context: WriteContext<'_>,
     saved: &mut SavedResolver<'_>,
 ) -> Result<UserOutcome> {
-    let statements = if patches.is_empty() {
+    let revisions = if patches.is_empty() {
         revision_groups(conn, bases)?
             .iter()
             .map(|group| revision_statement(conn, group, patch))
@@ -602,13 +704,16 @@ pub(crate) fn revise_preparing(
             .map(|(group, patch)| revision_statement(conn, group, patch))
             .collect::<Result<Vec<_>>>()?
     };
-    let live_value = if patches.is_empty() {
-        !matches!(patch.value, Change::Keep)
-    } else {
-        patches
-            .iter()
-            .any(|patch| !matches!(patch.value, Change::Keep))
-    };
+    let mut statements = additions.to_vec();
+    statements.extend(revisions);
+    let live_value = !additions.is_empty()
+        || if patches.is_empty() {
+            !matches!(patch.value, Change::Keep)
+        } else {
+            patches
+                .iter()
+                .any(|patch| !matches!(patch.value, Change::Keep))
+        };
     accept(
         conn,
         &statements,

@@ -2683,6 +2683,14 @@ impl<'c> CompositionWork<'_, 'c> {
             ));
         }
         value.selection.validate(message.blocks.len())?;
+        let markers = if *in_progress {
+            Vec::new()
+        } else {
+            polylogue_model::markup::extract(message)
+                .into_iter()
+                .map(Into::into)
+                .collect()
+        };
         let new_row = message_row(
             value_columns(
                 message,
@@ -2740,6 +2748,7 @@ impl<'c> CompositionWork<'_, 'c> {
             at,
             order: std::mem::take(order),
             row: new_row,
+            markers,
             blocks,
         })
     }

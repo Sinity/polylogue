@@ -20,6 +20,8 @@ pub struct Position {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ResolvedQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration: Option<polylogue_model::saved_queries::Registration>,
     pub context: polylogue_model::context::RunContext,
     #[serde(default)]
     pub times: Vec<query_language::time::ResolvedTime>,

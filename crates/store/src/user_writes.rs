@@ -502,6 +502,9 @@ pub(crate) fn apply_resolving(
         request: r,
         counter: seq,
         hash: &hash,
+        pin: &|reference, written| {
+            crate::reference::citation::pin(original, tx, reference, written)
+        },
         quote: &quote,
         reading: &reading,
         mode,
@@ -612,11 +615,13 @@ pub(crate) fn apply_resolving(
             bases,
             patch,
             patches,
+            additions,
         } => crate::annotations::revise_preparing(
             tx,
             bases,
             patch,
             patches,
+            additions,
             context,
             &mut resolve_saved,
         ),
