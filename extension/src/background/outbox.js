@@ -123,6 +123,32 @@ export class Outbox {
     return rows.filter((row) => !row.filesDone);
   }
 
+  /** Captures of this conversation still waiting for the host, oldest first. */
+  async queued(provider, conversation) {
+    const rows = [];
+    await this.run("readonly", (store) => {
+      const request = store.openCursor();
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor) return;
+        const { bytes: _, ...row } = cursor.value;
+        if (row.provider === provider && row.conversation === conversation) rows.push(row);
+        cursor.continue();
+      };
+    });
+    return rows;
+  }
+
+  /** Accepted captures whose file retrieval has not finished. */
+  async unfinished() {
+    let rows;
+    await this.run("readonly", (store) => {
+      const request = store.getAll();
+      request.onsuccess = () => { rows = request.result; };
+    }, [ACCEPTED]);
+    return rows.filter((row) => !row.filesDone);
+  }
+
   async confirmations() {
     let rows;
     await this.run("readonly", (store) => {

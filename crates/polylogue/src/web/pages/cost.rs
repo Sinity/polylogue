@@ -91,11 +91,15 @@ pub fn cost(scope: &str, usage: &Listed<'_>, daily: &Listed<'_>, expensive: &Lis
     body.push_str(&part("By day", daily, |reply| {
         polylogue_render::measures::daily_html(&reply["data"]).into_string()
     }));
-    // The listing names its columns, so its continuation is the same
-    // query as a search, read from its start.
+    // Its continuation is the same query and columns as a search, read from
+    // its start without the preview's limit.
+    let columns: String = EXPENSIVE_FIELDS
+        .iter()
+        .map(|field| format!("&amp;fields={}", encode_id(field)))
+        .collect();
     body.push_str(&part("Most expensive sessions", expensive, |reply| {
         format!(
-            "{}<p class=\"meta\"><a href=\"/search?q={}\">All sessions by cost</a></p>",
+            "{}<p class=\"meta\"><a href=\"/search?q={}{columns}\">All sessions by cost</a></p>",
             rows_or_none(reply),
             encode_id(&queries[2])
         )

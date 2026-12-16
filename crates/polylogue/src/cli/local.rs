@@ -724,9 +724,10 @@ fn installed_chrome_manifest(bytes: &[u8]) -> bool {
     .is_ok_and(|expected| expected == bytes)
 }
 
-/// Opens the web reader: reads the running daemon's port and token, checks
-/// that the port's listener is this user's, and opens `/auth#<token>` in
-/// the browser. The fragment never reaches a server log or history.
+/// Opens the web reader: reads the running daemon's address, checks that
+/// the port's listener is this user's, and opens it in the browser. Off
+/// loopback the address is the sign-in `/auth#<token>`; the fragment never
+/// reaches a server log or history.
 fn open_reader(client: &crate::config::Client, json: bool) -> ExitCode {
     use crate::web::access;
     let root = client.archive.clone();
@@ -762,7 +763,7 @@ fn open_reader(client: &crate::config::Client, json: bool) -> ExitCode {
     } else if opened {
         println!("opened {url}");
     } else {
-        // The operator's own terminal: the sign-in link may be shown here.
+        // The operator's own terminal: a sign-in link may be shown here.
         eprint!(
             "{}",
             super::print::diagnostic(

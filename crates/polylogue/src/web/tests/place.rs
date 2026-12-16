@@ -461,6 +461,30 @@ fn session_range_jumps_keep_historical_annotations() {
     });
 }
 
+/// A session's jumps keep the reading's display choices and the instant a
+/// relative `at` resolved to, replacing only the range.
+#[test]
+fn session_jumps_keep_the_reading_they_were_read_from() {
+    let r = reader();
+    rt().block_on(async {
+        let body = page(&r, "/s/claude-code%3As1?show=inherited&at=today").await;
+        let jumps = html_elements(&body, "<nav class=\"read-jumps\"", "</nav>")[0];
+        let start = link(jumps, "Start").unwrap();
+        assert!(start.contains("show=inherited"), "{start}");
+        assert!(!start.contains("at=today"), "{start}");
+        let at = start
+            .split("at=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap();
+        assert!(at.starts_with("20"), "the resolved instant: {start}");
+        let form = html_elements(jumps, "<form method=\"get\" action=\"/s/", "</form>")[0];
+        assert!(form.contains("name=\"show\" value=\"inherited\""), "{form}");
+    });
+}
+
 #[test]
 fn only_the_page_asked_for_is_where_sign_in_returns_to() {
     let r = reader();

@@ -351,3 +351,45 @@ fn the_version_probe_runs_the_program_in_the_configured_directories() {
     );
     assert_eq!(probe(&[first, second]), HarnessVersion::parse("2.1.316"));
 }
+
+/// Installing into a file that did not exist, installing again once a newer
+/// harness adds events, then removing, leaves no Polylogue hook behind.
+#[test]
+fn removal_after_an_upgrade_installs_nothing_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    install(&path, Harness::ClaudeCode, || None, true).unwrap();
+    install(
+        &path,
+        Harness::ClaudeCode,
+        || HarnessVersion::parse("2.1.316"),
+        true,
+    )
+    .unwrap();
+    assert!(!backup_path(&path).exists());
+    install(&path, Harness::ClaudeCode, || None, false).unwrap();
+    assert!(
+        !path.exists()
+            || !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("polylogue")
+    );
+    // A backup an earlier release took of an installed file is not restored.
+    std::fs::write(&path, "{\"model\":\"example\"}").unwrap();
+    install(&path, Harness::ClaudeCode, || None, true).unwrap();
+    let installed = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(backup_path(&path), &installed).unwrap();
+    install(
+        &path,
+        Harness::ClaudeCode,
+        || HarnessVersion::parse("2.1.316"),
+        true,
+    )
+    .unwrap();
+    install(&path, Harness::ClaudeCode, || None, false).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "{\"model\":\"example\"}"
+    );
+    assert!(!backup_path(&path).exists());
+}

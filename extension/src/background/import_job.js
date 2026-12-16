@@ -171,8 +171,10 @@ export class ImportJob {
         const held = captureState.ofArchiveAnswer(job.provider, answer);
         for (const [i, [id, updated]] of batch.entries()) {
           let outcome;
+          // Turns read from the rendered page are kept as evidence, but only
+          // the provider's own record of the conversation makes it current.
           if (held[i] === captureState.IN_ARCHIVE
-            && !answer.conversations[i].files_missing && updated
+            && !answer.conversations[i].files_missing && !answer.conversations[i].rendered_turns && updated
             && answer.conversations[i].last_captured_at >= Date.parse(updated)) {
             outcome = "unchanged";
             if (i % CHECK_EVERY === 0) await before();
@@ -184,7 +186,9 @@ export class ImportJob {
               outcome = ["refused", "waiting"].includes(captured.outcome) || files?.failed ? "failed"
                 : captured.outcome === "unchanged" && !files?.stored ? "unchanged" : "captured";
             } catch (error) {
-              if (error instanceof ClaimLost || error instanceof ProviderDeferred) throw error;
+              // A deferral reaches here as ProviderDeferred or, from a page's own
+              // fetch permit, as a page error carrying the same deadline.
+              if (error instanceof ClaimLost || error instanceof ProviderDeferred || error.until) throw error;
               if (signInRefused(error.status)) throw new ImportPaused(signIn);
               if (error.code === "provider_scope_changed") {
                 throw new ImportPaused(wrongScope);

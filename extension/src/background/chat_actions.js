@@ -8,7 +8,7 @@ import { attachmentInPage, chatActionInPage, failureOutcome, observeInPage, subm
 import { decode, encode } from "./base64.js";
 import { chatTurnDigest, submissionObservation } from "./capture.js";
 import { ProviderScheduler } from "./provider.js";
-import { askPage, loaded, providerOf } from "./tabs.js";
+import { PROVIDERS, askPage, loaded, providerOf } from "./tabs.js";
 
 const CHUNK_BYTES = 256 * 1024;
 const RENEW_MS = 60_000;
@@ -20,24 +20,36 @@ function transportFailure(error) {
   return /^(host_|native_)/.test(String(error?.code || ""));
 }
 const CONFIRM_WINDOW_MS = 24 * 60 * 60 * 1000;
+// How long the tab a chat action opened waits for the provider's reply
+// before it is left open for the operator, and how often it looks.
+const REPLY_WAIT_MS = 30 * 60 * 1000;
+const REPLY_POLL_MS = 5_000;
+
+const CHATGPT = PROVIDERS.chatgpt;
 
 /** Where an action's turn is written. */
 export function actionUrl(action) {
-  if (action.conversation) return `https://chatgpt.com/c/${encodeURIComponent(action.conversation)}`;
+  const { origin } = new URL(CHATGPT.home);
+  if (action.conversation) return `${origin}/${CHATGPT.path}/${encodeURIComponent(action.conversation)}`;
   if (action.project) {
-    const project = String(action.project).replace(/^https:\/\/chatgpt\.com\/g\//, "").replace(/^\/+|\/+$/g, "");
-    return `https://chatgpt.com/g/${project}/project`;
+    let project = String(action.project);
+    if (project.startsWith(`${origin}/g/`)) project = project.slice(`${origin}/g/`.length);
+    return `${origin}/g/${project.replace(/^\/+|\/+$/g, "")}/project`;
   }
-  return "https://chatgpt.com/";
+  return `${origin}/`;
 }
 
 export class ChatActions {
-  constructor({ chrome, host, instance, outbox, baseline, capture, scheduler = new ProviderScheduler(), log = () => {} }) {
+  constructor({ chrome, host, instance, outbox, baseline, capture, reply, scheduler = new ProviderScheduler(),
+    log = () => {}, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), now = () => Date.now() }) {
     this.chrome = chrome;
     this.host = host;
     this.instance = instance;
     this.outbox = outbox;
     this.capture = capture;
+    this.reply = reply;
+    this.sleep = sleep;
+    this.now = now;
     this.baseline = baseline;
     this.scheduler = scheduler;
     this.log = log;
@@ -120,7 +132,27 @@ export class ChatActions {
     const { conversation, turn, url, clickedAt } = submission.witness;
     const captured = await this.capture(binding.tab, { ...submission, conversation, turn, clickedAt,
       evidence: { ...submission.evidence, url } });
-    return captured?.reported && captured.conversation === conversation && captured.confirmedTurn === turn;
+    return captured?.reported && captured.conversation === conversation && captured.confirmedTurn === turn
+      ? submission.witness : null;
+  }
+
+  async closeAfterReply(tabId, { conversation, turn, scope }) {
+    const deadline = this.now() + REPLY_WAIT_MS;
+    try {
+      while (this.now() < deadline) {
+        const captured = await this.reply(tabId, { conversation, turn, scope });
+        if (captured?.settled) {
+          const files = await captured.files;
+          if (files?.failed) break;
+          await this.chrome.tabs.remove(tabId).catch(() => undefined);
+          return true;
+        }
+        await this.sleep(REPLY_POLL_MS);
+      }
+    } catch (error) {
+      this.log(`The reply in tab ${tabId} was not captured: ${error.code || error.message}`);
+    }
+    return false;
   }
 
   async run(action, claim) {
@@ -156,7 +188,7 @@ export class ChatActions {
       await this.passFiles(action, claim, target);
       await renew();
       if (lost) throw new Error("chat claim lost");
-      const { result } = await this.inPage(target, chatActionInPage, [action, runId]);
+      const { result } = await this.inPage(target, chatActionInPage, [action, runId, CHATGPT.hosts]);
       if (!result?.ok) throw new Error(result?.detail || "the page gave no answer");
       if (!action.submit && result.outcome === "drafted") {
         await report({ outcome: "drafted",
@@ -197,10 +229,11 @@ export class ChatActions {
         return result;
       }, { priority: -1, owner: tab.id });
       if (dispatch?.status !== 200) throw new Error(dispatch?.error || "unverified chat dispatch");
-      if (!await this.confirm(submission, claim.by)) {
-        throw new Error("the submitted turn has no acknowledged capture");
-      }
-      await this.chrome.tabs.remove(tab.id).catch(() => undefined);
+      const witness = await this.confirm(submission, claim.by);
+      if (!witness) throw new Error("the submitted turn has no acknowledged capture");
+      // The tab is the reply's only observer; it closes once the finished
+      // reply and its files are captured, and otherwise stays open.
+      this.replied = this.closeAfterReply(tab.id, { conversation: witness.conversation, turn: witness.turn, scope });
     } catch (error) {
       const failed = failureOutcome(error);
       const update = attempted

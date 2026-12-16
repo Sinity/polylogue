@@ -6,9 +6,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The terminal this process talks to (`pts-3`), from the first standard
-/// stream that is one.
+/// The terminal this process talks to, from the first standard stream
+/// that is one: its device (`pts-3`) and which use of that device this is.
+/// A device is reused once its terminal closes. The session the terminal
+/// controls tells a later use from this one; a stream whose terminal is not
+/// its controlling one falls back to the device node's change time, which
+/// devpts sets when it allocates the device.
 fn terminal() -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
     let mut path = [0u8; libc::PATH_MAX as usize];
     for fd in [2, 0, 1] {
         // SAFETY: the buffer is writable and its size is supplied to ttyname_r.
@@ -16,34 +21,50 @@ fn terminal() -> Option<String> {
         if unsafe { libc::ttyname_r(fd, path.as_mut_ptr().cast(), path.len()) } != 0 {
             continue;
         }
-        if let Ok(name) = std::ffi::CStr::from_bytes_until_nul(&path)
-            && let Ok(name) = name.to_str()
-            && let Some(device) = name.strip_prefix("/dev/")
+        let Ok(name) = std::ffi::CStr::from_bytes_until_nul(&path) else {
+            continue;
+        };
+        let Some(device) = name
+            .to_str()
+            .ok()
+            .and_then(|name| name.strip_prefix("/dev/"))
+        else {
+            continue;
+        };
+        // SAFETY: tcgetsid only reads the descriptor's terminal.
+        #[allow(unsafe_code)]
+        let session = unsafe { libc::tcgetsid(fd) };
+        if let Ok(session) = u32::try_from(session)
+            && let Some(leader) = crate::live_events::identity(session)
         {
-            return Some(device.replace('/', "-"));
+            return Some(terminal_key(device, &leader));
+        }
+        if let Ok(node) = fs::metadata(format!("/dev/{device}")) {
+            return Some(format!(
+                "{}-c{}.{}",
+                device.replace('/', "-"),
+                node.ctime(),
+                node.ctime_nsec()
+            ));
         }
     }
     None
 }
 
-/// The terminal session this process belongs to: its session leader and
-/// that process's start time, which together name one login on a device
-/// even after the device name is given to another.
-fn terminal_session() -> Option<String> {
-    let leader = rustix::process::getsid(None).ok()?.as_raw_nonzero().get();
-    let stat = fs::read_to_string(format!("/proc/{leader}/stat")).ok()?;
-    // Fields after the parenthesised command; the start time is field 22.
-    let started = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?;
-    Some(format!("{leader}:{started}"))
-}
-
-/// A list as kept on disk, with the terminal session that printed it.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Kept {
-    #[serde(default)]
-    terminal_session: Option<String>,
-    #[serde(flatten)]
-    shown: ShownRows,
+/// The file-name key of a terminal device serving the session `leader` leads.
+fn terminal_key(device: &str, leader: &polylogue_model::live::ProcessIdentity) -> String {
+    let boot: String = leader
+        .boot
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(8)
+        .collect();
+    format!(
+        "{}-{boot}-{}-{}",
+        device.replace('/', "-"),
+        leader.pid,
+        leader.start
+    )
 }
 
 fn rows_file(paths: &crate::config::Paths, root: &Path) -> Option<PathBuf> {
@@ -193,7 +214,7 @@ pub(crate) fn remember_listing(paths: &crate::config::Paths, root: &Path, shown:
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    replace_listing(&path, terminal_session(), shown, |path, bytes| {
+    replace_listing(&path, shown, |path, bytes| {
         polylogue_engine::atomic_write::write_atomic(path, bytes, None)
     });
 }
@@ -202,15 +223,10 @@ pub(crate) fn remember_listing(paths: &crate::config::Paths, root: &Path, shown:
 /// never names a row of an older list.
 fn replace_listing(
     path: &Path,
-    terminal_session: Option<String>,
     shown: &ShownRows,
     write: impl FnOnce(&Path, &[u8]) -> std::io::Result<()>,
 ) {
-    let kept = Kept {
-        terminal_session,
-        shown: shown.clone(),
-    };
-    let written = serde_json::to_vec(&kept)
+    let written = serde_json::to_vec(shown)
         .map_err(std::io::Error::other)
         .and_then(|bytes| write(path, &bytes));
     if written.is_err() {
@@ -220,23 +236,11 @@ fn replace_listing(
 pub(crate) fn last_listing(paths: &crate::config::Paths, root: &Path) -> Result<ShownRows, String> {
     let path = rows_file(paths, root)
         .ok_or("row numbers work on a terminal; use the references printed above")?;
-    read_listing(&path, terminal_session())
-}
-
-/// The list kept at `path` when the terminal session `current` printed it.
-/// A device name is reused by later logins, and a list an earlier one
-/// printed names none of this session's rows.
-fn read_listing(path: &Path, current: Option<String>) -> Result<ShownRows, String> {
-    const NONE_YET: &str = "no list has been printed in this terminal yet";
     let file = fs::File::open(path).map_err(|error| match error.kind() {
-        std::io::ErrorKind::NotFound => NONE_YET.to_owned(),
+        std::io::ErrorKind::NotFound => "no list has been printed in this terminal yet".to_owned(),
         _ => format!("the last list cannot be read: {error}"),
     })?;
-    let kept: Kept = serde_json::from_reader(file).map_err(|error| error.to_string())?;
-    if current.is_none() || kept.terminal_session != current {
-        return Err(NONE_YET.to_owned());
-    }
-    Ok(kept.shown)
+    serde_json::from_reader(file).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

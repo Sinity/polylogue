@@ -126,3 +126,23 @@ it("rejects malformed versions before creating output or modifying source", () =
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+it("every provider page host in the sources comes from its declaration", async () => {
+  const { PROVIDERS } = await import("../src/background/providers.js");
+  const declared = Object.values(PROVIDERS).flatMap((provider) => provider.hosts);
+  const quoted = new RegExp(`(?:["'\`]|//|["'\`]\\.)(${declared.map((host) => host.replaceAll(".", "\\.")).join("|")})\\b`);
+  const found = [];
+  function visit(directory) {
+    for (const entry of readdirSync(join(root, directory), { withFileTypes: true })) {
+      const file = join(directory, entry.name);
+      if (entry.isDirectory()) visit(file);
+      else if (file.endsWith(".js") && file !== join("src", "background", "providers.js")) {
+        readFileSync(join(root, file), "utf8").split("\n").forEach((line, i) => {
+          if (!line.trim().startsWith("//") && !line.trim().startsWith("*") && quoted.test(line)) found.push(`${file}:${i + 1}`);
+        });
+      }
+    }
+  }
+  visit("src");
+  expect(found).toEqual([]);
+});

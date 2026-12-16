@@ -17,7 +17,7 @@ fn fixture() -> Fixture {
     let web = Arc::new(Web {
         daemon: Arc::clone(&daemon.daemon),
         key: "notes".into(),
-        token: "token".into(),
+        token: Some("token".into()),
         port: 8765,
     });
     Fixture { daemon, web }

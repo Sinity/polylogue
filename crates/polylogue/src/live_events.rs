@@ -126,6 +126,18 @@ pub(crate) fn live_identity(pid: u32) -> Option<ProcessIdentity> {
     })
 }
 
+/// When a process that started `start` clock ticks after boot started, in
+/// wall-clock nanoseconds. `btime` has one-second resolution, so this may
+/// be up to a second early.
+pub(crate) fn started_ns(start: u64) -> Option<i128> {
+    // SAFETY: sysconf reads a constant.
+    #[allow(unsafe_code)]
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let ticks = i128::from(u64::try_from(ticks).ok().filter(|ticks| *ticks > 0)?);
+    let boot = i128::from(boot_time_ms()?) * 1_000_000;
+    Some(boot + i128::from(start) * 1_000_000_000 / ticks)
+}
+
 /// When this boot started, in milliseconds, from `btime` in `/proc/stat`.
 pub(crate) fn boot_time_ms() -> Option<i64> {
     let text = std::fs::read_to_string("/proc/stat").ok()?;

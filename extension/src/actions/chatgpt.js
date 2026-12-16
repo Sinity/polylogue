@@ -103,7 +103,7 @@ export function observeInPage(actionId, runId) {
 }
 
 /** Perform all slow, reversible page work before asking for a grant. */
-export async function chatActionInPage(action, runId) {
+export async function chatActionInPage(action, runId, hosts) {
   // chrome.scripting serializes this function into the page, so every
   // helper lives inside it.
   const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -183,8 +183,12 @@ export async function chatActionInPage(action, runId) {
   // The send button appears in the composer's trailing controls once it
   // holds text; older pages mark it with a class.
   const SEND = 'button.composer-submit-button-color, form[data-composer-placement] :is(button[data-testid="send-button"], button[aria-label^="Send"])';
-  const composerPill = () => [...document.querySelectorAll("button")]
-    .find((button) => button.classList.contains("__composer-pill") && (!expectedEffort || textOf(button) === expectedEffort));
+  // The pill is found by what it is, not by the effort it currently shows:
+  // the menu it opens is where a different effort is chosen.
+  const composerPill = () => {
+    const pills = [...document.querySelectorAll("button.__composer-pill")];
+    return pills.find((button) => button.getAttribute("aria-haspopup") === "menu") || pills[0];
+  };
   const hasComposerPill = () => Boolean(composerPill());
   const effortChecked = (checked) => !expectedEffort || checked.includes(expectedEffort);
   // A flat model menu: the older switcher, or the composer's model picker,
@@ -245,11 +249,27 @@ export async function chatActionInPage(action, runId) {
     return bubble && id && /^[\w-]+$/.test(id) ? [{ id, text: normalizedText(textOf(bubble)) }] : [];
   });
 
+  // Upload evidence is read from the composer alone, never the whole page,
+  // where an earlier message or an error can mention the same file name.
+  // Each requested file needs its own occurrence of its name there.
+  const composerRegion = () => {
+    const input = composerInput();
+    return input?.closest("form") || input?.parentElement || null;
+  };
+  const uploadsShown = () => {
+    const region = composerRegion();
+    if (!region) return false;
+    const text = String(region.innerText ?? region.textContent ?? "");
+    const wanted = new Map();
+    for (const item of attachments) wanted.set(item.name, (wanted.get(item.name) || 0) + 1);
+    return [...wanted].every(([name, count]) => text.split(name).length - 1 >= count);
+  };
   const attachmentState = globalThis.__polylogueChatAttachments;
   const attachments = action.attachments || [];
 
   try {
-    if (location.hostname !== "chatgpt.com" && !location.hostname.endsWith(".chatgpt.com")) {
+    // The provider's declared hosts and their subdomains.
+    if (!hosts.some((host) => location.hostname === host || location.hostname.endsWith(`.${host}`))) {
       throw new Error("protocol_wrong_host");
     }
     if (action.provider !== "chatgpt") throw new Error("unsupported provider target mismatch");
@@ -294,6 +314,13 @@ export async function chatActionInPage(action, runId) {
       );
       pointerClick(modelMenu);
       await waitFor(() => checkedModelOptions().includes(expectedModel), 5_000, "model_submenu");
+      if (!effortChecked(checkedModelOptions())) {
+        const effortItem = [...document.querySelectorAll('[role="menuitemradio"]')]
+          .find((node) => textOf(node) === expectedEffort);
+        if (!effortItem) throw new Error(`unsupported effort: the ${expectedModel} menu has no ${expectedEffort}`);
+        pointerClick(effortItem);
+        await waitFor(() => effortChecked(checkedModelOptions()), 5_000, "effort_selection");
+      }
       const checked = checkedModelOptions();
       if (!checked.includes(expectedModel) || !effortChecked(checked)) {
         throw new Error(`model mismatch:${checked.join("|")}`);
@@ -329,9 +356,7 @@ export async function chatActionInPage(action, runId) {
       }
       fileInput.files = transfer.files;
       fileInput.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
-      for (const item of attachments) {
-        await waitFor(() => document.body.innerText.includes(item.name), 120_000, `upload_${item.name}`);
-      }
+      await waitFor(uploadsShown, 120_000, "upload");
     }
 
     const composer = composerInput();
@@ -418,7 +443,7 @@ export async function chatActionInPage(action, runId) {
         || !composer.isConnected || composerInput() !== composer
         || normalizedText(textOf(composer)) !== expectedText || composer.querySelector("[data-inline-selection-pill]")
         || selected !== (composerPill() || flatSwitcherButton()) || textOf(selected) !== label
-        || attachments.some((item) => !document.body.innerText.includes(item.name))) {
+        || (attachments.length && !uploadsShown())) {
         throw new Error("prepared_composer_changed");
       }
     };

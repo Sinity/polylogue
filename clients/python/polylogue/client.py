@@ -38,6 +38,10 @@ def _checked(answer, code, *, continuation=False):
         raise RuntimeError(f"Polylogue's {outcome} answer disagrees with exit {code}")
 
 
+def _absolute(path):
+    return str(Path(path).expanduser().absolute())
+
+
 class Client:
     """Use the installed CLI; an explicit archive is passed only to its process.
 
@@ -46,10 +50,13 @@ class Client:
     """
 
     def __init__(self, archive=None, *, executable="polylogue", socket=None):
-        self.executable = os.fspath(executable)
-        self.archive = None if archive is None else str(Path(archive).expanduser().absolute())
+        # A path is fixed now, so a later change of directory changes nothing;
+        # aliases are kept. A bare program name is still found on PATH.
+        executable = os.fspath(executable)
+        self.executable = _absolute(executable) if os.sep in executable else executable
+        self.archive = None if archive is None else _absolute(archive)
         # Only read continuations can select an explicit socket.
-        self.socket = None if socket is None else os.fspath(socket)
+        self.socket = None if socket is None else _absolute(socket)
 
     def _arguments(self, *arguments):
         command = [self.executable]

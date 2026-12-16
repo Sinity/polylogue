@@ -7,7 +7,7 @@ fn web(daemon: &crate::test_daemon::TestDaemon) -> Arc<Web> {
     Arc::new(Web {
         daemon: Arc::clone(&daemon.daemon),
         key: "synthetic".into(),
-        token: "synthetic".into(),
+        token: Some("synthetic".into()),
         port: 8765,
     })
 }

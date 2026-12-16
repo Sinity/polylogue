@@ -142,7 +142,9 @@ function pagePort(answer) {
       }
       page.postMessage({ type: "end" });
     } catch (error) {
-      if (page.connected) page.postMessage({ type: "failed", error: String(error.message || error) });
+      if (page.connected) page.postMessage({
+        type: "failed", error: String(error.message || error), until: error.until ?? null, status: error.status ?? null,
+      });
     }
   });
   return extension;

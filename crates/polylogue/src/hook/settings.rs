@@ -357,7 +357,12 @@ pub fn install(
         .map(std::str::from_utf8)
         .transpose()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    let restore = !install && saved.is_some_and(|saved| installed_from(saved, harness, text));
+    // A saved copy holding Polylogue's own entries is an earlier install,
+    // not the person's settings: removal edits the entries out instead.
+    let owns = |text: &str| edit(text, harness, None, false).is_ok_and(|removed| removed != text);
+    let generated_backup = saved.is_some_and(owns);
+    let restore = !install
+        && saved.is_some_and(|saved| !generated_backup && installed_from(saved, harness, text));
     if restore {
         return file.restore();
     }
@@ -372,7 +377,11 @@ pub fn install(
     {
         return file.restore();
     }
-    file.write(new.as_bytes())
+    file.write_keeping(new.as_bytes(), !owns(text))?;
+    if !install && generated_backup {
+        file.discard_backup()?;
+    }
+    Ok(())
 }
 
 /// Whether `current` is what an install into `saved` produces. The harness

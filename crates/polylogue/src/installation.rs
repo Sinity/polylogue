@@ -116,6 +116,12 @@ impl File {
     }
 
     pub(crate) fn write(&self, bytes: &[u8]) -> io::Result<()> {
+        self.write_keeping(bytes, true)
+    }
+
+    /// Writes `bytes`; `baseline` says whether the current bytes may become
+    /// the rollback copy. A file this installer already wrote must not.
+    pub(crate) fn write_keeping(&self, bytes: &[u8], baseline: bool) -> io::Result<()> {
         if self.current() == Some(bytes) {
             return Ok(());
         }
@@ -127,6 +133,7 @@ impl File {
         fs::create_dir_all(parent)?;
         if let Some(original) = self.current()
             && self.backup.is_none()
+            && baseline
         {
             polylogue_engine::atomic_write::write_atomic(
                 &backup_path(&self.path),
@@ -139,6 +146,14 @@ impl File {
             bytes,
             Some(self.permissions.clone()),
         )
+    }
+
+    /// Removes a rollback copy that turned out not to be a clean baseline.
+    pub(crate) fn discard_backup(&self) -> io::Result<()> {
+        if self.backup.is_some() {
+            fs::remove_file(backup_path(&self.path))?;
+        }
+        Ok(())
     }
 
     /// The caller checks whether the current file still belongs to its install.

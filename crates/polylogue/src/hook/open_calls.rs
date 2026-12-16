@@ -208,27 +208,21 @@ impl Process {
         }
         if let Some(start) = key.start() {
             let fallback = spool::path(directory, &ProcessKey::Fallback(pid));
+            let lifetime = Lifetime {
+                start,
+                started_ns: crate::live_events::started_ns(start),
+            };
             if (self.fallback.facts.is_some() || fallback.exists())
                 && !self
                     .fallback
-                    .read(&fallback, pid, Some(start), &mut events)?
+                    .read(&fallback, pid, Some(lifetime), &mut events)?
             {
                 return Ok(false);
             }
         }
         // The process can write to either path if identity is temporarily
         // unavailable. Apply newly read events in observation order.
-        events.sort_by_key(|event| {
-            event
-                .at_ns
-                .as_ref()
-                .and_then(|at| {
-                    at.as_str()
-                        .and_then(|text| text.parse::<i128>().ok())
-                        .or_else(|| at.as_i64().map(i128::from))
-                })
-                .unwrap_or(i128::MIN)
-        });
+        events.sort_by_key(|event| event.at().unwrap_or(i128::MIN));
         for event in events {
             self.observe(event);
         }
@@ -296,12 +290,49 @@ impl Process {
     }
 }
 
+/// The lifetime of an identified process, for events of its PID that a
+/// hook recorded without the process's identity.
+#[derive(Clone, Copy)]
+struct Lifetime {
+    /// Clock ticks after boot.
+    start: u64,
+    /// When it started, in wall-clock nanoseconds, if known.
+    started_ns: Option<i128>,
+}
+
+impl Lifetime {
+    /// An event recorded with a start time is this process's when the
+    /// start matches. One recorded without belongs to this lifetime only
+    /// when it was recorded after the process started; an earlier one, or
+    /// one whose time cannot be compared, came from another process that
+    /// had the PID, and stays unattributed.
+    fn admits(self, event: &Event) -> bool {
+        match event.harness_start {
+            Some(start) => start == self.start,
+            None => self
+                .started_ns
+                .zip(event.at())
+                .is_some_and(|(started, at)| at >= started),
+        }
+    }
+}
+
+impl Event {
+    fn at(&self) -> Option<i128> {
+        self.at_ns.as_ref().and_then(|at| {
+            at.as_str()
+                .and_then(|text| text.parse::<i128>().ok())
+                .or_else(|| at.as_i64().map(i128::from))
+        })
+    }
+}
+
 impl Cursor {
     fn read(
         &mut self,
         path: &Path,
         pid: u32,
-        required_start: Option<u64>,
+        lifetime: Option<Lifetime>,
         events: &mut Vec<Event>,
     ) -> io::Result<bool> {
         let file = match File::open(path) {
@@ -332,7 +363,7 @@ impl Cursor {
             self.offset += bytes as u64;
             if let Ok(event) = serde_json::from_slice::<Event>(&line)
                 && event.harness_pid == pid
-                && required_start.is_none_or(|start| event.harness_start.is_none_or(|s| s == start))
+                && lifetime.is_none_or(|lifetime| lifetime.admits(&event))
             {
                 events.push(event);
             }

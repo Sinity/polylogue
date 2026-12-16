@@ -22,7 +22,16 @@ fn append(path: &std::path::Path, event: serde_json::Value) {
     output.write_all(b"\n").unwrap();
 }
 fn event(kind: &str, session: &str, tool: Option<&str>, agent: Option<&str>) -> serde_json::Value {
-    json!({"harness_pid":17,"provider":"claude-code","event":kind,"session_id":session,"payload":{"tool_use_id":tool,"agent_id":agent,"tool_name":"Bash","tool_input":{"command":"polylogue status"}}})
+    json!({"harness_pid":17,"at_ns":now_ns(),"provider":"claude-code","event":kind,"session_id":session,"payload":{"tool_use_id":tool,"agent_id":agent,"tool_name":"Bash","tool_input":{"command":"polylogue status"}}})
+}
+/// Now, as a hook records it: on a host where PID 17 runs, a line without
+/// its start time must be later than that process's start to be its.
+fn now_ns() -> String {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+        .to_string()
 }
 
 #[test]
@@ -274,7 +283,7 @@ fn a_codex_subagent_call_is_the_subagent_threads() {
     let registry = OpenCalls::new(directory.path().into());
     append(
         &path,
-        json!({"harness_pid":17,"provider":"codex","event":"PreToolUse","session_id":"parent-thread",
+        json!({"harness_pid":17,"at_ns":now_ns(),"provider":"codex","event":"PreToolUse","session_id":"parent-thread",
             "payload":{"tool_use_id":"call-one","agent_id":"child-thread"}}),
     );
     let caller = CallerEvidence {
@@ -308,7 +317,7 @@ fn an_undecided_subagent_call_is_the_harnesss_agent_and_not_its_parents() {
     ] {
         append(
             &path,
-            json!({"harness_pid":17,"provider":provider,"event":"PreToolUse","session_id":"p1",
+            json!({"harness_pid":17,"at_ns":now_ns(),"provider":provider,"event":"PreToolUse","session_id":"p1",
                 "payload":{"tool_use_id":"t9","agent_id":"sub1"}}),
         );
         for (via, terminal) in [(Via::Mcp, false), (Via::Cli, true), (Via::Web, false)] {
@@ -342,4 +351,42 @@ fn an_undecided_subagent_call_is_the_harnesss_agent_and_not_its_parents() {
             assert_eq!(call.calling_session, None, "{provider} over {via:?}");
         }
     }
+}
+
+/// A hook that could not identify its process writes to the PID's fallback
+/// spool. Such an event joins an identified process only when it was
+/// recorded after that process started.
+#[test]
+fn an_unidentified_event_from_before_the_process_started_is_not_its() {
+    let directory = tempfile::tempdir().unwrap();
+    let key = spool::ProcessKey::Identified {
+        boot: "boot-fallback".into(),
+        pid: 17,
+        start: 200,
+    };
+    let fallback = spool::path(directory.path(), &spool::ProcessKey::Fallback(17));
+    let caller = caller_details(Some("call"));
+    let mut earlier = event("PreToolUse", "old-sess", Some("call"), Some("old-agent"));
+    earlier["at_ns"] = json!("100");
+    append(&fallback, earlier);
+    assert!(
+        OpenCalls::new(directory.path().into())
+            .identity_for_key(&key, &caller)
+            .is_none()
+    );
+
+    let started = crate::live_events::started_ns(200).expect("this host reports its boot time");
+    let mut later = event("PreToolUse", "new-sess", Some("later"), Some("new-agent"));
+    later["at_ns"] = json!((started + 1).to_string());
+    append(&fallback, later);
+    let caller = caller_details(Some("later"));
+    assert_eq!(
+        OpenCalls::new(directory.path().into())
+            .identity_for_key(&key, &caller)
+            .unwrap()
+            .session
+            .native
+            .as_str(),
+        "agent-new-agent"
+    );
 }
