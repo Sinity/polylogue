@@ -841,6 +841,7 @@ impl WriterArchive {
                 reference: polylogue_model::Reference::parse(target).expect("an annotation target"),
                 seen_hash: None,
                 quote: None,
+                reading_version: None,
             }],
         };
         self.writer

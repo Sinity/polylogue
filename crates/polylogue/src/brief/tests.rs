@@ -1469,6 +1469,7 @@ fn numeric_default_and_unlimited_budgets_keep_distinct_meanings() {
                     reference: Reference::Cwd("/work/budget".into()),
                     seen_hash: None,
                     quote: None,
+                    reading_version: None,
                 }],
             },
             None,
@@ -1669,6 +1670,7 @@ fn contrary_note_comes_before_the_claim_under_a_tight_budget() {
             reference: Reference::parse("repo:synthetic").unwrap(),
             seen_hash: None,
             quote: None,
+            reading_version: None,
         })
         .chain(links)
         .collect(),
@@ -1688,12 +1690,14 @@ fn contrary_note_comes_before_the_claim_under_a_tight_budget() {
                 reference: Reference::parse("annotation:original@original-v1").unwrap(),
                 seen_hash: None,
                 quote: None,
+                reading_version: None,
             },
             AnnotationLink {
                 role: LinkRole::Corrects,
                 reference: Reference::parse("annotation:original@original-v1").unwrap(),
                 seen_hash: None,
                 quote: None,
+                reading_version: None,
             },
         ],
     );
@@ -1898,6 +1902,7 @@ fn unjudged_contrary_bodies_are_counted_without_hiding_the_eligible_claim() {
             reference: Reference::parse("repo:synthetic").unwrap(),
             seen_hash: None,
             quote: None,
+            reading_version: None,
         })
         .chain(links)
         .collect(),
@@ -1910,12 +1915,14 @@ fn unjudged_contrary_bodies_are_counted_without_hiding_the_eligible_claim() {
                 reference: subject.clone(),
                 seen_hash: None,
                 quote: None,
+                reading_version: None,
             },
             AnnotationLink {
                 role,
                 reference: subject.clone(),
                 seen_hash: None,
                 quote: None,
+                reading_version: None,
             },
         ]
     };

@@ -15,12 +15,15 @@ use std::collections::HashMap;
 
 type Hash<'a> = dyn Fn(&Reference) -> Result<Option<BlobHash>> + 'a;
 type QuoteOf<'a> = dyn Fn(&Reference) -> Result<Option<Quote>> + 'a;
+type ReadingOf<'a> = dyn Fn(&Reference) -> Result<Option<String>> + 'a;
 
 pub(crate) struct WriteContext<'a> {
     pub request: &'a UserRequest,
     pub counter: i64,
     pub hash: &'a Hash<'a>,
     pub quote: &'a QuoteOf<'a>,
+    /// The parser version of a cited message's text now.
+    pub reading: &'a ReadingOf<'a>,
     pub mode: SettingMode,
     pub facts: &'a mut Vec<AnnotationFact>,
     pub reused_page: Option<&'a str>,
@@ -373,6 +376,7 @@ fn accept(
         counter,
         hash,
         quote,
+        reading,
         mode,
         facts,
         reused_page,
@@ -527,6 +531,11 @@ fn accept(
                     None
                 },
                 quote: source_quote,
+                reading_version: if role == LinkRole::Cites {
+                    reading(&reference)?
+                } else {
+                    None
+                },
                 role,
                 reference,
             });

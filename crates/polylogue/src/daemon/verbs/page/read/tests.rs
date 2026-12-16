@@ -362,3 +362,148 @@ fn authored_page_keeps_viewer_scope_and_saved_rows_after_source_changes() {
         json!([{"title": "Same title"}, {"title": "Same title"}])
     );
 }
+
+/// The text slots of a page read in full, in order.
+fn texts(page: &ReadPage) -> Vec<&SlotContent> {
+    slots(page)
+        .into_iter()
+        .filter(|shows| matches!(shows, SlotContent::Text { .. }))
+        .collect()
+}
+
+#[test]
+fn a_citation_reads_current_then_changed_when_its_source_text_changes() {
+    let test = test_daemon::start("the valve was closed at noon");
+    let daemon = &test.daemon;
+    let span = "span:message:claude-code:u1#c=0-20";
+    let note = format!("The valve was shut.[^1]\n\n[^1]: \"the valve was closed\" <{span}>");
+    for verb in [
+        json!({"verb": "note", "text": "Valve", "as": "page"}),
+        json!({"verb": "note", "text": note, "section": "Findings"}),
+        json!({"verb": "note", "text": "Elsewhere.[^1]\n\n[^1]: <url:https://example.org/>", "section": "Findings"}),
+    ] {
+        step(line("page:valve", verb).answer(daemon));
+    }
+    let valve = || line("page:valve", json!({"verb": "read", "budget": 4000}));
+    let citations = |page: &ReadPage| -> Vec<Citation> {
+        texts(page)
+            .into_iter()
+            .flat_map(|shows| match shows {
+                SlotContent::Text { citations, .. } => citations.clone(),
+                _ => Vec::new(),
+            })
+            .collect()
+    };
+
+    let before = citations(&read(valve().answer(daemon)));
+    let [cited, outside] = before.as_slice() else {
+        panic!("expected two citations: {before:?}");
+    };
+    assert_eq!(cited.reference, span);
+    assert_eq!(cited.state, TargetState::Current);
+    assert_eq!(cited.quote.as_deref(), Some("the valve was closed"));
+    // The citation stored the parser version its text was read under.
+    let version = cited.cited_under.clone().expect("a reading version");
+    assert!(version.contains("claude-code="), "{version}");
+    assert_eq!(
+        (cited.now.as_ref(), cited.read_under.as_ref()),
+        (None, None)
+    );
+    assert_eq!(outside.state, TargetState::Outside);
+
+    // The same message now reads differently: the citation says so and
+    // shows both texts; nothing about the state was stored.
+    std::fs::write(
+        test.home.join(".claude/projects/-p/s1.jsonl"),
+        polylogue_testkit::claude_user("u1", "s1", "the valve was opened at noon"),
+    )
+    .unwrap();
+    test.wait_for(|_| {
+        let reader = daemon.reads.reader().unwrap();
+        let mut text = String::new();
+        reader
+            .visit_reference_text(&Reference::parse(span).unwrap(), |piece| {
+                text.push_str(piece);
+                Ok(ControlFlow::Continue(()))
+            })
+            .unwrap();
+        text == "the valve was opened"
+    });
+    let after = citations(&read(valve().answer(daemon)));
+    let cited = &after[0];
+    assert_eq!(cited.state, TargetState::Changed);
+    assert_eq!(cited.quote.as_deref(), Some("the valve was closed"));
+    assert_eq!(cited.now.as_deref(), Some("the valve was opened"));
+    // The same parser read both texts: the source changed, not its reading.
+    assert_eq!(cited.cited_under.as_deref(), Some(version.as_str()));
+    assert_eq!(cited.read_under, None);
+}
+
+#[test]
+fn page_as_of_and_page_version_show_the_slots_and_text_that_stood() {
+    let test = test_daemon::start("seed");
+    let daemon = &test.daemon;
+    for verb in [
+        json!({"verb": "note", "text": "Plan", "as": "page"}),
+        json!({"verb": "note", "text": "First draft", "section": "Steps"}),
+    ] {
+        step(line("page:plan", verb).answer(daemon));
+    }
+    let then = daemon
+        .reads
+        .reader()
+        .unwrap()
+        .read_position()
+        .unwrap()
+        .to_string();
+    let shown = |call: Call| -> Vec<String> {
+        slots(&read(call.answer(daemon)))
+            .into_iter()
+            .map(|shows| match shows {
+                SlotContent::Heading { text, .. } => format!("# {text}"),
+                SlotContent::Text { text, .. } => text.clone(),
+                other => panic!("unexpected slot {other:?}"),
+            })
+            .collect()
+    };
+    let now = || line("page:plan", json!({"verb": "read", "budget": 4000}));
+    let past = || {
+        line(
+            "page:plan",
+            json!({"verb": "read", "budget": 4000, "at": then}),
+        )
+    };
+    let before = shown(now());
+    assert_eq!(before, ["# Steps", "First draft"]);
+
+    // Revise the shown note and place another slot after the position.
+    let draft = slots(&read(now().answer(daemon)))
+        .into_iter()
+        .find_map(|shows| match shows {
+            SlotContent::Text { annotation, .. } => Some(annotation.clone()),
+            _ => None,
+        })
+        .unwrap();
+    step(line(&draft, json!({"verb": "edit", "text": "Second draft"})).answer(daemon));
+    step(
+        line(
+            "page:plan",
+            json!({"verb": "note", "text": "Later", "section": "Steps"}),
+        )
+        .answer(daemon),
+    );
+    assert_eq!(shown(now()), ["# Steps", "Second draft", "Later"]);
+
+    // The same page at the earlier position: the revision that stood then
+    // and none of the later slots. The read names its position.
+    assert_eq!(shown(past()), before);
+    let header = read(past().answer(daemon)).document.header;
+    assert!(
+        header
+            .figures
+            .iter()
+            .any(|figure| figure.name == "at" && figure.value == ValueState::known(json!(then))),
+        "{:?}",
+        header.figures
+    );
+}

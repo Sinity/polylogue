@@ -390,6 +390,7 @@ fn preparation_hashes_source_text_and_overlay_text() {
             reference: r("message:claude-code:s-m1"),
             seen_hash: None,
             quote: None,
+            reading_version: None,
         }],
     };
     crate::annotations::apply(&scratch, &[fact], 0).unwrap();

@@ -37,6 +37,7 @@ fn fact(id: &str, name: &str, hash: u8, base: Option<&str>) -> AnnotationFact {
                 reference: r(base),
                 seen_hash: None,
                 quote: None,
+                reading_version: None,
             })
             .collect(),
     }
@@ -143,6 +144,7 @@ fn saved_revision_forks_are_ambiguous_and_merged_depth_is_exact() {
         reference: r("annotation:family@right"),
         seen_hash: None,
         quote: None,
+        reading_version: None,
     });
     super::super::apply(&conn, &[merged, right, first, left], 2).unwrap();
     match named_revision(&conn, "focus", 2).unwrap_err() {
@@ -305,6 +307,7 @@ fn saved_revision_number_follows_a_merge_of_two_original_families() {
         reference: r("annotation:other-family@other-first"),
         seen_hash: None,
         quote: None,
+        reading_version: None,
     });
     super::super::apply(&conn, &[merged, other, first], 1).unwrap();
     assert_eq!(
@@ -342,6 +345,7 @@ fn withdrawal(id: &str, target: &str) -> AnnotationFact {
         reference: r(target),
         seen_hash: None,
         quote: None,
+        reading_version: None,
     }];
     row
 }
@@ -543,6 +547,7 @@ fn saved_query_target_uses_current_names_and_refuses_conflicting_heads() {
         reference: root,
         seen_hash: None,
         quote: None,
+        reading_version: None,
     }];
     super::super::apply(&conn, &[withdrawal], 4).unwrap();
     assert_eq!(

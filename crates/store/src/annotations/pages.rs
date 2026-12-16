@@ -2,6 +2,7 @@
 //! annotations linked `slot_of` it, so these are reads over the annotation
 //! tables: which page a `page:` reference names, and the slots a page
 //! places now.
+use super::standing_at::StandingAt;
 use super::*;
 use crate::Reader;
 use polylogue_model::annotation::NewAnnotation;
@@ -71,18 +72,41 @@ pub(crate) fn lookup(
     conn: &Connection,
     reference: &RevisionReference,
 ) -> Result<Option<StoredPage>> {
+    lookup_at(conn, reference, &mut StandingAt::new(conn, None)?)
+}
+
+/// [`lookup`] as the page stood at `standing`'s position.
+pub(crate) fn lookup_at(
+    conn: &Connection,
+    reference: &RevisionReference,
+    standing: &mut StandingAt<'_>,
+) -> Result<Option<StoredPage>> {
     let asked = &reference.root;
-    let is_root = is_page_root(conn, asked)?;
+    let written = |standing: &StandingAt<'_>, id: &str| -> Result<Option<Annotation>> {
+        Ok(get(conn, id)?.filter(|found| standing.written(found)))
+    };
+    let is_root = is_page_root(conn, asked)? && written(standing, asked)?.is_some();
     let root = if is_root {
         asked.clone()
     } else {
-        let mut named = current_named(conn, asked)?;
+        let mut named = if standing.is_now() {
+            current_named(conn, asked)?
+        } else {
+            let mut named = Vec::new();
+            for root in carried(conn, standing, asked)? {
+                for head in standing.heads(&root)? {
+                    if written(standing, &head)?
+                        .is_some_and(|head| head.fact.key.as_deref() == Some(asked.as_str()))
+                    {
+                        named.push(root);
+                        break;
+                    }
+                }
+            }
+            named
+        };
         if named.is_empty() {
-            named = texts(
-                conn,
-                "SELECT DISTINCT root FROM authored.annotation WHERE kind='page' AND key=?1 ORDER BY root",
-                asked,
-            )?;
+            named = carried(conn, standing, asked)?;
         }
         match named.len() {
             0 => return Ok(None),
@@ -90,13 +114,7 @@ pub(crate) fn lookup(
             _ => return Err(ambiguous(reference, named)),
         }
     };
-    let heads = texts(
-        conn,
-        "SELECT a.id FROM authored.annotation a
-         JOIN authored.revision_standing c ON c.kind='annotation' AND c.id=a.id AND c.state='current'
-         WHERE a.root=?1 ORDER BY a.id",
-        &root,
-    )?;
+    let heads = standing.heads(&root)?;
     // Two current revisions of the record are a conflict; neither is
     // chosen, though each remains readable by its exact revision.
     if heads.len() > 1 && reference.revision.is_none() {
@@ -111,7 +129,7 @@ pub(crate) fn lookup(
         });
     }
     let stored = |id: &str| -> Result<Annotation> {
-        get(conn, id)?
+        written(standing, id)?
             .filter(|found| found.fact.root == root && found.fact.kind == AnnotationKind::Page)
             .ok_or_else(|| {
                 StoreError::NotFound(
@@ -128,12 +146,18 @@ pub(crate) fn lookup(
         (Some(revision), _) => stored(revision)?,
         (None, Some(current)) => current.clone(),
         (None, None) => {
-            let newest: String = conn
-                .prepare_cached(
-                    "SELECT id FROM authored.annotation WHERE root=?1 ORDER BY commit_number DESC,id DESC LIMIT 1",
-                )?
-                .query_row([&root], |row| row.get(0))?;
-            stored(&newest)?
+            let mut newest = None;
+            for id in texts(
+                conn,
+                "SELECT id FROM authored.annotation WHERE root=?1 ORDER BY commit_number DESC,id DESC",
+                &root,
+            )? {
+                if let Some(found) = written(standing, &id)? {
+                    newest = Some(found);
+                    break;
+                }
+            }
+            newest.ok_or_else(|| StoreError::stored_data("a page family has no revision"))?
         }
     };
     let earlier_name = (!is_root
@@ -150,22 +174,58 @@ pub(crate) fn lookup(
     }))
 }
 
+/// The pages that carried `name` in any revision written by the position.
+fn carried(conn: &Connection, standing: &StandingAt<'_>, name: &str) -> Result<Vec<String>> {
+    let mut roots = Vec::new();
+    let mut statement = conn.prepare_cached(
+        "SELECT id,root FROM authored.annotation WHERE kind='page' AND key=?1 ORDER BY root,id",
+    )?;
+    let rows = statement
+        .query_map([name], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, root) in rows {
+        if roots.last() != Some(&root)
+            && get(conn, &id)?.is_some_and(|found| standing.written(&found))
+        {
+            roots.push(root);
+        }
+    }
+    Ok(roots)
+}
+
 /// The slots the page `root` places now: the current revisions linked
 /// `slot_of` it, read through the link index.
 pub(crate) fn slots(conn: &Connection, root: &str) -> Result<Vec<Annotation>> {
+    slots_at(conn, root, &mut StandingAt::new(conn, None)?)
+}
+
+/// The slots the page placed at `standing`'s position.
+pub(crate) fn slots_at(
+    conn: &Connection,
+    root: &str,
+    standing: &mut StandingAt<'_>,
+) -> Result<Vec<Annotation>> {
     let page = polylogue_model::page::page_reference(root).to_string();
-    texts(
-        conn,
+    let sql = if standing.is_now() {
         "SELECT l.annotation FROM authored.annotation_link l
          JOIN authored.revision_standing c ON c.kind='annotation' AND c.id=l.annotation AND c.state='current'
-         WHERE l.ref=?1 AND l.role='slot_of' ORDER BY l.annotation",
-        &page,
-    )?
-    .iter()
-    .map(|id| {
-        get(conn, id)?.ok_or_else(|| StoreError::stored_data("a slot link names no annotation"))
-    })
-    .collect()
+         WHERE l.ref=?1 AND l.role='slot_of' ORDER BY l.annotation"
+    } else {
+        "SELECT annotation FROM authored.annotation_link WHERE ref=?1 AND role='slot_of' ORDER BY annotation"
+    };
+    let mut placed = Vec::new();
+    for id in texts(conn, sql, &page)? {
+        let slot = get(conn, &id)?
+            .ok_or_else(|| StoreError::stored_data("a slot link names no annotation"))?;
+        if standing.is_now()
+            || (standing.written(&slot) && standing.is_current(&slot.fact.root, &slot.fact.id)?)
+        {
+            placed.push(slot);
+        }
+    }
+    Ok(placed)
 }
 
 fn is_page_root(conn: &Connection, id: &str) -> Result<bool> {
@@ -404,7 +464,17 @@ impl Reader<'_> {
     /// The page a `page:` reference names; none for a name no page carries
     /// or carried, which is a wanted page.
     pub fn page(&self, reference: &RevisionReference) -> Result<Option<StoredPage>> {
-        let found = lookup(self.conn()?, reference)?;
+        self.page_at(reference, None)
+    }
+
+    /// The page as it stood at `at`; now without it.
+    pub fn page_at(
+        &self,
+        reference: &RevisionReference,
+        at: Option<polylogue_model::read::AnnotationAt>,
+    ) -> Result<Option<StoredPage>> {
+        let conn = self.conn()?;
+        let found = lookup_at(conn, reference, &mut StandingAt::new(conn, at)?)?;
         self.check()?;
         Ok(found)
     }
@@ -442,7 +512,17 @@ impl Reader<'_> {
 
     /// The slots a page places now, in no particular order.
     pub fn page_slots(&self, root: &str) -> Result<Vec<Annotation>> {
-        let found = slots(self.conn()?, root)?;
+        self.page_slots_at(root, None)
+    }
+
+    /// The slots a page placed at `at`; now without it.
+    pub fn page_slots_at(
+        &self,
+        root: &str,
+        at: Option<polylogue_model::read::AnnotationAt>,
+    ) -> Result<Vec<Annotation>> {
+        let conn = self.conn()?;
+        let found = slots_at(conn, root, &mut StandingAt::new(conn, at)?)?;
         self.check()?;
         Ok(found)
     }

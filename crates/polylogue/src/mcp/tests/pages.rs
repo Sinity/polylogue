@@ -1369,6 +1369,7 @@ fn competing_saved_slot_bodies_are_readable_evidence_but_never_placements() {
                 reference,
                 seen_hash: None,
                 quote: None,
+                reading_version: None,
             })
             .collect(),
         };

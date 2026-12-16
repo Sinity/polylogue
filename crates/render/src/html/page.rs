@@ -2,7 +2,8 @@
 //! Markdown with raw HTML disabled, like every text the archive holds.
 use super::*;
 use crate::encode::page::{
-    absent_line, cell_text, preview_omission, query_action, query_label, source_line,
+    absent_line, cell_text, citation_lines, preview_omission, query_action, query_label,
+    source_line,
 };
 
 pub(super) fn slot(
@@ -19,9 +20,12 @@ pub(super) fn slot(
                     @let tag = format!("h{}", (*level).clamp(1, 6));
                     (PreEscaped(format!("<{tag}>{}</{tag}>", escape(text))))
                 },
-                SlotContent::Text { annotation, annotation_kind, author, text } => {
+                SlotContent::Text { annotation, annotation_kind, author, text, citations } => {
                     div class="archived-text" { (markdown(text)) }
                     p class="source" { "— " (annotation_kind) " by " (author) " · " code { (annotation) } }
+                    @if !citations.is_empty() {
+                        aside class="citations" { @for line in citation_lines(citations) { p { (line) } } }
+                    }
                 },
                 SlotContent::Excerpt { text, author, session, time, state } => {
                     blockquote { pre class="archived-text" { (text) } }

@@ -117,6 +117,7 @@ fn annotation_text_keeps_declared_fields_and_empty_strings() {
                     reference: crate::Reference::parse("annotation:subject@revision").unwrap(),
                     seen_hash: None,
                     quote: None,
+                    reading_version: None,
                 }]
             } else {
                 Vec::new()

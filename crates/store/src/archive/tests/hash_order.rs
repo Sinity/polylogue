@@ -40,6 +40,7 @@ fn a_deleted_index_keeps_authored_rows_and_vectors() {
                 reference: Reference::parse("message:claude-code:stable").unwrap(),
                 seen_hash: None,
                 quote: None,
+                reading_version: None,
             }],
         }],
         1,

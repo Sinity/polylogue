@@ -5,6 +5,7 @@
 use super::*;
 use polylogue_model::annotation::TargetState;
 use polylogue_model::annotation::values::SlotMode;
+use polylogue_model::read::Citation;
 
 /// The slot's own line: its annotation, who placed it, and what the linear
 /// layout does not draw (a fixed revision, its place on the board).
@@ -75,6 +76,41 @@ pub(crate) fn source_line(
     )
 }
 
+/// The lines under a text slot that show each citation's source and how it
+/// stands: the cited words, the words now when they changed, and the parser
+/// versions when the source was re-parsed.
+pub(crate) fn citation_lines(citations: &[Citation]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (number, citation) in citations.iter().enumerate() {
+        let mut line = format!(
+            "[{}] {} · {}",
+            number + 1,
+            citation.reference,
+            absent_text(citation.state)
+        );
+        if let Some(reason) = &citation.reason {
+            line.push_str(&format!(": {reason}"));
+        }
+        lines.push(line);
+        if let Some(quote) = &citation.quote {
+            lines.push(format!("  cited: {}", quote.replace('\n', " ")));
+        }
+        if let Some(now) = &citation.now {
+            lines.push(format!("  now: {}", now.replace('\n', " ")));
+        }
+        if let Some(now) = &citation.read_under {
+            lines.push(format!(
+                "  re-parsed: cited under {}, read under {now}",
+                citation
+                    .cited_under
+                    .as_deref()
+                    .unwrap_or("an unrecorded version")
+            ));
+        }
+    }
+    lines
+}
+
 /// One cell of a query slot's table as text on one line.
 pub(crate) fn cell_text(value: &serde_json::Value) -> String {
     match value {
@@ -126,9 +162,13 @@ impl<W: Write> Encoder<'_, W> {
                 annotation_kind,
                 author,
                 text,
+                citations,
             } => {
                 writeln!(self.out, "{}", terminal::escape(text))?;
                 self.line(&format!("— {annotation_kind} by {author} · {annotation}"))?;
+                for line in citation_lines(citations) {
+                    self.line(&line)?;
+                }
             }
             SlotContent::Excerpt {
                 text,

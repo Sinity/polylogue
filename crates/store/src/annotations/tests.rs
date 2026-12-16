@@ -28,6 +28,7 @@ fn annotation(
                 reference: r(reference),
                 seen_hash: role.uses_text_hash().then_some(BlobHash([3; 32])),
                 quote: None,
+                reading_version: None,
             })
             .collect(),
     };
@@ -39,6 +40,7 @@ fn annotation(
             reference: r("session:codex:subject"),
             seen_hash: None,
             quote: None,
+            reading_version: None,
         });
     }
     fact
@@ -522,6 +524,7 @@ fn annotation_links_store_and_read_their_reference_text() {
         reference: Reference::parse("annotation:target@revision").unwrap(),
         seen_hash: None,
         quote: None,
+        reading_version: None,
     }];
     apply(&conn, &[fact], 1).unwrap();
     let stored: String = conn

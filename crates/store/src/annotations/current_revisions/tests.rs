@@ -434,6 +434,7 @@ fn mixed_fact(header: &Header, alternate_targets: &[bool]) -> AnnotationFact {
                 }),
                 seen_hash: None,
                 quote: None,
+                reading_version: None,
             });
         }
     } else {
@@ -442,6 +443,7 @@ fn mixed_fact(header: &Header, alternate_targets: &[bool]) -> AnnotationFact {
             reference: r("session:codex:subject"),
             seen_hash: None,
             quote: None,
+            reading_version: None,
         });
         for base in &header.revises {
             links.push(AnnotationLink {
@@ -449,6 +451,7 @@ fn mixed_fact(header: &Header, alternate_targets: &[bool]) -> AnnotationFact {
                 reference: r(&format!("annotation:{}@{}", base.root, base.rev)),
                 seen_hash: None,
                 quote: None,
+                reading_version: None,
             });
         }
     }
