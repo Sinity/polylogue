@@ -259,8 +259,8 @@ Use `polylogue import-lines - < notes.jsonl` or a single `import-lines` step wit
 `lines` containing the same newline-delimited JSON. Each nonblank line
 names its own targets. For example,
 
-```json
-{"kind":"finding","value":"Clock drift","links":[{"role":"about","reference":"session:codex:example"}]}
+```sh
+polylogue import-lines '{"kind":"finding","value":"Clock drift","links":[{"role":"about","reference":"session:codex:example"}]}'
 ```
 
 The reply lists accepted line numbers and individual input errors. The
