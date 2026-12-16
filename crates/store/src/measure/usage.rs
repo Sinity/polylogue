@@ -69,6 +69,8 @@ pub struct EstimatedUsage {
     pub output: u64,
     pub api_cost: Option<Amount>,
     pub unpriced_responses: u64,
+    pub unknown_boundary_items: u64,
+    pub population: &'static str,
     pub cost_complete: bool,
 }
 
@@ -121,6 +123,8 @@ fn visible_usage(reader: &Reader<'_>, selection: &Selection<'_>) -> Result<Optio
         output: 0,
         api_cost: None,
         unpriced_responses: 0,
+        unknown_boundary_items: 0,
+        population: "visible_own_text",
         cost_complete: false,
     };
     let (cond, mut params) = selection.condition();
@@ -140,16 +144,19 @@ fn visible_usage(reader: &Reader<'_>, selection: &Selection<'_>) -> Result<Optio
     // A time cut through an otherwise metered session must not turn it
     // into an unmetered conversation.
     let mut sql = conn.prepare(&format!(
-        "WITH unmetered AS MATERIALIZED (
-           SELECT s.pk FROM session s WHERE s.origin IN ({})
-             AND NOT EXISTS (SELECT 1 FROM message x WHERE x.session_pk=s.pk AND
+        "WITH candidates AS (
+             SELECT DISTINCT m.session_pk AS pk FROM message m JOIN session s ON s.pk=m.session_pk
+              WHERE {cond} AND s.origin IN ({}) AND m.written_by IN ('human','model')
+         ), unmetered AS MATERIALIZED (
+           SELECT s.pk FROM candidates s
+             WHERE NOT EXISTS (SELECT 1 FROM message x WHERE x.session_pk=s.pk AND
                 (x.input_tokens IS NOT NULL OR x.output_tokens IS NOT NULL OR x.reasoning_tokens IS NOT NULL
                  OR x.cache_read_tokens IS NOT NULL OR x.cache_write_tokens IS NOT NULL OR x.provider_cost_nusd IS NOT NULL))
              AND NOT EXISTS (SELECT 1 FROM event e WHERE e.session_pk=s.pk AND e.kind='usage_report')
          )
-         SELECT m.id,m.session_pk,m.written_by,m.model,m.at FROM unmetered s JOIN message m ON m.session_pk=s.pk
+         SELECT m.id,m.session_pk,m.written_by,m.model,m.at, ({}) AS unknown_boundary FROM unmetered s JOIN message m ON m.session_pk=s.pk
           WHERE {cond} AND {} AND m.written_by IN ('human','model')
-          ORDER BY m.session_pk,m.session_order,m.id",origins.join(","), crate::session_sql::own_messages("m",None)))?;
+          ORDER BY m.session_pk,m.session_order,m.id",origins.join(","), crate::session_sql::response_boundary_unknown("m"), crate::session_sql::own_messages("m", None)))?;
     let mut rows = sql.query(rusqlite::params_from_iter(params.iter()))?;
     let mut previous = None;
     let mut pending = 0;
@@ -175,6 +182,11 @@ fn visible_usage(reader: &Reader<'_>, selection: &Selection<'_>) -> Result<Optio
             continue;
         }
         total.output += n;
+        if row.get::<_, bool>("unknown_boundary")? {
+            total.unknown_boundary_items += 1;
+            pending = 0;
+            continue;
+        }
         let tokens = Usage {
             input: Some(std::mem::take(&mut pending)),
             output: Some(n),

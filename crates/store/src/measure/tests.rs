@@ -228,21 +228,37 @@ fn measured_and_visible_web_usage_stay_separate() {
     assert_eq!(estimate.sessions, 1);
     assert_eq!(estimate.validity, "estimated");
     assert!(!estimate.cost_complete);
-    assert_eq!(
-        estimate.input,
-        polylogue_model::read::estimate_tokens("oak") as u64
-    );
-    assert_eq!(
-        estimate.output,
-        polylogue_model::read::estimate_tokens("cedar") as u64
-    );
-    assert!(estimate.api_cost.is_some());
+    // Each one-word block has a token for the word and one for its boundary.
+    assert_eq!((estimate.input, estimate.output), (2, 2));
+    // $15 and $75 per million tokens. Neither side is counted twice.
+    assert_eq!(estimate.api_cost, Some(Amount(180_000)));
+    assert_eq!(report.api_cost.known, Some(Amount(843_750)));
     assert!(
         usage(&reader, &only(&w, "chatgpt:measured"))
             .unwrap()
             .estimated
             .is_none()
     );
+}
+
+#[test]
+fn a_web_alias_does_not_establish_an_api_price() {
+    let mut w = WriterArchive::new();
+    let mut answer = message_in(
+        "chatgpt:alias",
+        "chatgpt:alias-answer",
+        Role::Assistant,
+        T0,
+        vec![Block::Text { text: "oak".into() }],
+    );
+    answer.model = Some("sonnet".into());
+    w.write_session(session("chatgpt:alias"), vec![answer]);
+    let pool = w.reads().unwrap();
+    let report = usage(&pool.reader().unwrap(), &Selection::default()).unwrap();
+    let estimate = report.estimated.unwrap();
+    assert!(estimate.output > 0);
+    assert_eq!(estimate.api_cost, None);
+    assert_eq!(report.api_cost.known, None);
 }
 
 #[test]
