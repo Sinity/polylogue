@@ -11,7 +11,7 @@ fn recognize(path: &std::path::Path, head: &[u8]) -> bool {
 fn names_its_databases_and_their_exports() {
     assert!(is_database(Path::new("/h/.codex/state_5.sqlite")));
     assert!(is_database(Path::new("/h/.codex/queue_1.sqlite")));
-    assert!(!is_database(Path::new("/h/.codex/thread_history_1.sqlite")));
+    assert!(is_database(Path::new("/h/.codex/thread_history_1.sqlite")));
     assert!(!is_database(Path::new("/h/.codex/logs_2.sqlite")));
     assert!(!is_database(Path::new("/h/.codex/state_5.sqlite-wal")));
     assert!(recognize(
@@ -38,7 +38,7 @@ fn rows_become_sessions_links_and_events() {
         json!({"t": "thread_goals", "k": ["019a0000-0000-7000-8000-000000000001"], "h": "02",
                "r": {"thread_id": "019a0000-0000-7000-8000-000000000001", "objective": "ship it",
                      "status": "complete", "updated_at_ms": 1_772_359_300_000_i64}}),
-        json!({"t": "thread_items", "k": ["x"], "h": "03", "r": {"item_json": "{}"}}),
+        json!({"t": "thread_items", "k": ["x"], "h": "03", "r": {"thread_id":"history-only","item_json": "{}"}}),
         json!({"t": "threads", "k": ["gone-one"], "gone": true}),
     ];
     let mut bytes = Vec::new();
@@ -62,8 +62,18 @@ fn rows_become_sessions_links_and_events() {
         "codex:019a0000-0000-7000-8000-000000000002"
     );
     assert_eq!(link.evidence, "thread_spawn_edges");
-    assert_eq!(step.output.events.len(), 1);
-    let goal = &step.output.events[0];
+    assert_eq!(step.output.events.len(), 3);
+    let membership = &step.output.events[2].event;
+    assert_eq!(membership.kind, "thread_history");
+    assert_eq!(
+        membership.session.as_ref().unwrap().to_string(),
+        "codex:history-only"
+    );
+    assert_eq!(
+        membership.data,
+        json!({"table":"thread_items","thread_id":"history-only"})
+    );
+    let goal = &step.output.events[1];
     assert_eq!(goal.event.kind, "goal");
     assert_eq!(
         goal.event.session.as_ref().unwrap().to_string(),
@@ -72,8 +82,8 @@ fn rows_become_sessions_links_and_events() {
     assert_eq!(goal.event.at.unwrap().unix_ms(), 1_772_359_300_000);
     assert_eq!(goal.event.data["objective"], "ship it");
     assert_eq!(goal.event.data["status"], "complete");
-    assert_eq!(step.counts.skipped.values().sum::<u64>(), 2);
-    assert_eq!(step.counts.used.values().sum::<u64>(), 4);
+    assert_eq!(step.counts.skipped.values().sum::<u64>(), 1);
+    assert_eq!(step.counts.used.values().sum::<u64>(), 5);
 }
 
 #[test]
@@ -119,7 +129,7 @@ fn read_thread_fields_are_declared_and_new_ones_shown() {
 fn a_thread_row_keeps_its_model_effort_tokens_commit_role_and_archived_state() {
     let line = json!({"t": "threads", "k": ["t1"],
         "r": {"id": "t1", "cwd": "/w", "model": "gpt-6.1-sol", "reasoning_effort": "high",
-              "tokens_used": 4200, "git_sha": "0123abcd", "agent_role": "worker",
+              "tokens_used": 4200, "git_sha": "0123abcd", "agent_role": "worker","agent_path":"/root/check","agent_nickname":"Volta",
               "rollout_path": "/h/.codex/sessions/rollout-t1.jsonl", "archived": 1}});
     let mut bytes = serde_json::to_vec(&line).unwrap();
     bytes.push(b'\n');
@@ -137,8 +147,8 @@ fn a_thread_row_keeps_its_model_effort_tokens_commit_role_and_archived_state() {
     assert_eq!(facts.kind, "thread_facts");
     assert_eq!(
         facts.data,
-        json!({"model": "gpt-6.1-sol", "reasoning_effort": "high", "tokens_used": 4200,
-               "agent_role": "worker", "rollout_path": "/h/.codex/sessions/rollout-t1.jsonl",
+        json!({"thread_id":"t1","model": "gpt-6.1-sol", "reasoning_effort": "high", "tokens_used": 4200,
+               "agent_role": "worker","agent_path":"/root/check","agent_nickname":"Volta", "rollout_path": "/h/.codex/sessions/rollout-t1.jsonl",
                "archived": true})
     );
 }

@@ -593,11 +593,9 @@ pub(in crate::writer) fn compose_component(input: &ComposeInput<'_>) -> Result<R
             .map(|(position, block)| ShownBlock {
                 columns: block_columns(position, block),
                 call: block.call.as_ref().map(|facts| {
-                    let pairing = block
-                        .facts
-                        .call_id
-                        .as_ref()
-                        .and_then(|call| pairings.get(&(session.clone(), call.clone())));
+                    let pairing = block.facts.call_id.as_ref().and_then(|call| {
+                        pairings.get(&(session.clone(), call.clone(), message.turn.clone()))
+                    });
                     call_columns(
                         block.facts.call_id.as_deref(),
                         message.at,
@@ -655,10 +653,12 @@ pub(in crate::writer) fn compose_component(input: &ComposeInput<'_>) -> Result<R
 /// tool_result block with its call ID in session order, in its own session
 /// before the sessions of the origins its copied messages name, and an
 /// outcome learned after the result, for a call run in the background.
+type CallKey = (String, String, Option<String>);
+
 fn pair_calls(
     work: &mut CompositionWork<'_, '_>,
     built: &BTreeMap<String, Built>,
-) -> Result<BTreeMap<(String, String), Pairing>> {
+) -> Result<BTreeMap<CallKey, Pairing>> {
     type Answer<'b> = (
         &'b [u8],
         &'b str,
@@ -666,8 +666,8 @@ fn pair_calls(
         &'b Option<ResultOutcome>,
         Option<i64>,
     );
-    let mut calls = BTreeMap::<(String, String), BTreeSet<&str>>::new();
-    let mut results = BTreeMap::<(&str, &str), Answer<'_>>::new();
+    let mut calls = BTreeMap::<CallKey, BTreeSet<&str>>::new();
+    let mut results = BTreeMap::<(&str, &str, Option<&str>), Answer<'_>>::new();
     for (id, message) in built {
         for (position, block) in message.message.blocks.iter().enumerate() {
             let Some(call) = block.facts.call_id.as_deref() else {
@@ -675,7 +675,11 @@ fn pair_calls(
             };
             if block.call.is_some() {
                 calls
-                    .entry((message.session.clone(), call.to_owned()))
+                    .entry((
+                        message.session.clone(),
+                        call.to_owned(),
+                        message.message.turn.clone(),
+                    ))
                     .or_default()
                     .insert(id);
             }
@@ -688,7 +692,11 @@ fn pair_calls(
                     message.message.at,
                 );
                 let first = results
-                    .entry((message.session.as_str(), call))
+                    .entry((
+                        message.session.as_str(),
+                        call,
+                        message.message.turn.as_deref(),
+                    ))
                     .or_insert(answer);
                 if (answer.0, answer.1, answer.2) < (first.0, first.1, first.2) {
                     *first = answer;
@@ -697,8 +705,10 @@ fn pair_calls(
         }
     }
     let mut pairings = BTreeMap::new();
-    for ((session, call), messages) in calls {
-        let mut result = results.get(&(session.as_str(), call.as_str())).copied();
+    for ((session, call, turn), messages) in calls {
+        let mut result = results
+            .get(&(session.as_str(), call.as_str(), turn.as_deref()))
+            .copied();
         if result.is_none() {
             let origins: BTreeSet<&str> = messages
                 .iter()
@@ -709,17 +719,21 @@ fn pair_calls(
                 .collect();
             result = origins
                 .into_iter()
-                .filter_map(|origin| results.get(&(origin, call.as_str())).copied())
+                .filter_map(|origin| {
+                    results
+                        .get(&(origin, call.as_str(), turn.as_deref()))
+                        .copied()
+                })
                 .min_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
         }
-        let background = work.background_outcome(&session, &call)?;
+        let background = work.background_outcome(&session, &call, turn.as_deref())?;
         let pairing = Pairing::of(
             result.map(|(_, message, position, outcome, at)| {
                 (message.to_owned(), position, outcome.clone(), at)
             }),
             background.as_ref(),
         );
-        pairings.insert((session, call), pairing);
+        pairings.insert((session, call, turn), pairing);
     }
     Ok(pairings)
 }

@@ -1346,6 +1346,7 @@ fn pairing_a_call_again_keeps_its_reason() {
         .output
         .background
         .push(polylogue_model::batch::BackgroundUpdate {
+            turn_id: None,
             result_at: None,
             result_at_evidence: Default::default(),
             reported_duration_ms: None,

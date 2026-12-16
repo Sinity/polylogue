@@ -2733,6 +2733,11 @@ impl<'c> CompositionWork<'_, 'c> {
         let at = message.at.map(Timestamp::unix_ms);
         let parent = message.parent.as_ref().map(ToString::to_string);
         Ok(NewMessage {
+            turn: message
+                .attrs
+                .get("turn_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
             pk: None,
             id: id.to_owned(),
             session_pk,

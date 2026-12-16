@@ -373,8 +373,8 @@ fn write_background_outcomes(
         params![chain.input_pk, chain.chain],
     )?;
     let mut insert = tx.prepare_cached(
-        "INSERT INTO background_outcome(input_pk,chain,session_id,call_id,position,body) VALUES (?1,?2,?3,?4,?5,?6)
-         ON CONFLICT(input_pk,chain,session_id,call_id) DO UPDATE SET position=excluded.position,body=excluded.body",
+        "INSERT INTO background_outcome(input_pk,chain,session_id,call_id,position,body,turn_id) VALUES (?1,?2,?3,?4,?5,?6,?7)
+         ON CONFLICT(input_pk,chain,session_id,call_id,turn_id) DO UPDATE SET position=excluded.position,body=excluded.body",
     )?;
     for (_, update, call_id) in named {
         // Replacing a previous outcome also puts this row last in its chain.
@@ -388,7 +388,8 @@ fn write_background_outcomes(
             session,
             call_id,
             last,
-            serde_json::to_string(update)?
+            serde_json::to_string(update)?,
+            update.turn_id.as_deref().unwrap_or("")
         ])?;
         touched.calls.insert((session, call_id.to_owned()));
     }

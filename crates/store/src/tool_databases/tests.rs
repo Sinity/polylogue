@@ -693,10 +693,47 @@ fn a_stop_ends_the_wait_for_a_tools_database_lock() {
         .unwrap();
     let stop = std::sync::atomic::AtomicBool::new(true);
     assert!(matches!(
-        open_read(&t.db, Some(&stop)),
+        open_read(&t.db, &t.input.format, Some(&stop)),
         Err(DatabaseError::Stopped)
     ));
     tool.execute_batch("COMMIT").unwrap();
-    let (_source, tables) = open_read(&t.db, Some(&stop)).unwrap();
+    let (_source, tables) = open_read(&t.db, &t.input.format, Some(&stop)).unwrap();
     assert_eq!(tables.len(), 1);
+}
+
+#[test]
+fn derived_history_keeps_membership_without_copying_the_transcript() {
+    let mut db = Test::new(
+        "CREATE TABLE thread_items(thread_id TEXT,item_json TEXT);
+        INSERT INTO thread_items VALUES ('a','private body'),('a','second body'),('b','other body');
+        CREATE TABLE thread_history_projection_state(thread_id TEXT PRIMARY KEY, token TEXT);
+        INSERT INTO thread_history_projection_state VALUES ('a','opaque');
+        CREATE TABLE ignored(value TEXT); INSERT INTO ignored VALUES ('ignored body');",
+    );
+    let path = db.dir.path().join("thread_history_1.sqlite");
+    std::fs::rename(&db.db, &path).unwrap();
+    db.observation.path = path.display().to_string();
+    db.observation.path_bytes = path.as_os_str().as_encoded_bytes().to_vec();
+    db.db = path;
+    db.capture(&mut DatabaseReader::default()).unwrap().unwrap();
+    let lines = db.lines();
+    let rows: Vec<_> = lines.iter().filter_map(|line| line.get("r")).collect();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| row.as_object().unwrap().len() == 1));
+    assert_eq!(rows.iter().filter(|row| row["thread_id"] == "a").count(), 2);
+    assert_eq!(rows.iter().filter(|row| row["thread_id"] == "b").count(), 1);
+    let bytes = String::from_utf8(db.stored()).unwrap();
+    assert!(!bytes.contains("body") && !bytes.contains("opaque"));
+    assert!(
+        db.capture(&mut DatabaseReader::default())
+            .unwrap()
+            .is_none()
+    );
+    db.sql("DELETE FROM thread_items WHERE thread_id='a'");
+    db.capture(&mut DatabaseReader::default()).unwrap().unwrap();
+    let lines = db.lines();
+    let gone: Vec<_> = lines.iter().filter(|line| line["gone"] == true).collect();
+    assert_eq!(gone.len(), 1);
+    assert_eq!(gone[0]["t"], "thread_items");
+    assert_eq!(gone[0]["k"], json!(["a"]));
 }

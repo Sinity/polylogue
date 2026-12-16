@@ -926,7 +926,7 @@ impl<'c> CompositionWork<'_, 'c> {
     }
 
     /// Pairs each touched call with its result: the first tool_result block
-    /// with its call ID in session order. An outcome learned after the
+    /// with its call ID and recorded turn in session order. An outcome learned after the
     /// result, for a call run in the background, is the call's outcome.
     fn pair_calls(&mut self, stated: BTreeSet<(String, String)>) -> Result<()> {
         let mut calls = std::mem::take(&mut self.calls);
@@ -973,13 +973,19 @@ impl<'c> CompositionWork<'_, 'c> {
                 .tx()
                 .scalar_optional("SELECT id FROM session WHERE pk=?1", [session_pk])?;
             let Some(session) = session else { continue };
-            if !self.tx().exists(
-                "SELECT EXISTS(SELECT 1 FROM tool_call WHERE session_pk=?1 AND call_id=?2)",
-                params![session_pk, call_id],
-            )? {
-                continue;
-            }
-            let result: Option<(String, i64, crate::content::ContentPiece, Option<i64>)> = self
+            let call_rows = self
+                .tx()
+                .prepare_cached(
+                    "SELECT t.pk,json_extract(m.attrs_json,'$.attrs.turn_id') FROM tool_call t
+                 JOIN block b ON b.pk=t.call_block_pk JOIN message m ON m.pk=b.message_pk
+                 WHERE t.session_pk=?1 AND t.call_id=?2",
+                )?
+                .query_map(params![session_pk, call_id], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (pk, turn) in call_rows {
+                let result: Option<(String, i64, crate::content::ContentPiece, Option<i64>)> = self
                 .tx()
                 .prepare_cached(
                     // The call's own session first, then the sessions of
@@ -992,61 +998,62 @@ impl<'c> CompositionWork<'_, 'c> {
                         JOIN block cb ON cb.pk=t.call_block_pk
                         JOIN message c ON c.pk=cb.message_pk
                         JOIN message o ON o.id=c.copy_of
-                        WHERE t.session_pk=?1 AND t.call_id=?2)
+                        WHERE t.pk=?4)
                      SELECT m.id,b.position,b.content_group,b.content_start,b.content_length,b.data_length,m.at
                      FROM candidate s
                      CROSS JOIN block b INDEXED BY block_call ON b.session_pk=s.session_pk AND b.call_id=?2
                      JOIN message m ON m.pk=b.message_pk
-                     WHERE b.kind='tool_result'
+                     WHERE b.kind='tool_result' AND json_extract(m.attrs_json,'$.attrs.turn_id') IS ?3
                      ORDER BY b.session_pk<>?1,m.session_order,m.id,b.position LIMIT 1",
                 )?
-                .query_row(params![session_pk, call_id], |r| {
+                .query_row(params![session_pk, call_id, turn, pk], |r| {
                     Ok((r.get(0)?, r.get(1)?, crate::content::ContentPiece::of(r, 2)?, r.get(6)?))
                 })
                 .optional()?;
-            let result = match result {
-                Some((message, idx, piece, at)) => {
-                    let block: Block = self.reader.json(self.context.tx, piece.body())?;
-                    Some((message, idx, ResultOutcome::of(&block), at))
-                }
-                None => None,
-            };
-            let background = self.background_outcome(&session, &call_id)?;
-            let columns = Pairing::of(result, background.as_ref());
-            let same = self.tx().exists(
-                "SELECT NOT EXISTS(SELECT 1 FROM tool_call WHERE session_pk=?1 AND call_id=?2 AND NOT (
+                let result = match result {
+                    Some((message, idx, piece, at)) => {
+                        let block: Block = self.reader.json(self.context.tx, piece.body())?;
+                        Some((message, idx, ResultOutcome::of(&block), at))
+                    }
+                    None => None,
+                };
+                let background = self.background_outcome(&session, &call_id, turn.as_deref())?;
+                let columns = Pairing::of(result, background.as_ref());
+                let same = self.tx().exists(
+                "SELECT NOT EXISTS(SELECT 1 FROM tool_call WHERE session_pk=?1 AND pk=?2 AND NOT (
                      result_message_id IS ?3 AND result_position IS ?4 AND outcome IS ?5
                      AND outcome_reason IS ?6
                      AND exit_code IS ?7 AND result_at IS ?8 AND reported_duration_ms IS ?9))",
-                params![session_pk, call_id, columns.message(), columns.position(), columns.outcome, columns.reason, columns.exit, columns.result_at, columns.duration],
+                params![session_pk, pk, columns.message(), columns.position(), columns.outcome, columns.reason, columns.exit, columns.result_at, columns.duration],
             )?;
-            // The summaries read the result's message beside the call's
-            // row (its time, its place), so the call's message is reached
-            // whether or not the row changes.
-            self.context
-                .changes
-                .call_result(self.tx(), session_pk, &call_id)?;
-            self.context.changes.session(session_pk);
-            if same {
-                continue;
-            }
-            self.tx()
-                .prepare_cached(
-                    "UPDATE tool_call SET result_message_id=?3,result_position=?4,outcome=?5,
+                // The summaries read the result's message beside the call's
+                // row (its time, its place), so the call's message is reached
+                // whether or not the row changes.
+                self.context
+                    .changes
+                    .call_result(self.tx(), session_pk, &call_id)?;
+                self.context.changes.session(session_pk);
+                if same {
+                    continue;
+                }
+                self.tx()
+                    .prepare_cached(
+                        "UPDATE tool_call SET result_message_id=?3,result_position=?4,outcome=?5,
                          outcome_reason=?6,exit_code=?7,result_at=?8,reported_duration_ms=?9
-                     WHERE session_pk=?1 AND call_id=?2",
-                )?
-                .execute(params![
-                    session_pk,
-                    call_id,
-                    columns.message(),
-                    columns.position(),
-                    columns.outcome,
-                    columns.reason,
-                    columns.exit,
-                    columns.result_at,
-                    columns.duration,
-                ])?;
+                     WHERE session_pk=?1 AND pk=?2",
+                    )?
+                    .execute(params![
+                        session_pk,
+                        pk,
+                        columns.message(),
+                        columns.position(),
+                        columns.outcome,
+                        columns.reason,
+                        columns.exit,
+                        columns.result_at,
+                        columns.duration,
+                    ])?;
+            }
         }
         Ok(())
     }
@@ -1058,6 +1065,7 @@ impl<'c> CompositionWork<'_, 'c> {
         &mut self,
         session: &str,
         call: &str,
+        turn: Option<&str>,
     ) -> Result<Option<polylogue_model::BackgroundUpdate>> {
         let mut found: Vec<(i64, i64, i64, String, Route, String)> = Vec::new();
         let origin = session.split_once(':').map_or("", |(origin, _)| origin);
@@ -1073,9 +1081,9 @@ impl<'c> CompositionWork<'_, 'c> {
                     .prepare_cached(
                         "SELECT o.input_pk,o.chain,o.position,i.id,i.route,o.body FROM background_outcome o
                          JOIN input_key i ON i.pk=o.input_pk
-                         WHERE o.session_id=?1 AND o.call_id IN (?2, ?3)",
+                         WHERE o.session_id=?1 AND o.call_id IN (?2, ?3) AND o.turn_id=coalesce(?4,'')",
                     )?
-                    .query_map(params![stated, call, as_stated], |r| {
+                    .query_map(params![stated, call, as_stated,turn], |r| {
                         Ok((
                             r.get(0)?,
                             r.get(1)?,

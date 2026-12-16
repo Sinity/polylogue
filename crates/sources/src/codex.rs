@@ -24,7 +24,7 @@ use polylogue_model::JsonExt;
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex", 9);
 /// Rollout record interpretation, independent of the SQLite dump reader.
 pub const ROLLOUT_PART: crate::origin::ParserPart =
-    crate::origin::ParserPart::new("codex-rollout", 3);
+    crate::origin::ParserPart::new("codex-rollout", 4);
 
 mod fields;
 mod header;
@@ -284,6 +284,41 @@ pub(crate) struct Rollout {
     pub(crate) thread: Option<String>,
 }
 
+/// Rollouts use ISO timestamps or contemporary Unix clocks. Do not
+/// interpret shorter counters, microseconds or nanoseconds as milliseconds.
+fn rollout_time(value: &Json) -> Option<time::SourceTime> {
+    if value.is_string() {
+        return time::rfc3339(value);
+    }
+    let n = value.as_f64()?;
+    if (1e9..1e10).contains(&n) {
+        time::epoch_seconds(value)
+    } else if (1e12..1e13).contains(&n) {
+        time::epoch_millis(value)
+    } else {
+        None
+    }
+}
+
+fn item_turn(item: &Json) -> Option<&str> {
+    item.str("turn_id")
+        .or_else(|| {
+            item.pointer("/internal_chat_message_metadata_passthrough/turn_id")
+                .and_then(Json::as_str)
+        })
+        .filter(|turn| !turn.is_empty())
+}
+
+impl ParserState {
+    fn begin_turn(&mut self, id: Option<&str>) {
+        if id.is_none() || id != self.turn_id.as_deref() {
+            self.calls.clear();
+            self.answer = None;
+            self.turn_id = id.map(str::to_owned);
+        }
+    }
+}
+
 /// A tool call seen in the current turn.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Call {
@@ -335,13 +370,16 @@ pub(crate) struct ParserState {
     /// so: a byte order mark or blank lines may come before it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     started: bool,
+    turn_id: Option<String>,
+    /// Keep a digest across parse steps, not a second copy of the answer.
+    answer: Option<[u8; 32]>,
     /// The open turn's tool calls, by call ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     calls: BTreeMap<String, Call>,
     /// Commands left running, by handle (`process 123`, `cell 4`), to the
     /// call that started them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    running: BTreeMap<String, String>,
+    running: BTreeMap<String, (String, Option<String>)>,
     last: Option<MessageId>,
     /// The last quota reading is a repeated snapshot.
     limits: Option<String>,
@@ -480,7 +518,7 @@ impl Rollout {
         if subagent {
             s.kind = SessionKind::Subagent;
         }
-        if let Some(at) = p.get("timestamp").and_then(time::rfc3339) {
+        if let Some(at) = p.get("timestamp").and_then(rollout_time) {
             s.offer_start(at.timestamp(), at.accuracy())
                 .expect("decoded source time is valid");
         }
@@ -596,6 +634,22 @@ impl Rollout {
                 });
             if !deferred {
                 link(out, kind, from, id.clone(), None, None, evidence);
+            }
+        }
+        let facts: serde_json::Map<String, Json> = ["agent_role", "agent_path", "agent_nickname"]
+            .into_iter()
+            .filter_map(|key| {
+                let value = p
+                    .str(key)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| spawn?.str(key).filter(|s| !s.is_empty()))?;
+                Some((key.to_owned(), Json::from(value)))
+            })
+            .collect();
+        if !facts.is_empty() {
+            let outcome = self.event(parser_state, &Json::Object(facts), "thread_facts", at, out);
+            if outcome != RecordOutcome::Used {
+                return outcome;
             }
         }
         self.event(parser_state, p, "session_meta", at, out)
@@ -721,6 +775,9 @@ impl Rollout {
                 "wait" => input.get("cell_id").map(|s| format!("cell {}", unquote(s))),
                 _ => None,
             };
+            if let Some(turn) = item_turn(item) {
+                parser_state.begin_turn(Some(turn));
+            }
             parser_state.calls.insert(
                 call_id.clone(),
                 Call {
@@ -733,6 +790,9 @@ impl Rollout {
             );
         }
         let mut attrs = serde_json::Map::new();
+        if let Some(turn) = item_turn(item).or(parser_state.turn_id.as_deref()) {
+            attrs.insert("turn_id".into(), Json::from(turn));
+        }
         if ty == "message" {
             let code_languages: Vec<_> = item
                 .array("content")
@@ -815,6 +875,12 @@ impl Rollout {
             row.attributes.stored_fields = stored_item_fields(ty, item, parser_state.item_at, &row);
             out.messages.push(row);
             return RecordOutcome::Used;
+        }
+        if ty == "message"
+            && row.message.role == Role::Assistant
+            && item_turn(item).is_none_or(|id| Some(id) == parser_state.turn_id.as_deref())
+        {
+            parser_state.answer = Some(*blake3::hash(row.message.text().as_bytes()).as_bytes());
         }
         parser_state.last = Some(id);
         row.attributes.stored_fields = stored_item_fields(ty, item, parser_state.item_at, &row);
@@ -920,13 +986,21 @@ impl Rollout {
                     .or_else(|| item.get("tools"))
                     .unwrap_or(&Json::Null);
                 let (text, attachments) = items::output_parts(raw, &mut out.blobs);
-                let (outcome, duration) =
-                    self.answer(parser_state, session, id.as_deref(), (&text, raw), at, out);
+                let (outcome, duration) = if item_turn(item)
+                    .is_some_and(|turn| Some(turn) != parser_state.turn_id.as_deref())
+                {
+                    (
+                        items::output_outcome("?", &text, raw.is_object().then_some(raw)).0,
+                        None,
+                    )
+                } else {
+                    self.answer(parser_state, session, id.as_deref(), (&text, raw), at, out)
+                };
                 let block = Block::ToolResult {
                     reported_duration_ms: duration.or_else(|| items::reported_duration(&text)),
                     call_id: id,
                     outcome,
-                    output: Some(text),
+                    output: (!raw.is_null()).then_some(text),
                     data: (!raw.is_string() && !raw.is_null()).then(|| raw.clone()),
                     attachments,
                 };
@@ -1005,13 +1079,11 @@ impl Rollout {
         }
         if let (Some(handle), Some(id)) = (running, call_id) {
             let handle = handle.key();
+            let original = (id.to_owned(), parser_state.turn_id.clone());
             if call.continues.as_ref() == Some(&handle) {
-                parser_state
-                    .running
-                    .entry(handle)
-                    .or_insert_with(|| id.to_owned());
+                parser_state.running.entry(handle).or_insert(original);
             } else {
-                parser_state.running.insert(handle, id.to_owned());
+                parser_state.running.insert(handle, original);
             }
         }
         // A later read of a running command reports how it ended.
@@ -1022,9 +1094,10 @@ impl Rollout {
                     reason: polylogue_model::UnknownReason::RunningInBackground
                 }
             )
-            && let Some(original) = parser_state.running.remove(handle)
+            && let Some((original, turn_id)) = parser_state.running.remove(handle)
         {
             out.background.push(BackgroundUpdate {
+                turn_id,
                 result_at: at.map(crate::time::SourceTime::timestamp),
                 result_at_evidence: at.map_or(
                     polylogue_model::TimeAccuracy::UNKNOWN,
@@ -1074,7 +1147,25 @@ impl Rollout {
     ) -> RecordOutcome {
         let item = p.get("item").unwrap_or(&Json::Null);
         let ty = item.str("type").filter(|s| !s.is_empty()).unwrap_or("?");
+        let turn_id = p
+            .str("turn_id")
+            .map(str::to_owned)
+            .or_else(|| parser_state.turn_id.clone());
+        let turn = turn_id.as_deref();
+        let started = p.get("started_at_ms").and_then(time::epoch_millis);
+        let completed = p.get("completed_at_ms").and_then(time::epoch_millis);
+        let timed = started.is_some() || completed.is_some();
+        if timed {
+            let data = serde_json::json!({"turn_id":turn,"item_id":item.str("id"),"item_type":ty,
+                "started_at_ms":started.map(time::SourceTime::unix_ms),
+                "completed_at_ms":completed.map(time::SourceTime::unix_ms)});
+            let outcome = self.event(parser_state, &data, "item_time", at, out);
+            if outcome != RecordOutcome::Used {
+                return outcome;
+            }
+        }
         match ty {
+            "AgentMessage" | "UserMessage" | "Reasoning" if timed => RecordOutcome::Used,
             "AgentMessage" | "UserMessage" | "Reasoning" => {
                 RecordOutcome::skipped("mirrors the response item, which is stored")
             }
@@ -1088,12 +1179,29 @@ impl Rollout {
                     );
                 };
                 let id = item.str("id").filter(|s| !s.is_empty()).unwrap_or("");
+                if parser_state.turn_id.is_some()
+                    && turn != parser_state.turn_id.as_deref()
+                    && !id.is_empty()
+                {
+                    if let Some(done) = items::completed_record(p) {
+                        out.background
+                            .push(call_ended(session, id, turn_id, done, at));
+                        return RecordOutcome::Used;
+                    }
+                    return self.event(parser_state, p, "item_completed", at, out);
+                }
                 if let Some(call) = parser_state.calls.get_mut(id) {
                     let Some(done) = items::completed_record(p) else {
                         return RecordOutcome::skipped("call item without a status");
                     };
                     if call.answered {
-                        out.background.push(call_ended(session, id, done, at));
+                        out.background.push(call_ended(
+                            session,
+                            id,
+                            parser_state.turn_id.clone(),
+                            done,
+                            at,
+                        ));
                     } else {
                         call.completed = Some(done);
                     }
@@ -1131,7 +1239,10 @@ impl Rollout {
                             stop_reason: None,
                             reported_cost_usd: None,
                             duration_ms: duration,
-                            attrs: Default::default(),
+                            attrs: turn
+                                .map(|id| ("turn_id".to_owned(), Json::from(id)))
+                                .into_iter()
+                                .collect(),
                             production: Production::default(),
                         }
                     },
@@ -1261,20 +1372,50 @@ impl Rollout {
             "exec_command_end" | "patch_apply_end" | "mcp_tool_call_end" => {
                 // Older rollouts: how a call ended, before item_completed.
                 let id = p.str("call_id").filter(|s| !s.is_empty()).unwrap_or("");
-                if let (Some(call), Some(done)) =
-                    (parser_state.calls.get_mut(id), items::completed(p))
+                if p.str("turn_id")
+                    .is_none_or(|turn| Some(turn) == parser_state.turn_id.as_deref())
+                    && let (Some(call), Some(done)) =
+                        (parser_state.calls.get_mut(id), items::completed(p))
                 {
                     if call.answered
                         && let Some(session) = parser_state.session.as_ref().map(|s| s.id.clone())
                     {
-                        out.background.push(call_ended(session, id, done, at));
+                        out.background.push(call_ended(
+                            session,
+                            id,
+                            parser_state.turn_id.clone(),
+                            done,
+                            at,
+                        ));
                     } else {
                         call.completed = Some(done);
                     }
                 }
                 self.event(parser_state, p, sub, at, out)
             }
+            "task_started" | "turn_started" => {
+                parser_state.begin_turn(p.str("turn_id"));
+                self.event(parser_state, p, sub, at, out)
+            }
             "task_complete" | "turn_aborted" => {
+                if let (Some(active), Some(done)) =
+                    (parser_state.turn_id.as_deref(), p.str("turn_id"))
+                    && active != done
+                {
+                    return self.event(parser_state, p, sub, at, out);
+                }
+                if sub == "task_complete"
+                    && let (Some(answer), Some(text)) =
+                        (parser_state.answer, p.str("last_agent_message"))
+                    && answer != *blake3::hash(text.as_bytes()).as_bytes()
+                {
+                    records.field_fault(
+                        "task_complete",
+                        "last_agent_message differs from the assistant message",
+                    );
+                }
+                parser_state.answer = None;
+                parser_state.turn_id = None;
                 // Calls do not outlive their turn; commands still running do.
                 parser_state.calls.clear();
                 self.event(parser_state, p, sub, at, out)
@@ -1447,11 +1588,13 @@ impl Prompt {
 fn call_ended(
     session: SessionId,
     call: &str,
+    turn_id: Option<String>,
     done: ItemCompletion,
     at: Option<crate::time::SourceTime>,
 ) -> BackgroundUpdate {
     let (result_at, result_at_evidence) = crate::time::parts(at);
     BackgroundUpdate {
+        turn_id,
         result_at,
         result_at_evidence,
         reported_duration_ms: done.duration_ms,
@@ -1582,11 +1725,11 @@ impl Parser for Rollout {
             return RecordOutcome::skipped("copied from the parent thread, which stores it");
         }
         // Some writers put the time on the item, not the outer record.
-        let at = v.get("timestamp").and_then(time::rfc3339).or_else(|| {
+        let at = v.get("timestamp").and_then(rollout_time).or_else(|| {
             wrapped
                 .then_some(p)
                 .and_then(|p| p.get("timestamp"))
-                .and_then(time::rfc3339)
+                .and_then(rollout_time)
         });
         let prev = parser_state.prompt.take();
         if ty == "response_item" && sub == "token_count" {
@@ -1657,6 +1800,9 @@ impl Parser for Rollout {
                 outcome
             }
             "turn_context" => {
+                if let Some(id) = p.str("turn_id") {
+                    parser_state.begin_turn(Some(id));
+                }
                 if let Some(model) = p.str("model").filter(|s| !s.is_empty()) {
                     parser_state.model = Some(model.to_owned());
                 }

@@ -221,6 +221,7 @@ fn background_outcome_positions_continue_after_replacing_the_latest_call() {
                 .output
                 .background
                 .push(polylogue_model::batch::BackgroundUpdate {
+                    turn_id: None,
                     result_at: None,
                     result_at_evidence: Default::default(),
                     reported_duration_ms: None,
@@ -273,6 +274,7 @@ fn background_outcomes_change_counts_only_for_the_named_call() {
             .output
             .background
             .push(polylogue_model::batch::BackgroundUpdate {
+                turn_id: None,
                 result_at: None,
                 result_at_evidence: Default::default(),
                 reported_duration_ms: None,

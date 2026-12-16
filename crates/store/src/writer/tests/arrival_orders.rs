@@ -599,6 +599,7 @@ fn reading(
         .iter()
         .enumerate()
         .map(|(n, outcome)| polylogue_model::batch::BackgroundUpdate {
+            turn_id: None,
             result_at: outcome.result_at.and_then(Timestamp::from_unix_ms),
             result_at_evidence: Default::default(),
             reported_duration_ms: None,

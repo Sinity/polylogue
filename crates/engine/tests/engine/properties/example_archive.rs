@@ -438,3 +438,117 @@ fn a_host_rename_restores_nothing() {
     );
     assert_eq!(count(&w, "SELECT count(*) AS n FROM inputs.blob"), blobs);
 }
+
+#[test]
+fn codex_membership_survives_rebuild_without_the_provider_databases() {
+    let w = Morrow::lay_out(MorrowSet::Main);
+    let root = w.file(".codex");
+    fs::create_dir_all(root.join("sessions")).unwrap();
+    let db = root.join("thread_history_84.sqlite");
+    let catalog = root.join("state_84.sqlite");
+    let empty = root.join("thread_history_85.sqlite");
+    let missing = root.join("thread_history_86.sqlite");
+    rusqlite::Connection::open(&empty)
+        .unwrap()
+        .execute_batch("CREATE TABLE thread_items(thread_id TEXT,item_json TEXT);")
+        .unwrap();
+    rusqlite::Connection::open(&db).unwrap().execute_batch(
+        "CREATE TABLE thread_items(thread_id TEXT,item_json TEXT);
+         INSERT INTO thread_items VALUES ('orchard-history','hidden'),('orchard-history','body'),('orchard-shared','third');
+         CREATE TABLE thread_history_projection_state(thread_id TEXT PRIMARY KEY);
+         INSERT INTO thread_history_projection_state VALUES ('orchard-projection');"
+    ).unwrap();
+    rusqlite::Connection::open(&catalog)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE threads(id TEXT PRIMARY KEY);
+         INSERT INTO threads VALUES ('orchard-catalog'),('orchard-shared');",
+        )
+        .unwrap();
+    let history = root.join("history.jsonl");
+    let mut prompts = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&history)
+        .unwrap();
+    use std::io::Write;
+    for id in ["orchard-prompt", "orchard-shared"] {
+        writeln!(
+            prompts,
+            "{}",
+            serde_json::json!({"session_id":id,"ts":1772359200,"text":"Inspect"})
+        )
+        .unwrap();
+    }
+    drop(prompts);
+    for id in ["orchard-rollout", "orchard-shared"] {
+        fs::write(
+            root.join(format!("sessions/rollout-{id}.jsonl")),
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"session_meta","payload":{"id":id}})
+            ),
+        )
+        .unwrap();
+    }
+    let check = || {
+        let pool = w.reads();
+        let reader = pool.reader().unwrap();
+        for (kind, field, ids) in [
+            (
+                "session_meta",
+                "id",
+                vec!["orchard-rollout", "orchard-shared"],
+            ),
+            (
+                "thread_facts",
+                "thread_id",
+                vec!["orchard-catalog", "orchard-shared"],
+            ),
+            (
+                "thread_history",
+                "thread_id",
+                vec!["orchard-history", "orchard-projection", "orchard-shared"],
+            ),
+            (
+                "prompt",
+                "session_id",
+                vec!["orchard-prompt", "orchard-shared"],
+            ),
+        ] {
+            let mut found = Vec::new();
+            reader
+                .visit_events_by_kind(kind, |event| {
+                    if let Some(id) = event.data[field]
+                        .as_str()
+                        .filter(|id| id.starts_with("orchard-"))
+                    {
+                        found.push(id.to_owned());
+                    }
+                    std::ops::ControlFlow::Continue(())
+                })
+                .unwrap();
+            found.sort();
+            assert_eq!(found, ids, "{kind}");
+        }
+    };
+    w.run_until_idle();
+    check();
+    let stored = String::from_utf8(w.stored_bytes(&empty).unwrap()).unwrap();
+    assert!(stored.lines().any(|line| {
+        let header: serde_json::Value = serde_json::from_str(line).unwrap();
+        header["table_metadata"]["thread_items"]["membership"] == "thread_id"
+    }));
+    assert!(
+        w.reads()
+            .reader()
+            .unwrap()
+            .known_watched_input_at(&w.config().machine, missing.as_os_str().as_encoded_bytes())
+            .unwrap()
+            .is_none()
+    );
+    fs::remove_dir_all(&root).unwrap();
+    fs::remove_file(polylogue_store::paths::HomePaths::of(&w.root).index_db()).unwrap();
+    w.run_until_idle();
+    check();
+}

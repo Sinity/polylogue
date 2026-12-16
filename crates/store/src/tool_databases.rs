@@ -185,7 +185,7 @@ impl DatabaseReader {
         // Without a current comparison cache the header is compared at the
         // next read: a start never replays stored dumps.
         if let Some(header) = catalog::current_header(archive, &input.id)? {
-            let (_source, tables) = open_read(db, self.stop.as_deref())?;
+            let (_source, tables) = open_read(db, &input.format, self.stop.as_deref())?;
             if header.as_ref() != Some(&signature(&tables)) {
                 return Ok(());
             }
@@ -221,7 +221,7 @@ impl DatabaseReader {
         let mut sent = false;
         let (done, catalog) = read_rows(
             db,
-            (archive, input.id.as_str()),
+            (archive, input),
             json!({"machine": observation.machine, "path": observation.path}),
             Some(observation.seen_at_ms),
             self.stop.as_deref(),
@@ -402,6 +402,7 @@ struct Table {
     /// Primary-key column positions; empty when the rowid is the key.
     key: Vec<usize>,
     rowid: Option<String>,
+    membership: Option<&'static str>,
 }
 
 fn tables(conn: &Connection) -> rusqlite::Result<Vec<Table>> {
@@ -456,6 +457,7 @@ fn tables(conn: &Connection) -> rusqlite::Result<Vec<Table>> {
             columns: cols.into_iter().map(|(c, _)| c).collect(),
             key: key.into_iter().map(|(_, i)| i).collect(),
             rowid,
+            membership: None,
         });
     }
     Ok(out)
@@ -485,6 +487,7 @@ const BUSY_STEP: Duration = Duration::from_millis(50);
 /// [`BUSY_WAIT`], and a stop request ends that wait.
 fn open_read(
     db: &Path,
+    format: &str,
     stop: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(Connection, Vec<Table>), DatabaseError> {
     let sql_err = |e| DatabaseError::Sqlite(db.to_owned(), e);
@@ -498,7 +501,7 @@ fn open_read(
     let started = Instant::now();
     // The first read takes the read lock; the transaction keeps it, so
     // later reads of this snapshot do not wait for the tool again.
-    let tables = loop {
+    let mut tables = loop {
         match tables(&source) {
             Err(rusqlite::Error::SqliteFailure(error, _))
                 if error.code == rusqlite::ErrorCode::DatabaseBusy
@@ -511,6 +514,29 @@ fn open_read(
             tables => break tables.map_err(sql_err)?,
         }
     };
+    use polylogue_sources::origin::{self, Capture, DatabaseRows};
+    if let Some(origin) = origin::by_name(format)
+        && let Capture::RowDump { rows, .. } = origin.capture
+        && let DatabaseRows::Membership {
+            tables: names,
+            column,
+        } = rows(db)
+    {
+        tables.retain(|table| names.contains(&table.name.as_str()));
+        for table in &mut tables {
+            if !table.columns.iter().any(|c| c == column) {
+                return Err(sql_err(rusqlite::Error::InvalidColumnName(format!(
+                    "{}.{column}",
+                    table.name
+                ))));
+            }
+            table.metadata = json!({"membership":column});
+            table.columns = vec![column.to_owned()];
+            table.key = vec![0];
+            table.rowid = None;
+            table.membership = Some(column);
+        }
+    }
     Ok((source, tables))
 }
 
@@ -523,7 +549,7 @@ fn push_record(bytes: &mut Vec<u8>, record: &Value) -> Result<(), DatabaseError>
 
 fn read_rows(
     db: &Path,
-    (archive, input): (&Archive, &str),
+    (archive, input): (&Archive, &InputKey),
     source_identity: Value,
     at_ms: Option<i64>,
     stop: Option<&std::sync::atomic::AtomicBool>,
@@ -539,7 +565,8 @@ fn read_rows(
     stopped()?;
     let _busy = crate::timing::start_stage(crate::timing::TimedStage::Database);
     let sql_err = |e| DatabaseError::Sqlite(db.to_owned(), e);
-    let (source, tables) = open_read(db, stop)?;
+    let (source, tables) = open_read(db, &input.format, stop)?;
+    let input = input.id.as_str();
     let mut catalog = catalog::Catalog::open(archive, input)?;
     let mut appended = 0_u64;
     let send = &mut |bytes: Vec<u8>| {
@@ -572,7 +599,10 @@ fn read_rows(
     };
     for table in &tables {
         let quoted = table.name.replace('"', "\"\"");
-        let select = if let Some(rowid) = &table.rowid {
+        let select = if let Some(column) = table.membership {
+            let column = column.replace('"', "\"\"");
+            format!(r#"SELECT DISTINCT NULL, "{column}" FROM "{quoted}" ORDER BY 2"#)
+        } else if let Some(rowid) = &table.rowid {
             format!(r#"SELECT {rowid}, * FROM "{quoted}""#)
         } else {
             format!(r#"SELECT NULL, * FROM "{quoted}""#)
