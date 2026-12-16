@@ -385,4 +385,5 @@ fn start_submit_sends_new_conversation() {
     );
     assert_eq!(held["status"], "awaiting_approval", "{held}");
     assert_eq!(held["needs_approval"], true);
+    assert!(claim(&d, "ext-2").is_null());
 }

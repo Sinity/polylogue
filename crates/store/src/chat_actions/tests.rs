@@ -260,7 +260,7 @@ fn a_held_submit_waits_for_the_operator() {
     decide(true).unwrap();
     assert!(matches!(
         decide(false),
-        Err(StoreError::ChatAction("not_awaiting_approval"))
+        Err(StoreError::Failed(failure)) if failure.code == polylogue_model::Code::Conflict
     ));
     assert_eq!(
         write(&writer, UserWrite::ChatClaim { by: "tab".into() })
@@ -633,7 +633,7 @@ fn a_refusal_before_submission_pauses_until_the_operator_releases_it() {
     // A possible submission is never released for another send.
     assert!(matches!(
         decide(true),
-        Err(StoreError::ChatAction("not_awaiting_approval"))
+        Err(StoreError::Failed(failure)) if failure.code == polylogue_model::Code::Conflict
     ));
     assert!(matches!(
         take(&writer, "third", 7),

@@ -98,6 +98,13 @@ pub struct Authorship {
     pub via: Channel,
 }
 
+impl Authorship {
+    /// A model connection cannot give the operator's approval to post a chat turn.
+    pub fn may_approve_chat(&self) -> bool {
+        self.author == Author::Operator && self.via != Channel::Mcp
+    }
+}
+
 /// The shared crate computes authorship from the caller's facts; an agent
 /// session that is not a Polylogue session ID is kept as its harness.
 impl From<command_surface::Authorship> for Authorship {
