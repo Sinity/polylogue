@@ -877,7 +877,7 @@ fn forecast_resolved_before_written_is_excluded() {
             author: Author::Operator,
             via: Channel::Cli,
             machine: "synthetic".into(),
-            created_at: Some(Timestamp::from_unix_ms(2)),
+            created_at: Timestamp::from_unix_ms(2),
             valid_until: None,
             links: vec![AnnotationLink {
                 role: LinkRole::About,
@@ -893,7 +893,7 @@ fn forecast_resolved_before_written_is_excluded() {
         reply.kind = AnnotationKind::Outcome;
         reply.key = None;
         reply.value = Some(serde_json::json!("solved"));
-        reply.created_at = Some(Timestamp::from_unix_ms(time));
+        reply.created_at = Timestamp::from_unix_ms(time);
         reply.links.push(AnnotationLink {
             role: LinkRole::RepliesTo,
             reference: forecast.reference(),
