@@ -408,7 +408,12 @@ impl ShowProfile {
             View::Dialogue => {
                 !harness && entry.written_by != WrittenBy::Tool && entry.kind != EntryKind::Event
             }
-            View::Overview | View::Tree | View::Live | View::Trace => false,
+            View::Overview
+            | View::Tree
+            | View::Live
+            | View::Trace
+            | View::Compare
+            | View::Contents => false,
         };
         if !kept || (entry.kind == EntryKind::Event && self.view == View::Changes) {
             return false;

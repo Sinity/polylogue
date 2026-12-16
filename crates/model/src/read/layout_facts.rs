@@ -128,6 +128,17 @@ pub struct LayoutFacts {
     pub context: Option<ContextState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authored: Option<AuthoredSelection>,
+    /// Current observations keyed by the exact annotation revision.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub registrations: BTreeMap<String, crate::saved_queries::Registration>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub checks: BTreeMap<String, ClaimCheck>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub methods: BTreeMap<String, MethodAssessment>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rubric_progress: BTreeMap<String, RubricProgress>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resolutions: BTreeMap<String, ForecastResolution>,
     #[serde(default)]
     pub before: Vec<PreparedIndicator>,
     #[serde(default)]
@@ -170,4 +181,107 @@ pub struct AttachmentFacts {
     /// The store has resolved access and supplied original content bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_bytes: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ClaimCheck {
+    Unchecked,
+    Unknown {
+        reason: String,
+    },
+    Holds,
+    Fails {
+        rows: Vec<serde_json::Map<String, serde_json::Value>>,
+        more: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RubricProgress {
+    pub rows: u64,
+    pub answered: u64,
+    pub remaining: u64,
+}
+
+/// Calibration excludes unknown clocks, competing outcomes and observations
+/// made at or before the forecast. A partial outcome stays partial.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ForecastResolution {
+    Unresolved,
+    Conflicting,
+    Undated,
+    AlreadyResolved,
+    Eligible {
+        resolution: crate::Reference,
+        at: crate::Timestamp,
+        outcome: crate::annotation::values::Outcome,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Applicability {
+    Applicable,
+    NotApplicable,
+    Unassessed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MethodAssessment {
+    pub state: Applicability,
+    pub conditions: BTreeMap<String, ClaimCheck>,
+}
+
+impl MethodAssessment {
+    pub fn new(conditions: BTreeMap<String, ClaimCheck>) -> Self {
+        let state = if conditions
+            .values()
+            .any(|result| matches!(result, ClaimCheck::Fails { .. }))
+        {
+            Applicability::NotApplicable
+        } else if conditions
+            .values()
+            .all(|result| matches!(result, ClaimCheck::Holds))
+        {
+            Applicability::Applicable
+        } else {
+            Applicability::Unassessed
+        };
+        Self { state, conditions }
+    }
+}
+
+impl ClaimCheck {
+    pub fn assess(
+        expectation: crate::annotation::values::Expectation,
+        rows: Vec<serde_json::Map<String, serde_json::Value>>,
+        more: bool,
+        count: Option<u64>,
+        summary: bool,
+    ) -> Result<Self, String> {
+        use crate::annotation::values::Expectation;
+        let holds = match expectation {
+            Expectation::Rows(want) => rows.is_empty() != want,
+            Expectation::Count(test) => test.holds(&count.ok_or("exact count unavailable")?.into()),
+            Expectation::Aggregate(test) => {
+                if !summary || more || rows.len() != 1 || rows[0].len() != 1 {
+                    return Err("expected one aggregate value".into());
+                }
+                test.holds(
+                    rows[0]
+                        .values()
+                        .next()
+                        .and_then(|v| v.as_number())
+                        .ok_or("aggregate is not numeric")?,
+                )
+            }
+        };
+        Ok(if holds {
+            Self::Holds
+        } else {
+            Self::Fails { rows, more }
+        })
+    }
 }

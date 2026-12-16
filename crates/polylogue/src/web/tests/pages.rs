@@ -318,6 +318,7 @@ fn exact_reference_routes_do_not_substitute_prefixes_or_current_note_revisions()
                 ..Default::default()
             },
             patches: Vec::new(),
+            additions: Vec::new(),
         },
     ));
     let exact = Reference::Annotation(polylogue_model::RevisionReference::exact(

@@ -574,6 +574,10 @@ fn build_a_page_and_read_it_back() {
              ## Findings\n\
              slot annotation:finding-1.1 · placed by {a}\n\
              \n\
+             proposed\n\
+             polylogue annotation:finding-1.2@finding-1.2 judge accept\n\
+             polylogue annotation:finding-1.2@finding-1.2 judge reject\n\
+             polylogue annotation:finding-1.2@finding-1.2 edit\n\
              Weekday arithmetic used `>=` where it needs `>`; see [the review]({SESSION}) and [the plan](page:not-yet).\n\
              — finding by {a} · annotation:finding-1.2@finding-1.2\n\
              slot annotation:finding-1.3 · placed by {a}\n\
@@ -1482,5 +1486,121 @@ fn competing_saved_slot_bodies_are_readable_evidence_but_never_placements() {
             json!({"shows":null,"query":null,"heading":null}),
             json!({"shows":null,"query":null,"heading":"Independent section"}),
         ],
+    );
+}
+
+#[test]
+fn page_contents_resource_matches_view() {
+    let pages = Pages::start();
+    pages.build();
+    let (view, _) = pages.call(
+        ToolAccess::Read,
+        "contents",
+        "page:page-1",
+        json!({"verb":"read","view":"contents"}),
+    );
+    assert!(
+        view.contains("Evidence") && view.contains("annotation:finding-1.2"),
+        "{view}"
+    );
+    assert!(
+        !view.contains("Run a fresh search") && !view.contains(QUOTED),
+        "{view}"
+    );
+    let mut peer = Peer::initialized(pages.daemon.daemon.archive.paths());
+    let reply = peer.request(json!({"jsonrpc":"2.0","id":42,"method":"resources/read","params":{"uri":"polylogue://page/page-1/contents"}}));
+    assert_eq!(reply["result"]["contents"][0]["text"], view, "{reply}");
+}
+
+#[test]
+fn agent_drafts_grounded_page_operator_accepts_parts() {
+    let pages = Pages::start();
+    pages.build();
+    pages.write(
+        "alternative",
+        "page:flaky-ci",
+        json!({"verb":"note","section":"Findings","text":"Discard this guess"}),
+    );
+    let operator = |selection: &str, action: Value| {
+        crate::test_answers::step(
+            test_daemon::Call::new("rows", json!({"selection":selection,"steps":[action]}))
+                .by_operator()
+                .answer(&pages.daemon.daemon),
+        )
+    };
+    let (before, _) = pages.read("before-decisions", "page:flaky-ci");
+    assert!(
+        before.contains("proposed") && before.contains("Discard this guess"),
+        "{before}"
+    );
+    operator(
+        "annotation:finding-1.2@finding-1.2",
+        json!({"verb":"judge","verdict":"accept"}),
+    );
+    operator(
+        "annotation:alternative-1.1@alternative-1.1",
+        json!({"verb":"judge","verdict":"reject"}),
+    );
+    let (after, document) = pages.read("after-decisions", "page:flaky-ci");
+    assert!(
+        after.contains("accepted by operator")
+            && after.contains("rejected by operator")
+            && !after.contains("Discard this guess"),
+        "{after}"
+    );
+    let original = author(&document);
+    operator(
+        "annotation:alternative-1.1@alternative-1.1",
+        json!({"verb":"edit","text":"Checked against the source"}),
+    );
+    let (edited, _) = pages.read("after-edit", "page:flaky-ci");
+    assert!(
+        edited.contains("Checked against the source")
+            && edited.contains("by operator · annotation:alternative-1.1@"),
+        "{edited}"
+    );
+    let history = pages
+        .daemon
+        .daemon
+        .reads
+        .reader()
+        .unwrap()
+        .annotation_at(
+            &polylogue_model::RevisionReference::exact(
+                "alternative-1.1".into(),
+                "alternative-1.1".into(),
+            ),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(history.fact.author.to_string(), original);
+    assert_eq!(history.fact.text(), Some("Discard this guess"));
+}
+
+#[test]
+fn proposal_tracked_change() {
+    let pages = Pages::start();
+    pages.build();
+    crate::test_answers::step(test_daemon::Call::new("rows",json!({"selection":"annotation:finding-1.2@finding-1.2","steps":[{"verb":"judge","verdict":"accept"}]})).by_operator().answer(&pages.daemon.daemon));
+    pages.write(
+        "amend",
+        "annotation:finding-1.2@finding-1.2",
+        json!({"verb":"edit","text":"Weekday arithmetic has an alternative explanation."}),
+    );
+    let (view, _) = pages.read("changed", "page:flaky-ci");
+    assert!(
+        view.contains("[-used") && view.contains("{+has an alternative explanation.+}"),
+        "{view}"
+    );
+    let (brief, _) = pages.call(
+        ToolAccess::Read,
+        "bundle",
+        "page:flaky-ci",
+        json!({"verb":"brief"}),
+    );
+    assert!(
+        brief.contains("Weekday arithmetic used") && !brief.contains("alternative explanation"),
+        "{brief}"
     );
 }

@@ -93,7 +93,7 @@ pub fn compare(
 ) -> Result<Comparison> {
     let fields = fields(options)?;
     let conn = reader.conn()?;
-    let (condition, mut params) = selection.session_condition("s.pk")?;
+    let (condition, mut params) = selection.member_condition("s.pk")?;
     let (page, mut page_params) = selection.session_page()?;
     let single = selection.single(reader)?;
     let declared = |id| {
