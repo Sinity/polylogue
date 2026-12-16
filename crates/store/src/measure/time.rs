@@ -283,6 +283,44 @@ fn read_rows(conn: &Connection, pk: i64) -> Result<(Vec<Message>, Vec<Tool>)> {
     Ok((messages, tools))
 }
 
+/// A single session's recorded intervals, clipped at each requested pair
+/// of call clocks by the same overlap rule as the session report.
+pub(super) struct Timeline {
+    tools: Vec<(i64, i64, String)>,
+    waiting: Vec<(i64, i64, Party)>,
+    stop_reported: bool,
+}
+
+impl Timeline {
+    pub(super) fn read(conn: &Connection, pk: i64) -> Result<Self> {
+        let (messages, tools) = read_rows(conn, pk)?;
+        Ok(Self {
+            tools: tools
+                .into_iter()
+                .filter_map(|tool| match tool.time() {
+                    CallTime::Ran(a, b) => Some((a, b, tool.key)),
+                    _ => None,
+                })
+                .collect(),
+            waiting: messages
+                .windows(2)
+                .filter_map(|w| Some((w[0].at?, w[1].at?, w[0].waiting_party())))
+                .collect(),
+            stop_reported: messages
+                .iter()
+                .any(|m| m.author == "model" && m.stop.is_some()),
+        })
+    }
+
+    pub(super) fn between(&self, first: i64, last: i64) -> Vec<PartyTime> {
+        let mut parties = split(first, last, &self.tools, &self.waiting);
+        if !self.stop_reported {
+            parties.retain(|p| p.party != Party::Human);
+        }
+        parties
+    }
+}
+
 /// The same calculation serves the derivation and a read of a behind session.
 pub(crate) fn compute(conn: &Connection, pk: i64, gap_ms: i64) -> Result<(Span, Vec<PartyTime>)> {
     let (messages, tools) = read_rows(conn, pk)?;

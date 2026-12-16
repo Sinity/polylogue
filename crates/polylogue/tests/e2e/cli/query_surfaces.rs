@@ -587,7 +587,7 @@ fn unavailable_rankings_and_empty_reads_explain_themselves_on_morrow() {
     assert_eq!(error.code.as_deref(), Some("bad_value"));
     assert_eq!(
         error.message,
-        "unknown measurement `nosuch`; choose one of compare, daily, facets, failing, outcomes, outlook, process, quota, responses, rhythm, sessions, shell-stages, survival, survival-turns, time, unanswered, usage"
+        "unknown measurement `nosuch`; choose one of compare, daily, facets, failing, outcomes, outlook, process, quota, reruns, responses, rhythm, sessions, shell-stages, survival, survival-turns, time, unanswered, usage"
     );
     let origin = answer("origin:nosuch", false);
     assert_eq!(origin.exit_code(), 2, "{origin:?}");
@@ -652,4 +652,59 @@ fn unavailable_rankings_and_empty_reads_explain_themselves_on_morrow() {
         note.starts_with("the embeddings store cannot be read: ")
             && note.ends_with("; rows are ordered by time and unranked")
     });
+}
+
+#[test]
+fn morrow_retries_cite_the_failed_call_edit_and_pass_on_every_surface() {
+    let morrow = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);
+    let env = crate::Fixture::new(
+        &morrow.root,
+        &morrow.home,
+        &morrow.dir.path().join("config"),
+    );
+    let _daemon = start_daemon(&env);
+    let mut mcp = Mcp::start(&env);
+    for surface in ["cli", "socket", "mcp"] {
+        let reply = listing(
+            value(surface_answer(
+                &env,
+                &mut mcp,
+                surface,
+                "sessions | measure reruns",
+            ))
+            .unwrap(),
+        );
+        let pairs = reply["data"].as_array().unwrap();
+        let pair = pairs
+            .iter()
+            .find(|p| p["failed"]["call_id"] == "toolu_0206")
+            .unwrap_or_else(|| panic!("{surface}: {pairs:?}"));
+        assert_eq!(pair["command"], "cargo test");
+        assert_eq!(pair["outcome"], "later passed");
+        assert_eq!(pair["next_attempt"]["call_id"], "toolu_0208");
+        assert_eq!(pair["edits"].as_array().unwrap().len(), 1);
+        assert_eq!(pair["edits"][0]["path"], "/home/op/morrow/src/parse.rs");
+        assert!(pair["model_cost_nusd"].as_i64().unwrap() > 0);
+        assert_eq!(pair["unpriced_responses"], 0);
+        let total: i64 = pair["parties"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["ms"].as_i64().unwrap())
+            .sum();
+        assert_eq!(Some(total), pair["elapsed_ms"].as_i64());
+        let lookup = listing(
+            value(surface_answer(
+                &env,
+                &mut mcp,
+                surface,
+                "sessions | measure reruns:tomorrow_at_noon",
+            ))
+            .unwrap(),
+        );
+        let hits = lookup["data"].as_array().unwrap();
+        assert_eq!(hits.len(), 1, "{lookup}");
+        assert_eq!(hits[0]["failed"]["call_id"], "toolu_0206");
+        assert_eq!(hits[0]["next_attempt"]["call_id"], "toolu_0208");
+    }
 }
